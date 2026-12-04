@@ -126,10 +126,90 @@ mod chain {
                             *flag = false;
                         }
                     }
+                    record::Record::CliqueSubsumedRemoved { row, by } => {
+                        let mut d = reads_row(row.get(), None, &row_cols, &at, &int_at, &row_at);
+                        d.extend(reads_row(by.get(), None, &row_cols, &at, &int_at, &row_at));
+                        if let Some(slot) = deps.get_mut(position) {
+                            *slot = d;
+                        }
+                        row_at.insert(row.get(), position);
+                        if let Some(flag) = row_live.get_mut(row.slot()) {
+                            *flag = false;
+                        }
+                    }
                     record::Record::RowScaled { row, .. }
+                    | record::Record::SideDropped { row, .. }
                     | record::Record::CoefficientTightened { row, .. } => {
                         if let Some(slot) = deps.get_mut(position) {
                             *slot = reads_row(row.get(), None, &row_cols, &at, &int_at, &row_at);
+                        }
+                        row_at.insert(row.get(), position);
+                    }
+                    record::Record::CliqueCoefficientTightened {
+                        row,
+                        column,
+                        witness,
+                        ..
+                    } => {
+                        let mut d = reads_row(row.get(), None, &row_cols, &at, &int_at, &row_at);
+                        match witness {
+                            Some(w) => {
+                                d.extend(reads_row(
+                                    w.get(),
+                                    None,
+                                    &row_cols,
+                                    &at,
+                                    &int_at,
+                                    &row_at,
+                                ));
+                            }
+                            None => {
+                                let graph = ComponentGraph {
+                                    row_cols: &row_cols,
+                                    ever_in_col: &ever_in_col,
+                                    row_live: &row_live,
+                                };
+                                let state = DepState {
+                                    at: &at,
+                                    int_at: &int_at,
+                                    row_at: &row_at,
+                                };
+                                let seeds: Vec<u32> = row_cols
+                                    .get(row.slot())
+                                    .cloned()
+                                    .unwrap_or_else(|| vec![column.get()]);
+                                for seed in seeds {
+                                    d.extend(reads_probe_component(seed, None, &graph, &state));
+                                }
+                            }
+                        }
+                        if let Some(slot) = deps.get_mut(position) {
+                            *slot = d;
+                        }
+                        row_at.insert(row.get(), position);
+                    }
+                    record::Record::ProbedCoefficientTightened {
+                        row, column, probe, ..
+                    } => {
+                        let graph = ComponentGraph {
+                            row_cols: &row_cols,
+                            ever_in_col: &ever_in_col,
+                            row_live: &row_live,
+                        };
+                        let state = DepState {
+                            at: &at,
+                            int_at: &int_at,
+                            row_at: &row_at,
+                        };
+                        let mut d = reads_row(row.get(), None, &row_cols, &at, &int_at, &row_at);
+                        d.extend(reads_probe_component(
+                            probe.get(),
+                            Some(column.get()),
+                            &graph,
+                            &state,
+                        ));
+                        if let Some(slot) = deps.get_mut(position) {
+                            *slot = d;
                         }
                         row_at.insert(row.get(), position);
                     }
@@ -215,6 +295,55 @@ mod chain {
                         row_at.insert(row.get(), position);
                         if let Some(flag) = row_live.get_mut(row.slot()) {
                             *flag = false;
+                        }
+                    }
+                    record::Record::ProbedSubstituted { column, target, .. } => {
+                        let mut d = {
+                            let graph = ComponentGraph {
+                                row_cols: &row_cols,
+                                ever_in_col: &ever_in_col,
+                                row_live: &row_live,
+                            };
+                            let state = DepState {
+                                at: &at,
+                                int_at: &int_at,
+                                row_at: &row_at,
+                            };
+                            reads_probe_component(target.get(), Some(column.get()), &graph, &state)
+                        };
+                        let touched: Vec<u32> =
+                            ever_in_col.get(column.slot()).cloned().unwrap_or_default();
+                        for &other_row in &touched {
+                            if let Some(&prev) = row_at.get(&other_row) {
+                                d.push(prev);
+                            }
+                        }
+                        if let Some(slot) = deps.get_mut(position) {
+                            *slot = d;
+                        }
+                        for other_row in touched {
+                            let Ok(other_idx) = usize::try_from(other_row) else {
+                                continue;
+                            };
+                            if !row_live.get(other_idx).copied().unwrap_or(false) {
+                                continue;
+                            }
+                            let Some(cols) = row_cols.get_mut(other_idx) else {
+                                continue;
+                            };
+                            if cols.binary_search(&column.get()).is_err() {
+                                continue;
+                            }
+                            cols.retain(|&c| c != column.get());
+                            cols.push(target.get());
+                            cols.sort_unstable();
+                            cols.dedup();
+                            if let Some(list) = ever_in_col.get_mut(target.slot())
+                                && !list.contains(&other_row)
+                            {
+                                list.push(other_row);
+                            }
+                            row_at.insert(other_row, position);
                         }
                     }
                     record::Record::Fixed { .. }
@@ -405,9 +534,11 @@ mod probe {
     use milp_simplex::column as engine_column;
 
     use crate::model::column;
+    use crate::presolve::clique;
     use crate::presolve::record;
     use crate::presolve::working::probe as working_probe;
     use crate::presolve::working::row::{self as working_row, liveness, open};
+    use crate::presolve::working::substitute;
 
     #[derive(Clone, Debug)]
     pub(super) struct ReplayRow {
@@ -415,6 +546,7 @@ mod probe {
         pub(super) lower: Option<i128>,
         pub(super) upper: Option<i128>,
         pub(super) liveness: liveness::Liveness,
+        pub(super) aside: bool,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -440,11 +572,15 @@ mod probe {
             self.by_column = None;
         }
 
-        fn matrix<'a>(&'a mut self, rows: &'a [ReplayRow], num_columns: usize) -> ReplayMatrix<'a> {
+        pub(super) fn matrix<'a>(
+            &'a mut self,
+            rows: &'a [ReplayRow],
+            num_columns: usize,
+        ) -> ReplayMatrix<'a> {
             let by_column = self.by_column.get_or_insert_with(|| {
                 let mut buckets = vec![Vec::new(); num_columns];
                 for (row_slot, listed) in (0_u32..).zip(rows) {
-                    if listed.liveness != liveness::Liveness::Live {
+                    if listed.liveness != liveness::Liveness::Live || listed.aside {
                         continue;
                     }
                     for &(col_slot, coeff) in &listed.terms {
@@ -467,11 +603,52 @@ mod probe {
         }
     }
 
+    // Lazily extracted clique table for replay verification; invalidated whenever rows or column
+    // bounds change.
+    pub(super) struct CliqueCache {
+        table: Option<clique::CliqueTable>,
+    }
+
+    impl CliqueCache {
+        pub(super) fn new() -> CliqueCache {
+            CliqueCache { table: None }
+        }
+
+        pub(super) fn invalidate(&mut self) {
+            self.table = None;
+        }
+
+        pub(super) fn table(
+            &mut self,
+            rows: &[ReplayRow],
+            columns: working_row::ColumnView<'_>,
+        ) -> &clique::CliqueTable {
+            self.table.get_or_insert_with(|| {
+                let (extracted, _) = clique::CliqueTable::extract(
+                    columns.boxes.len(),
+                    (0_u32..).zip(rows).filter_map(|(slot, listed)| {
+                        (listed.liveness == liveness::Liveness::Live && !listed.aside).then_some((
+                            slot,
+                            clique::RowSlice {
+                                terms: &listed.terms,
+                                lower: listed.lower,
+                                upper: listed.upper,
+                            },
+                        ))
+                    }),
+                    columns,
+                );
+                extracted
+            })
+        }
+    }
+
     // Verify a `Record::ProbedTightened` step independently by propagating both `probe = 0` and
     // `probe = 1` under `Limits::Replay`, then applying the narrowed finite bound on success.
     pub(super) fn verify_probed_tightened(
         rows: &[ReplayRow],
         incidence: &mut IncidenceCache,
+        clique_cache: &mut CliqueCache,
         boxes: &mut [engine_column::Bounds],
         opens: &mut [open::Open],
         kinds: &[column::Integrality],
@@ -512,23 +689,26 @@ mod probe {
             return false;
         };
         let matrix = incidence.matrix(rows, boxes.len());
-        let branch_0 = working_probe::ProbeMath::propagate(
+        let cliques = clique_cache.table(rows, col_view);
+        let branch_0 = working_probe::ProbeMath::propagate_with_cliques(
             &matrix,
             col_view,
             probe.get(),
             0,
             working_probe::Limits::Replay,
+            Some(cliques),
         );
         if !working_probe::ProbeMath::branch_implies(&branch_0, col_view, column.get(), side, value)
         {
             return false;
         }
-        let branch_1 = working_probe::ProbeMath::propagate(
+        let branch_1 = working_probe::ProbeMath::propagate_with_cliques(
             &matrix,
             col_view,
             probe.get(),
             1,
             working_probe::Limits::Replay,
+            Some(cliques),
         );
         if !working_probe::ProbeMath::branch_implies(&branch_1, col_view, column.get(), side, value)
         {
@@ -543,6 +723,7 @@ mod probe {
                 record::Side::Lower => flags.lower = false,
             }
         }
+        clique_cache.invalidate();
 
         true
     }
@@ -551,7 +732,7 @@ mod probe {
     // opposite binary branch under `Limits::Replay`, then fixing the column on success.
     pub(super) fn verify_probed_fix(
         rows: &[ReplayRow],
-        incidence: &mut IncidenceCache,
+        (incidence, clique_cache): (&mut IncidenceCache, &mut CliqueCache),
         boxes: &mut [engine_column::Bounds],
         opens: &[open::Open],
         kinds: &[column::Integrality],
@@ -573,13 +754,15 @@ mod probe {
             return false;
         };
         let matrix = incidence.matrix(rows, boxes.len());
+        let cliques = clique_cache.table(rows, col_view);
         let refuted = 1 - value;
-        let outcome = working_probe::ProbeMath::propagate(
+        let outcome = working_probe::ProbeMath::propagate_with_cliques(
             &matrix,
             col_view,
             column.get(),
             refuted,
             working_probe::Limits::Replay,
+            Some(cliques),
         );
         if !matches!(outcome, working_probe::BranchOutcome::Infeasible { .. }) {
             return false;
@@ -587,11 +770,144 @@ mod probe {
         if let Some(slot) = boxes.get_mut(column.slot()) {
             *slot = fixed;
         }
+        clique_cache.invalidate();
 
         true
     }
 
-    struct ReplayMatrix<'a> {
+    // Verify a `Record::ProbedSubstituted` binary equivalence/complement by propagating `target = 0/1`
+    // under `Limits::Replay` and rewriting live rows.
+    pub(super) fn verify_probed_substituted(
+        rows: &mut [ReplayRow],
+        incidence: &mut IncidenceCache,
+        clique_cache: &mut CliqueCache,
+        (boxes, opens, kinds): (
+            &[engine_column::Bounds],
+            &[open::Open],
+            &[column::Integrality],
+        ),
+        substituted: &mut [bool],
+        (column, target, relation): (column::Id, column::Id, record::Relation),
+    ) -> bool {
+        if column == target
+            || substituted.get(column.slot()).copied().unwrap_or(true)
+            || substituted.get(target.slot()).copied().unwrap_or(true)
+        {
+            return false;
+        }
+        let col_view = working_row::ColumnView {
+            boxes,
+            opens,
+            kinds,
+        };
+        if !working_probe::ProbeMath::is_binary(col_view, column.slot())
+            || !working_probe::ProbeMath::is_binary(col_view, target.slot())
+        {
+            return false;
+        }
+        let (b0, b1) = {
+            let matrix = incidence.matrix(rows, boxes.len());
+            let cliques = clique_cache.table(rows, col_view);
+            (
+                working_probe::ProbeMath::propagate_with_cliques(
+                    &matrix,
+                    col_view,
+                    target.get(),
+                    0,
+                    working_probe::Limits::Replay,
+                    Some(cliques),
+                ),
+                working_probe::ProbeMath::propagate_with_cliques(
+                    &matrix,
+                    col_view,
+                    target.get(),
+                    1,
+                    working_probe::Limits::Replay,
+                    Some(cliques),
+                ),
+            )
+        };
+        let exp0 = match relation {
+            record::Relation::Direct => 0_i64,
+            record::Relation::Complemented => 1_i64,
+        };
+        let exp1 = 1 - exp0;
+        let ok0 = working_probe::ProbeMath::branch_implies(
+            &b0,
+            col_view,
+            column.get(),
+            record::Side::Lower,
+            exp0,
+        ) && working_probe::ProbeMath::branch_implies(
+            &b0,
+            col_view,
+            column.get(),
+            record::Side::Upper,
+            exp0,
+        );
+        let ok1 = working_probe::ProbeMath::branch_implies(
+            &b1,
+            col_view,
+            column.get(),
+            record::Side::Lower,
+            exp1,
+        ) && working_probe::ProbeMath::branch_implies(
+            &b1,
+            col_view,
+            column.get(),
+            record::Side::Upper,
+            exp1,
+        );
+        if !ok0 || !ok1 {
+            return false;
+        }
+        let (rhs, coeff) = match relation {
+            record::Relation::Direct => (0_i128, 1_i64),
+            record::Relation::Complemented => (1_i128, -1_i64),
+        };
+        let formula = substitute::Formula {
+            column,
+            rhs,
+            terms: vec![(target.get(), coeff)],
+        };
+        let mut updates: Vec<(usize, substitute::RewrittenRow)> = Vec::new();
+        for (slot, other) in rows.iter().enumerate() {
+            if other.liveness != liveness::Liveness::Live {
+                continue;
+            }
+            if !other.terms.iter().any(|&(col, _)| col == column.get()) {
+                continue;
+            }
+            let Some(rewritten) = substitute::SubMath::substitute_into_row(
+                &other.terms,
+                other.lower,
+                other.upper,
+                boxes,
+                opens,
+                &formula,
+                substitute::Limits::Replay,
+            ) else {
+                return false;
+            };
+            updates.push((slot, rewritten));
+        }
+        for (slot, rewritten) in updates {
+            if let Some(other) = rows.get_mut(slot) {
+                other.terms = rewritten.terms;
+                other.lower = rewritten.lower;
+                other.upper = rewritten.upper;
+            }
+        }
+        if let Some(flag) = substituted.get_mut(column.slot()) {
+            *flag = true;
+        }
+        incidence.invalidate();
+        clique_cache.invalidate();
+
+        true
+    }
+
+    pub(super) struct ReplayMatrix<'a> {
         rows: &'a [ReplayRow],
         by_column: &'a [Vec<u32>],
     }
@@ -601,7 +917,7 @@ mod probe {
             let listed = self
                 .rows
                 .get(usize::try_from(slot).ok()?)
-                .filter(|listed| listed.liveness == liveness::Liveness::Live)?;
+                .filter(|listed| listed.liveness == liveness::Liveness::Live && !listed.aside)?;
 
             Some(working_probe::RowRef {
                 terms: &listed.terms,
@@ -631,9 +947,10 @@ mod probe {
 use milp_simplex::column as engine_column;
 
 use crate::model::{column, problem, row};
+use crate::presolve::working::probe as working_probe;
 use crate::presolve::working::row::{self as working_row, liveness, open, span};
 use crate::presolve::working::{canonical, strengthen, substitute};
-use crate::presolve::{implied, outcome, record, working};
+use crate::presolve::{clique, implied, outcome, record, working};
 
 /// Independent verifier for presolve infeasibility proofs.
 ///
@@ -665,11 +982,20 @@ impl Replay {
             .iter()
             .map(|(_, listed)| listed.integrality())
             .collect();
+        let mut aside = vec![false; problem.rows().len()];
+        for indicator in problem.indicators().records() {
+            if let Some(flag) = aside.get_mut(indicator.row().slot()) {
+                *flag = true;
+            }
+        }
         let mut rows: Vec<probe::ReplayRow> = problem
             .rows()
             .iter()
-            .map(|(_, listed)| {
+            .enumerate()
+            .map(|(slot, (_, listed))| {
                 let (lower, upper) = working::Working::sides(listed.range());
+                let is_aside = matches!(listed.origin(), row::Origin::Model(_))
+                    && aside.get(slot).copied().unwrap_or(false);
                 probe::ReplayRow {
                     terms: listed
                         .terms()
@@ -679,16 +1005,19 @@ impl Replay {
                     lower,
                     upper,
                     liveness: liveness::Liveness::Live,
+                    aside: is_aside,
                 }
             })
             .collect();
+        let mut substituted = vec![false; boxes.len()];
         let mut incidence = probe::IncidenceCache::new();
+        let mut clique_cache = probe::CliqueCache::new();
         for listed in records {
             if !Replay::step(
                 &mut rows,
-                &mut incidence,
+                (&mut incidence, &mut clique_cache),
                 (&mut boxes, &mut opens),
-                &mut kinds,
+                (&mut kinds, &mut substituted),
                 *listed,
             ) {
                 return false;
@@ -772,9 +1101,9 @@ impl Replay {
     // One record checked against the boxes and rows, then applied to them.
     fn step(
         rows: &mut [probe::ReplayRow],
-        incidence: &mut probe::IncidenceCache,
+        (incidence, clique_cache): (&mut probe::IncidenceCache, &mut probe::CliqueCache),
         (boxes, opens): (&mut [engine_column::Bounds], &mut [open::Open]),
-        kinds: &mut [column::Integrality],
+        (kinds, substituted): (&mut [column::Integrality], &mut [bool]),
         listed: record::Record,
     ) -> bool {
         match listed {
@@ -810,6 +1139,7 @@ impl Replay {
                                 record::Side::Lower => flags.lower = false,
                             }
                         }
+                        clique_cache.invalidate();
                         true
                     }
                     (_, _) => false,
@@ -823,6 +1153,7 @@ impl Replay {
             } => probe::verify_probed_tightened(
                 rows,
                 incidence,
+                clique_cache,
                 boxes,
                 opens,
                 kinds,
@@ -839,8 +1170,77 @@ impl Replay {
                 if within && let Some(target) = rows.get_mut(row.slot()) {
                     target.liveness = liveness::Liveness::Removed;
                     incidence.invalidate();
+                    clique_cache.invalidate();
                 }
                 within
+            }
+            record::Record::CliqueSubsumedRemoved { row, by } => {
+                if row == by {
+                    return false;
+                }
+                let (Some(target), Some(witness)) = (
+                    rows.get(row.slot())
+                        .filter(|listed| listed.liveness == liveness::Liveness::Live),
+                    rows.get(by.slot()).filter(|listed| {
+                        listed.liveness == liveness::Liveness::Live && !listed.aside
+                    }),
+                ) else {
+                    return false;
+                };
+                let subsumed = clique::CliqueTable::row_subsumed_by(
+                    clique::RowSlice {
+                        terms: &target.terms,
+                        lower: target.lower,
+                        upper: target.upper,
+                    },
+                    clique::RowSlice {
+                        terms: &witness.terms,
+                        lower: witness.lower,
+                        upper: witness.upper,
+                    },
+                    working_row::ColumnView {
+                        boxes,
+                        opens,
+                        kinds,
+                    },
+                );
+                if subsumed && let Some(target) = rows.get_mut(row.slot()) {
+                    target.liveness = liveness::Liveness::Removed;
+                    incidence.invalidate();
+                    clique_cache.invalidate();
+                }
+                subsumed
+            }
+            record::Record::SideDropped { row, side } => {
+                let Some(target) = rows
+                    .get_mut(row.slot())
+                    .filter(|listed| listed.liveness == liveness::Liveness::Live)
+                else {
+                    return false;
+                };
+                let (Some(lo), Some(hi)) = (target.lower, target.upper) else {
+                    return false;
+                };
+                if lo >= hi {
+                    return false;
+                }
+                let Some(row_span) = span::Span::over(&target.terms, boxes, opens) else {
+                    return false;
+                };
+                let valid = match side {
+                    record::Side::Lower => row_span.open().0 == 0 && row_span.least() >= lo,
+                    record::Side::Upper => row_span.open().1 == 0 && row_span.most() <= hi,
+                };
+                if !valid {
+                    return false;
+                }
+                match side {
+                    record::Side::Lower => target.lower = None,
+                    record::Side::Upper => target.upper = None,
+                }
+                incidence.invalidate();
+                clique_cache.invalidate();
+                true
             }
             record::Record::RowScaled { row, divisor } => {
                 let Some(target) = rows
@@ -867,6 +1267,7 @@ impl Replay {
                         target.lower = lower;
                         target.upper = upper;
                         incidence.invalidate();
+                        clique_cache.invalidate();
                         true
                     }
                     strengthen::ScaleResult::Infeasible | strengthen::ScaleResult::Invalid => false,
@@ -899,6 +1300,180 @@ impl Replay {
                 target.lower = tightened.lower;
                 target.upper = tightened.upper;
                 incidence.invalidate();
+                clique_cache.invalidate();
+                true
+            }
+            record::Record::CliqueCoefficientTightened {
+                row,
+                column,
+                delta,
+                witness,
+            } => {
+                if delta <= 0 {
+                    return false;
+                }
+                let Some(target) = rows
+                    .get(row.slot())
+                    .filter(|listed| listed.liveness == liveness::Liveness::Live)
+                else {
+                    return false;
+                };
+                if !matches!(
+                    (target.lower, target.upper),
+                    (None, Some(_)) | (Some(_), None)
+                ) {
+                    return false;
+                }
+                let col_view = working_row::ColumnView {
+                    boxes,
+                    opens,
+                    kinds,
+                };
+                let Some(slack_val) = strengthen::RowMath::unit_span_slack_value(
+                    &target.terms,
+                    target.lower,
+                    target.upper,
+                    col_view,
+                    column.get(),
+                ) else {
+                    return false;
+                };
+                let m_bound = match witness {
+                    Some(w_id) => {
+                        if w_id == row {
+                            return false;
+                        }
+                        let Some(w_row) = rows.get(w_id.slot()).filter(|listed| {
+                            listed.liveness == liveness::Liveness::Live && !listed.aside
+                        }) else {
+                            return false;
+                        };
+                        let bounds = clique::CliqueTable::single_clique_bounds(
+                            &target.terms,
+                            col_view,
+                            (column.get(), slack_val),
+                            clique::RowSlice {
+                                terms: &w_row.terms,
+                                lower: w_row.lower,
+                                upper: w_row.upper,
+                            },
+                        );
+                        match (target.lower, target.upper, bounds) {
+                            (None, Some(_), Some((_, Some(hi)))) => Some(hi),
+                            (Some(_), None, Some((Some(lo), _))) => Some(lo),
+                            _ => None,
+                        }
+                    }
+                    None => {
+                        let table = clique_cache.table(rows, col_view);
+                        match table.row_clique_bounds(
+                            &target.terms,
+                            col_view,
+                            Some((column.get(), slack_val)),
+                        ) {
+                            clique::CliqueBounds::Bounded { least, most, .. } => {
+                                match (target.lower, target.upper) {
+                                    (None, Some(_)) => most,
+                                    (Some(_), None) => least,
+                                    _ => None,
+                                }
+                            }
+                            clique::CliqueBounds::Infeasible => None,
+                        }
+                    }
+                };
+                let Some(m_bound) = m_bound else {
+                    return false;
+                };
+                let Some(tightened) = strengthen::RowMath::apply_coefficient_tighten_with_bound(
+                    &target.terms,
+                    target.lower,
+                    target.upper,
+                    col_view,
+                    column.get(),
+                    delta,
+                    m_bound,
+                ) else {
+                    return false;
+                };
+                if let Some(target) = rows.get_mut(row.slot()) {
+                    if let Some(entry) = target.terms.get_mut(tightened.pos) {
+                        entry.1 = tightened.coeff;
+                    }
+                    target.lower = tightened.lower;
+                    target.upper = tightened.upper;
+                }
+                incidence.invalidate();
+                clique_cache.invalidate();
+                true
+            }
+            record::Record::ProbedCoefficientTightened {
+                row,
+                column,
+                delta,
+                probe,
+            } => {
+                if delta <= 0 {
+                    return false;
+                }
+                let Some(target) = rows
+                    .get(row.slot())
+                    .filter(|listed| listed.liveness == liveness::Liveness::Live)
+                else {
+                    return false;
+                };
+                let sense = match (target.lower, target.upper) {
+                    (None, Some(_)) => record::Side::Upper,
+                    (Some(_), None) => record::Side::Lower,
+                    _ => return false,
+                };
+                let col_view = working_row::ColumnView {
+                    boxes,
+                    opens,
+                    kinds,
+                };
+                let Some(slack_val) = strengthen::RowMath::unit_span_slack_value(
+                    &target.terms,
+                    target.lower,
+                    target.upper,
+                    col_view,
+                    column.get(),
+                ) else {
+                    return false;
+                };
+                let matrix = incidence.matrix(rows, boxes.len());
+                let (m_bound, _) = working_probe::ProbeMath::probed_row_bound(
+                    &matrix,
+                    col_view,
+                    &target.terms,
+                    (column.get(), slack_val),
+                    (probe.get(), sense),
+                    working_probe::Limits::Replay,
+                    None,
+                );
+                let Some(m_bound) = m_bound else {
+                    return false;
+                };
+                let Some(tightened) = strengthen::RowMath::apply_coefficient_tighten_with_bound(
+                    &target.terms,
+                    target.lower,
+                    target.upper,
+                    col_view,
+                    column.get(),
+                    delta,
+                    m_bound,
+                ) else {
+                    return false;
+                };
+                if let Some(target) = rows.get_mut(row.slot()) {
+                    if let Some(entry) = target.terms.get_mut(tightened.pos) {
+                        entry.1 = tightened.coeff;
+                    }
+                    target.lower = tightened.lower;
+                    target.upper = tightened.upper;
+                }
+                incidence.invalidate();
+                clique_cache.invalidate();
                 true
             }
             record::Record::RowMerged { row, into } => {
@@ -937,6 +1512,7 @@ impl Replay {
                     other.liveness = liveness::Liveness::Removed;
                 }
                 incidence.invalidate();
+                clique_cache.invalidate();
                 true
             }
             record::Record::ImpliedInteger { column, row } => {
@@ -963,6 +1539,7 @@ impl Replay {
                 if let Some(kind) = kinds.get_mut(column.slot()) {
                     *kind = column::Integrality::Integer;
                 }
+                clique_cache.invalidate();
                 true
             }
             record::Record::Substituted { column, row } => {
@@ -1017,9 +1594,25 @@ impl Replay {
                 if let Some(defining) = rows.get_mut(row.slot()) {
                     defining.liveness = liveness::Liveness::Removed;
                 }
+                if let Some(flag) = substituted.get_mut(column.slot()) {
+                    *flag = true;
+                }
                 incidence.invalidate();
+                clique_cache.invalidate();
                 true
             }
+            record::Record::ProbedSubstituted {
+                column,
+                target,
+                relation,
+            } => probe::verify_probed_substituted(
+                rows,
+                incidence,
+                clique_cache,
+                (boxes, opens, kinds),
+                substituted,
+                (column, target, relation),
+            ),
             record::Record::Fixed {
                 column,
                 value,
@@ -1034,6 +1627,7 @@ impl Replay {
                         && value <= current.upper() =>
                 {
                     *current = fixed;
+                    clique_cache.invalidate();
                     true
                 }
                 (_, _) => false,
@@ -1042,7 +1636,15 @@ impl Replay {
                 column,
                 value,
                 fixing: record::Fixing::Probed,
-            } => probe::verify_probed_fix(rows, incidence, boxes, opens, kinds, column, value),
+            } => probe::verify_probed_fix(
+                rows,
+                (incidence, clique_cache),
+                boxes,
+                opens,
+                kinds,
+                column,
+                value,
+            ),
             record::Record::Fixed {
                 column,
                 value,

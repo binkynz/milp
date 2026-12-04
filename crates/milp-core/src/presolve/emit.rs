@@ -159,9 +159,13 @@ mod validate {
             matches!(
                 listed,
                 record::Record::RowScaled { .. }
+                    | record::Record::SideDropped { .. }
                     | record::Record::CoefficientTightened { .. }
+                    | record::Record::CliqueCoefficientTightened { .. }
+                    | record::Record::ProbedCoefficientTightened { .. }
                     | record::Record::RowMerged { .. }
                     | record::Record::Substituted { .. }
+                    | record::Record::ProbedSubstituted { .. }
                     | record::Record::Merged { .. }
                     | record::Record::Joined { .. }
             )
@@ -370,11 +374,16 @@ impl Emit {
                 | record::Record::Tightened { .. }
                 | record::Record::ProbedTightened { .. }
                 | record::Record::RowRemoved { .. }
+                | record::Record::SideDropped { .. }
+                | record::Record::CliqueSubsumedRemoved { .. }
                 | record::Record::RowScaled { .. }
                 | record::Record::CoefficientTightened { .. }
+                | record::Record::CliqueCoefficientTightened { .. }
+                | record::Record::ProbedCoefficientTightened { .. }
                 | record::Record::RowMerged { .. }
                 | record::Record::ImpliedInteger { .. }
                 | record::Record::Substituted { .. }
+                | record::Record::ProbedSubstituted { .. }
                 | record::Record::Joined { .. } => {}
             }
         }
@@ -530,11 +539,16 @@ impl Emit {
                 record::Record::Tightened { .. }
                 | record::Record::ProbedTightened { .. }
                 | record::Record::RowRemoved { .. }
+                | record::Record::SideDropped { .. }
+                | record::Record::CliqueSubsumedRemoved { .. }
                 | record::Record::RowScaled { .. }
                 | record::Record::CoefficientTightened { .. }
+                | record::Record::CliqueCoefficientTightened { .. }
+                | record::Record::ProbedCoefficientTightened { .. }
                 | record::Record::RowMerged { .. }
                 | record::Record::ImpliedInteger { .. }
                 | record::Record::Substituted { .. }
+                | record::Record::ProbedSubstituted { .. }
                 | record::Record::Fixed { .. }
                 | record::Record::Merged { .. } => None,
             })

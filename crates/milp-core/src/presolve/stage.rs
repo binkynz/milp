@@ -10,9 +10,9 @@
 
 use crate::control::{job, tally};
 use crate::model::{problem, row};
-use crate::presolve::pass::{dominated, dual_fix, parallel};
+use crate::presolve::pass::{activity, clean, dominated, dual_fix, parallel};
 use crate::presolve::protected::guard;
-use crate::presolve::working::row::{liveness, span};
+use crate::presolve::working::row::{liveness, open, span};
 use crate::presolve::{
     self, emit, outcome, postsolve, protected, record, screen, settings, transaction, view, working,
 };
@@ -23,8 +23,10 @@ use crate::space::{acceptor, hold};
 ///
 /// Reads objective costs and the tie order to preserve at least one optimal point for every level
 /// under every hold and tie order, rather than preserving all feasible points. Runs only when
-/// `acceptance` is [`acceptor::Acceptance::Every`] and every column has finite bounds; otherwise
-/// returns [`outcome::Outcome::Unchanged`].
+/// `acceptance` is [`acceptor::Acceptance::Every`]; otherwise returns
+/// [`outcome::Outcome::Unchanged`]. On unboxed problems, an initial primal clean-up and activity
+/// bound pass adopts implied bounds before the column passes run, while keeping dominated and
+/// parallel column candidates restricted to finite-bounded columns.
 #[derive(Clone, Copy, Debug)]
 pub struct Stage {
     settings: settings::Columns,
@@ -76,7 +78,6 @@ impl Stage {
         let none = outcome::Outcome::Unchanged(outcome::Counts::default());
         if self.settings == settings::Columns::Off
             || acceptance != acceptor::Acceptance::Every
-            || !problem.boxed()
             || !presolve::Presolve::consistent(problem)
         {
             return none;
@@ -142,6 +143,39 @@ impl Stage {
         let Some(limit) = self.settings.scans(nonzeros) else {
             return none;
         };
+        if !problem.boxed() || self.dual_fix == settings::DualFix::On {
+            let all_rows: Vec<u32> = (0_u32..).take(problem.rows().len()).collect();
+            let before = working.entries();
+            let found = clean::Clean::run(&view::Primal::new(&working), &all_rows);
+            if presolve::Presolve::apply(&mut working, &found).is_err() {
+                return Stage::unchanged(&working, (screened, scans, hashed));
+            }
+            let delta = working.entries().saturating_sub(before);
+            if pace.step(tally::Tally::read(delta), delta.max(1)) != job::Verdict::Go {
+                return outcome::Outcome::Stopped(outcome::Counts {
+                    entries: working.entries(),
+                    scans,
+                    screened,
+                    hashed,
+                    ..outcome::Counts::default()
+                });
+            }
+            let before = working.entries();
+            let found = activity::Activity::run(&view::Primal::new(&working), &all_rows);
+            if presolve::Presolve::apply(&mut working, &found).is_err() {
+                return Stage::unchanged(&working, (screened, scans, hashed));
+            }
+            let delta = working.entries().saturating_sub(before);
+            if pace.step(tally::Tally::read(delta), delta.max(1)) != job::Verdict::Go {
+                return outcome::Outcome::Stopped(outcome::Counts {
+                    entries: working.entries(),
+                    scans,
+                    screened,
+                    hashed,
+                    ..outcome::Counts::default()
+                });
+            }
+        }
         let mut dual_rounds = 0_u32;
         if self.dual_fix == settings::DualFix::On {
             let dual_limit = limit.max(u64::try_from(working.boxes().len()).unwrap_or(u64::MAX));
@@ -355,15 +389,21 @@ impl Stage {
                 record::Record::Tightened { .. }
                 | record::Record::ProbedTightened { .. }
                 | record::Record::RowRemoved { .. }
+                | record::Record::SideDropped { .. }
+                | record::Record::CliqueSubsumedRemoved { .. }
                 | record::Record::RowScaled { .. }
                 | record::Record::CoefficientTightened { .. }
+                | record::Record::CliqueCoefficientTightened { .. }
+                | record::Record::ProbedCoefficientTightened { .. }
                 | record::Record::RowMerged { .. }
                 | record::Record::ImpliedInteger { .. }
                 | record::Record::Substituted { .. }
+                | record::Record::ProbedSubstituted { .. }
                 | record::Record::Joined { .. } => None,
             })
             .collect();
         let boxes = working.boxes();
+        let opens = working.opens();
         let mut found = Vec::new();
         for slot in working.rows_of(&held) {
             let Some(listed) = working.rows().get(usize::try_from(slot).ok()?) else {
@@ -372,6 +412,7 @@ impl Stage {
             let fixed = listed.terms().iter().all(|(column, _)| {
                 usize::try_from(*column)
                     .ok()
+                    .filter(|at| !open::Open::at(opens, *at).any())
                     .and_then(|at| boxes.get(at))
                     .is_some_and(|held| held.lower() == held.upper())
             });
@@ -381,7 +422,7 @@ impl Stage {
             {
                 continue;
             }
-            match span::Span::of(listed.terms(), boxes) {
+            match span::Span::over(listed.terms(), boxes, opens) {
                 Some(span) if span.within(listed.lower(), listed.upper()) => {
                     found.push(row::Id::new(slot));
                 }
@@ -400,6 +441,7 @@ impl Stage {
         pace: &mut job::Pace,
     ) -> (Vec<row::Id>, u64, bool) {
         let boxes = working.boxes();
+        let opens = working.opens();
         let mut found = Vec::new();
         let mut read = 0_u64;
         for slot in working.rows_of(fixed) {
@@ -418,7 +460,7 @@ impl Stage {
             if pace.step(tally::Tally::read(entries), entries.max(1)) != job::Verdict::Go {
                 return (Vec::new(), read, true);
             }
-            if let Some(span) = span::Span::of(listed.terms(), boxes)
+            if let Some(span) = span::Span::over(listed.terms(), boxes, opens)
                 && span.within(listed.lower(), listed.upper())
             {
                 found.push(row::Id::new(slot));

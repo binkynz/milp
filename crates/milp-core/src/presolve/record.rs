@@ -44,7 +44,21 @@ pub enum Record {
         /// Removed row identifier.
         row: row::Id,
     },
-    /// Row divided by the GCD of its live integer coefficients with integer sides rounded.
+    /// Redundant single side dropped from a between-range row.
+    SideDropped {
+        /// Row whose redundant side was dropped.
+        row: row::Id,
+        /// Redundant side dropped from the row.
+        side: Side,
+    },
+    /// Binary at-most-one row removed because a live clique witness row subsumes its literals.
+    CliqueSubsumedRemoved {
+        /// Subsumed packing row removed.
+        row: row::Id,
+        /// Surviving clique witness row subsuming `row`.
+        by: row::Id,
+    },
+    /// Row divided by the GCD of its live coefficients with integer sides rounded when all-integer.
     RowScaled {
         /// Scaled row identifier.
         row: row::Id,
@@ -59,6 +73,28 @@ pub enum Record {
         column: column::Id,
         /// Positive magnitude of coefficient reduction applied.
         delta: i64,
+    },
+    /// Binary column coefficient tightened using clique bounds in a one-sided row.
+    CliqueCoefficientTightened {
+        /// Row whose term was tightened.
+        row: row::Id,
+        /// Binary column whose coefficient changed.
+        column: column::Id,
+        /// Positive magnitude of coefficient reduction applied.
+        delta: i64,
+        /// Optional single clique witness row, or `None` when a multi-clique partition is used.
+        witness: Option<row::Id>,
+    },
+    /// Binary column coefficient tightened using implied bounds from probing one binary column.
+    ProbedCoefficientTightened {
+        /// Row whose term was tightened.
+        row: row::Id,
+        /// Binary column whose coefficient changed.
+        column: column::Id,
+        /// Positive magnitude of coefficient reduction applied.
+        delta: i64,
+        /// Binary column probed to justify the tightened activity bound.
+        probe: column::Id,
     },
     /// Parallel row merged into a surviving row with intersected range.
     RowMerged {
@@ -80,6 +116,15 @@ pub enum Record {
         column: column::Id,
         /// Defining equality row used for substitution.
         row: row::Id,
+    },
+    /// Binary column substituted out as equal to or complement of a target binary column.
+    ProbedSubstituted {
+        /// Eliminated binary column identifier.
+        column: column::Id,
+        /// Surviving binary column standing for `column`.
+        target: column::Id,
+        /// Whether `column` equals `target` or `1 - target`.
+        relation: Relation,
     },
     /// Column fixed to a single value.
     Fixed {
@@ -132,4 +177,13 @@ pub enum Side {
     Lower,
     /// Upper bound side.
     Upper,
+}
+
+/// Equivalence relation between a substituted binary column and its surviving target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Relation {
+    /// Substituted column equals the target column (`x = y`).
+    Direct,
+    /// Substituted column equals the complement of the target column (`x = 1 - y`).
+    Complemented,
 }

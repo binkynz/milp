@@ -113,12 +113,18 @@ impl Trigger {
             }
             let (lower, upper) = working::Working::sides(listed.range());
             let open = protected.row(id.slot()) == guard::Guard::Open;
+            let between_droppable = open
+                && span.is_some_and(|span| {
+                    matches!((lower, upper), (Some(lo), Some(hi)) if lo < hi
+                        && ((span.open().0 == 0 && span.least() >= lo)
+                            || (span.open().1 == 0 && span.most() <= hi)))
+                });
             let candidate = span.is_some_and(|span| {
                 span.misses(lower, upper)
                     || span.fixes(lower, upper)
                     || (open && (span.within(lower, upper) || span.live() <= 1))
                     || folds
-            });
+            }) || between_droppable;
             if candidate {
                 found = found::Found::Something;
                 continue;
@@ -223,11 +229,11 @@ impl Trigger {
     ) -> bool {
         match (lower, upper) {
             (None, Some(u)) if span.open().1 == 0 => terms.iter().any(|&(column, a)| {
-                strengthen::RowMath::is_binary(column.slot(), boxes, opens, kinds)
+                strengthen::RowMath::is_unit_span_integer(column.slot(), boxes, opens, kinds)
                     && strengthen::RowMath::max_delta_at_most(span.most(), u, a).is_some()
             }),
             (Some(l), None) if span.open().0 == 0 => terms.iter().any(|&(column, a)| {
-                strengthen::RowMath::is_binary(column.slot(), boxes, opens, kinds)
+                strengthen::RowMath::is_unit_span_integer(column.slot(), boxes, opens, kinds)
                     && strengthen::RowMath::max_delta_at_least(span.least(), l, a).is_some()
             }),
             _ => false,

@@ -216,6 +216,7 @@ use crate::presolve::pass::gate;
 use crate::presolve::protected::guard;
 use crate::presolve::screen::table::{costs, read, tuples};
 use crate::presolve::view::bearing;
+use crate::presolve::working::row::{open, span};
 use crate::presolve::{protected, settings, working};
 
 // What the passes would see at the stage's start, read straight from the problem with no copy of
@@ -263,6 +264,7 @@ impl Screen {
             .iter()
             .map(|(_, listed)| listed.bounds())
             .collect();
+        let opens = open::Open::read(problem);
         let integer: Vec<bool> = problem
             .columns()
             .iter()
@@ -283,13 +285,34 @@ impl Screen {
         let mut sides: Vec<(Option<i128>, Option<i128>)> = Vec::with_capacity(height);
         let mut guards: Vec<guard::Guard> = Vec::with_capacity(height);
         let mut bearings: Vec<bearing::Bearing> = Vec::with_capacity(height);
+        let check_clean_activity = !problem.boxed() || dual_fix == settings::DualFix::On;
+        let mut clean_activity_maybe = false;
         for (row, (id, listed)) in problem.rows().iter().enumerate() {
             let terms = rows.of(row);
             let (lower, upper) = working::Working::sides(listed.range());
             let held = protected.row(id.slot());
-            bearings.push(bearing::Bearing::of(terms, (lower, upper), held, &boxes));
+            bearings.push(bearing::Bearing::of(
+                terms,
+                (lower, upper),
+                held,
+                &boxes,
+                &opens,
+            ));
             sides.push((lower, upper));
             guards.push(held);
+            if check_clean_activity
+                && !clean_activity_maybe
+                && held != guard::Guard::Aside
+                && let Some(row_span) = span::Span::over(terms, &boxes, &opens)
+            {
+                let active_clean = held == guard::Guard::Open
+                    && (row_span.misses(lower, upper)
+                        || row_span.within(lower, upper)
+                        || matches!((lower, upper), (Some(lo), Some(hi)) if lo < hi && ((row_span.open().0 == 0 && row_span.least() >= lo) || (row_span.open().1 == 0 && row_span.most() <= hi))));
+                if active_clean || row_span.narrows(lower, upper) {
+                    clean_activity_maybe = true;
+                }
+            }
             let entries = u64::try_from(terms.len()).unwrap_or(u64::MAX);
             read = read.saturating_add(entries);
             let step = tally::Tally::read(entries).add(tally::Tally::apart(tally::Apart::screen(
@@ -298,6 +321,9 @@ impl Screen {
             if pace.step(step, entries) != job::Verdict::Go {
                 return (Verdict::Stopped, read, 0, read.saturating_mul(2));
             }
+        }
+        if clean_activity_maybe {
+            return (Verdict::Maybe, read, 0, read.saturating_mul(2));
         }
         let columns = rows.transposed(width);
         let mut hashed = read.saturating_mul(2);
@@ -343,11 +369,14 @@ impl Screen {
                 .copied()
                 .unwrap_or(false)
         };
-        // A column a pass may take: integer, not at one value, and protected by nothing but the
-        // tie order. The passes also leave out a column a row or an objective names twice; the
-        // screen reads it as a candidate, which only sends more problems on.
+        let free_of =
+            |column: u32| open::Open::at(&opens, usize::try_from(column).unwrap_or(usize::MAX));
+        // A finite-bounded column a pass may take: integer, not at one value, and protected by
+        // nothing but the tie order. The passes also leave out a column a row or an objective names
+        // twice; the screen reads it as a candidate, which only sends more problems on.
         let candidate = |column: u32| {
-            held(column).is_some_and(|held| held.lower() < held.upper())
+            !free_of(column).any()
+                && held(column).is_some_and(|held| held.lower() < held.upper())
                 && whole(column)
                 && usize::try_from(column)
                     .is_ok_and(|slot| protected.column(slot) != guard::Guard::Kept)
@@ -359,9 +388,11 @@ impl Screen {
         let mut signed: Vec<(u64, u32)> = Vec::new();
         let mut keyed: Vec<read::Read> = Vec::new();
         for column in 0..u32::try_from(width).unwrap_or(0) {
+            let free = free_of(column);
             if !candidate(column) {
                 let dual_only = dual_fix == settings::DualFix::On
-                    && held(column).is_some_and(|held| held.lower() < held.upper())
+                    && !(free.lower && free.upper)
+                    && held(column).is_some_and(|held| free.any() || held.lower() < held.upper())
                     && usize::try_from(column)
                         .is_ok_and(|slot| protected.column(slot) != guard::Guard::Kept);
                 if !dual_only {
@@ -382,7 +413,7 @@ impl Screen {
                 if pace.step(step, entries) != job::Verdict::Go {
                     return (Verdict::Stopped, read, 0, hashed);
                 }
-                if Screen::dual_candidate(own, cost, &sides, &guards, &bearings) {
+                if Screen::dual_candidate(own, cost, &sides, &guards, &bearings, free) {
                     return (Verdict::Maybe, read, 0, hashed);
                 }
                 continue;
@@ -408,7 +439,7 @@ impl Screen {
                 if pace.step(tally::Tally::read(extra), extra) != job::Verdict::Go {
                     return (Verdict::Stopped, read, 0, hashed);
                 }
-                if Screen::dual_candidate(own, cost, &sides, &guards, &bearings) {
+                if Screen::dual_candidate(own, cost, &sides, &guards, &bearings, free) {
                     return (Verdict::Maybe, read, 0, hashed);
                 }
             }
@@ -419,7 +450,7 @@ impl Screen {
                     (*row, *a),
                     (&bearings, &sides, &guards),
                     row_of(*row),
-                    (&boxes, &integer),
+                    (&boxes, &opens, &integer),
                 ) else {
                     continue;
                 };
@@ -574,6 +605,7 @@ impl Screen {
         sides: &[(Option<i128>, Option<i128>)],
         guards: &[guard::Guard],
         bearings: &[bearing::Bearing],
+        free: open::Open,
     ) -> bool {
         let mut up = 0_u32;
         let mut down = 0_u32;
@@ -618,6 +650,6 @@ impl Screen {
             }
         }
 
-        (down == 0 && all_nonneg) || (up == 0 && all_nonpos)
+        (!free.lower && down == 0 && all_nonneg) || (!free.upper && up == 0 && all_nonpos)
     }
 }

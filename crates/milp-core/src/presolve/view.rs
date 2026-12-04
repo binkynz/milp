@@ -85,6 +85,14 @@ impl<'w> Primal<'w> {
             .is_some_and(|slot| self.working.is_substituted(slot))
     }
 
+    pub(crate) fn column_view(&self) -> row::ColumnView<'w> {
+        self.working.column_view()
+    }
+
+    pub(crate) fn probe_matrix(&self) -> working::probe::WorkingMatrix<'w> {
+        working::probe::WorkingMatrix::new(self.working)
+    }
+
     // The sides of standing rows that stop the column from rising and from falling, and one
     // up-lock when it is protected, since a hold may lower it.
     pub(crate) fn locks(&self, column: u32) -> locks::Locks {
@@ -115,7 +123,7 @@ pub(crate) mod bearing {
     use milp_simplex::column;
 
     use crate::presolve::protected::guard;
-    use crate::presolve::working::row::span;
+    use crate::presolve::working::row::{open, span};
 
     // A standing row as the column passes read it: the room its upper side leaves above its least
     // activity when it stops the activity from rising (a row a hold may lower always does, whatever
@@ -139,22 +147,29 @@ pub(crate) mod bearing {
     }
 
     impl Bearing {
-        // The bearing of a row of these terms and sides, under its guard, over the boxes.
+        // The bearing of a row of these terms and sides, under its guard, over the boxes and free sides.
         pub(crate) fn of(
             terms: &[(u32, i64)],
             (lower, upper): (Option<i128>, Option<i128>),
             guard: guard::Guard,
             boxes: &[column::Bounds],
+            opens: &[open::Open],
         ) -> Bearing {
             let held = |column: u32| {
                 usize::try_from(column)
                     .ok()
                     .and_then(|slot| boxes.get(slot))
             };
-            let mut open = terms
-                .iter()
-                .filter(|(column, _)| held(*column).is_none_or(|held| held.lower() < held.upper()));
-            let pair = match (open.next(), open.next(), open.next()) {
+            let is_open_side = |column: u32| {
+                usize::try_from(column)
+                    .ok()
+                    .is_some_and(|slot| open::Open::at(opens, slot).any())
+            };
+            let mut open_cols = terms.iter().filter(|(column, _)| {
+                is_open_side(*column)
+                    || held(*column).is_none_or(|held| held.lower() < held.upper())
+            });
+            let pair = match (open_cols.next(), open_cols.next(), open_cols.next()) {
                 (Some((one, _)), Some((other, _)), None) => Some((*one, *other)),
                 _ => None,
             };
@@ -162,23 +177,27 @@ pub(crate) mod bearing {
                 .iter()
                 .filter_map(|(column, a)| {
                     let held = held(*column)?;
-                    (held.lower() == held.upper())
+                    (!is_open_side(*column) && held.lower() == held.upper())
                         .then(|| i128::from(*a) * i128::from(held.lower()))
                 })
                 .sum();
-            let span = span::Span::of(terms, boxes);
+            let span = span::Span::over(terms, boxes, opens);
             // A row a level or a hold names may have its upper side lowered after presolve, to any
             // value, so it always stops its activity from rising and is never slack.
             let lowered = guard == guard::Guard::Kept;
             let slack = !lowered && span.is_some_and(|span| span.within(lower, upper));
             let rising = match (upper, span, lowered) {
-                (Some(upper), Some(span), _) => Some(upper.saturating_sub(span.least())),
-                (None, _, true) | (Some(_), None, _) => Some(i128::MAX),
+                (Some(upper), Some(span), _) if span.open().0 == 0 => {
+                    Some(upper.saturating_sub(span.least()))
+                }
+                (Some(_), _, _) | (None, _, true) => Some(i128::MAX),
                 (None, _, false) => None,
             };
             let falling = match (lower, span) {
-                (Some(lower), Some(span)) => Some(span.most().saturating_sub(lower)),
-                (Some(_), None) => Some(i128::MAX),
+                (Some(lower), Some(span)) if span.open().1 == 0 => {
+                    Some(span.most().saturating_sub(lower))
+                }
+                (Some(_), _) => Some(i128::MAX),
                 (None, _) => None,
             };
 
@@ -205,7 +224,7 @@ pub(crate) mod ranked {
     use crate::presolve::protected::guard;
     use crate::presolve::view::bearing;
     use crate::presolve::working;
-    use crate::presolve::working::row::{self, liveness, locks};
+    use crate::presolve::working::row::{self, liveness, locks, open};
 
     // What a column pass reads of the working problem: every standing row, one set aside included,
     // since a row a record states still holds at every point; each row's bearing; each column's cost
@@ -240,7 +259,9 @@ pub(crate) mod ranked {
                     entries = entries.saturating_add(listed.entries());
 
                     match pace.step(tally::Tally::read(listed.entries()), listed.entries()) {
-                        job::Verdict::Go => Ok(Ranked::bearing(listed, working.boxes())),
+                        job::Verdict::Go => {
+                            Ok(Ranked::bearing(listed, working.boxes(), working.opens()))
+                        }
                         job::Verdict::Stop(_) => Err(entries),
                     }
                 })
@@ -320,6 +341,13 @@ pub(crate) mod ranked {
                 .copied()
         }
 
+        pub(crate) fn open(&self, column: u32) -> open::Open {
+            open::Open::at(
+                self.working.opens(),
+                usize::try_from(column).unwrap_or(usize::MAX),
+            )
+        }
+
         pub(crate) fn integer(&self, column: u32) -> bool {
             usize::try_from(column)
                 .ok()
@@ -371,34 +399,39 @@ pub(crate) mod ranked {
                 .map_or(&[][..], Vec::as_slice)
         }
 
-        // An integer column not at one value that nothing but the tie order protects: one a column
-        // pass may fix, merge or raise in another's place.
+        // A finite-bounded integer column not at one value that nothing but the tie order
+        // protects: one a column pass may fix, merge or raise in another's place.
         pub(crate) fn candidate(&self, column: u32) -> bool {
             let Ok(slot) = usize::try_from(column) else {
                 return false;
             };
-            let open = self
-                .working
-                .boxes()
-                .get(slot)
-                .is_some_and(|held| held.lower() < held.upper());
+            let free = open::Open::at(self.working.opens(), slot);
+            let open = !free.any()
+                && self
+                    .working
+                    .boxes()
+                    .get(slot)
+                    .is_some_and(|held| held.lower() < held.upper());
 
             open && self.integer(column)
                 && self.plain.get(slot) == Some(&true)
                 && self.working.protected().column(slot) != guard::Guard::Kept
         }
 
-        // Any open column (integer or continuous) with no repeated term in any row or objective that
-        // nothing but the tie order protects: eligible for exact lock-based dual fixing.
+        // Any open column (integer or continuous, including one-sided free columns) with no
+        // repeated term in any row or objective that nothing but the tie order protects: eligible
+        // for exact lock-based dual fixing.
         pub(crate) fn dual_candidate(&self, column: u32) -> bool {
             let Ok(slot) = usize::try_from(column) else {
                 return false;
             };
-            let open = self
-                .working
-                .boxes()
-                .get(slot)
-                .is_some_and(|held| held.lower() < held.upper());
+            let free = open::Open::at(self.working.opens(), slot);
+            let open = !(free.lower && free.upper)
+                && self
+                    .working
+                    .boxes()
+                    .get(slot)
+                    .is_some_and(|held| free.any() || held.lower() < held.upper());
 
             open && self.plain.get(slot) == Some(&true)
                 && self.working.protected().column(slot) != guard::Guard::Kept
@@ -444,7 +477,11 @@ pub(crate) mod ranked {
             (locks::Locks::new(up, down), read)
         }
 
-        fn bearing(listed: &row::Row, boxes: &[column::Bounds]) -> Option<bearing::Bearing> {
+        fn bearing(
+            listed: &row::Row,
+            boxes: &[column::Bounds],
+            opens: &[open::Open],
+        ) -> Option<bearing::Bearing> {
             if listed.liveness() == liveness::Liveness::Removed {
                 return None;
             }
@@ -454,6 +491,7 @@ pub(crate) mod ranked {
                 (listed.lower(), listed.upper()),
                 listed.guard(),
                 boxes,
+                opens,
             ))
         }
     }

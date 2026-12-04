@@ -66,6 +66,14 @@ pub(crate) enum Change {
         value: i64,
     },
     Remove(row::Id),
+    DropSide {
+        row: row::Id,
+        side: record::Side,
+    },
+    CliqueSubsumedRemove {
+        row: row::Id,
+        by: row::Id,
+    },
     ScaleRow {
         row: row::Id,
         divisor: u64,
@@ -74,6 +82,18 @@ pub(crate) enum Change {
         row: row::Id,
         column: column::Id,
         delta: i64,
+    },
+    CliqueCoefficientTighten {
+        row: row::Id,
+        column: column::Id,
+        delta: i64,
+        witness: Option<row::Id>,
+    },
+    ProbedCoefficientTighten {
+        row: row::Id,
+        column: column::Id,
+        delta: i64,
+        probe: column::Id,
     },
     MergeRow {
         row: row::Id,
@@ -86,6 +106,11 @@ pub(crate) enum Change {
     Substitute {
         column: column::Id,
         row: row::Id,
+    },
+    ProbeSubstitute {
+        column: column::Id,
+        target: column::Id,
+        relation: record::Relation,
     },
     Choose {
         column: column::Id,
