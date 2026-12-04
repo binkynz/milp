@@ -1,0 +1,37 @@
+//! Exact fixed-width integer, rational, decimal, and p-adic linear system arithmetic.
+//!
+//! By default `milp-exact` has **zero external dependencies** and provides checked 384-bit
+//! ([`wide::Wide`]) and 3,584-bit ([`vast::Vast`]) two's-complement/sign-magnitude integers,
+//! Jebelean Hensel exact division ([`integer::Division`], [`integer::Divisor`]), lowest-terms
+//! checked fractions ([`integer::Fraction`]), and exact 384-bit rational values
+//! ([`value::Value`]).
+//!
+#![cfg_attr(
+    feature = "bigint",
+    doc = "Enabling the `bigint` feature adds arbitrary-precision decimal arithmetic ([`decimal::Decimal`]), exact dyadic/rational scaling helpers ([`rational`]), and a single unified p-adic Dixon linear system solver with modular sparse LU and Lehmer-accelerated Wang rational reconstruction ([`dixon`])."
+)]
+#![cfg_attr(
+    not(feature = "bigint"),
+    doc = "Enabling the `bigint` feature adds arbitrary-precision decimal arithmetic (`decimal::Decimal`), exact dyadic/rational scaling helpers (`rational`), and a single unified p-adic Dixon linear system solver with modular sparse LU and Lehmer-accelerated Wang rational reconstruction (`dixon`)."
+)]
+#![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
+pub mod integer;
+pub mod value;
+pub mod vast;
+pub mod wide;
+
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+pub mod decimal;
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+pub mod dixon;
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+pub mod rational;
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

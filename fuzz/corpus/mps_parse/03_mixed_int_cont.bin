@@ -1,0 +1,24 @@
+NAME          MIXEDMAX
+OBJSENSE
+ MAX
+ROWS
+ N  OBJ
+ L  CAP
+ G  DEM
+COLUMNS
+    MARKER1   'MARKER'                 'INTORG'
+    B1        OBJ       5.0           CAP       2.0
+    B1        DEM       1.0
+    B2        OBJ       7.0           CAP       3.0
+    B2        DEM       1.0
+    MARKER2   'MARKER'                 'INTEND'
+    C1        OBJ       2.5           CAP       1.0
+    C1        DEM       2.0
+RHS
+    RHS1      CAP       6.0           DEM       2.0
+BOUNDS
+ BV BND       B1
+ BV BND       B2
+ LO BND       C1        0.0
+ UP BND       C1        4.0
+ENDATA

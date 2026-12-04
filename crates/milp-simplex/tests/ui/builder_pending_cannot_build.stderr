@@ -1,0 +1,7 @@
+error[E0599]: no method named `build` found for struct `milp_simplex::model::builder::Builder<milp_simplex::model::builder::Pending>` in the current scope
+ --> tests/ui/builder_pending_cannot_build.rs:5:26
+  |
+5 |     let _model = pending.build();
+  |                          ^^^^^ method not found in `milp_simplex::model::builder::Builder<milp_simplex::model::builder::Pending>`
+  |
+  = note: the method was found for `milp_simplex::model::builder::Builder<milp_simplex::model::builder::Objectives>`

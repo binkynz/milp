@@ -1,0 +1,394 @@
+//! Basis statuses, packed basis [`Snapshot`]s, and weight-carry policies.
+//!
+//! Store 2-bit basis statuses with optional DSE weights, dropping reference weights and taking given weights as unweighed, so a reload never trusts inexact weights.
+
+use crate::dual::pricing::{self, weight};
+use crate::state::partition;
+use crate::{column, index, invariant, model, row, tolerance};
+
+/// Partition status of a structural column or a row's logical variable in a basis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// Variable is in the active basis.
+    Basic,
+    /// Variable is nonbasic at its lower bound.
+    Lower,
+    /// Variable is nonbasic at its upper bound.
+    Upper,
+}
+
+impl From<partition::Status> for Status {
+    fn from(status: partition::Status) -> Status {
+        match status {
+            partition::Status::Basic(_) => Status::Basic,
+            partition::Status::Lower => Status::Lower,
+            partition::Status::Upper => Status::Upper,
+        }
+    }
+}
+
+/// Errors returned when constructing or loading a [`Snapshot`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    /// The snapshot came from an unrelated model or a branch with different appended cuts.
+    #[error("the snapshot was taken from another model, or from a copy that took other cuts")]
+    Foreign,
+    /// The snapshot contains more rows than the target engine currently has.
+    #[error("the snapshot covers {snapshot} rows, more than the engine's {engine}")]
+    Rows {
+        /// Number of rows stored in the snapshot.
+        snapshot: u32,
+        /// Number of rows currently in the engine.
+        engine: u32,
+    },
+    /// The supplied status slice length did not match `columns + rows`.
+    #[error("{given} statuses given for a model of {model} columns and rows")]
+    Statuses {
+        /// Number of statuses provided.
+        given: u64,
+        /// Expected number of variables (`columns + rows`).
+        model: u64,
+    },
+    /// The number of [`Status::Basic`] entries did not equal the model's row count.
+    #[error("{basic} basic statuses given for a model of {rows} rows")]
+    Basics {
+        /// Number of basic statuses provided.
+        basic: u64,
+        /// Required number of basic variables (equal to the row count).
+        rows: u32,
+    },
+    /// The supplied weight slice length did not equal the model's row count.
+    #[error("{given} weights given for a model of {rows} rows")]
+    Weights {
+        /// Number of weights provided.
+        given: u64,
+        /// Expected number of basic weights (equal to the row count).
+        rows: u32,
+    },
+    /// A supplied weight was non-finite or outside `[1e-4, 2^1000]`.
+    #[error("weight {at} is outside the range from the steepest-edge floor to the ceiling")]
+    Weight {
+        /// Zero-based index of the invalid weight.
+        at: u64,
+    },
+    /// An internal engine invariant failed while restoring the basis.
+    #[error(transparent)]
+    Invariant(#[from] invariant::Error),
+}
+
+/// Selects whether dual steepest-edge pricing weights are carried alongside basis statuses.
+///
+/// Keeping weights uses 8 bytes per row and avoids recomputing norms after loading a snapshot
+/// or rebuilding an engine; dropping them keeps snapshots compact and reweighs on load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Weights {
+    /// Carry pricing weights when they estimate steepest-edge norms.
+    Keep,
+    /// Store statuses only and discard pricing weights.
+    Drop,
+}
+
+/// A compact 2-bit-per-variable basis snapshot, optionally carrying dual steepest-edge
+/// weights.
+///
+/// Captured via [`crate::engine::Engine::basis`] or constructed via
+/// [`Snapshot::from_statuses`] / [`Snapshot::from_statuses_and_weights`], and restored onto
+/// the same model (or an extension with appended cuts) via [`crate::engine::Engine::load`].
+#[must_use]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Snapshot {
+    lineage: model::Lineage,
+    columns: u32,
+    statuses: Packed,
+    weights: Option<Carried>,
+}
+
+impl Snapshot {
+    pub(crate) fn capture(
+        model: &model::Model,
+        partition: &partition::Partition,
+        pricing: &pricing::Pricing,
+        weights: Weights,
+    ) -> Snapshot {
+        let statuses = Packed::new(partition.statuses().map(|(_, status)| Status::from(status)));
+        // Reference weights are no estimate of the norms; dropped, a reload starts from the
+        // same unit weights or weighs exactly.
+        let provenance = pricing.weights().provenance();
+        let reference = provenance == weight::Provenance::Reference;
+        let weights = match weights {
+            Weights::Keep if reference => None,
+            Weights::Keep => {
+                let mut kept: Vec<_> = partition
+                    .positions()
+                    .map(|(_, var)| var)
+                    .zip(pricing.weights().values().iter().copied())
+                    .collect();
+                kept.sort_by_key(|&(var, _)| var);
+                Some(Carried::new(
+                    kept.into_iter().map(|(_, weight)| weight).collect(),
+                    provenance,
+                ))
+            }
+            Weights::Drop => None,
+        };
+
+        Snapshot {
+            lineage: model.lineage().clone(),
+            columns: model.columns(),
+            statuses,
+            weights,
+        }
+    }
+
+    /// Builds a basis snapshot for `model` from a slice containing every column's status
+    /// followed by every row logical's status, with no carried weights.
+    ///
+    /// Fails with [`Error::Statuses`] if `statuses.len() != columns + rows`, or
+    /// [`Error::Basics`] if the number of [`Status::Basic`] entries does not equal `model.rows()`.
+    pub fn from_statuses(model: &model::Model, statuses: &[Status]) -> Result<Snapshot, Error> {
+        let vars = u64::from(model.columns()).saturating_add(u64::from(model.rows()));
+        let given = u64::try_from(statuses.len()).unwrap_or(u64::MAX);
+        if given != vars {
+            return Err(Error::Statuses { given, model: vars });
+        }
+        let basic = statuses
+            .iter()
+            .filter(|&&status| status == Status::Basic)
+            .count();
+        let basic = u64::try_from(basic).unwrap_or(u64::MAX);
+        if basic != u64::from(model.rows()) {
+            return Err(Error::Basics {
+                basic,
+                rows: model.rows(),
+            });
+        }
+
+        Ok(Snapshot {
+            lineage: model.lineage().clone(),
+            columns: model.columns(),
+            statuses: Packed::new(statuses.iter().copied()),
+            weights: None,
+        })
+    }
+
+    /// Builds a basis snapshot from statuses plus one caller-supplied pricing weight per
+    /// basic variable (in variable order, in scaled units).
+    ///
+    /// Weights only steer leaving-row selection and are treated as unweighed estimates upon
+    /// load. Fails with [`Error::Statuses`], [`Error::Basics`], [`Error::Weights`], or
+    /// [`Error::Weight`] if any weight is non-finite or lies outside `[1e-4, 2^1000]`.
+    pub fn from_statuses_and_weights(
+        model: &model::Model,
+        statuses: &[Status],
+        weights: &[f64],
+    ) -> Result<Snapshot, Error> {
+        let snapshot = Snapshot::from_statuses(model, statuses)?;
+        let given = u64::try_from(weights.len()).unwrap_or(u64::MAX);
+        if given != u64::from(model.rows()) {
+            return Err(Error::Weights {
+                given,
+                rows: model.rows(),
+            });
+        }
+        if let Some(at) = weights.iter().position(|&weight| {
+            !(tolerance::DSE_WEIGHT_FLOOR..=tolerance::WEIGHT_CEILING).contains(&weight)
+        }) {
+            return Err(Error::Weight {
+                at: u64::try_from(at).unwrap_or(u64::MAX),
+            });
+        }
+
+        Ok(Snapshot {
+            weights: Some(Carried::new(weights.into(), weight::Provenance::Unweighed)),
+            ..snapshot
+        })
+    }
+
+    /// Returns the stored [`Status`] of structural `column`, or `None` if out of range.
+    pub fn status(&self, column: column::Id) -> Option<Status> {
+        if column.get() >= self.columns {
+            return None;
+        }
+
+        self.statuses.get(column.get())
+    }
+
+    /// Returns the stored [`Status`] of `row`'s logical variable, or `None` if `row`
+    /// lies past the rows present when the snapshot was captured.
+    pub fn row_status(&self, row: row::Id) -> Option<Status> {
+        self.statuses.get(self.columns.checked_add(row.get())?)
+    }
+
+    // The basis this snapshot describes on `model`, which must be the model it was taken from
+    // or that model with rows appended since; those rows' logicals are basic.
+    pub(crate) fn partition(&self, model: &model::Model) -> Result<partition::Partition, Error> {
+        match model.lineage().relation(&self.lineage) {
+            model::Relation::Extends => {}
+            model::Relation::Precedes => {
+                return Err(Error::Rows {
+                    snapshot: self.statuses.count().saturating_sub(self.columns),
+                    engine: model.rows(),
+                });
+            }
+            model::Relation::Unrelated => return Err(Error::Foreign),
+        }
+
+        let vars = model.columns().saturating_add(model.rows());
+        Ok(partition::Partition::restored(
+            &self.statuses,
+            vars,
+            model.rows(),
+        )?)
+    }
+
+    /// Returns `(statuses_count, weights_count)` stored in this snapshot.
+    ///
+    /// `statuses_count` equals the number of columns plus rows at capture time;
+    /// `weights_count` is `0` when no weights are carried (e.g., `Weights::Drop`,
+    /// `from_statuses`, or Devex reference weights).
+    pub fn footprint(&self) -> (u32, u32) {
+        let weights = self.weights.as_ref().map_or(0, |carried| {
+            u32::try_from(carried.weights().len()).unwrap_or(u32::MAX)
+        });
+
+        (self.statuses.count(), weights)
+    }
+
+    pub(crate) fn weights(&self) -> Option<&Carried> {
+        self.weights.as_ref()
+    }
+}
+
+// The dual steepest-edge weights a snapshot carries, one per basic variable in variable order,
+// which is the order a load places the basics in, and whether they estimate the norms. A snapshot
+// builds one from the statuses beside it, one weight per basic; a rebuild that carries its basis
+// builds one from the kept basics, one per row of the new engine, since every dropped row took its
+// own basic logical with it or a basic out of the basis. `stale` lists the positions whose weight
+// no longer estimates its norm, for the load to weigh afresh: those a rebuild's repair changed.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Carried {
+    weights: Box<[f64]>,
+    provenance: weight::Provenance,
+    stale: Box<[index::Position]>,
+}
+
+impl Carried {
+    pub(crate) fn new(weights: Box<[f64]>, provenance: weight::Provenance) -> Carried {
+        Carried::listed(weights, provenance, Box::default())
+    }
+
+    pub(crate) fn listed(
+        weights: Box<[f64]>,
+        provenance: weight::Provenance,
+        stale: Box<[index::Position]>,
+    ) -> Carried {
+        Carried {
+            weights,
+            provenance,
+            stale,
+        }
+    }
+
+    pub(crate) fn weights(&self) -> &[f64] {
+        &self.weights
+    }
+
+    pub(crate) fn provenance(&self) -> weight::Provenance {
+        self.provenance
+    }
+
+    pub(crate) fn stale(&self) -> &[index::Position] {
+        &self.stale
+    }
+}
+
+// Two bits per variable, four variables to a byte, in variable order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Packed {
+    bytes: Box<[u8]>,
+    count: u32,
+}
+
+impl Packed {
+    const PER_BYTE: u32 = 4;
+
+    pub(crate) fn new(statuses: impl Iterator<Item = Status>) -> Packed {
+        let mut bytes = Vec::new();
+        let mut count: u32 = 0;
+
+        for status in statuses {
+            let shift = 2 * (count % Packed::PER_BYTE);
+            if shift == 0 {
+                bytes.push(0);
+            }
+            if let Some(byte) = bytes.last_mut() {
+                *byte |= Packed::code(status) << shift;
+            }
+            count = count.saturating_add(1);
+        }
+
+        Packed {
+            bytes: bytes.into_boxed_slice(),
+            count,
+        }
+    }
+
+    pub(crate) fn count(&self) -> u32 {
+        self.count
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = Option<Status>> + '_ {
+        (0..self.count).map(|slot| self.get(slot))
+    }
+
+    fn get(&self, slot: u32) -> Option<Status> {
+        if slot >= self.count {
+            return None;
+        }
+
+        let byte = self.bytes.get((slot / Packed::PER_BYTE) as usize)?;
+        Packed::status((byte >> (2 * (slot % Packed::PER_BYTE))) & 0b11)
+    }
+
+    fn code(status: Status) -> u8 {
+        match status {
+            Status::Lower => 0,
+            Status::Upper => 1,
+            Status::Basic => 2,
+        }
+    }
+
+    fn status(code: u8) -> Option<Status> {
+        match code {
+            0 => Some(Status::Lower),
+            1 => Some(Status::Upper),
+            2 => Some(Status::Basic),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::basis;
+
+    #[test]
+    fn statuses_round_trip_across_byte_boundaries() {
+        let statuses = [
+            basis::Status::Basic,
+            basis::Status::Upper,
+            basis::Status::Lower,
+            basis::Status::Basic,
+            basis::Status::Upper,
+            basis::Status::Upper,
+            basis::Status::Lower,
+        ];
+
+        let packed = basis::Packed::new(statuses.iter().copied());
+
+        let read: Vec<_> = packed.iter().collect();
+        assert_eq!(read, statuses.map(Some).to_vec());
+        assert_eq!(packed.get(7), None);
+    }
+}

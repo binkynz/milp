@@ -1,0 +1,18 @@
+NAME          NEARMIN
+ROWS
+ N  OBJ
+ G  R1
+ L  R2
+COLUMNS
+    X1        OBJ       1.0           R1        1.0
+    X2        OBJ       -0.0          R1        1.0
+    X2        R2        1.25e-4
+RHS
+    RHS1      R1        -9007199254740990
+    RHS1      R2        3.5e+6
+BOUNDS
+ LO BND       X1        -9007199254740992
+ UP BND       X1        -9007199254740980
+ LO BND       X2        -9223372036854775807
+ UP BND       X2        10
+ENDATA

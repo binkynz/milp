@@ -1,0 +1,497 @@
+//! Basis LU factorisation with Forrest-Tomlin updates.
+//!
+//! Logical pivot order instead of permuting storage; typed rebuild reasons; single-use spike handoff (`factor/scratch.rs`); skips output tidying on `Purpose::Edge` solves; a product-form test oracle.
+//!
+//! # References
+//!
+//! - J. J. H. Forrest, J. A. Tomlin (1972). Updated triangular factors of the basis to maintain sparsity in the product form simplex method. Mathematical Programming 2(1):263-278.
+//! - Leena M. Suhl, Uwe H. Suhl (1993). A fast LU update for linear programming. Annals of Operations Research 43(1):33-47.
+
+mod active;
+mod arena;
+mod elimination;
+mod eta;
+mod lower;
+pub(crate) mod policy;
+pub(crate) mod reach;
+pub(crate) mod route;
+mod scratch;
+mod submatrix;
+mod upper;
+
+use crate::counter;
+use crate::engine::settings;
+use crate::sparse::scattered;
+use crate::{index, invariant, sparse};
+
+// B = L·U with Forrest-Tomlin row etas R carried between factorisations, and the work its
+// solves and factorisations have done since the last time it was taken.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Factor {
+    factors: Factors,
+    workspace: Workspace,
+    schedule: Schedule,
+    stats: Stats,
+}
+
+// Snapshot of the factor's observed routing, policy, and counters for debug-check isolation.
+#[cfg(any(test, debug_assertions))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Observed {
+    density: route::Density,
+    touched: counter::Touched,
+    tally: Tally,
+    policy: policy::Policy,
+}
+
+// The factor's own diagnostic work since it was last taken: what factorising built, the entries
+// its elimination steps read or wrote, the entries its Forrest-Tomlin replacements read or wrote,
+// and the sampled solves, which are a measurement and never part of the counters' work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Tally {
+    factor: u64,
+    eliminated: u64,
+    replaced: u64,
+    sample: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Factorised {
+    Complete,
+    Repaired {
+        replacements: Vec<(index::Position, index::Var)>,
+    },
+}
+
+impl Factor {
+    pub(crate) fn new(
+        rows: u32,
+        structurals: u32,
+        hypersparsity: settings::Hypersparsity,
+        trigger: settings::Trigger,
+    ) -> Factor {
+        Factor {
+            factors: Factors {
+                lower: lower::Lower::new(),
+                update: eta::Etas::new(),
+                upper: upper::Upper::new(),
+            },
+            workspace: Workspace {
+                elimination: elimination::Elimination::new(rows, structurals),
+                scratch: scratch::Scratch::new(rows),
+                queue: reach::Queue::new(),
+            },
+            schedule: Schedule {
+                policy: policy::Policy::new(trigger, rows),
+                density: route::Density::new(rows, hypersparsity),
+                extent: route::Extent::Whole,
+            },
+            stats: Stats::default(),
+        }
+    }
+
+    // Room for more rows. The LU threshold and update limit stay; the factors themselves are
+    // rebuilt by the next factorisation, which must come before any solve.
+    pub(crate) fn grow(&mut self, rows: u32) {
+        self.workspace.elimination =
+            elimination::Elimination::new(rows, self.workspace.elimination.structurals());
+        self.workspace.scratch = scratch::Scratch::new(rows);
+        self.schedule.density.resize(rows);
+    }
+
+    // The refactorisation schedule and the running densities of an engine this one was rebuilt
+    // from on fewer rows. The factors are not carried; this one's own factorisation follows.
+    pub(crate) fn carry(&mut self, old: &Factor) {
+        self.schedule.policy.carry(&old.schedule.policy);
+        self.schedule.density.carry(&old.schedule.density);
+    }
+
+    pub(crate) fn factorise(
+        &mut self,
+        basic: &mut index::Vec<index::Position, index::Var>,
+        matrix: &sparse::Lines<index::Row, f64>,
+    ) -> Result<Factorised, invariant::Error> {
+        if !self.workspace.elimination.fits(basic, matrix) {
+            return Err(invariant::Error {
+                at: "factor::factorise",
+            });
+        }
+
+        self.schedule.policy.rebuilding();
+        let mut replacements = Vec::new();
+        for _ in 0..=self.workspace.elimination.rows() {
+            if self.attempt(basic, matrix)? == elimination::Completion::Complete {
+                return Ok(if replacements.is_empty() {
+                    Factorised::Complete
+                } else {
+                    Factorised::Repaired { replacements }
+                });
+            }
+
+            self.workspace
+                .elimination
+                .repair(basic, &mut replacements)?;
+        }
+
+        Err(invariant::Error {
+            at: "factor::factorise repeated repair",
+        })
+    }
+
+    pub(crate) fn ftran(
+        &mut self,
+        rhs: &scattered::Scattered<index::Row>,
+        result: &mut scattered::Scattered<index::Position>,
+        purpose: route::Purpose,
+    ) -> Result<(), invariant::Error> {
+        let route = self.schedule.density.route(purpose);
+
+        self.workspace
+            .scratch
+            .rows()
+            .load_for_mode(rhs, route.mode())?;
+        let mut touched = self.factors.lower.ftran(
+            self.workspace.scratch.rows(),
+            route,
+            &mut self.workspace.queue,
+        )?;
+        touched += self
+            .factors
+            .update
+            .ftran_row(self.workspace.scratch.rows(), route.mode())?;
+
+        if purpose == route::Purpose::Entering {
+            self.workspace.scratch.keep_spike()?;
+        }
+
+        result.clear();
+        touched += self.factors.upper.ftran(
+            self.workspace.scratch.rows(),
+            result,
+            route,
+            &mut self.workspace.queue,
+        )?;
+        // `Purpose::Edge` (τ = B⁻¹ρ_r) only reads `value(pos)` and `count()`, which `upper.ftran`
+        // leaves exact; all other callers read sorted keys without the membership bitmap.
+        if purpose != route::Purpose::Edge {
+            if result.tracking() == scattered::Index::Lost {
+                result.rebuild_listed_from_tidy_dense();
+            } else {
+                result.sort_listed();
+            }
+        }
+        self.workspace.scratch.rows().clear();
+        self.schedule.density.solved(purpose, result.count());
+        self.solved(purpose);
+        self.stats.touched.ftran = self.stats.touched.ftran.saturating_add(touched);
+        self.stats.touched.by_purpose.charge(purpose, touched);
+        Ok(())
+    }
+
+    pub(crate) fn btran(
+        &mut self,
+        rhs: &scattered::Scattered<index::Position>,
+        result: &mut scattered::Scattered<index::Row>,
+        purpose: route::Purpose,
+    ) -> Result<(), invariant::Error> {
+        let route = self.schedule.density.route(purpose);
+        let all = self.workspace.elimination.rows();
+        let rows = self.schedule.extent.rows(all);
+
+        self.workspace
+            .scratch
+            .positions()
+            .load_for_mode(rhs, route.mode())?;
+        let walked = route == route::Route::Walk
+            && self.workspace.scratch.positions().tracking() == scattered::Index::Exact;
+        result.clear();
+        let mut touched = self.factors.upper.btran(
+            self.workspace.scratch.positions(),
+            result,
+            route,
+            &mut self.workspace.queue,
+        )?;
+        self.workspace.scratch.positions().clear();
+        // Rows past the leading ones hold zero in every solve, so only a sweep reads them, one
+        // each, and a walk's queue has words for them.
+        touched = touched.saturating_sub(match route {
+            route::Route::Reach => 0,
+            route::Route::Walk if walked => {
+                reach::Queue::words(all).saturating_sub(reach::Queue::words(rows))
+            }
+            route::Route::Walk | route::Route::Sweep(_) => u64::from(all - rows),
+        });
+        touched += self.factors.update.btran_row(result, route.mode())?;
+        touched += self
+            .factors
+            .lower
+            .btran(result, route, &mut self.workspace.queue, rows)?;
+        if result.tracking() == scattered::Index::Lost {
+            result.tidy_listed_from_dense();
+        } else {
+            result.tidy();
+        }
+
+        self.schedule
+            .density
+            .solved_on(purpose, result.count(), rows);
+        self.solved(purpose);
+        if purpose == route::Purpose::Sample {
+            self.stats.tally.sampled(touched);
+        } else {
+            self.stats.touched.btran = self.stats.touched.btran.saturating_add(touched);
+            self.stats.touched.by_purpose.charge(purpose, touched);
+        }
+        Ok(())
+    }
+
+    // From here on the solves count their work on `extent`'s rows. Solves on leading rows stand
+    // for solves on a factor just built, so their searches start afresh.
+    pub(crate) fn count_as(&mut self, extent: route::Extent) {
+        if let route::Extent::Leading(_) = extent {
+            self.factors.upper.rewind();
+            self.factors.lower.rewind();
+        }
+        self.schedule.extent = extent;
+    }
+
+    // The kernel's scans counted since the touched work was last taken.
+    pub(crate) fn scanned(&self) -> u64 {
+        self.stats.touched.kernel
+    }
+
+    // Scans counted for factorisations this one stands for.
+    pub(crate) fn rescan(&mut self, scanned: u64) {
+        self.stats.touched.kernel = self.stats.touched.kernel.saturating_add(scanned);
+    }
+
+    // Back to a held factor, into the buffers already here. The elimination's and the solves'
+    // work vectors are scratch, and no update is pending between solves.
+    pub(crate) fn resume(&mut self, held: &Factor) {
+        self.factors.lower.clone_from(&held.factors.lower);
+        self.factors.update.clone_from(&held.factors.update);
+        self.factors.upper.clone_from(&held.factors.upper);
+        self.workspace.scratch.discard_spike();
+        self.schedule.policy = held.schedule.policy;
+        self.schedule.density = held.schedule.density;
+        self.stats = held.stats;
+    }
+
+    // Whether everything `resume` copies is equal.
+    #[cfg(test)]
+    pub(crate) fn resumes_as(&self, other: &Factor) -> bool {
+        (
+            &self.factors,
+            self.schedule.policy,
+            self.schedule.density,
+            self.stats,
+        ) == (
+            &other.factors,
+            other.schedule.policy,
+            other.schedule.density,
+            other.stats,
+        )
+    }
+
+    pub(crate) fn take_touched(&mut self) -> counter::Touched {
+        std::mem::take(&mut self.stats.touched)
+    }
+
+    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter::Diagnostics) {
+        self.stats.tally.drain_into(diagnostics);
+    }
+
+    // What the solves have recorded about themselves, so that a debug check's solves can leave
+    // the work counters, the diagnostics, the route averages and the amortised trigger's account
+    // as they were.
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn observed(&self) -> Observed {
+        Observed {
+            density: self.schedule.density,
+            touched: self.stats.touched,
+            tally: self.stats.tally,
+            policy: self.schedule.policy,
+        }
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn restore(&mut self, observed: Observed) {
+        self.schedule.density = observed.density;
+        self.stats.touched = observed.touched;
+        self.stats.tally = observed.tally;
+        self.schedule.policy = observed.policy;
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        position: index::Position,
+    ) -> Result<Option<policy::Reason>, invariant::Error> {
+        let (spike, work) = self.workspace.scratch.take_spike()?;
+        let replaced =
+            self.factors
+                .upper
+                .replace(position, spike, work, &mut self.factors.update)?;
+        self.stats.tally.replaced(replaced.entries);
+
+        let nonzeros = self
+            .factors
+            .upper
+            .nonzeros()
+            .saturating_add(self.factors.update.nonzeros());
+        Ok(self
+            .schedule
+            .policy
+            .updated(replaced.diagonal, replaced.spike, nonzeros))
+    }
+
+    pub(crate) fn updates(&self) -> u32 {
+        self.schedule.policy.updates()
+    }
+
+    pub(crate) fn raise_threshold(&mut self) -> policy::Threshold {
+        self.schedule.policy.raise()
+    }
+
+    pub(crate) fn raise_threshold_once(&mut self) -> policy::Threshold {
+        self.schedule.policy.raise_once()
+    }
+
+    pub(crate) fn settle_threshold(&mut self) {
+        self.schedule.policy.settle();
+    }
+
+    pub(crate) fn begin(&mut self) {
+        self.schedule
+            .policy
+            .begin(self.workspace.elimination.rows());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn threshold(&self) -> f64 {
+        self.schedule.policy.threshold()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn update_limit(&self) -> u32 {
+        self.schedule.policy.limit()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_update_limit(&mut self, limit: u32) {
+        self.schedule.policy.force_limit(limit);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_amortised(&mut self) {
+        self.schedule.policy.force_amortised();
+    }
+
+    pub(crate) fn halve_limit(&mut self) -> policy::Limit {
+        self.schedule.policy.halve()
+    }
+
+    // Scales one pivot of U, so solves with the factor go wrong until the next refactorisation.
+    #[cfg(test)]
+    pub(crate) fn corrupt(&mut self, times: f64) -> Result<(), invariant::Error> {
+        self.factors.upper.corrupt(times)
+    }
+
+    fn attempt(
+        &mut self,
+        basic: &index::Vec<index::Position, index::Var>,
+        matrix: &sparse::Lines<index::Row, f64>,
+    ) -> Result<elimination::Completion, invariant::Error> {
+        self.factors.update.clear();
+        self.workspace.scratch.discard_spike();
+
+        let (elimination, upper) = (&mut self.workspace.elimination, &mut self.factors.upper);
+        let threshold = self.schedule.policy.threshold();
+        let completion = self.factors.lower.rebuild(elimination.rows(), |etas| {
+            elimination.run(basic, matrix, threshold, upper, etas)
+        })?;
+        let scanned = self.workspace.elimination.take_scanned();
+        self.stats.touched.kernel = self.stats.touched.kernel.saturating_add(scanned);
+        let eliminated = self.workspace.elimination.take_eliminated();
+
+        let rows = self.workspace.elimination.rows() as usize;
+        let built = u64::try_from(
+            rows.saturating_add(self.factors.upper.nonzeros())
+                .saturating_add(self.factors.lower.nonzeros()),
+        )
+        .unwrap_or(u64::MAX);
+        self.schedule.policy.restart(
+            self.factors.upper.nonzeros().saturating_add(rows),
+            built.saturating_add(scanned),
+        );
+        self.stats.tally.factorised(built, eliminated);
+        Ok(completion)
+    }
+
+    // The size `restart` measures the factor by, now: U with its diagonal and the row etas.
+    fn solved(&mut self, purpose: route::Purpose) {
+        if purpose.steers() {
+            let nonzeros = (self.workspace.elimination.rows() as usize)
+                .saturating_add(self.factors.upper.nonzeros())
+                .saturating_add(self.factors.update.nonzeros());
+
+            self.schedule.policy.solved(nonzeros);
+        }
+    }
+}
+
+impl Tally {
+    fn factorised(&mut self, built: u64, eliminated: u64) {
+        self.factor = self.factor.saturating_add(built);
+        self.eliminated = self.eliminated.saturating_add(eliminated);
+    }
+
+    fn replaced(&mut self, entries: u64) {
+        self.replaced = self.replaced.saturating_add(entries);
+    }
+
+    fn sampled(&mut self, work: u64) {
+        self.sample = self.sample.saturating_add(work);
+    }
+
+    fn drain_into(&mut self, diagnostics: &mut counter::Diagnostics) {
+        let tally = std::mem::take(self);
+        diagnostics.factor = diagnostics.factor.saturating_add(tally.factor);
+        diagnostics.eliminated = diagnostics.eliminated.saturating_add(tally.eliminated);
+        diagnostics.replaced = diagnostics.replaced.saturating_add(tally.replaced);
+        diagnostics.sample = diagnostics.sample.saturating_add(tally.sample);
+    }
+}
+
+// Triangular LU factors and Forrest-Tomlin row etas.
+#[derive(Clone, Debug, PartialEq)]
+struct Factors {
+    lower: lower::Lower,
+    update: eta::Etas,
+    upper: upper::Upper,
+}
+
+// Reusable scratch buffers for elimination and FTRAN/BTRAN solves.
+#[derive(Clone, Debug, PartialEq)]
+struct Workspace {
+    elimination: elimination::Elimination,
+    scratch: scratch::Scratch,
+    queue: reach::Queue,
+}
+
+// Refactorisation policy, hypersparse routing density, and row extent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Schedule {
+    policy: policy::Policy,
+    density: route::Density,
+    extent: route::Extent,
+}
+
+// Deterministic work counters and diagnostic tallies accumulated by the factor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Stats {
+    touched: counter::Touched,
+    tally: Tally,
+}
+
+#[cfg(test)]
+mod tests;

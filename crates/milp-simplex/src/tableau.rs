@@ -1,0 +1,643 @@
+//! Read-only optimal simplex tableau view for cut generation.
+//!
+//! Expose a read-only tableau view tied to the optimum's state and engine identity, so cut separation can never read a moved basis or another engine's positions.
+
+use std::marker::PhantomData;
+
+use crate::counter;
+use crate::dual::workspace;
+use crate::index::Key as _;
+use crate::{basis, column, engine, identity, index, invariant, row, scale, solution};
+
+/// Read-only view of the optimal basis, factor inverse rows, and priced tableau rows.
+///
+/// Obtained from [`engine::Engine::tableau`] while the engine remains at its last verified
+/// optimum. All numeric entries are floating-point and for steering cut separation only; reading
+/// counts deterministic work into the engine's counters without altering solver state.
+#[must_use]
+#[derive(Debug)]
+pub struct Tableau<'e> {
+    engine: &'e mut engine::Engine,
+    identity: identity::Identity,
+    workspace: workspace::Workspace,
+}
+
+/// Identifies whether a basis position is occupied by a structural column or a row's logical.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Basic {
+    /// A structural column is basic at this position.
+    Column(column::Id),
+    /// A row's logical (slack/surplus) variable is basic at this position.
+    Logical(row::Id),
+}
+
+/// Handle to a basis position issued by [`Tableau::header`].
+///
+/// Bound by lifetime `'e` to the borrowed engine and tagged with the engine's identity so it
+/// cannot outlive the optimal basis or be accepted by a different engine's tableau view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Position<'e> {
+    slot: u32,
+    engine: identity::Identity,
+    borrow: PhantomData<&'e ()>,
+}
+
+impl<'e> Tableau<'e> {
+    pub(crate) fn new(identity: identity::Identity, engine: &'e mut engine::Engine) -> Tableau<'e> {
+        let workspace = workspace::Workspace::new(engine.scaling());
+
+        Tableau {
+            engine,
+            identity,
+            workspace,
+        }
+    }
+
+    /// Returns the basis header as `(position, basic_variable)` pairs in basis-position order.
+    pub fn header(&self) -> Vec<(Position<'e>, Basic)> {
+        let (scaling, identity) = (self.engine.scaling(), self.identity);
+
+        self.engine
+            .state()
+            .partition()
+            .positions()
+            .filter_map(|(position, var)| {
+                let slot = u32::try_from(position.slot()).ok()?;
+                Some((Position::new(slot, identity), Tableau::basic(scaling, var)?))
+            })
+            .collect()
+    }
+
+    /// Returns the basis [`basis::Status`] of structural `column`, or `None` if unknown.
+    pub fn status(&self, column: column::Id) -> Option<basis::Status> {
+        self.view().status(column)
+    }
+
+    /// Returns the basis [`basis::Status`] of `row`'s logical variable, or `None` if unknown.
+    pub fn row_status(&self, row: row::Id) -> Option<basis::Status> {
+        self.view().row_status(row)
+    }
+
+    /// Returns the floating-point reduced cost of `column` in model units, or `None` if unknown.
+    pub fn reduced_cost(&self, column: column::Id) -> Option<f64> {
+        self.view().reduced_cost(column)
+    }
+
+    /// Returns the floating-point dual multiplier of `row` in model units, or `None` if unknown.
+    pub fn dual(&self, row: row::Id) -> Option<f64> {
+        self.view().dual(row)
+    }
+
+    /// Returns the dual steepest-edge weight of `position` in scaled units (steering only).
+    ///
+    /// Returns `None` if `position` belongs to another engine's view, or while weights are not
+    /// steepest-edge norm estimates (for example, unit weights on large loaded bases or Devex
+    /// reference weights).
+    pub fn edge_weight(&self, position: &Position<'e>) -> Option<f64> {
+        if position.engine() != self.identity {
+            return None;
+        }
+        let slot = usize::try_from(position.get()).ok()?;
+
+        self.engine.dual().pricing().weights().edge_weight(slot)
+    }
+
+    /// Writes row `position` of `B^{-1}` in model units into `out`, sorted by [`row::Id`] with
+    /// exact zeros omitted.
+    ///
+    /// Charges the BTRAN work to the engine's counters. Fails with [`invariant::Error`] if
+    /// `position` came from a different engine's view or an internal invariant fails.
+    pub fn inverse_row(
+        &mut self,
+        position: &Position<'e>,
+        out: &mut Vec<(row::Id, f64)>,
+    ) -> Result<(), invariant::Error> {
+        out.clear();
+        let factor = self.solve(position)?;
+        let scaling = self.engine.scaling();
+        let missing = invariant::Error {
+            at: "tableau::inverse_row",
+        };
+
+        for (row, value) in self.workspace.rho().entries() {
+            let exponent = scaling.exponent(row).ok_or(missing)?;
+            let value = factor * value * scale::Scaling::power(-exponent);
+            if value != 0.0 {
+                let id = row::Id::new(u32::try_from(row.slot()).map_err(|_| missing)?);
+                out.push((id, value));
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes row `position` of `B^{-1} A` over nonbasic structural columns in model units into
+    /// `out`, sorted by [`column::Id`] with exact zeros omitted.
+    ///
+    /// Logical entries are the negation of [`Tableau::inverse_row`] and are omitted here. Charges
+    /// BTRAN and pricing work to the engine's counters. Fails with [`invariant::Error`] if
+    /// `position` came from a different engine's view or an internal invariant fails.
+    pub fn priced_row(
+        &mut self,
+        position: &Position<'e>,
+        out: &mut Vec<(column::Id, f64)>,
+    ) -> Result<(), invariant::Error> {
+        out.clear();
+        let factor = self.solve(position)?;
+        let (scaling, state, _, counters) = self.engine.factored();
+        let missing = invariant::Error {
+            at: "tableau::priced_row",
+        };
+
+        self.workspace.price_indexed(scaling, state)?;
+        counters.touched.absorb(counter::Touched {
+            price: self.workspace.take_priced(),
+            ..counter::Touched::default()
+        });
+        for (var, value) in self.workspace.row().entries() {
+            if scaling.logical(var).is_some() {
+                continue;
+            }
+            let value = factor * value / scaling.column_factor(var);
+            if value != 0.0 {
+                let id = column::Id::new(u32::try_from(var.slot()).map_err(|_| missing)?);
+                out.push((id, value));
+            }
+        }
+        Ok(())
+    }
+
+    // ρ̃_p = B̃⁻ᵀe_p into the view's own workspace, and the factor that takes position p back to
+    // model units. The scaled basis is R·B·D with R the row scales and D the basic variables'
+    // scales, so row p of B⁻¹ is d_p times row p of B̃⁻¹ times R.
+    fn solve(&mut self, position: &Position<'e>) -> Result<f64, invariant::Error> {
+        if position.engine() != self.identity {
+            return Err(invariant::Error {
+                at: "tableau::solve: a position of another engine's view",
+            });
+        }
+        let (scaling, state, dual, counters) = self.engine.factored();
+        let position = index::Position::from_slot(position.get());
+        let var = state.partition().basic_at(position)?;
+
+        self.workspace.btran_tableau(dual.inverse_mut(), position)?;
+        counters.touched.absorb(dual.take_touched());
+        match scaling.logical(var) {
+            Some(row) => scaling
+                .exponent(row)
+                .map(scale::Scaling::power)
+                .ok_or(invariant::Error {
+                    at: "tableau::solve",
+                }),
+            None => Ok(scaling.column_factor(var)),
+        }
+    }
+
+    fn view(&self) -> solution::View<'_> {
+        solution::View::new(self.engine)
+    }
+
+    fn basic(scaling: &scale::Scaling, var: index::Var) -> Option<Basic> {
+        Some(match scaling.logical(var) {
+            Some(row) => Basic::Logical(row::Id::new(u32::try_from(row.slot()).ok()?)),
+            None => Basic::Column(column::Id::new(u32::try_from(var.slot()).ok()?)),
+        })
+    }
+}
+
+impl<'e> Position<'e> {
+    pub(crate) fn new(slot: u32, engine: identity::Identity) -> Position<'e> {
+        Position {
+            slot,
+            engine,
+            borrow: PhantomData,
+        }
+    }
+
+    /// Returns the zero-based basis position index.
+    pub fn get(self) -> u32 {
+        self.slot
+    }
+
+    pub(crate) fn engine(self) -> identity::Identity {
+        self.engine
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::sync::Arc;
+
+    use crate::bound::Side;
+    use crate::engine::{self, settings};
+    use crate::index::Key as _;
+    use crate::model::builder;
+    use crate::model::builder::fixture::{bounds, terms};
+    use crate::row::Range;
+    use crate::{basis, column, index, objective, outcome, row, solve, tableau};
+
+    const TOLERANCE: f64 = 1e-9;
+
+    fn request(pivots: u32) -> solve::Request {
+        solve::Request {
+            budget: solve::Budget {
+                pivots: solve::Pivots::new(pivots),
+            },
+            cutoff: None,
+            bound: solve::Bound::Each,
+        }
+    }
+
+    // Coefficients from 1 to 1000 in one row, so the row and column scales are far from 1, and an
+    // optimum with both columns and logicals basic. A second objective lets a level switch be tested.
+    fn mixed() -> engine::Engine {
+        let mut builder = builder::Builder::new();
+        let [a, b, c, d]: [column::Id; 4] =
+            std::array::from_fn(|_| builder.column(bounds(0, 10)).unwrap());
+        builder
+            .row(terms([(a, 1000), (b, 3), (c, 2)]), Range::AtLeast(2500))
+            .unwrap();
+        builder
+            .row(terms([(a, 1), (b, 64), (d, 1)]), Range::AtMost(300))
+            .unwrap();
+        builder
+            .row(terms([(b, 7), (c, 5), (d, -3)]), Range::AtLeast(10))
+            .unwrap();
+        builder
+            .row(terms([(a, 1), (b, 1), (c, 1), (d, 1)]), Range::AtMost(25))
+            .unwrap();
+        let (mut builder, _) = builder
+            .objective(terms([(a, 3), (b, 2), (c, 4), (d, 1)]))
+            .unwrap();
+        builder.objective(terms([(a, 1), (b, 5), (c, 1)])).unwrap();
+
+        engine::Engine::new(Arc::new(builder.build()), settings::Settings::default())
+    }
+
+    fn optimal(engine: &mut engine::Engine) {
+        match engine.solve(request(1_000)).unwrap() {
+            outcome::Outcome::Optimal(_) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn header(engine: &mut engine::Engine) -> Vec<(u32, tableau::Basic)> {
+        let tableau = engine.tableau().unwrap();
+
+        tableau
+            .header()
+            .into_iter()
+            .map(|(position, basic)| (position.get(), basic))
+            .collect()
+    }
+
+    // B's column at each position, densely: a model column, or −e_i for the logical of row i, in
+    // model units or in the scaled units the factor holds.
+    fn basis_columns(engine: &engine::Engine, scaled: bool) -> Vec<Vec<f64>> {
+        let rows = engine.model().rows() as usize;
+        let scaling = engine.scaling();
+
+        engine
+            .state()
+            .partition()
+            .positions()
+            .map(|(_, var)| {
+                let mut column = vec![0.0; rows];
+                if scaled {
+                    for (row, value) in scaling.entries(var).unwrap() {
+                        *column.get_mut(row.slot()).unwrap() = value;
+                    }
+                } else if let Some(row) = scaling.logical(var) {
+                    *column.get_mut(row.slot()).unwrap() = -1.0;
+                } else {
+                    let line = engine.model().by_column().line(var.slot() as u32).unwrap();
+                    for (row, value) in line {
+                        *column.get_mut(row.slot()).unwrap() = value as f64;
+                    }
+                }
+                column
+            })
+            .collect()
+    }
+
+    fn unit_error(rho: &[f64], columns: &[Vec<f64>], position: usize) -> f64 {
+        columns
+            .iter()
+            .enumerate()
+            .map(|(other, column)| {
+                let dot: f64 = rho.iter().zip(column).map(|(r, b)| r * b).sum();
+                let scale: f64 = rho.iter().zip(column).map(|(r, b)| (r * b).abs()).sum();
+                let expected = if other == position { 1.0 } else { 0.0 };
+                (dot - expected).abs() / scale.max(1.0)
+            })
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn inverse_rows_reproduce_unit_vectors_before_and_after_scaling() {
+        let mut engine = mixed();
+        optimal(&mut engine);
+        let rows = engine.model().rows() as usize;
+        let unscaled = basis_columns(&engine, false);
+        let scaled = basis_columns(&engine, true);
+        assert!(
+            (0..rows as u32)
+                .any(|row| engine.scaling().exponent(index::Row::from_slot(row)) != Some(0))
+        );
+
+        let mut tableau = engine.tableau().unwrap();
+        let header = tableau.header();
+        assert!(
+            header
+                .iter()
+                .any(|(_, basic)| matches!(basic, tableau::Basic::Column(_)))
+        );
+        assert!(
+            header
+                .iter()
+                .any(|(_, basic)| matches!(basic, tableau::Basic::Logical(_)))
+        );
+        let mut out = Vec::new();
+        for (at, (position, _)) in header.iter().enumerate() {
+            assert_eq!(position.get() as usize, at);
+            tableau.inverse_row(position, &mut out).unwrap();
+            assert!(out.iter().zip(out.iter().skip(1)).all(|(a, b)| a.0 < b.0));
+            assert!(out.iter().all(|&(_, value)| value != 0.0));
+
+            let mut rho = vec![0.0; rows];
+            for &(row, value) in &out {
+                *rho.get_mut(row.get() as usize).unwrap() = value;
+            }
+            let mut scaled_rho = vec![0.0; rows];
+            for (row, value) in tableau.workspace.rho().entries() {
+                *scaled_rho.get_mut(row.slot()).unwrap() = value;
+            }
+            assert!(unit_error(&rho, &unscaled, at) < TOLERANCE, "{at}: {rho:?}");
+            assert!(unit_error(&scaled_rho, &scaled, at) < TOLERANCE, "{at}");
+        }
+    }
+
+    #[test]
+    fn priced_rows_are_the_inverse_rows_times_the_nonbasic_columns() {
+        let mut engine = mixed();
+        optimal(&mut engine);
+        let model = engine.model().clone();
+
+        let mut tableau = engine.tableau().unwrap();
+        let (mut rho, mut priced) = (Vec::new(), Vec::new());
+        for (position, _) in tableau.header() {
+            tableau.inverse_row(&position, &mut rho).unwrap();
+            tableau.priced_row(&position, &mut priced).unwrap();
+            assert!(
+                priced
+                    .iter()
+                    .zip(priced.iter().skip(1))
+                    .all(|(a, b)| a.0 < b.0)
+            );
+
+            for column in 0..model.columns() {
+                let id = column::Id::new(column);
+                let got = priced.iter().find(|&&(c, _)| c == id).map(|&(_, v)| v);
+                if tableau.status(id) == Some(basis::Status::Basic) {
+                    assert_eq!(got, None);
+                    continue;
+                }
+                let expected: f64 = model
+                    .by_column()
+                    .line(column)
+                    .unwrap()
+                    .map(|(row, value)| {
+                        let r = rho.iter().find(|&&(r, _)| r.get() as usize == row.slot());
+                        r.map_or(0.0, |&(_, r)| r * value as f64)
+                    })
+                    .sum();
+                assert!(
+                    (got.unwrap_or(0.0) - expected).abs() <= TOLERANCE * expected.abs().max(1.0),
+                    "{column}: {got:?} {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_view_is_offered_only_while_the_last_optimum_stands() {
+        let mut engine = mixed();
+        assert!(engine.tableau().is_none());
+
+        assert!(matches!(
+            engine.solve(request(0)).unwrap(),
+            outcome::Outcome::Unsolved(_)
+        ));
+        assert!(engine.tableau().is_none());
+        optimal(&mut engine);
+        assert!(engine.tableau().is_some());
+
+        let mark = engine.mark();
+        engine.undo(mark).unwrap();
+        assert!(engine.tableau().is_none());
+        optimal(&mut engine);
+
+        let _ = engine.tighten(column::Id::new(0), Side::Upper, 10).unwrap();
+        assert!(engine.tableau().is_some());
+        let _ = engine.tighten(column::Id::new(2), Side::Upper, 5).unwrap();
+        assert!(engine.tableau().is_none());
+        optimal(&mut engine);
+        let _ = engine.restrict(row::Id::new(3), Side::Upper, 24).unwrap();
+        assert!(engine.tableau().is_none());
+        optimal(&mut engine);
+        let _ = engine
+            .relax(
+                crate::bound::Target::Column(column::Id::new(2)),
+                Side::Upper,
+                10,
+            )
+            .unwrap();
+        assert!(engine.tableau().is_none());
+        optimal(&mut engine);
+
+        engine.activate(objective::Id::new(1)).unwrap();
+        assert!(engine.tableau().is_none());
+        optimal(&mut engine);
+
+        let snapshot = engine.basis(basis::Weights::Keep);
+        engine.load(&snapshot).unwrap();
+        assert!(engine.tableau().is_none());
+        optimal(&mut engine);
+
+        engine
+            .append_row(
+                terms([(column::Id::new(1), 1), (column::Id::new(3), 1)]),
+                Range::AtMost(19),
+            )
+            .unwrap();
+        assert!(engine.tableau().is_none());
+        optimal(&mut engine);
+        assert!(engine.tableau().is_some());
+    }
+
+    #[test]
+    fn a_hold_dive_and_resume_brings_back_the_view_and_its_header() {
+        let mut engine = mixed();
+        optimal(&mut engine);
+        let root = header(&mut engine);
+        let mark = engine.mark();
+        let hold = engine.hold();
+
+        let _ = engine.tighten(column::Id::new(2), Side::Upper, 3).unwrap();
+        optimal(&mut engine);
+        let _ = engine.tighten(column::Id::new(3), Side::Upper, 1).unwrap();
+        let _ = engine.solve(request(1_000)).unwrap();
+        engine.undo(mark).unwrap();
+        assert!(engine.tableau().is_none());
+        engine.resume(&hold).unwrap();
+
+        assert_eq!(header(&mut engine), root);
+    }
+
+    #[test]
+    fn the_edge_weights_are_the_pricing_weights_of_each_position() {
+        let mut engine = mixed();
+        optimal(&mut engine);
+        let weights = engine.dual().pricing().weights().values().to_vec();
+
+        let tableau = engine.tableau().unwrap();
+        let read: Vec<f64> = tableau
+            .header()
+            .iter()
+            .map(|(position, _)| tableau.edge_weight(position).unwrap())
+            .collect();
+        assert_eq!(read, weights);
+    }
+
+    #[test]
+    fn reading_the_view_charges_its_solves_and_pricing_and_nothing_else() {
+        let mut engine = mixed();
+        optimal(&mut engine);
+        let before = engine.counters();
+
+        let mut tableau = engine.tableau().unwrap();
+        let (mut rho, mut priced) = (Vec::new(), Vec::new());
+        for (position, _) in tableau.header() {
+            tableau.inverse_row(&position, &mut rho).unwrap();
+            tableau.priced_row(&position, &mut priced).unwrap();
+        }
+        let after = engine.counters();
+
+        assert!(after.touched.btran > before.touched.btran);
+        assert!(after.touched.price > before.touched.price);
+        assert_eq!(
+            after.touched.btran - before.touched.btran,
+            after.touched.by_purpose.btran.tableau - before.touched.by_purpose.btran.tableau
+        );
+        let charged = crate::counter::Counters {
+            touched: crate::counter::Touched {
+                btran: before.touched.btran,
+                price: before.touched.price,
+                by_purpose: before.touched.by_purpose,
+                ..after.touched
+            },
+            ..after
+        };
+        assert_eq!(charged, before);
+    }
+
+    #[test]
+    fn the_header_names_each_basic_column_and_logical_once_and_each_reads_back() {
+        let mut engine = mixed();
+        optimal(&mut engine);
+        let (rows, columns) = (engine.model().rows(), engine.model().columns());
+
+        let mut tableau = engine.tableau().unwrap();
+        let header = tableau.header();
+        let mut named: Vec<tableau::Basic> = header.iter().map(|&(_, basic)| basic).collect();
+        named.sort_by_key(|basic| match *basic {
+            tableau::Basic::Column(column) => (0, column.get()),
+            tableau::Basic::Logical(row) => (1, row.get()),
+        });
+        let expected: Vec<tableau::Basic> = (0..columns)
+            .map(column::Id::new)
+            .filter(|&id| tableau.status(id) == Some(basis::Status::Basic))
+            .map(tableau::Basic::Column)
+            .chain(
+                (0..rows)
+                    .map(row::Id::new)
+                    .filter(|&id| tableau.row_status(id) == Some(basis::Status::Basic))
+                    .map(tableau::Basic::Logical),
+            )
+            .collect();
+        assert_eq!(named, expected);
+        assert_eq!(header.len(), rows as usize);
+
+        let (mut rho, mut priced) = (Vec::new(), Vec::new());
+        for (position, basic) in &header {
+            tableau.inverse_row(position, &mut rho).unwrap();
+            tableau.priced_row(position, &mut priced).unwrap();
+            assert!(tableau.edge_weight(position).is_some());
+            match *basic {
+                tableau::Basic::Column(id) => {
+                    assert_eq!(tableau.status(id), Some(basis::Status::Basic))
+                }
+                tableau::Basic::Logical(id) => {
+                    assert_eq!(tableau.row_status(id), Some(basis::Status::Basic));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_position_from_another_engines_view_is_refused() {
+        let (mut first, mut second) = (mixed(), mixed());
+        optimal(&mut first);
+        optimal(&mut second);
+
+        let ours = first.tableau().unwrap();
+        let mut theirs = second.tableau().unwrap();
+        let header = ours.header();
+        assert!(!header.is_empty());
+        let mut out = vec![(row::Id::new(0), 1.0)];
+        for (position, _) in &header {
+            assert_eq!(theirs.edge_weight(position), None);
+            assert!(theirs.inverse_row(position, &mut out).is_err());
+            assert!(out.is_empty());
+            let mut priced = Vec::new();
+            assert!(theirs.priced_row(position, &mut priced).is_err());
+        }
+        assert!(
+            theirs
+                .edge_weight(&theirs.header().first().unwrap().0)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn tableau_positions_hash_consistently() {
+        let (mut engine, mut other) = (mixed(), mixed());
+        optimal(&mut engine);
+        optimal(&mut other);
+
+        fn hash_value<T: Hash>(value: &T) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        let tableau = engine.tableau().unwrap();
+        let header = tableau.header();
+        assert!(header.len() >= 2);
+        let first = header.first().unwrap().0;
+        let second = header.get(1).unwrap().0;
+        assert_eq!(hash_value(&first), hash_value(&first));
+        assert_ne!(hash_value(&first), hash_value(&second));
+
+        let basic_column = tableau::Basic::Column(column::Id::new(0));
+        let basic_logical = tableau::Basic::Logical(row::Id::new(0));
+        assert_eq!(hash_value(&basic_column), hash_value(&basic_column));
+        assert_ne!(hash_value(&basic_column), hash_value(&basic_logical));
+
+        drop(tableau);
+        let other_tableau = other.tableau().unwrap();
+        let other_first = other_tableau.header().first().unwrap().0;
+        assert_eq!(first.get(), other_first.get());
+        assert_ne!(hash_value(&first), hash_value(&other_first));
+    }
+}

@@ -1,0 +1,135 @@
+//! Ordered presolve reduction records, column fixing classifications, and bound sides.
+//!
+//! # References
+//!
+//! - Erling D. Andersen, Knud D. Andersen (1995). Presolving in linear programming. Mathematical Programming 71(2):221-245.
+//! - T. Achterberg, R. E. Bixby, Z. Gu, E. Rothberg, D. Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
+
+use crate::model::{column, row};
+
+/// One reduction applied by presolve, in application order, together with its justification.
+///
+/// Primal reductions (`Tightened`, `ProbedTightened`, `RowRemoved`, `RowScaled`,
+/// `CoefficientTightened`, `RowMerged`, `ImpliedInteger`, `Substituted`, and `Fixed` with
+/// `Forced`/`Chosen`/`Probed`) preserve every feasible point (projected onto remaining columns)
+/// and hold across all objective levels, holds, and tie orders. Column-stage reductions
+/// (`Dominated`, `Dual`, `Merged`, and `Joined`) preserve at least one lexicographically optimal
+/// point under the model's objectives and tie order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Record {
+    /// Column bound narrowed by one row's activity over active bounds.
+    Tightened {
+        /// Column whose bound was narrowed.
+        column: column::Id,
+        /// Which side of the column's bounds was tightened.
+        side: Side,
+        /// New bound value adopted.
+        value: i64,
+        /// Row whose activity implied the bound.
+        row: row::Id,
+    },
+    /// Column bound narrowed because both branches of a binary probe imply at least this bound.
+    ProbedTightened {
+        /// Column whose bound was narrowed.
+        column: column::Id,
+        /// Which side of the column's bounds was tightened.
+        side: Side,
+        /// New bound value adopted.
+        value: i64,
+        /// Binary column probed to justify the tightening.
+        probe: column::Id,
+    },
+    /// Row removed because active variable bounds already satisfy its range.
+    RowRemoved {
+        /// Removed row identifier.
+        row: row::Id,
+    },
+    /// Row divided by the GCD of its live integer coefficients with integer sides rounded.
+    RowScaled {
+        /// Scaled row identifier.
+        row: row::Id,
+        /// Positive divisor applied to the row.
+        divisor: u64,
+    },
+    /// Binary column coefficient tightened in a one-sided row.
+    CoefficientTightened {
+        /// Row whose term was tightened.
+        row: row::Id,
+        /// Binary column whose coefficient changed.
+        column: column::Id,
+        /// Positive magnitude of coefficient reduction applied.
+        delta: i64,
+    },
+    /// Parallel row merged into a surviving row with intersected range.
+    RowMerged {
+        /// Parallel row absorbed and removed.
+        row: row::Id,
+        /// Surviving row receiving the intersected range.
+        into: row::Id,
+    },
+    /// Continuous column proven implied-integer by an equality row.
+    ImpliedInteger {
+        /// Continuous column upgraded to integer.
+        column: column::Id,
+        /// Defining equality row proving integrality.
+        row: row::Id,
+    },
+    /// Implied-free unit-pivot column eliminated using its defining equality row.
+    Substituted {
+        /// Eliminated column identifier.
+        column: column::Id,
+        /// Defining equality row used for substitution.
+        row: row::Id,
+    },
+    /// Column fixed to a single value.
+    Fixed {
+        /// Fixed column identifier.
+        column: column::Id,
+        /// Fixed value assigned to the column.
+        value: i64,
+        /// Justification for fixing the column.
+        fixing: Fixing,
+    },
+    /// Column merged into a parallel partner column carrying the run's sum.
+    Merged {
+        /// Column absorbed into `into`.
+        column: column::Id,
+        /// Partner column whose upper bound grows by `upper`.
+        into: column::Id,
+        /// Absorbed column's own upper bound before merging.
+        upper: i64,
+    },
+    /// Merged column's gate row folded into the partner column's gate row.
+    Joined {
+        /// Gate row absorbed and removed.
+        row: row::Id,
+        /// Partner gate row carrying the combined constraint.
+        into: row::Id,
+    },
+}
+
+/// Justification for fixing a column to a single value during presolve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Fixing {
+    /// Every feasible point takes this value because the column's lower and upper bounds coincide.
+    Forced,
+    /// Column appears in no standing row, objective, or tie entry, so any bound value is valid.
+    Chosen,
+    /// Fixing the opposite binary value reaches a contradiction under exact activity propagation.
+    Probed,
+    /// Another column dominates this one across all rows, objectives, and tie order, so some
+    /// optimal point holds it at this bound.
+    Dominated,
+    /// Zero locks in the improving direction across every live row allow fixing at this bound
+    /// while preserving an optimal point.
+    Dual,
+}
+
+/// Side of a column's bounds or a row's range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Side {
+    /// Lower bound side.
+    Lower,
+    /// Upper bound side.
+    Upper,
+}

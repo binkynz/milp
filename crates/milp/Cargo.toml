@@ -1,0 +1,72 @@
+[package]
+name = "milp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Exact, deterministic linear and mixed-integer linear programming solver with incremental LP, lexicographic objectives, lazy constraints, MPS loading, and verifiable VIPR proofs"
+readme = "README.md"
+include = ["src/**", "examples/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+keywords = ["milp", "mip", "lp", "optimization", "exact"]
+categories = ["algorithms", "mathematics", "science"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Export and verify independently checkable VIPR 1.0 proof files and multi-level proof directories.
+vipr = ["dep:sha2", "dep:milp-format", "milp-format/vipr"]
+# Parse and solve MPS files (plain or .gz) with exact rational scaling back to original units.
+mps = ["dep:milp-format"]
+# Expose lossless `From` conversions between exact values and `num_rational::BigRational`.
+num-rational-interop = []
+
+[dependencies]
+milp-core.workspace = true
+milp-exact = { workspace = true, features = ["bigint"] }
+milp-format = { workspace = true, optional = true }
+milp-search.workspace = true
+milp-simplex.workspace = true
+num-bigint.workspace = true
+num-rational.workspace = true
+num-traits.workspace = true
+sha2 = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[dev-dependencies]
+milp-core = { workspace = true, features = ["testing"] }
+milp-format = { workspace = true, features = ["vipr"] }
+trybuild.workspace = true
+
+[[example]]
+name = "lp"
+path = "examples/lp.rs"
+
+[[example]]
+name = "milp"
+path = "examples/milp.rs"
+
+[[example]]
+name = "lexicographic"
+path = "examples/lexicographic.rs"
+
+[[example]]
+name = "lazy"
+path = "examples/lazy.rs"
+
+[[example]]
+name = "certified"
+path = "examples/certified.rs"
+required-features = ["vipr"]
+
+[[example]]
+name = "mps"
+path = "examples/mps.rs"
+required-features = ["mps"]

@@ -1,0 +1,379 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use milp::{certificate, exact, lazy, model, options, solve};
+
+#[test]
+fn certified_maximize_named_vars_and_vipr_check() {
+    let mut b = model::Builder::new();
+    let x = b
+        .add_named_var("alpha", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    let y = b
+        .add_named_var("beta", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    b.add_le([(x, 2), (y, 3)], 4).unwrap();
+    b.set_objective(model::Sense::Maximize, [(x, 5), (y, 7)])
+        .unwrap();
+
+    let cert_opts = options::CertifiedOptions::new(options::memory_limit!(64 MiB));
+    let out = b.build().unwrap().solve_certified(&cert_opts).unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    assert_eq!(out.objective(), Some(&exact::Rational::from(7)));
+
+    let cert = out.certificate().unwrap();
+    assert!(cert.is_certified());
+    assert_eq!(
+        cert.level_status(out.levels().first().unwrap().level),
+        certificate::LevelCertification::Certified
+    );
+    assert_eq!(cert.uncertified_reason(), None);
+    assert_eq!(format!("{cert:?}"), "Certificate { certified: true }");
+
+    #[cfg(feature = "vipr")]
+    {
+        let path = std::env::temp_dir().join("milp-test-certified-max.vipr");
+        cert.write_vipr(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(text.contains("alpha"));
+        assert!(text.contains("beta"));
+        assert!(text.contains("OBJ max"));
+        certificate::verify_vipr(&text).unwrap();
+
+        // Tampering with the RTP claim must be rejected by the independent verifier.
+        let tampered: String = text
+            .lines()
+            .map(|line| {
+                if line.starts_with("RTP ") {
+                    "RTP range 6 6"
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_ne!(tampered, text);
+        assert!(matches!(
+            certificate::verify_vipr(&tampered),
+            Err(certificate::CertificateError::VerificationFailed { .. })
+        ));
+    }
+}
+
+#[test]
+fn certified_offset_not_divisible_by_term_gcd() {
+    let mut b = model::Builder::new();
+    let x = b
+        .add_named_var("x", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    b.set_objective_with_offset(model::Sense::Minimize, [(x, 2)], 1)
+        .unwrap();
+
+    let cert_opts = options::CertifiedOptions::new(options::memory_limit!(64 MiB));
+    let out = b.build().unwrap().solve_certified(&cert_opts).unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    assert_eq!(out.objective(), Some(&exact::Rational::from(1)));
+    let cert = out.certificate().unwrap();
+    assert!(cert.is_certified());
+
+    #[cfg(feature = "vipr")]
+    {
+        let path = std::env::temp_dir().join("milp-test-certified-offset-grid.vipr");
+        cert.write_vipr(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        certificate::verify_vipr(&text).unwrap();
+    }
+}
+
+#[test]
+fn certified_mixed_continuous_fractional_optimum() {
+    let mut b = model::Builder::new();
+    let x = b
+        .add_named_var("x", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    let y = b
+        .add_named_var(
+            "y",
+            model::Bounds::between(0, 5).unwrap(),
+            model::VarKind::Continuous,
+        )
+        .unwrap();
+    b.add_ge([(y, 2), (x, 1)], 1).unwrap();
+    b.set_objective(model::Sense::Minimize, [(y, 3), (x, 4)])
+        .unwrap();
+
+    let cert_opts = options::Options::certified(options::memory_limit!(64 MiB));
+    let out = b.build().unwrap().solve_certified(&cert_opts).unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    assert_eq!(out.objective(), exact::Rational::new(3, 2).as_ref().ok());
+
+    let cert = out.certificate().unwrap();
+    assert!(cert.is_certified());
+
+    #[cfg(feature = "vipr")]
+    {
+        let path = std::env::temp_dir().join("milp-test-certified-mixed.vipr");
+        cert.write_vipr(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        certificate::verify_vipr(&text).unwrap();
+    }
+}
+
+#[test]
+fn certified_multi_level_write_dir_styled_maximize_and_disambiguated_names() {
+    let mut b = model::Builder::new();
+    let u = b.add_binary().unwrap();
+    let v = b
+        .add_named_var("x0", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    b.add_le([(u, 1), (v, 1)], 1).unwrap();
+    let l0 = b
+        .add_level(
+            model::Sense::Maximize,
+            [(u, 5), (v, 4)],
+            10,
+            model::HoldRule::AbsoluteTolerance(1),
+        )
+        .unwrap();
+    let l1 = b
+        .add_level(
+            model::Sense::Minimize,
+            [(u, 3), (v, 1)],
+            0,
+            model::HoldRule::Exact,
+        )
+        .unwrap();
+
+    let cert_opts = options::CertifiedOptions::new(options::memory_limit!(64 MiB));
+    let out = b.build().unwrap().solve_certified(&cert_opts).unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    assert_eq!(
+        out.levels().first().unwrap().objective,
+        Some(exact::Rational::from(14))
+    );
+    assert_eq!(
+        out.levels().get(1).unwrap().objective,
+        Some(exact::Rational::from(1))
+    );
+
+    let cert = out.certificate().unwrap();
+    assert!(cert.is_certified());
+    assert_eq!(
+        cert.level_status(l0),
+        certificate::LevelCertification::Certified
+    );
+    assert_eq!(
+        cert.level_status(l1),
+        certificate::LevelCertification::Certified
+    );
+
+    #[cfg(feature = "vipr")]
+    {
+        let single_path = std::env::temp_dir().join("milp-test-multi-should-fail.vipr");
+        assert!(matches!(
+            cert.write_vipr(&single_path),
+            Err(certificate::CertificateError::MultiLevelRequiresDirectory)
+        ));
+
+        let dir = std::env::temp_dir().join("milp-test-certified-multi-dir");
+        let _ = std::fs::remove_dir_all(&dir);
+        cert.write_dir(&dir).unwrap();
+        let problem_txt = std::fs::read_to_string(dir.join("problem.txt")).unwrap();
+        let lvl0_text = std::fs::read_to_string(dir.join("level-0.vipr")).unwrap();
+        let lvl1_text = std::fs::read_to_string(dir.join("level-1.vipr")).unwrap();
+        let manifest = std::fs::read_to_string(dir.join("manifest.txt")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(problem_txt.contains("OBJ max"));
+        assert!(problem_txt.contains("OBJ min"));
+        assert!(problem_txt.contains("\n_x0\n"));
+        assert!(problem_txt.contains("\nx0\n"));
+
+        assert!(manifest.contains("VIPR-MANIFEST 1"));
+        assert!(manifest.contains("LEVELS 2 COMPONENTS 1"));
+        assert!(manifest.contains("LEVEL 0 CONSTANT 10 VALUE 15 COMBINE sum"));
+        assert!(manifest.contains(" RTP "));
+        assert!(manifest.contains("PROVES 0 COMPONENT 0 LINE "));
+        assert!(manifest.contains("PROVES 1 COMPONENT 0 LINE "));
+        assert!(manifest.contains("HOLD 0 COMPONENT 0 VALUE 15 TOLERANCE 1 LIMIT 14 SIDE "));
+        assert!(manifest.contains(" RULE absolute 1"));
+
+        certificate::verify_vipr(&lvl0_text).unwrap();
+        certificate::verify_vipr(&lvl1_text).unwrap();
+    }
+}
+
+#[test]
+fn certified_rejects_lazy_families_fail_fast() {
+    struct TrivialLazy(model::Var);
+    impl lazy::LazyFamily for TrivialLazy {
+        fn support(&self) -> &[model::Var] {
+            std::slice::from_ref(&self.0)
+        }
+        fn check(&self, _point: &lazy::Point) -> lazy::LazyVerdict {
+            lazy::LazyVerdict::Accept
+        }
+    }
+
+    let mut b = model::Builder::new();
+    let x = b.add_binary().unwrap();
+    b.set_objective(model::Sense::Minimize, [(x, 1)]).unwrap();
+    b.add_lazy_family(TrivialLazy(x)).unwrap();
+    let mdl = b.build().unwrap();
+    let cert_opts = options::CertifiedOptions::new(options::memory_limit!(16 MiB));
+    assert!(matches!(
+        mdl.solve_certified(&cert_opts),
+        Err(solve::SolveError::LazyUnsupportedInCertified)
+    ));
+}
+
+#[test]
+fn unclassed_branching_mip_solves_and_certifies_cleanly() {
+    let weights_a: [i64; 10] = [7, 11, 13, 17, 19, 23, 29, 31, 37, 41];
+    let weights_b: [i64; 10] = [19, 13, 29, 7, 37, 11, 41, 17, 23, 31];
+    let values: [i64; 10] = [15, 22, 27, 34, 39, 46, 59, 62, 75, 83];
+    let cap_a: i64 = 90;
+    let cap_b: i64 = 95;
+
+    let mut b = model::Builder::new();
+    let mut vars = Vec::with_capacity(10);
+    for i in 0..10 {
+        vars.push(
+            b.add_named_var(
+                format!("x{i}"),
+                model::Bounds::binary(),
+                model::VarKind::Integer,
+            )
+            .unwrap(),
+        );
+    }
+    let slack = b
+        .add_named_var(
+            "s",
+            model::Bounds::between(0, 2).unwrap(),
+            model::VarKind::Continuous,
+        )
+        .unwrap();
+    let mut row_a: Vec<(model::Var, i64)> = vars.iter().copied().zip(weights_a).collect();
+    row_a.push((slack, -1));
+    b.add_le(row_a, cap_a).unwrap();
+    b.add_le(vars.iter().copied().zip(weights_b), cap_b)
+        .unwrap();
+    for i in 0..5 {
+        b.add_le(
+            [
+                (*vars.get(2 * i).unwrap(), 2),
+                (*vars.get(2 * i + 1).unwrap(), 2),
+                (*vars.get((2 * i + 2) % 10).unwrap(), 2),
+            ],
+            3,
+        )
+        .unwrap();
+    }
+    let mut obj_terms: Vec<(model::Var, i64)> = vars.iter().copied().zip(values).collect();
+    obj_terms.push((slack, -10));
+    b.set_objective(model::Sense::Maximize, obj_terms).unwrap();
+
+    let mut expected: i64 = 0;
+    for mask in 0_u32..(1_u32 << 10) {
+        let bit = |idx: usize| i64::from((mask >> idx) & 1);
+        let sa: i64 = weights_a.iter().enumerate().map(|(i, &w)| bit(i) * w).sum();
+        let sb: i64 = weights_b.iter().enumerate().map(|(i, &w)| bit(i) * w).sum();
+        let pairs_ok =
+            (0..5).all(|i| 2 * (bit(2 * i) + bit(2 * i + 1) + bit((2 * i + 2) % 10)) <= 3);
+        let need_slack = (sa - cap_a).max(0);
+        if need_slack <= 2 && sb <= cap_b && pairs_ok {
+            let sv: i64 = values
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| bit(i) * v)
+                .sum::<i64>()
+                - 10 * need_slack;
+            if sv > expected {
+                expected = sv;
+            }
+        }
+    }
+
+    let mdl = b.build().unwrap();
+    let search_only = options::Options::default()
+        .with_cuts(options::Cuts::Off)
+        .with_heuristics(options::Heuristics::Off);
+    let branched = mdl.solve(&search_only).unwrap();
+    assert_eq!(branched.status(), solve::Status::Optimal);
+    assert_eq!(
+        branched.objective(),
+        Some(&exact::Rational::from(i128::from(expected)))
+    );
+    assert!(branched.stats().nodes > 1);
+
+    let out = mdl.solve(&options::Options::default()).unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    assert_eq!(
+        out.objective(),
+        Some(&exact::Rational::from(i128::from(expected)))
+    );
+    assert_eq!(
+        out.bound(),
+        Some(&exact::Rational::from(i128::from(expected)))
+    );
+
+    let cert_opts = options::CertifiedOptions::new(options::memory_limit!(64 MiB));
+    let cert_out = mdl.solve_certified(&cert_opts).unwrap();
+    assert_eq!(cert_out.status(), solve::Status::Optimal);
+    assert_eq!(
+        cert_out.objective(),
+        Some(&exact::Rational::from(i128::from(expected)))
+    );
+    assert!(cert_out.stats().nodes > 1);
+    let cert = cert_out.certificate().unwrap();
+    assert!(cert.is_certified());
+
+    #[cfg(feature = "vipr")]
+    {
+        let path = std::env::temp_dir().join("milp-test-certified-unclassed-branching.vipr");
+        cert.write_vipr(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        certificate::verify_vipr(&text).unwrap();
+    }
+}
+
+#[test]
+fn certified_parallel_and_dominated_columns_bypass_column_stage() {
+    let mut b = model::Builder::new();
+    let x0 = b
+        .add_named_var("x0", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    let x1 = b
+        .add_named_var("x1", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    let x2 = b
+        .add_named_var("x2", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    b.add_ge([(x0, 1), (x1, 1)], 1).unwrap();
+    b.add_le([(x0, 1), (x1, 1), (x2, 1)], 2).unwrap();
+    b.set_objective(model::Sense::Minimize, [(x0, 3), (x1, 3), (x2, 5)])
+        .unwrap();
+
+    let mdl = b.build().unwrap();
+    let cert_opts = options::CertifiedOptions::new(options::memory_limit!(64 MiB));
+    let out = mdl.solve_certified(&cert_opts).unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    assert_eq!(out.objective(), Some(&exact::Rational::from(3)));
+
+    let cert = out.certificate().unwrap();
+    assert!(cert.is_certified());
+    assert_eq!(cert.uncertified_reason(), None);
+
+    #[cfg(feature = "vipr")]
+    {
+        let path = std::env::temp_dir().join("milp-test-certified-parallel-stage-bypass.vipr");
+        cert.write_vipr(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        certificate::verify_vipr(&text).unwrap();
+    }
+}

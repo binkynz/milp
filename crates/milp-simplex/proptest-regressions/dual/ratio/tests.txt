@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 87de74de07bd2e3d37bcb4a458f92749de211ffdf41fb6aa2cf78b894c289fb1 # shrinks to (candidates, slope) = ([Candidate { var: Var(0), alpha: 1.0, step: 0.0, relaxed: 1e-7, width: 3000000000000000.0 }, Candidate { var: Var(6), alpha: 1.0, step: 0.0, relaxed: 1e-7, width: 3000000000000000.0 }, Candidate { var: Var(4), alpha: 1.0, step: 0.0, relaxed: 1e-7, width: 220.7300846466699 }, Candidate { var: Var(7), alpha: 1.0, step: 0.0, relaxed: 1e-7, width: 24.17324219590725 }, Candidate { var: Var(8), alpha: 1.0, step: 0.0, relaxed: 1e-7, width: 3000000000000000.0 }, Candidate { var: Var(2), alpha: 1.0, step: 0.0, relaxed: 1e-7, width: 0.1 }, Candidate { var: Var(3), alpha: 1.0, step: 0.0, relaxed: 1e-7, width: 864.2309292441049 }, Candidate { var: Var(5), alpha: 1.0, step: 0.0, relaxed: 1e-7, width: 0.1 }, Candidate { var: Var(1), alpha: 1.0, step: 0.0, relaxed: 1e-7, width: 5.854700035225489 }], 9000000000001115.0), retry = true

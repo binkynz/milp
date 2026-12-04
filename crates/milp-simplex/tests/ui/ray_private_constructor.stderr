@@ -1,0 +1,10 @@
+error[E0624]: associated function `new` is private
+ --> tests/ui/ray_private_constructor.rs:4:36
+  |
+4 |     let _ray: ray::Ray = ray::Ray::new(Vec::new());
+  |                                    ^^^ private associated function
+  |
+ ::: src/ray.rs
+  |
+  |     pub(crate) fn new(entries: Vec<(column::Id, i128)>) -> Ray {
+  |     ---------------------------------------------------------- private associated function defined here

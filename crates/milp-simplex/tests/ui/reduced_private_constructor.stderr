@@ -1,0 +1,10 @@
+error[E0624]: associated function `new` is private
+ --> tests/ui/reduced_private_constructor.rs:6:52
+  |
+6 |     let _reduced: bound::Reduced = bound::Reduced::new(todo!(), todo!());
+  |                                                    ^^^ private associated function
+  |
+ ::: src/bound.rs
+  |
+  |     pub(crate) fn new(value: exact::Value, binding: certificate::Binding) -> Reduced {
+  |     -------------------------------------------------------------------------------- private associated function defined here

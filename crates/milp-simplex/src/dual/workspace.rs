@@ -1,0 +1,379 @@
+//! Adaptive row-wise and column-wise dual PRICE.
+//!
+//! Switches between sparse row-wise (using `state::nonbasic::Nonbasic` for dense rows) and column-wise PRICE by density and entry count so both paths accumulate in row order and produce bit-identical results.
+//!
+//! # References
+//!
+//! - J. A. J. Hall, K. I. M. McKinnon (2005). Hyper-sparsity in the revised simplex method and how to exploit it. Computational Optimization and Applications 32(3):259-283.
+//! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
+
+use crate::dual::inverse;
+use crate::factor;
+use crate::index::Key as _;
+use crate::sparse::scattered;
+use crate::state::partition;
+use crate::{index, invariant, scale, state, tolerance};
+
+// The scattered vectors one iteration solves into, allocated once per engine.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Workspace {
+    rho: scattered::Scattered<index::Row>,
+    unit: scattered::Scattered<index::Position>,
+    row: scattered::Scattered<index::Var>,
+    column: scattered::Scattered<index::Position>,
+    tau: scattered::Scattered<index::Position>,
+    flip: scattered::Scattered<index::Position>,
+    rhs: scattered::Scattered<index::Row>,
+    priced: u64,
+}
+
+impl Workspace {
+    pub(crate) fn new(scaling: &scale::Scaling) -> Workspace {
+        let rows = scaling.rows();
+
+        Workspace {
+            rho: scattered::Scattered::new(rows),
+            unit: scattered::Scattered::new(rows),
+            row: scattered::Scattered::new(scaling.structurals().saturating_add(rows)),
+            column: scattered::Scattered::new(rows),
+            tau: scattered::Scattered::new(rows),
+            flip: scattered::Scattered::new(rows),
+            rhs: scattered::Scattered::new(rows),
+            priced: 0,
+        }
+    }
+
+    // ρ_r = B⁻ᵀe_r.
+    pub(crate) fn rho(&self) -> &scattered::Scattered<index::Row> {
+        &self.rho
+    }
+
+    // α_r = ρ_rᵀ[A −I].
+    pub(crate) fn row(&self) -> &scattered::Scattered<index::Var> {
+        &self.row
+    }
+
+    pub(crate) fn row_mut(&mut self) -> &mut scattered::Scattered<index::Var> {
+        &mut self.row
+    }
+
+    // α_q = B⁻¹a_q.
+    pub(crate) fn column(&self) -> &scattered::Scattered<index::Position> {
+        &self.column
+    }
+
+    // τ = B⁻¹ρ_r.
+    pub(crate) fn tau(&self) -> &scattered::Scattered<index::Position> {
+        &self.tau
+    }
+
+    // B⁻¹ Σ a_j Δx_j over the flipped nonbasics.
+    pub(crate) fn flip(&self) -> &scattered::Scattered<index::Position> {
+        &self.flip
+    }
+
+    pub(crate) fn btran_unit(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        position: index::Position,
+    ) -> Result<(), invariant::Error> {
+        self.unit.clear();
+        self.unit.add(position, 1.0, scattered::Mode::Sparse)?;
+        inverse.btran(&self.unit, &mut self.rho, factor::route::Purpose::Unit)
+    }
+
+    // The same solve under its own running density, for reads that must not steer the pivots'.
+    pub(crate) fn btran_tableau(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        position: index::Position,
+    ) -> Result<(), invariant::Error> {
+        self.unit.clear();
+        self.unit.add(position, 1.0, scattered::Mode::Sparse)?;
+        inverse.btran(&self.unit, &mut self.rho, factor::route::Purpose::Tableau)
+    }
+
+    // α_rj for the nonbasic j, the only entries the ratio test and the dual step read. A sparse
+    // ρ_r is priced through its rows, the long ones through their nonbasic entries alone; a dense
+    // one whose rows hold more entries than the whole matrix through the nonbasic columns instead.
+    // Both add each entry's terms in row order, so they give the same bits. A logical's column is
+    // −e_i, so it picks up −ρ_i.
+    pub(crate) fn price(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+    ) -> Result<(), invariant::Error> {
+        self.price_inner(scaling, state, PriceFinish::TidyDense)
+    }
+
+    // Same priced row leaving dense row-wise output untidy so the ratio test can fuse tidying with
+    // breakpoint collection in a single pass.
+    pub(crate) fn price_for_ratio(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+    ) -> Result<(), invariant::Error> {
+        self.price_inner(scaling, state, PriceFinish::DeferDenseTidy)
+    }
+
+    // Same priced row with its sparse index materialized, for callers iterating `row().entries()`.
+    pub(crate) fn price_indexed(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+    ) -> Result<(), invariant::Error> {
+        self.price_inner(scaling, state, PriceFinish::TidyExact)
+    }
+
+    fn price_inner(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        finish: PriceFinish,
+    ) -> Result<(), invariant::Error> {
+        let density = self.rho.count() as f64 / f64::from(scaling.rows().max(1));
+        let by_rows = density < tolerance::PRICE_ROW_DENSITY || {
+            let rows: usize = self
+                .rho
+                .keys()
+                .map(|row| {
+                    let line = u32::try_from(row.slot()).unwrap_or(u32::MAX);
+                    scaling.by_row().length(line).unwrap_or(0) + 1
+                })
+                .sum();
+            let columns = scaling.structurals() as usize + scaling.by_column().nonzeros();
+            rows <= columns
+        };
+
+        self.row.clear();
+        if by_rows {
+            self.price_rows(scaling, state)?;
+            match finish {
+                PriceFinish::TidyExact => self.row.tidy(),
+                PriceFinish::TidyDense => self.row.tidy_dense(),
+                PriceFinish::DeferDenseTidy if !self.row.is_dense_dirty() => self.row.tidy_dense(),
+                PriceFinish::DeferDenseTidy => {}
+            }
+        } else {
+            self.price_columns(scaling, state.partition())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_priced(&mut self) -> u64 {
+        std::mem::take(&mut self.priced)
+    }
+
+    // Keeps the partially transformed spike for the factor update that follows the pivot.
+    pub(crate) fn ftran_entering(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        scaling: &scale::Scaling,
+        entering: index::Var,
+    ) -> Result<(), invariant::Error> {
+        self.rhs.clear();
+        scaling.add_column(entering, 1.0, &mut self.rhs)?;
+        self.rhs.tidy();
+        inverse.ftran(
+            &self.rhs,
+            &mut self.column,
+            factor::route::Purpose::Entering,
+        )
+    }
+
+    pub(crate) fn ftran_tau(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+    ) -> Result<(), invariant::Error> {
+        inverse.ftran(&self.rho, &mut self.tau, factor::route::Purpose::Edge)
+    }
+
+    // B⁻¹ Σ a_j Δx_j over the net-moved nonbasics the state recorded since x_B was last in line,
+    // into the flips' column.
+    pub(crate) fn ftran_moved(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        scaling: &scale::Scaling,
+        state: &state::State,
+    ) -> Result<(), invariant::Error> {
+        self.rhs.clear();
+        for (var, delta) in state.moved().nonbasics() {
+            if delta != 0.0 {
+                scaling.add_column(var, delta, &mut self.rhs)?;
+            }
+        }
+        self.rhs.tidy();
+
+        self.flip.clear();
+        if self.rhs.count() == 0 {
+            return Ok(());
+        }
+        inverse.ftran(&self.rhs, &mut self.flip, factor::route::Purpose::Moved)
+    }
+
+    // One solve for every flip, taken before the flips change any status.
+    pub(crate) fn ftran_flips(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        flips: &[index::Var],
+    ) -> Result<(), invariant::Error> {
+        self.rhs.clear();
+        for &var in flips {
+            scaling.add_column(var, state.flip_delta(var)?, &mut self.rhs)?;
+        }
+        self.rhs.tidy();
+
+        self.flip.clear();
+        if self.rhs.count() == 0 {
+            return Ok(());
+        }
+        inverse.ftran(&self.rhs, &mut self.flip, factor::route::Purpose::Moved)
+    }
+
+    fn price_rows(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+    ) -> Result<(), invariant::Error> {
+        let missing = invariant::Error {
+            at: "workspace::price_rows",
+        };
+        let partition = state.partition();
+        let estimated_entries: usize = self
+            .rho
+            .keys()
+            .map(|row| {
+                if state.nonbasic().keeps(row) {
+                    state.nonbasic().row_len(row).unwrap_or(0)
+                } else {
+                    let line = u32::try_from(row.slot()).unwrap_or(u32::MAX);
+                    scaling.by_row().length(line).unwrap_or(0)
+                }
+            })
+            .sum();
+        let total_vars = (scaling.structurals() as usize).saturating_add(scaling.rows() as usize);
+        let dense = total_vars > 0 && estimated_entries.saturating_mul(2) >= total_vars;
+        let mut priced = 0_u64;
+
+        if dense {
+            self.row.set_lost();
+            let row_values = self.row.values_mut();
+            for (row, rho) in self.rho.entries() {
+                if state.nonbasic().keeps(row) {
+                    #[cfg(debug_assertions)]
+                    if !state.nonbasic().agrees(row, scaling.by_row(), partition)? {
+                        return Err(invariant::Error {
+                            at: "workspace::price_rows: the nonbasic rows left the partition",
+                        });
+                    }
+                    let (vars, values) = state.nonbasic().row_slices(row).ok_or(missing)?;
+                    priced += vars.len() as u64;
+                    for (&var, &value) in vars.iter().zip(values) {
+                        *row_values.get_mut(var.slot()).ok_or(missing)? += rho * value;
+                    }
+                } else {
+                    let line = u32::try_from(row.slot()).map_err(|_| missing)?;
+                    let (vars, values) = scaling.by_row().line_slices(line).ok_or(missing)?;
+                    priced += vars.len() as u64;
+                    for (&var, &value) in vars.iter().zip(values) {
+                        *row_values.get_mut(var.slot()).ok_or(missing)? += rho * value;
+                    }
+                }
+
+                priced += 1;
+                let logical = scaling.logical_of(row).ok_or(missing)?;
+                *row_values.get_mut(logical.slot()).ok_or(missing)? -= rho;
+            }
+            for &basic in partition.basic_slice() {
+                *row_values.get_mut(basic.slot()).ok_or(missing)? = 0.0;
+            }
+        } else {
+            let sides = partition.side_slice();
+            for (row, rho) in self.rho.entries() {
+                if state.nonbasic().keeps(row) {
+                    #[cfg(debug_assertions)]
+                    if !state.nonbasic().agrees(row, scaling.by_row(), partition)? {
+                        return Err(invariant::Error {
+                            at: "workspace::price_rows: the nonbasic rows left the partition",
+                        });
+                    }
+                    let (vars, values) = state.nonbasic().row_slices(row).ok_or(missing)?;
+                    priced += vars.len() as u64;
+                    self.row.add_scaled_slice(vars, values, rho)?;
+                } else {
+                    let line = u32::try_from(row.slot()).map_err(|_| missing)?;
+                    let (vars, values) = scaling.by_row().line_slices(line).ok_or(missing)?;
+                    priced += vars.len() as u64;
+                    let (row_values, row_member, row_index) = self.row.sparse_parts_mut();
+                    for (&var, &value) in vars.iter().zip(values) {
+                        let slot = var.slot();
+                        if *sides.get(slot).ok_or(missing)? != 0 {
+                            let target = row_values.get_mut(slot).ok_or(missing)?;
+                            let bit = u32::try_from(slot).unwrap_or(u32::MAX);
+                            if row_member.insert(bit) {
+                                row_index.push(var);
+                            }
+                            *target += rho * value;
+                        }
+                    }
+                }
+
+                priced += 1;
+                let logical = scaling.logical_of(row).ok_or(missing)?;
+                if *sides.get(logical.slot()).ok_or(missing)? != 0 {
+                    self.row.add_sparse(logical, -rho)?;
+                }
+            }
+        }
+        self.priced += priced;
+        Ok(())
+    }
+
+    fn price_columns(
+        &mut self,
+        scaling: &scale::Scaling,
+        partition: &partition::Partition,
+    ) -> Result<(), invariant::Error> {
+        let missing = invariant::Error {
+            at: "workspace::price_columns",
+        };
+
+        for column in 0..scaling.structurals() {
+            let var = index::Var::from_slot(column);
+            self.priced += 1;
+            if partition.is_basic(var)? {
+                continue;
+            }
+
+            let mut sum = None;
+            for (row, value) in scaling.by_column().line(column).ok_or(missing)? {
+                self.priced += 1;
+                let rho = self.rho.value(row).ok_or(missing)?;
+                if rho != 0.0 {
+                    sum = Some(sum.unwrap_or(0.0) + rho * value);
+                }
+            }
+            if let Some(sum) = sum {
+                self.row.push_ordered(var, sum)?;
+            }
+        }
+
+        for (row, rho) in self.rho.entries() {
+            self.priced += 1;
+            let logical = scaling.logical_of(row).ok_or(missing)?;
+            if !partition.is_basic(logical)? {
+                self.row.push_ordered(logical, -rho)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriceFinish {
+    TidyExact,
+    TidyDense,
+    DeferDenseTidy,
+}

@@ -1,0 +1,13 @@
+NAME
+ROWS
+ Z  BADROW
+ N
+COLUMNS
+    ONLYCOL
+    X1        NO_SUCH_ROW  1e999999
+RHS
+    R         R1           not_a_number
+BOUNDS
+ ZZ BND       X1           -0
+ENDATA
+TRAILING GARBAGE

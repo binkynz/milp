@@ -1,0 +1,125 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # release.yml runs it on the tagged commit before publishing.
+  workflow_call:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # Pinned: trybuild `.stderr` files hold this compiler's wording, and compile-fail tests run on it
+      # (`TOOLCHAIN` in crates/milp/tests/compile_fail.rs). Bump both together.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Repository hygiene
+        run: |
+          set -euo pipefail
+          test ! -d docs || { echo "docs/ directory is forbidden; document modules with //! rustdoc"; exit 1; }
+          ! git ls-files | grep -Eq '\.(mps|mps\.gz)$' || { echo "tracked .mps/.mps.gz fixtures are forbidden"; exit 1; }
+          diff -u README.md crates/milp/README.md
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo doc --workspace --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+      # Private items' docs are read in the source; their intra-doc links must resolve too.
+      - run: cargo doc --workspace --no-deps --all-features --document-private-items
+        env:
+          RUSTDOCFLAGS: -D warnings
+      # Intra-doc links and doc examples behind features can break when a feature is off: build each
+      # workspace crate's docs and run its doctests with no features, then with each feature alone.
+      # The crates and features come from `cargo metadata`, so new crates or features are covered
+      # automatically.
+      - name: cargo doc and doctests per feature
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          set -euo pipefail
+          cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(any(.targets[]; .kind | index("lib") or index("proc-macro"))) | [.name] + (.features | keys - ["default"]) | join(" ")' \
+            | while read -r crate features; do
+                for feature in "" $features; do
+                  echo "::group::$crate ${feature:-(no features)}"
+                  cargo doc -p "$crate" --no-deps --no-default-features ${feature:+--features "$feature"} </dev/null
+                  cargo test -p "$crate" --doc --no-default-features ${feature:+--features "$feature"} </dev/null
+                  echo "::endgroup::"
+                done
+              done
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.1
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo nextest run --profile ci --cargo-profile ci --workspace --all-features
+      # Workspace feature unification enables optional features across crates (for example via
+      # milp-cli). Test the 6 published library crates on their own default features too.
+      - run: |
+          cargo nextest run --profile ci --cargo-profile ci \
+            -p milp-exact -p milp-simplex -p milp-format -p milp-core -p milp-search -p milp
+      - name: Crate boundary assertions
+        run: |
+          set -euo pipefail
+          test "$(cargo tree -p milp-exact -e normal --locked | wc -l)" -eq 1
+          ! cargo tree -p milp-simplex -e normal --locked | grep -Eq '\b(num-bigint|milp-format|milp-core|milp-search|milp-testkit)\b'
+          ! cargo tree -p milp-format -e normal --locked | grep -Eq '\b(milp-simplex|milp-core|milp-search|milp-testkit)\b'
+          ! cargo tree -p milp-core -e normal --locked | grep -Eq '\b(milp-format|milp-search|milp-testkit)\b'
+          ! cargo tree -p milp-search -e normal --locked | grep -Eq '\b(milp-format|milp-testkit|serde)\b'
+          ! cargo tree -p milp -e normal --locked | grep -Eq '\b(milp-format|flate2|serde|clap|milp-testkit)\b'
+      - name: Replay fuzz corpus seeds
+        run: |
+          set -euo pipefail
+          if [ -f crates/milp-testkit/tests/fuzz_corpus.rs ]; then
+            cargo nextest run --profile ci --cargo-profile ci -p milp-testkit --test fuzz_corpus
+          else
+            echo "No fuzz_corpus test present; skipping fuzz corpus replay."
+          fi
+      - name: Run curated examples
+        run: |
+          set -euo pipefail
+          for ex in lp milp lexicographic lazy certified mps; do
+            cargo run --profile ci -p milp --all-features --example "$ex" >/dev/null
+          done
+          for ex in quickstart branching certificate levels; do
+            cargo run --profile ci -p milp-simplex --example "$ex" >/dev/null
+          done
+          cargo run --profile ci -p milp-format --example round_trip >/dev/null
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.95
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-targets --all-features
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  nix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - run: nix flake check

@@ -1,0 +1,38 @@
+[package]
+name = "milp-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+description = "Command-line interface for solving, checking, verifying VIPR proofs, and benchmarking exact LP and MILP instances"
+
+[[bin]]
+name = "milp"
+path = "src/main.rs"
+doc = false
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+flate2.workspace = true
+milp = { workspace = true, features = ["mps", "vipr", "num-rational-interop"] }
+milp-core.workspace = true
+milp-exact = { workspace = true, features = ["bigint"] }
+milp-format = { workspace = true, features = ["vipr"] }
+milp-search = { workspace = true, features = ["serde"] }
+milp-simplex.workspace = true
+milp-testkit.workspace = true
+num-bigint.workspace = true
+num-rational.workspace = true
+num-traits.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+insta.workspace = true

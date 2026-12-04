@@ -1,0 +1,11 @@
+error[E0451]: fields `multipliers`, `margin` and `binding` of struct `Farkas` are private
+ --> tests/ui/farkas_private_fields.rs:7:9
+  |
+6 |     let _farkas = certificate::Farkas {
+  |                   ------------------- in this type
+7 |         multipliers: Vec::new(),
+  |         ^^^^^^^^^^^ private field
+8 |         margin: todo!(),
+  |         ^^^^^^ private field
+9 |         binding: todo!(),
+  |         ^^^^^^^ private field

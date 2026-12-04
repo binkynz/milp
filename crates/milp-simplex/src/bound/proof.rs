@@ -1,0 +1,572 @@
+//! Evaluate exact proofs lazily and bind each to a trail mark and row version, so a proof is never read for boxes it does not hold for.
+
+mod optimum {
+    //! Defer exact optimum-bound evaluation until a view asks for it, reusing scratch buffers across evaluations so unrequested optima pay nothing.
+
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    use crate::bound::{effort, evaluation};
+    use crate::{counter, invariant, model, scale, state};
+
+    // The exact bound of the optimum the last solve ended on. It is evaluated on the first request,
+    // from the iterate the optimum ended on, which a view's borrow keeps unchanged, since the search
+    // needs it only to prune or close a node and the evaluation costs a pass over every nonzero in
+    // wide arithmetic. An overflow or a steering side it finds, and the work of any correction it
+    // ran, are counted from then on.
+    #[derive(Debug)]
+    pub(super) struct Optimum {
+        // None while no optimum stands; empty until the first request for its bound.
+        settled: Option<OnceLock<Result<super::Evaluated, invariant::Error>>>,
+        // The buffers of the last evaluation, kept for the next.
+        spare: Mutex<Option<super::Evaluated>>,
+    }
+
+    impl Optimum {
+        pub(super) fn new() -> Optimum {
+            Optimum {
+                settled: None,
+                spare: Mutex::new(None),
+            }
+        }
+
+        // No optimum stands any more: an overflow its evaluation found and its correction's work
+        // move into the counters, and its buffers wait for the next evaluation.
+        pub(super) fn forget(
+            &mut self,
+            counters: &mut counter::Counters,
+            tallied: &mut counter::Diagnostics,
+        ) {
+            let Some(settled) = self.settled.take() else {
+                return;
+            };
+
+            if let Some(Ok(evaluated)) = settled.into_inner() {
+                if let Some(reading) = evaluated.reading() {
+                    counters.read(reading);
+                    counters.corrected(evaluated.effort());
+                    tallied.read(reading);
+                }
+                *self.spare.get_mut().unwrap_or_else(PoisonError::into_inner) = Some(evaluated);
+            }
+        }
+
+        pub(super) fn settle(
+            &mut self,
+            counters: &mut counter::Counters,
+            tallied: &mut counter::Diagnostics,
+        ) {
+            self.forget(counters, tallied);
+            self.settled = Some(OnceLock::new());
+        }
+
+        pub(super) fn get(
+            &self,
+            model: &model::Model,
+            scaling: &scale::Scaling,
+            state: &state::State,
+        ) -> Result<Option<&super::Evaluated>, invariant::Error> {
+            let Some(settled) = &self.settled else {
+                return Ok(None);
+            };
+
+            let evaluated = settled.get_or_init(|| {
+                let spare = self
+                    .spare
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                let mut evaluated =
+                    spare.unwrap_or_else(|| super::Evaluated::new(model.rows(), model.columns()));
+                evaluated.evaluate(model, scaling, state)?;
+                Ok(evaluated)
+            });
+            evaluated.as_ref().map(Some).map_err(|error| *error)
+        }
+
+        // What an evaluation of the standing optimum found, and what its correction did, which
+        // `forget` has yet to count.
+        pub(super) fn uncounted(&self) -> Option<(evaluation::Reading, effort::Effort)> {
+            match self.settled.as_ref().and_then(OnceLock::get) {
+                Some(Ok(evaluated)) => evaluated
+                    .reading()
+                    .map(|reading| (reading, evaluated.effort())),
+                _ => None,
+            }
+        }
+    }
+}
+
+use std::cmp::Ordering;
+
+use crate::bound::{self, correction, effort, evaluation, listing, multiplier, vertex};
+use crate::index::Key as _;
+use crate::sparse::scattered;
+use crate::{certificate, column, counter, exact, index, invariant, model, row, scale, state};
+
+// The exact multipliers behind the engine's safe bounds and certificates. A cutoff check or a
+// candidate ray needs its evaluation at once, on scratch of its own; an optimum's waits for a
+// view to ask for it.
+#[derive(Debug)]
+pub(crate) struct Proof {
+    scratch: Evaluated,
+    // What the scratch's last bound was proved against; None once the rows it used changed.
+    current: Option<certificate::Binding>,
+    optimum: optimum::Optimum,
+    vertex: vertex::Vertex,
+    // What the bounds counted so far measured beyond the counters: the corrections tried.
+    tallied: counter::Diagnostics,
+}
+
+// Rounded multipliers with their exact evaluation, and the bound or certificate it gave.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Evaluated {
+    multipliers: multiplier::Multipliers,
+    evaluation: evaluation::Evaluation,
+    // None until the first evaluation.
+    reading: Option<evaluation::Reading>,
+}
+
+// A candidate Farkas ray to certify against a trail mark and row version.
+pub(crate) struct Ray<'a> {
+    pub(crate) rho: &'a scattered::Scattered<index::Row>,
+    pub(crate) direction: f64,
+    pub(crate) binding: certificate::Binding,
+}
+
+// A certificate proved again from its own multipliers over the boxes as they stand, on scratch
+// of its own, so nothing the solve left behind is trusted.
+pub(crate) struct Verification;
+
+impl Proof {
+    pub(crate) fn new(rows: u32, columns: u32) -> Proof {
+        Proof {
+            scratch: Evaluated::new(rows, columns),
+            current: None,
+            optimum: optimum::Optimum::new(),
+            vertex: vertex::Vertex::new(columns),
+            tallied: counter::Diagnostics::default(),
+        }
+    }
+
+    pub(crate) fn forget(&mut self, counters: &mut counter::Counters) {
+        self.optimum.forget(counters, &mut self.tallied);
+    }
+
+    // The row set changed: the last bound `current` evaluated may lean on a row now deactivated,
+    // so its multipliers are no longer handed out.
+    pub(crate) fn unbind(&mut self) {
+        self.current = None;
+    }
+
+    // The iterate as it stands is an optimum, whose bound a view may ask for.
+    pub(crate) fn settle(&mut self, counters: &mut counter::Counters) {
+        self.optimum.settle(counters, &mut self.tallied);
+    }
+
+    // Whether an optimum's vertex stands up to exact arithmetic. By width, an LP whose column
+    // scales stay within 2^STRICT_COLUMN_LIMIT is not checked, and nothing runs: its loose primal
+    // tolerance in model units is the unit box's, loosened by at most that factor. Every other
+    // LP's vertex is checked, and so is every vertex of a solve that pivoted at a lowered
+    // objective exponent, whose flips may cross boxes of any width; the pass is counted.
+    pub(crate) fn confirm(
+        &mut self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        counters: &mut counter::Counters,
+        scope: vertex::Scope,
+    ) -> Result<vertex::Fit, invariant::Error> {
+        match (scope, scaling.width()) {
+            (vertex::Scope::ByWidth, scale::Width::Narrow) => Ok(vertex::Fit::Within),
+            (vertex::Scope::Always, _)
+            | (vertex::Scope::ByWidth, scale::Width::Scaled | scale::Width::Wide) => {
+                counters.passed(model.pass());
+                self.vertex.check(model, scaling, state)
+            }
+        }
+    }
+
+    pub(crate) fn optimum(
+        &self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+    ) -> Result<Option<&Evaluated>, invariant::Error> {
+        self.optimum.get(model, scaling, state)
+    }
+
+    pub(crate) fn uncounted(&self) -> Option<(evaluation::Reading, effort::Effort)> {
+        self.optimum.uncounted()
+    }
+
+    // The bound from the current y under the true costs, for a cutoff check or an unsolved
+    // node. Its pass over every row, column and nonzero is counted, since a solve cut into
+    // chunks pays it at the end of each, and so is the work of any correction it ran.
+    pub(crate) fn current(
+        &mut self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        binding: certificate::Binding,
+        counters: &mut counter::Counters,
+    ) -> Result<Option<exact::Value>, invariant::Error> {
+        let reading = self.scratch.evaluate(model, scaling, state)?;
+        self.current = Some(binding);
+        counters.passed_bound(model.pass());
+        counters.corrected(self.scratch.effort());
+
+        counters.read(reading);
+        self.tallied.read(reading);
+        Ok(reading.value())
+    }
+
+    // The bound from the current y under the true costs, as `current` gives it, on scratch of
+    // its own, so that the multipliers and correction `current` last evaluated stay behind it:
+    // for an iterate the solve is about to leave. Its plain pass and its reading are kept out of
+    // the counters and the tallies, as the model-unit pass at an optimum is; the work of a
+    // correction it ran is counted, since the solve always evaluates it whether or not it is
+    // read later, and that work can far exceed the pass.
+    pub(crate) fn leaving(
+        &self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        counters: &mut counter::Counters,
+    ) -> Result<Option<exact::Value>, invariant::Error> {
+        let mut evaluated = Evaluated::new(model.rows(), model.columns());
+        let reading = evaluated.evaluate(model, scaling, state)?;
+        counters.corrected(evaluated.effort());
+        Ok(reading.value())
+    }
+
+    // The corrections the bounds counted so far tried, with the standing optimum's once its
+    // bound was read.
+    pub(crate) fn tallied(&self) -> counter::Diagnostics {
+        let mut tallied = self.tallied;
+        if let Some((reading, _)) = self.optimum.uncounted() {
+            tallied.read(reading);
+        }
+        tallied
+    }
+
+    // The evaluation of the last bound `current` read, while it was read against `binding`.
+    pub(crate) fn last(&self, binding: certificate::Binding) -> Option<&Evaluated> {
+        (self.current == Some(binding)).then_some(&self.scratch)
+    }
+
+    // The corrected multipliers behind the last bound `current` evaluated, while it gave one.
+    pub(crate) fn current_correction(
+        &self,
+    ) -> Option<(certificate::Binding, &correction::Correction)> {
+        self.current.zip(self.scratch.correction())
+    }
+
+    // The wide pass's multipliers behind that same bound, where its multipliers leave 384 bits or
+    // its value was floored, the list then proving the exact value above the floored bound.
+    pub(crate) fn current_widened(&self) -> Option<(certificate::Binding, &listing::Widened)> {
+        self.current.zip(self.scratch.widened())
+    }
+
+    // The multipliers of the last bound `current` evaluated, while it gave one, with what they
+    // were proved against.
+    pub(crate) fn current_multipliers(
+        &self,
+    ) -> Option<(certificate::Binding, &[(row::Id, bound::Multiplier)])> {
+        self.current.zip(self.scratch.listed())
+    }
+
+    // The bound from caller-supplied duals in model units, with scratch of its own so the
+    // engine's proofs stay intact, and the corrected multipliers behind it when it was corrected;
+    // its plain pass is not counted, the work of a correction it ran is.
+    pub(crate) fn duals(
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        duals: impl IntoIterator<Item = (row::Id, f64)>,
+        counters: &mut counter::Counters,
+    ) -> Option<(exact::Value, Option<correction::Correction>)> {
+        let objective_exponent = state.costs().exponent();
+        let mut scaled = index::Vec::new();
+        scaled.fill(model.rows(), 0.0);
+        for (row, dual) in duals {
+            let row = index::Row::from(row);
+            let exponent = scaling.exponent(row)?;
+            *scaled.get_mut(row)? = dual * scale::Scaling::power(exponent - objective_exponent);
+        }
+
+        let mut evaluated = Evaluated::new(model.rows(), model.columns());
+        let bound =
+            evaluated.evaluate_duals(model, scaling, state, scaled.values().iter().copied());
+        counters.corrected(evaluated.effort());
+        bound
+    }
+
+    // The certificate, bound to what the ray was proved against, if one sign proved it.
+    pub(crate) fn certify(
+        &mut self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        ray: Ray<'_>,
+        counters: &mut counter::Counters,
+    ) -> Result<Option<certificate::Farkas>, invariant::Error> {
+        let (margin, overflows) =
+            self.scratch
+                .certify(model, scaling, state, ray.rho, ray.direction)?;
+
+        for _ in 0..overflows {
+            counters.overflowed();
+        }
+        let farkas = margin.map(|margin| {
+            certificate::Farkas::new(self.scratch.ray().to_vec(), margin, ray.binding)
+        });
+        if farkas.is_some() {
+            counters.certified();
+        }
+        Ok(farkas)
+    }
+}
+
+impl Evaluated {
+    pub(crate) fn new(rows: u32, columns: u32) -> Evaluated {
+        Evaluated {
+            multipliers: multiplier::Multipliers::new(rows),
+            evaluation: evaluation::Evaluation::new(rows, columns),
+            reading: None,
+        }
+    }
+
+    pub(crate) fn bound(&self) -> Option<exact::Value> {
+        self.reading.and_then(evaluation::Reading::value)
+    }
+
+    pub(crate) fn reading(&self) -> Option<evaluation::Reading> {
+        self.reading
+    }
+
+    // What the last bound's correction did, held or refused; nothing for a bound or certificate
+    // that ran none.
+    pub(crate) fn effort(&self) -> effort::Effort {
+        self.evaluation.effort()
+    }
+
+    // The exact evaluation behind the last reading, its multipliers and reduced costs over 2^E.
+    pub(crate) fn evaluation(&self) -> &evaluation::Evaluation {
+        &self.evaluation
+    }
+
+    // The rounded multipliers behind an uncorrected bound; a corrected one rests on other
+    // multipliers, which `correction` hands out.
+    pub(crate) fn listed(&self) -> Option<&[(row::Id, bound::Multiplier)]> {
+        self.uncorrected().then(|| self.multipliers.listed())
+    }
+
+    // An uncorrected bound's exact reduced costs; a corrected bound's are not kept.
+    pub(crate) fn reduced(&self, var: index::Var) -> Option<exact::Value> {
+        if !self.uncorrected() {
+            return None;
+        }
+        self.evaluation.reduced(var)
+    }
+
+    pub(crate) fn correction(&self) -> Option<&correction::Correction> {
+        match self.reading {
+            Some(evaluation::Reading::Corrected(_)) => self.evaluation.correction(),
+            _ => None,
+        }
+    }
+
+    // The wide pass's multipliers behind a corrected bound whose multipliers leave 384 bits, or
+    // whose value was floored, the list then proving the exact value above the floored bound.
+    pub(crate) fn widened(&self) -> Option<&listing::Widened> {
+        match self.reading {
+            Some(evaluation::Reading::Corrected(_)) => self.evaluation.widened(),
+            _ => None,
+        }
+    }
+
+    // The bound from the current y under the true costs, whatever the working costs were: weak
+    // duality holds for any multipliers, so a perturbed or unfinished y only weakens it. No
+    // value when the exact sum leaves its range or a reduced cost picks a steering side. A
+    // deactivated row's dual is left out: its box is implied by the column boxes, so dropping it
+    // can only raise the bound.
+    pub(crate) fn evaluate(
+        &mut self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+    ) -> Result<evaluation::Reading, invariant::Error> {
+        let objective = model
+            .objective(state.costs().objective())
+            .unwrap_or_default();
+
+        self.evaluate_at(
+            model,
+            scaling,
+            (
+                state.costs().exponent(),
+                state
+                    .rows()
+                    .zeroed(state.price().y().values().iter().copied()),
+            ),
+            (state.domain().boxes(), state.rows()),
+            objective,
+        )
+    }
+
+    // `evaluate`'s steps over y already zeroed on the deactivated rows, scaled by 2^-exponent
+    // as the active objective is, and over boxes given apart from the engine's: a deferred
+    // bound's comes out bit for bit as the eager one it stands in for, its correction included,
+    // which reads nothing else.
+    pub(crate) fn evaluate_at(
+        &mut self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        (exponent, duals): (i32, impl Iterator<Item = f64> + Clone),
+        (boxes, rows): (
+            &index::Vec<index::Var, column::Bounds>,
+            &state::domain::Rows,
+        ),
+        objective: &[(index::Var, i64)],
+    ) -> Result<evaluation::Reading, invariant::Error> {
+        self.reading = None;
+        self.multipliers.round(scaling, exponent, duals)?;
+        self.multipliers.clamp(model)?;
+
+        let reading =
+            self.evaluation
+                .evaluate_bound(&self.multipliers, model, (boxes, rows), objective);
+        self.reading = Some(reading);
+        Ok(reading)
+    }
+
+    // The candidate ray direction · ρ_r proves the rows infeasible over the current boxes when
+    // Σ_i min(V_i L_i, V_i U_i) − Σ_j max(g_j l_j, g_j u_j) > 0 with g = Aᵀ V exactly, which is
+    // the bound's evaluation with a zero objective. Either sign of the ray may be the proof.
+    // A deactivated row is left out of the ray. Returns the margin, if one sign proved it, with
+    // its multipliers in `ray`, and how many evaluations overflowed.
+    fn certify(
+        &mut self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        rho: &scattered::Scattered<index::Row>,
+        direction: f64,
+    ) -> Result<(Option<exact::Value>, u64), invariant::Error> {
+        self.reading = None;
+        let ray = (0..model.rows())
+            .map(|row| direction * rho.value(index::Row::from_slot(row)).unwrap_or(0.0));
+        if !self
+            .multipliers
+            .round_ray(scaling, state.rows().zeroed(ray.clone()))?
+        {
+            return Ok((None, 0));
+        }
+
+        let mut overflows = 0;
+        for negated in [false, true] {
+            if negated {
+                // The first sign's clamp zeroed entries the other sign may use, so a model with
+                // a steering side rounds the ray again before negating it.
+                if model.steered() {
+                    self.multipliers
+                        .round_ray(scaling, state.rows().zeroed(ray.clone()))?;
+                }
+                self.multipliers.negate()?;
+            }
+            self.multipliers.clamp(model)?;
+
+            let margin =
+                self.evaluation
+                    .evaluate(&self.multipliers, model, state.domain().boxes(), &[]);
+            let margin = match margin {
+                evaluation::Reading::Value(margin) => margin,
+                evaluation::Reading::Overflow => {
+                    overflows += 1;
+                    continue;
+                }
+                // A certificate is never corrected, so these two do not arise here.
+                evaluation::Reading::Unbounded
+                | evaluation::Reading::Corrected(_)
+                | evaluation::Reading::Refused => continue,
+            };
+            if margin.sign() == Ordering::Greater {
+                return Ok((Some(margin), overflows));
+            }
+        }
+        Ok((None, overflows))
+    }
+
+    // The bound from caller-supplied duals, already in the scaled units of the active objective;
+    // what its correction did stays behind it in `effort`.
+    fn evaluate_duals(
+        &mut self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        duals: impl Iterator<Item = f64> + Clone,
+    ) -> Option<(exact::Value, Option<correction::Correction>)> {
+        self.multipliers
+            .round(
+                scaling,
+                state.costs().exponent(),
+                state.rows().zeroed(duals),
+            )
+            .ok()?;
+        self.multipliers.clamp(model).ok()?;
+        let objective = model
+            .objective(state.costs().objective())
+            .unwrap_or_default();
+
+        let value = self
+            .evaluation
+            .evaluate_bound(
+                &self.multipliers,
+                model,
+                (state.domain().boxes(), state.rows()),
+                objective,
+            )
+            .value()?;
+        Some((value, self.evaluation.correction().cloned()))
+    }
+
+    // The multipliers of the ray `certify` last proved infeasible.
+    fn ray(&self) -> &[(row::Id, bound::Multiplier)] {
+        self.multipliers.listed()
+    }
+
+    fn uncorrected(&self) -> bool {
+        matches!(self.reading, Some(evaluation::Reading::Value(_)))
+    }
+}
+
+impl Verification {
+    // Whether Σ_i min(V_i L_i, V_i U_i) − Σ_j max(g_j l_j, g_j u_j) > 0 with g = Aᵀ V exactly. A
+    // certificate that leans on a deactivated row proves nothing about the active rows, and one
+    // whose g_j ≠ 0 picks a side of its column that steers in force over these boxes proves nothing
+    // at all: that side is −∞.
+    pub(crate) fn farkas(
+        model: &model::Model,
+        state: &state::State,
+        multipliers: &[(row::Id, bound::Multiplier)],
+    ) -> Result<bool, invariant::Error> {
+        if multipliers
+            .iter()
+            .any(|&(row, _)| state.rows().deactivated(index::Row::from(row)))
+        {
+            return Ok(false);
+        }
+
+        let mut listed = multiplier::Multipliers::from_listed(model.rows(), multipliers)?;
+        listed.clamp(model)?;
+        let margin = evaluation::Evaluation::new(model.rows(), model.columns()).evaluate(
+            &listed,
+            model,
+            state.domain().boxes(),
+            &[],
+        );
+        Ok(margin
+            .value()
+            .is_some_and(|margin| margin.sign() == Ordering::Greater))
+    }
+}

@@ -1,0 +1,1110 @@
+//! Independent verification and minimal dependency-chain extraction for presolve infeasibility proofs.
+
+mod chain {
+    //! Extract the dependency chain of presolve records leading to a contradiction, because infeasibility proofs should rest only on the steps that derived them.
+
+    use std::collections::BTreeMap;
+
+    use crate::model::problem;
+    use crate::presolve::{outcome, record};
+
+    // Traces per-bound, per-integrality, and per-row dependencies across presolve records (including
+    // row rewrites and equality substitutions) and returns the subsequence needed to replay
+    // `contradiction`, in original record order.
+    pub(crate) struct Chain;
+
+    impl Chain {
+        pub(crate) fn extract(
+            problem: &problem::MipProblem,
+            records: &[record::Record],
+            contradiction: outcome::Contradiction,
+        ) -> Vec<record::Record> {
+            let mut row_cols: Vec<Vec<u32>> = problem
+                .rows()
+                .iter()
+                .map(|(_, listed)| {
+                    let mut cols: Vec<u32> = listed.terms().iter().map(|(c, _)| c.get()).collect();
+                    cols.sort_unstable();
+                    cols.dedup();
+                    cols
+                })
+                .collect();
+            let mut ever_in_col: Vec<Vec<u32>> = vec![Vec::new(); problem.columns().len()];
+            for (row_slot, cols) in (0_u32..).zip(&row_cols) {
+                for &col_slot in cols {
+                    if let Ok(idx) = usize::try_from(col_slot)
+                        && let Some(rows) = ever_in_col.get_mut(idx)
+                    {
+                        rows.push(row_slot);
+                    }
+                }
+            }
+            let mut row_live = vec![true; row_cols.len()];
+            let mut at: BTreeMap<(u32, record::Side), usize> = BTreeMap::new();
+            let mut int_at: BTreeMap<u32, usize> = BTreeMap::new();
+            let mut row_at: BTreeMap<u32, usize> = BTreeMap::new();
+            let mut deps: Vec<Vec<usize>> = vec![Vec::new(); records.len()];
+
+            for (position, listed) in records.iter().enumerate() {
+                match *listed {
+                    record::Record::Tightened {
+                        column, side, row, ..
+                    } => {
+                        if let Some(slot) = deps.get_mut(position) {
+                            *slot = reads_row(
+                                row.get(),
+                                Some(column.get()),
+                                &row_cols,
+                                &at,
+                                &int_at,
+                                &row_at,
+                            );
+                        }
+                        at.insert((column.get(), side), position);
+                    }
+                    record::Record::ProbedTightened {
+                        column,
+                        side,
+                        probe,
+                        ..
+                    } => {
+                        let graph = ComponentGraph {
+                            row_cols: &row_cols,
+                            ever_in_col: &ever_in_col,
+                            row_live: &row_live,
+                        };
+                        let state = DepState {
+                            at: &at,
+                            int_at: &int_at,
+                            row_at: &row_at,
+                        };
+                        if let Some(slot) = deps.get_mut(position) {
+                            *slot = reads_probe_component(
+                                probe.get(),
+                                Some(column.get()),
+                                &graph,
+                                &state,
+                            );
+                        }
+                        at.insert((column.get(), side), position);
+                    }
+                    record::Record::Fixed {
+                        column,
+                        fixing: record::Fixing::Probed,
+                        ..
+                    } => {
+                        let graph = ComponentGraph {
+                            row_cols: &row_cols,
+                            ever_in_col: &ever_in_col,
+                            row_live: &row_live,
+                        };
+                        let state = DepState {
+                            at: &at,
+                            int_at: &int_at,
+                            row_at: &row_at,
+                        };
+                        if let Some(slot) = deps.get_mut(position) {
+                            *slot = reads_probe_component(column.get(), None, &graph, &state);
+                        }
+                        at.insert((column.get(), record::Side::Lower), position);
+                        at.insert((column.get(), record::Side::Upper), position);
+                    }
+                    record::Record::Fixed {
+                        column,
+                        fixing: record::Fixing::Chosen,
+                        ..
+                    } => {
+                        at.insert((column.get(), record::Side::Lower), position);
+                        at.insert((column.get(), record::Side::Upper), position);
+                    }
+                    record::Record::RowRemoved { row } => {
+                        if let Some(slot) = deps.get_mut(position) {
+                            *slot = reads_row(row.get(), None, &row_cols, &at, &int_at, &row_at);
+                        }
+                        row_at.insert(row.get(), position);
+                        if let Some(flag) = row_live.get_mut(row.slot()) {
+                            *flag = false;
+                        }
+                    }
+                    record::Record::RowScaled { row, .. }
+                    | record::Record::CoefficientTightened { row, .. } => {
+                        if let Some(slot) = deps.get_mut(position) {
+                            *slot = reads_row(row.get(), None, &row_cols, &at, &int_at, &row_at);
+                        }
+                        row_at.insert(row.get(), position);
+                    }
+                    record::Record::RowMerged { row, into } => {
+                        let mut d = reads_row(row.get(), None, &row_cols, &at, &int_at, &row_at);
+                        d.extend(reads_row(
+                            into.get(),
+                            None,
+                            &row_cols,
+                            &at,
+                            &int_at,
+                            &row_at,
+                        ));
+                        if let Some(slot) = deps.get_mut(position) {
+                            *slot = d;
+                        }
+                        row_at.insert(into.get(), position);
+                        row_at.insert(row.get(), position);
+                        if let Some(flag) = row_live.get_mut(row.slot()) {
+                            *flag = false;
+                        }
+                    }
+                    record::Record::ImpliedInteger { column, row } => {
+                        if let Some(slot) = deps.get_mut(position) {
+                            *slot = reads_row(row.get(), None, &row_cols, &at, &int_at, &row_at);
+                        }
+                        int_at.insert(column.get(), position);
+                    }
+                    record::Record::Substituted { column, row } => {
+                        let mut d = reads_row(row.get(), None, &row_cols, &at, &int_at, &row_at);
+                        let touched: Vec<u32> =
+                            ever_in_col.get(column.slot()).cloned().unwrap_or_default();
+                        for &other_row in &touched {
+                            if other_row == row.get() {
+                                continue;
+                            }
+                            if let Some(&prev) = row_at.get(&other_row) {
+                                d.push(prev);
+                            }
+                        }
+                        if let Some(slot) = deps.get_mut(position) {
+                            *slot = d;
+                        }
+                        let introduced: Vec<u32> = row_cols
+                            .get(row.slot())
+                            .map(|cols| {
+                                cols.iter()
+                                    .copied()
+                                    .filter(|&c| c != column.get())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for other_row in touched {
+                            if other_row == row.get() {
+                                continue;
+                            }
+                            let Ok(other_idx) = usize::try_from(other_row) else {
+                                continue;
+                            };
+                            if !row_live.get(other_idx).copied().unwrap_or(false) {
+                                continue;
+                            }
+                            let Some(cols) = row_cols.get_mut(other_idx) else {
+                                continue;
+                            };
+                            if cols.binary_search(&column.get()).is_err() {
+                                continue;
+                            }
+                            cols.retain(|&c| c != column.get());
+                            cols.extend_from_slice(&introduced);
+                            cols.sort_unstable();
+                            cols.dedup();
+                            for &c in &introduced {
+                                if let Ok(c_idx) = usize::try_from(c)
+                                    && let Some(list) = ever_in_col.get_mut(c_idx)
+                                    && !list.contains(&other_row)
+                                {
+                                    list.push(other_row);
+                                }
+                            }
+                            row_at.insert(other_row, position);
+                        }
+                        row_at.insert(row.get(), position);
+                        if let Some(flag) = row_live.get_mut(row.slot()) {
+                            *flag = false;
+                        }
+                    }
+                    record::Record::Fixed { .. }
+                    | record::Record::Merged { .. }
+                    | record::Record::Joined { .. } => {}
+                }
+            }
+
+            let mut open = match contradiction {
+                outcome::Contradiction::Row(row)
+                | outcome::Contradiction::RowDivisor { row, .. } => {
+                    reads_row(row.get(), None, &row_cols, &at, &int_at, &row_at)
+                }
+                outcome::Contradiction::Column { column, row } => {
+                    let mut reached = reads_row(
+                        row.get(),
+                        Some(column.get()),
+                        &row_cols,
+                        &at,
+                        &int_at,
+                        &row_at,
+                    );
+                    if let Some(&p) = int_at.get(&column.get()) {
+                        reached.push(p);
+                    }
+                    for side in [record::Side::Lower, record::Side::Upper] {
+                        if let Some(&p) = at.get(&(column.get(), side)) {
+                            reached.push(p);
+                        }
+                    }
+                    reached
+                }
+                outcome::Contradiction::ParallelRows { first, second } => {
+                    let mut reached =
+                        reads_row(first.get(), None, &row_cols, &at, &int_at, &row_at);
+                    reached.extend(reads_row(
+                        second.get(),
+                        None,
+                        &row_cols,
+                        &at,
+                        &int_at,
+                        &row_at,
+                    ));
+                    reached
+                }
+            };
+            let mut needed = vec![false; records.len()];
+            while let Some(position) = open.pop() {
+                let Some(mark) = needed.get_mut(position) else {
+                    continue;
+                };
+                if *mark {
+                    continue;
+                }
+                *mark = true;
+                if let Some(step_deps) = deps.get(position) {
+                    open.extend(step_deps.iter().copied());
+                }
+            }
+
+            records
+                .iter()
+                .zip(needed)
+                .filter(|(_, mark)| *mark)
+                .map(|(listed, _)| *listed)
+                .collect()
+        }
+    }
+
+    fn reads_row(
+        row_slot: u32,
+        skip_box: Option<u32>,
+        row_cols: &[Vec<u32>],
+        at: &BTreeMap<(u32, record::Side), usize>,
+        int_at: &BTreeMap<u32, usize>,
+        row_at: &BTreeMap<u32, usize>,
+    ) -> Vec<usize> {
+        let mut out = Vec::new();
+        if let Some(&prev) = row_at.get(&row_slot) {
+            out.push(prev);
+        }
+        if let Ok(idx) = usize::try_from(row_slot)
+            && let Some(cols) = row_cols.get(idx)
+        {
+            for &col in cols {
+                if let Some(&p) = int_at.get(&col) {
+                    out.push(p);
+                }
+                if Some(col) != skip_box {
+                    for side in [record::Side::Lower, record::Side::Upper] {
+                        if let Some(&p) = at.get(&(col, side)) {
+                            out.push(p);
+                        }
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    struct ComponentGraph<'a> {
+        row_cols: &'a [Vec<u32>],
+        ever_in_col: &'a [Vec<u32>],
+        row_live: &'a [bool],
+    }
+
+    struct DepState<'a> {
+        at: &'a BTreeMap<(u32, record::Side), usize>,
+        int_at: &'a BTreeMap<u32, usize>,
+        row_at: &'a BTreeMap<u32, usize>,
+    }
+
+    // Collect all bound, integrality, and live-row rewrite dependencies in the connected component
+    // reachable from `probe_col` over currently live rows (plus `target_col` when specified).
+    fn reads_probe_component(
+        probe_col: u32,
+        target_col: Option<u32>,
+        graph: &ComponentGraph<'_>,
+        state: &DepState<'_>,
+    ) -> Vec<usize> {
+        let mut visited_cols = vec![false; graph.ever_in_col.len()];
+        let mut visited_rows = vec![false; graph.row_cols.len()];
+        let mut queue = Vec::new();
+        let mut out = Vec::new();
+        let enqueue_col = |col: u32, visited: &mut [bool], q: &mut Vec<u32>| {
+            if let Ok(idx) = usize::try_from(col)
+                && let Some(flag) = visited.get_mut(idx)
+                && !*flag
+            {
+                *flag = true;
+                q.push(col);
+            }
+        };
+        enqueue_col(probe_col, &mut visited_cols, &mut queue);
+        if let Some(target) = target_col {
+            enqueue_col(target, &mut visited_cols, &mut queue);
+        }
+
+        while let Some(col) = queue.pop() {
+            if let Some(&p) = state.int_at.get(&col) {
+                out.push(p);
+            }
+            for side in [record::Side::Lower, record::Side::Upper] {
+                if let Some(&p) = state.at.get(&(col, side)) {
+                    out.push(p);
+                }
+            }
+            let Ok(col_idx) = usize::try_from(col) else {
+                continue;
+            };
+            let Some(rows) = graph.ever_in_col.get(col_idx) else {
+                continue;
+            };
+            for &row_slot in rows {
+                let Ok(row_idx) = usize::try_from(row_slot) else {
+                    continue;
+                };
+                if !graph.row_live.get(row_idx).copied().unwrap_or(false) {
+                    continue;
+                }
+                let Some(row_flag) = visited_rows.get_mut(row_idx) else {
+                    continue;
+                };
+                if *row_flag {
+                    continue;
+                }
+                *row_flag = true;
+                if let Some(&p) = state.row_at.get(&row_slot) {
+                    out.push(p);
+                }
+                if let Some(cols) = graph.row_cols.get(row_idx) {
+                    for &other_col in cols {
+                        enqueue_col(other_col, &mut visited_cols, &mut queue);
+                    }
+                }
+            }
+        }
+
+        out
+    }
+}
+mod probe {
+    //! Verify probed bound tightenings and probed binary fixings against a lazily cached replay incidence matrix, because proof replay must remain independent of presolve state without rebuilding column incidence on every probe record.
+
+    use std::ops::ControlFlow;
+
+    use milp_simplex::column as engine_column;
+
+    use crate::model::column;
+    use crate::presolve::record;
+    use crate::presolve::working::probe as working_probe;
+    use crate::presolve::working::row::{self as working_row, liveness, open};
+
+    #[derive(Clone, Debug)]
+    pub(super) struct ReplayRow {
+        pub(super) terms: Vec<(u32, i64)>,
+        pub(super) lower: Option<i128>,
+        pub(super) upper: Option<i128>,
+        pub(super) liveness: liveness::Liveness,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct ProbedTightening {
+        pub(super) column: column::Id,
+        pub(super) side: record::Side,
+        pub(super) value: i64,
+        pub(super) probe: column::Id,
+    }
+
+    // Lazily built column-to-row incidence cache for replay probe verification; invalidated on any
+    // record that removes or rewrites a live row.
+    pub(super) struct IncidenceCache {
+        by_column: Option<Vec<Vec<u32>>>,
+    }
+
+    impl IncidenceCache {
+        pub(super) fn new() -> IncidenceCache {
+            IncidenceCache { by_column: None }
+        }
+
+        pub(super) fn invalidate(&mut self) {
+            self.by_column = None;
+        }
+
+        fn matrix<'a>(&'a mut self, rows: &'a [ReplayRow], num_columns: usize) -> ReplayMatrix<'a> {
+            let by_column = self.by_column.get_or_insert_with(|| {
+                let mut buckets = vec![Vec::new(); num_columns];
+                for (row_slot, listed) in (0_u32..).zip(rows) {
+                    if listed.liveness != liveness::Liveness::Live {
+                        continue;
+                    }
+                    for &(col_slot, coeff) in &listed.terms {
+                        if coeff == 0 {
+                            continue;
+                        }
+                        if let Ok(idx) = usize::try_from(col_slot)
+                            && let Some(bucket) = buckets.get_mut(idx)
+                            && bucket.last().copied() != Some(row_slot)
+                        {
+                            bucket.push(row_slot);
+                        }
+                    }
+                }
+
+                buckets
+            });
+
+            ReplayMatrix { rows, by_column }
+        }
+    }
+
+    // Verify a `Record::ProbedTightened` step independently by propagating both `probe = 0` and
+    // `probe = 1` under `Limits::Replay`, then applying the narrowed finite bound on success.
+    pub(super) fn verify_probed_tightened(
+        rows: &[ReplayRow],
+        incidence: &mut IncidenceCache,
+        boxes: &mut [engine_column::Bounds],
+        opens: &mut [open::Open],
+        kinds: &[column::Integrality],
+        tightening: ProbedTightening,
+    ) -> bool {
+        let ProbedTightening {
+            column,
+            side,
+            value,
+            probe,
+        } = tightening;
+        if column == probe || value.unsigned_abs() > engine_column::Bounds::LIMIT.unsigned_abs() {
+            return false;
+        }
+        let col_view = working_row::ColumnView {
+            boxes,
+            opens,
+            kinds,
+        };
+        if !working_probe::ProbeMath::is_binary(col_view, probe.slot()) {
+            return false;
+        }
+        let Some(&current) = boxes.get(column.slot()) else {
+            return false;
+        };
+        let free = open::Open::at(opens, column.slot());
+        let strictly_narrows = match side {
+            record::Side::Lower => free.lower || value > current.lower(),
+            record::Side::Upper => free.upper || value < current.upper(),
+        };
+        if !strictly_narrows {
+            return false;
+        }
+        let Ok(narrowed) = (match side {
+            record::Side::Upper => engine_column::Bounds::new(current.lower(), value),
+            record::Side::Lower => engine_column::Bounds::new(value, current.upper()),
+        }) else {
+            return false;
+        };
+        let matrix = incidence.matrix(rows, boxes.len());
+        let branch_0 = working_probe::ProbeMath::propagate(
+            &matrix,
+            col_view,
+            probe.get(),
+            0,
+            working_probe::Limits::Replay,
+        );
+        if !working_probe::ProbeMath::branch_implies(&branch_0, col_view, column.get(), side, value)
+        {
+            return false;
+        }
+        let branch_1 = working_probe::ProbeMath::propagate(
+            &matrix,
+            col_view,
+            probe.get(),
+            1,
+            working_probe::Limits::Replay,
+        );
+        if !working_probe::ProbeMath::branch_implies(&branch_1, col_view, column.get(), side, value)
+        {
+            return false;
+        }
+        if let Some(slot) = boxes.get_mut(column.slot()) {
+            *slot = narrowed;
+        }
+        if let Some(flags) = opens.get_mut(column.slot()) {
+            match side {
+                record::Side::Upper => flags.upper = false,
+                record::Side::Lower => flags.lower = false,
+            }
+        }
+
+        true
+    }
+
+    // Verify a `Record::Fixed { fixing: Fixing::Probed, .. }` step independently by refuting the
+    // opposite binary branch under `Limits::Replay`, then fixing the column on success.
+    pub(super) fn verify_probed_fix(
+        rows: &[ReplayRow],
+        incidence: &mut IncidenceCache,
+        boxes: &mut [engine_column::Bounds],
+        opens: &[open::Open],
+        kinds: &[column::Integrality],
+        column: column::Id,
+        value: i64,
+    ) -> bool {
+        if value != 0 && value != 1 {
+            return false;
+        }
+        let col_view = working_row::ColumnView {
+            boxes,
+            opens,
+            kinds,
+        };
+        if !working_probe::ProbeMath::is_binary(col_view, column.slot()) {
+            return false;
+        }
+        let Ok(fixed) = engine_column::Bounds::new(value, value) else {
+            return false;
+        };
+        let matrix = incidence.matrix(rows, boxes.len());
+        let refuted = 1 - value;
+        let outcome = working_probe::ProbeMath::propagate(
+            &matrix,
+            col_view,
+            column.get(),
+            refuted,
+            working_probe::Limits::Replay,
+        );
+        if !matches!(outcome, working_probe::BranchOutcome::Infeasible { .. }) {
+            return false;
+        }
+        if let Some(slot) = boxes.get_mut(column.slot()) {
+            *slot = fixed;
+        }
+
+        true
+    }
+
+    struct ReplayMatrix<'a> {
+        rows: &'a [ReplayRow],
+        by_column: &'a [Vec<u32>],
+    }
+
+    impl working_probe::ProbeMatrix for ReplayMatrix<'_> {
+        fn row(&self, slot: u32) -> Option<working_probe::RowRef<'_>> {
+            let listed = self
+                .rows
+                .get(usize::try_from(slot).ok()?)
+                .filter(|listed| listed.liveness == liveness::Liveness::Live)?;
+
+            Some(working_probe::RowRef {
+                terms: &listed.terms,
+                lower: listed.lower,
+                upper: listed.upper,
+            })
+        }
+
+        fn for_each_incident_row(
+            &self,
+            col_slot: u32,
+            mut visit: impl FnMut(u32) -> ControlFlow<()>,
+        ) {
+            if let Ok(idx) = usize::try_from(col_slot)
+                && let Some(entries) = self.by_column.get(idx)
+            {
+                for &row_slot in entries {
+                    if visit(row_slot).is_break() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+use milp_simplex::column as engine_column;
+
+use crate::model::{column, problem, row};
+use crate::presolve::working::row::{self as working_row, liveness, open, span};
+use crate::presolve::working::{canonical, strengthen, substitute};
+use crate::presolve::{implied, outcome, record, working};
+
+/// Independent verifier for presolve infeasibility proofs.
+///
+/// Replays reduction records directly from the original problem's rows, bounds, and integrality
+/// without relying on presolve's internal working state, and extracts minimal dependency chains
+/// sufficient to justify a terminal [`outcome::Contradiction`].
+pub struct Replay;
+
+impl Replay {
+    /// Returns `true` when every record in `records` is validly implied from `problem` in order
+    /// and `contradiction` holds over the resulting state.
+    pub fn check(
+        problem: &problem::MipProblem,
+        records: &[record::Record],
+        contradiction: outcome::Contradiction,
+    ) -> bool {
+        let mut boxes: Vec<engine_column::Bounds> = problem
+            .columns()
+            .iter()
+            .map(|(_, listed)| listed.bounds())
+            .collect();
+        let mut opens: Vec<open::Open> = problem
+            .columns()
+            .iter()
+            .map(|(_, listed)| open::Open::of(listed))
+            .collect();
+        let mut kinds: Vec<column::Integrality> = problem
+            .columns()
+            .iter()
+            .map(|(_, listed)| listed.integrality())
+            .collect();
+        let mut rows: Vec<probe::ReplayRow> = problem
+            .rows()
+            .iter()
+            .map(|(_, listed)| {
+                let (lower, upper) = working::Working::sides(listed.range());
+                probe::ReplayRow {
+                    terms: listed
+                        .terms()
+                        .iter()
+                        .map(|(column, a)| (column.get(), *a))
+                        .collect(),
+                    lower,
+                    upper,
+                    liveness: liveness::Liveness::Live,
+                }
+            })
+            .collect();
+        let mut incidence = probe::IncidenceCache::new();
+        for listed in records {
+            if !Replay::step(
+                &mut rows,
+                &mut incidence,
+                (&mut boxes, &mut opens),
+                &mut kinds,
+                *listed,
+            ) {
+                return false;
+            }
+        }
+
+        match contradiction {
+            outcome::Contradiction::Row(row) => Replay::span(&rows, (&boxes, &opens), row)
+                .is_some_and(|(span, lower, upper)| span.misses(lower, upper)),
+            outcome::Contradiction::Column { column, row } => Replay::implied(
+                &rows,
+                (&boxes, &opens),
+                &kinds,
+                column,
+                row,
+            )
+            .is_some_and(|derived| {
+                derived.into_iter().flatten().any(|(side, value)| {
+                    let (Some(listed), free) = (
+                        boxes.get(column.slot()),
+                        open::Open::at(&opens, column.slot()),
+                    ) else {
+                        return false;
+                    };
+                    match side {
+                        record::Side::Upper => !free.lower && value < i128::from(listed.lower()),
+                        record::Side::Lower => !free.upper && value > i128::from(listed.upper()),
+                    }
+                })
+            }),
+            outcome::Contradiction::RowDivisor { row, divisor } => rows
+                .get(row.slot())
+                .filter(|listed| listed.liveness == liveness::Liveness::Live)
+                .is_some_and(|listed| {
+                    matches!(
+                        strengthen::RowMath::apply_scale(
+                            &listed.terms,
+                            listed.lower,
+                            listed.upper,
+                            &boxes,
+                            &opens,
+                            &kinds,
+                            divisor,
+                        ),
+                        strengthen::ScaleResult::Infeasible
+                    )
+                }),
+            outcome::Contradiction::ParallelRows { first, second } => {
+                if first == second {
+                    return false;
+                }
+                let (Some(a), Some(b)) = (
+                    rows.get(first.slot())
+                        .filter(|listed| listed.liveness == liveness::Liveness::Live),
+                    rows.get(second.slot())
+                        .filter(|listed| listed.liveness == liveness::Liveness::Live),
+                ) else {
+                    return false;
+                };
+
+                canonical::Canonical::parallel_conflict(
+                    (&a.terms, a.lower, a.upper),
+                    (&b.terms, b.lower, b.upper),
+                    &boxes,
+                    &opens,
+                    &kinds,
+                )
+            }
+        }
+    }
+
+    /// Extracts the minimal ordered subsequence of `records` that `contradiction` depends on.
+    pub fn chain(
+        problem: &problem::MipProblem,
+        records: &[record::Record],
+        contradiction: outcome::Contradiction,
+    ) -> Vec<record::Record> {
+        chain::Chain::extract(problem, records, contradiction)
+    }
+
+    // One record checked against the boxes and rows, then applied to them.
+    fn step(
+        rows: &mut [probe::ReplayRow],
+        incidence: &mut probe::IncidenceCache,
+        (boxes, opens): (&mut [engine_column::Bounds], &mut [open::Open]),
+        kinds: &mut [column::Integrality],
+        listed: record::Record,
+    ) -> bool {
+        match listed {
+            record::Record::Tightened {
+                column,
+                side,
+                value,
+                row,
+            } => {
+                let implied = Replay::implied(rows, (boxes, opens), kinds, column, row)
+                    .is_some_and(|derived| {
+                        derived.into_iter().flatten().any(|(by, bound)| {
+                            by == side
+                                && match side {
+                                    record::Side::Upper => bound <= i128::from(value),
+                                    record::Side::Lower => bound >= i128::from(value),
+                                }
+                        })
+                    });
+                let Some(current) = boxes.get_mut(column.slot()) else {
+                    return false;
+                };
+                let narrowed = match side {
+                    record::Side::Upper => engine_column::Bounds::new(current.lower(), value),
+                    record::Side::Lower => engine_column::Bounds::new(value, current.upper()),
+                };
+                match (implied, narrowed) {
+                    (true, Ok(narrowed)) => {
+                        *current = narrowed;
+                        if let Some(flags) = opens.get_mut(column.slot()) {
+                            match side {
+                                record::Side::Upper => flags.upper = false,
+                                record::Side::Lower => flags.lower = false,
+                            }
+                        }
+                        true
+                    }
+                    (_, _) => false,
+                }
+            }
+            record::Record::ProbedTightened {
+                column,
+                side,
+                value,
+                probe,
+            } => probe::verify_probed_tightened(
+                rows,
+                incidence,
+                boxes,
+                opens,
+                kinds,
+                probe::ProbedTightening {
+                    column,
+                    side,
+                    value,
+                    probe,
+                },
+            ),
+            record::Record::RowRemoved { row } => {
+                let within = Replay::span(rows, (boxes, opens), row)
+                    .is_some_and(|(span, lower, upper)| span.within(lower, upper));
+                if within && let Some(target) = rows.get_mut(row.slot()) {
+                    target.liveness = liveness::Liveness::Removed;
+                    incidence.invalidate();
+                }
+                within
+            }
+            record::Record::RowScaled { row, divisor } => {
+                let Some(target) = rows
+                    .get_mut(row.slot())
+                    .filter(|listed| listed.liveness == liveness::Liveness::Live)
+                else {
+                    return false;
+                };
+                match strengthen::RowMath::apply_scale(
+                    &target.terms,
+                    target.lower,
+                    target.upper,
+                    boxes,
+                    opens,
+                    kinds,
+                    divisor,
+                ) {
+                    strengthen::ScaleResult::Scaled {
+                        terms,
+                        lower,
+                        upper,
+                    } => {
+                        target.terms = terms;
+                        target.lower = lower;
+                        target.upper = upper;
+                        incidence.invalidate();
+                        true
+                    }
+                    strengthen::ScaleResult::Infeasible | strengthen::ScaleResult::Invalid => false,
+                }
+            }
+            record::Record::CoefficientTightened { row, column, delta } => {
+                let Some(target) = rows
+                    .get_mut(row.slot())
+                    .filter(|listed| listed.liveness == liveness::Liveness::Live)
+                else {
+                    return false;
+                };
+                let Some(tightened) = strengthen::RowMath::apply_coefficient_tighten(
+                    &target.terms,
+                    target.lower,
+                    target.upper,
+                    working_row::ColumnView {
+                        boxes,
+                        opens,
+                        kinds,
+                    },
+                    column.get(),
+                    delta,
+                ) else {
+                    return false;
+                };
+                if let Some(entry) = target.terms.get_mut(tightened.pos) {
+                    entry.1 = tightened.coeff;
+                }
+                target.lower = tightened.lower;
+                target.upper = tightened.upper;
+                incidence.invalidate();
+                true
+            }
+            record::Record::RowMerged { row, into } => {
+                if row == into {
+                    return false;
+                }
+                let (Some(target), Some(other)) = (
+                    rows.get(into.slot())
+                        .filter(|listed| listed.liveness == liveness::Liveness::Live),
+                    rows.get(row.slot())
+                        .filter(|listed| listed.liveness == liveness::Liveness::Live),
+                ) else {
+                    return false;
+                };
+                let merged = canonical::Canonical::merge_rows(
+                    (&target.terms, target.lower, target.upper),
+                    (&other.terms, other.lower, other.upper),
+                    boxes,
+                    opens,
+                    kinds,
+                );
+                let canonical::MergeResult::Merged {
+                    terms,
+                    lower,
+                    upper,
+                } = merged
+                else {
+                    return false;
+                };
+                if let Some(target) = rows.get_mut(into.slot()) {
+                    target.terms = terms;
+                    target.lower = lower;
+                    target.upper = upper;
+                }
+                if let Some(other) = rows.get_mut(row.slot()) {
+                    other.liveness = liveness::Liveness::Removed;
+                }
+                incidence.invalidate();
+                true
+            }
+            record::Record::ImpliedInteger { column, row } => {
+                if kinds.get(column.slot()) != Some(&column::Integrality::Continuous) {
+                    return false;
+                }
+                let Some(listed) = rows
+                    .get(row.slot())
+                    .filter(|listed| listed.liveness == liveness::Liveness::Live)
+                else {
+                    return false;
+                };
+                if !substitute::SubMath::verify_implied_integer(
+                    &listed.terms,
+                    listed.lower,
+                    listed.upper,
+                    boxes,
+                    opens,
+                    kinds,
+                    column.get(),
+                ) {
+                    return false;
+                }
+                if let Some(kind) = kinds.get_mut(column.slot()) {
+                    *kind = column::Integrality::Integer;
+                }
+                true
+            }
+            record::Record::Substituted { column, row } => {
+                let Some(defining) = rows
+                    .get(row.slot())
+                    .filter(|listed| listed.liveness == liveness::Liveness::Live)
+                else {
+                    return false;
+                };
+                let Some(formula) = substitute::SubMath::extract_unit_formula(
+                    &defining.terms,
+                    defining.lower,
+                    defining.upper,
+                    working_row::ColumnView {
+                        boxes,
+                        opens,
+                        kinds,
+                    },
+                    column.get(),
+                    substitute::Limits::Replay,
+                ) else {
+                    return false;
+                };
+                let mut updates: Vec<(usize, substitute::RewrittenRow)> = Vec::new();
+                for (slot, other) in rows.iter().enumerate() {
+                    if slot == row.slot() || other.liveness != liveness::Liveness::Live {
+                        continue;
+                    }
+                    if !other.terms.iter().any(|&(col, _)| col == column.get()) {
+                        continue;
+                    }
+                    let Some(rewritten) = substitute::SubMath::substitute_into_row(
+                        &other.terms,
+                        other.lower,
+                        other.upper,
+                        boxes,
+                        opens,
+                        &formula,
+                        substitute::Limits::Replay,
+                    ) else {
+                        return false;
+                    };
+                    updates.push((slot, rewritten));
+                }
+                for (slot, rewritten) in updates {
+                    if let Some(other) = rows.get_mut(slot) {
+                        other.terms = rewritten.terms;
+                        other.lower = rewritten.lower;
+                        other.upper = rewritten.upper;
+                    }
+                }
+                if let Some(defining) = rows.get_mut(row.slot()) {
+                    defining.liveness = liveness::Liveness::Removed;
+                }
+                incidence.invalidate();
+                true
+            }
+            record::Record::Fixed {
+                column,
+                value,
+                fixing: record::Fixing::Chosen,
+            } => match (
+                boxes.get_mut(column.slot()),
+                engine_column::Bounds::new(value, value),
+            ) {
+                (Some(current), Ok(fixed))
+                    if !open::Open::at(opens, column.slot()).any()
+                        && current.lower() <= value
+                        && value <= current.upper() =>
+                {
+                    *current = fixed;
+                    true
+                }
+                (_, _) => false,
+            },
+            record::Record::Fixed {
+                column,
+                value,
+                fixing: record::Fixing::Probed,
+            } => probe::verify_probed_fix(rows, incidence, boxes, opens, kinds, column, value),
+            record::Record::Fixed {
+                column,
+                value,
+                fixing: record::Fixing::Forced,
+            } => {
+                !open::Open::at(opens, column.slot()).any()
+                    && boxes
+                        .get(column.slot())
+                        .is_some_and(|current| current.lower() == value && current.upper() == value)
+            }
+            // Neither follows from the rows and boxes, so no proof may rest on one: the column
+            // passes run after the last point a contradiction can be found.
+            record::Record::Fixed {
+                fixing: record::Fixing::Dominated | record::Fixing::Dual,
+                ..
+            }
+            | record::Record::Merged { .. }
+            | record::Record::Joined { .. } => false,
+        }
+    }
+
+    fn span(
+        rows: &[probe::ReplayRow],
+        (boxes, opens): (&[engine_column::Bounds], &[open::Open]),
+        row: row::Id,
+    ) -> Option<(span::Span, Option<i128>, Option<i128>)> {
+        let listed = rows
+            .get(row.slot())
+            .filter(|listed| listed.liveness == liveness::Liveness::Live)?;
+
+        Some((
+            span::Span::over(&listed.terms, boxes, opens)?,
+            listed.lower,
+            listed.upper,
+        ))
+    }
+
+    fn implied(
+        rows: &[probe::ReplayRow],
+        (boxes, opens): (&[engine_column::Bounds], &[open::Open]),
+        kinds: &[column::Integrality],
+        column: column::Id,
+        row: row::Id,
+    ) -> Option<[Option<(record::Side, i128)>; 2]> {
+        let (span, lower, upper) = Replay::span(rows, (boxes, opens), row)?;
+        let listed = rows
+            .get(row.slot())
+            .filter(|listed| listed.liveness == liveness::Liveness::Live)?;
+        let (_, a) = listed
+            .terms
+            .iter()
+            .find(|(slot, _)| *slot == column.get())?;
+
+        Some(implied::Implied::of(
+            &span,
+            (lower, upper),
+            *a,
+            (
+                *boxes.get(column.slot())?,
+                open::Open::at(opens, column.slot()),
+            ),
+            *kinds.get(column.slot())?,
+        ))
+    }
+}

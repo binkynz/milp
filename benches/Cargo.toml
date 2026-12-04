@@ -1,0 +1,39 @@
+[package]
+name = "milp-benches"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+description = "Criterion microbenchmarks for milp exact arithmetic, simplex kernels, and cutting-plane separation"
+
+[lints]
+workspace = true
+
+[dependencies]
+criterion.workspace = true
+milp-core.workspace = true
+milp-exact = { workspace = true, features = ["bigint"] }
+milp-format.workspace = true
+milp-simplex.workspace = true
+milp-testkit.workspace = true
+num-bigint.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+
+[[bench]]
+name = "exact_math"
+path = "exact_math.rs"
+harness = false
+
+[[bench]]
+name = "simplex_kernels"
+path = "simplex_kernels.rs"
+harness = false
+
+[[bench]]
+name = "cut_separation"
+path = "cut_separation.rs"
+harness = false

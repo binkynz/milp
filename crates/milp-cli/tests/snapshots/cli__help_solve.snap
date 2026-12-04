@@ -1,0 +1,43 @@
+---
+source: crates/milp-cli/tests/cli.rs
+expression: "String::from_utf8(solve.stdout).unwrap()"
+---
+Solve an `.mps` or `.mps.gz` LP/MILP file
+
+Usage: milp solve [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>
+          Path to an `.mps` or `.mps.gz` problem file
+
+Options:
+      --mode <MODE>
+          Dispatch mode (`auto`, `lp`, or `milp`)
+
+          Possible values:
+          - auto: Automatically solve as LP when no integer variables exist, otherwise as MILP
+          - lp:   Relax integrality and solve as a pure linear program via `milp-simplex`
+          - milp: Solve as a mixed-integer linear program via calibrated branch-and-cut search
+          
+          [default: auto]
+
+      --budget <BUDGET>
+          Calibrated deterministic work budget multiplier (each unit = 441,706 work ticks; default: unlimited)
+
+      --time-limit <TIME_LIMIT>
+          Optional wall-clock safety net in seconds
+
+      --settings <SETTINGS>
+          Optional path to a JSON settings file overriding solver configuration
+
+      --solution <SOLUTION>
+          Write the exact primal solution to `<path>` (`.sol` or `.json`)
+
+      --vipr <VIPR>
+          Record and write an exact VIPR 1.0 proof certificate to `<path>`
+
+      --json
+          Emit structured JSON output instead of human-readable text
+
+  -h, --help
+          Print help (see a summary with '-h')

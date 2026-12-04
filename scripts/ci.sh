@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Local mirror of .github/workflows/ci.yml.
+# Usage:
+#   ./scripts/ci.sh              # full local CI (hygiene, fmt, clippy, docs, nextest, boundaries, deny)
+#   ./scripts/ci.sh --docs-only  # hygiene + rustdoc + per-feature doctests only
+#   ./scripts/ci.sh --with-nix   # also run `nix flake check` at the end
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+DOCS_ONLY=0
+WITH_NIX=0
+for arg in "$@"; do
+  case "$arg" in
+    --docs-only) DOCS_ONLY=1 ;;
+    --with-nix) WITH_NIX=1 ;;
+    *)
+      echo "usage: $0 [--docs-only] [--with-nix]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+step() {
+  printf '\n==> %s\n' "$1"
+}
+
+step "Repository hygiene"
+if [ -d docs ]; then
+  echo "error: docs/ directory is forbidden; document modules with //! rustdoc" >&2
+  exit 1
+fi
+if git ls-files | grep -Eq '\.(mps|mps\.gz)$'; then
+  echo "error: tracked .mps/.mps.gz fixtures are forbidden in git" >&2
+  exit 1
+fi
+diff -u README.md crates/milp/README.md
+
+run_docs() {
+  step "Rustdoc (all features)"
+  RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+
+  step "Rustdoc (private items)"
+  RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --document-private-items
+
+  step "Rustdoc and doctests per crate and feature"
+  cargo metadata --no-deps --format-version 1 \
+    | jq -r '.packages[] | select(any(.targets[]; .kind | index("lib") or index("proc-macro"))) | [.name] + (.features | keys - ["default"]) | join(" ")' \
+    | while read -r crate features; do
+        for feature in "" $features; do
+          echo "  -> $crate ${feature:-(no features)}"
+          RUSTDOCFLAGS="-D warnings" cargo doc -p "$crate" --no-deps --no-default-features ${feature:+--features "$feature"} </dev/null
+          cargo test -p "$crate" --doc --no-default-features ${feature:+--features "$feature"} </dev/null
+        done
+      done
+}
+
+if [ "$DOCS_ONLY" -eq 1 ]; then
+  run_docs
+  echo "ci.sh (--docs-only): PASS"
+  exit 0
+fi
+
+step "Formatting"
+cargo fmt --all --check
+
+step "Clippy"
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+run_docs
+
+step "Tests (profile.ci, workspace all-features)"
+if command -v cargo-nextest >/dev/null 2>&1; then
+  cargo nextest run --profile ci --cargo-profile ci --workspace --all-features
+  step "Tests (profile.ci, published crate defaults)"
+  cargo nextest run --profile ci --cargo-profile ci \
+    -p milp-exact -p milp-simplex -p milp-format -p milp-core -p milp-search -p milp
+else
+  echo "warning: cargo-nextest not installed; falling back to cargo test" >&2
+  cargo test --profile ci --workspace --all-features
+  step "Tests (profile.ci, published crate defaults)"
+  cargo test --profile ci \
+    -p milp-exact -p milp-simplex -p milp-format -p milp-core -p milp-search -p milp
+fi
+
+step "Crate boundary assertions"
+test "$(cargo tree -p milp-exact -e normal --locked | wc -l)" -eq 1
+! cargo tree -p milp-simplex -e normal --locked | grep -Eq '\b(num-bigint|milp-format|milp-core|milp-search|milp-testkit)\b'
+! cargo tree -p milp-format -e normal --locked | grep -Eq '\b(milp-simplex|milp-core|milp-search|milp-testkit)\b'
+! cargo tree -p milp-core -e normal --locked | grep -Eq '\b(milp-format|milp-search|milp-testkit)\b'
+! cargo tree -p milp-search -e normal --locked | grep -Eq '\b(milp-format|milp-testkit|serde)\b'
+! cargo tree -p milp -e normal --locked | grep -Eq '\b(milp-format|flate2|serde|clap|milp-testkit)\b'
+
+if [ -f crates/milp-testkit/tests/fuzz_corpus.rs ]; then
+  step "Fuzz corpus replay"
+  if command -v cargo-nextest >/dev/null 2>&1; then
+    cargo nextest run --profile ci --cargo-profile ci -p milp-testkit --test fuzz_corpus
+  else
+    cargo test --profile ci -p milp-testkit --test fuzz_corpus
+  fi
+fi
+
+step "Runnable examples"
+for ex in lp milp lexicographic lazy certified mps; do
+  cargo run --profile ci -p milp --all-features --example "$ex" >/dev/null
+done
+for ex in quickstart branching certificate levels; do
+  cargo run --profile ci -p milp-simplex --example "$ex" >/dev/null
+done
+cargo run --profile ci -p milp-format --example round_trip >/dev/null
+
+step "cargo-deny"
+if command -v cargo-deny >/dev/null 2>&1; then
+  cargo deny check
+else
+  echo "skipping cargo-deny (not installed in PATH; available via 'nix develop')"
+fi
+
+if [ "$WITH_NIX" -eq 1 ]; then
+  step "Nix flake check"
+  nix flake check
+fi
+
+echo ""
+echo "ci.sh: PASS"

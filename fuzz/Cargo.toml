@@ -1,0 +1,52 @@
+[package]
+name = "milp-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/binkynz/milp"
+description = "Structure-aware libFuzzer targets for milp"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+milp-testkit = { path = "../crates/milp-testkit" }
+
+[[bin]]
+name = "mps_parse"
+path = "fuzz_targets/mps_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lp_exact"
+path = "fuzz_targets/lp_exact.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "milp_exact"
+path = "fuzz_targets/milp_exact.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cut_validity"
+path = "fuzz_targets/cut_validity.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vipr_verify"
+path = "fuzz_targets/vipr_verify.rs"
+test = false
+doc = false
+bench = false

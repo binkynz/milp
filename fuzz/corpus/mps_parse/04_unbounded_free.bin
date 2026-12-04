@@ -1,0 +1,14 @@
+NAME          FREEUNB
+ROWS
+ N  OBJ
+ L  R1
+COLUMNS
+    X1        OBJ       -1.0          R1        1.0
+    X2        OBJ       -1.0          R1        -1.0
+RHS
+    RHS1      R1        2.0
+BOUNDS
+ LO BND       X1        0.0
+ PL BND       X1
+ FR BND       X2
+ENDATA

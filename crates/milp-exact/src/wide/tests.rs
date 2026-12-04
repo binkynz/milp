@@ -1,0 +1,277 @@
+use std::cmp::Ordering;
+
+use proptest::prelude::*;
+
+use crate::wide::{Narrow, Total, Wide};
+
+const SAMPLES: [i128; 9] = [
+    0,
+    1,
+    -1,
+    7,
+    -12_345_678_901_234,
+    i64::MAX as i128,
+    i64::MIN as i128,
+    i128::MAX >> 3,
+    -(i128::MAX >> 5),
+];
+
+#[derive(Clone, Copy, Debug)]
+enum Term {
+    Small(i128),
+    Large(Wide),
+}
+
+// Each prefix's sum, one 384-bit addition per term, None from the first that overflows.
+fn one_by_one(terms: &[Term]) -> Vec<Option<Wide>> {
+    let mut sum = Some(Wide::ZERO);
+    terms
+        .iter()
+        .map(|term| {
+            let wide = match *term {
+                Term::Small(value) => Wide::from_i128(value),
+                Term::Large(value) => value,
+            };
+            sum = sum.and_then(|sum| sum.checked_add(wide));
+            sum
+        })
+        .collect()
+}
+
+fn totals(terms: &[Term]) -> Vec<Option<Wide>> {
+    let mut total = Some(Total::ZERO);
+    terms
+        .iter()
+        .map(|term| {
+            total = total.and_then(|mut total| {
+                match *term {
+                    Term::Small(value) => total.add(value),
+                    Term::Large(value) => total.add_wide(value),
+                }
+                .map(|()| total)
+            });
+            total.and_then(Total::value)
+        })
+        .collect()
+}
+
+fn large(value: i128, shift: u32) -> Option<Term> {
+    Wide::from_i128(value).checked_shl(shift).map(Term::Large)
+}
+
+fn term() -> impl Strategy<Value = Option<Term>> {
+    prop_oneof![
+        any::<i128>().prop_map(|value| Some(Term::Small(value))),
+        prop_oneof![
+            Just(i128::MAX),
+            Just(i128::MIN),
+            Just(i128::MAX - 1),
+            Just(i128::MIN + 1)
+        ]
+        .prop_map(|value| Some(Term::Small(value))),
+        (any::<i64>(), 0_u32..=64)
+            .prop_map(|(value, shift)| Some(Term::Small(i128::from(value) << shift))),
+        (any::<i128>(), 200_u32..=258).prop_map(|(value, shift)| large(value, shift)),
+        (
+            prop_oneof![Just(1_i128), Just(-1), Just(3), Just(-3)],
+            380_u32..=382
+        )
+            .prop_map(|(value, shift)| large(value, shift)),
+    ]
+}
+
+fn edges() -> Vec<i128> {
+    let mut values = vec![0, 1, -1, 2, -2, 3, -3];
+    for shift in [31_u32, 32, 62, 63, 64, 65, 95, 96, 125, 126] {
+        let power = 1_i128 << shift;
+        values.extend([power, power - 1, power + 1, -power, -power + 1, -power - 1]);
+    }
+    values.extend([i128::MAX, i128::MIN, i128::MAX - 1, i128::MIN + 1]);
+    values.extend([
+        i128::from(i64::MAX),
+        i128::from(i64::MIN),
+        i128::from(u64::MAX),
+    ]);
+    values
+}
+
+#[test]
+fn small_values_round_trip_and_agree_with_i128_arithmetic() {
+    for a in SAMPLES {
+        assert_eq!(Wide::from_i128(a).to_i128(), Some(a));
+        assert_eq!(Wide::from_i128(a).signum(), a.cmp(&0));
+
+        for b in SAMPLES {
+            let (x, y) = (Wide::from_i128(a), Wide::from_i128(b));
+            if let Some(sum) = a.checked_add(b) {
+                assert_eq!(x.checked_add(y).unwrap().to_i128(), Some(sum));
+            }
+            if let Some(difference) = a.checked_sub(b) {
+                assert_eq!(x.checked_sub(y).unwrap().to_i128(), Some(difference));
+            }
+            if let Some(product) = a.checked_mul(b) {
+                assert_eq!(x.checked_mul_i128(b).unwrap().to_i128(), Some(product));
+            }
+            assert_eq!(x.cmp(&y), a.cmp(&b), "{a} {b}");
+        }
+    }
+}
+
+#[test]
+fn products_beyond_i128_stay_exact() {
+    let big = Wide::from_i128(i128::MAX)
+        .checked_mul_i128(i128::MAX)
+        .unwrap();
+
+    assert_eq!(big.to_i128(), None);
+    assert_eq!(
+        big.checked_sub(Wide::from_i128(1)).unwrap().signum(),
+        Ordering::Greater
+    );
+    assert_eq!(
+        big.divide(Wide::from_i128(i128::MAX)).unwrap().to_i128(),
+        Some(i128::MAX)
+    );
+    assert_eq!(
+        big.checked_neg().unwrap().checked_add(big).unwrap(),
+        Wide::ZERO
+    );
+}
+
+#[test]
+fn overflow_is_detected_never_wrapped() {
+    let top = Wide::from_i128(1).checked_shl(382).unwrap();
+
+    assert!(top.checked_add(top).is_none());
+    assert!(top.checked_shl(1).is_none());
+    assert!(top.checked_mul_i128(2).is_none());
+    let minimum = top.checked_neg().unwrap().checked_sub(top).unwrap();
+    assert_eq!(minimum.signum(), Ordering::Less);
+    assert!(minimum.checked_sub(Wide::from_i128(1)).is_none());
+    assert!(minimum.checked_neg().is_none());
+}
+
+#[test]
+fn arithmetic_shift_is_the_floor() {
+    assert_eq!(Wide::from_i128(7).floor_shr(1).to_i128(), Some(3));
+    assert_eq!(Wide::from_i128(-7).floor_shr(1).to_i128(), Some(-4));
+    assert_eq!(Wide::from_i128(-7).floor_shr(500).to_i128(), Some(-1));
+    assert_eq!(Wide::from_i128(7).floor_shr(500).to_i128(), Some(0));
+    assert_eq!(
+        Wide::from_i128(5)
+            .checked_shl(200)
+            .unwrap()
+            .floor_shr(200)
+            .to_i128(),
+        Some(5)
+    );
+}
+
+#[test]
+fn division_is_the_floor_for_positive_operands() {
+    assert_eq!(
+        Wide::from_i128(100)
+            .divide(Wide::from_i128(7))
+            .unwrap()
+            .to_i128(),
+        Some(14)
+    );
+    assert!(Wide::from_i128(-1).divide(Wide::from_i128(7)).is_none());
+    assert!(Wide::from_i128(1).divide(Wide::ZERO).is_none());
+}
+
+#[test]
+fn approximation_is_close() {
+    let value = Wide::from_i128(-3).checked_shl(300).unwrap();
+    let expected = -3.0 * 2_f64.powi(300);
+
+    assert!((value.approximate() - expected).abs() <= expected.abs() * 1e-15);
+}
+
+#[test]
+fn the_low_bits_and_their_sign_extension_take_the_residue() {
+    use crate::integer::Integer as _;
+
+    let value = Wide::from_i128(-0x1234_5678_9abc_def0_1234);
+    assert_eq!(value.low(384), value);
+    assert_eq!(value.sign_extended(384), value);
+    assert_eq!(value.low(0), Wide::ZERO);
+    assert_eq!(value.low(16).to_i128(), Some(0x10000 - 0x1234));
+    assert_eq!(value.sign_extended(16).to_i128(), Some(-0x1234));
+    assert_eq!(
+        Wide::from_i128(0x7fff).sign_extended(16).to_i128(),
+        Some(0x7fff)
+    );
+    assert_eq!(
+        Wide::from_i128(0x8000).sign_extended(16).to_i128(),
+        Some(-0x8000)
+    );
+    assert_eq!(value.low(200).floor_shr(128).to_i128(), Some((1 << 72) - 1));
+    assert_eq!(value.bit_length(), 77);
+    assert_eq!(Wide::ZERO.bit_length(), 0);
+}
+
+#[test]
+fn small_terms_near_the_edge_of_the_range_fail_where_one_by_one_fails() {
+    let quarter = Wide::from_i128(1).checked_shl(382).unwrap();
+    let below = quarter.checked_sub(Wide::from_i128(1)).unwrap();
+    for start in [
+        quarter,
+        below,
+        quarter.checked_neg().unwrap(),
+        below.checked_neg().unwrap(),
+    ] {
+        let mut terms = vec![Term::Large(start), Term::Large(start)];
+        terms.extend([Term::Small(i128::MAX); 8]);
+        terms.extend([Term::Small(i128::MIN); 20]);
+        terms.push(Term::Large(start));
+        assert_eq!(totals(&terms), one_by_one(&terms));
+    }
+}
+
+#[test]
+fn many_small_terms_carry_past_i128() {
+    let terms = vec![Term::Small(i128::MAX); 1_000];
+    let sums = totals(&terms);
+    assert_eq!(sums, one_by_one(&terms));
+    let expected = Wide::from_i128(i128::MAX).checked_mul_i128(1_000).unwrap();
+    assert_eq!(sums.last().copied().flatten(), Some(expected));
+}
+
+#[test]
+fn the_product_matches_the_checked_multiply_on_the_edges() {
+    let values = edges();
+    for &a in &values {
+        let Ok(a) = i64::try_from(a) else {
+            continue;
+        };
+        for &b in &values {
+            assert_eq!(
+                Narrow::product(a, b),
+                i128::from(a).checked_mul(b),
+                "{a} * {b}"
+            );
+        }
+    }
+}
+
+proptest! {
+    #[test]
+    fn every_partial_sum_matches_adding_one_by_one(
+        terms in proptest::collection::vec(term(), 0..60)
+    ) {
+        let terms: Vec<Term> = terms.into_iter().flatten().collect();
+        prop_assert_eq!(totals(&terms), one_by_one(&terms));
+    }
+
+    #[test]
+    fn the_product_matches_the_checked_multiply(
+        a in any::<i64>(),
+        b in any::<i128>(),
+        shift in 0_u32..127,
+    ) {
+        prop_assert_eq!(Narrow::product(a, b), i128::from(a).checked_mul(b));
+        let small = b >> shift;
+        prop_assert_eq!(Narrow::product(a, small), i128::from(a).checked_mul(small));
+    }
+}

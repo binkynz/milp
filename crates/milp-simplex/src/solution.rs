@@ -1,0 +1,272 @@
+//! Read-only view of a verified optimal LP solution.
+
+use crate::bound::{self, correction, deferred, listing, proof};
+use crate::{basis, certificate, column, engine, index, invariant, ray, row, scale, trail};
+
+/// Borrowed view over the verified optimal iterate produced by [`engine::Engine::solve`].
+///
+/// Floating-point accessors ([`View::objective`], [`View::value`], [`View::dual`],
+/// [`View::reduced_cost`], [`View::activity`], [`View::ray_candidates`]) are for steering only.
+/// Exact lower bounds and multiplier witnesses come from [`View::safe`],
+/// [`View::safe_reduced_cost`], [`View::safe_multipliers`], [`View::safe_correction`], and
+/// [`View::safe_wide_correction`].
+#[must_use]
+#[derive(Clone, Copy, Debug)]
+pub struct View<'e> {
+    engine: &'e engine::Engine,
+}
+
+impl<'e> View<'e> {
+    pub(crate) fn new(engine: &'e engine::Engine) -> View<'e> {
+        View { engine }
+    }
+
+    /// Returns the active objective value at the primal iterate in floating point (steering only).
+    pub fn objective(&self) -> f64 {
+        let state = self.engine.state();
+        let terms = self
+            .engine
+            .model()
+            .objective(state.costs().objective())
+            .unwrap_or_default();
+
+        terms
+            .iter()
+            .map(|&(var, cost)| cost as f64 * self.unscaled(var).unwrap_or(0.0))
+            .sum()
+    }
+
+    /// Evaluates (and caches for this optimum) the exact safe dual lower bound.
+    ///
+    /// Returns `Ok(None)` if exact evaluation overflows 384-bit arithmetic or cannot avoid a
+    /// steering stand-in side. Fails with [`invariant::Error`] only on an internal invariant fault.
+    pub fn safe(&self) -> Result<Option<bound::Safe>, invariant::Error> {
+        let binding = self.engine.binding();
+
+        Ok(self
+            .proven()?
+            .and_then(proof::Evaluated::bound)
+            .map(|value| bound::Safe::new(value, binding)))
+    }
+
+    /// Captures the exact bound evaluation inputs as a [`deferred::Deferred`] token without
+    /// running the exact pass now.
+    ///
+    /// Evaluating the returned token later via [`engine::Engine::evaluate_deferred`] once the
+    /// engine stands at `since` again reproduces [`View::safe`] bit for bit.
+    pub fn defer(&self, since: trail::Mark) -> Result<deferred::Deferred, invariant::Error> {
+        self.engine.deferred(since)
+    }
+
+    /// Returns the exact reduced cost of `column` behind [`View::safe`], bound to the current
+    /// engine state.
+    ///
+    /// Returns `Ok(None)` if `column` is unknown, no finite safe bound exists, or the bound was
+    /// produced by a free-column correction.
+    pub fn safe_reduced_cost(
+        &self,
+        column: column::Id,
+    ) -> Result<Option<bound::Reduced>, invariant::Error> {
+        if column.get() >= self.engine.model().columns() {
+            return Ok(None);
+        }
+        let binding = self.engine.binding();
+
+        Ok(self
+            .proven()?
+            .and_then(|proven| proven.reduced(index::Var::from(column)))
+            .map(|value| bound::Reduced::new(value, binding)))
+    }
+
+    /// Returns the exact corrected multipliers behind [`View::safe`] when a 384-bit free-column
+    /// correction produced the bound, paired with its [`certificate::Binding`].
+    ///
+    /// Returns `Ok(None)` for uncorrected dyadic bounds (use [`View::safe_multipliers`]) and for
+    /// wide-pass bounds whose multipliers or exact value exceeded 384 bits (use
+    /// [`View::safe_wide_correction`]).
+    pub fn safe_correction(
+        &self,
+    ) -> Result<Option<(certificate::Binding, &'e correction::Correction)>, invariant::Error> {
+        let binding = self.engine.binding();
+
+        Ok(self
+            .proven()?
+            .and_then(proof::Evaluated::correction)
+            .map(|correction| (binding, correction)))
+    }
+
+    /// Returns the exact multi-limb multipliers behind [`View::safe`] when the wide correction
+    /// pass succeeded and [`View::safe_correction`] is `None`.
+    ///
+    /// Constructed lazily on demand without adding to engine work counters. For a floored wide
+    /// bound, the returned listing proves the exact value lying at or above the floored bound.
+    pub fn safe_wide_correction(
+        &self,
+    ) -> Result<Option<(certificate::Binding, listing::Listing)>, invariant::Error> {
+        let binding = self.engine.binding();
+
+        Ok(self
+            .proven()?
+            .and_then(proof::Evaluated::widened)
+            .and_then(|widened| widened.listing())
+            .map(|listing| (binding, listing)))
+    }
+
+    /// Returns the exact dyadic row multipliers behind [`View::safe`] paired with their
+    /// [`certificate::Binding`], or `Ok(None)` if no finite uncorrected bound was produced.
+    pub fn safe_multipliers(
+        &self,
+    ) -> Result<Option<(certificate::Binding, &'e [(row::Id, bound::Multiplier)])>, invariant::Error>
+    {
+        let binding = self.engine.binding();
+
+        Ok(self
+            .proven()?
+            .and_then(proof::Evaluated::listed)
+            .map(|listed| (binding, listed)))
+    }
+
+    /// Returns the primal value of `column` in model units (floating point, steering only), or
+    /// `None` if `column` is unknown.
+    pub fn value(&self, column: column::Id) -> Option<f64> {
+        if column.get() >= self.engine.model().columns() {
+            return None;
+        }
+
+        self.unscaled(index::Var::from(column))
+    }
+
+    /// Iterates over all structural columns and their floating-point primal values in model units.
+    pub fn values(&self) -> impl Iterator<Item = (column::Id, f64)> + '_ {
+        (0..self.engine.model().columns()).filter_map(|column| {
+            let column = column::Id::new(column);
+            self.value(column).map(|value| (column, value))
+        })
+    }
+
+    /// Returns the basis [`basis::Status`] of structural `column`, or `None` if unknown.
+    pub fn status(&self, column: column::Id) -> Option<basis::Status> {
+        if column.get() >= self.engine.model().columns() {
+            return None;
+        }
+
+        self.status_of(index::Var::from(column))
+    }
+
+    /// Returns the basis [`basis::Status`] of `row`'s logical variable, or `None` if unknown.
+    pub fn row_status(&self, row: row::Id) -> Option<basis::Status> {
+        self.status_of(self.engine.scaling().logical_of(index::Row::from(row))?)
+    }
+
+    /// Returns the floating-point reduced cost of `column` in model units (steering only), or
+    /// `None` if unknown.
+    pub fn reduced_cost(&self, column: column::Id) -> Option<f64> {
+        if column.get() >= self.engine.model().columns() {
+            return None;
+        }
+
+        let state = self.engine.state();
+        let var = index::Var::from(column);
+        let d = state.price().reduced(var).ok()?;
+        Some(
+            d * scale::Scaling::power(state.costs().exponent())
+                / self.engine.scaling().column_factor(var),
+        )
+    }
+
+    /// Iterates over structural columns resting at an active steering stand-in side whose
+    /// floating-point reduced cost pushes outward (candidates for unbounded rays).
+    ///
+    /// A column side that the caller moved away from its built value is a real bound and is not
+    /// yielded. Floating point and steering only; use [`View::ray`] to obtain an exact direction.
+    pub fn ray_candidates(&self) -> impl Iterator<Item = (column::Id, bound::Side)> + '_ {
+        let model = self.engine.model();
+        let columns = if model.steered() { model.columns() } else { 0 };
+        let boxes = self.engine.state().domain().boxes();
+
+        (0..columns).filter_map(move |column| {
+            let column = column::Id::new(column);
+            let var = index::Var::from(column);
+            let steering = model.steering_of(var);
+            let steering = match (model.bounds(var), boxes.get(var)) {
+                (Some(built), Some(&now)) => steering.in_force(built, now),
+                _ => steering,
+            };
+            let side = match self.status(column)? {
+                basis::Status::Lower if steering.lower => bound::Side::Lower,
+                basis::Status::Upper if steering.upper => bound::Side::Upper,
+                basis::Status::Basic | basis::Status::Lower | basis::Status::Upper => return None,
+            };
+            let reduced = self.reduced_cost(column)?;
+            let outward = match side {
+                bound::Side::Lower => reduced > 0.0,
+                bound::Side::Upper => reduced < 0.0,
+            };
+            outward.then_some((column, side))
+        })
+    }
+
+    /// Computes the exact integral edge direction out of this basis along a nonbasic `column`,
+    /// moving away from its current side.
+    ///
+    /// Performs no pivots and adds no work to engine counters. Returns `None` if `column` is
+    /// unknown or basic, if the exact basis system exceeds kernel size or 384-bit limits, or if
+    /// any reduced integral entry does not fit in `i128`.
+    pub fn ray(&self, column: column::Id) -> Option<ray::Ray> {
+        if column.get() >= self.engine.model().columns() {
+            return None;
+        }
+
+        ray::Ray::edge(self.engine, column)
+    }
+
+    /// Returns the floating-point dual multiplier of `row` in model units (steering only), or
+    /// `None` if `row` is unknown.
+    pub fn dual(&self, row: row::Id) -> Option<f64> {
+        let state = self.engine.state();
+        let row = index::Row::from(row);
+        let y = state.price().dual(row)?;
+        let exponent = self.engine.scaling().exponent(row)?;
+
+        Some(y * scale::Scaling::power(state.costs().exponent() - exponent))
+    }
+
+    /// Returns the floating-point activity `a^T x` of `row` in model units (steering only), or
+    /// `None` if `row` is unknown.
+    pub fn activity(&self, row: row::Id) -> Option<f64> {
+        let row = index::Row::from(row);
+        let scaling = self.engine.scaling();
+        let value = self
+            .engine
+            .state()
+            .primal()
+            .value(scaling.logical_of(row)?)
+            .ok()?;
+
+        Some(value * scale::Scaling::power(scaling.exponent(row)?))
+    }
+
+    fn proven(&self) -> Result<Option<&'e proof::Evaluated>, invariant::Error> {
+        let engine = self.engine;
+
+        engine
+            .proof()
+            .optimum(engine.model(), engine.scaling(), engine.state())
+    }
+
+    // A structural's value in model units.
+    fn unscaled(&self, var: index::Var) -> Option<f64> {
+        let value = self.engine.state().primal().value(var).ok()?;
+
+        Some(value * self.engine.scaling().column_factor(var))
+    }
+
+    fn status_of(&self, var: index::Var) -> Option<basis::Status> {
+        self.engine
+            .state()
+            .partition()
+            .status(var)
+            .ok()
+            .map(basis::Status::from)
+    }
+}

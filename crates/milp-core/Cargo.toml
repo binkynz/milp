@@ -1,0 +1,37 @@
+[package]
+name = "milp-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Core MIP problem model, node LP, reversible bound trail, exact presolve, cutting-plane separation, and exact continuous completion"
+readme = "README.md"
+include = ["src/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+keywords = ["milp", "mip", "presolve", "cutting-planes", "optimization"]
+categories = ["algorithms", "mathematics", "science"]
+
+[package.metadata.docs.rs]
+features = []
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = []
+# White-box test hooks and deterministic problem generators for downstream integration tests.
+testing = []
+
+[dependencies]
+milp-exact = { workspace = true, features = ["bigint"] }
+milp-simplex.workspace = true
+num-bigint.workspace = true
+num-rational.workspace = true
+num-traits.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,72 @@
+[workspace]
+members = ["crates/*", "benches"]
+exclude = ["fuzz"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0-dev"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/binkynz/milp"
+homepage = "https://github.com/binkynz/milp"
+
+[workspace.dependencies]
+milp = { version = "=0.1.0-dev", path = "crates/milp" }
+milp-core = { version = "=0.1.0-dev", path = "crates/milp-core" }
+milp-exact = { version = "=0.1.0-dev", path = "crates/milp-exact", default-features = false }
+milp-format = { version = "=0.1.0-dev", path = "crates/milp-format" }
+milp-search = { version = "=0.1.0-dev", path = "crates/milp-search" }
+milp-simplex = { version = "=0.1.0-dev", path = "crates/milp-simplex" }
+milp-testkit = { path = "crates/milp-testkit" }
+
+arbitrary = { version = "1.4", features = ["derive"] }
+clap = { version = "4.5", features = ["derive"] }
+criterion = "0.5.1"
+flate2 = "1.1.9"
+insta = "1.39.0"
+num-bigint = "0.4.6"
+num-integer = "0.1.46"
+num-rational = "0.4.2"
+num-traits = "0.2.19"
+proptest = "1.5"
+rand = "0.8.5"
+rand_chacha = "0.3.1"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+sha2 = "0.10.7"
+thiserror = "2.0.0"
+tracing = "0.1.41"
+trybuild = "1.0.125"
+
+[profile.ci]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+deprecated = "warn"
+dead_code = "warn"
+unused_variables = "warn"
+unused_imports = "warn"
+
+[workspace.lints.clippy]
+cloned_instead_of_copied = "warn"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+debug_assert_with_mut_call = "deny"
+undocumented_unsafe_blocks = "deny"
+lossy_float_literal = "deny"
+indexing_slicing = "deny"
+filetype_is_file = "deny"
+default_union_representation = "deny"
+wildcard_dependencies = "deny"
+ptr_cast_constness = "deny"
+ptr_as_ptr = "deny"
+checked_conversions = "deny"
+cast_lossless = "deny"
+as_underscore = "deny"
+unsafe_derive_deserialize = "deny"
+transmute_ptr_to_ptr = "deny"

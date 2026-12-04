@@ -1,0 +1,2493 @@
+//! Exact primal presolve passes for activity tightening, row clean-up, empty columns, implied-integer detection, row GCD scaling, and gate detection.
+//!
+//! # References
+//!
+//! - A. L. Brearley, G. Mitra, H. P. Williams (1975). Analysis of mathematical programming problems prior to applying the simplex algorithm. Mathematical Programming 8(1):54-83.
+//! - M. W. P. Savelsbergh (1994). Preprocessing and probing techniques for mixed integer programming problems. ORSA Journal on Computing 6(4):445-454.
+//! - T. Achterberg, R. E. Bixby, Z. Gu, E. Rothberg, D. Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
+
+pub(crate) mod coefficient {
+    //! Exact coefficient tightening on binary variables.
+    //!
+    //! # References
+    //!
+    //! - M. W. P. Savelsbergh (1994). Preprocessing and probing techniques for mixed integer programming problems. ORSA Journal on Computing 6(4):445-454.
+    //! - T. Achterberg, R. E. Bixby, Z. Gu, E. Rothberg, D. Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
+
+    use milp_simplex::column as engine_column;
+
+    use crate::model::{column, row};
+    use crate::presolve::protected::guard;
+    use crate::presolve::working::row::span;
+    use crate::presolve::working::strengthen;
+    use crate::presolve::{transaction, view};
+
+    // Exact binary coefficient tightening on strictly one-sided (`AtMost` or `AtLeast`) live
+    // `Guard::Open` rows with finite relevant activity. Two-sided (`Equal` or `Between`) rows are
+    // skipped so tightening one side can never invalidate the opposite side. Multiple binary terms
+    // in the same row are tightened sequentially, updating the running activity bound and RHS after
+    // each step so every emitted change stays exact and independently replayable.
+    pub(crate) struct Coefficient;
+
+    impl Coefficient {
+        pub(crate) fn run(
+            view: &view::Primal<'_>,
+            rows: &[u32],
+        ) -> (Vec<transaction::Transaction>, u64) {
+            let mut transactions = Vec::new();
+            let mut scanned = 0_u64;
+            for &slot in rows {
+                let Some(listed) = view.row(slot) else {
+                    continue;
+                };
+                if listed.guard() != guard::Guard::Open {
+                    continue;
+                }
+                let one_sided = matches!(
+                    (listed.lower(), listed.upper()),
+                    (None, Some(_)) | (Some(_), None)
+                );
+                if !one_sided {
+                    continue;
+                }
+                let read = listed.entries();
+                scanned = scanned.saturating_add(read);
+                let Some(span) = span::Span::over(listed.terms(), view.boxes(), view.opens())
+                else {
+                    continue;
+                };
+                let relevant_open = match (listed.lower(), listed.upper()) {
+                    (None, Some(_)) => span.open().1,
+                    (Some(_), None) => span.open().0,
+                    _ => continue,
+                };
+                if relevant_open != 0 {
+                    continue;
+                }
+                scanned = scanned.saturating_add(read);
+                let Some(fixed_sum) =
+                    strengthen::RowMath::fixed_sum(listed.terms(), view.boxes(), view.opens())
+                else {
+                    continue;
+                };
+                let id = row::Id::new(slot);
+                let mut changes = Vec::new();
+                match (listed.lower(), listed.upper()) {
+                    (None, Some(mut upper)) => {
+                        let mut most = span.most();
+                        for &(col_slot, a) in listed.terms() {
+                            let Ok(col_idx) = usize::try_from(col_slot) else {
+                                continue;
+                            };
+                            if !strengthen::RowMath::is_binary(
+                                col_idx,
+                                view.boxes(),
+                                view.opens(),
+                                view.integrality_slice(),
+                            ) {
+                                continue;
+                            }
+                            let Some(delta) =
+                                strengthen::RowMath::max_delta_at_most(most, upper, a)
+                            else {
+                                continue;
+                            };
+                            let d = i128::from(delta);
+                            let (next_most, next_upper) = match a > 0 {
+                                true => {
+                                    let Some(new_a) = i128::from(a)
+                                        .checked_sub(d)
+                                        .and_then(|v| i64::try_from(v).ok())
+                                    else {
+                                        continue;
+                                    };
+                                    if new_a == 0 {
+                                        continue;
+                                    }
+                                    let Some(nu) = upper.checked_sub(d) else {
+                                        continue;
+                                    };
+                                    let Some(nm) = most.checked_sub(d) else {
+                                        continue;
+                                    };
+                                    let Some(eff_u) = nu.checked_sub(fixed_sum) else {
+                                        continue;
+                                    };
+                                    if !side_fits(eff_u) {
+                                        continue;
+                                    }
+                                    (nm, nu)
+                                }
+                                false => {
+                                    let Some(new_a) = i128::from(a)
+                                        .checked_add(d)
+                                        .and_then(|v| i64::try_from(v).ok())
+                                    else {
+                                        continue;
+                                    };
+                                    if new_a == 0 {
+                                        continue;
+                                    }
+                                    let Some(eff_u) = upper.checked_sub(fixed_sum) else {
+                                        continue;
+                                    };
+                                    if !side_fits(eff_u) {
+                                        continue;
+                                    }
+                                    (most, upper)
+                                }
+                            };
+                            most = next_most;
+                            upper = next_upper;
+                            changes.push(transaction::Change::TightenCoefficient {
+                                row: id,
+                                column: column::Id::new(col_slot),
+                                delta,
+                            });
+                        }
+                    }
+                    (Some(mut lower), None) => {
+                        let mut least = span.least();
+                        for &(col_slot, a) in listed.terms() {
+                            let Ok(col_idx) = usize::try_from(col_slot) else {
+                                continue;
+                            };
+                            if !strengthen::RowMath::is_binary(
+                                col_idx,
+                                view.boxes(),
+                                view.opens(),
+                                view.integrality_slice(),
+                            ) {
+                                continue;
+                            }
+                            let Some(delta) =
+                                strengthen::RowMath::max_delta_at_least(least, lower, a)
+                            else {
+                                continue;
+                            };
+                            let d = i128::from(delta);
+                            let (next_least, next_lower) = match a < 0 {
+                                true => {
+                                    let Some(new_a) = i128::from(a)
+                                        .checked_add(d)
+                                        .and_then(|v| i64::try_from(v).ok())
+                                    else {
+                                        continue;
+                                    };
+                                    if new_a == 0 {
+                                        continue;
+                                    }
+                                    let Some(nl) = lower.checked_add(d) else {
+                                        continue;
+                                    };
+                                    let Some(nm) = least.checked_add(d) else {
+                                        continue;
+                                    };
+                                    let Some(eff_l) = nl.checked_sub(fixed_sum) else {
+                                        continue;
+                                    };
+                                    if !side_fits(eff_l) {
+                                        continue;
+                                    }
+                                    (nm, nl)
+                                }
+                                false => {
+                                    let Some(new_a) = i128::from(a)
+                                        .checked_sub(d)
+                                        .and_then(|v| i64::try_from(v).ok())
+                                    else {
+                                        continue;
+                                    };
+                                    if new_a == 0 {
+                                        continue;
+                                    }
+                                    let Some(eff_l) = lower.checked_sub(fixed_sum) else {
+                                        continue;
+                                    };
+                                    if !side_fits(eff_l) {
+                                        continue;
+                                    }
+                                    (least, lower)
+                                }
+                            };
+                            least = next_least;
+                            lower = next_lower;
+                            changes.push(transaction::Change::TightenCoefficient {
+                                row: id,
+                                column: column::Id::new(col_slot),
+                                delta,
+                            });
+                        }
+                    }
+                    _ => continue,
+                }
+                if !changes.is_empty() {
+                    transactions.push(transaction::Transaction::new(
+                        vec![transaction::Condition::Live(id)],
+                        changes,
+                        0,
+                    ));
+                }
+            }
+
+            (transactions, scanned)
+        }
+    }
+
+    fn side_fits(value: i128) -> bool {
+        i64::try_from(value)
+            .is_ok_and(|side| side.unsigned_abs() <= engine_column::Bounds::LIMIT.unsigned_abs())
+    }
+}
+pub(crate) mod dominated {
+    //! Dominated column removal.
+    //!
+    //! # References
+    //!
+    //! - Erling D. Andersen, Knud D. Andersen (1995). Presolving in linear programming. Mathematical Programming 71(2):221-245.
+    //! - Gerald Gamrath, Thorsten Koch, Alexander Martin, Matthias Miltenberger, Dieter Weninger (2015). Progress in presolving for mixed integer programming. Mathematical Programming Computation 7(4):367-398.
+
+    use std::collections::BTreeMap;
+
+    use crate::control::{job, tally};
+    use crate::model::column;
+    use crate::presolve::pass::gate;
+    use crate::presolve::protected::guard;
+    use crate::presolve::transaction;
+    use crate::presolve::view::{bearing, ranked};
+
+    // A column held at its lower bound because another, its dominator, serves wherever it does:
+    // moving the column's whole amount above its bound onto the dominator, one for one, keeps every
+    // row (no row stopped from rising gains, none stopped from falling loses), costs no more in any
+    // objective, and fits the dominator's box, because a row both are in already bounds their sum by
+    // it. So from any point a point with the column at its bound is reached that meets every row and
+    // every hold and is no worse at any level; it ranks no later in the tie order when the move's
+    // first change among the tie coordinates is a gain, and where the dominator is strictly cheaper
+    // in an objective that decides, no best point holds the column off its bound at all. A row that
+    // only one of the two is in stops the move, unless it is the dominator's own gate row and the
+    // column sits behind the same gate, which is then open wherever the column is above 0. Columns
+    // an indicator record or a hold's support names are never read as either. Only columns of one
+    // key are compared: behind the same gates, in the same binding rows of two sides with the same
+    // coefficient, and in the same binding rows of one side that a gain of theirs breaks, a level's
+    // or a hold's rows aside. The second is needed of any dominator; the first and the third leave
+    // out one behind fewer gates, or in fewer such rows, than the column, which keeps the pairs within
+    // each key rather than within each row.
+    // Applied one at a time, each against a dominator still open, so two columns equal in everything
+    // never both go.
+    pub(crate) struct Dominated;
+
+    impl Dominated {
+        // One transaction per dominated column, in column order, with the entries read and the
+        // pairs of columns compared; comparing stops at the limit, which only leaves columns in.
+        // Under a limit each column's gate and key reading, each row's winners and each comparison
+        // step the pace, and a stop ends the pass at once with no transaction, its reading so far.
+        pub(crate) fn run(
+            view: &ranked::Ranked<'_>,
+            limit: u64,
+            pace: &mut job::Pace,
+        ) -> (Vec<transaction::Transaction>, u64, u64) {
+            let width = usize::try_from(view.columns()).unwrap_or(0);
+            let mut read = 0_u64;
+            let mut compared = 0_u64;
+            let mut gates: Vec<Vec<gate::Gate>> = Vec::with_capacity(width);
+            for slot in 0..view.columns() {
+                let (found, entries) = match view.candidate(slot) {
+                    true => gate::Gate::of(view, slot),
+                    false => (Vec::new(), 0),
+                };
+                read = read.saturating_add(entries);
+                gates.push(found);
+                if pace.step(tally::Tally::read(entries), entries.max(1)) != job::Verdict::Go {
+                    return (Vec::new(), read, compared);
+                }
+            }
+            // What a dominator must share with the column, as a key: its gates, since a dominator's
+            // gate rows must sit on gates the column is behind too, and its binding rows of two
+            // sides with its coefficient there, since any change in such a row breaks it. Only
+            // columns of one key are compared, which keeps the pairs within each key rather than
+            // within each row.
+            let mut keys: Vec<Vec<(u8, u32, i64)>> = Vec::with_capacity(width);
+            let mut keyed = 0_u64;
+            for (slot, listed) in (0..view.columns()).zip(&gates) {
+                let (key, entries) = match view.candidate(slot) {
+                    true => (
+                        Dominated::key(view, slot, listed),
+                        u64::try_from(view.rows_of(slot).len()).unwrap_or(u64::MAX),
+                    ),
+                    false => (Vec::new(), 0),
+                };
+                keys.push(key);
+                keyed = keyed.saturating_add(entries);
+                if pace.step(tally::Tally::read(entries), entries.max(1)) != job::Verdict::Go {
+                    return (Vec::new(), read.saturating_add(keyed), compared);
+                }
+            }
+            read = read.saturating_add(keyed);
+            let key_of = |column: u32| {
+                usize::try_from(column)
+                    .ok()
+                    .and_then(|slot| keys.get(slot))
+                    .map_or(&[][..], Vec::as_slice)
+            };
+            let mut winners: Vec<Option<Vec<(u32, i64)>>> = Vec::new();
+            let mut gone = vec![false; width];
+            let mut found = Vec::new();
+            'columns: for loser in 0..view.columns() {
+                let Some(held) = view.bounds(loser) else {
+                    continue;
+                };
+                let ranked_at_bound = view
+                    .ties(loser)
+                    .iter()
+                    .all(|(_, scale)| held.lower() == 0 || *scale == 0);
+                if !(view.candidate(loser) && ranked_at_bound) {
+                    continue;
+                }
+                for (row, a) in view.rows_of(loser) {
+                    let slot = usize::try_from(*row).unwrap_or(usize::MAX);
+                    if winners.len() <= slot {
+                        winners.resize(slot.saturating_add(1), None);
+                    }
+                    let Some(cached) = winners.get_mut(slot) else {
+                        continue;
+                    };
+                    let mut listing = None;
+                    let listed = cached.get_or_insert_with(|| {
+                        let (mut listed, entries) = Dominated::winners(view, *row);
+                        listed.sort_by(|(one, _), (other, _)| {
+                            key_of(*one).cmp(key_of(*other)).then(one.cmp(other))
+                        });
+                        read = read.saturating_add(entries);
+                        listing = Some(entries);
+                        listed
+                    });
+                    if let Some(entries) = listing
+                        && pace.step(tally::Tally::read(entries), entries.max(1))
+                            != job::Verdict::Go
+                    {
+                        return (Vec::new(), read, compared);
+                    }
+                    let own = key_of(loser);
+                    let from = listed.partition_point(|(winner, _)| key_of(*winner) < own);
+                    let to = listed.partition_point(|(winner, _)| key_of(*winner) <= own);
+                    for (winner, b) in listed.get(from..to).unwrap_or_default() {
+                        if compared >= limit {
+                            break 'columns;
+                        }
+                        let fits = *winner != loser
+                            && (*a > 0) == (*b > 0)
+                            && b.unsigned_abs() <= a.unsigned_abs()
+                            && usize::try_from(*winner)
+                                .ok()
+                                .and_then(|slot| gone.get(slot))
+                                .is_some_and(|gone| !gone);
+                        if !fits {
+                            read = read.saturating_add(1);
+                            if pace.step(tally::Tally::read(1), 1) != job::Verdict::Go {
+                                return (Vec::new(), read, compared);
+                            }
+                            continue;
+                        }
+                        let (dominates, entries) =
+                            Dominated::dominates(view, &gates, *winner, loser);
+                        read = read.saturating_add(entries);
+                        compared = compared.saturating_add(1);
+                        let step = tally::Tally::read(entries).add(tally::Tally::scan(1));
+                        if pace.step(step, entries.max(1)) != job::Verdict::Go {
+                            return (Vec::new(), read, compared);
+                        }
+                        if dominates {
+                            if let Some(mark) =
+                                usize::try_from(loser).ok().and_then(|s| gone.get_mut(s))
+                            {
+                                *mark = true;
+                            }
+                            found.push(transaction::Transaction::new(
+                                Vec::new(),
+                                vec![transaction::Change::Dominate {
+                                    column: column::Id::new(loser),
+                                    value: held.lower(),
+                                }],
+                                0,
+                            ));
+                            continue 'columns;
+                        }
+                    }
+                }
+            }
+
+            (found, read, compared)
+        }
+
+        // The column's gates, its binding rows of two sides with its coefficient, and the other
+        // binding rows a hold never lowers where a gain of the column breaks the row, in order.
+        fn key(
+            view: &ranked::Ranked<'_>,
+            column: u32,
+            gates: &[gate::Gate],
+        ) -> Vec<(u8, u32, i64)> {
+            let mut key: Vec<(u8, u32, i64)> = gates
+                .iter()
+                .map(|gate| (0, gate.gate, 0))
+                .chain(view.rows_of(column).iter().filter_map(|(row, a)| {
+                    let bearing = view.bearing_of(*row)?;
+                    let binding = bearing.force == bearing::Force::Binding;
+                    let both = bearing.rising.is_some() && bearing.falling.is_some();
+                    let kept = view
+                        .row(*row)
+                        .is_none_or(|listed| listed.guard() == guard::Guard::Kept);
+                    let own = gates.iter().any(|gate| gate.row == *row);
+                    match (binding, both, kept, own) {
+                        (true, true, _, _) => Some((1, *row, *a)),
+                        (true, false, false, false) if bearing.rising.is_some() && *a > 0 => {
+                            Some((2, *row, 0))
+                        }
+                        (true, false, false, false) if bearing.falling.is_some() && *a < 0 => {
+                            Some((2, *row, 0))
+                        }
+                        _ => None,
+                    }
+                }))
+                .collect();
+            key.sort_unstable();
+            key.dedup();
+
+            key
+        }
+
+        // The columns of a binding row whose upper bound the row itself implies, each with its
+        // coefficient: the candidates with a positive coefficient where the row is stopped from
+        // rising and the room above its least activity fits their box, and with a negative one where
+        // it is stopped from falling, likewise. Only these can take another column's amount in the
+        // row without leaving their box.
+        fn winners(view: &ranked::Ranked<'_>, row: u32) -> (Vec<(u32, i64)>, u64) {
+            let (Some(listed), Some(bearing)) = (view.row(row), view.bearing_of(row)) else {
+                return (Vec::new(), 1);
+            };
+            if bearing.force == bearing::Force::Slack {
+                return (Vec::new(), 1);
+            }
+            let found = listed
+                .terms()
+                .iter()
+                .filter(|(slot, a)| {
+                    let room = match *a > 0 {
+                        true => bearing.rising,
+                        false => bearing.falling,
+                    };
+                    let (Some(room), Some(held)) = (room, view.bounds(*slot)) else {
+                        return false;
+                    };
+                    let width = i128::from(held.upper()) - i128::from(held.lower());
+
+                    *a != 0
+                        && view.candidate(*slot)
+                        && room >= 0
+                        && room / i128::from(a.unsigned_abs()) <= width
+                })
+                .copied()
+                .collect();
+
+            (found, listed.entries())
+        }
+
+        // Whether the winner dominates the loser, given that a row both are in fits the loser's
+        // amount into the winner's box, with the entries read.
+        fn dominates(
+            view: &ranked::Ranked<'_>,
+            gates: &[Vec<gate::Gate>],
+            winner: u32,
+            loser: u32,
+        ) -> (bool, u64) {
+            let mut read = 1_u64;
+            let mut strictly = false;
+            let (ours, theirs) = (view.costs(winner), view.costs(loser));
+            let (mut left, mut right) = (0_usize, 0_usize);
+            while let Some((objective, c_winner, c_loser)) =
+                Dominated::next(ours, theirs, &mut left, &mut right)
+            {
+                read = read.saturating_add(1);
+                if c_winner > c_loser {
+                    return (false, read);
+                }
+                strictly |= c_winner < c_loser && view.decides(objective);
+            }
+            if !strictly {
+                // The move's change at each tie coordinate, per unit moved: the first that is not
+                // zero must be a gain.
+                let mut moved: BTreeMap<u32, i128> = BTreeMap::new();
+                for (coordinate, scale) in view.ties(winner) {
+                    *moved.entry(*coordinate).or_default() += i128::from(*scale);
+                }
+                for (coordinate, scale) in view.ties(loser) {
+                    *moved.entry(*coordinate).or_default() -= i128::from(*scale);
+                }
+                read = read.saturating_add(u64::try_from(moved.len()).unwrap_or(u64::MAX));
+                if moved
+                    .values()
+                    .find(|change| **change != 0)
+                    .is_some_and(|first| *first < 0)
+                {
+                    return (false, read);
+                }
+            }
+            let gate_of = |column: u32| {
+                usize::try_from(column)
+                    .ok()
+                    .and_then(|slot| gates.get(slot))
+                    .map_or(&[][..], Vec::as_slice)
+            };
+            let (ours, theirs) = (view.rows_of(winner), view.rows_of(loser));
+            let (mut left, mut right) = (0_usize, 0_usize);
+            while let Some((row, a_winner, a_loser)) =
+                Dominated::next(ours, theirs, &mut left, &mut right)
+            {
+                read = read.saturating_add(1);
+                let Some(bearing) = view.bearing_of(row) else {
+                    continue;
+                };
+                if bearing.force == bearing::Force::Slack {
+                    continue;
+                }
+                let change = i128::from(a_winner) - i128::from(a_loser);
+                let breaks = (bearing.rising.is_some() && change > 0)
+                    || (bearing.falling.is_some() && change < 0);
+                if !breaks {
+                    continue;
+                }
+                let behind = a_loser == 0
+                    && gate_of(winner)
+                        .iter()
+                        .find(|gate| gate.row == row)
+                        .is_some_and(|own| gate_of(loser).iter().any(|gate| gate.gate == own.gate));
+                if !behind {
+                    return (false, read);
+                }
+            }
+
+            (true, read)
+        }
+
+        // The next key of two lists sorted by key, with each list's value there, 0 where it has
+        // none. A key a list repeats is given once per repeat.
+        fn next(
+            ours: &[(u32, i64)],
+            theirs: &[(u32, i64)],
+            left: &mut usize,
+            right: &mut usize,
+        ) -> Option<(u32, i64, i64)> {
+            match (ours.get(*left), theirs.get(*right)) {
+                (None, None) => None,
+                (Some((key, value)), None) => {
+                    *left += 1;
+                    Some((*key, *value, 0))
+                }
+                (None, Some((key, value))) => {
+                    *right += 1;
+                    Some((*key, 0, *value))
+                }
+                (Some((one, a)), Some((other, b))) => match one.cmp(other) {
+                    std::cmp::Ordering::Less => {
+                        *left += 1;
+                        Some((*one, *a, 0))
+                    }
+                    std::cmp::Ordering::Greater => {
+                        *right += 1;
+                        Some((*other, 0, *b))
+                    }
+                    std::cmp::Ordering::Equal => {
+                        *left += 1;
+                        *right += 1;
+                        Some((*one, *a, *b))
+                    }
+                },
+            }
+        }
+    }
+}
+pub(crate) mod dual_fix {
+    //! Dual fixing by variable locks.
+    //!
+    //! # References
+    //!
+    //! - A. L. Brearley, G. Mitra, H. P. Williams (1975). Analysis of mathematical programming problems prior to applying the simplex algorithm. Mathematical Programming 8(1):54-83.
+    //! - M. W. P. Savelsbergh (1994). Preprocessing and probing techniques for mixed integer programming problems. ORSA Journal on Computing 6(4):445-454.
+    //! - T. Achterberg, R. E. Bixby, Z. Gu, E. Rothberg, D. Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
+
+    use std::cmp::Ordering;
+    use std::collections::BTreeMap;
+
+    use milp_simplex::column as engine_column;
+
+    use crate::control::{job, tally};
+    use crate::model::column;
+    use crate::presolve::transaction;
+    use crate::presolve::view::ranked;
+    use crate::presolve::working::row::locks;
+
+    // Exact multi-level lock-based dual fixing over the ranked view.
+    //
+    // Every objective in `MipProblem` is minimized and a larger tie-coordinate sum ranks first. A
+    // boxed, non-`Kept`, single-occurrence column `x_j ∈ [l_j, u_j]` (`l_j < u_j`) may be fixed to:
+    // - `l_j` when `down_locks == 0` across every live row (`Guard::Open` non-slack, `Guard::Kept`
+    //   with an implicit upper side, and `Guard::Aside`), `c[obj, j] >= 0` in every objective, and
+    //   either some deciding objective (`Rule::Exact` or `Position::Last`) has `c[obj, j] > 0` or the
+    //   column's first nonzero aggregated tie scale is `<= 0`;
+    // - `u_j` under the exact mirror: `up_locks == 0`, `c[obj, j] <= 0` in every objective, and either
+    //   some deciding objective has `c[obj, j] < 0` or the first nonzero aggregated tie scale is `>= 0`.
+    //
+    // When both directions hold simultaneously (zero locks both ways, zero cost in every objective,
+    // and zero net tie scale at every coordinate), the column fixes to `0.clamp(l_j, u_j)`. Because
+    // locks are monotone under fixing and objective/tie contributions are additive, all qualifying
+    // columns in a round may be committed together without invalidating one another.
+    pub(crate) struct DualFix;
+
+    impl DualFix {
+        // One transaction per dual-fixable column in canonical column order, with entries read and
+        // candidate columns checked. Stops when `checked` reaches `limit` or `pace` stops.
+        pub(crate) fn run(
+            view: &ranked::Ranked<'_>,
+            limit: u64,
+            pace: &mut job::Pace,
+        ) -> (Vec<transaction::Transaction>, u64, u64) {
+            let mut read = 0_u64;
+            let mut checked = 0_u64;
+            let mut found = Vec::new();
+            for slot in 0..view.columns() {
+                if !view.dual_candidate(slot) {
+                    continue;
+                }
+                if checked >= limit {
+                    return (Vec::new(), read, checked);
+                }
+                let Some(held) = view.bounds(slot) else {
+                    continue;
+                };
+                let (column_locks, row_entries) = view.locks(slot);
+                let cost_entries = u64::try_from(view.costs(slot).len()).unwrap_or(u64::MAX);
+                let tie_entries = u64::try_from(view.ties(slot).len()).unwrap_or(u64::MAX);
+                let entries = row_entries
+                    .saturating_add(cost_entries)
+                    .saturating_add(tie_entries)
+                    .max(1);
+                read = read.saturating_add(entries);
+                checked = checked.saturating_add(1);
+                let step = tally::Tally::read(entries).add(tally::Tally::scan(1));
+                if pace.step(step, entries) != job::Verdict::Go {
+                    return (Vec::new(), read, checked);
+                }
+                if let Some(value) = DualFix::target(view, slot, column_locks, held) {
+                    found.push(transaction::Transaction::new(
+                        Vec::new(),
+                        vec![transaction::Change::DualFix {
+                            column: column::Id::new(slot),
+                            value,
+                        }],
+                        0,
+                    ));
+                }
+            }
+
+            (found, read, checked)
+        }
+
+        // Exact bound to fix `column` to, or `None` when locks, multi-level costs, or the tie order
+        // prevent fixing in either direction.
+        fn target(
+            view: &ranked::Ranked<'_>,
+            column: u32,
+            column_locks: locks::Locks,
+            held: engine_column::Bounds,
+        ) -> Option<i64> {
+            let free_down = column_locks.down() == 0;
+            let free_up = column_locks.up() == 0;
+            if !free_down && !free_up {
+                return None;
+            }
+            let mut all_nonneg = true;
+            let mut all_nonpos = true;
+            let mut decides_pos = false;
+            let mut decides_neg = false;
+            for &(objective, c) in view.costs(column) {
+                if c < 0 {
+                    all_nonneg = false;
+                    if view.decides(objective) {
+                        decides_neg = true;
+                    }
+                } else if c > 0 {
+                    all_nonpos = false;
+                    if view.decides(objective) {
+                        decides_pos = true;
+                    }
+                }
+            }
+            let need_lower_tie = free_down && all_nonneg && !decides_pos;
+            let need_upper_tie = free_up && all_nonpos && !decides_neg;
+            let first_tie = match need_lower_tie || need_upper_tie {
+                true => DualFix::first_tie_sign(view.ties(column)),
+                false => Ordering::Equal,
+            };
+            let can_lower =
+                free_down && all_nonneg && (decides_pos || first_tie != Ordering::Greater);
+            let can_upper = free_up && all_nonpos && (decides_neg || first_tie != Ordering::Less);
+
+            match (can_lower, can_upper) {
+                (true, true) => Some(0_i64.clamp(held.lower(), held.upper())),
+                (true, false) => Some(held.lower()),
+                (false, true) => Some(held.upper()),
+                (false, false) => None,
+            }
+        }
+
+        // Sign of the column's net tie scale at its lowest coordinate with a nonzero sum.
+        fn first_tie_sign(ties: &[(u32, i64)]) -> Ordering {
+            if ties.is_empty() {
+                return Ordering::Equal;
+            }
+            let mut summed: BTreeMap<u32, i128> = BTreeMap::new();
+            for &(coordinate, scale) in ties {
+                *summed.entry(coordinate).or_default() += i128::from(scale);
+            }
+
+            summed
+                .values()
+                .find(|&&total| total != 0)
+                .map_or(Ordering::Equal, |&total| total.cmp(&0))
+        }
+    }
+}
+pub(crate) mod parallel {
+    //! Parallel column merging.
+    //!
+    //! # References
+    //!
+    //! - Erling D. Andersen, Knud D. Andersen (1995). Presolving in linear programming. Mathematical Programming 71(2):221-245.
+
+    use std::collections::BTreeMap;
+
+    use milp_simplex::{coefficient, column as engine_column};
+
+    use crate::control::{job, tally};
+    use crate::model::{column, row};
+    use crate::presolve::pass::gate;
+    use crate::presolve::transaction;
+    use crate::presolve::view::ranked;
+
+    // Integer columns with lower bound 0 that are equal in every standing row and in every
+    // objective, merged into the first of them, whose box becomes the sum of theirs: any split of
+    // one total over them gives every row and level the same value. A column's own gate rows count
+    // as equal when the gates are, and are added into one row (`gate::Gate`). The tie order decides
+    // which may merge: columns with no entry; columns whose one entry shares a coordinate and a
+    // scale, since the amount there is then the total's; and columns of one positive scale, each alone
+    // on its coordinate, whose coordinates no column still open names anything between: filling the
+    // lowest coordinate first is then the tie order's own best split, and a larger total ranks
+    // first exactly when the split amounts do. Nothing merges across any other arrangement.
+    pub(crate) struct Parallel;
+
+    // A column's rows, gates, costs and kind of tie entry, equal exactly when two columns may merge
+    // as far as rows and costs go.
+    type Signature = Vec<(u8, u32, i64)>;
+
+    impl Parallel {
+        const ROW: u8 = 0;
+        const GATE: u8 = 1;
+        const COST: u8 = 2;
+        const TIE: u8 = 3;
+
+        // One transaction per run, in order of the run's first column, with the entries read and the
+        // columns signed; nothing once signing would pass the limit. Under a limit each signature
+        // steps the pace, and a stop ends the pass at once with no transaction, its reading so far.
+        pub(crate) fn run(
+            view: &ranked::Ranked<'_>,
+            limit: u64,
+            pace: &mut job::Pace,
+        ) -> (Vec<transaction::Transaction>, u64, u64) {
+            let mut read = 0_u64;
+            let mut signed_columns = 0_u64;
+            let mut signed: Vec<(Signature, u32, Vec<gate::Gate>)> = Vec::new();
+            for slot in 0..view.columns() {
+                if signed_columns >= limit {
+                    return (Vec::new(), read, signed_columns);
+                }
+                let Some((signature, gates, entries)) = Parallel::signature(view, slot) else {
+                    continue;
+                };
+                read = read.saturating_add(entries);
+                signed_columns = signed_columns.saturating_add(1);
+                signed.push((signature, slot, gates));
+                let step = tally::Tally::read(entries).add(tally::Tally::scan(1));
+                if pace.step(step, entries) != job::Verdict::Go {
+                    return (Vec::new(), read, signed_columns);
+                }
+            }
+            signed.sort_by(|(one, a, _), (other, b, _)| one.cmp(other).then(a.cmp(b)));
+            let placed = Parallel::placed(view);
+            let mut runs: Vec<Vec<u32>> = signed
+                .chunk_by(|(one, _, _), (other, _, _)| one == other)
+                .filter(|class| class.len() > 1)
+                .flat_map(|class| {
+                    let columns: Vec<u32> = class.iter().map(|(_, slot, _)| *slot).collect();
+                    Parallel::runs(view, &columns, &placed)
+                })
+                .collect();
+            runs.sort();
+            let gates: BTreeMap<u32, &[gate::Gate]> = signed
+                .iter()
+                .map(|(_, slot, gates)| (*slot, gates.as_slice()))
+                .collect();
+            let found = runs
+                .iter()
+                .filter_map(|run| Parallel::merged(view, run, &gates))
+                .collect();
+
+            (found, read, signed_columns)
+        }
+
+        // A candidate's signature and gate rows, with the entries read; none for a column no merge
+        // may take.
+        fn signature(
+            view: &ranked::Ranked<'_>,
+            slot: u32,
+        ) -> Option<(Signature, Vec<gate::Gate>, u64)> {
+            let ties = view.ties(slot);
+            let fits = view.candidate(slot)
+                && view.bounds(slot).is_some_and(|held| held.lower() == 0)
+                && ties.len() <= 1;
+            if !fits {
+                return None;
+            }
+            let (mut gates, read) = gate::Gate::of(view, slot);
+            gates.sort_by_key(|listed| listed.gate);
+            // Two gate rows on one gate could not be paired with another column's.
+            if gates.windows(2).any(|pair| match pair {
+                [one, other] => one.gate == other.gate,
+                _ => false,
+            }) {
+                return None;
+            }
+            let mut signature: Signature = view
+                .rows_of(slot)
+                .iter()
+                .filter(|(listed, _)| view.row(*listed).is_some())
+                .map(
+                    |(listed, a)| match gates.iter().find(|gate| gate.row == *listed) {
+                        Some(gate) => (Parallel::GATE, gate.gate, *a),
+                        None => (Parallel::ROW, *listed, *a),
+                    },
+                )
+                .chain(
+                    view.costs(slot)
+                        .iter()
+                        .map(|(objective, c)| (Parallel::COST, *objective, *c)),
+                )
+                .chain(ties.iter().map(|(_, scale)| (Parallel::TIE, 0, *scale)))
+                .collect();
+            signature.sort_unstable();
+            let entries = read
+                .saturating_add(u64::try_from(signature.len()).unwrap_or(u64::MAX))
+                .max(1);
+
+            Some((signature, gates, entries))
+        }
+
+        // Per coordinate some entry names: how many of its entries are on a column not held at 0, and
+        // whether a column still open names it.
+        fn placed(view: &ranked::Ranked<'_>) -> BTreeMap<u32, (u32, bool)> {
+            let mut placed: BTreeMap<u32, (u32, bool)> = BTreeMap::new();
+            for slot in 0..view.columns() {
+                let Some(held) = view.bounds(slot) else {
+                    continue;
+                };
+                let zero = held.lower() == 0 && held.upper() == 0;
+                let open = held.lower() < held.upper();
+                for (coordinate, _) in view.ties(slot) {
+                    let entry = placed.entry(*coordinate).or_insert((0, false));
+                    entry.0 = entry.0.saturating_add(u32::from(!zero));
+                    entry.1 |= open;
+                }
+            }
+
+            placed
+        }
+
+        // The runs within one class of equal columns, each in the order the way back fills it.
+        fn runs(
+            view: &ranked::Ranked<'_>,
+            columns: &[u32],
+            placed: &BTreeMap<u32, (u32, bool)>,
+        ) -> Vec<Vec<u32>> {
+            let mut at: Vec<(u32, i64, u32)> = columns
+                .iter()
+                .filter_map(|slot| {
+                    let (coordinate, scale) = view.ties(*slot).first()?;
+                    Some((*coordinate, *scale, *slot))
+                })
+                .collect();
+            if at.is_empty() {
+                return vec![columns.to_vec()];
+            }
+            at.sort_unstable();
+            let shared: Vec<Vec<u32>> = at
+                .chunk_by(|(one, _, _), (other, _, _)| one == other)
+                .filter(|group| group.len() > 1)
+                .map(|group| group.iter().map(|(_, _, slot)| *slot).collect())
+                .collect();
+            // The coordinates an open column names, in order: two are next to each other when no
+            // other lies between them here.
+            let opened: Vec<u32> = placed
+                .iter()
+                .filter(|(_, (_, open))| *open)
+                .map(|(coordinate, _)| *coordinate)
+                .collect();
+            let lone: Vec<(usize, u32)> = at
+                .chunk_by(|(one, _, _), (other, _, _)| one == other)
+                .filter_map(|group| match group {
+                    [(coordinate, scale, slot)] => {
+                        let alone = placed.get(coordinate).is_some_and(|(named, _)| *named == 1);
+                        let position = opened.binary_search(coordinate).ok()?;
+                        (alone && *scale > 0).then_some((position, *slot))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let across = lone
+                .chunk_by(|(left, _), (right, _)| left.saturating_add(1) == *right)
+                .filter(|run| run.len() > 1)
+                .map(|run| run.iter().map(|(_, slot)| *slot).collect());
+
+            shared.into_iter().chain(across).collect()
+        }
+
+        // The run's transaction: every column after the first merged into it, and each of their gate
+        // rows joined into the first's row on that gate. None when a summed box, gate coefficient or
+        // side would leave its type.
+        fn merged(
+            view: &ranked::Ranked<'_>,
+            run: &[u32],
+            gates: &BTreeMap<u32, &[gate::Gate]>,
+        ) -> Option<transaction::Transaction> {
+            let (first, rest) = run.split_first()?;
+            let total = run.iter().try_fold(0_i64, |total, slot| {
+                total.checked_add(view.bounds(*slot)?.upper())
+            })?;
+            engine_column::Bounds::new(0, total).ok()?;
+            let own = gates.get(first).copied().unwrap_or_default();
+            for listed in own {
+                let coefficient = run.iter().try_fold(0_i64, |sum, slot| {
+                    let held = gates
+                        .get(slot)?
+                        .iter()
+                        .find(|gate| gate.gate == listed.gate)?;
+                    sum.checked_add(held.m)
+                })?;
+                if coefficient == 0
+                    || coefficient.unsigned_abs() > coefficient::Coefficient::LIMIT.unsigned_abs()
+                {
+                    return None;
+                }
+                let gate_bounds = view.bounds(listed.gate)?;
+                let side = i128::from(coefficient).checked_mul(i128::from(gate_bounds.lower()))?;
+                let side = i64::try_from(side).ok()?;
+                if side.unsigned_abs() > engine_column::Bounds::LIMIT.unsigned_abs() {
+                    return None;
+                }
+                let act_min =
+                    i128::from(coefficient).checked_mul(i128::from(gate_bounds.upper()))?;
+                if act_min.unsigned_abs() > i128::from(engine_column::Bounds::LIMIT).unsigned_abs()
+                {
+                    return None;
+                }
+            }
+            let mut changes = Vec::new();
+            for slot in rest {
+                changes.push(transaction::Change::Merge {
+                    column: column::Id::new(*slot),
+                    into: column::Id::new(*first),
+                });
+                for listed in gates.get(slot).copied().unwrap_or_default() {
+                    let into = own.iter().find(|gate| gate.gate == listed.gate)?;
+                    changes.push(transaction::Change::Join {
+                        row: row::Id::new(listed.row),
+                        into: row::Id::new(into.row),
+                        gate: column::Id::new(listed.gate),
+                    });
+                }
+            }
+
+            Some(transaction::Transaction::new(Vec::new(), changes, 0))
+        }
+    }
+}
+pub(crate) mod parallel_row {
+    //! Exact parallel row detection, merging, and infeasibility detection.
+    //!
+    //! # References
+    //!
+    //! - Erling D. Andersen, Knud D. Andersen (1995). Presolving in linear programming. Mathematical Programming 71(2):221-245.
+    //! - T. Achterberg, R. E. Bixby, Z. Gu, E. Rothberg, D. Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
+
+    use std::cmp::Ordering;
+    use std::collections::BTreeMap;
+
+    use crate::control::{job, tally};
+    use crate::model::row;
+    use crate::presolve::protected::guard;
+    use crate::presolve::working::canonical;
+    use crate::presolve::{outcome, transaction, view};
+
+    // Groups live `Guard::Open` rows with at least two live terms by their primitive positive-leading
+    // canonical coefficient vector (using a deterministic `BTreeMap`). Within each parallel group,
+    // either proves exact infeasibility when the tightened lower bound strictly exceeds the upper
+    // bound, or merges redundant rows pairwise into the lowest-indexed survivor row. Under a work
+    // limit, each scanned row and merge check steps `pace`, aborting immediately on a stop verdict.
+    pub(crate) struct ParallelRow;
+
+    impl ParallelRow {
+        pub(crate) fn run(
+            view: &view::Primal<'_>,
+            pace: &mut job::Pace,
+        ) -> (Vec<transaction::Transaction>, u64, job::Verdict) {
+            let mut groups: BTreeMap<Vec<(u32, i128)>, Vec<Grouped>> = BTreeMap::new();
+            let mut scanned = 0_u64;
+            for slot in 0..view.rows_len() {
+                let Some(listed) = view.row(slot) else {
+                    continue;
+                };
+                if listed.guard() != guard::Guard::Open {
+                    continue;
+                }
+                let entries = listed.entries();
+                scanned = scanned.saturating_add(entries);
+                let status = pace.step(tally::Tally::read(entries), entries.max(1));
+                if status != job::Verdict::Go {
+                    return (Vec::new(), scanned, status);
+                }
+                let Some(canon) = canonical::Canonical::canonicalize(
+                    listed.terms(),
+                    listed.lower(),
+                    listed.upper(),
+                    view.boxes(),
+                    view.opens(),
+                    view.integrality_slice(),
+                ) else {
+                    continue;
+                };
+                let Some((lo, hi)) = canon.bounds() else {
+                    continue;
+                };
+                groups.entry(canon.key).or_default().push(Grouped {
+                    row: row::Id::new(slot),
+                    scale: canon.scale,
+                    lo,
+                    hi,
+                    all_integer: canon.all_integer,
+                });
+            }
+
+            let mut transactions = Vec::new();
+            for (_, mut group) in groups {
+                if group.len() < 2 {
+                    continue;
+                }
+                group.sort_unstable_by_key(|item| item.row.get());
+                let mut best_lo: Option<((i128, u128), row::Id, u128, bool)> = None;
+                let mut best_hi: Option<((i128, u128), row::Id, u128, bool)> = None;
+                for item in &group {
+                    if let Some(lo) = item.lo
+                        && best_lo.is_none_or(|(prev, _, _, _)| {
+                            canonical::Canonical::cmp_ratio(lo, prev) == Ordering::Greater
+                        })
+                    {
+                        best_lo = Some((lo, item.row, item.scale, item.all_integer));
+                    }
+                    if let Some(hi) = item.hi
+                        && best_hi.is_none_or(|(prev, _, _, _)| {
+                            canonical::Canonical::cmp_ratio(hi, prev) == Ordering::Less
+                        })
+                    {
+                        best_hi = Some((hi, item.row, item.scale, item.all_integer));
+                    }
+                }
+                if let (Some((lo, r_lo, scale_lo, all_int)), Some((hi, r_hi, _, _))) =
+                    (best_lo, best_hi)
+                    && canonical::Canonical::cmp_ratio(lo, hi) == Ordering::Greater
+                {
+                    let proof = if r_lo == r_hi && all_int {
+                        match u64::try_from(scale_lo) {
+                            Ok(divisor) if divisor > 1 => {
+                                outcome::Contradiction::RowDivisor { row: r_lo, divisor }
+                            }
+                            _ => continue,
+                        }
+                    } else if r_lo != r_hi {
+                        outcome::Contradiction::ParallelRows {
+                            first: r_lo,
+                            second: r_hi,
+                        }
+                    } else {
+                        continue;
+                    };
+                    let conditions = match r_lo == r_hi {
+                        true => vec![transaction::Condition::Live(r_lo)],
+                        false => vec![
+                            transaction::Condition::Live(r_lo),
+                            transaction::Condition::Live(r_hi),
+                        ],
+                    };
+                    transactions.push(transaction::Transaction::new(
+                        conditions,
+                        vec![transaction::Change::Infeasible(proof)],
+                        0,
+                    ));
+                    continue;
+                }
+
+                let Some(first) = group.first() else {
+                    continue;
+                };
+                let survivor = first.row;
+                let Some(mut cur_row) = view
+                    .row(survivor.get())
+                    .map(|listed| (listed.terms().to_vec(), listed.lower(), listed.upper()))
+                else {
+                    continue;
+                };
+                let mut conditions = vec![transaction::Condition::Live(survivor)];
+                let mut changes = Vec::new();
+                for item in group.iter().skip(1) {
+                    let Some(other) = view.row(item.row.get()) else {
+                        continue;
+                    };
+                    let merge_entries = u64::try_from(cur_row.0.len())
+                        .unwrap_or(u64::MAX)
+                        .saturating_add(other.entries());
+                    scanned = scanned.saturating_add(merge_entries);
+                    let status = pace.step(tally::Tally::read(merge_entries), merge_entries.max(1));
+                    if status != job::Verdict::Go {
+                        return (Vec::new(), scanned, status);
+                    }
+                    match canonical::Canonical::merge_rows(
+                        (&cur_row.0, cur_row.1, cur_row.2),
+                        (other.terms(), other.lower(), other.upper()),
+                        view.boxes(),
+                        view.opens(),
+                        view.integrality_slice(),
+                    ) {
+                        canonical::MergeResult::Merged {
+                            terms,
+                            lower,
+                            upper,
+                        } => {
+                            cur_row = (terms, lower, upper);
+                            conditions.push(transaction::Condition::Live(item.row));
+                            changes.push(transaction::Change::MergeRow {
+                                row: item.row,
+                                into: survivor,
+                            });
+                        }
+                        canonical::MergeResult::Infeasible => {
+                            conditions.push(transaction::Condition::Live(item.row));
+                            changes.push(transaction::Change::Infeasible(
+                                outcome::Contradiction::ParallelRows {
+                                    first: survivor,
+                                    second: item.row,
+                                },
+                            ));
+                            break;
+                        }
+                        canonical::MergeResult::Invalid => {}
+                    }
+                }
+                if !changes.is_empty() {
+                    transactions.push(transaction::Transaction::new(conditions, changes, 0));
+                }
+            }
+            // Sort transactions deterministically by their first condition's row id.
+            transactions.sort_unstable_by_key(|tx| {
+                tx.conditions().first().map_or(u32::MAX, |cond| match cond {
+                    transaction::Condition::Live(id) => id.get(),
+                    transaction::Condition::Empty(id) => id.get(),
+                })
+            });
+
+            (transactions, scanned, job::Verdict::Go)
+        }
+    }
+
+    struct Grouped {
+        row: row::Id,
+        scale: u128,
+        lo: Option<(i128, u128)>,
+        hi: Option<(i128, u128)>,
+        all_integer: bool,
+    }
+}
+pub(crate) mod probe {
+    //! Binary probing by speculative exact activity propagation.
+    //!
+    //! # References
+    //!
+    //! - M. W. P. Savelsbergh (1994). Preprocessing and probing techniques for mixed integer programming problems. ORSA Journal on Computing 6(4):445-454.
+    //! - T. Achterberg, R. E. Bixby, Z. Gu, E. Rothberg, D. Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
+
+    use std::cmp::Reverse;
+    use std::collections::BTreeMap;
+
+    use crate::control::{job, tally};
+    use crate::model::column;
+    use crate::presolve::pass::{activity, clean};
+    use crate::presolve::protected::guard;
+    use crate::presolve::working::probe;
+    use crate::presolve::working::row::{liveness, open};
+    use crate::presolve::{self, outcome, record, transaction, view, working};
+
+    // Exact, deterministic binary probing pass over unfixed `[0, 1]` integer columns appearing in at
+    // least two live non-`Aside` rows. Speculatively propagates `b = 0` and `b = 1` over a sparse
+    // zero-clone overlay, committing single-side refutations as `Fixing::Probed`, two-sided refutations
+    // as exact replay-verifiable `Contradiction`s, and two-sided common bound tightenings as
+    // `Record::ProbedTightened`.
+    pub(crate) struct Probe;
+
+    // Result of running the binary probing pass on `working`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum ProbeResult {
+        Done(Vec<u32>),
+        Stopped,
+    }
+
+    impl Probe {
+        pub(crate) fn run(
+            working: &mut working::Working,
+            nonzeros: u64,
+            limit: u64,
+            pace: &mut job::Pace,
+        ) -> Result<ProbeResult, outcome::Contradiction> {
+            let Some(candidates) = Probe::candidates(working, limit, pace) else {
+                return Ok(ProbeResult::Stopped);
+            };
+            if candidates.is_empty() {
+                return Ok(ProbeResult::Done(Vec::new()));
+            }
+
+            let probe_entry_budget = probe::ProbeMath::entry_budget(nonzeros);
+            let mut probe_entries = 0_u64;
+            let mut narrowed = Vec::new();
+
+            for candidate in candidates {
+                if working.entries() >= limit || probe_entries >= probe_entry_budget {
+                    break;
+                }
+                let Ok(col_idx) = usize::try_from(candidate.column) else {
+                    continue;
+                };
+                if working.is_substituted(col_idx)
+                    || !probe::ProbeMath::is_binary(working.column_view(), col_idx)
+                {
+                    continue;
+                }
+
+                let branch_0 = probe::ProbeMath::propagate(
+                    &probe::WorkingMatrix::new(working),
+                    working.column_view(),
+                    candidate.column,
+                    0,
+                    probe::Limits::Enforced,
+                );
+                let e0 = branch_0.entries();
+                working.charge(e0);
+                probe_entries = probe_entries.saturating_add(e0);
+                if pace.step(tally::Tally::read(e0), e0.max(1)) != job::Verdict::Go {
+                    return Ok(ProbeResult::Stopped);
+                }
+
+                let branch_1 = probe::ProbeMath::propagate(
+                    &probe::WorkingMatrix::new(working),
+                    working.column_view(),
+                    candidate.column,
+                    1,
+                    probe::Limits::Enforced,
+                );
+                let e1 = branch_1.entries();
+                working.charge(e1);
+                probe_entries = probe_entries.saturating_add(e1);
+                if pace.step(tally::Tally::read(e1), e1.max(1)) != job::Verdict::Go {
+                    return Ok(ProbeResult::Stopped);
+                }
+
+                let col_id = column::Id::new(candidate.column);
+                match (branch_0, branch_1) {
+                    (
+                        probe::BranchOutcome::Infeasible { .. },
+                        probe::BranchOutcome::Infeasible { .. },
+                    ) => {
+                        let tx = transaction::Transaction::new(
+                            Vec::new(),
+                            vec![transaction::Change::ProbeFix {
+                                column: col_id,
+                                value: 1,
+                            }],
+                            0,
+                        );
+                        let applied = working.apply(&tx)?;
+                        narrowed.extend(applied);
+                        match Probe::close_infeasible(working, candidate.column, pace)? {
+                            job::Verdict::Go => {}
+                            job::Verdict::Stop(_) => return Ok(ProbeResult::Stopped),
+                        }
+                        break;
+                    }
+                    (
+                        probe::BranchOutcome::Infeasible { .. },
+                        probe::BranchOutcome::Open { .. },
+                    ) => {
+                        let tx = transaction::Transaction::new(
+                            Vec::new(),
+                            vec![transaction::Change::ProbeFix {
+                                column: col_id,
+                                value: 1,
+                            }],
+                            0,
+                        );
+                        narrowed.extend(working.apply(&tx)?);
+                    }
+                    (
+                        probe::BranchOutcome::Open { .. },
+                        probe::BranchOutcome::Infeasible { .. },
+                    ) => {
+                        let tx = transaction::Transaction::new(
+                            Vec::new(),
+                            vec![transaction::Change::ProbeFix {
+                                column: col_id,
+                                value: 0,
+                            }],
+                            0,
+                        );
+                        narrowed.extend(working.apply(&tx)?);
+                    }
+                    (
+                        probe::BranchOutcome::Open { overlay: map0, .. },
+                        probe::BranchOutcome::Open { overlay: map1, .. },
+                    ) => {
+                        let changes = Probe::common_tightenings(working, col_id, &map0, &map1);
+                        if !changes.is_empty() {
+                            let tx = transaction::Transaction::new(Vec::new(), changes, 0);
+                            narrowed.extend(working.apply(&tx)?);
+                        }
+                    }
+                }
+            }
+
+            narrowed.sort_unstable();
+            narrowed.dedup();
+
+            Ok(ProbeResult::Done(narrowed))
+        }
+
+        // Collect unfixed binary columns appearing in at least two distinct live non-`Aside` rows,
+        // ranked deterministically by descending live non-`Aside` degree then ascending column slot.
+        fn candidates(
+            working: &mut working::Working,
+            limit: u64,
+            pace: &mut job::Pace,
+        ) -> Option<Vec<Candidate>> {
+            let num_columns = working.boxes().len();
+            let mut candidates = Vec::new();
+            for col_idx in 0..num_columns {
+                if working.entries() >= limit {
+                    break;
+                }
+                if working.is_substituted(col_idx)
+                    || !probe::ProbeMath::is_binary(working.column_view(), col_idx)
+                {
+                    continue;
+                }
+                let (scan, non_aside_scan, degree) = {
+                    let Some(incident) = working.by_column().get(col_idx) else {
+                        continue;
+                    };
+                    let scan = u64::try_from(incident.len()).unwrap_or(u64::MAX);
+                    let mut non_aside_scan = 0_u64;
+                    let mut degree = 0_usize;
+                    let mut prev: Option<u32> = None;
+                    for &(row_slot, coeff) in incident {
+                        let Ok(row_idx) = usize::try_from(row_slot) else {
+                            continue;
+                        };
+                        let Some(listed) = working.rows().get(row_idx) else {
+                            continue;
+                        };
+                        if listed.guard() == guard::Guard::Aside {
+                            continue;
+                        }
+                        non_aside_scan = non_aside_scan.saturating_add(1);
+                        if coeff == 0 || prev == Some(row_slot) {
+                            continue;
+                        }
+                        prev = Some(row_slot);
+                        if listed.liveness() == liveness::Liveness::Live {
+                            degree = degree.saturating_add(1);
+                        }
+                    }
+                    (scan, non_aside_scan, degree)
+                };
+                working.charge(non_aside_scan);
+                if pace.step(tally::Tally::read(scan), scan.max(1)) != job::Verdict::Go {
+                    return None;
+                }
+                if (2..=probe::MAX_CANDIDATE_DEGREE).contains(&degree)
+                    && let Ok(column) = u32::try_from(col_idx)
+                {
+                    candidates.push(Candidate { degree, column });
+                }
+            }
+
+            candidates.sort_unstable_by_key(|c| (Reverse(c.degree), c.column));
+            candidates.truncate(probe::MAX_CANDIDATES);
+
+            Some(candidates)
+        }
+
+        // After committing `b = 1` (justified by `b = 0` infeasible) when `b = 1` was also proved
+        // infeasible, run exact `Clean` + `Activity` propagation from `b` so `Working` records the
+        // exact intermediate `Tightened` steps and returns a replay-verifiable `Contradiction`.
+        fn close_infeasible(
+            working: &mut working::Working,
+            col_slot: u32,
+            pace: &mut job::Pace,
+        ) -> Result<job::Verdict, outcome::Contradiction> {
+            let mut dirty = working.rows_of(&[col_slot]);
+            for _ in 0..probe::REPLAY_MAX_BRANCH_PASSES {
+                if dirty.is_empty() {
+                    break;
+                }
+                let before = working.entries();
+                let found = clean::Clean::run(&view::Primal::new(working), &dirty);
+                presolve::Presolve::apply(working, &found)?;
+                let found = activity::Activity::run(&view::Primal::new(working), &dirty);
+                let step_narrowed = presolve::Presolve::apply(working, &found)?;
+                let spent = working.entries().saturating_sub(before);
+                let verdict = pace.step(tally::Tally::read(spent), spent.max(1));
+                if verdict != job::Verdict::Go {
+                    return Ok(verdict);
+                }
+                dirty = working.rows_of(&step_narrowed);
+            }
+
+            Ok(job::Verdict::Go)
+        }
+
+        // Intersect the two open branch overlays on every column `k != probe` narrowed in both
+        // branches, returning exact `ProbeTighten` changes in ascending column order.
+        fn common_tightenings(
+            working: &working::Working,
+            probe: column::Id,
+            map0: &BTreeMap<u32, probe::BranchBound>,
+            map1: &BTreeMap<u32, probe::BranchBound>,
+        ) -> Vec<transaction::Change> {
+            let boxes = working.boxes();
+            let opens = working.opens();
+            let mut changes = Vec::new();
+            for (&col_slot, &b0) in map0 {
+                if col_slot == probe.get() {
+                    continue;
+                }
+                let Some(&b1) = map1.get(&col_slot) else {
+                    continue;
+                };
+                let Ok(col_idx) = usize::try_from(col_slot) else {
+                    continue;
+                };
+                if working.is_substituted(col_idx) {
+                    continue;
+                }
+                let Some(&cur) = boxes.get(col_idx) else {
+                    continue;
+                };
+                let cur_open = open::Open::at(opens, col_idx);
+                let col_id = column::Id::new(col_slot);
+                if !b0.open.lower && !b1.open.lower {
+                    let common_lo = b0.bounds.lower().min(b1.bounds.lower());
+                    if cur_open.lower || common_lo > cur.lower() {
+                        changes.push(transaction::Change::ProbeTighten {
+                            column: col_id,
+                            side: record::Side::Lower,
+                            value: common_lo,
+                            probe,
+                        });
+                    }
+                }
+                if !b0.open.upper && !b1.open.upper {
+                    let common_hi = b0.bounds.upper().max(b1.bounds.upper());
+                    if cur_open.upper || common_hi < cur.upper() {
+                        changes.push(transaction::Change::ProbeTighten {
+                            column: col_id,
+                            side: record::Side::Upper,
+                            value: common_hi,
+                            probe,
+                        });
+                    }
+                }
+            }
+
+            changes
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Candidate {
+        degree: usize,
+        column: u32,
+    }
+}
+pub(crate) mod substitute {
+    //! Exact capped unit-pivot implied-free equality substitution.
+    //!
+    //! # References
+    //!
+    //! - Erling D. Andersen, Knud D. Andersen (1995). Presolving in linear programming. Mathematical Programming 71(2):221-245.
+    //! - T. Achterberg, R. E. Bixby, Z. Gu, E. Rothberg, D. Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
+
+    use crate::control::{job, tally};
+    use crate::model::{column, row};
+    use crate::presolve::protected::guard;
+    use crate::presolve::working::reshape::objective;
+    use crate::presolve::working::row::liveness;
+    use crate::presolve::working::substitute;
+    use crate::presolve::{transaction, working};
+
+    // Exact capped unit-pivot implied-free equality substitution over live `Guard::Open` equality rows
+    // with `2 <= live_len <= MAX_LIVE_LEN`. Candidates in each row are ordered deterministically by
+    // ascending live column degree and then canonical column slot; each accepted substitution commits
+    // atomically through `Working::apply` so subsequent rows immediately see updated incidences and
+    // never form substitution cycles. Every scanned row, incidence list, objective scan, and simulated
+    // rewrite step is metered to both `working` and `pace`, aborting immediately on a stop verdict or
+    // when `working.entries()` reaches `limit`.
+    pub(crate) struct Substitute;
+
+    impl Substitute {
+        pub(crate) fn run(
+            working: &mut working::Working,
+            rows: &[u32],
+            limit: u64,
+            pace: &mut job::Pace,
+        ) -> job::Verdict {
+            for &row_slot in rows {
+                if working.entries() >= limit {
+                    break;
+                }
+                let Ok(row_idx) = usize::try_from(row_slot) else {
+                    continue;
+                };
+                let (read, folded) = {
+                    let Some(listed) = working.rows().get(row_idx) else {
+                        continue;
+                    };
+                    if listed.liveness() != liveness::Liveness::Live
+                        || listed.guard() != guard::Guard::Open
+                        || listed.lower().is_none()
+                        || listed.lower() != listed.upper()
+                    {
+                        continue;
+                    }
+                    let read = listed.entries();
+                    let folded = substitute::SubMath::fold_equality(
+                        listed.terms(),
+                        listed.lower(),
+                        listed.upper(),
+                        working.boxes(),
+                        working.opens(),
+                        working.integrality(),
+                    );
+                    (read, folded)
+                };
+                working.charge(read);
+                let status = pace.step(tally::Tally::read(read), read.max(1));
+                if status != job::Verdict::Go {
+                    return status;
+                }
+                let Some((eff_rhs, live, fixed_all_int)) = folded else {
+                    continue;
+                };
+                if !(2..=substitute::MAX_LIVE_LEN).contains(&live.len()) {
+                    continue;
+                }
+                let live_all_int = live.iter().all(|&(slot, _)| {
+                    usize::try_from(slot)
+                        .ok()
+                        .and_then(|idx| working.integrality().get(idx))
+                        == Some(&column::Integrality::Integer)
+                });
+
+                // Collect eligible unit-pivot columns with their live column degrees.
+                let mut candidates: Vec<(usize, u32, i64)> = Vec::new();
+                for &(col_slot, a_k) in &live {
+                    if a_k != 1 && a_k != -1 {
+                        continue;
+                    }
+                    let Ok(col_idx) = usize::try_from(col_slot) else {
+                        continue;
+                    };
+                    if working.is_substituted(col_idx)
+                        || working.protected().column(col_idx) != guard::Guard::Open
+                        || working.in_protected_objective(col_idx)
+                    {
+                        continue;
+                    }
+                    let Some(&kind_k) = working.integrality().get(col_idx) else {
+                        continue;
+                    };
+                    if kind_k == column::Integrality::Integer && !(fixed_all_int && live_all_int) {
+                        continue;
+                    }
+                    let (scan, all_open, live_degree) = {
+                        let Some(incident) = working.by_column().get(col_idx) else {
+                            continue;
+                        };
+                        let scan = u64::try_from(incident.len()).unwrap_or(u64::MAX);
+                        let mut all_open = true;
+                        let mut live_degree = 0_usize;
+                        for &(other_slot, _) in incident {
+                            let Ok(other_idx) = usize::try_from(other_slot) else {
+                                all_open = false;
+                                break;
+                            };
+                            let Some(other) = working.rows().get(other_idx) else {
+                                continue;
+                            };
+                            if other.liveness() != liveness::Liveness::Live {
+                                continue;
+                            }
+                            if other.guard() != guard::Guard::Open {
+                                all_open = false;
+                                break;
+                            }
+                            live_degree = live_degree.saturating_add(1);
+                        }
+                        (scan, all_open, live_degree)
+                    };
+                    working.charge(scan);
+                    let status = pace.step(tally::Tally::read(scan), scan.max(1));
+                    if status != job::Verdict::Go {
+                        return status;
+                    }
+                    if all_open {
+                        candidates.push((live_degree, col_slot, a_k));
+                    }
+                }
+                if candidates.is_empty() {
+                    continue;
+                }
+                candidates.sort_unstable_by_key(|&(degree, col_slot, _)| (degree, col_slot));
+
+                let chosen = match Substitute::select_pivot(
+                    working,
+                    row_slot,
+                    eff_rhs,
+                    &live,
+                    &candidates,
+                    limit,
+                    pace,
+                ) {
+                    Ok(choice) => choice,
+                    Err(status) => return status,
+                };
+                if let Some(col_slot) = chosen {
+                    let row_id = row::Id::new(row_slot);
+                    let col_id = column::Id::new(col_slot);
+                    let before = working.entries();
+                    let tx = transaction::Transaction::new(
+                        vec![transaction::Condition::Live(row_id)],
+                        vec![transaction::Change::Substitute {
+                            column: col_id,
+                            row: row_id,
+                        }],
+                        0,
+                    );
+                    let _ = working.apply(&tx);
+                    let spent = working.entries().saturating_sub(before);
+                    let status = pace.step(tally::Tally::read(spent), spent.max(1));
+                    if status != job::Verdict::Go {
+                        return status;
+                    }
+                }
+            }
+
+            job::Verdict::Go
+        }
+
+        // Screen sorted `(live_degree, col_slot, a_k)` candidates for exact implied-freeness, fill-in
+        // cap, and exact overflow guards while stepping `pace` on every incidence list, simulated row,
+        // and objective scan.
+        fn select_pivot(
+            working: &mut working::Working,
+            row_slot: u32,
+            eff_rhs: i128,
+            live: &[(u32, i64)],
+            candidates: &[(usize, u32, i64)],
+            limit: u64,
+            pace: &mut job::Pace,
+        ) -> Result<Option<u32>, job::Verdict> {
+            for &(_, col_slot, a_k) in candidates {
+                if working.entries() >= limit {
+                    return Ok(None);
+                }
+                let Some(formula) = substitute::SubMath::build_implied_free(
+                    eff_rhs,
+                    live,
+                    col_slot,
+                    a_k,
+                    working.boxes(),
+                    working.opens(),
+                    substitute::Limits::Enforced,
+                ) else {
+                    continue;
+                };
+                let Ok(col_idx) = usize::try_from(col_slot) else {
+                    continue;
+                };
+                let incident: Vec<u32> = working
+                    .by_column()
+                    .get(col_idx)
+                    .map(|entries| entries.iter().map(|(r, _)| *r).collect())
+                    .unwrap_or_default();
+                let inc_len = u64::try_from(incident.len()).unwrap_or(u64::MAX);
+                working.charge(inc_len);
+                let status = pace.step(tally::Tally::read(inc_len), inc_len.max(1));
+                if status != job::Verdict::Go {
+                    return Err(status);
+                }
+                let mut net_fill = 0_i64;
+                let mut rows_ok = true;
+                for other_slot in incident {
+                    if working.entries() >= limit {
+                        return Ok(None);
+                    }
+                    if other_slot == row_slot {
+                        continue;
+                    }
+                    let Ok(other_idx) = usize::try_from(other_slot) else {
+                        rows_ok = false;
+                        break;
+                    };
+                    let Some(other) = working.rows().get(other_idx) else {
+                        continue;
+                    };
+                    if other.liveness() != liveness::Liveness::Live {
+                        continue;
+                    }
+                    if other.guard() != guard::Guard::Open {
+                        rows_ok = false;
+                        break;
+                    }
+                    let read = other.entries();
+                    let rewritten = substitute::SubMath::substitute_into_row(
+                        other.terms(),
+                        other.lower(),
+                        other.upper(),
+                        working.boxes(),
+                        working.opens(),
+                        &formula,
+                        substitute::Limits::Enforced,
+                    );
+                    working.charge(read);
+                    let status = pace.step(tally::Tally::read(read), read.max(1));
+                    if status != job::Verdict::Go {
+                        return Err(status);
+                    }
+                    let Some(rewritten) = rewritten else {
+                        rows_ok = false;
+                        break;
+                    };
+                    let Some(next_fill) = net_fill.checked_add(rewritten.net_fill) else {
+                        rows_ok = false;
+                        break;
+                    };
+                    net_fill = next_fill;
+                }
+                if !rows_ok || net_fill > substitute::MAX_FILL_IN {
+                    continue;
+                }
+
+                let mut objs_ok = true;
+                for obj_idx in 0..working.objectives().len() {
+                    if working.entries() >= limit {
+                        return Ok(None);
+                    }
+                    let (charge, ok) = {
+                        let Some(obj) = working.objectives().get(obj_idx) else {
+                            continue;
+                        };
+                        let obj_len = u64::try_from(obj.terms().len()).unwrap_or(u64::MAX);
+                        if !obj.contains(col_slot) {
+                            (obj_len, true)
+                        } else if obj.guard() == objective::ObjectiveGuard::Pinned {
+                            (obj_len, false)
+                        } else {
+                            let level_offsets = working
+                                .objective_levels()
+                                .get(obj_idx)
+                                .map_or(&[][..], Vec::as_slice);
+                            let ok = obj.can_substitute(
+                                working.boxes(),
+                                working.opens(),
+                                &formula,
+                                level_offsets,
+                            );
+                            (obj_len.saturating_mul(2), ok)
+                        }
+                    };
+                    working.charge(charge);
+                    let status = pace.step(tally::Tally::read(charge), charge.max(1));
+                    if status != job::Verdict::Go {
+                        return Err(status);
+                    }
+                    if !ok {
+                        objs_ok = false;
+                        break;
+                    }
+                }
+                if objs_ok {
+                    return Ok(Some(col_slot));
+                }
+            }
+
+            Ok(None)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use milp_simplex::{column as engine_column, row as engine_row};
+
+        use crate::invariant;
+        use crate::model::{builder, column, level, row};
+        use crate::presolve::{self, outcome, settings};
+        use crate::space::hold;
+
+        struct NoHolds;
+
+        impl hold::HoldLowering for NoHolds {
+            fn hold(
+                &self,
+                _level: level::Id,
+                _value: i128,
+            ) -> Result<hold::Effect, invariant::Error> {
+                Ok(hold::Effect::new(Vec::new(), Vec::new()))
+            }
+
+            fn cap(&self, level: level::Id, value: i128) -> Result<hold::Effect, invariant::Error> {
+                self.hold(level, value)
+            }
+
+            fn support(&self, _level: level::Id) -> (Vec<column::Id>, Vec<row::Id>) {
+                (Vec::new(), Vec::new())
+            }
+        }
+
+        fn make_bounds(lo: i64, hi: i64) -> Result<engine_column::Bounds, &'static str> {
+            engine_column::Bounds::new(lo, hi).map_err(|_| "invalid bounds")
+        }
+
+        #[test]
+        fn objective_screening_limit_overflow_and_pinned() -> Result<(), &'static str> {
+            let factor = 1_i64 << 20;
+            let s = settings::Settings::strengthened();
+
+            // 1. Exact Coefficient::LIMIT in objective is admitted via `can_substitute`.
+            {
+                let mut built = builder::Builder::new();
+                let pivot = built
+                    .column(
+                        make_bounds(-2 * factor, 2 * factor)?,
+                        column::Integrality::Integer,
+                    )
+                    .map_err(|_| "col")?;
+                let x1 = built
+                    .column(make_bounds(-1, 1)?, column::Integrality::Integer)
+                    .map_err(|_| "col")?;
+                let x2 = built
+                    .column(make_bounds(0, 5)?, column::Integrality::Integer)
+                    .map_err(|_| "col")?;
+                built
+                    .row(
+                        vec![(pivot, 1), (x1, -factor)],
+                        engine_row::Range::Equal(0),
+                        row::Origin::Model(row::Tag::new(0)),
+                    )
+                    .map_err(|_| "row")?;
+                built
+                    .row(
+                        vec![(pivot, 1), (x2, 1)],
+                        engine_row::Range::AtMost(10),
+                        row::Origin::Model(row::Tag::new(1)),
+                    )
+                    .map_err(|_| "row")?;
+                let obj = built
+                    .objective(vec![(pivot, factor), (x2, 1)])
+                    .map_err(|_| "obj")?;
+                built
+                    .level(level::Level::new(
+                        obj,
+                        0,
+                        Some(1),
+                        level::Rule::Exact,
+                        None,
+                        level::Position::Last,
+                    ))
+                    .map_err(|_| "level")?;
+                let problem = built.build();
+                let outcome::Outcome::Reduced(reduced) =
+                    presolve::Presolve::new(s).run(&problem, &NoHolds)
+                else {
+                    return Err("expected substitution at exact Coefficient::LIMIT");
+                };
+                assert_eq!(reduced.counts().substituted, 1);
+            }
+
+            // 2. One past Coefficient::LIMIT in objective is rejected by `can_substitute`.
+            {
+                let mut built = builder::Builder::new();
+                let pivot = built
+                    .column(
+                        make_bounds(-2 * factor, 2 * factor)?,
+                        column::Integrality::Integer,
+                    )
+                    .map_err(|_| "col")?;
+                let x1 = built
+                    .column(make_bounds(-1, 1)?, column::Integrality::Integer)
+                    .map_err(|_| "col")?;
+                let x2 = built
+                    .column(make_bounds(0, 5)?, column::Integrality::Integer)
+                    .map_err(|_| "col")?;
+                built
+                    .row(
+                        vec![(pivot, 1), (x1, -factor)],
+                        engine_row::Range::Equal(0),
+                        row::Origin::Model(row::Tag::new(0)),
+                    )
+                    .map_err(|_| "row")?;
+                built
+                    .row(
+                        vec![(pivot, 1), (x2, 1)],
+                        engine_row::Range::AtMost(10),
+                        row::Origin::Model(row::Tag::new(1)),
+                    )
+                    .map_err(|_| "row")?;
+                let obj = built
+                    .objective(vec![(pivot, factor + 1), (x2, 1)])
+                    .map_err(|_| "obj")?;
+                built
+                    .level(level::Level::new(
+                        obj,
+                        0,
+                        Some(1),
+                        level::Rule::Exact,
+                        None,
+                        level::Position::Last,
+                    ))
+                    .map_err(|_| "level")?;
+                let problem = built.build();
+                let res = presolve::Presolve::new(s).run(&problem, &NoHolds);
+                assert_eq!(res.counts().substituted, 0);
+            }
+
+            // 3. Pinned objective rejects substitution even when arithmetic fits.
+            {
+                let mut built = builder::Builder::new();
+                let pivot = built
+                    .column(make_bounds(-10, 10)?, column::Integrality::Integer)
+                    .map_err(|_| "col")?;
+                let x1 = built
+                    .column(make_bounds(-1, 1)?, column::Integrality::Integer)
+                    .map_err(|_| "col")?;
+                let x2 = built
+                    .column(make_bounds(0, 5)?, column::Integrality::Integer)
+                    .map_err(|_| "col")?;
+                built
+                    .row(
+                        vec![(pivot, 1), (x1, -2)],
+                        engine_row::Range::Equal(0),
+                        row::Origin::Model(row::Tag::new(0)),
+                    )
+                    .map_err(|_| "row")?;
+                built
+                    .row(
+                        vec![(pivot, 1), (x2, 1)],
+                        engine_row::Range::AtMost(10),
+                        row::Origin::Model(row::Tag::new(1)),
+                    )
+                    .map_err(|_| "row")?;
+                let lvl_row = built
+                    .row(
+                        vec![(pivot, 1), (x2, 1)],
+                        engine_row::Range::AtMost(20),
+                        row::Origin::Level(level::Id::new(0)),
+                    )
+                    .map_err(|_| "lvl row")?;
+                let obj = built
+                    .objective(vec![(pivot, 1), (x2, 1)])
+                    .map_err(|_| "obj")?;
+                built
+                    .level(level::Level::new(
+                        obj,
+                        0,
+                        Some(1),
+                        level::Rule::Exact,
+                        Some(lvl_row),
+                        level::Position::Last,
+                    ))
+                    .map_err(|_| "level")?;
+                let problem = built.build();
+                let res = presolve::Presolve::new(s).run(&problem, &NoHolds);
+                assert_eq!(res.counts().substituted, 0);
+            }
+
+            Ok(())
+        }
+    }
+}
+
+pub(crate) mod activity {
+    use crate::model::{column, row};
+    use crate::presolve::working::row::span;
+    use crate::presolve::{implied, outcome, record, transaction, view};
+
+    // The bounds each row given puts on its columns from its activity over the boxes: on each side,
+    // the room the side leaves once every other column is at its best, divided by the column's
+    // coefficient, an integer column's bound rounded inwards and a continuous one's outwards. A
+    // singleton row's bound is the row itself, exact for an integer column and for a continuous one
+    // whose side divides. Every bound holds at every point that meets the row.
+    pub(crate) struct Activity;
+
+    impl Activity {
+        pub(crate) fn run(view: &view::Primal<'_>, rows: &[u32]) -> Vec<transaction::Transaction> {
+            rows.iter()
+                .filter_map(|slot| {
+                    let listed = view.row(*slot)?;
+                    let id = row::Id::new(*slot);
+                    let span = span::Span::over(listed.terms(), view.boxes(), view.opens())?;
+                    if !span.narrows(listed.lower(), listed.upper()) {
+                        return None;
+                    }
+                    let changes: Vec<transaction::Change> = listed
+                        .terms()
+                        .iter()
+                        .flat_map(|(column, a)| {
+                            let sides = (listed.lower(), listed.upper());
+                            Activity::term(view, id, &span, sides, *column, *a)
+                                .into_iter()
+                                .flatten()
+                        })
+                        .collect();
+
+                    Some(transaction::Transaction::new(
+                        vec![transaction::Condition::Live(id)],
+                        changes,
+                        listed.entries().saturating_mul(2),
+                    ))
+                })
+                .collect()
+        }
+
+        // The bounds the row's sides put on one column, where they narrow its box. A free side has no
+        // value to pass, so only a bound past the other side, where that one is a bound, proves the
+        // row unreachable; a bound on a free side within the magnitude limit is the side's own from
+        // then on.
+        fn term(
+            view: &view::Primal<'_>,
+            row: row::Id,
+            span: &span::Span,
+            sides: (Option<i128>, Option<i128>),
+            column: u32,
+            a: i64,
+        ) -> [Option<transaction::Change>; 2] {
+            let Some(listed) = usize::try_from(column)
+                .ok()
+                .and_then(|slot| view.boxes().get(slot))
+            else {
+                return [None, None];
+            };
+            let free = view.open(column);
+            if listed.lower() == listed.upper() && !free.any() {
+                return [None, None];
+            }
+            let derived =
+                implied::Implied::of(span, sides, a, (*listed, free), view.integrality(column));
+            let id = column::Id::new(column);
+            let (box_lower, box_upper) = (i128::from(listed.lower()), i128::from(listed.upper()));
+            let limit = i128::from(milp_simplex::column::Bounds::LIMIT);
+            let tighten = |side, value: i128| {
+                Some(transaction::Change::Tighten {
+                    column: id,
+                    side,
+                    value: i64::try_from(value).ok()?,
+                    row,
+                })
+            };
+
+            derived.map(|derived| {
+                let (side, value) = derived?;
+                match side {
+                    record::Side::Upper if !free.lower && value < box_lower => {
+                        Some(transaction::Change::Infeasible(
+                            outcome::Contradiction::Column { column: id, row },
+                        ))
+                    }
+                    record::Side::Lower if !free.upper && value > box_upper => {
+                        Some(transaction::Change::Infeasible(
+                            outcome::Contradiction::Column { column: id, row },
+                        ))
+                    }
+                    _ if free.any() && value.abs() > limit => None,
+                    record::Side::Upper if free.upper || value < box_upper => tighten(side, value),
+                    record::Side::Lower if free.lower || value > box_lower => tighten(side, value),
+                    record::Side::Upper | record::Side::Lower => None,
+                }
+            })
+        }
+    }
+}
+
+pub(crate) mod clean {
+    use crate::model::row;
+    use crate::presolve::protected::guard;
+    use crate::presolve::working::row::span;
+    use crate::presolve::{outcome, transaction, view};
+
+    // The rows given that no point of the boxes meets, which prove the problem has no point, and the
+    // removable rows every point of the boxes meets, an empty row or one whose columns are all fixed
+    // among them. A row whose activity passes i128 is left as it is, and a side a free side reaches
+    // without bound is neither missed nor met by the boxes alone.
+    pub(crate) struct Clean;
+
+    impl Clean {
+        pub(crate) fn run(view: &view::Primal<'_>, rows: &[u32]) -> Vec<transaction::Transaction> {
+            rows.iter()
+                .filter_map(|slot| {
+                    let listed = view.row(*slot)?;
+                    let read = listed.entries();
+                    let id = row::Id::new(*slot);
+                    let change = match span::Span::over(listed.terms(), view.boxes(), view.opens())
+                    {
+                        Some(span) if span.misses(listed.lower(), listed.upper()) => Some(
+                            transaction::Change::Infeasible(outcome::Contradiction::Row(id)),
+                        ),
+                        Some(span)
+                            if listed.guard() == guard::Guard::Open
+                                && span.within(listed.lower(), listed.upper()) =>
+                        {
+                            Some(transaction::Change::Remove(id))
+                        }
+                        Some(_) | None => None,
+                    };
+
+                    Some(transaction::Transaction::new(
+                        vec![transaction::Condition::Live(id)],
+                        change.into_iter().collect(),
+                        read,
+                    ))
+                })
+                .collect()
+        }
+    }
+}
+
+pub(crate) mod empty {
+    use crate::model::column;
+    use crate::presolve::protected::guard;
+    use crate::presolve::working::reshape::cost;
+    use crate::presolve::{transaction, view};
+
+    // Each column that meets no standing row, is not protected and ranks nothing (no objective term
+    // and no tie entry): any value of its box gives every point the same values, so it is given the
+    // value of its box nearest zero. A column some objective names is left for a reduction that may
+    // read the costs, and a column with a free side keeps it: it is given no value.
+    pub(crate) struct Empty;
+
+    impl Empty {
+        pub(crate) fn run(view: &view::Primal<'_>) -> Vec<transaction::Transaction> {
+            (0..view.columns())
+                .filter_map(|slot| {
+                    let listed = view.boxes().get(usize::try_from(slot).ok()?)?;
+                    let locks = view.locks(slot);
+                    let free = locks.up() == 0
+                        && locks.down() == 0
+                        && view.guard(slot) == guard::Guard::Open
+                        && view.cost(slot) == cost::Cost::Free
+                        && !view.substituted(slot)
+                        && !view.open(slot).any()
+                        && listed.lower() < listed.upper();
+                    if !free {
+                        return None;
+                    }
+                    let value = 0_i64.clamp(listed.lower(), listed.upper());
+                    let id = column::Id::new(slot);
+
+                    Some(transaction::Transaction::new(
+                        vec![transaction::Condition::Empty(id)],
+                        vec![transaction::Change::Choose { column: id, value }],
+                        1,
+                    ))
+                })
+                .collect()
+        }
+    }
+}
+
+pub(crate) mod gate {
+    use milp_simplex::column;
+
+    use crate::presolve::protected::guard;
+    use crate::presolve::view::{bearing, ranked};
+
+    // A column's own gate row: a removable row with only an upper side whose columns not at one
+    // value are the column, with a positive coefficient `a`, and one integer gate with a negative
+    // coefficient `-m`; with the gate at its lower bound the row holds the column at 0, its own lower
+    // bound, exactly, and with the gate one higher every value of the column's box meets it. So the
+    // row says only that the column is 0 while the gate is at its lower bound, and two columns behind
+    // one gate differ on such rows in nothing a point can tell.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Gate {
+        pub(crate) row: u32,
+        pub(crate) gate: u32,
+        pub(crate) a: i64,
+        pub(crate) m: i64,
+    }
+
+    impl Gate {
+        // The column's own gate rows in row order, with the entries read.
+        pub(crate) fn of(view: &ranked::Ranked<'_>, column: u32) -> (Vec<Gate>, u64) {
+            let mut read = 0_u64;
+            let gates = view
+                .rows_of(column)
+                .iter()
+                .filter_map(|(slot, a)| {
+                    read = read.saturating_add(1);
+                    let bearing = view.bearing_of(*slot)?;
+                    let gate = match bearing.pair? {
+                        (one, other) if one == column => other,
+                        (one, other) if other == column => one,
+                        _ => return None,
+                    };
+                    let listed = view.row(*slot)?;
+                    let (_, m) = listed.terms().iter().find(|(held, _)| *held == gate)?;
+                    let shaped = Gate::closes(
+                        (*a, *m),
+                        (view.bounds(column)?, view.bounds(gate)?),
+                        view.integer(gate),
+                        (listed.guard(), (listed.lower(), listed.upper())),
+                        bearing.constant,
+                    );
+
+                    shaped.then_some(Gate {
+                        row: *slot,
+                        gate,
+                        a: *a,
+                        m: *m,
+                    })
+                })
+                .collect();
+
+            (gates, read)
+        }
+
+        // Whether a removable row with only an upper side, whose columns not at one value are the
+        // column with coefficient `a` and an integer gate with `m`, is the column's own gate row:
+        // the gate at its lower bound holds the column at 0, its own lower bound, and one higher
+        // leaves its whole box.
+        pub(crate) fn closes(
+            (a, m): (i64, i64),
+            (own, at): (column::Bounds, column::Bounds),
+            integer: bool,
+            (guard, (lower, upper)): (guard::Guard, (Option<i128>, Option<i128>)),
+            constant: i128,
+        ) -> bool {
+            let Some(upper) = upper.and_then(|upper| upper.checked_sub(constant)) else {
+                return false;
+            };
+            let Some(closed) = i128::from(m).checked_mul(i128::from(at.lower())) else {
+                return false;
+            };
+
+            guard == guard::Guard::Open
+                && lower.is_none()
+                && a > 0
+                && m < 0
+                && integer
+                && own.lower() == 0
+                && upper == closed
+                && i128::from(a) * i128::from(own.upper()) <= -i128::from(m)
+        }
+
+        // The column's own gate row at this row of it, as `Gate::of` reads it, over the bearings, sides
+        // and guards of every row, the row's terms and every column's box and integrality.
+        pub(crate) fn at(
+            column: u32,
+            (row, a): (u32, i64),
+            (bearings, sides, guards): (
+                &[bearing::Bearing],
+                &[(Option<i128>, Option<i128>)],
+                &[guard::Guard],
+            ),
+            terms: &[(u32, i64)],
+            (boxes, integer): (&[column::Bounds], &[bool]),
+        ) -> Option<Gate> {
+            let at = usize::try_from(row).ok()?;
+            let found = bearings.get(at)?;
+            let other = match found.pair? {
+                (one, other) if one == column => other,
+                (one, other) if other == column => one,
+                _ => return None,
+            };
+            let (_, m) = terms.iter().find(|(held, _)| *held == other)?;
+            let shaped = Gate::closes(
+                (a, *m),
+                (
+                    *boxes.get(usize::try_from(column).ok()?)?,
+                    *boxes.get(usize::try_from(other).ok()?)?,
+                ),
+                *integer.get(usize::try_from(other).ok()?)?,
+                (*guards.get(at)?, *sides.get(at)?),
+                found.constant,
+            );
+
+            shaped.then_some(Gate {
+                row,
+                gate: other,
+                a,
+                m: *m,
+            })
+        }
+    }
+}
+
+pub(crate) mod gcd {
+    use crate::model::row;
+    use crate::presolve::protected::guard;
+    use crate::presolve::working::strengthen;
+    use crate::presolve::{outcome, transaction, view};
+
+    // Exact GCD division and integer RHS rounding on live `Guard::Open` rows whose unfixed terms are
+    // all integer columns. Fixed columns are folded into the sides first; if the GCD of the live
+    // coefficients exceeds 1, dividing and tightening `lower` upward / `upper` downward either yields
+    // an equivalent tighter row or proves exact infeasibility when `lower' > upper'`.
+    pub(crate) struct Gcd;
+
+    impl Gcd {
+        pub(crate) fn run(
+            view: &view::Primal<'_>,
+            rows: &[u32],
+        ) -> (Vec<transaction::Transaction>, u64) {
+            let mut transactions = Vec::new();
+            let mut scanned = 0_u64;
+            for &slot in rows {
+                let Some(listed) = view.row(slot) else {
+                    continue;
+                };
+                if listed.guard() != guard::Guard::Open {
+                    continue;
+                }
+                let read = listed.entries();
+                scanned = scanned.saturating_add(read);
+                let Some(divisor) = strengthen::RowMath::row_gcd(
+                    listed.terms(),
+                    listed.lower(),
+                    listed.upper(),
+                    view.boxes(),
+                    view.opens(),
+                    view.integrality_slice(),
+                ) else {
+                    continue;
+                };
+                scanned = scanned.saturating_add(read);
+                let id = row::Id::new(slot);
+                let proposal = match strengthen::RowMath::apply_scale(
+                    listed.terms(),
+                    listed.lower(),
+                    listed.upper(),
+                    view.boxes(),
+                    view.opens(),
+                    view.integrality_slice(),
+                    divisor,
+                ) {
+                    strengthen::ScaleResult::Scaled { .. } => {
+                        transaction::Change::ScaleRow { row: id, divisor }
+                    }
+                    strengthen::ScaleResult::Infeasible => {
+                        transaction::Change::Infeasible(outcome::Contradiction::RowDivisor {
+                            row: id,
+                            divisor,
+                        })
+                    }
+                    strengthen::ScaleResult::Invalid => continue,
+                };
+
+                transactions.push(transaction::Transaction::new(
+                    vec![transaction::Condition::Live(id)],
+                    vec![proposal],
+                    0,
+                ));
+            }
+
+            (transactions, scanned)
+        }
+    }
+}
+
+pub(crate) mod implied_int {
+    use crate::model::{column, row};
+    use crate::presolve::protected::guard;
+    use crate::presolve::working::substitute;
+    use crate::presolve::{transaction, view};
+
+    // Detects live `Guard::Open` equality rows that mathematically force a single live continuous
+    // column to take an integer value at every feasible point (all fixed columns are integer, and the
+    // continuous column's coefficient magnitude divides both the folded effective RHS and every other
+    // live integer term's coefficient). Runs before GCD, coefficient tightening, and parallel row
+    // merging in each round so newly implied-integer columns immediately unlock integer strengthening.
+    pub(crate) struct ImpliedInt;
+
+    impl ImpliedInt {
+        pub(crate) fn run(
+            view: &view::Primal<'_>,
+            rows: &[u32],
+        ) -> (Vec<transaction::Transaction>, u64) {
+            let mut transactions = Vec::new();
+            let mut scanned = 0_u64;
+            for &slot in rows {
+                let Some(listed) = view.row(slot) else {
+                    continue;
+                };
+                if listed.guard() != guard::Guard::Open {
+                    continue;
+                }
+                if listed.lower().is_none() || listed.lower() != listed.upper() {
+                    continue;
+                }
+                let read = listed.entries();
+                scanned = scanned.saturating_add(read);
+                let Some(col) = substitute::SubMath::detect_implied_integer(
+                    listed.terms(),
+                    listed.lower(),
+                    listed.upper(),
+                    view.boxes(),
+                    view.opens(),
+                    view.integrality_slice(),
+                ) else {
+                    continue;
+                };
+                let id = row::Id::new(slot);
+                transactions.push(transaction::Transaction::new(
+                    vec![transaction::Condition::Live(id)],
+                    vec![transaction::Change::ImpliedInteger {
+                        column: column::Id::new(col),
+                        row: id,
+                    }],
+                    0,
+                ));
+            }
+
+            (transactions, scanned)
+        }
+    }
+}

@@ -1,0 +1,18 @@
+---
+source: crates/milp-cli/tests/cli.rs
+expression: "serde_json::to_string_pretty(&mip_json).unwrap()"
+---
+{
+  "bound": "12",
+  "detail": null,
+  "file": "<FILE>",
+  "mode": "milp",
+  "nodes": 0,
+  "objective": "12",
+  "pivots": 0,
+  "solution_file": "<SOL>",
+  "status": "optimal",
+  "vipr_file": "<VIPR>",
+  "wall_ms": 0,
+  "work": 0
+}

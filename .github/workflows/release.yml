@@ -1,0 +1,95 @@
+name: release
+
+# Publishes all 6 library crates to crates.io in dependency order when a version tag is pushed,
+# after ci.yml passes on the tagged commit. Authenticates via crates.io Trusted Publishing (OIDC),
+# so the repository holds no crates.io API token.
+#
+# Already-published crates at the target version are skipped automatically, so an interrupted run
+# can be resumed by re-running the workflow on the same tag.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: ci
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.1
+      - name: Verify tag matches workspace version and CHANGELOG.md section
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "milp") | .version')
+          test "${GITHUB_REF_NAME}" = "v${version}" || { echo "tag ${GITHUB_REF_NAME} is not v${version}"; exit 1; }
+          grep -q "^## \[${version}\] - " CHANGELOG.md || { echo "CHANGELOG.md has no section ## [${version}] - <date>"; exit 1; }
+      - name: Determine crates not yet on crates.io
+        id: pending
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "milp") | .version')
+          order=(milp-exact milp-format milp-simplex milp-core milp-search milp)
+          todo=()
+          for name in "${order[@]}"; do
+            # Sparse index path for crate names of 4 or more characters.
+            status=$(curl -sS -o index.json -w '%{http_code}' "https://index.crates.io/${name:0:2}/${name:2:2}/${name}")
+            case "$status" in
+              200) published=$(jq -s --arg v "$version" 'any(.[]; .vers == $v)' index.json) ;;
+              404) published=false ;;
+              *) echo "crates.io index returned ${status} for ${name}"; exit 1 ;;
+            esac
+            if [ "$published" = true ]; then
+              echo "${name} ${version} is already on crates.io"
+            else
+              todo+=("$name")
+            fi
+          done
+          rm -f index.json
+          echo "crates=${todo[*]}" >> "$GITHUB_OUTPUT"
+          echo "count=${#todo[@]}" >> "$GITHUB_OUTPUT"
+      - uses: rust-lang/crates-io-auth-action@v1
+        if: steps.pending.outputs.count != '0'
+        id: auth
+      - name: Publish crates in dependency order
+        if: steps.pending.outputs.count != '0'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          PENDING_CRATES: ${{ steps.pending.outputs.crates }}
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "milp") | .version')
+          for name in $PENDING_CRATES; do
+            echo "::group::publish ${name} ${version}"
+            cargo publish -p "$name" --locked
+            echo "::endgroup::"
+            # Wait for the crates.io sparse index to serve the newly published crate before the next.
+            for attempt in $(seq 1 30); do
+              status=$(curl -sS -o index.json -w '%{http_code}' "https://index.crates.io/${name:0:2}/${name:2:2}/${name}")
+              if [ "$status" = "200" ] && [ "$(jq -s --arg v "$version" 'any(.[]; .vers == $v)' index.json)" = "true" ]; then
+                rm -f index.json
+                break
+              fi
+              rm -f index.json
+              if [ "$attempt" -eq 30 ]; then
+                echo "timed out waiting for ${name} ${version} in crates.io index"
+                exit 1
+              fi
+              sleep 5
+            done
+          done

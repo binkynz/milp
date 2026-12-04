@@ -1,0 +1,37 @@
+[package]
+name = "milp-format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "MPS reader/writer, exact rational boxing/scaling/snapping, and VIPR 1.0 certificate utilities for milp"
+readme = "README.md"
+include = ["src/**", "examples/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+keywords = ["mps", "vipr", "linear-programming", "milp", "optimization"]
+categories = ["algorithms", "encoding", "parser-implementations"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = []
+vipr = ["dep:sha2"]
+
+[dependencies]
+flate2.workspace = true
+milp-exact = { workspace = true, features = ["bigint"] }
+num-bigint.workspace = true
+num-integer.workspace = true
+num-rational.workspace = true
+num-traits.workspace = true
+sha2 = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

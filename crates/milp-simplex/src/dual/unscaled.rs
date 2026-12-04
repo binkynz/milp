@@ -1,0 +1,515 @@
+//! Check an accepted optimum's reduced costs in model units where the objective's exponent can hide them, because the scaled test accepts a d̃_j that 2^s shrank inside the dual tolerance however far wrong it is.
+
+use crate::counter;
+use crate::dual::acceptance;
+use crate::index::Key as _;
+use crate::state::partition;
+use crate::{index, invariant, scale, state};
+
+// The model-unit dual check at each accepted optimum whose vertex passed. With the active
+// objective scaled by 2^-s and every variable's box by 2^-p, its model-unit reduced cost is
+// d̃ · 2^(s − p); where s is at most the least p of the model, no factor exceeds 1 and the scaled
+// test already was the stricter one, so nothing is read. Its pass over the nonbasics is counted
+// here, not in the work counters, and an optimum it lets stand keeps the path it always had.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Unscaled {
+    measured: counter::Hidden,
+}
+
+impl Unscaled {
+    // `retrying` holds the check to every optimum of a solve that lowered its exponent, at or
+    // below the least one too, so that what passes there by construction is checked. A failure
+    // read on the carried d is checked again on a recomputed one before anything acts on it.
+    pub(crate) fn check(
+        &mut self,
+        state: &state::State,
+        scaling: &scale::Scaling,
+        tolerance: f64,
+        branch: acceptance::Branch,
+        retrying: bool,
+    ) -> Result<Ruling, invariant::Error> {
+        let add = |total: &mut u64| *total = total.saturating_add(1);
+        let (exponent, least) = (state.costs().exponent(), scaling.least());
+        let measured = &mut self.measured;
+        measured.objective.record(exponent);
+        measured.least.record(least);
+        if exponent <= least && !retrying {
+            add(&mut measured.skipped);
+            return Ok(Ruling::Optimal);
+        }
+
+        add(&mut measured.checked);
+        measured.read = measured
+            .read
+            .saturating_add(u64::from(state.partition().vars()));
+        let carried = branch == acceptance::Branch::Carried;
+        if carried {
+            add(&mut measured.carried);
+        }
+        let largest_cost = state.costs().largest();
+        let margin = Unscaled::margin(tolerance, largest_cost);
+        measured.margin.record(margin);
+
+        let wide = scale::Scaling::power(counter::Hidden::WIDE_FLIP_EXPONENT);
+        let floor = Unscaled::ulp(largest_cost);
+        let found = Finding::of(state, scaling, exponent, tolerance, (wide, floor))?;
+        measured.read = measured.read.saturating_add(found.read);
+        if !found.failed() {
+            return Ok(Ruling::Optimal);
+        }
+        add(&mut measured.failed);
+        if found.largest_scaled > tolerance {
+            add(&mut measured.beyond);
+        } else {
+            add(&mut measured.slack);
+        }
+        if carried {
+            add(&mut measured.carried_failed);
+        }
+        if found.largest_scaled < Unscaled::ulp(largest_cost) {
+            add(&mut measured.noise);
+        }
+        if !found.acts() {
+            add(&mut measured.quiet);
+        }
+        measured.failing = measured.failing.saturating_add(found.failing);
+        measured.wide = measured.wide.saturating_add(found.wide);
+        if found.largest.to_bits() > measured.largest {
+            measured.largest = found.largest.to_bits();
+            measured.largest_hiding = found.hiding.to_bits();
+        }
+        measured.hiding.record(Finding::exponent_of(found.hiding));
+        let recorded = found.lowered_all(exponent, least, tolerance);
+        measured.lowered.record(recorded);
+        measured
+            .lowered_margin
+            .record(margin.saturating_sub(exponent.saturating_sub(recorded)));
+        if !found.acts() {
+            return Ok(Ruling::Optimal);
+        }
+
+        let lowered = found.lowered(exponent, least, tolerance);
+        Ok(if carried {
+            Ruling::Recheck
+        } else if lowered < exponent {
+            Ruling::Retry(lowered)
+        } else {
+            Ruling::Exhausted
+        })
+    }
+
+    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter::Diagnostics) {
+        diagnostics.hidden.absorb(&self.measured);
+        self.measured = counter::Hidden::default();
+    }
+
+    // The tolerance's binary exponent less that of ulp(cost), ulp(c) = 2^(⌊log2 c⌋ − 52).
+    fn margin(tolerance: f64, cost: f64) -> i32 {
+        Finding::exponent_of(tolerance)
+            .saturating_sub(Finding::exponent_of(cost))
+            .saturating_add(52)
+    }
+
+    fn ulp(cost: f64) -> f64 {
+        scale::Scaling::power(Finding::exponent_of(cost).saturating_sub(52))
+    }
+}
+
+// What the model-unit dual check rules at an optimum whose vertex passed: it stands; the carried
+// d it read is recomputed and the optimum checked again; the solve pivots on at a lower objective
+// exponent; or no exponent below the one in force is left to try.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ruling {
+    Optimal,
+    Recheck,
+    Retry(i32),
+    Exhausted,
+}
+
+// What one check of an optimum found over its non-fixed nonbasics: the variables whose
+// model-unit reduced cost d_j = d̃_j · h_j is wrong-signed beyond the tolerance, h_j = 2^s times
+// the variable's box scale, a power of two, so the product is exact. Of those, the ones that act
+// are those whose |d̃_j| rounding cannot explain: at least one unit in the last place of the
+// largest scaled cost, and at least ROUNDING_ALLOWANCE times the rounding bound of the sum that
+// computed it, u·(|c̃_j| + Σ_i |ã_ij·y_i|), the allowance standing in for the error y carries
+// from its own solve. A failing |d̃_j| below either was never seen recovered by a lower
+// exponent, and a basis that is optimal in exact arithmetic shows them by the dozen.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Finding {
+    failing: u64,
+    // Failing variables whose box reaches 2^WIDE_FLIP_EXPONENT in model units.
+    wide: u64,
+    // The largest failing |d_j| and its hiding factor.
+    largest: f64,
+    hiding: f64,
+    // The least failing |d̃_j|, which sets how far s may be lowered, and the largest.
+    least_scaled: f64,
+    largest_scaled: f64,
+    // The failing variables at or above the floor, and the least |d̃_j| among them.
+    acting: u64,
+    least_acting: f64,
+    // The column entries read for the rounding bounds.
+    read: u64,
+}
+
+impl Finding {
+    // Measured on the netlib files and on lowered and generated LPs, the failing reduced costs of
+    // bases optimal in exact arithmetic reach 2^10 of their rounding bound, and every hidden one
+    // a lower exponent recovered at least 2^39.
+    const ROUNDING_ALLOWANCE: f64 = 1_048_576.0;
+
+    fn of(
+        state: &state::State,
+        scaling: &scale::Scaling,
+        exponent: i32,
+        tolerance: f64,
+        (wide, floor): (f64, f64),
+    ) -> Result<Finding, invariant::Error> {
+        let (partition, domain, price) = (state.partition(), state.domain(), state.price());
+        let power = scale::Scaling::power(exponent);
+        let mut finding = Finding {
+            least_scaled: f64::INFINITY,
+            least_acting: f64::INFINITY,
+            ..Finding::default()
+        };
+
+        for slot in 0..partition.vars() {
+            let var = index::Var::from_slot(slot);
+            let status = partition.status(var)?;
+            if matches!(status, partition::Status::Basic(_)) || domain.fixed(var)? {
+                continue;
+            }
+            let scaled = price.reduced(var)?;
+            let factor = scaling.box_factor(var);
+            let hiding = power * factor;
+            let d = scaled * hiding;
+            let failing = match status {
+                partition::Status::Lower => d < -tolerance,
+                partition::Status::Upper => d > tolerance,
+                partition::Status::Basic(_) => false,
+            };
+            if !failing {
+                continue;
+            }
+
+            finding.failing = finding.failing.saturating_add(1);
+            let (lower, upper) = domain.get(var)?;
+            if (upper - lower) / factor >= wide {
+                finding.wide = finding.wide.saturating_add(1);
+            }
+            if d.abs() > finding.largest {
+                finding.largest = d.abs();
+                finding.hiding = hiding;
+            }
+            finding.least_scaled = finding.least_scaled.min(scaled.abs());
+            finding.largest_scaled = finding.largest_scaled.max(scaled.abs());
+            let rounding = Finding::rounding(state, scaling, var)?;
+            finding.read = finding.read.saturating_add(rounding.1);
+            if scaled.abs() >= floor && scaled.abs() >= Finding::ROUNDING_ALLOWANCE * rounding.0 {
+                finding.acting = finding.acting.saturating_add(1);
+                finding.least_acting = finding.least_acting.min(scaled.abs());
+            }
+        }
+        Ok(finding)
+    }
+
+    // The rounding bound of d̃_j = c̃_j − Σ_i ã_ij·y_i as computed, and the entries read for it.
+    fn rounding(
+        state: &state::State,
+        scaling: &scale::Scaling,
+        var: index::Var,
+    ) -> Result<(f64, u64), invariant::Error> {
+        let price = state.price();
+        let mut magnitude = state.costs().working(var)?.abs();
+        let mut read = 0_u64;
+        for (row, value) in scaling.entries(var)? {
+            let y = price.dual(row).ok_or(invariant::Error {
+                at: "finding::rounding",
+            })?;
+            magnitude += (value * y).abs();
+            read = read.saturating_add(1);
+        }
+        Ok((f64::EPSILON * magnitude, read))
+    }
+
+    fn failed(&self) -> bool {
+        self.failing > 0
+    }
+
+    fn acts(&self) -> bool {
+        self.acting > 0
+    }
+
+    // The largest exponent below `exponent`, never below `least`, at which every acting |d̃_j|
+    // reads at least twice the tolerance: rescaled by 2^(exponent − lowered), the least one is
+    // |d̃_j| · 2^(exponent − lowered) ≥ 2 · tolerance. The exponent a retry lowers to.
+    fn lowered(&self, exponent: i32, least: i32, tolerance: f64) -> i32 {
+        Finding::lowering(self.least_acting, exponent, least, tolerance)
+    }
+
+    // The same over every failing |d̃_j|, acting or not: what the counters record per failed
+    // optimum.
+    fn lowered_all(&self, exponent: i32, least: i32, tolerance: f64) -> i32 {
+        Finding::lowering(self.least_scaled, exponent, least, tolerance)
+    }
+
+    fn lowering(least_value: f64, exponent: i32, least: i32, tolerance: f64) -> i32 {
+        let ratio = least_value / (2.0 * tolerance);
+        let needed = exponent.saturating_add(Finding::exponent_of(ratio));
+
+        needed.min(exponent.saturating_sub(1)).max(least)
+    }
+
+    // ⌊log2 |value|⌋ from the bits, so that no rounding decides it; a subnormal or zero reads as
+    // below every normal value.
+    fn exponent_of(value: f64) -> i32 {
+        let biased = (value.abs().to_bits() >> 52) & 0x7ff;
+        match biased {
+            0 => -1075,
+            0x7ff => 1024,
+            _ => i32::try_from(biased).unwrap_or(1023) - 1023,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dual::{acceptance, unscaled};
+    use crate::index::{self, Key as _};
+    use crate::model::builder;
+    use crate::model::builder::fixture::{between, bounds, terms};
+    use crate::{counter, scale, state};
+
+    const TOLERANCE: f64 = 1e-7;
+
+    // x1 + x2 + x3 + x4 in [0, 3] over unit boxes, x4 fixed at 0, with costs `cost`, −1, 1 and 1, on
+    // the slack basis.
+    fn priced(cost: i64) -> (state::State, scale::Scaling) {
+        let mut builder = builder::Builder::new();
+        let columns: Vec<_> = [bounds(0, 1), bounds(0, 1), bounds(0, 1), bounds(0, 0)]
+            .into_iter()
+            .map(|bounds| builder.column(bounds).unwrap())
+            .collect();
+        builder
+            .row(
+                terms(columns.iter().map(|&column| (column, 1))),
+                between(0, 3),
+            )
+            .unwrap();
+        let (builder, _) = builder
+            .objective(terms(columns.iter().copied().zip([cost, -1, 1, 1])))
+            .unwrap();
+        let model = builder.build();
+        let scaling = scale::Scaling::new(&model);
+        let state = state::State::slack(&model, &scaling);
+
+        (state, scaling)
+    }
+
+    // The slack basis's reduced costs are the scaled costs themselves.
+    fn slack_prices(state: &mut state::State) {
+        for slot in 0..4 {
+            let var = index::Var::from_slot(slot);
+            let cost = state.costs().base(var).unwrap();
+            state.set_reduced(var, cost).unwrap();
+        }
+    }
+
+    fn observed(cost: i64, branch: acceptance::Branch) -> counter::Hidden {
+        let (mut state, scaling) = priced(cost);
+        slack_prices(&mut state);
+        let mut unscaled = unscaled::Unscaled::default();
+        unscaled
+            .check(&state, &scaling, TOLERANCE, branch, false)
+            .unwrap();
+        let mut diagnostics = counter::Diagnostics::default();
+        unscaled.drain_into(&mut diagnostics);
+        diagnostics.hidden
+    }
+
+    #[test]
+    fn an_objective_exponent_at_the_least_exponent_is_skipped() {
+        let hidden = observed(1000, acceptance::Branch::Full);
+
+        assert_eq!((hidden.skipped, hidden.checked), (1, 0));
+        assert_eq!(hidden.objective.counts.first().copied(), Some(1));
+        assert_eq!(hidden.least.total(), 1);
+    }
+
+    // A cost of 2^40 sets s = 30, so x2's reduced cost −1 reads −2^-30 scaled, inside the tolerance,
+    // and −1 in model units, far beyond it; x4 is fixed and its wrong sign is by design.
+    #[test]
+    fn a_reduced_cost_the_objective_exponent_hides_fails_in_model_units() {
+        let hidden = observed(1 << 40, acceptance::Branch::Carried);
+
+        assert_eq!((hidden.skipped, hidden.checked, hidden.carried), (0, 1, 1));
+        assert_eq!((hidden.failed, hidden.slack, hidden.beyond), (1, 1, 0));
+        assert_eq!(
+            (hidden.carried_failed, hidden.failing, hidden.wide),
+            (1, 1, 0)
+        );
+        assert_eq!(f64::from_bits(hidden.largest), 1.0);
+        assert_eq!(f64::from_bits(hidden.largest_hiding), (1_u64 << 30) as f64);
+        assert_eq!(hidden.objective.counts.get(30).copied(), Some(1));
+        assert_eq!(hidden.hiding.counts.get(30).copied(), Some(1));
+        // 2^-30 · 2^(30 − s') reads at least 2e-7 from s' = 22 down.
+        assert_eq!(hidden.lowered.counts.get(22).copied(), Some(1));
+        assert_eq!((hidden.noise, hidden.quiet), (0, 0));
+    }
+
+    #[test]
+    fn a_reduced_cost_on_the_right_side_passes_whatever_its_size() {
+        let (mut state, scaling) = priced(1 << 40);
+        slack_prices(&mut state);
+        state.set_reduced(index::Var::from_slot(1), 1e-12).unwrap();
+        let mut unscaled = unscaled::Unscaled::default();
+        assert_eq!(
+            unscaled
+                .check(&state, &scaling, TOLERANCE, acceptance::Branch::Full, false)
+                .unwrap(),
+            unscaled::Ruling::Optimal
+        );
+        let mut diagnostics = counter::Diagnostics::default();
+        unscaled.drain_into(&mut diagnostics);
+
+        assert_eq!(
+            (diagnostics.hidden.checked, diagnostics.hidden.failed),
+            (1, 0)
+        );
+        assert_eq!(diagnostics.hidden.margin.total(), 1);
+    }
+
+    #[test]
+    fn the_lowered_exponent_stays_below_s_and_at_or_above_the_least_one() {
+        let found = |least_scaled: f64| unscaled::Finding {
+            failing: 1,
+            least_scaled,
+            largest_scaled: least_scaled,
+            acting: 1,
+            least_acting: least_scaled,
+            ..unscaled::Finding::default()
+        };
+
+        assert_eq!(
+            found(scale::Scaling::power(-30)).lowered(30, 0, TOLERANCE),
+            22
+        );
+        // Already at twice the tolerance: one below s.
+        assert_eq!(found(1e-6).lowered(30, 0, TOLERANCE), 29);
+        assert_eq!(
+            found(scale::Scaling::power(-60)).lowered(30, 0, TOLERANCE),
+            0
+        );
+        assert_eq!(
+            found(scale::Scaling::power(-60)).lowered(30, -3, TOLERANCE),
+            -3
+        );
+    }
+
+    #[test]
+    fn the_exponent_of_a_value_is_read_from_its_bits() {
+        assert_eq!(unscaled::Finding::exponent_of(1.0), 0);
+        assert_eq!(unscaled::Finding::exponent_of(-3.5), 1);
+        assert_eq!(unscaled::Finding::exponent_of(0.75), -1);
+        assert_eq!(unscaled::Finding::exponent_of(0.0), -1075);
+        assert_eq!(unscaled::Finding::exponent_of(f64::INFINITY), 1024);
+    }
+
+    // A scaling with an exponent below zero would make the least one negative: the skip test no
+    // longer passes an objective exponent of 0, and a reduced cost wrong-signed beyond the tolerance
+    // at a box scale of 1 still fails, with a lowered exponent below zero and at or above the least.
+    #[test]
+    fn a_least_exponent_below_zero_still_checks_and_flags_a_hidden_reduced_cost() {
+        let (mut state, scaling) = priced(1000);
+        let scaling = scaling.with_least(-3);
+        slack_prices(&mut state);
+        state.set_reduced(index::Var::from_slot(1), -2e-7).unwrap();
+        let mut unscaled = unscaled::Unscaled::default();
+        let ruling = unscaled
+            .check(&state, &scaling, TOLERANCE, acceptance::Branch::Full, false)
+            .unwrap();
+        let mut diagnostics = counter::Diagnostics::default();
+        unscaled.drain_into(&mut diagnostics);
+
+        assert_eq!(state.costs().exponent(), 0);
+        assert_eq!(
+            (diagnostics.hidden.skipped, diagnostics.hidden.checked),
+            (0, 1)
+        );
+        assert_eq!(diagnostics.hidden.failed, 1);
+        assert_eq!(ruling, unscaled::Ruling::Retry(-1));
+    }
+
+    // At the largest hiding factor, 2^62 (a cost of 2^40 on a column scaled by 2^32, read beside a
+    // column scaled by 1), the model-unit reduced cost is the scaled one's exact power-of-two
+    // multiple, finite even from the smallest normal value.
+    #[test]
+    fn the_largest_hiding_factor_multiplies_exactly() {
+        let (mut state, scaling) = priced(1 << 40);
+        slack_prices(&mut state);
+        let wide = (f64::INFINITY, 0.0);
+        state
+            .set_reduced(index::Var::from_slot(1), -f64::MIN_POSITIVE)
+            .unwrap();
+        let found = unscaled::Finding::of(&state, &scaling, 62, TOLERANCE, wide).unwrap();
+        assert!(!found.failed());
+
+        state
+            .set_reduced(index::Var::from_slot(1), -scale::Scaling::power(-40))
+            .unwrap();
+        let found = unscaled::Finding::of(&state, &scaling, 62, TOLERANCE, wide).unwrap();
+        assert_eq!(found.failing, 1);
+        assert_eq!(found.largest, scale::Scaling::power(22));
+        assert_eq!(found.hiding, scale::Scaling::power(62));
+        assert!(found.acts());
+    }
+
+    // A failing reduced cost no larger than the rounding of the sum that computed it does not act:
+    // with y = 0 its bound is u·|c̃_j|, and a d̃_j of −2^-40 beside a scaled cost of 2^10 is within
+    // 2^20 of it.
+    #[test]
+    fn a_failing_reduced_cost_within_its_rounding_does_not_act() {
+        let (mut state, scaling) = priced(1 << 40);
+        slack_prices(&mut state);
+        let var = index::Var::from_slot(0);
+        let cost = state.costs().base(var).unwrap();
+        assert_eq!(cost, scale::Scaling::power(10));
+        for slot in 1..4 {
+            state.set_reduced(index::Var::from_slot(slot), 0.0).unwrap();
+        }
+        // x1 at its lower side with a working cost of 2^10 but a d̃ of −2^-33: wrong-signed beyond the
+        // tolerance in model units, and within 2^20 · u · 2^10 = 2^-22 of its rounding.
+        state.set_reduced(var, -scale::Scaling::power(-33)).unwrap();
+        let wide = (f64::INFINITY, 0.0);
+        let found = unscaled::Finding::of(&state, &scaling, 30, TOLERANCE, wide).unwrap();
+        assert_eq!(found.failing, 1);
+        assert!(!found.acts());
+    }
+
+    // The counters keep their reading whether or not the failure acts: a failing d̃_j of −2^-33
+    // beside a scaled cost of 2^10 lies above one ulp of it (2^-42), so it is no noise and records
+    // its lowered exponent, and within its rounding allowance (2^-22), so the optimum stands, quiet.
+    #[test]
+    fn a_failure_within_its_rounding_is_counted_quiet_and_keeps_its_lowered_exponent() {
+        let (mut state, scaling) = priced(1 << 40);
+        slack_prices(&mut state);
+        for slot in 1..4 {
+            state.set_reduced(index::Var::from_slot(slot), 0.0).unwrap();
+        }
+        state
+            .set_reduced(index::Var::from_slot(0), -scale::Scaling::power(-33))
+            .unwrap();
+        let mut unscaled = unscaled::Unscaled::default();
+        let ruling = unscaled
+            .check(&state, &scaling, TOLERANCE, acceptance::Branch::Full, false)
+            .unwrap();
+        let mut diagnostics = counter::Diagnostics::default();
+        unscaled.drain_into(&mut diagnostics);
+        let hidden = diagnostics.hidden;
+
+        assert_eq!(ruling, unscaled::Ruling::Optimal);
+        assert_eq!((hidden.failed, hidden.noise, hidden.quiet), (1, 0, 1));
+        assert_eq!(hidden.lowered.total(), 1);
+        assert_eq!(hidden.lowered_margin.total(), 1);
+    }
+}

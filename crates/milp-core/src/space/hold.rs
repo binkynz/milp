@@ -1,0 +1,161 @@
+//! Held lexicographic level limits, domain bound effects, and the hold-lowering seam.
+
+use crate::invariant;
+use crate::model::{column, level, problem, row, value};
+
+/// A finished lexicographic level's minimized upper limit enforced on all subsequent levels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Hold {
+    level: level::Id,
+    limit: value::Value,
+}
+
+impl Hold {
+    /// Creates a hold constraining `level` to at most `limit`.
+    pub fn new(level: level::Id, limit: value::Value) -> Hold {
+        Hold { level, limit }
+    }
+
+    /// Returns the held level identifier.
+    pub fn level(&self) -> level::Id {
+        self.level
+    }
+
+    /// Returns the exact upper limit enforced on this level.
+    pub fn limit(&self) -> value::Value {
+        self.limit
+    }
+}
+
+/// Column and row upper-bound tightening effects derived from holding a level, plus read count.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Effect {
+    boxes: Vec<(column::Id, i128)>,
+    ranges: Vec<(row::Id, i128)>,
+    read: u64,
+}
+
+impl Effect {
+    /// Creates a hold effect with zero counted problem reads.
+    pub fn new(boxes: Vec<(column::Id, i128)>, ranges: Vec<(row::Id, i128)>) -> Effect {
+        Effect {
+            boxes,
+            ranges,
+            read: 0,
+        }
+    }
+
+    /// Creates a hold effect recording `read` problem entries read during lowering.
+    pub fn counted(
+        boxes: Vec<(column::Id, i128)>,
+        ranges: Vec<(row::Id, i128)>,
+        read: u64,
+    ) -> Effect {
+        Effect {
+            boxes,
+            ranges,
+            read,
+        }
+    }
+
+    /// Column upper caps `(column::Id, upper)` implied by the hold.
+    pub fn boxes(&self) -> &[(column::Id, i128)] {
+        &self.boxes
+    }
+
+    /// Row upper caps `(row::Id, upper)` implied by the hold.
+    pub fn ranges(&self) -> &[(row::Id, i128)] {
+        &self.ranges
+    }
+
+    /// Number of problem entries read while computing these caps.
+    pub fn read(&self) -> u64 {
+        self.read
+    }
+}
+
+/// Combined row and column upper caps collected from held levels.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Caps {
+    /// Upper caps on problem rows.
+    pub rows: Vec<(row::Id, i128)>,
+    /// Upper caps on problem columns.
+    pub columns: Vec<(column::Id, i128)>,
+}
+
+impl Caps {
+    /// Creates a [`Caps`] table from row and column upper-cap lists.
+    pub fn new(rows: Vec<(row::Id, i128)>, columns: Vec<(column::Id, i128)>) -> Caps {
+        Caps { rows, columns }
+    }
+
+    /// Returns the row upper caps.
+    pub fn rows(&self) -> &[(row::Id, i128)] {
+        &self.rows
+    }
+
+    /// Returns the column upper caps.
+    pub fn columns(&self) -> &[(column::Id, i128)] {
+        &self.columns
+    }
+}
+
+/// Result of lowering a slice of [`Hold`]s via [`Limits::of`]: collected [`Caps`] and entries read.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Lowered {
+    /// Combined row and column upper caps.
+    pub caps: Caps,
+    /// Total problem entries read by the [`HoldLowering`] implementation.
+    pub read: u64,
+}
+
+/// Computes combined row and column upper caps from held levels over a problem.
+pub struct Limits;
+
+impl Limits {
+    /// Lowers every hold in `held` through `mip`'s level rows and `lowering`, returning the
+    /// combined row/column [`Caps`] and total entries read.
+    pub fn of(
+        mip: &problem::MipProblem,
+        lowering: &impl HoldLowering,
+        held: &[Hold],
+    ) -> Result<Lowered, invariant::Error> {
+        let mut rows = Vec::new();
+        let mut columns = Vec::new();
+        let mut read = 0_u64;
+
+        for hold in held {
+            // A row and a box take an integer side, so a limit off the integers is held at the
+            // least integer above it: a relaxation, since every point offered is still checked
+            // against the exact limit.
+            let limit = hold.limit().ceil();
+            if let Some(listed) = mip.objectives().level(hold.level())
+                && let Some(row) = listed.row()
+                && let Some(upper) = limit.checked_sub(listed.offset())
+            {
+                rows.push((row, upper));
+            }
+            let effect = lowering.hold(hold.level(), limit)?;
+            rows.extend(effect.ranges().iter().copied());
+            columns.extend(effect.boxes().iter().copied());
+            read = read.saturating_add(effect.read());
+        }
+
+        Ok(Lowered {
+            caps: Caps { rows, columns },
+            read,
+        })
+    }
+}
+
+/// Caller or solver seam lowering a held level limit or active-level cutoff into box/row caps.
+pub trait HoldLowering {
+    /// Computes domain box and row caps implied when `level` is held at `<= value`.
+    fn hold(&self, level: level::Id, value: i128) -> Result<Effect, invariant::Error>;
+
+    /// Computes caps valid while `level` itself runs under an incumbent of `value`.
+    fn cap(&self, level: level::Id, value: i128) -> Result<Effect, invariant::Error>;
+
+    /// Returns `(columns, rows)` that problem rewrites must preserve for this lowering's caps.
+    fn support(&self, level: level::Id) -> (Vec<column::Id>, Vec<row::Id>);
+}

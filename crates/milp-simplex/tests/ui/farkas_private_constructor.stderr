@@ -1,0 +1,14 @@
+error[E0624]: associated function `new` is private
+ --> tests/ui/farkas_private_constructor.rs:6:61
+  |
+6 |       let _farkas: certificate::Farkas = certificate::Farkas::new(Vec::new(), todo!(), todo!());
+  |                                                               ^^^ private associated function
+  |
+ ::: src/certificate.rs
+  |
+  | /     pub(crate) fn new(
+  | |         multipliers: Vec<(row::Id, bound::Multiplier)>,
+  | |         margin: exact::Value,
+  | |         binding: Binding,
+  | |     ) -> Farkas {
+  | |_______________- private associated function defined here

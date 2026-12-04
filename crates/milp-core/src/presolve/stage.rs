@@ -1,0 +1,437 @@
+//! Column-reduction presolve stage (lock-based dual fixing, dominance, and parallel column merge).
+//!
+//! # References
+//!
+//! - A. L. Brearley, G. Mitra, H. P. Williams (1975). Analysis of mathematical programming problems prior to applying the simplex algorithm. Mathematical Programming 8(1):54-83.
+//! - M. W. P. Savelsbergh (1994). Preprocessing and probing techniques for mixed integer programming problems. ORSA Journal on Computing 6(4):445-454.
+//! - Erling D. Andersen, Knud D. Andersen (1995). Presolving in linear programming. Mathematical Programming 71(2):221-245.
+//! - Gerald Gamrath, Thorsten Koch, Alexander Martin, Matthias Miltenberger, Dieter Weninger (2015). Progress in presolving for mixed integer programming. Mathematical Programming Computation 7(4):367-398.
+//! - T. Achterberg, R. E. Bixby, Z. Gu, E. Rothberg, D. Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
+
+use crate::control::{job, tally};
+use crate::model::{problem, row};
+use crate::presolve::pass::{dominated, dual_fix, parallel};
+use crate::presolve::protected::guard;
+use crate::presolve::working::row::{liveness, span};
+use crate::presolve::{
+    self, emit, outcome, postsolve, protected, record, screen, settings, transaction, view, working,
+};
+use crate::space::{acceptor, hold};
+
+/// Column-reduction stage combining optional lock-based dual fixing, dominated-column fixing, and
+/// parallel-column merging.
+///
+/// Reads objective costs and the tie order to preserve at least one optimal point for every level
+/// under every hold and tie order, rather than preserving all feasible points. Runs only when
+/// `acceptance` is [`acceptor::Acceptance::Every`] and every column has finite bounds; otherwise
+/// returns [`outcome::Outcome::Unchanged`].
+#[derive(Clone, Copy, Debug)]
+pub struct Stage {
+    settings: settings::Columns,
+    dual_fix: settings::DualFix,
+}
+
+impl Stage {
+    const DUAL_FIX_ROUNDS: u32 = 8;
+
+    /// Creates a column-reduction stage with `settings` and lock-based dual fixing disabled.
+    pub fn new(settings: settings::Columns) -> Stage {
+        Stage {
+            settings,
+            dual_fix: settings::DualFix::Off,
+        }
+    }
+
+    /// Configures whether multi-round exact lock-based dual fixing runs before dominated and
+    /// parallel column passes.
+    pub fn dual_fix(self, dual_fix: settings::DualFix) -> Stage {
+        Stage { dual_fix, ..self }
+    }
+
+    /// Runs the column-reduction stage on `problem` without an external comparison cap or pace.
+    pub fn run(
+        &self,
+        problem: &problem::MipProblem,
+        lowering: &impl hold::HoldLowering,
+        acceptance: acceptor::Acceptance,
+    ) -> outcome::Outcome {
+        self.within(problem, lowering, acceptance, None, None)
+    }
+
+    /// Runs the column-reduction stage on `problem`, bounding total comparisons by `room` and
+    /// metering reads against `pace` when provided.
+    ///
+    /// If either `room` or `pace` cuts the stage short, returns [`outcome::Outcome::Stopped`] and
+    /// discards all partial reductions.
+    pub fn within(
+        &self,
+        problem: &problem::MipProblem,
+        lowering: &impl hold::HoldLowering,
+        acceptance: acceptor::Acceptance,
+        room: Option<u64>,
+        pace: Option<&mut job::Pace>,
+    ) -> outcome::Outcome {
+        let mut idle = job::Pace::idle();
+        let pace = pace.unwrap_or(&mut idle);
+        let none = outcome::Outcome::Unchanged(outcome::Counts::default());
+        if self.settings == settings::Columns::Off
+            || acceptance != acceptor::Acceptance::Every
+            || !problem.boxed()
+            || !presolve::Presolve::consistent(problem)
+        {
+            return none;
+        }
+        let protected = protected::Protected::of(problem, lowering);
+        // A first reading of the rows, before any copy of them, finds most problems on which
+        // neither pass could take anything; it is charged whatever it finds.
+        let (verdict, screened, scans, hashed) =
+            screen::Screen::run(problem, &protected, self.dual_fix, room, pace);
+        let counts = outcome::Counts {
+            entries: screened,
+            scans,
+            screened,
+            hashed,
+            ..outcome::Counts::default()
+        };
+        match verdict {
+            screen::Verdict::Nothing => return outcome::Outcome::Unchanged(counts),
+            screen::Verdict::Stopped => return outcome::Outcome::Stopped(counts),
+            screen::Verdict::Maybe => {}
+        }
+
+        self.passes(problem, protected, (screened, scans, hashed), (room, pace))
+    }
+
+    // The passes over the problem from its protection, charged with what came before them.
+    pub(crate) fn passes(
+        &self,
+        problem: &problem::MipProblem,
+        protected: protected::Protected,
+        (screened, mut scans, hashed): (u64, u64, u64),
+        (room, pace): (Option<u64>, &mut job::Pace),
+    ) -> outcome::Outcome {
+        let none = outcome::Outcome::Unchanged(outcome::Counts {
+            entries: screened,
+            scans,
+            screened,
+            hashed,
+            ..outcome::Counts::default()
+        });
+        let costs = presolve::Presolve::costs(problem);
+        // The working copy's own reading, which every outcome from here counts, is stepped as it
+        // is read, so a limit can stop it part-way: then nothing is kept, and what it read counts.
+        let mut working = match working::Working::new(problem, protected, costs, pace) {
+            Ok(working) => working,
+            Err(read) => {
+                return outcome::Outcome::Stopped(outcome::Counts {
+                    entries: screened.saturating_add(read),
+                    scans,
+                    screened,
+                    hashed,
+                    ..outcome::Counts::default()
+                });
+            }
+        };
+        working.charge(screened);
+        let nonzeros: u64 = working
+            .rows()
+            .iter()
+            .filter(|listed| listed.guard() != guard::Guard::Aside)
+            .map(working::row::Row::entries)
+            .sum();
+        let Some(limit) = self.settings.scans(nonzeros) else {
+            return none;
+        };
+        let mut dual_rounds = 0_u32;
+        if self.dual_fix == settings::DualFix::On {
+            let dual_limit = limit.max(u64::try_from(working.boxes().len()).unwrap_or(u64::MAX));
+            for _ in 0..Stage::DUAL_FIX_ROUNDS {
+                if room.is_some_and(|room| scans >= room) {
+                    return outcome::Outcome::Stopped(outcome::Counts {
+                        entries: working.entries(),
+                        scans,
+                        screened,
+                        hashed,
+                        ..outcome::Counts::default()
+                    });
+                }
+                let view = match view::ranked::Ranked::new(&working, problem, pace) {
+                    Ok(view) => view,
+                    Err(read) => {
+                        return outcome::Outcome::Stopped(outcome::Counts {
+                            entries: working.entries().saturating_add(read),
+                            scans,
+                            screened,
+                            hashed,
+                            ..outcome::Counts::default()
+                        });
+                    }
+                };
+                let viewed = view.entries();
+                let left = room.map(|room| room.saturating_sub(scans));
+                let cap = left.map_or(dual_limit, |left| left.min(dual_limit));
+                let (found, read, compared) = dual_fix::DualFix::run(&view, cap, pace);
+                drop(view);
+                let read = read.saturating_add(viewed);
+                working.charge(read);
+                scans = scans.saturating_add(compared);
+                if left.is_some_and(|left| left < dual_limit && compared >= left)
+                    || pace.did() != job::Verdict::Go
+                {
+                    return outcome::Outcome::Stopped(outcome::Counts {
+                        entries: working.entries(),
+                        scans,
+                        screened,
+                        hashed,
+                        ..outcome::Counts::default()
+                    });
+                }
+                if found.is_empty() {
+                    break;
+                }
+                let fixed = match presolve::Presolve::apply(&mut working, &found) {
+                    Ok(fixed) => fixed,
+                    Err(_) => return Stage::unchanged(&working, (screened, scans, hashed)),
+                };
+                if working.refused() > 0 || fixed.is_empty() {
+                    return Stage::unchanged(&working, (screened, scans, hashed));
+                }
+                dual_rounds = dual_rounds.saturating_add(1);
+                let (redundant, scanned, stopped) = Stage::redundant(&working, &fixed, pace);
+                working.charge(scanned);
+                if stopped || pace.did() != job::Verdict::Go {
+                    return outcome::Outcome::Stopped(outcome::Counts {
+                        entries: working.entries(),
+                        scans,
+                        screened,
+                        hashed,
+                        ..outcome::Counts::default()
+                    });
+                }
+                if !redundant.is_empty() {
+                    let remove: Vec<transaction::Transaction> = redundant
+                        .into_iter()
+                        .map(|listed| {
+                            transaction::Transaction::new(
+                                Vec::new(),
+                                vec![transaction::Change::Remove(listed)],
+                                0,
+                            )
+                        })
+                        .collect();
+                    if presolve::Presolve::apply(&mut working, &remove).is_err() {
+                        return Stage::unchanged(&working, (screened, scans, hashed));
+                    }
+                }
+            }
+        }
+        for pass in [Pass::Dominated, Pass::Parallel, Pass::Again] {
+            // The second dominated pass finds only what a merged run's summed box allows, so it
+            // runs only after a merge.
+            let merged = working
+                .records()
+                .iter()
+                .any(|listed| matches!(listed, record::Record::Merged { .. }));
+            if matches!(pass, Pass::Again) && !merged {
+                continue;
+            }
+            // The view's reading is stepped as it is read, as the pass then steps its own; a stop
+            // there keeps nothing, and what the view read counts.
+            let view = match view::ranked::Ranked::new(&working, problem, pace) {
+                Ok(view) => view,
+                Err(read) => {
+                    return outcome::Outcome::Stopped(outcome::Counts {
+                        entries: working.entries().saturating_add(read),
+                        scans,
+                        screened,
+                        hashed,
+                        ..outcome::Counts::default()
+                    });
+                }
+            };
+            let viewed = view.entries();
+            let left = room.map(|room| room.saturating_sub(scans));
+            let cap = left.map_or(limit, |left| left.min(limit));
+            let (found, read, compared) = match pass {
+                Pass::Dominated | Pass::Again => dominated::Dominated::run(&view, cap, pace),
+                Pass::Parallel => parallel::Parallel::run(&view, cap, pace),
+            };
+            let read = read.saturating_add(viewed);
+            working.charge(read);
+            scans = scans.saturating_add(compared);
+            if left.is_some_and(|left| left < limit && compared >= left)
+                || pace.did() != job::Verdict::Go
+            {
+                return outcome::Outcome::Stopped(outcome::Counts {
+                    entries: working.entries(),
+                    scans,
+                    screened,
+                    hashed,
+                    ..outcome::Counts::default()
+                });
+            }
+            if presolve::Presolve::apply(&mut working, &found).is_err() {
+                return Stage::unchanged(&working, (screened, scans, hashed));
+            }
+        }
+        let Some(emptied) = Stage::emptied(&working) else {
+            return Stage::unchanged(&working, (screened, scans, hashed));
+        };
+        let found: Vec<transaction::Transaction> = emptied
+            .into_iter()
+            .map(|listed| {
+                transaction::Transaction::new(
+                    Vec::new(),
+                    vec![transaction::Change::Remove(listed)],
+                    1,
+                )
+            })
+            .collect();
+        if working.refused() > 0 || presolve::Presolve::apply(&mut working, &found).is_err() {
+            return Stage::unchanged(&working, (screened, scans, hashed));
+        }
+        // Only a column held or merged by the passes makes a reduction: closing then also
+        // removes the columns the problem already held at one value, as any reduction does.
+        let held = working.records().iter().any(|listed| {
+            matches!(
+                listed,
+                record::Record::Fixed { .. } | record::Record::Merged { .. }
+            )
+        });
+        if !held {
+            return Stage::unchanged(&working, (screened, scans, hashed));
+        }
+        working.close();
+
+        let Some((reduced, map, written)) = emit::Emit::run(problem, &working) else {
+            return Stage::unchanged(&working, (screened, scans, hashed));
+        };
+        let counts = outcome::Counts {
+            screened,
+            hashed,
+            ..presolve::Presolve::counts(
+                problem,
+                &reduced,
+                &map,
+                &working,
+                dual_rounds,
+                written,
+                scans,
+            )
+        };
+        let unchanged = Stage::unchanged(&working, (screened, scans, hashed));
+        let postsolve = postsolve::Postsolve::new(map, working.into_records());
+
+        // A family whose columns presolve kept always fits the reduced problem.
+        match outcome::Reduced::new(reduced, postsolve, counts, problem.families()) {
+            Some(reduced) => outcome::Outcome::Reduced(reduced),
+            None => unchanged,
+        }
+    }
+
+    fn unchanged(
+        working: &working::Working,
+        (screened, scans, hashed): (u64, u64, u64),
+    ) -> outcome::Outcome {
+        outcome::Outcome::Unchanged(outcome::Counts {
+            entries: working.entries(),
+            scans,
+            screened,
+            hashed,
+            ..outcome::Counts::default()
+        })
+    }
+
+    // The removable rows whose every column is at one value with at least one held there by the
+    // passes, in row order; none when such a row's constant breaks it.
+    fn emptied(working: &working::Working) -> Option<Vec<row::Id>> {
+        let held: Vec<u32> = working
+            .records()
+            .iter()
+            .filter_map(|listed| match listed {
+                record::Record::Fixed { column, .. } | record::Record::Merged { column, .. } => {
+                    Some(column.get())
+                }
+                record::Record::Tightened { .. }
+                | record::Record::ProbedTightened { .. }
+                | record::Record::RowRemoved { .. }
+                | record::Record::RowScaled { .. }
+                | record::Record::CoefficientTightened { .. }
+                | record::Record::RowMerged { .. }
+                | record::Record::ImpliedInteger { .. }
+                | record::Record::Substituted { .. }
+                | record::Record::Joined { .. } => None,
+            })
+            .collect();
+        let boxes = working.boxes();
+        let mut found = Vec::new();
+        for slot in working.rows_of(&held) {
+            let Some(listed) = working.rows().get(usize::try_from(slot).ok()?) else {
+                continue;
+            };
+            let fixed = listed.terms().iter().all(|(column, _)| {
+                usize::try_from(*column)
+                    .ok()
+                    .and_then(|at| boxes.get(at))
+                    .is_some_and(|held| held.lower() == held.upper())
+            });
+            if listed.liveness() != liveness::Liveness::Live
+                || listed.guard() != guard::Guard::Open
+                || !fixed
+            {
+                continue;
+            }
+            match span::Span::of(listed.terms(), boxes) {
+                Some(span) if span.within(listed.lower(), listed.upper()) => {
+                    found.push(row::Id::new(slot));
+                }
+                Some(_) | None => return None,
+            }
+        }
+
+        Some(found)
+    }
+
+    // Live `Guard::Open` rows touching `fixed` whose exact activity span over the current boxes
+    // stays within both sides of the row, so removing them drops their locks for the next round.
+    fn redundant(
+        working: &working::Working,
+        fixed: &[u32],
+        pace: &mut job::Pace,
+    ) -> (Vec<row::Id>, u64, bool) {
+        let boxes = working.boxes();
+        let mut found = Vec::new();
+        let mut read = 0_u64;
+        for slot in working.rows_of(fixed) {
+            let Some(listed) = usize::try_from(slot)
+                .ok()
+                .and_then(|at| working.rows().get(at))
+            else {
+                continue;
+            };
+            if listed.liveness() != liveness::Liveness::Live || listed.guard() != guard::Guard::Open
+            {
+                continue;
+            }
+            let entries = listed.entries();
+            read = read.saturating_add(entries);
+            if pace.step(tally::Tally::read(entries), entries.max(1)) != job::Verdict::Go {
+                return (Vec::new(), read, true);
+            }
+            if let Some(span) = span::Span::of(listed.terms(), boxes)
+                && span.within(listed.lower(), listed.upper())
+            {
+                found.push(row::Id::new(slot));
+            }
+        }
+
+        (found, read, false)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Pass {
+    Dominated,
+    Parallel,
+    Again,
+}

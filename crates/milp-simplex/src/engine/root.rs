@@ -1,0 +1,648 @@
+//! Project-and-shift and auxiliary LP for an interior dual point.
+//!
+//! Only on a caller's root request, only where the correction refused the reading for its kernel's size or work, Hadamard's bound or a contradiction; S is every sign-constrained dual (one steering side of a row or a column), y* kept per objective (a zero multiplier on each row appended since) and sought within the caller's pivot cap, refusals counted. `Auxiliary` solves by our floating-point engine (not exactly): y boxed at ±2^h around the reading's largest multiplier, margins capped at a share of the largest dual or cost instead of 1 with λ ≥ 1, duals past 2^46 on a coarser grid with the sides rounded to tighten; a box too tight or a try's cap tried again at another box, a try that ends in numerical trouble the last; exactness comes from the check in `bound/shift.rs` (`Interior`) alone.
+//!
+//! # References
+//!
+//! - Daniel E. Steffy, Kati Wolter (2013). Valid linear programming bounds for exact mixed-integer programming. INFORMS Journal on Computing 25(2):271-284.
+
+use std::sync::Arc;
+
+use crate::bound::{correction, effort, evaluation, proof, shift};
+use crate::engine::settings;
+use crate::index::Key as _;
+use crate::model::builder;
+use crate::{
+    certificate, column, counter, engine, exact, index, invariant, model, objective, outcome, row,
+    scale, solve, state, term,
+};
+
+// A caller's request for a root or relaxation reading the correction refused: where it refused
+// for the kernel's size, Hadamard's bound or a contradiction, the reading's multipliers, with
+// their free columns projected, are shifted toward an interior dual point y* by the least step
+// that leaves every sign right, and that bound is read. The engine cannot tell a root from a node,
+// so only this request runs it; no bound, deferred bound or solve does, and a reading that holds
+// or corrects is never touched. y* is found once per objective, by the auxiliary LP within the
+// caller's pivot cap and its exact check, and kept until the objective changes, a refusal with it:
+// rows are only ever appended, deactivated or reactivated, so a point found over fewer rows is
+// read with a zero multiplier on each row appended since, and the shift checks every sign of
+// the combination again, so a cut round's new rows never solve the auxiliary LP again. The
+// auxiliary solves' pivots and touched entries join the counters; the check, the projections and
+// the shift count apart, each in its own kind, with their passes as the bound's and their
+// bookkeeping among the from-scratch passes. The last shift that gave a bound keeps its
+// combination, as built, with the binding it was proved against, its exponent and the row
+// pairs it was combined from, so the multipliers behind it and the rows it moved can be handed
+// out on request; every other request drops it, and nothing is computed from it until asked.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Root {
+    found: Option<CachedInterior>,
+    last: Option<LastShifted>,
+}
+
+impl Root {
+    // The shifted bound of `evaluated`'s refused reading, or none where it was not refused for
+    // one of those causes or the shift gave none, each try counted; a point not yet found is
+    // sought within `cap` pivots. The shift's combination is kept against `binding`.
+    pub(super) fn bound(
+        &mut self,
+        evaluated: &proof::Evaluated,
+        (model, scaling, state): (&model::Model, &scale::Scaling, &state::State),
+        (cap, binding): (solve::Pivots, certificate::Binding),
+        (counters, diagnostics): (&mut counter::Counters, &mut counter::Diagnostics),
+    ) -> Result<Option<exact::Value>, invariant::Error> {
+        self.forget();
+        let shifts = evaluated
+            .effort()
+            .refusal()
+            .is_some_and(effort::Refusal::shifts);
+        if evaluated.reading() != Some(evaluation::Reading::Refused) || !shifts {
+            return Ok(None);
+        }
+
+        let mut efforts = [effort::Effort::default(); 3];
+        let [verified, projected, shifted] = &mut efforts;
+        let id = state.costs().objective();
+        let objective = model.objective(id).unwrap_or_default();
+        let (scaled, reduced, common) = evaluated.evaluation().parts();
+        let barred = shift::Interior::barred(model, state);
+
+        let current = matches!(&self.found, Some(cached) if cached.objective == id);
+        if !current {
+            let largest = scaled
+                .values()
+                .iter()
+                .map(|&value| (value as f64 * scale::Scaling::power(-i32::from(common))).abs())
+                .fold(0.0, f64::max);
+            let result = match Auxiliary::solve(
+                model,
+                &barred,
+                (objective, largest),
+                cap,
+                (&mut *counters, &mut *verified),
+            ) {
+                Some(point) => shift::Interior::verify(
+                    (model, scaling, state),
+                    (&point.duals, point.margins == Margins::Open),
+                    objective,
+                    (&mut *verified, &mut *projected),
+                )?,
+                None => Err(shift::Declined::Unverified),
+            };
+            self.found = Some(CachedInterior {
+                objective: id,
+                result,
+            });
+        }
+
+        let outcome = match self.found.as_ref().map(|cached| &cached.result) {
+            Some(Ok(point)) => {
+                let boxes = state.domain().boxes();
+                let steering = model.column_steering_in_force(boxes);
+                let free: Vec<u32> = (0_u32..)
+                    .zip(steering.values())
+                    .filter(|(_, steering)| steering.lower && steering.upper)
+                    .map(|(column, _)| column)
+                    .collect();
+                match shift::Projection::project(
+                    model,
+                    (scaled, reduced),
+                    &free,
+                    &barred,
+                    projected,
+                ) {
+                    Some(reading) => shift::Shift::bound(
+                        model,
+                        (boxes, state.rows()),
+                        &steering,
+                        (&reading, common),
+                        &point.over(model.rows()),
+                        shifted,
+                    )
+                    .ok_or(shift::Declined::Unshifted),
+                    None => Err(shift::Declined::Unprojected),
+                }
+            }
+            Some(Err(declined)) => Err(*declined),
+            None => Err(shift::Declined::Unverified),
+        };
+
+        counters.rooted(efforts);
+        diagnostics.shifted(outcome.as_ref().map(|_| ()).map_err(|declined| *declined));
+        let Ok((value, shifted)) = outcome else {
+            return Ok(None);
+        };
+
+        self.last = Some(LastShifted { binding, shifted });
+        Ok(Some(value))
+    }
+
+    // Drops the last shift's combination: every root request starts with it, whether or not it
+    // reaches a reading to shift.
+    pub(super) fn forget(&mut self) {
+        self.last = None;
+    }
+
+    // The exact multipliers behind the last shift's bound while `binding` is the one it was
+    // proved against, each in lowest terms, with the rows the shift moved; none where a value
+    // leaves 384 bits. Its work is counted in an effort of its own and never in the engine's.
+    pub(super) fn multipliers(
+        &self,
+        binding: certificate::Binding,
+    ) -> Option<(certificate::Binding, correction::Correction)> {
+        let last = self.last.as_ref()?;
+        if last.binding != binding {
+            return None;
+        }
+
+        Some((last.binding, last.shifted.correction()?))
+    }
+}
+
+// Interior dual point (or refusal) cached for one objective level.
+#[derive(Clone, Debug)]
+struct CachedInterior {
+    objective: objective::Id,
+    result: Result<shift::Interior, shift::Declined>,
+}
+
+// Last shifted bound combination paired with the engine state binding it was proved against.
+#[derive(Clone, Debug)]
+struct LastShifted {
+    binding: certificate::Binding,
+    shifted: shift::Shifted,
+}
+
+// Floating-point dual solution of the auxiliary LP and whether every sign margin opened strictly.
+#[derive(Clone, Debug)]
+struct Point {
+    duals: Vec<f64>,
+    margins: Margins,
+}
+
+// Whether every sign-constrained margin variable in the auxiliary LP opened past the floor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Margins {
+    Open,
+    Closed,
+}
+
+// Auxiliary LP model together with the column mapping for row duals and margin variables.
+#[derive(Debug)]
+struct BuiltLp {
+    model: model::Model,
+    duals: Vec<Option<column::Id>>,
+    margins: Vec<Margin>,
+}
+
+// One auxiliary margin column and its configured upper bound cap.
+#[derive(Clone, Copy, Debug)]
+struct Margin {
+    column: column::Id,
+    cap: i64,
+}
+
+// A dual point strictly inside every sign the model's steering sides ask for, found in floating
+// point by an engine of its own over the model's dual: a column y_i per row that may move, boxed
+// at ±2^h around the reading's largest multiplier, one-signed where one side of its row steers;
+// a margin δ_v in [0, m] per sign-constrained dual, a row y_i ≥ δ_i (or −y_i ≥ δ_i) for each
+// such row and a row Σ_i a_ij y_i + δ_j ≤ c_j (or ≥ for a lower steering side) for each column
+// with one steering side, Σ_i a_ij y_i = c_j where both steer; maximising Σ δ_v. A margin of a
+// unit or more on every v makes the point strictly signed with room to spare, which only the
+// exact check afterwards trusts. Duals past 2^46 are sought on a grid 2^s coarser, each side
+// c_j / 2^s rounded so the rows only tighten; an equality rounds, and the projection restores it
+// exactly. A box too tight for the solve, or a try that ran out of its pivots, is tried again 2^6
+// tighter, then looser; a try that ends in numerical trouble is the last, since the next box
+// costs as much and ends so as well. Every try together takes no more than the caller's
+// cap allows.
+#[derive(Clone, Copy, Debug)]
+struct Auxiliary;
+
+impl Auxiliary {
+    // The pivots each try may take per line of its LP, rows and columns together: a dual simplex
+    // from the slack basis rarely takes more than a few per line.
+    const PIVOTS_PER_LINE: u64 = 16;
+    const HEADROOM: i32 = 6;
+    const GRID: i32 = 46;
+    // Margins as a share of the largest dual or cost, so a margin is felt at any scale.
+    const MARGIN_SHARE: f64 = 65_536.0;
+    // A margin below this share of its cap counts as one the LP could not open.
+    const OPEN: f64 = 1e-9;
+
+    // The point's duals by row in model units, zero on every row in `barred`, and whether every
+    // margin came out open; none where no try ends at an optimum within `cap` pivots in all. The
+    // tries' pivots and touched entries join `counters`; building each LP is a pass in `effort`.
+    fn solve(
+        model: &model::Model,
+        barred: &[bool],
+        (objective, largest): (&[(index::Var, i64)], f64),
+        cap: solve::Pivots,
+        (counters, effort): (&mut counter::Counters, &mut effort::Effort),
+    ) -> Option<Point> {
+        let mut costs = vec![0_i64; usize::try_from(model.columns()).ok()?];
+        for &(var, cost) in objective {
+            if let Some(slot) = costs.get_mut(var.slot()) {
+                *slot = cost;
+            }
+        }
+        let exponent = if largest > 0.0 {
+            Auxiliary::ceil_log2(largest).saturating_add(Auxiliary::HEADROOM)
+        } else {
+            Auxiliary::HEADROOM
+        }
+        .clamp(4, 90);
+
+        Tries::new(u64::from(cap.get())).run(|offset, left| {
+            effort.scanned(model.pass().count());
+            let exponent = exponent.saturating_add(offset).clamp(2, 90);
+            let Some(built) = Auxiliary::build(model, barred, &costs, (exponent, largest)) else {
+                return (Ending::Unbuilt, None, 0);
+            };
+            let lines =
+                u64::from(built.model.rows()).saturating_add(u64::from(built.model.columns()));
+            let pivots = u32::try_from(lines.saturating_mul(Auxiliary::PIVOTS_PER_LINE).min(left))
+                .unwrap_or(u32::MAX);
+            let mut inner =
+                engine::Engine::new(Arc::new(built.model), settings::Settings::default());
+            let solved = inner.solve(solve::Request {
+                budget: solve::Budget {
+                    pivots: solve::Pivots::new(pivots),
+                },
+                cutoff: None,
+                bound: solve::Bound::Asked,
+            });
+            let ending = Ending::of(&solved);
+            let found = match solved {
+                Ok(outcome::Outcome::Optimal(view)) => {
+                    let unit = (2.0_f64).powi((exponent - Auxiliary::GRID).max(0));
+                    let duals: Vec<f64> = built
+                        .duals
+                        .iter()
+                        .map(|column| {
+                            column
+                                .map_or(0.0, |column| view.value(column).unwrap_or(f64::NAN) * unit)
+                        })
+                        .collect();
+                    let open = built.margins.iter().all(|margin| {
+                        view.value(margin.column)
+                            .is_some_and(|value| value > Auxiliary::OPEN * margin.cap as f64)
+                    });
+                    Some(Point {
+                        duals,
+                        margins: if open { Margins::Open } else { Margins::Closed },
+                    })
+                }
+                _ => None,
+            };
+            let taken = inner.counters();
+            counters.absorb(taken);
+            (ending, found, taken.pivots)
+        })
+    }
+
+    // The LP for one box exponent: the model, each row's dual column (none where the row may not
+    // move), and each margin with its cap.
+    fn build(
+        model: &model::Model,
+        barred: &[bool],
+        costs: &[i64],
+        (exponent, largest): (i32, f64),
+    ) -> Option<BuiltLp> {
+        let shift = (exponent - Auxiliary::GRID).max(0);
+        let ymax = 1_i64.checked_shl(u32::try_from(exponent - shift).ok()?)?;
+        let unit = (2.0_f64).powi(shift);
+        let largest_cost = costs
+            .iter()
+            .map(|cost| cost.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        let row_margin = ((largest.max(1.0) / unit / Auxiliary::MARGIN_SHARE) as i64).max(1);
+        let column_margin =
+            ((((largest_cost >> shift) as f64) / Auxiliary::MARGIN_SHARE) as i64).max(1);
+
+        let mut built = builder::Builder::new();
+        let mut duals = Vec::new();
+        let mut margins = Vec::new();
+        for ((_, range), &barred) in model.ranges().iter().zip(barred) {
+            if barred {
+                duals.push(None);
+                continue;
+            }
+            let steering = range.steering();
+            let (lower, upper) = match (steering.lower, steering.upper) {
+                (false, true) => (0, ymax),
+                (true, false) => (-ymax, 0),
+                _ => (-ymax, ymax),
+            };
+            let open = column::Steering {
+                lower: lower < 0,
+                upper: upper > 0,
+            };
+            let dual = built
+                .steered(column::Bounds::new(lower, upper).ok()?, open)
+                .ok()?;
+            duals.push(Some(dual));
+            if steering.lower != steering.upper {
+                let margin = built
+                    .column(column::Bounds::new(0, row_margin).ok()?)
+                    .ok()?;
+                let sign = if steering.upper { 1 } else { -1 };
+                built
+                    .row(
+                        term::Terms::from_values([(dual, sign), (margin, -1)]).ok()?,
+                        row::Range::AtLeast(0),
+                    )
+                    .ok()?;
+                margins.push(Margin {
+                    column: margin,
+                    cap: row_margin,
+                });
+            }
+        }
+
+        let by_column = model.by_column();
+        for ((column, steering), &cost) in
+            (0_u32..).zip(model.column_steering().values()).zip(costs)
+        {
+            if !steering.any() {
+                continue;
+            }
+            let mut terms: Vec<(column::Id, i64)> = by_column
+                .line(column)?
+                .filter_map(|(row, value)| {
+                    duals
+                        .get(row.slot())
+                        .copied()
+                        .flatten()
+                        .map(|dual| (dual, value))
+                })
+                .collect();
+            let range = match (steering.lower, steering.upper) {
+                (true, true) => row::Range::Equal((cost as f64 / unit).round() as i64),
+                (false, true) => {
+                    let margin = built
+                        .column(column::Bounds::new(0, column_margin).ok()?)
+                        .ok()?;
+                    terms.push((margin, 1));
+                    margins.push(Margin {
+                        column: margin,
+                        cap: column_margin,
+                    });
+                    row::Range::AtMost(cost >> shift)
+                }
+                _ => {
+                    let margin = built
+                        .column(column::Bounds::new(0, column_margin).ok()?)
+                        .ok()?;
+                    terms.push((margin, -1));
+                    margins.push(Margin {
+                        column: margin,
+                        cap: column_margin,
+                    });
+                    row::Range::AtLeast(-((-cost) >> shift))
+                }
+            };
+            if terms.is_empty() {
+                continue;
+            }
+            built
+                .row(term::Terms::from_values(terms).ok()?, range)
+                .ok()?;
+        }
+
+        let objective =
+            term::Terms::from_values(margins.iter().map(|margin| (margin.column, -1))).ok()?;
+        let (built, _) = built.objective(objective).ok()?;
+        Some(BuiltLp {
+            model: built.build(),
+            duals,
+            margins,
+        })
+    }
+
+    // ⌈log₂ v⌉ of a positive finite value, from its exponent bits and whether any mantissa bit
+    // is set.
+    fn ceil_log2(value: f64) -> i32 {
+        let bits = value.to_bits();
+        let biased = i32::try_from((bits >> 52) & 0x7ff).unwrap_or(0);
+        let fraction = bits & ((1_u64 << 52) - 1);
+        let floor = biased - 1023;
+        if fraction == 0 { floor } else { floor + 1 }
+    }
+}
+
+// The box offsets still to try, as powers of two on the first box, and the pivots every try
+// together may still take.
+#[derive(Clone, Copy, Debug)]
+struct Tries {
+    left: u64,
+}
+
+impl Tries {
+    // The first box, then 2^6 tighter, then 2^6 looser.
+    const OFFSETS: [i32; 3] = [0, -6, 6];
+
+    fn new(pivots: u64) -> Tries {
+        Tries { left: pivots }
+    }
+
+    // Runs `once` at each box offset in turn with the pivots left, while any are left; `once`
+    // gives how its try ended, what it found and the pivots it took. The first point found is
+    // the answer, and an end that `Ending::retries` does not name stops the tries with none.
+    fn run<T>(mut self, mut once: impl FnMut(i32, u64) -> (Ending, Option<T>, u64)) -> Option<T> {
+        for offset in Tries::OFFSETS {
+            if self.left == 0 {
+                break;
+            }
+            let (ending, found, taken) = once(offset, self.left);
+            self.left = self.left.saturating_sub(taken);
+            if found.is_some() || !ending.retries() {
+                return found;
+            }
+        }
+        None
+    }
+}
+
+// How one try of the auxiliary LP ended: at an optimum, in numerical trouble, infeasible within
+// its box, on its pivot cap, with no LP built for its box, or otherwise (an error or a cutoff it
+// never asks for).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ending {
+    Found,
+    Numerical,
+    Infeasible,
+    Capped,
+    Unbuilt,
+    Failed,
+}
+
+impl Ending {
+    fn of(solved: &Result<outcome::Outcome<'_>, solve::Error>) -> Ending {
+        match solved {
+            Ok(outcome::Outcome::Optimal(_)) => Ending::Found,
+            Ok(outcome::Outcome::Infeasible(_)) => Ending::Infeasible,
+            Ok(outcome::Outcome::Unsolved(outcome::Unsolved {
+                cause: outcome::Cause::Budget,
+                ..
+            })) => Ending::Capped,
+            Ok(outcome::Outcome::Unsolved(outcome::Unsolved {
+                cause: outcome::Cause::Numerical(_),
+                ..
+            })) => Ending::Numerical,
+            Ok(outcome::Outcome::Cutoff(_)) | Err(_) => Ending::Failed,
+        }
+    }
+
+    // Whether the next box is tried: after a box too tight, a try's cap or a box with no LP. A
+    // point found needs no other, and trouble or a failure would only cost the same again.
+    fn retries(self) -> bool {
+        matches!(self, Ending::Infeasible | Ending::Capped | Ending::Unbuilt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{invariant, outcome, solve};
+
+    fn unsolved(cause: outcome::Cause) -> Result<outcome::Outcome<'static>, solve::Error> {
+        Ok(outcome::Outcome::Unsolved(outcome::Unsolved {
+            cause,
+            bound: None,
+        }))
+    }
+
+    // A try that ends in numerical trouble of any kind is the last one; one capped by its pivots is
+    // tried again at the next box; an error stops the tries too.
+    #[test]
+    fn a_numerical_end_stops_the_tries_and_a_capped_one_does_not() {
+        for trouble in [
+            outcome::Trouble::Singular,
+            outcome::Trouble::PivotInstability,
+            outcome::Trouble::Residual,
+            outcome::Trouble::Cleanup,
+            outcome::Trouble::Certificate,
+            outcome::Trouble::Vertex,
+            outcome::Trouble::Dual,
+        ] {
+            let ending = super::Ending::of(&unsolved(outcome::Cause::Numerical(trouble)));
+            assert_eq!(ending, super::Ending::Numerical);
+            assert!(!ending.retries());
+        }
+
+        let capped = super::Ending::of(&unsolved(outcome::Cause::Budget));
+        assert_eq!(capped, super::Ending::Capped);
+        assert!(capped.retries());
+
+        let failed = super::Ending::of(&Err(solve::Error::Invariant(invariant::Error {
+            at: "test",
+        })));
+        assert_eq!(failed, super::Ending::Failed);
+        assert!(!failed.retries());
+    }
+
+    // Only a box too tight, a cap or a box with no LP built leaves the next box something to find;
+    // a point found ends the tries.
+    #[test]
+    fn only_a_box_or_cap_end_tries_the_next_box() {
+        let retried: Vec<super::Ending> = [
+            super::Ending::Found,
+            super::Ending::Numerical,
+            super::Ending::Infeasible,
+            super::Ending::Capped,
+            super::Ending::Unbuilt,
+            super::Ending::Failed,
+        ]
+        .into_iter()
+        .filter(|ending| ending.retries())
+        .collect();
+        assert_eq!(
+            retried,
+            [
+                super::Ending::Infeasible,
+                super::Ending::Capped,
+                super::Ending::Unbuilt,
+            ]
+        );
+    }
+
+    // Runs the tries over `endings` in turn, each taking `taken` pivots and finding a point only
+    // where it ends `Found`; gives the answer and the offsets and allowances each try saw.
+    fn run(pivots: u64, endings: &[super::Ending], taken: u64) -> (Option<i32>, Vec<(i32, u64)>) {
+        let mut seen = Vec::new();
+        let mut next = endings.iter();
+        let found = super::Tries::new(pivots).run(|offset, left| {
+            seen.push((offset, left));
+            let ending = *next.next().unwrap();
+            (
+                ending,
+                (ending == super::Ending::Found).then_some(offset),
+                taken,
+            )
+        });
+        (found, seen)
+    }
+
+    // A first try that ends in numerical trouble is the only one: no second box is solved.
+    #[test]
+    fn a_numerical_end_is_the_last_try() {
+        let (found, seen) = run(
+            100,
+            &[
+                super::Ending::Numerical,
+                super::Ending::Found,
+                super::Ending::Found,
+            ],
+            10,
+        );
+        assert_eq!(found, None);
+        assert_eq!(seen, [(0, 100)]);
+        let (found, seen) = run(
+            100,
+            &[
+                super::Ending::Capped,
+                super::Ending::Numerical,
+                super::Ending::Found,
+            ],
+            10,
+        );
+        assert_eq!(found, None);
+        assert_eq!(seen, [(0, 100), (-6, 90)]);
+        let (found, seen) = run(100, &[super::Ending::Failed, super::Ending::Found], 10);
+        assert_eq!(found, None);
+        assert_eq!(seen, [(0, 100)]);
+    }
+
+    // A box too tight, a cap or a box with no LP tries the next box, tighter then looser, under
+    // what the earlier tries left of the allowance; a point found ends the tries.
+    #[test]
+    fn a_box_or_cap_end_tries_the_next_box_within_the_pivots_left() {
+        let (found, seen) = run(
+            100,
+            &[
+                super::Ending::Infeasible,
+                super::Ending::Unbuilt,
+                super::Ending::Found,
+            ],
+            10,
+        );
+        assert_eq!(found, Some(6));
+        assert_eq!(seen, [(0, 100), (-6, 90), (6, 80)]);
+        let (found, seen) = run(100, &[super::Ending::Found], 10);
+        assert_eq!(found, Some(0));
+        assert_eq!(seen, [(0, 100)]);
+        let (found, seen) = run(
+            15,
+            &[
+                super::Ending::Capped,
+                super::Ending::Capped,
+                super::Ending::Found,
+            ],
+            10,
+        );
+        assert_eq!(found, None);
+        assert_eq!(seen, [(0, 15), (-6, 5)]);
+        let (found, seen) = run(0, &[super::Ending::Found], 10);
+        assert_eq!(found, None);
+        assert!(seen.is_empty());
+    }
+}

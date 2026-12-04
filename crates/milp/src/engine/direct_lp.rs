@@ -1,0 +1,479 @@
+//! Direct pure-LP auto-dispatch bypassing branch-and-bound entirely.
+//!
+//! When a [`crate::model::Model`] has exclusively continuous variables, a single objective level,
+//! no indicators, no lazy constraint families, and no warm starts, this module lowers the problem straight to `milp-simplex`, solves it under the caller's deterministic work
+//! budget and optional wall-clock safety net, and reconstructs an exact [`crate::solve::Outcome`]
+//! with `stats.nodes == 0`.
+
+use std::sync::Arc;
+
+use milp_core::control::{net, work};
+use milp_core::lp::accounting;
+use milp_core::model::{ids, problem};
+use milp_search::settings as engine_settings_mod;
+use milp_simplex::engine::settings as simplex_settings;
+use milp_simplex::{bound as simplex_bound, engine, outcome, solve as simplex_solve};
+
+use crate::engine::settings as map_settings;
+use crate::{exact, lp, model, options, solve};
+
+pub(crate) enum DirectLpResult {
+    Completed(Box<solve::Outcome>),
+    Fallback { spent_work: u64 },
+}
+
+const PURE_LP_CHUNK_PIVOTS: u32 = 64;
+
+pub(crate) fn try_solve_pure_lp(
+    mdl: &model::Model,
+    budget: options::Budget,
+    safety_net: net::SafetyNet,
+    observer: Option<&mut dyn solve::Observer>,
+) -> DirectLpResult {
+    let problem = mdl.base_problem();
+    let sense = mdl
+        .senses()
+        .first()
+        .copied()
+        .unwrap_or(model::Sense::Minimize);
+    let level0 = model::LevelId::from_slot(0);
+    let Some(listed) = problem.objectives().level(level0.to_internal()) else {
+        return DirectLpResult::Fallback { spent_work: 0 };
+    };
+    let Some(obj_terms) = problem
+        .objectives()
+        .objective(listed.objective())
+        .map(|o| o.terms())
+    else {
+        return DirectLpResult::Fallback { spent_work: 0 };
+    };
+    let offset_min = listed.offset();
+
+    let (built_lp, ids) = match problem.engine() {
+        Ok(pair) => pair,
+        Err(problem::Error::Unreachable) => {
+            emit_terminal_events(observer, level0, solve::Status::Infeasible, None, None, 0);
+            return DirectLpResult::Completed(Box::new(assemble_simple_outcome(
+                solve::Status::Infeasible,
+                solve::StopReason::Completed,
+                None,
+                None,
+                None,
+                None,
+                None,
+                0,
+            )));
+        }
+        Err(_) => return DirectLpResult::Fallback { spent_work: 0 },
+    };
+
+    let mut costs_min = vec![0_i64; problem.columns().len()];
+    for &(col_id, coeff) in obj_terms {
+        if let Some(slot) = costs_min.get_mut(col_id.slot()) {
+            *slot = coeff;
+        }
+    }
+
+    let mut simplex_engine =
+        engine::Engine::new(Arc::new(built_lp), simplex_settings::Settings::default());
+    if let Some(obj_id) = ids.objective(listed.objective())
+        && simplex_engine.activate(obj_id).is_err()
+    {
+        return DirectLpResult::Fallback { spent_work: 0 };
+    }
+
+    let Some(active_cols) = build_active_cols(problem, &ids, &simplex_engine) else {
+        return DirectLpResult::Fallback { spent_work: 0 };
+    };
+    let Some(row_metas) = build_row_metas(problem, &ids) else {
+        return DirectLpResult::Fallback { spent_work: 0 };
+    };
+
+    let weights = engine_settings_mod::Settings::default().weights;
+    let tick_limit = match budget {
+        options::Budget::Unlimited => u64::MAX,
+        options::Budget::Ticks(ticks) => ticks.get(),
+    };
+    let max_total_pivots: u32 = u32::try_from(
+        u64::try_from(problem.columns().len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::try_from(problem.rows().len()).unwrap_or(u64::MAX))
+            .saturating_mul(64)
+            .clamp(100_000, u64::from(u32::MAX)),
+    )
+    .unwrap_or(u32::MAX);
+
+    let initial_counters = simplex_engine.counters();
+    let mut work_units = 0_u64;
+    let mut pivots_left = max_total_pivots;
+
+    loop {
+        if safety_net.fired() {
+            emit_terminal_events(
+                observer,
+                level0,
+                solve::Status::Unknown,
+                None,
+                None,
+                work_units,
+            );
+            return DirectLpResult::Completed(Box::new(assemble_simple_outcome(
+                solve::Status::Unknown,
+                solve::StopReason::TimeLimit,
+                None,
+                None,
+                None,
+                None,
+                None,
+                work_units,
+            )));
+        }
+        if work_units >= tick_limit {
+            emit_terminal_events(
+                observer,
+                level0,
+                solve::Status::Unknown,
+                None,
+                None,
+                work_units,
+            );
+            return DirectLpResult::Completed(Box::new(assemble_simple_outcome(
+                solve::Status::Unknown,
+                solve::StopReason::WorkLimit,
+                None,
+                None,
+                None,
+                None,
+                None,
+                work_units,
+            )));
+        }
+
+        let before = simplex_engine.counters();
+        let ask = PURE_LP_CHUNK_PIVOTS.min(pivots_left);
+        let Ok(solved) = simplex_engine.solve(simplex_solve::Request {
+            budget: simplex_solve::Budget {
+                pivots: simplex_solve::Pivots::new(ask),
+            },
+            cutoff: None,
+            bound: simplex_solve::Bound::Each,
+        }) else {
+            return DirectLpResult::Fallback {
+                spent_work: work_units,
+            };
+        };
+        let step_result = match solved {
+            outcome::Outcome::Infeasible(_) => StepResult::Infeasible,
+            outcome::Outcome::Optimal(view) => {
+                let approx_root = {
+                    let raw = view.objective() + offset_min as f64;
+                    match sense {
+                        model::Sense::Minimize => raw,
+                        model::Sense::Maximize => -raw,
+                    }
+                };
+                let evaluated = lp::evaluate_optimal_exact(
+                    &view,
+                    &active_cols,
+                    &row_metas,
+                    &costs_min,
+                    offset_min,
+                    sense,
+                );
+                StepResult::Optimal(approx_root, Box::new(evaluated))
+            }
+            outcome::Outcome::Unsolved(unsolved) if unsolved.cause == outcome::Cause::Budget => {
+                StepResult::Budget
+            }
+            outcome::Outcome::Cutoff(_) | outcome::Outcome::Unsolved(_) => {
+                let after = simplex_engine.counters();
+                work_units = lp_work_units(initial_counters, after, weights);
+                return DirectLpResult::Fallback {
+                    spent_work: work_units,
+                };
+            }
+        };
+        let after = simplex_engine.counters();
+        work_units = lp_work_units(initial_counters, after, weights);
+        let actual_pivots =
+            u32::try_from(after.pivots.saturating_sub(before.pivots)).unwrap_or(u32::MAX);
+        let deduct = if matches!(step_result, StepResult::Budget) && actual_pivots == 0 {
+            ask.max(1)
+        } else {
+            actual_pivots
+        };
+        pivots_left = pivots_left.saturating_sub(deduct);
+
+        match step_result {
+            StepResult::Infeasible => {
+                emit_terminal_events(
+                    observer,
+                    level0,
+                    solve::Status::Infeasible,
+                    None,
+                    None,
+                    work_units,
+                );
+                return DirectLpResult::Completed(Box::new(assemble_simple_outcome(
+                    solve::Status::Infeasible,
+                    solve::StopReason::Completed,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    work_units,
+                )));
+            }
+            StepResult::Optimal(approx_root, evaluated) => match *evaluated {
+                lp::EvaluatedView::Optimal(opt) => {
+                    emit_terminal_events(
+                        observer,
+                        level0,
+                        solve::Status::Optimal,
+                        Some(&opt.objective),
+                        Some(&opt.bound),
+                        work_units,
+                    );
+                    return DirectLpResult::Completed(Box::new(assemble_simple_outcome(
+                        solve::Status::Optimal,
+                        solve::StopReason::Completed,
+                        Some(opt.objective),
+                        Some(opt.bound),
+                        Some(approx_root),
+                        Some(solve::Solution::new(opt.primals)),
+                        None,
+                        work_units,
+                    )));
+                }
+                lp::EvaluatedView::Unbounded { ray, primals } => {
+                    let status = match primals.is_some() {
+                        true => solve::Status::Unbounded,
+                        false => solve::Status::InfeasibleOrUnbounded,
+                    };
+                    let objective = primals.as_ref().map(|vals| {
+                        let min_val = costs_min.iter().zip(vals).fold(
+                            num_rational::BigRational::from_integer(num_bigint::BigInt::from(
+                                offset_min,
+                            )),
+                            |acc, (&c, v)| {
+                                if c == 0 {
+                                    acc
+                                } else {
+                                    acc + v.to_big()
+                                        * num_rational::BigRational::from_integer(
+                                            num_bigint::BigInt::from(c),
+                                        )
+                                }
+                            },
+                        );
+                        map_settings::orient_value(exact::Rational::from_big(min_val), sense)
+                    });
+                    let solve_ray = solve::Ray::new(
+                        level0,
+                        ray.into_iter()
+                            .map(|(slot, v)| (model::Var::from_slot(slot), v))
+                            .collect(),
+                    );
+                    emit_terminal_events(
+                        observer,
+                        level0,
+                        status,
+                        objective.as_ref(),
+                        None,
+                        work_units,
+                    );
+                    return DirectLpResult::Completed(Box::new(assemble_simple_outcome(
+                        status,
+                        solve::StopReason::Completed,
+                        objective,
+                        None,
+                        Some(approx_root),
+                        primals.map(solve::Solution::new),
+                        Some(solve_ray),
+                        work_units,
+                    )));
+                }
+                lp::EvaluatedView::Infeasible(_) => {
+                    emit_terminal_events(
+                        observer,
+                        level0,
+                        solve::Status::Infeasible,
+                        None,
+                        None,
+                        work_units,
+                    );
+                    return DirectLpResult::Completed(Box::new(assemble_simple_outcome(
+                        solve::Status::Infeasible,
+                        solve::StopReason::Completed,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        work_units,
+                    )));
+                }
+                lp::EvaluatedView::Unsolved => {
+                    return DirectLpResult::Fallback {
+                        spent_work: work_units,
+                    };
+                }
+            },
+            StepResult::Budget => {
+                if pivots_left == 0 {
+                    emit_terminal_events(
+                        observer,
+                        level0,
+                        solve::Status::Unknown,
+                        None,
+                        None,
+                        work_units,
+                    );
+                    return DirectLpResult::Completed(Box::new(assemble_simple_outcome(
+                        solve::Status::Unknown,
+                        solve::StopReason::WorkLimit,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        work_units,
+                    )));
+                }
+                continue;
+            }
+        }
+    }
+}
+
+fn emit_terminal_events(
+    observer: Option<&mut dyn solve::Observer>,
+    level: model::LevelId,
+    status: solve::Status,
+    incumbent: Option<&exact::Rational>,
+    bound: Option<&exact::Rational>,
+    work_units: u64,
+) {
+    let Some(obs) = observer else {
+        return;
+    };
+    obs.on_event(&solve::ProgressEvent::LevelStarted { level });
+    if let Some(objective) = incumbent {
+        obs.on_event(&solve::ProgressEvent::Incumbent {
+            level,
+            objective: objective.clone(),
+            work_units,
+        });
+    }
+    if let Some(bnd) = bound {
+        obs.on_event(&solve::ProgressEvent::Bound {
+            level,
+            bound: bnd.clone(),
+            work_units,
+        });
+    }
+    obs.on_event(&solve::ProgressEvent::LevelFinished {
+        level,
+        status,
+        work_units,
+    });
+}
+
+enum StepResult {
+    Infeasible,
+    Optimal(f64, Box<lp::EvaluatedView>),
+    Budget,
+}
+
+fn build_active_cols(
+    problem: &problem::MipProblem,
+    ids: &ids::EngineIds,
+    eng: &engine::Engine,
+) -> Option<Vec<lp::ActiveCol>> {
+    let mut out = Vec::with_capacity(problem.columns().len());
+    for (col_id, listed) in problem.columns().iter() {
+        let eng_col = ids.column(col_id)?;
+        let active = eng.bounds(simplex_bound::Target::Column(eng_col))?;
+        out.push(lp::ActiveCol {
+            id: eng_col,
+            lower: active.lower(),
+            upper: active.upper(),
+            free_lower: listed.lower().is_free(),
+            free_upper: listed.upper().is_free(),
+        });
+    }
+
+    Some(out)
+}
+
+fn build_row_metas(
+    problem: &problem::MipProblem,
+    ids: &ids::EngineIds,
+) -> Option<Vec<lp::RowMeta>> {
+    let mut out = Vec::with_capacity(problem.rows().len());
+    for (row_id, listed) in problem.rows().iter() {
+        let eng_row = ids.row(row_id)?;
+        let terms = listed.terms().iter().map(|&(c, a)| (c.get(), a)).collect();
+        out.push(lp::RowMeta {
+            id: eng_row,
+            terms,
+            range: listed.range(),
+        });
+    }
+
+    Some(out)
+}
+
+fn lp_work_units(
+    before: milp_simplex::counter::Counters,
+    after: milp_simplex::counter::Counters,
+    weights: work::Weights,
+) -> u64 {
+    let diff = accounting::Counted::between(before, after);
+    let units = weights
+        .engine(diff.touched(), 0, 0)
+        .add(weights.correction(diff.corrected()))
+        .get();
+
+    units.max(diff.pivots())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper constructing a single-level Outcome with zero B&B nodes"
+)]
+fn assemble_simple_outcome(
+    status: solve::Status,
+    stop_reason: solve::StopReason,
+    objective: Option<exact::Rational>,
+    bound: Option<exact::Rational>,
+    root_bound: Option<f64>,
+    solution: Option<solve::Solution>,
+    ray: Option<solve::Ray>,
+    work_units: u64,
+) -> solve::Outcome {
+    let level_outcome = solve::LevelOutcome {
+        level: model::LevelId::from_slot(0),
+        status,
+        objective: objective.clone(),
+        bound: bound.clone(),
+    };
+
+    solve::Outcome::from_parts(solve::OutcomeParts {
+        status,
+        stop_reason,
+        objective,
+        bound,
+        root_bound,
+        solution,
+        ray,
+        levels: vec![level_outcome],
+        stats: solve::Stats {
+            work_units,
+            nodes: 0,
+            undecided_points: 0,
+        },
+        certificate: None,
+    })
+}

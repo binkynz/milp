@@ -1,0 +1,155 @@
+//! Canonical MPS text serializer matching the reader's grammar.
+
+use milp_exact::decimal;
+
+use crate::instance;
+use crate::mps;
+
+// The text of an MPS file, in the form the reader reads back to the same Mps.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Writer<'m> {
+    mps: &'m mps::Mps,
+}
+
+impl<'m> Writer<'m> {
+    // A three-field column line with this second field is a marker line.
+    const MARKER: &'static str = "'MARKER'";
+
+    pub(super) fn new(mps: &'m mps::Mps) -> Writer<'m> {
+        Writer { mps }
+    }
+
+    pub(super) fn text(&self) -> Result<String, mps::Error> {
+        let mut lines = vec![format!("NAME          {}", self.mps.name())];
+        if self.mps.sense() == mps::Sense::Maximise {
+            lines.push("OBJSENSE".to_owned());
+            lines.push("    MAX".to_owned());
+        }
+
+        lines.push("ROWS".to_owned());
+        lines.extend(
+            self.mps
+                .rows()
+                .iter()
+                .map(|row| format!(" {}  {}", row.kind.token(), row.name)),
+        );
+
+        lines.push("COLUMNS".to_owned());
+        self.columns(&mut lines)?;
+
+        lines.push("RHS".to_owned());
+        for entry in self.mps.rhs() {
+            lines.push(format!(
+                "    RHS       {:<8}  {}",
+                self.row(entry.row)?,
+                entry.value
+            ));
+        }
+
+        if !self.mps.ranges().is_empty() {
+            lines.push("RANGES".to_owned());
+            for entry in self.mps.ranges() {
+                lines.push(format!(
+                    "    RNG       {:<8}  {}",
+                    self.row(entry.row)?,
+                    entry.value
+                ));
+            }
+        }
+
+        if !self.mps.bounds().is_empty() {
+            lines.push("BOUNDS".to_owned());
+            for bound in self.mps.bounds() {
+                lines.push(self.bound(bound)?);
+            }
+        }
+
+        lines.push("ENDATA".to_owned());
+        Ok(lines.into_iter().map(|line| line + "\n").collect())
+    }
+
+    fn columns(&self, lines: &mut Vec<String>) -> Result<(), mps::Error> {
+        let mut marker = instance::Kind::Continuous;
+
+        for column in self.mps.columns() {
+            if column.kind != marker {
+                let token = match column.kind {
+                    instance::Kind::Integer => "'INTORG'",
+                    instance::Kind::Continuous => "'INTEND'",
+                };
+                lines.push(format!("    MARKER    'MARKER'    {token}"));
+                marker = column.kind;
+            }
+            // A column is declared only by its entry lines; the reader drops this zero again.
+            if column.entries.is_empty() {
+                let row = self.mps.rows().first().ok_or(mps::Error::Unwritable {
+                    column: column.name.clone(),
+                    reason: "it has no entries and the file has no row to declare it on",
+                })?;
+                lines.push(Writer::entry(
+                    &column.name,
+                    &row.name,
+                    &decimal::Decimal::integer(0),
+                ));
+            }
+            for entry in &column.entries {
+                lines.push(Writer::entry(
+                    &column.name,
+                    self.row(entry.row)?,
+                    &entry.value,
+                ));
+            }
+        }
+        if marker == instance::Kind::Integer {
+            lines.push("    MARKER    'MARKER'    'INTEND'".to_owned());
+        }
+
+        Ok(())
+    }
+
+    fn entry(column: &str, row: &str, value: &decimal::Decimal) -> String {
+        // A zero pair in front keeps an entry on a row named like the marker off the marker form;
+        // the reader drops the zero.
+        if row == Writer::MARKER {
+            format!("    {column:<8}  {row:<8}  0   {row:<8}  {value}")
+        } else {
+            format!("    {column:<8}  {row:<8}  {value}")
+        }
+    }
+
+    fn bound(&self, bound: &mps::Bound) -> Result<String, mps::Error> {
+        let kind = bound.kind.token();
+        let column = self
+            .mps
+            .columns()
+            .get(bound.column)
+            .map(|column| column.name.as_str())
+            .ok_or(mps::Error::Dangling {
+                what: "column",
+                index: bound.column,
+            })?;
+
+        Ok(match (&bound.value, bound.kind) {
+            (Some(value), _) => format!(" {kind} BND       {column:<8}  {value}"),
+            // Two fields after BV read as a column and its value when they can, so the
+            // column stands alone.
+            (None, mps::Limit::Binary) => format!(" {kind} {column}"),
+            // The reader reads the two fields of a valued bound as a column and its value.
+            (None, limit) if limit.valued() => {
+                return Err(mps::Error::Unwritable {
+                    column: column.to_owned(),
+                    reason: "an UP, LO, FX, UI or LI bound on it has no value",
+                });
+            }
+            (None, _) => format!(" {kind} BND       {column}"),
+        })
+    }
+
+    fn row(&self, index: usize) -> Result<&'m str, mps::Error> {
+        self.mps
+            .rows()
+            .get(index)
+            .map(|row| row.name.as_str())
+            .ok_or(mps::Error::Dangling { what: "row", index })
+    }
+}

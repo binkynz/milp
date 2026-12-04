@@ -1,0 +1,257 @@
+//! Turn every dual exit into an exact proof, a retry, or an unsolved stop with at most an exact bound, and continue a budget-cut solve only on an untouched engine, so float results are never reported as proven and chunked solves follow the one-call path.
+
+use crate::bound::{self, proof, vertex};
+use crate::dual::{iteration, retry, unscaled};
+use crate::{certificate, counter, dual, outcome, solve, state};
+
+// Whether the next solve picks up the iterations where the last one stopped. Only a solve that
+// ran out of its budget leaves them to pick up, and only until a box, row, objective or basis
+// changes. A continued solve renews only its pivot budget and its cutoff, and keeps everything
+// else a fresh solve's prologue would reset, whatever is added to that prologue later: that is
+// what makes a solve cut into chunks pivot as one solve does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Continuation {
+    Fresh,
+    Continuing,
+}
+
+// How a solve ended, before an optimum is given its view of the engine.
+pub(super) enum Ended {
+    Optimal,
+    Infeasible(certificate::Farkas),
+    Cutoff(bound::Safe),
+    Unsolved(outcome::Unsolved),
+}
+
+// One solve on the engine's parts: the dual simplex's exits, each turned into the next step
+// until one ends the solve.
+pub(super) struct Run<'e> {
+    problem: &'e super::Problem,
+    state: &'e mut state::State,
+    dual: &'e mut dual::Dual,
+    proof: &'e mut proof::Proof,
+    counters: &'e mut counter::Counters,
+    binding: certificate::Binding,
+}
+
+impl Continuation {
+    pub(super) fn after(ended: &Ended) -> Continuation {
+        match ended {
+            Ended::Unsolved(outcome::Unsolved {
+                cause: outcome::Cause::Budget,
+                ..
+            }) => Continuation::Continuing,
+            Ended::Unsolved(_) | Ended::Optimal | Ended::Infeasible(_) | Ended::Cutoff(_) => {
+                Continuation::Fresh
+            }
+        }
+    }
+}
+
+impl<'e> Run<'e> {
+    pub(super) fn new(
+        problem: &'e super::Problem,
+        state: &'e mut state::State,
+        dual: &'e mut dual::Dual,
+        proof: &'e mut proof::Proof,
+        counters: &'e mut counter::Counters,
+        binding: certificate::Binding,
+    ) -> Run<'e> {
+        Run {
+            problem,
+            state,
+            dual,
+            proof,
+            counters,
+            binding,
+        }
+    }
+
+    pub(super) fn solve(
+        mut self,
+        request: solve::Request,
+        continuation: Continuation,
+    ) -> Result<Ended, solve::Error> {
+        let problem = self.problem;
+        let (model, scaling) = (problem.model(), problem.scaling());
+
+        self.counters.solved();
+        self.proof.forget(self.counters);
+        match continuation {
+            Continuation::Continuing => {
+                self.dual.proceed(
+                    self.state,
+                    self.counters,
+                    request.budget.pivots,
+                    request.cutoff,
+                );
+            }
+            Continuation::Fresh => {
+                let cutoff = retry::Retry::scaled_cutoff(self.state, request.cutoff);
+                self.dual.begin(request.budget.pivots, cutoff);
+                self.dual.start(self.state, scaling, self.counters)?;
+            }
+        }
+
+        // Every return leaves the active objective at the model's exponent, before the proof
+        // reads the iterate.
+        let cause = loop {
+            let exit = self.dual.iterate(self.state, scaling, self.counters)?;
+            let step = self.step(exit, request.cutoff)?;
+            let ending = match &step {
+                Step::Continue => continue,
+                Step::Stop(outcome::Cause::Budget) => None,
+                Step::Stop(outcome::Cause::Numerical(trouble)) => Some(match trouble {
+                    outcome::Trouble::Dual => counter::Ending::Exhausted,
+                    outcome::Trouble::Vertex => counter::Ending::Vertex,
+                    _ => counter::Ending::Troubled,
+                }),
+                Step::Optimal => Some(counter::Ending::Optimal),
+                Step::Infeasible(_) => Some(counter::Ending::Infeasible),
+                Step::Cutoff(_) => Some(counter::Ending::Cutoff),
+            };
+            self.dual.leave(self.state, self.counters, ending);
+            match step {
+                Step::Continue => {}
+                Step::Stop(cause) => break cause,
+                Step::Optimal => {
+                    self.proof.settle(self.counters);
+                    return Ok(Ended::Optimal);
+                }
+                Step::Infeasible(farkas) => return Ok(Ended::Infeasible(farkas)),
+                Step::Cutoff(bound) => return Ok(Ended::Cutoff(bound)),
+            }
+        };
+
+        // A bound left to the caller's asking leaves no multipliers behind either, so none from an
+        // earlier solve are handed out as this one's. The optimum a retry rejected may have
+        // proved more than the iterate the solve stops at: the larger of the two is the bound,
+        // and a held one leaves no multipliers behind, since the scratch holds the iterate's.
+        let bound = match request.bound {
+            solve::Bound::Each => {
+                let current =
+                    self.proof
+                        .current(model, scaling, self.state, self.binding, self.counters)?;
+                let (value, held) = retry::Held::better(current, self.dual.held(self.binding));
+                if held {
+                    self.proof.unbind();
+                }
+                value.map(|value| bound::Safe::new(value, self.binding))
+            }
+            solve::Bound::Asked => {
+                self.proof.unbind();
+                None
+            }
+        };
+        Ok(Ended::Unsolved(outcome::Unsolved { cause, bound }))
+    }
+
+    // A candidate ray proves infeasibility only once certified exactly, and a cutoff only once
+    // the exact bound exceeds it; the working objective only says when to look.
+    fn step(&mut self, exit: iteration::Exit, cutoff: Option<i64>) -> Result<Step, solve::Error> {
+        let (model, scaling) = (self.problem.model(), self.problem.scaling());
+
+        Ok(match exit {
+            // A vertex exact arithmetic places outside a box sends the solve back to pivoting
+            // under the strict primal tolerance, once; then it is numerical trouble. A vertex
+            // that passes has its reduced costs checked in model units: a failure the scaled
+            // test could not see sends the solve on pivoting at a lower objective exponent,
+            // until it passes, the allowance is spent or no exponent is left. An LP whose
+            // checks pass keeps the path it always had.
+            iteration::Exit::Optimal => {
+                let scope = self.dual.scope();
+                match self
+                    .proof
+                    .confirm(model, scaling, self.state, self.counters, scope)?
+                {
+                    vertex::Fit::Within => match self.dual.check(self.state, scaling)? {
+                        unscaled::Ruling::Optimal => Step::Optimal,
+                        unscaled::Ruling::Recheck => Step::Continue,
+                        unscaled::Ruling::Retry(exponent) => {
+                            // The first rejected optimum's bound is kept: weak duality makes it
+                            // a bound whatever the retry's pivots reach.
+                            if !self.dual.retrying() {
+                                let value = self.proof.leaving(
+                                    model,
+                                    scaling,
+                                    self.state,
+                                    self.counters,
+                                )?;
+                                self.dual
+                                    .hold(value.map(|value| retry::Held::new(value, self.binding)));
+                            }
+                            self.dual.retry(
+                                self.state,
+                                scaling,
+                                self.counters,
+                                exponent,
+                                cutoff,
+                            )?;
+                            Step::Continue
+                        }
+                        // Stopped here rather than in the dual simplex, so distrusted here.
+                        unscaled::Ruling::Exhausted => {
+                            self.dual.distrust();
+                            Step::Stop(outcome::Cause::Numerical(outcome::Trouble::Dual))
+                        }
+                    },
+                    vertex::Fit::Outside => self
+                        .dual
+                        .unconfirmed(model, self.state, scaling, self.counters)?
+                        .map_or(Step::Continue, |trouble| {
+                            Step::Stop(outcome::Cause::Numerical(trouble))
+                        }),
+                }
+            }
+            iteration::Exit::Budget => Step::Stop(outcome::Cause::Budget),
+            iteration::Exit::Trouble(trouble) => Step::Stop(outcome::Cause::Numerical(trouble)),
+            iteration::Exit::Cutoff => {
+                let Some(cutoff) = cutoff else {
+                    return Ok(Step::Continue);
+                };
+                match self
+                    .proof
+                    .current(model, scaling, self.state, self.binding, self.counters)?
+                {
+                    Some(value) if value.exceeds(cutoff) => {
+                        Step::Cutoff(bound::Safe::new(value, self.binding))
+                    }
+                    _ => Step::Continue,
+                }
+            }
+            iteration::Exit::Ray {
+                position,
+                direction,
+            } => {
+                let ray = proof::Ray {
+                    rho: self.dual.rho(),
+                    direction,
+                    binding: self.binding,
+                };
+                let farkas = self
+                    .proof
+                    .certify(model, scaling, self.state, ray, self.counters)?;
+                if let Some(farkas) = farkas {
+                    return Ok(Step::Infeasible(farkas));
+                }
+
+                // A failed certificate sends the row back through the recovery ladder.
+                let trouble =
+                    self.dual
+                        .uncertified(position, self.state, scaling, self.counters)?;
+                trouble.map_or(Step::Continue, |trouble| {
+                    Step::Stop(outcome::Cause::Numerical(trouble))
+                })
+            }
+        })
+    }
+}
+
+// What the engine does after one exit of the dual simplex.
+enum Step {
+    Continue,
+    Stop(outcome::Cause),
+    Optimal,
+    Infeasible(certificate::Farkas),
+    Cutoff(bound::Safe),
+}

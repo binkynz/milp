@@ -1,0 +1,70 @@
+{
+  "weights": {
+    "pivot": 27,
+    "refactor_per_64_rows": 45,
+    "touched_per_64": 1,
+    "node": 50,
+    "line_scan_per_64": 162,
+    "propagation_per_64": 17,
+    "separation_per_64": 37,
+    "repair_per_64": 42
+  },
+  "slice": 8192,
+  "grain": 8192,
+  "search": {
+    "pivot_factor": 10,
+    "pivot_floor": 200,
+    "open_nodes": 100000,
+    "plunge": {
+      "numerator": 1,
+      "denominator": 4
+    },
+    "reliability": 4,
+    "lookahead": 8,
+    "strong_pivots": 32,
+    "probe_budget": 4096,
+    "dive_period": 64,
+    "dive_pivots": 64,
+    "dive_budget": 8192,
+    "link": {
+      "gate": "progress",
+      "min_rows": 1000,
+      "min_share": {
+        "numerator": 1,
+        "denominator": 2
+      },
+      "max_kept": {
+        "numerator": 1,
+        "denominator": 20
+      },
+      "max_in": {
+        "numerator": 1,
+        "denominator": 10
+      },
+      "rounds": null
+    }
+  },
+  "cuts": "on",
+  "presolve": {
+    "on": {
+      "rounds": 32,
+      "effort": 24,
+      "least": 100
+    }
+  },
+  "opendrop": {
+    "on": {
+      "readings": 8,
+      "dense": 256,
+      "keep": "own"
+    }
+  },
+  "schedule": {
+    "floor": {
+      "numerator": 1,
+      "denominator": 4
+    },
+    "window": 4
+  },
+  "ties": "full"
+}

@@ -1,0 +1,19 @@
+NAME          DEGEN
+ROWS
+ N  OBJ
+ E  R1
+ L  R2
+ G  R3
+COLUMNS
+    X1        OBJ       0.0           R1        1.0
+    X1        R2        1.0           R3        1.0
+    X2        OBJ       0.0           R1        -1.0
+    X2        R2        1.0           R3        1.0
+RHS
+    RHS1      R1        0.0           R2        0.0
+    RHS1      R3        0.0
+BOUNDS
+ MI BND       X1
+ UP BND       X1        0.0
+ FX BND       X2        0.0
+ENDATA

@@ -1,0 +1,16 @@
+error[E0603]: tuple struct constructor `Coefficient` is private
+ --> tests/ui/coefficient_private_fields.rs:4:31
+  |
+4 |     let _coeff = coefficient::Coefficient(0);
+  |                               ^^^^^^^^^^^ private tuple struct constructor
+  |
+ ::: src/coefficient.rs
+  |
+  | pub struct Coefficient(i64);
+  |                        --- a constructor is private if any of the fields is private
+  |
+note: the tuple struct constructor `Coefficient` is defined here
+ --> src/coefficient.rs
+  |
+  | pub struct Coefficient(i64);
+  | ^^^^^^^^^^^^^^^^^^^^^^

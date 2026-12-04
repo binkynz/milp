@@ -1,0 +1,31 @@
+[package]
+name = "milp-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+description = "Shared exact LP/MILP/MPS checkers, brute-force oracle, deterministic random generators, proptest strategies, and benchmark manifest tools for milp"
+
+[lints]
+workspace = true
+
+[dependencies]
+arbitrary.workspace = true
+flate2.workspace = true
+milp = { workspace = true, features = ["mps", "vipr", "num-rational-interop"] }
+milp-core.workspace = true
+milp-exact = { workspace = true, features = ["bigint"] }
+milp-format = { workspace = true, features = ["vipr"] }
+milp-simplex.workspace = true
+num-bigint.workspace = true
+num-integer.workspace = true
+num-rational.workspace = true
+num-traits.workspace = true
+proptest.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

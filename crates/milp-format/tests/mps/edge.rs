@@ -1,0 +1,232 @@
+use milp_exact::decimal;
+use milp_format::{instance, mps};
+
+fn read_back(text: &str) -> (mps::Mps, mps::Mps) {
+    let parsed = mps::Mps::parse(text).unwrap();
+    let again = mps::Mps::parse(&parsed.text().unwrap()).unwrap();
+
+    (parsed, again)
+}
+
+#[test]
+fn refuses_to_write_an_empty_column_when_there_is_no_row() {
+    let mut instance = instance::Instance::new("bare");
+    instance.column("x0", 0, 0, instance::Kind::Continuous);
+    let written = mps::Mps::from_instance(&instance);
+
+    assert!(matches!(
+        written.text(),
+        Err(mps::Error::Unwritable { column, .. }) if column == "x0"
+    ));
+    let path = std::env::temp_dir().join("milp-format-unwritable.mps");
+    assert!(matches!(
+        written.write(&path),
+        Err(mps::Error::Unwritable { .. })
+    ));
+}
+
+#[test]
+fn writes_a_file_with_no_rows_and_no_columns() {
+    let written = mps::Mps::from_instance(&instance::Instance::new("nothing"));
+    let read = mps::Mps::parse(&written.text().unwrap()).unwrap();
+
+    assert_eq!(read, written);
+    assert_eq!(read.instance().unwrap(), instance::Instance::new("nothing"));
+}
+
+#[test]
+fn writes_an_empty_column_on_an_empty_objective() {
+    let mut instance = instance::Instance::new("idle");
+    instance.column("x0", -3, 5, instance::Kind::Integer);
+    instance.objective("cost", []);
+    let written = mps::Mps::from_instance(&instance);
+    let read = mps::Mps::parse(&written.text().unwrap()).unwrap();
+
+    assert_eq!(read, written);
+    assert_eq!(read.instance().unwrap(), instance);
+}
+
+#[test]
+fn round_trips_entries_on_a_row_named_like_the_marker() {
+    let text = "\
+NAME          MARKED
+ROWS
+ N  'MARKER'
+ L  R
+COLUMNS
+    X         R         1   'MARKER'  2
+    Y         'MARKER'  0   R         0
+    Z         R         -1  'MARKER'  -4
+RHS
+    RHS       'MARKER'  0   R         3
+ENDATA
+";
+    let (parsed, again) = read_back(text);
+
+    assert_eq!(
+        parsed
+            .columns()
+            .iter()
+            .map(|column| column.entries.len())
+            .collect::<Vec<_>>(),
+        vec![2, 0, 2]
+    );
+    assert_eq!(again, parsed);
+}
+
+#[test]
+fn round_trips_a_binary_bound_with_no_value_beside_a_column_named_bnd() {
+    let text = "\
+NAME          BINARY
+ROWS
+ N  COST
+COLUMNS
+    BND       COST      1
+    1         COST      1
+BOUNDS
+ BV SET       1
+ BV BND       BND       1
+ BV 1
+ENDATA
+";
+    let (parsed, again) = read_back(text);
+    let bounds: Vec<(usize, Option<decimal::Decimal>)> = parsed
+        .bounds()
+        .iter()
+        .map(|bound| (bound.column, bound.value.clone()))
+        .collect();
+
+    assert_eq!(
+        bounds,
+        vec![
+            (1, None),
+            (0, Some(decimal::Decimal::integer(1))),
+            (1, None)
+        ]
+    );
+    assert_eq!(again, parsed);
+}
+
+#[test]
+fn round_trips_a_column_with_a_zero_lower_and_a_negative_upper() {
+    let text = "\
+NAME          EMPTYBOX
+ROWS
+ N  COST
+COLUMNS
+    X         COST      1
+BOUNDS
+ UP BND       X         -2
+ LO BND       X         0
+ENDATA
+";
+    let instance = mps::Mps::parse(text).unwrap().instance().unwrap();
+    assert_eq!(
+        instance
+            .columns
+            .iter()
+            .map(|column| (column.lower, column.upper))
+            .collect::<Vec<_>>(),
+        vec![(0, -2)]
+    );
+
+    let written = mps::Mps::from_instance(&instance);
+    let read = mps::Mps::parse(&written.text().unwrap()).unwrap();
+    assert_eq!(read, written);
+    assert_eq!(read.instance().unwrap(), instance);
+}
+
+// Columns BND and 5 on one objective row, with the given RHS, ranges and bounds.
+fn hand_built(
+    entries: Vec<mps::Entry>,
+    rhs: Vec<mps::Entry>,
+    ranges: Vec<mps::Entry>,
+    bounds: Vec<mps::Bound>,
+) -> mps::Mps {
+    let one = |row| mps::Entry {
+        row,
+        value: decimal::Decimal::integer(1),
+    };
+    let rows = vec![mps::Row {
+        name: "COST".to_owned(),
+        kind: mps::Kind::Free,
+    }];
+    let columns = vec![
+        mps::Column {
+            name: "BND".to_owned(),
+            kind: instance::Kind::Continuous,
+            entries: vec![one(0)],
+        },
+        mps::Column {
+            name: "5".to_owned(),
+            kind: instance::Kind::Continuous,
+            entries: [vec![one(0)], entries].concat(),
+        },
+    ];
+    let sections = mps::Sections::new(rows, columns, rhs, ranges, bounds);
+
+    mps::Mps::new("HAND".to_owned(), mps::Sense::Minimise, sections)
+}
+
+#[test]
+fn refuses_a_valued_bound_with_no_value() {
+    for kind in [
+        mps::Limit::Upper,
+        mps::Limit::Lower,
+        mps::Limit::Fixed,
+        mps::Limit::IntegerLower,
+        mps::Limit::IntegerUpper,
+    ] {
+        let bound = mps::Bound {
+            column: 1,
+            kind,
+            value: None,
+        };
+        let model = hand_built(vec![], vec![], vec![], vec![bound]);
+
+        assert!(
+            matches!(
+                model.text(),
+                Err(mps::Error::Unwritable { column, .. }) if column == "5"
+            ),
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn refuses_a_reference_past_the_model() {
+    let dangling = mps::Entry {
+        row: 1,
+        value: decimal::Decimal::integer(2),
+    };
+    let bound = mps::Bound {
+        column: 2,
+        kind: mps::Limit::Upper,
+        value: Some(decimal::Decimal::integer(4)),
+    };
+    let cases = [
+        (
+            hand_built(vec![dangling.clone()], vec![], vec![], vec![]),
+            "row",
+            1,
+        ),
+        (
+            hand_built(vec![], vec![dangling.clone()], vec![], vec![]),
+            "row",
+            1,
+        ),
+        (hand_built(vec![], vec![], vec![dangling], vec![]), "row", 1),
+        (hand_built(vec![], vec![], vec![], vec![bound]), "column", 2),
+    ];
+
+    for (model, expected, at) in cases {
+        assert!(
+            matches!(
+                model.text(),
+                Err(mps::Error::Dangling { what, index }) if what == expected && index == at
+            ),
+            "{expected} {at}"
+        );
+    }
+}
