@@ -98,6 +98,8 @@ pub mod node {
         pub work: Option<settings::Share>,
         /// Minimum tree nodes processed before node-level cut rounds run.
         pub min_nodes: u64,
+        /// Optional maximum node depth (`0` = root) at which node-level cut rounds run.
+        pub max_depth: Option<u32>,
     }
 
     impl Default for Node {
@@ -112,6 +114,7 @@ pub mod node {
                 aside: Aside::Root,
                 work: None,
                 min_nodes: 0,
+                max_depth: None,
             }
         }
     }

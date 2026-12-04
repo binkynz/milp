@@ -8,6 +8,29 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- `perf(simplex)`: added reverse-rank packed rows in `Upper` (`ftran`/`btran`), `O(1)` twin-indexed
+  LU table removals, lazy `u128` row-eta masks, sparse general ratio scans and sampled Pass-2
+  slope-absorbing window collection, branch-free dense chunk and fused lower/general ratio
+  scanning, SIMD `step_dense_lower`, branchless `Upper::ftran`/`btran` walks, hoisted
+  Forrest-Tomlin replacement work buffers, and `i128`-checked verification in `milp-testkit`.
+- `perf(exact)`: added branchless Mersenne prime division, cache-striped transpose, zero-allocation
+  recursive base-$p$ Karatsuba multiplication in `milp_exact::dixon` reconstruction, fast
+  short-token parsing in `Decimal::from_str`, and zero/unit fast paths in common-denominator
+  verification.
+- `perf(format)`: added deterministic open-addressed symbol lookup (`NameMap`) and direct fixed-field
+  parsing in `milp_format::mps`, plus direct base-10 integer scaling in `milp-testkit`.
+- `perf(lp)`: enabled `Scaling::Equilibrated` by default on `Model::solve` (`direct_lp`) and
+  `milp::lp::Solver`, removed unnecessary `BigInt`/Dixon allocations for zero-structural bases and
+  `i128`-verified solutions, and eliminated per-row term copies in pure-LP completion.
+- `perf(cut)`: upgraded knapsack cover separation with exact sequential DP up-lifting, `F_1` fixing
+  and down-lifting, dual cover ordering, and Balas descending-prefix lifting for large covers; fixed
+  unit-binary packing and covering detection in `ClassBases::packing`; and added an optional
+  `max_depth` filter on node-level cut rounds.
+- `perf(search)`: enabled incumbent-seeded objective-cutoff jump polishing and root LP-jump polishing
+  for near-proven mixed models (`gap <= 20`) via exact continuous completion, added LP-steered
+  rescue fallback after unseeded feasibility jump, added post-rescue RENS fallback for unheld open
+  levels, and scaled no-incumbent dive limits on wide models (`rows >= 1,500`, `cols <= 8,192`).
+- `ci(workflows)`: installed the `rust-src` rustup component in CI workflows matching `flake.nix`.
 - `refactor(facade)`: unified `milp::exact::Rational` and `milp::solve::Value` into a single
   canonical `exact::Rational` with a fast 128-bit reduced-fraction path and transparent
   arbitrary-precision promotion.

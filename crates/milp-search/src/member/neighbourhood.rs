@@ -732,6 +732,94 @@ pub mod run {
 
             Ok(spent)
         }
+
+        fn rescue_rens(
+            &mut self,
+            state: &mut state::MipState<K>,
+            steer: Option<&member::Steer>,
+            beyond: work::Units,
+        ) -> Result<work::Units, invariant::Error> {
+            if self.shadow()
+                || state.value().is_some()
+                || !milp_core::space::shared::Shared::open(state)
+                || self.config.net.fired()
+                || beyond.get() == 0
+                || self.run.settings().grains == 0
+            {
+                return Ok(work::Units::new(0));
+            }
+            let level = milp_core::space::shared::Shared::level(state);
+            let placed = match self.run.settings().levels {
+                neighbourhood::Levels::Every => true,
+                neighbourhood::Levels::Last => level.position() == level::Position::Last,
+            };
+            let Some(steer) = steer.filter(|_| placed) else {
+                return Ok(work::Units::new(0));
+            };
+            if self.left(state) == 0 {
+                return Ok(work::Units::new(0));
+            }
+            let Some((mip, acceptor, read)) = self.run.form()? else {
+                return Ok(work::Units::new(0));
+            };
+            self.cursor.calls = self.cursor.calls.saturating_add(1);
+            let formed = self.config.weights.read(read);
+            let mut spent = self.charge(
+                state,
+                tally::Tally::read(read).add(tally::Tally::charged(formed)),
+                formed,
+            );
+            if mip.columns().len() > 25_000 {
+                return Ok(spent);
+            }
+            let grains = self.run.settings().grains.saturating_mul(4);
+            let cap = work::Units::new(self.run.grain().get().saturating_mul(grains))
+                .min(beyond.less(spent));
+            if cap.get() == 0 {
+                return Ok(spent);
+            }
+            let took = Instant::now();
+            let searched = self.run.search_rens(
+                state,
+                RensRequest {
+                    mip: &mip,
+                    acceptor: &acceptor,
+                    reference: steer.point(),
+                    cap,
+                    mode: RunMode::Active,
+                },
+            )?;
+            if let Some(error) = searched.failed() {
+                return Err(error);
+            }
+            milp_core::space::record::Recorder::time(
+                state.domain_mut(),
+                record::Span::Action(took.elapsed()),
+            );
+            spent = spent.add(
+                self.charge(
+                    state,
+                    searched
+                        .counted()
+                        .counts()
+                        .add(tally::Tally::improved(searched.spent())),
+                    searched.spent(),
+                ),
+            );
+            if let Some(found) = searched.into_found() {
+                let span = tracing::debug_span!(
+                    "heuristic",
+                    point = control::Point::Heuristic.name(),
+                    heuristic = "neighbourhood",
+                );
+                span.in_scope(|| {
+                    state.advancing(method::Kind::Construction);
+                    milp_core::space::shared::Shared::offer(state, found.solution);
+                });
+            }
+
+            Ok(spent)
+        }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -944,6 +1032,18 @@ pub trait Polish<K: state::Domain> {
         opening: Opening,
         beyond: work::Units,
     ) -> Result<work::Units, invariant::Error>;
+
+    /// Runs root LP RENS construction on unheld open levels when earlier rescue leaves no incumbent.
+    fn rescue_rens(
+        &mut self,
+        state: &mut state::MipState<K>,
+        steer: Option<&member::Steer>,
+        beyond: work::Units,
+    ) -> Result<work::Units, invariant::Error> {
+        let _ = (state, steer, beyond);
+
+        Ok(work::Units::new(0))
+    }
 }
 
 /// At which levels the neighbourhood search runs.

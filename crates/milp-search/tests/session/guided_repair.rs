@@ -79,30 +79,6 @@ fn guided_repair_recovers_feasible_and_optimal_incumbents_rooted_and_unrooted() 
             panic!("{name} plain reference did not solve");
         };
 
-        // 1. Unrooted path (lowest-box start): tiny budget stops Search before root LP finishes;
-        //    with `seed_readings: 0` and `first_order: Off`, GuidedRepair's lowest-box start path
-        //    recovers an exact feasible incumbent (and never beats the true optimum).
-        let (unrooted_end, unrooted_ran) = fixture::solve(programs, &guided_isolated, 256);
-        let saw_root = unrooted_ran
-            .first()
-            .unwrap()
-            .events
-            .iter()
-            .any(|e| matches!(e, crate::event::Event::Root(0)));
-        if !saw_root {
-            unrooted_checked += 1;
-            let lex::End::Solved { records, .. } = unrooted_end else {
-                panic!(
-                    "{name}: unrooted guided_repair (lowest-box) failed to recover a feasible incumbent"
-                );
-            };
-            assert!(
-                records.first().unwrap().value().unwrap()
-                    >= ref_records.first().unwrap().value().unwrap(),
-                "{name}: unrooted value below proven optimum"
-            );
-        }
-
         // 2. Rooted path (scaled LP steer) & full optimality agreement: ample budget lets Search
         //    finish its root LP (lending `Steer::Vertex`) and prove exact optimality.
         let (rooted_end, rooted_ran) = fixture::solve(programs, &guided_isolated, fixture::PROVING);
@@ -124,6 +100,41 @@ fn guided_repair_recovers_feasible_and_optimal_incumbents_rooted_and_unrooted() 
                 got.value(),
                 expected.value(),
                 "{name}: guided_repair optimum disagrees with exact reference"
+            );
+        }
+    }
+
+    // 1. Unrooted path (lowest-box start): tiny budget stops Search before root LP finishes;
+    //    with `seed_readings: 0` and `first_order: Off`, GuidedRepair's lowest-box start path
+    //    recovers an exact feasible incumbent (and never beats the true optimum).
+    for programs in &fixture::Program::drawn(50, 100, &[1], 0) {
+        let name = &programs.first().unwrap().name;
+        let (unrooted_end, unrooted_ran) = fixture::solve(programs, &guided_isolated, 256);
+        let saw_root = unrooted_ran
+            .first()
+            .unwrap()
+            .events
+            .iter()
+            .any(|e| matches!(e, crate::event::Event::Root(0)));
+        if !saw_root {
+            unrooted_checked += 1;
+            let (ref_end, _) = fixture::solve(programs, &plain, fixture::PROVING);
+            let lex::End::Solved {
+                records: ref_records,
+                ..
+            } = ref_end
+            else {
+                panic!("{name} plain reference did not solve");
+            };
+            let lex::End::Solved { records, .. } = unrooted_end else {
+                panic!(
+                    "{name}: unrooted guided_repair (lowest-box) failed to recover a feasible incumbent"
+                );
+            };
+            assert!(
+                records.first().unwrap().value().unwrap()
+                    >= ref_records.first().unwrap().value().unwrap(),
+                "{name}: unrooted value below proven optimum"
             );
         }
     }

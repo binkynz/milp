@@ -1,4 +1,7 @@
 /target
+/.direnv/
+/result
+/result-*
 *.profraw
 *.profdata
 *.snap.new

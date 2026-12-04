@@ -64,6 +64,12 @@ impl Bitmap {
     }
 
     // The words in slot order, 64 slots each, the lowest slot in the lowest bit.
+    #[inline]
+    pub(crate) fn words_slice(&self) -> &[u64] {
+        &self.words
+    }
+
+    // The words in slot order, 64 slots each, the lowest slot in the lowest bit.
     pub(crate) fn words_mut(&mut self) -> &mut [u64] {
         &mut self.words
     }

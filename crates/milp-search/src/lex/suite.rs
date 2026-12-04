@@ -331,6 +331,20 @@ where
                 searched = searched.add(rescued);
             }
         }
+        if state.value().is_none()
+            && state.domain().collected().is_none()
+            && self.passes.rescue.is_some()
+            && !Suite::<A, D>::halted(state)
+            && let Some(neighbourhood) = self.passes.neighbourhood.as_mut()
+        {
+            let rens_spent = neighbourhood.rescue_rens(
+                state,
+                steer.as_ref(),
+                budget.beyond.less(drawing.used()),
+            )?;
+            drawing.took(rens_spent);
+            searched = searched.add(rens_spent);
+        }
         let lowered = match (moved, state.value()) {
             (Some(moved), Some(value)) => value < moved,
             (None, Some(_)) => self.config.passes.first == polish::First::Lowered,

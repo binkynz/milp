@@ -555,6 +555,9 @@ pub(crate) mod deciding {
             if standing.separating != process::Separating::Due
                 || settings.separation != node::Separation::On
                 || self.step.tree.nodes_processed() < settings.min_nodes
+                || settings
+                    .max_depth
+                    .is_some_and(|max| standing.node.depth() > max)
                 || self.step.tree.local().full()
                 || settings.work.is_some_and(|share| {
                     self.step

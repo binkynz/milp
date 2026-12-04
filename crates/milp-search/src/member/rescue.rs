@@ -31,11 +31,15 @@ pub(crate) mod cutoff {
     use crate::tree::lowered;
 
     const CUTOFF_MAX_COLS: usize = 25_000;
+    const CUTOFF_MIXED_MAX_COLS: usize = 15_000;
     const CUTOFF_MAX_NONZEROS: u64 = 400_000;
+    const CUTOFF_MIXED_MAX_NONZEROS: u64 = 250_000;
     const CUTOFF_MIN_ENTRIES: u64 = 2_000_000;
     const CUTOFF_MAX_ENTRIES: u64 = 48_000_000;
     const CUTOFF_READINGS: u64 = 2_048;
     const CUTOFF_SAMPLE: u32 = 35;
+    const CUTOFF_LARGE_SAMPLE: u32 = 64;
+    const CUTOFF_MIXED_MAX_BROKEN: usize = 32;
     const CUTOFF_WEIGHT_CAP: u64 = 1 << 20;
     const CUTOFF_PASSES: usize = 12;
     const CUTOFF_ID: u32 = 16;
@@ -123,11 +127,14 @@ pub(crate) mod cutoff {
                 .columns()
                 .iter()
                 .any(|(_, c)| c.integrality() == column::Integrality::Continuous);
-            if has_continuous {
+            if has_continuous && ncols > CUTOFF_MIXED_MAX_COLS {
                 return Ok(work::Units::new(0));
             }
             let nonzeros = problem_nonzeros(mip);
-            if nonzeros == 0 || nonzeros > CUTOFF_MAX_NONZEROS {
+            if nonzeros == 0
+                || nonzeros > CUTOFF_MAX_NONZEROS
+                || (has_continuous && nonzeros > CUTOFF_MIXED_MAX_NONZEROS)
+            {
                 return Ok(work::Units::new(0));
             }
 
@@ -144,18 +151,33 @@ pub(crate) mod cutoff {
             }
             let obj_offset = listed_level.offset();
             let Some((mut cur_linear, mut inc_seed)) =
-                current_incumbent_linear(state, acceptor, &obj_terms)
+                current_incumbent_linear(state, acceptor, &obj_terms, obj_offset, has_continuous)
             else {
                 return Ok(work::Units::new(0));
             };
             let bnd_linear = match milp_core::space::shared::Shared::bound(state) {
                 Some(proof::Proven::Bound(val)) => {
-                    val.integral().map(|b| b.saturating_sub(obj_offset))
+                    let raw = if has_continuous {
+                        val.floor()
+                    } else {
+                        val.ceil()
+                    };
+                    Some(raw.saturating_sub(obj_offset))
                 }
                 _ => None,
             };
             if bnd_linear.is_some_and(|b| cur_linear <= b) {
                 return Ok(work::Units::new(0));
+            }
+            if has_continuous {
+                let Some(bnd) = bnd_linear else {
+                    return Ok(work::Units::new(0));
+                };
+                let gap = cur_linear.saturating_sub(bnd);
+                // Restrict mixed cutoff-jump to near-proven instances (`<= 20` units).
+                if gap > 20 {
+                    return Ok(work::Units::new(0));
+                }
             }
 
             let (problem, caps, lowering) = capped_problem(mip, acceptor, state, self.weights)?;
@@ -173,6 +195,9 @@ pub(crate) mod cutoff {
                 return Ok(spent);
             }
             let bounds: Vec<(i64, i64)> = base_rows.boxes().to_vec();
+            if has_continuous && let Some(steer) = steer {
+                merge_continuous_steer(mip, &bounds, steer.point(), &mut inc_seed);
+            }
             let init_est = nonzeros
                 .saturating_mul(4)
                 .saturating_add(u64::try_from(ncols).unwrap_or(u64::MAX));
@@ -190,8 +215,6 @@ pub(crate) mod cutoff {
                 return Ok(spent);
             }
 
-            // When the integer gap to the proven bound is small (`<= 20`), first attempt a direct shot
-            // at the exact proven bound to close optimality immediately.
             if let Some(bnd) = bnd_linear
                 && cur_linear > bnd
                 && cur_linear.saturating_sub(bnd) <= 20
@@ -199,7 +222,7 @@ pub(crate) mod cutoff {
                 let cap = budget.cap(3, min_shot);
                 let (shot_work, read, improved) = self.jump_target(
                     state,
-                    (&problem, mip, acceptor),
+                    (&problem, mip, acceptor, has_continuous),
                     (&bounds, &inc_seed),
                     (&obj_terms, bnd),
                     (cap, budget.pass),
@@ -212,9 +235,17 @@ pub(crate) mod cutoff {
                     return Ok(spent);
                 }
                 if improved
-                    && let Some((new_lin, new_vec)) =
-                        current_incumbent_linear(state, acceptor, &obj_terms)
+                    && let Some((new_lin, mut new_vec)) = current_incumbent_linear(
+                        state,
+                        acceptor,
+                        &obj_terms,
+                        obj_offset,
+                        has_continuous,
+                    )
                 {
+                    if has_continuous && let Some(steer) = steer {
+                        merge_continuous_steer(mip, &bounds, steer.point(), &mut new_vec);
+                    }
                     (cur_linear, inc_seed) = (new_lin, new_vec);
                 }
                 if cur_linear > bnd
@@ -225,7 +256,7 @@ pub(crate) mod cutoff {
                     let cap2 = budget.cap(3, min_shot);
                     let (w2, r2, imp2) = self.jump_target(
                         state,
-                        (&problem, mip, acceptor),
+                        (&problem, mip, acceptor, has_continuous),
                         (&bounds, &lp_seed),
                         (&obj_terms, bnd),
                         (cap2, budget.pass),
@@ -238,15 +269,24 @@ pub(crate) mod cutoff {
                         return Ok(spent);
                     }
                     if imp2
-                        && let Some((new_lin, new_vec)) =
-                            current_incumbent_linear(state, acceptor, &obj_terms)
+                        && let Some((new_lin, mut new_vec)) = current_incumbent_linear(
+                            state,
+                            acceptor,
+                            &obj_terms,
+                            obj_offset,
+                            has_continuous,
+                        )
                     {
+                        if has_continuous {
+                            merge_continuous_steer(mip, &bounds, steer.point(), &mut new_vec);
+                        }
                         (cur_linear, inc_seed) = (new_lin, new_vec);
                     }
                 }
             }
 
             // Iterative incumbent-seeded improving shots marching toward the proven bound.
+            let mut stall_retries = 0_u8;
             for _ in 0..CUTOFF_PASSES {
                 if budget.planned < init_est.saturating_add(64_000)
                     || budget.room == 0
@@ -262,7 +302,7 @@ pub(crate) mod cutoff {
                 let cap = budget.cap(2, min_shot);
                 let (shot_work, read, improved) = self.jump_target(
                     state,
-                    (&problem, mip, acceptor),
+                    (&problem, mip, acceptor, has_continuous),
                     (&bounds, &inc_seed),
                     (&obj_terms, target),
                     (cap, budget.pass),
@@ -279,7 +319,7 @@ pub(crate) mod cutoff {
                         let fallback = budget.full();
                         let (w2, r2, imp2) = self.jump_target(
                             state,
-                            (&problem, mip, acceptor),
+                            (&problem, mip, acceptor, has_continuous),
                             (&bounds, &inc_seed),
                             (&obj_terms, cur_linear.saturating_sub(1)),
                             (fallback, budget.pass),
@@ -288,20 +328,37 @@ pub(crate) mod cutoff {
                         if budget.record(fallback, r2) || !imp2 {
                             break;
                         }
+                    } else if gap <= 20
+                        && stall_retries < 2
+                        && budget.planned >= init_est.saturating_add(64_000)
+                        && !self.stopped(state)
+                    {
+                        // Retry from the current incumbent with a fresh RNG pass seed when the
+                        // remaining gap is small (`<= 20`), rather than abandoning immediately.
+                        stall_retries = stall_retries.saturating_add(1);
+                        continue;
                     } else {
                         break;
                     }
                 }
-                let Some((new_lin, new_vec)) =
-                    current_incumbent_linear(state, acceptor, &obj_terms)
-                else {
+                let Some((new_lin, mut new_vec)) = current_incumbent_linear(
+                    state,
+                    acceptor,
+                    &obj_terms,
+                    obj_offset,
+                    has_continuous,
+                ) else {
                     break;
                 };
                 if new_lin >= cur_linear {
                     break;
                 }
+                if has_continuous && let Some(steer) = steer {
+                    merge_continuous_steer(mip, &bounds, steer.point(), &mut new_vec);
+                }
                 cur_linear = new_lin;
                 inc_seed = new_vec;
+                stall_retries = 0;
             }
 
             Ok(spent)
@@ -310,7 +367,12 @@ pub(crate) mod cutoff {
         fn jump_target<A, D>(
             &self,
             state: &mut state::MipState<kept::Kept<D>>,
-            (problem, mip, acceptor): (&problem::MipProblem, &problem::MipProblem, &A),
+            (problem, mip, acceptor, has_continuous): (
+                &problem::MipProblem,
+                &problem::MipProblem,
+                &A,
+                bool,
+            ),
             (bounds, seed): (&[(i64, i64)], &[i64]),
             (obj_terms, target): (&[(column::Id, i64)], i128),
             (cap, pass_idx): (ShotCap, u64),
@@ -321,8 +383,15 @@ pub(crate) mod cutoff {
         {
             let extra = [crate::heur::first::Limit::new(obj_terms.to_vec(), target)];
             let rows = Arc::new(table::Rows::with_bounds(problem, bounds, &extra));
+            let sample = if problem.columns().len() > 4_000
+                || (has_continuous && problem.columns().len() > 2_000)
+            {
+                CUTOFF_LARGE_SAMPLE
+            } else {
+                CUTOFF_SAMPLE
+            };
             let limits = jump::Limits {
-                sample: CUTOFF_SAMPLE,
+                sample,
                 idle: (cap.planned / 3).max(64_000),
                 total: cap.limit,
                 weight_cap: CUTOFF_WEIGHT_CAP,
@@ -369,14 +438,19 @@ pub(crate) mod cutoff {
             );
             let mut improved = false;
             if let Some(point) = found
-                && broken == 0
+                && (broken == 0 || (has_continuous && broken <= CUTOFF_MIXED_MAX_BROKEN))
             {
                 let before = state.value();
+                let candidate = if has_continuous || broken > 0 {
+                    candidate::Candidate::Integral(point)
+                } else {
+                    candidate::Candidate::Complete(point)
+                };
                 let eval_work = submit_candidate(
                     state,
                     mip,
                     acceptor,
-                    candidate::Candidate::Complete(point),
+                    candidate,
                     self.grain,
                     method::Kind::Improvement,
                 );
@@ -554,6 +628,8 @@ pub(crate) mod cutoff {
         state: &state::MipState<kept::Kept<D>>,
         acceptor: &A,
         obj_terms: &[(column::Id, i64)],
+        obj_offset: i128,
+        has_continuous: bool,
     ) -> Option<(i128, Vec<i64>)>
     where
         A: lowered::Lowered,
@@ -562,13 +638,41 @@ pub(crate) mod cutoff {
         let inward = state
             .incumbent()
             .and_then(|inc| space::Space::exact_inward(acceptor, inc.solution().point().clone()))?;
-        let linear = obj_terms.iter().try_fold(0_i128, |acc, &(col, coeff)| {
-            let val = inward.value(col)?;
-            acc.checked_add(i128::from(coeff).checked_mul(i128::from(val))?)
-        })?;
+        let linear = if has_continuous {
+            state
+                .value()
+                .and_then(|v| v.ceil().checked_sub(obj_offset))
+                .or_else(|| {
+                    obj_terms.iter().try_fold(0_i128, |acc, &(col, coeff)| {
+                        let val = inward.value(col)?;
+                        acc.checked_add(i128::from(coeff).checked_mul(i128::from(val))?)
+                    })
+                })?
+        } else {
+            obj_terms.iter().try_fold(0_i128, |acc, &(col, coeff)| {
+                let val = inward.value(col)?;
+                acc.checked_add(i128::from(coeff).checked_mul(i128::from(val))?)
+            })?
+        };
         let seed = inward.values().to_vec();
 
         Some((linear, seed))
+    }
+
+    fn merge_continuous_steer(
+        problem: &problem::MipProblem,
+        bounds: &[(i64, i64)],
+        relaxed: &point::Relaxed,
+        seed: &mut [i64],
+    ) {
+        let lp_values = steer_seed(bounds, relaxed, 0.5);
+        for (slot, ((_, col), out)) in problem.columns().iter().zip(seed.iter_mut()).enumerate() {
+            if col.integrality() == column::Integrality::Continuous
+                && let Some(&v) = lp_values.get(slot)
+            {
+                *out = v;
+            }
+        }
     }
 
     fn problem_nonzeros(problem: &problem::MipProblem) -> u64 {
@@ -892,9 +996,125 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
                 room.less(spent),
             );
             spent = spent.add(pure_spent);
+        } else if !has_continuous
+            && !rows.emptied()
+            && problem.columns().len() <= Rescue::<A>::PURE_MAX_COLS
+            && nonzeros <= Rescue::<A>::PURE_MAX_NONZEROS
+            && let Some(steer) = steer
+        {
+            for (idx, &threshold) in [0.5_f64, 0.25_f64, 0.75_f64].iter().enumerate() {
+                if state.value().is_some()
+                    || !milp_core::space::shared::Shared::open(state)
+                    || self.config.net.fired()
+                    || Rescue::<A>::halted(state)
+                    || room.less(spent).get() == 0
+                {
+                    break;
+                }
+                let (seeded_spent, seeded_truncated) = self.jump_steered_feasible(
+                    state,
+                    (mip, acceptor),
+                    &rows,
+                    steer,
+                    room.less(spent),
+                    (threshold, u64::try_from(idx).unwrap_or(0)),
+                );
+                spent = spent.add(seeded_spent);
+                if seeded_truncated {
+                    break;
+                }
+            }
         }
 
         Ok(spent)
+    }
+
+    fn jump_steered_feasible<D>(
+        &self,
+        state: &mut state::MipState<kept::Kept<D>>,
+        (mip, acceptor): (&problem::MipProblem, &A),
+        rows: &Arc<table::Rows>,
+        steer: &member::Steer,
+        room: work::Units,
+        (threshold, attempt): (f64, u64),
+    ) -> (work::Units, bool)
+    where
+        D: ledger::Hook<Witness = A::Witness>,
+    {
+        let nonzeros = rows.nonzeros().max(1);
+        let room_entries = cutoff::entries_for(room, self.config.weights);
+        let planned_cap = nonzeros
+            .saturating_mul(256)
+            .clamp(256_000, Rescue::<A>::JUMP_PURE_MAX_ENTRIES);
+        let effective_cap = planned_cap.min(room_entries);
+        if effective_cap == 0 {
+            return (work::Units::new(0), true);
+        }
+        let bounds = rows.boxes();
+        let initial = cutoff::steer_seed(bounds, steer.point(), threshold);
+        let limits = jump::Limits {
+            sample: Rescue::<A>::JUMP_SAMPLE,
+            idle: (planned_cap / 4).max(64_000),
+            total: effective_cap,
+            weight_cap: Rescue::<A>::JUMP_WEIGHT_CAP,
+        };
+        let seed = [
+            0x5245_5343_5545_0004_u64,
+            u64::from(state.level().id().get()),
+            u64::try_from(state.held().len())
+                .unwrap_or(u64::MAX)
+                .wrapping_add(attempt.wrapping_mul(31)),
+        ];
+        let took = Instant::now();
+        let mut walker = jump::Jump::seeded(
+            Arc::clone(rows),
+            heur::Id::new(Rescue::<A>::JUMP_ID),
+            (limits, draw::Draw::seeded(&seed)),
+            (self.config.grain, self.config.weights),
+            &initial,
+        );
+        let mut pace = job::Pace::new(
+            state.job(),
+            control::Point::Polish,
+            work::Grain::new(self.config.grain, self.config.grain),
+        );
+        let weights = self.config.weights;
+        let net = self.config.net;
+        let (found, broken, read) = walker.run_paced(|delta| {
+            pace.meter(
+                tally::Tally::polished(delta).add(tally::Tally::improved(weights.polish(delta))),
+            );
+            pace.did() != job::Verdict::Go || net.fired()
+        });
+        drop(pace);
+        let truncated = effective_cap < planned_cap && read >= effective_cap;
+        let mut spent = self.config.weights.polish(read);
+        if read > 0 || spent.get() > 0 {
+            milp_core::space::shared::Shared::count(
+                state,
+                tally::Tally::polished(read).add(tally::Tally::improved(spent)),
+            );
+            state.charge(spent);
+        }
+        milp_core::space::record::Recorder::time(
+            state.domain_mut(),
+            record::Span::Action(took.elapsed()),
+        );
+        if let Some(point) = found
+            && broken == 0
+        {
+            let eval_work = cutoff::submit_candidate(
+                state,
+                mip,
+                acceptor,
+                candidate::Candidate::Complete(point),
+                self.config.grain,
+                method::Kind::Construction,
+            );
+            spent = spent.add(eval_work);
+        }
+
+        (spent, truncated)
     }
 
     fn jump_pure_integer<D>(

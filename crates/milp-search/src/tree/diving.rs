@@ -887,7 +887,7 @@ pub(crate) mod lp_jump {
 
     use milp_core::control::{tally, work};
     use milp_core::lp::vertex;
-    use milp_core::model::{column, problem, value};
+    use milp_core::model::{column, problem};
     use milp_core::space::{self, lazy, point, shared};
 
     use crate::heur::{self, draw, first, jump};
@@ -1047,7 +1047,7 @@ pub(crate) mod lp_jump {
         ) -> work::Units {
             let problem = self.lp.formulation().problem();
             let ncols = problem.columns().len();
-            if !(500..=MAX_COLS).contains(&ncols) {
+            if ncols == 0 || ncols > MAX_COLS {
                 return work::Units::new(0);
             }
             let nonzeros = problem_nonzeros(problem);
@@ -1058,7 +1058,10 @@ pub(crate) mod lp_jump {
                 .columns()
                 .iter()
                 .any(|(_, c)| c.integrality() == column::Integrality::Continuous);
-            if has_continuous {
+            if !has_continuous && ncols < 500 {
+                return work::Units::new(0);
+            }
+            if has_continuous && (node_index > 0 || ncols > 10_000 || nonzeros > 200_000) {
                 return work::Units::new(0);
             }
             let level_id = self.shared.level().id();
@@ -1073,21 +1076,25 @@ pub(crate) mod lp_jump {
                 return work::Units::new(0);
             }
             let obj_offset = listed_level.offset();
-            let Some(inward_inc) = self.shared.incumbent().and_then(|inc| {
-                space::Space::exact_inward(self.context.domain(), inc.point().clone())
-            }) else {
-                return work::Units::new(0);
-            };
-            let Some(mut cur_linear) = linear_objective(&obj_terms, &inward_inc) else {
+            let Some((mut cur_linear, mut inc_seed)) =
+                self.current_incumbent_linear(&obj_terms, obj_offset, has_continuous)
+            else {
                 return work::Units::new(0);
             };
             let (bounds, lp_values) = self.read_rapid_state(vertex);
             let lp_seed = threshold_seed(&bounds, &lp_values, 0.5);
-            let mut inc_seed: Vec<i64> = inward_inc.values().to_vec();
+            if has_continuous {
+                merge_continuous(problem, &lp_seed, &mut inc_seed);
+            }
             let bnd_linear = node_bound
                 .known()
-                .and_then(value::Value::integral)
-                .map(|b| b.saturating_sub(obj_offset))
+                .and_then(|val| {
+                    if has_continuous {
+                        Some(val.floor().saturating_sub(obj_offset))
+                    } else {
+                        val.integral().map(|b| b.saturating_sub(obj_offset))
+                    }
+                })
                 .or_else(|| {
                     let raw: f64 = obj_terms
                         .iter()
@@ -1099,6 +1106,9 @@ pub(crate) mod lp_jump {
                     (raw.is_finite() && raw.abs() < 9.0e15).then_some(i128::from(raw.ceil() as i64))
                 });
             if bnd_linear.is_some_and(|b| cur_linear <= b) {
+                return work::Units::new(0);
+            }
+            if has_continuous && bnd_linear.is_none_or(|b| cur_linear.saturating_sub(b) > 20) {
                 return work::Units::new(0);
             }
             // At mid-tree nodes (`node_index > 0`), only run polish jump when the integer gap is very
@@ -1136,8 +1146,12 @@ pub(crate) mod lp_jump {
                     return total_work;
                 }
                 if improved
-                    && let Some((new_lin, new_vec)) = self.current_incumbent_linear(&obj_terms)
+                    && let Some((new_lin, mut new_vec)) =
+                        self.current_incumbent_linear(&obj_terms, obj_offset, has_continuous)
                 {
+                    if has_continuous {
+                        merge_continuous(self.lp.formulation().problem(), &lp_seed, &mut new_vec);
+                    }
                     cur_linear = new_lin;
                     inc_seed = new_vec;
                 }
@@ -1183,10 +1197,20 @@ pub(crate) mod lp_jump {
                         budget_entries = budget_entries.saturating_sub(r2);
                         pass_idx = pass_idx.saturating_add(1);
                         if imp2
-                            && let Some((new_lin, new_vec)) =
-                                self.current_incumbent_linear(&obj_terms)
+                            && let Some((new_lin, mut new_vec)) = self.current_incumbent_linear(
+                                &obj_terms,
+                                obj_offset,
+                                has_continuous,
+                            )
                             && new_lin < cur_linear
                         {
+                            if has_continuous {
+                                merge_continuous(
+                                    self.lp.formulation().problem(),
+                                    &lp_seed,
+                                    &mut new_vec,
+                                );
+                            }
                             cur_linear = new_lin;
                             inc_seed = new_vec;
                             continue;
@@ -1194,9 +1218,13 @@ pub(crate) mod lp_jump {
                     }
                     break;
                 }
-                if let Some((new_lin, new_vec)) = self.current_incumbent_linear(&obj_terms)
+                if let Some((new_lin, mut new_vec)) =
+                    self.current_incumbent_linear(&obj_terms, obj_offset, has_continuous)
                     && new_lin < cur_linear
                 {
+                    if has_continuous {
+                        merge_continuous(self.lp.formulation().problem(), &lp_seed, &mut new_vec);
+                    }
                     cur_linear = new_lin;
                     inc_seed = new_vec;
                 } else {
@@ -1210,11 +1238,19 @@ pub(crate) mod lp_jump {
         fn current_incumbent_linear(
             &self,
             obj_terms: &[(column::Id, i64)],
+            obj_offset: i128,
+            has_continuous: bool,
         ) -> Option<(i128, Vec<i64>)> {
-            let inward = self.shared.incumbent().and_then(|inc| {
-                space::Space::exact_inward(self.context.domain(), inc.point().clone())
-            })?;
-            let lin = linear_objective(obj_terms, &inward)?;
+            let inc = self.shared.incumbent()?;
+            let inward = space::Space::exact_inward(self.context.domain(), inc.point().clone())?;
+            let lin = if has_continuous {
+                inc.rank()
+                    .value()
+                    .and_then(|v| v.ceil().checked_sub(obj_offset))
+                    .or_else(|| linear_objective(obj_terms, &inward))?
+            } else {
+                linear_objective(obj_terms, &inward)?
+            };
             Some((lin, inward.values().to_vec()))
         }
 
@@ -1256,7 +1292,7 @@ pub(crate) mod lp_jump {
                 self.shared.count(tally::Tally::polished(read));
             }
             if let Some(found) = point
-                && (broken == 0 || (has_continuous && broken <= 4))
+                && (broken == 0 || (has_continuous && broken <= 8))
             {
                 let (offered, _, sub_work) = self.submit(found, lazy::Source::Heuristic);
                 return (
@@ -1283,6 +1319,18 @@ pub(crate) mod lp_jump {
             let val = point.value(*col)?;
             sum.checked_add(i128::from(*coeff).checked_mul(i128::from(val))?)
         })
+    }
+
+    fn merge_continuous(problem: &problem::MipProblem, lp_seed: &[i64], seed: &mut [i64]) {
+        for ((_, col), (&lp_val, out)) in problem
+            .columns()
+            .iter()
+            .zip(lp_seed.iter().zip(seed.iter_mut()))
+        {
+            if col.integrality() == column::Integrality::Continuous {
+                *out = lp_val;
+            }
+        }
     }
 
     fn threshold_seed(bounds: &[(i64, i64)], lp_values: &[f64], threshold: f64) -> Vec<i64> {
@@ -1755,7 +1803,14 @@ pub(crate) mod restore {
             let settings = self.context.settings();
             let weights = self.context.weights();
             let (budget_mult, pivot_mult): (u64, u32) = match self.no_incumbent_boost() {
-                true => (6, 3),
+                true => {
+                    let problem = self.lp.formulation().problem();
+                    if problem.rows().len() >= 1_500 && problem.columns().len() <= 12_000 {
+                        (12, 8)
+                    } else {
+                        (6, 3)
+                    }
+                }
                 false => (1, 1),
             };
             let budget = work::Units::new(settings.diving.budget.get().saturating_mul(budget_mult))

@@ -89,7 +89,7 @@ impl ClassBases {
         }
     }
 
-    // A unit binary side Σ y ≤ 1, as written with either sign.
+    // A unit binary packing (`Σ y ≤ 1`) or covering (`Σ y ≥ 1`) side, as written with either sign.
     fn packing(problem: &problem::MipProblem, boxes: &boxes::Boxes, class: &class::Class) -> bool {
         let (Some(row), Some(range)) = (
             problem.rows().get(class.row()),
@@ -97,14 +97,17 @@ impl ClassBases {
         ) else {
             return false;
         };
-        let (one, right) = match class.side() {
-            bound::Side::Upper => (1, range.upper()),
-            bound::Side::Lower => (-1, -range.lower()),
+        let bound = match class.side() {
+            bound::Side::Upper => i128::from(range.upper()),
+            bound::Side::Lower => i128::from(range.lower()),
         };
 
         class.properties().has(class::Property::UnitBinary)
-            && right == 1
-            && row.terms().iter().all(|(_, value)| *value == one)
+            && (bound == 1 || bound == -1)
+            && row
+                .terms()
+                .iter()
+                .all(|(_, value)| i128::from(*value) == bound)
     }
 
     fn recipe(row: core_row::Id, side: bound::Side) -> BaseRecipe {
@@ -377,11 +380,11 @@ impl Substitution {
 
 #[cfg(test)]
 mod tests {
-    use milp_simplex::bound;
+    use milp_simplex::{bound, row as engine_row};
 
-    use crate::cut::base;
+    use crate::cut::{base, fixture};
     use crate::lp::structure::class;
-    use crate::model::row;
+    use crate::model::{column, row};
 
     fn candidate(shown: &[class::Property], binaries: usize) -> class::Class {
         class::Class::new(
@@ -470,5 +473,75 @@ mod tests {
             &flow,
             false
         ));
+    }
+
+    #[test]
+    fn unit_binary_packing_and_covering_sides_accept_both_signs_without_overflow() {
+        let cases = [
+            (
+                vec![1_i64, 1],
+                engine_row::Range::AtMost(1),
+                bound::Side::Upper,
+                true,
+            ),
+            (
+                vec![-1_i64, -1],
+                engine_row::Range::AtLeast(-1),
+                bound::Side::Lower,
+                true,
+            ),
+            (
+                vec![1_i64, 1],
+                engine_row::Range::AtLeast(1),
+                bound::Side::Lower,
+                true,
+            ),
+            (
+                vec![-1_i64, -1],
+                engine_row::Range::AtMost(-1),
+                bound::Side::Upper,
+                true,
+            ),
+            (
+                vec![-1_i64, -1],
+                engine_row::Range::AtMost(1),
+                bound::Side::Upper,
+                false,
+            ),
+            (
+                vec![1_i64, 1],
+                engine_row::Range::AtMost(2),
+                bound::Side::Upper,
+                false,
+            ),
+            (
+                vec![-1_i64, -1],
+                engine_row::Range::AtLeast(i64::MIN),
+                bound::Side::Lower,
+                false,
+            ),
+        ];
+        for (coeffs, range, side, expected) in cases {
+            let mixed = fixture::Mixed::new(
+                vec![(0, 1, column::Integrality::Integer); 2],
+                vec![(coeffs, range)],
+            );
+            let lp = mixed.lp();
+            let boxes = fixture::Mixed::boxes(&lp);
+            let class = class::Class::new(
+                row::Id::new(0),
+                side,
+                class::Standing::Candidate,
+                class::Properties::of([class::Property::Binary, class::Property::UnitBinary]),
+                2,
+                2,
+                2,
+            );
+            assert_eq!(
+                base::ClassBases::packing(&mixed.problem(), &boxes, &class),
+                expected,
+                "{range:?} {side:?}"
+            );
+        }
     }
 }

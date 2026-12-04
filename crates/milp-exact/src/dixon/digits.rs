@@ -93,19 +93,17 @@ fn eval_range(
 }
 
 // Computes `(x / PRIME, (x % PRIME) as u64)` without division.
-pub(super) fn div_rem_mersenne(mut x: u128) -> (u128, u64) {
-    let mut q = 0_u128;
-    while x >= modular::P_U128 {
-        let high = x >> 61;
-        let low = x & modular::P_U128;
-        if high == 0 {
-            return (q + 1, 0);
-        }
-        q += high;
-        x = high + low;
-    }
-
-    (q, x as u64)
+#[inline]
+pub(super) fn div_rem_mersenne(x: u128) -> (u128, u64) {
+    let q0 = x >> 61;
+    let r0 = x & modular::P_U128;
+    let s0 = q0 + r0;
+    let q1 = s0 >> 61;
+    let r1 = s0 & modular::P_U128;
+    let s1 = q1 + r1;
+    let extra = u128::from(s1 >= modular::P_U128);
+    let rem = (s1 - extra * modular::P_U128) as u64;
+    (q0 + q1 + extra, rem)
 }
 
 pub(super) fn to_base_p(value: &BigInt, p_big: &BigInt) -> Vec<u64> {
@@ -329,4 +327,450 @@ fn eval_slice_leaf(digits: &[u64]) -> BigInt {
         }
     }
     BigInt::from_slice(Sign::Plus, words.get(..used * 2).unwrap_or(&[]))
+}
+
+const KARA_LEAF: usize = 32;
+
+pub(super) fn gather_col_digits_le(digits: &[Vec<u64>], col: usize, col_le: &mut [u64]) -> bool {
+    let mut nonzero = false;
+    for (slot, step) in col_le.iter_mut().zip(digits) {
+        let val = step.get(col).copied().unwrap_or(0);
+        *slot = val;
+        if val != 0 {
+            nonzero = true;
+        }
+    }
+    nonzero
+}
+
+pub(super) fn transpose_digits_le(digits: &[Vec<u64>], unknowns: usize) -> Vec<u64> {
+    let k = digits.len();
+    let mut out = vec![0_u64; unknowns.saturating_mul(k)];
+    const STRIP: usize = 64;
+    for col_start in (0..unknowns).step_by(STRIP) {
+        let col_end = (col_start + STRIP).min(unknowns);
+        for (step_idx, step_row) in digits.iter().enumerate() {
+            let Some(src_strip) = step_row.get(col_start..col_end) else {
+                continue;
+            };
+            for (offset, &val) in src_strip.iter().enumerate() {
+                if val != 0
+                    && let Some(slot) = out.get_mut((col_start + offset) * k + step_idx)
+                {
+                    *slot = val;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub(super) fn mul_mod_pk_le(a: &[u64], b: &[u64], out: &mut [u64]) {
+    let mut scratch = Vec::new();
+    mul_mod_pk_le_into(a, b, out, &mut scratch);
+}
+
+pub(super) fn mul_mod_pk_le_into(a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut Vec<u64>) {
+    let k = out.len();
+    if k == 0 {
+        return;
+    }
+    if let [1] = b {
+        let copy = k.min(a.len());
+        if let (Some(dst), Some(src)) = (out.get_mut(..copy), a.get(..copy)) {
+            dst.copy_from_slice(src);
+        }
+        if let Some(tail) = out.get_mut(copy..) {
+            tail.fill(0);
+        }
+        return;
+    }
+    let a_clamped = a.get(..k.min(a.len())).unwrap_or(a);
+    let b_clamped = b.get(..k.min(b.len())).unwrap_or(b);
+    let (lhs, rhs) = if a_clamped.len() >= b_clamped.len() {
+        (a_clamped, b_clamped)
+    } else {
+        (b_clamped, a_clamped)
+    };
+    if rhs.is_empty() {
+        out.fill(0);
+        return;
+    }
+    if rhs.len() <= KARA_LEAF || k < 2 * KARA_LEAF {
+        schoolbook_base_p_le(lhs, rhs, out);
+        return;
+    }
+    let needed = k.saturating_mul(6).max(256);
+    if scratch.len() < needed {
+        scratch.resize(needed, 0);
+    }
+    mul_mod_pk_le_scratch(lhs, rhs, out, scratch);
+}
+
+fn mul_mod_pk_le_scratch(lhs: &[u64], rhs: &[u64], out: &mut [u64], scratch: &mut [u64]) {
+    let k = out.len();
+    if k == 0 {
+        return;
+    }
+    let a_clamped = lhs.get(..k.min(lhs.len())).unwrap_or(lhs);
+    let b_clamped = rhs.get(..k.min(rhs.len())).unwrap_or(rhs);
+    let (lhs, rhs) = if a_clamped.len() >= b_clamped.len() {
+        (a_clamped, b_clamped)
+    } else {
+        (b_clamped, a_clamped)
+    };
+    if rhs.is_empty() {
+        out.fill(0);
+        return;
+    }
+    if rhs.len() <= KARA_LEAF || k < 2 * KARA_LEAF {
+        schoolbook_base_p_le(lhs, rhs, out);
+        return;
+    }
+    let h = k / 2;
+    let hi_len = k - h;
+    let Some((hi, rest)) = scratch.split_at_mut_checked(hi_len) else {
+        schoolbook_base_p_le(lhs, rhs, out);
+        return;
+    };
+    let a_mid = h.min(lhs.len());
+    let b_mid = h.min(rhs.len());
+    let (a0, a1) = lhs.split_at(a_mid);
+    let (b0, b1) = rhs.split_at(b_mid);
+    let p0_len = a0.len() + b0.len();
+    if let Some(p0_out) = out.get_mut(..p0_len) {
+        mul_base_p_full_scratch(a0, b0, p0_out, rest);
+    }
+    if let Some(tail) = out.get_mut(p0_len..) {
+        tail.fill(0);
+    }
+    if !b1.is_empty() {
+        hi.fill(0);
+        mul_mod_pk_le_scratch(a0, b1, hi, rest);
+        add_base_p_at(out, h, hi);
+    }
+    if !a1.is_empty() {
+        hi.fill(0);
+        mul_mod_pk_le_scratch(a1, b0, hi, rest);
+        add_base_p_at(out, h, hi);
+    }
+    if k & 1 == 1
+        && let (Some(&a_top), Some(&b_top), Some(last)) = (a1.first(), b1.first(), out.last_mut())
+    {
+        let prod = u128::from(a_top) * u128::from(b_top);
+        let (_, term) = div_rem_mersenne(prod);
+        let mut sum = *last + term;
+        if sum >= modular::PRIME {
+            sum -= modular::PRIME;
+        }
+        *last = sum;
+    }
+}
+
+fn schoolbook_base_p_le(a: &[u64], b: &[u64], out: &mut [u64]) {
+    if out.len() <= 128 && b.len() <= KARA_LEAF {
+        let mut acc = [0_u128; 128];
+        let out_len = out.len();
+        for (i, &av) in a.iter().take(out_len).enumerate() {
+            if av == 0 {
+                continue;
+            }
+            let a_u = u128::from(av);
+            let limit = (out_len - i).min(b.len());
+            if let (Some(dst), Some(bs)) = (acc.get_mut(i..i + limit), b.get(..limit)) {
+                for (d, &bv) in dst.iter_mut().zip(bs) {
+                    *d += a_u * u128::from(bv);
+                }
+            }
+        }
+        let mut carry = 0_u128;
+        for (slot, &sum) in out.iter_mut().zip(&acc) {
+            let (q, rem) = div_rem_mersenne(sum + carry);
+            *slot = rem;
+            carry = q;
+        }
+        return;
+    }
+    let mut carry = 0_u128;
+    for (t, slot) in out.iter_mut().enumerate() {
+        let j_lo = (t + 1).saturating_sub(a.len());
+        let j_hi = (t + 1).min(b.len());
+        if j_lo >= j_hi {
+            let (q, rem) = div_rem_mersenne(carry);
+            *slot = rem;
+            carry = q;
+            continue;
+        }
+        let i_lo = (t + 1) - j_hi;
+        let i_hi = (t + 1) - j_lo;
+        let mut acc = carry;
+        if let (Some(a_sl), Some(b_sl)) = (a.get(i_lo..i_hi), b.get(j_lo..j_hi)) {
+            for (&av, &bv) in a_sl.iter().rev().zip(b_sl) {
+                acc += u128::from(av) * u128::from(bv);
+            }
+        }
+        let (q, rem) = div_rem_mersenne(acc);
+        *slot = rem;
+        carry = q;
+    }
+}
+
+fn trim_len(xs: &[u64]) -> usize {
+    xs.iter().rposition(|&d| d != 0).map_or(0, |i| i + 1)
+}
+
+#[cfg(test)]
+fn mul_base_p_full(a: &[u64], b: &[u64], out: &mut [u64]) {
+    let mut scratch = vec![0_u64; (a.len() + b.len()).saturating_mul(6).max(256)];
+    mul_base_p_full_scratch(a, b, out, &mut scratch);
+}
+
+fn mul_base_p_full_scratch(a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [u64]) {
+    let a_len = trim_len(a);
+    let b_len = trim_len(b);
+    let a = a.get(..a_len).unwrap_or(&[]);
+    let b = b.get(..b_len).unwrap_or(&[]);
+    let (a, b) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    if b.is_empty() {
+        out.fill(0);
+        return;
+    }
+    let prod_len = a.len() + b.len();
+    if b.len() <= KARA_LEAF {
+        if let Some(dst) = out.get_mut(..prod_len) {
+            schoolbook_base_p_le(a, b, dst);
+        }
+        if let Some(tail) = out.get_mut(prod_len..) {
+            tail.fill(0);
+        }
+        return;
+    }
+    let h = a.len().div_ceil(2);
+    let (a0, a1) = a.split_at(h);
+    if b.len() <= h {
+        let p0_len = a0.len() + b.len();
+        if let Some(dst) = out.get_mut(..p0_len) {
+            mul_base_p_full_scratch(a0, b, dst, scratch);
+        }
+        if let Some(tail) = out.get_mut(p0_len..) {
+            tail.fill(0);
+        }
+        let p1_len = a1.len() + b.len();
+        let Some((p1, rest)) = scratch.split_at_mut_checked(p1_len) else {
+            if let Some(dst) = out.get_mut(..prod_len) {
+                schoolbook_base_p_le(a, b, dst);
+            }
+            return;
+        };
+        mul_base_p_full_scratch(a1, b, p1, rest);
+        add_base_p_at(out, h, p1);
+        return;
+    }
+    let (b0, b1) = b.split_at(h);
+    let z0_len = 2 * h;
+    if let Some(dst0) = out.get_mut(..z0_len) {
+        mul_base_p_full_scratch(a0, b0, dst0, scratch);
+    }
+    let z2_len = a1.len() + b1.len();
+    if let Some(dst2) = out.get_mut(z0_len..z0_len + z2_len) {
+        mul_base_p_full_scratch(a1, b1, dst2, scratch);
+    }
+    if let Some(tail) = out.get_mut(z0_len + z2_len..) {
+        tail.fill(0);
+    }
+
+    let sa_cap = a0.len().max(a1.len()) + 1;
+    let sb_cap = b0.len().max(b1.len()) + 1;
+    let Some((sum_a_buf, rest1)) = scratch.split_at_mut_checked(sa_cap) else {
+        if let Some(dst) = out.get_mut(..prod_len) {
+            schoolbook_base_p_le(a, b, dst);
+        }
+        return;
+    };
+    let sa_len = add_base_p_buf(a0, a1, sum_a_buf);
+    let Some((sum_b_buf, rest2)) = rest1.split_at_mut_checked(sb_cap) else {
+        if let Some(dst) = out.get_mut(..prod_len) {
+            schoolbook_base_p_le(a, b, dst);
+        }
+        return;
+    };
+    let sb_len = add_base_p_buf(b0, b1, sum_b_buf);
+    let Some((z1_buf, rest3)) = rest2.split_at_mut_checked(sa_len + sb_len) else {
+        if let Some(dst) = out.get_mut(..prod_len) {
+            schoolbook_base_p_le(a, b, dst);
+        }
+        return;
+    };
+    mul_base_p_full_scratch(
+        sum_a_buf.get(..sa_len).unwrap_or(&[]),
+        sum_b_buf.get(..sb_len).unwrap_or(&[]),
+        z1_buf,
+        rest3,
+    );
+    if let Some(z0) = out.get(..z0_len) {
+        sub_base_p_in_place(z1_buf, z0);
+    }
+    if let Some(z2) = out.get(z0_len..z0_len + z2_len) {
+        sub_base_p_in_place(z1_buf, z2);
+    }
+    add_base_p_at(out, h, z1_buf);
+}
+
+fn add_base_p_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+    let max_len = a.len().max(b.len());
+    let mut carry = 0_u64;
+    let mut written = 0_usize;
+    for i in 0..max_len {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        let mut sum = av + bv + carry;
+        if sum >= modular::PRIME {
+            sum -= modular::PRIME;
+            carry = 1;
+        } else {
+            carry = 0;
+        }
+        if let Some(slot) = out.get_mut(i) {
+            *slot = sum;
+            written = i + 1;
+        }
+    }
+    if carry != 0
+        && let Some(slot) = out.get_mut(written)
+    {
+        *slot = carry;
+        written += 1;
+    }
+    trim_len(out.get(..written).unwrap_or(&[]))
+}
+
+fn add_base_p_at(acc: &mut [u64], offset: usize, term: &[u64]) {
+    let term_len = trim_len(term);
+    let mut carry = 0_u64;
+    let Some(dst) = acc.get_mut(offset..) else {
+        return;
+    };
+    for (idx, slot) in dst.iter_mut().enumerate() {
+        let tv = if idx < term_len {
+            term.get(idx).copied().unwrap_or(0)
+        } else {
+            if carry == 0 {
+                break;
+            }
+            0
+        };
+        let mut sum = *slot + tv + carry;
+        if sum >= modular::PRIME {
+            sum -= modular::PRIME;
+            carry = 1;
+        } else {
+            carry = 0;
+        }
+        *slot = sum;
+    }
+}
+
+fn sub_base_p_in_place(acc: &mut [u64], rhs: &[u64]) {
+    let rhs_len = trim_len(rhs);
+    let mut borrow = 0_u64;
+    for (idx, slot) in acc.iter_mut().enumerate() {
+        let rv = if idx < rhs_len {
+            rhs.get(idx).copied().unwrap_or(0)
+        } else {
+            if borrow == 0 {
+                break;
+            }
+            0
+        };
+        let sub = rv + borrow;
+        if *slot >= sub {
+            *slot -= sub;
+            borrow = 0;
+        } else {
+            *slot = *slot + modular::PRIME - sub;
+            borrow = 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use num_bigint::BigInt;
+
+    use super::*;
+
+    #[test]
+    fn karatsuba_mul_mod_pk_matches_bigint() {
+        let p_big = BigInt::from(modular::PRIME);
+        let mut p_powers = vec![p_big];
+        for (n, m) in [(65_usize, 40_usize), (101, 85), (201, 185), (396, 386)] {
+            let mut a = Vec::with_capacity(n);
+            let mut b = Vec::with_capacity(m);
+            let mut state = (n as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(1);
+            for _ in 0..n {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                a.push(state % modular::PRIME);
+            }
+            for _ in 0..m {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                b.push(state % modular::PRIME);
+            }
+            let mut out = vec![0_u64; n + m];
+            mul_base_p_full(&a, &b, &mut out);
+            modulus_pow(n + m + 2, &mut p_powers);
+            assert_eq!(
+                eval_slice(&out, &p_powers),
+                eval_slice(&a, &p_powers) * eval_slice(&b, &p_powers),
+                "mul_base_p_full failed at ({n}, {m})"
+            );
+        }
+        for (len_a, len_b, k) in [(45, 41, 45), (120, 95, 110), (396, 386, 402)] {
+            let mut a = Vec::with_capacity(len_a);
+            let mut b = Vec::with_capacity(len_b);
+            let mut state = (len_a as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(1);
+            for _ in 0..len_a {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                a.push(state % modular::PRIME);
+            }
+            for _ in 0..len_b {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                b.push(state % modular::PRIME);
+            }
+            let mut out = vec![0_u64; k];
+            mul_mod_pk_le(&a, &b, &mut out);
+
+            let modulus = modulus_pow(k, &mut p_powers);
+            let a_big = eval_slice(&a, &p_powers);
+            let b_big = eval_slice(&b, &p_powers);
+            let out_big = eval_slice(&out, &p_powers);
+            assert_eq!(
+                out_big,
+                (a_big * b_big) % &modulus,
+                "case ({len_a}, {len_b}, {k})"
+            );
+        }
+        // Carry cascade of all PRIME - 1 digits.
+        let a = vec![modular::PRIME - 1; 100];
+        let b = vec![modular::PRIME - 1; 90];
+        let mut out = vec![0_u64; 105];
+        mul_mod_pk_le(&a, &b, &mut out);
+        let modulus = modulus_pow(105, &mut p_powers);
+        assert_eq!(
+            eval_slice(&out, &p_powers),
+            (eval_slice(&a, &p_powers) * eval_slice(&b, &p_powers)) % modulus
+        );
+    }
 }

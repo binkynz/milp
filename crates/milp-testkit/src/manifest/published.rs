@@ -101,12 +101,17 @@ impl PublishedMps {
                 let Some(kept) = renumber.get(entry.row).copied().flatten() else {
                     continue;
                 };
-                let shifted = entry
-                    .value
-                    .shifted(-places)
-                    .map_err(|_| PublishedError::ShiftOverflow)?;
+                let decimals = if places == 0 {
+                    entry.value.decimals()
+                } else {
+                    entry
+                        .value
+                        .shifted(-places)
+                        .map_err(|_| PublishedError::ShiftOverflow)?
+                        .decimals()
+                };
                 if let Some(slot) = row_places.get_mut(kept) {
-                    *slot = (*slot).max(shifted.decimals());
+                    *slot = (*slot).max(decimals);
                 }
                 if let Some(count) = row_nnz.get_mut(kept) {
                     *count += 1;
@@ -181,23 +186,35 @@ impl PublishedMps {
                     continue;
                 };
                 let r_places = row_places.get(kept).copied().unwrap_or(0);
-                let mut scaled = entry
-                    .value
-                    .shifted(-col_places)
-                    .map_err(|_| PublishedError::ShiftOverflow)?;
-                if maximise && entry.row == objective {
-                    scaled = scaled.negated();
-                }
-                let scaled = scaled
-                    .shifted(r_places)
-                    .map_err(|_| PublishedError::ShiftOverflow)?;
                 let what = if kept == kept_objective {
                     "cost"
                 } else {
                     "coefficient"
                 };
-                let value = Self::within(&scaled, Self::COEFFICIENT)
-                    .ok_or_else(|| Self::unrep(what, &column.name, &scaled))?;
+                let negated = maximise && entry.row == objective;
+                let value = if col_places == 0 && r_places == 0 && !negated {
+                    Self::within(&entry.value, Self::COEFFICIENT)
+                        .ok_or_else(|| Self::unrep(what, &column.name, &entry.value))?
+                } else {
+                    let mut scaled = if col_places == 0 {
+                        entry.value.clone()
+                    } else {
+                        entry
+                            .value
+                            .shifted(-col_places)
+                            .map_err(|_| PublishedError::ShiftOverflow)?
+                    };
+                    if negated {
+                        scaled = scaled.negated();
+                    }
+                    if r_places != 0 {
+                        scaled = scaled
+                            .shifted(r_places)
+                            .map_err(|_| PublishedError::ShiftOverflow)?;
+                    }
+                    Self::within(&scaled, Self::COEFFICIENT)
+                        .ok_or_else(|| Self::unrep(what, &column.name, &scaled))?
+                };
                 let row_terms = terms.get_mut(kept).ok_or(mps::Error::Malformed {
                     line: 0,
                     reason: "entry on unknown row",

@@ -18,6 +18,11 @@ pub(crate) struct Etas {
     start: Vec<u32>,
     index: Vec<index::Row>,
     value: Vec<f64>,
+    // Lazy bitset index mapping each row slot to the mask of row-eta indices `< 128` that
+    // reference it, used by `ftran_row` in hypersparse/sparse mode to skip disjoint etas.
+    row_mask: Vec<u128>,
+    dirty_rows: Vec<index::Row>,
+    indexed_etas: usize,
 }
 
 type Entries<'a> = std::iter::Zip<std::slice::Iter<'a, index::Row>, std::slice::Iter<'a, f64>>;
@@ -29,6 +34,9 @@ impl Etas {
             start: vec![0],
             index: Vec::new(),
             value: Vec::new(),
+            row_mask: Vec::new(),
+            dirty_rows: Vec::new(),
+            indexed_etas: 0,
         }
     }
 
@@ -38,6 +46,12 @@ impl Etas {
         self.start.push(0);
         self.index.clear();
         self.value.clear();
+        for row in self.dirty_rows.drain(..) {
+            if let Some(mask) = self.row_mask.get_mut(row.slot()) {
+                *mask = 0;
+            }
+        }
+        self.indexed_etas = 0;
     }
 
     pub(crate) fn nonzeros(&self) -> usize {
@@ -164,7 +178,9 @@ impl Etas {
                         let neg_value = -value;
                         touched += rows.len() as u64;
                         for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                            *values.get_mut(row.slot()).ok_or(missing)? += multiplier * neg_value;
+                            if let Some(dst) = values.get_mut(row.slot()) {
+                                *dst += multiplier * neg_value;
+                            }
                         }
                         wrote = true;
                     }
@@ -227,7 +243,9 @@ impl Etas {
                         let neg_value = -value;
                         touched += rows.len() as u64;
                         for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                            *values.get_mut(row.slot()).ok_or(missing)? += multiplier * neg_value;
+                            if let Some(dst) = values.get_mut(row.slot()) {
+                                *dst += multiplier * neg_value;
+                            }
                         }
                         wrote = true;
                     }
@@ -266,7 +284,9 @@ impl Etas {
                     let multipliers = self.value.get(begin..end).ok_or(missing)?;
                     let mut sum = 0.0;
                     for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                        sum += multiplier * *x_values.get(row.slot()).ok_or(missing)?;
+                        if let Some(&v) = x_values.get(row.slot()) {
+                            sum += multiplier * v;
+                        }
                     }
                     touched += 1 + rows.len() as u64;
                     if sum != 0.0 {
@@ -290,7 +310,9 @@ impl Etas {
                     let multipliers = self.value.get(begin..end).ok_or(missing)?;
                     let mut sum = 0.0;
                     for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                        sum += multiplier * *values.get(row.slot()).ok_or(missing)?;
+                        if let Some(&v) = values.get(row.slot()) {
+                            sum += multiplier * v;
+                        }
                     }
                     touched += 1 + rows.len() as u64;
                     if sum != 0.0 {
@@ -324,7 +346,9 @@ impl Etas {
                     let (pivot, rows, multipliers) = self.eta_slices(eta).ok_or(missing)?;
                     let mut sum = 0.0;
                     for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                        sum += multiplier * *x_values.get(row.slot()).ok_or(missing)?;
+                        if let Some(&v) = x_values.get(row.slot()) {
+                            sum += multiplier * v;
+                        }
                     }
                     touched += 1 + rows.len() as u64;
                     if sum != 0.0 {
@@ -343,7 +367,9 @@ impl Etas {
                     let (pivot, rows, multipliers) = self.eta_slices(eta).ok_or(missing)?;
                     let mut sum = 0.0;
                     for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                        sum += multiplier * *values.get(row.slot()).ok_or(missing)?;
+                        if let Some(&v) = values.get(row.slot()) {
+                            sum += multiplier * v;
+                        }
                     }
                     touched += 1 + rows.len() as u64;
                     if sum != 0.0 {
@@ -359,9 +385,36 @@ impl Etas {
         Ok(touched)
     }
 
+    fn sync_row_mask(
+        &mut self,
+        rows_len: usize,
+        missing: invariant::Error,
+    ) -> Result<(), invariant::Error> {
+        if self.row_mask.len() < rows_len {
+            self.row_mask.resize(rows_len, 0);
+        }
+        let target = self.pivot.len().min(128);
+        while self.indexed_etas < target {
+            let k = self.indexed_etas;
+            let k_u32 = u32::try_from(k).unwrap_or(127);
+            let bit = 1_u128 << k_u32;
+            let begin = *self.start.get(k).ok_or(missing)? as usize;
+            let end = *self.start.get(k + 1).ok_or(missing)? as usize;
+            for &row in self.index.get(begin..end).ok_or(missing)? {
+                let mask = self.row_mask.get_mut(row.slot()).ok_or(missing)?;
+                if *mask == 0 {
+                    self.dirty_rows.push(row);
+                }
+                *mask |= bit;
+            }
+            self.indexed_etas += 1;
+        }
+        Ok(())
+    }
+
     // Row etas in creation order: x_pivot −= r_kᵀx.
     pub(crate) fn ftran_row(
-        &self,
+        &mut self,
         x: &mut scattered::Scattered<index::Row>,
         mode: scattered::Mode,
     ) -> Result<u64, invariant::Error> {
@@ -374,6 +427,51 @@ impl Etas {
         let mut touched: u64 = 0;
 
         match mode {
+            scattered::Mode::Sparse
+                if x.tracking() == scattered::Index::Exact && self.pivot.len() <= 128 =>
+            {
+                self.sync_row_mask(x.values().len(), missing)?;
+                let (x_values, x_member, x_index) = x.sparse_parts_mut();
+                let mut active: u128 = 0;
+                for &row in x_index.iter() {
+                    if let Some(&mask) = self.row_mask.get(row.slot()) {
+                        active |= mask;
+                    }
+                }
+                while active != 0 {
+                    let k_u32 = active.trailing_zeros();
+                    let bit = 1_u128 << k_u32;
+                    active &= !bit;
+                    let k = usize::try_from(k_u32).map_err(|_| missing)?;
+                    let pivot = *self.pivot.get(k).ok_or(missing)?;
+                    let begin = *self.start.get(k).ok_or(missing)? as usize;
+                    let end = *self.start.get(k + 1).ok_or(missing)? as usize;
+                    let rows = self.index.get(begin..end).ok_or(missing)?;
+                    let multipliers = self.value.get(begin..end).ok_or(missing)?;
+                    let mut sum = 0.0;
+                    for (&row, &multiplier) in rows.iter().zip(multipliers) {
+                        if let Some(&v) = x_values.get(row.slot()) {
+                            sum += multiplier * v;
+                        }
+                    }
+                    touched += 1 + rows.len() as u64;
+
+                    if sum != 0.0 {
+                        let pivot_slot = pivot.slot();
+                        if x_member.insert(u32::try_from(pivot_slot).unwrap_or(u32::MAX)) {
+                            x_index.push(pivot);
+                        }
+                        *x_values.get_mut(pivot_slot).ok_or(missing)? += -sum;
+                        if let Some(&mask) = self.row_mask.get(pivot_slot) {
+                            let after = k_u32
+                                .checked_add(1)
+                                .and_then(|shift| 1_u128.checked_shl(shift))
+                                .map_or(0, |b| !(b - 1));
+                            active |= mask & after;
+                        }
+                    }
+                }
+            }
             scattered::Mode::Sparse => {
                 let (x_values, x_member, x_index) = x.sparse_parts_mut();
                 for (&pivot, span) in self.pivot.iter().zip(self.start.windows(2)) {
@@ -385,7 +483,9 @@ impl Etas {
                     let multipliers = self.value.get(begin..end).ok_or(missing)?;
                     let mut sum = 0.0;
                     for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                        sum += multiplier * *x_values.get(row.slot()).ok_or(missing)?;
+                        if let Some(&v) = x_values.get(row.slot()) {
+                            sum += multiplier * v;
+                        }
                     }
                     touched += 1 + rows.len() as u64;
 
@@ -410,7 +510,9 @@ impl Etas {
                     let multipliers = self.value.get(begin..end).ok_or(missing)?;
                     let mut sum = 0.0;
                     for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                        sum += multiplier * *values.get(row.slot()).ok_or(missing)?;
+                        if let Some(&v) = values.get(row.slot()) {
+                            sum += multiplier * v;
+                        }
                     }
                     touched += 1 + rows.len() as u64;
                     if sum != 0.0 {
@@ -461,7 +563,9 @@ impl Etas {
                             if x_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX)) {
                                 x_index.push(row);
                             }
-                            *x_values.get_mut(row_slot).ok_or(missing)? += multiplier * neg_value;
+                            if let Some(dst) = x_values.get_mut(row_slot) {
+                                *dst += multiplier * neg_value;
+                            }
                         }
                     }
                 }
@@ -508,6 +612,9 @@ impl Clone for Etas {
             start: self.start.clone(),
             index: self.index.clone(),
             value: self.value.clone(),
+            row_mask: self.row_mask.clone(),
+            dirty_rows: self.dirty_rows.clone(),
+            indexed_etas: self.indexed_etas,
         }
     }
 
@@ -516,5 +623,8 @@ impl Clone for Etas {
         self.start.clone_from(&source.start);
         self.index.clone_from(&source.index);
         self.value.clone_from(&source.value);
+        self.row_mask.clone_from(&source.row_mask);
+        self.dirty_rows.clone_from(&source.dirty_rows);
+        self.indexed_etas = source.indexed_etas;
     }
 }

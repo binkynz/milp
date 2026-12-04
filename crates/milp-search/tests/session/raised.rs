@@ -157,7 +157,7 @@ fn check(sizes: &[(usize, usize)]) -> String {
 const SMALL: &str = "\
 few-15x25-s1-A: 5 bounds, at most 2 in a run
 few-15x25-s1-B: 4 bounds, at most 3 in a run
-many-15x25-s1-A: 4 bounds, at most 4 in a run
+many-15x25-s1-A: 5 bounds, at most 5 in a run
 many-15x25-s1-B: 0 bounds, at most 0 in a run
 spread-15x25-s1-A: 7 bounds, at most 5 in a run
 spread-15x25-s1-B: 2 bounds, at most 2 in a run
@@ -179,7 +179,7 @@ many-50x100-s1-A: 10 bounds, at most 2 in a run
 many-50x100-s1-B: 0 bounds, at most 0 in a run
 spread-50x100-s1-A: 10 bounds, at most 2 in a run
 spread-50x100-s1-B: 0 bounds, at most 0 in a run
-few-50x100-s2-A: 3 bounds, at most 3 in a run
+few-50x100-s2-A: 4 bounds, at most 4 in a run
 few-50x100-s2-B: 0 bounds, at most 0 in a run
 many-50x100-s2-A: 10 bounds, at most 2 in a run
 many-50x100-s2-B: 0 bounds, at most 0 in a run

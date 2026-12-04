@@ -192,8 +192,10 @@ pub(crate) struct Paired<I, K, V> {
     spans: index::Vec<I, Span>,
     keys: Vec<K>,
     values: Vec<V>,
+    twins: Vec<u32>,
     scratch_keys: Vec<K>,
     scratch_values: Vec<V>,
+    scratch_twins: Vec<u32>,
     reserved: usize,
 }
 
@@ -203,8 +205,10 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
             spans: index::Vec::new(),
             keys: Vec::new(),
             values: Vec::new(),
+            twins: Vec::new(),
             scratch_keys: Vec::new(),
             scratch_values: Vec::new(),
+            scratch_twins: Vec::new(),
             reserved: 0,
         }
     }
@@ -213,6 +217,7 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         self.spans.fill(lines, Span::default());
         self.keys.clear();
         self.values.clear();
+        self.twins.clear();
         self.reserved = 0;
     }
 
@@ -244,7 +249,42 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         Ok(())
     }
 
-    pub(crate) fn push(&mut self, line: I, key: K, value: V) -> Result<(), invariant::Error> {
+    #[inline]
+    pub(crate) fn key_twin_at(&self, line: I, slot: usize) -> Option<(K, u32)> {
+        let span = self.spans.get(line)?;
+        if slot >= span.length as usize {
+            return None;
+        }
+        let idx = span.start as usize + slot;
+        Some((*self.keys.get(idx)?, *self.twins.get(idx)?))
+    }
+
+    #[inline]
+    pub(crate) fn set_twin_at(
+        &mut self,
+        line: I,
+        slot: u32,
+        twin: u32,
+    ) -> Result<(), invariant::Error> {
+        let missing = invariant::Error {
+            at: "arena::set_twin_at",
+        };
+        let span = self.spans.get(line).ok_or(missing)?;
+        if slot >= span.length {
+            return Err(missing);
+        }
+        let idx = span.start as usize + usize::try_from(slot).map_err(|_| missing)?;
+        *self.twins.get_mut(idx).ok_or(missing)? = twin;
+        Ok(())
+    }
+
+    pub(crate) fn push_twin(
+        &mut self,
+        line: I,
+        key: K,
+        value: V,
+        twin: u32,
+    ) -> Result<(), invariant::Error> {
         let missing = invariant::Error { at: "arena::push" };
         let span = *self.spans.get(line).ok_or(missing)?;
 
@@ -257,35 +297,46 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         let length = span.length as usize;
         *self.keys.get_mut(start + length).ok_or(missing)? = key;
         *self.values.get_mut(start + length).ok_or(missing)? = value;
+        *self.twins.get_mut(start + length).ok_or(missing)? = twin;
         span.length += 1;
         Ok(())
     }
 
-    pub(crate) fn remove(
+    pub(crate) fn swap_remove_at(
         &mut self,
         line: I,
-        matches: impl Fn(&K) -> bool,
-    ) -> Result<Option<(K, V, u32)>, invariant::Error> {
+        slot: u32,
+    ) -> Result<Option<(K, u32)>, invariant::Error> {
         let missing = invariant::Error {
             at: "arena::remove",
         };
         let span = self.spans.get_mut(line).ok_or(missing)?;
         let begin = span.start as usize;
         let length = span.length as usize;
-        let keys = self.keys.get_mut(begin..begin + length).ok_or(missing)?;
-        let values = self.values.get_mut(begin..begin + length).ok_or(missing)?;
-        let Some(found) = keys.iter().position(matches) else {
-            return Ok(None);
-        };
-        let last = length.checked_sub(1).ok_or(missing)?;
-        keys.swap(found, last);
-        values.swap(found, last);
-        let key = *keys.get(last).ok_or(missing)?;
-        let value = *values.get(last).ok_or(missing)?;
+        let idx = usize::try_from(slot).map_err(|_| missing)?;
+        if idx >= length {
+            return Err(missing);
+        }
+        let last = length - 1;
         span.length -= 1;
-
-        let slot = u32::try_from(found).map_err(|_| missing)?;
-        Ok(Some((key, value, slot)))
+        if idx == last {
+            return Ok(None);
+        }
+        self.keys
+            .get_mut(begin..begin + length)
+            .ok_or(missing)?
+            .swap(idx, last);
+        self.values
+            .get_mut(begin..begin + length)
+            .ok_or(missing)?
+            .swap(idx, last);
+        self.twins
+            .get_mut(begin..begin + length)
+            .ok_or(missing)?
+            .swap(idx, last);
+        let moved_key = *self.keys.get(begin + idx).ok_or(missing)?;
+        let moved_twin = *self.twins.get(begin + idx).ok_or(missing)?;
+        Ok(Some((moved_key, moved_twin)))
     }
 
     fn relocate(&mut self, line: I, filler: (K, V)) -> Result<(), invariant::Error> {
@@ -305,6 +356,8 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         self.keys.resize(start + capacity as usize, filler.0);
         self.values.extend_from_within(begin..end);
         self.values.resize(start + capacity as usize, filler.1);
+        self.twins.extend_from_within(begin..end);
+        self.twins.resize(start + capacity as usize, 0);
 
         let span = self.spans.get_mut(line).ok_or(missing)?;
         span.start = u32::try_from(start).map_err(|_| missing)?;
@@ -326,25 +379,32 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         self.scratch_keys.reserve(self.reserved);
         self.scratch_values.clear();
         self.scratch_values.reserve(self.reserved);
+        self.scratch_twins.clear();
+        self.scratch_twins.reserve(self.reserved);
         for span in self.spans.values_mut() {
             let begin = span.start as usize;
             let end = begin + span.length as usize;
             let live_keys = self.keys.get(begin..end).ok_or(missing)?;
             let live_values = self.values.get(begin..end).ok_or(missing)?;
+            let live_twins = self.twins.get(begin..end).ok_or(missing)?;
 
             span.start = u32::try_from(self.scratch_keys.len()).map_err(|_| missing)?;
             self.scratch_keys.extend_from_slice(live_keys);
             self.scratch_values.extend_from_slice(live_values);
+            self.scratch_twins.extend_from_slice(live_twins);
             let spare = span.capacity.checked_sub(span.length).ok_or(missing)?;
             let new_len = self.scratch_keys.len() + spare as usize;
             self.scratch_keys.resize(new_len, filler.0);
             self.scratch_values.resize(new_len, filler.1);
+            self.scratch_twins.resize(new_len, 0);
         }
 
         std::mem::swap(&mut self.keys, &mut self.scratch_keys);
         std::mem::swap(&mut self.values, &mut self.scratch_values);
+        std::mem::swap(&mut self.twins, &mut self.scratch_twins);
         self.scratch_keys.clear();
         self.scratch_values.clear();
+        self.scratch_twins.clear();
         self.reserved = self.keys.len();
         Ok(())
     }
@@ -362,6 +422,7 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         };
         self.scratch_keys.clear();
         self.scratch_values.clear();
+        self.scratch_twins.clear();
         let mut new_reserved = 0_usize;
         for line in order {
             let span = self.spans.get_mut(line).ok_or(missing)?;
@@ -375,21 +436,26 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
             let end = begin + length as usize;
             let live_keys = self.keys.get(begin..end).ok_or(missing)?;
             let live_values = self.values.get(begin..end).ok_or(missing)?;
+            let live_twins = self.twins.get(begin..end).ok_or(missing)?;
             let start = self.scratch_keys.len();
             span.start = u32::try_from(start).map_err(|_| missing)?;
             let cap = length.saturating_add(spare);
             span.capacity = cap;
             self.scratch_keys.extend_from_slice(live_keys);
             self.scratch_values.extend_from_slice(live_values);
+            self.scratch_twins.extend_from_slice(live_twins);
             let new_len = start + cap as usize;
             self.scratch_keys.resize(new_len, filler.0);
             self.scratch_values.resize(new_len, filler.1);
+            self.scratch_twins.resize(new_len, 0);
             new_reserved += cap as usize;
         }
         std::mem::swap(&mut self.keys, &mut self.scratch_keys);
         std::mem::swap(&mut self.values, &mut self.scratch_values);
+        std::mem::swap(&mut self.twins, &mut self.scratch_twins);
         self.scratch_keys.clear();
         self.scratch_values.clear();
+        self.scratch_twins.clear();
         self.reserved = new_reserved;
         Ok(())
     }
@@ -402,8 +468,10 @@ impl<I, K: Clone, V: Clone> Clone for Paired<I, K, V> {
             spans: self.spans.clone(),
             keys: self.keys.clone(),
             values: self.values.clone(),
+            twins: self.twins.clone(),
             scratch_keys: self.scratch_keys.clone(),
             scratch_values: self.scratch_values.clone(),
+            scratch_twins: self.scratch_twins.clone(),
             reserved: self.reserved,
         }
     }
@@ -412,8 +480,10 @@ impl<I, K: Clone, V: Clone> Clone for Paired<I, K, V> {
         self.spans.clone_from(&source.spans);
         self.keys.clone_from(&source.keys);
         self.values.clone_from(&source.values);
+        self.twins.clone_from(&source.twins);
         self.scratch_keys.clone_from(&source.scratch_keys);
         self.scratch_values.clone_from(&source.scratch_values);
+        self.scratch_twins.clone_from(&source.scratch_twins);
         self.reserved = source.reserved;
     }
 }

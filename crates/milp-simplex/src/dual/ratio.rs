@@ -38,15 +38,14 @@ mod breakpoint {
 
             use crate::dual::ratio::{self, breakpoint};
             use crate::index::Key as _;
-            use crate::sparse::scattered;
+            use crate::sparse::{bitmap, scattered};
             use crate::state::domain;
             use crate::{index, invariant, state, tolerance};
 
             impl breakpoint::Breakpoints {
-                // When an untidy dense row samples dense (>= 3/4 above tolerance) and all structurals are
-                // lower-bounded without fixed variables, tidies sub-tolerance entries in place while running
-                // the bounded Group-1 scan in a single pass. Returns `false` when the caller should fall back
-                // to `tidy_dense` followed by the standard scan.
+                // Fuses sub-tolerance tidying with the bounded Group-1 scan in a single pass over an
+                // untidy dense row, retaining `Index::Listed` when nonzeros stay below 1/4 so
+                // downstream passes skip zeros instead of scanning densely.
                 pub(super) fn try_scan_dense_fused(
                     &mut self,
                     row: &mut scattered::Scattered<index::Var>,
@@ -54,17 +53,15 @@ mod breakpoint {
                     (direction, limits): (f64, ratio::Limits),
                     filter: &mut super::Filter,
                 ) -> Result<bool, invariant::Error> {
-                    let fixed = state.domain().fixed_bitmap();
-                    let fast_lower = state.partition().upper_structurals() == 0
-                        && fixed.1 == 0
-                        && direction.abs() == 1.0;
-                    if !fast_lower {
+                    if direction.abs() != 1.0 {
                         return Ok(false);
                     }
                     let zero_bits = tolerance::ZERO.to_bits();
-                    if !row.samples_dense(zero_bits) {
+                    if !row.samples_at_least(zero_bits, 384) {
                         return Ok(false);
                     }
+                    let fixed = state.domain().fixed_bitmap();
+                    let fast_lower = state.partition().upper_structurals() == 0 && fixed.1 == 0;
                     breakpoint::Breakpoints::probe(row, state, (direction, limits), filter);
                     let values = row.begin_dense_only_tidy();
                     let missing = invariant::Error {
@@ -76,6 +73,17 @@ mod breakpoint {
                     let n = values.len();
                     if sides.len() < n || scaled.len() < n || reduced.len() < n {
                         return Err(missing);
+                    }
+                    if !fast_lower {
+                        let count = self.try_scan_dense_fused_general(
+                            values,
+                            (sides, scaled, reduced),
+                            (direction, limits),
+                            (fixed, zero_bits),
+                            filter,
+                        )?;
+                        row.finish_dense_only_tidy(count);
+                        return Ok(true);
                     }
                     let structurals = (state.partition().structurals() as usize).min(n);
                     let (struct_vals, tail_vals) = values.split_at_mut(structurals);
@@ -90,19 +98,23 @@ mod breakpoint {
                         for ((alpha_chunk, side_chunk), d_chunk) in
                             alpha_chunks.iter_mut().zip(side_chunks).zip(d_chunks)
                         {
-                            let kept = scattered::Scattered::<index::Var>::tidy_chunk8(
-                                alpha_chunk,
-                                zero_bits,
+                            let (kept, dir_mask) = breakpoint::Breakpoints::tidy_and_dir_chunk8::<
+                                true,
+                            >(
+                                alpha_chunk, zero_bits
                             );
                             if kept != 0 {
                                 count += kept.count_ones() as usize;
-                                self.scan_dense_lower_chunk::<true, true>(
-                                    base,
-                                    (alpha_chunk, side_chunk, d_chunk),
-                                    scaled,
-                                    limits,
-                                    filter,
-                                )?;
+                                if dir_mask != 0 {
+                                    self.scan_dense_lower_masked::<true, true>(
+                                        base,
+                                        dir_mask,
+                                        (alpha_chunk, side_chunk, d_chunk),
+                                        scaled,
+                                        limits,
+                                        filter,
+                                    )?;
+                                }
                             }
                             base = base.saturating_add(8);
                         }
@@ -110,19 +122,23 @@ mod breakpoint {
                         for ((alpha_chunk, side_chunk), d_chunk) in
                             alpha_chunks.iter_mut().zip(side_chunks).zip(d_chunks)
                         {
-                            let kept = scattered::Scattered::<index::Var>::tidy_chunk8(
-                                alpha_chunk,
-                                zero_bits,
+                            let (kept, dir_mask) = breakpoint::Breakpoints::tidy_and_dir_chunk8::<
+                                false,
+                            >(
+                                alpha_chunk, zero_bits
                             );
                             if kept != 0 {
                                 count += kept.count_ones() as usize;
-                                self.scan_dense_lower_chunk::<true, false>(
-                                    base,
-                                    (alpha_chunk, side_chunk, d_chunk),
-                                    scaled,
-                                    limits,
-                                    filter,
-                                )?;
+                                if dir_mask != 0 {
+                                    self.scan_dense_lower_masked::<true, false>(
+                                        base,
+                                        dir_mask,
+                                        (alpha_chunk, side_chunk, d_chunk),
+                                        scaled,
+                                        limits,
+                                        filter,
+                                    )?;
+                                }
                             }
                             base = base.saturating_add(8);
                         }
@@ -197,6 +213,258 @@ mod breakpoint {
                     Ok(true)
                 }
 
+                fn try_scan_dense_fused_general(
+                    &mut self,
+                    values: &mut [f64],
+                    (sides, scaled, reduced): (&[i8], &[domain::Scaled], &[f64]),
+                    (direction, limits): (f64, ratio::Limits),
+                    (fixed, zero_bits): ((&bitmap::Bitmap, u32), u64),
+                    filter: &mut super::Filter,
+                ) -> Result<usize, invariant::Error> {
+                    let missing = invariant::Error {
+                        at: "breakpoint::collect",
+                    };
+                    let n = values.len();
+                    let (alpha_chunks, alpha_rem) = values.as_chunks_mut::<8>();
+                    let (side_chunks, side_rem) = sides.get(..n).ok_or(missing)?.as_chunks::<8>();
+                    let (d_chunks, _) = reduced.get(..n).ok_or(missing)?.as_chunks::<8>();
+                    let fixed_words = fixed.0.words_slice();
+                    let has_fixed = fixed.1 != 0;
+                    let dir_pos = direction > 0.0;
+                    let mut count = 0_usize;
+                    let mut base = 0_u32;
+
+                    for ((alpha_chunk, side_chunk), d_chunk) in
+                        alpha_chunks.iter_mut().zip(side_chunks).zip(d_chunks)
+                    {
+                        let kept =
+                            scattered::Scattered::<index::Var>::tidy_chunk8(alpha_chunk, zero_bits);
+                        if kept != 0 {
+                            count += kept.count_ones() as usize;
+                            let unfixed = if !has_fixed {
+                                0xff_u8
+                            } else {
+                                let w_idx = usize::try_from(base >> 6).unwrap_or(usize::MAX);
+                                let word = fixed_words.get(w_idx).copied().unwrap_or(0);
+                                !((word >> (base & 63)) as u8)
+                            };
+                            let active = kept & unfixed;
+                            if active != 0 {
+                                if dir_pos {
+                                    self.scan_dense_general_chunk::<true, true>(
+                                        base,
+                                        active,
+                                        (alpha_chunk, side_chunk, d_chunk),
+                                        scaled,
+                                        limits,
+                                        filter,
+                                    )?;
+                                } else {
+                                    self.scan_dense_general_chunk::<true, false>(
+                                        base,
+                                        active,
+                                        (alpha_chunk, side_chunk, d_chunk),
+                                        scaled,
+                                        limits,
+                                        filter,
+                                    )?;
+                                }
+                            }
+                        }
+                        base = base.saturating_add(8);
+                    }
+                    if !alpha_rem.is_empty() {
+                        let kept = scattered::Scattered::<index::Var>::tidy_subchunk_mask(
+                            alpha_rem, zero_bits,
+                        );
+                        if kept != 0 {
+                            count += kept.count_ones() as usize;
+                            for (offset, (&alpha, &side)) in
+                                (0_u32..).zip(alpha_rem.iter().zip(side_rem))
+                            {
+                                if alpha == 0.0 || side == 0 {
+                                    continue;
+                                }
+                                self.push_entry::<true>(
+                                    (index::Var::from_slot(base.saturating_add(offset)), alpha),
+                                    side,
+                                    (direction, limits),
+                                    (scaled, reduced, fixed),
+                                    filter,
+                                )?;
+                            }
+                        }
+                    }
+                    Ok(count)
+                }
+
+                #[inline]
+                pub(super) fn scan_dense_general<const BOUNDED: bool, const DIR_POS: bool>(
+                    &mut self,
+                    (alphas, sides): (&[f64], &[i8]),
+                    (scaled, reduced, fixed): (&[domain::Scaled], &[f64], (&bitmap::Bitmap, u32)),
+                    limits: ratio::Limits,
+                    filter: &mut super::Filter,
+                ) -> Result<(), invariant::Error> {
+                    let missing = invariant::Error {
+                        at: "breakpoint::collect",
+                    };
+                    let n = alphas.len();
+                    let (alpha_chunks, alpha_rem) = alphas.as_chunks::<8>();
+                    let (side_chunks, side_rem) = sides.get(..n).ok_or(missing)?.as_chunks::<8>();
+                    let (d_chunks, _) = reduced.get(..n).ok_or(missing)?.as_chunks::<8>();
+                    let fixed_words = fixed.0.words_slice();
+                    let has_fixed = fixed.1 != 0;
+                    let direction = if DIR_POS { 1.0 } else { -1.0 };
+                    let mut base = 0_u32;
+
+                    for ((alpha_chunk, side_chunk), d_chunk) in
+                        alpha_chunks.iter().zip(side_chunks).zip(d_chunks)
+                    {
+                        if alpha_chunk
+                            .iter()
+                            .fold(0_u64, |acc, v| acc | (v.to_bits() << 1))
+                            != 0
+                        {
+                            let unfixed = if !has_fixed {
+                                0xff_u8
+                            } else {
+                                let w_idx = usize::try_from(base >> 6).unwrap_or(usize::MAX);
+                                let word = fixed_words.get(w_idx).copied().unwrap_or(0);
+                                !((word >> (base & 63)) as u8)
+                            };
+                            self.scan_dense_general_chunk::<BOUNDED, DIR_POS>(
+                                base,
+                                unfixed,
+                                (alpha_chunk, side_chunk, d_chunk),
+                                scaled,
+                                limits,
+                                filter,
+                            )?;
+                        }
+                        base = base.saturating_add(8);
+                    }
+                    for (offset, (&alpha, &side)) in (0_u32..).zip(alpha_rem.iter().zip(side_rem)) {
+                        if alpha == 0.0 || side == 0 {
+                            continue;
+                        }
+                        self.push_entry::<BOUNDED>(
+                            (index::Var::from_slot(base.saturating_add(offset)), alpha),
+                            side,
+                            (direction, limits),
+                            (scaled, reduced, fixed),
+                            filter,
+                        )?;
+                    }
+                    Ok(())
+                }
+
+                #[inline]
+                fn scan_dense_general_chunk<const BOUNDED: bool, const DIR_POS: bool>(
+                    &mut self,
+                    base: u32,
+                    unfixed: u8,
+                    (alpha_chunk, side_chunk, d_chunk): (&[f64; 8], &[i8; 8], &[f64; 8]),
+                    scaled: &[domain::Scaled],
+                    limits: ratio::Limits,
+                    filter: &mut super::Filter,
+                ) -> Result<(), invariant::Error> {
+                    let pivot_tol = limits.pivot();
+                    let thresh = filter.thresh;
+                    let mut eligible_mask = 0_u8;
+                    let mut hidden_mask = 0_u8;
+                    let mut push_mask = 0_u8;
+                    let mut skipped = false;
+                    for (offset, ((&alpha, &side), &d)) in
+                        (0_u32..).zip(alpha_chunk.iter().zip(side_chunk).zip(d_chunk))
+                    {
+                        let bit = 1_u8 << offset;
+                        let directed = if DIR_POS { alpha } else { -alpha };
+                        let side_f = f64::from(side);
+                        let dir_ok = ((unfixed & bit) != 0)
+                            && (side_f * directed > 0.0 || (side != 0 && alpha.is_nan()));
+                        let abs_alpha = alpha.abs();
+                        let admits = abs_alpha >= pivot_tol;
+                        let within = !BOUNDED
+                            || (side_f * d).partial_cmp(&(thresh * abs_alpha))
+                                != Some(std::cmp::Ordering::Greater);
+                        eligible_mask |= u8::from(dir_ok & admits) << offset;
+                        hidden_mask |= u8::from(dir_ok & !admits) << offset;
+                        push_mask |= u8::from(dir_ok & admits & within) << offset;
+                        skipped |= dir_ok & admits & !within;
+                    }
+                    filter.eligible += eligible_mask.count_ones() as usize;
+                    if skipped {
+                        filter.skipped = true;
+                    }
+                    let slow = hidden_mask | push_mask;
+                    if slow == 0 {
+                        return Ok(());
+                    }
+                    self.scan_dense_general_slow::<BOUNDED, DIR_POS>(
+                        base,
+                        slow,
+                        (alpha_chunk, side_chunk, d_chunk),
+                        scaled,
+                        limits,
+                        filter,
+                    )
+                }
+
+                #[inline(never)]
+                fn scan_dense_general_slow<const BOUNDED: bool, const DIR_POS: bool>(
+                    &mut self,
+                    base: u32,
+                    mut active: u8,
+                    (alpha_chunk, side_chunk, d_chunk): (&[f64; 8], &[i8; 8], &[f64; 8]),
+                    scaled: &[domain::Scaled],
+                    limits: ratio::Limits,
+                    filter: &mut super::Filter,
+                ) -> Result<(), invariant::Error> {
+                    let missing = invariant::Error {
+                        at: "breakpoint::collect",
+                    };
+                    let dual_tol = limits.dual();
+                    let mut skipped = filter.skipped;
+                    let mut thresh = filter.thresh;
+                    while active != 0 {
+                        let bit = active.trailing_zeros();
+                        active &= active - 1;
+                        let lane = usize::try_from(bit).unwrap_or(8);
+                        let side = *side_chunk.get(lane).ok_or(missing)?;
+                        let alpha = *alpha_chunk.get(lane).ok_or(missing)?;
+                        let directed = if DIR_POS { alpha } else { -alpha };
+                        let side_f = f64::from(side);
+                        let slot = base.saturating_add(bit);
+                        let idx = usize::try_from(slot).map_err(|_| missing)?;
+                        if !limits.admits(alpha) {
+                            let bounds = *scaled.get(idx).ok_or(missing)?;
+                            filter.hidden += alpha.abs() * (bounds.upper - bounds.lower);
+                            continue;
+                        }
+                        let d = *d_chunk.get(lane).ok_or(missing)?;
+                        if BOUNDED && side_f * d > thresh * directed.abs() {
+                            skipped = true;
+                            continue;
+                        }
+                        let bounds = *scaled.get(idx).ok_or(missing)?;
+                        let relaxed = (d + side_f * dual_tol) / directed;
+                        if BOUNDED {
+                            filter.seed(relaxed);
+                            thresh = filter.thresh;
+                        }
+                        self.candidates.push(breakpoint::Candidate {
+                            var: index::Var::from_slot(slot),
+                            alpha,
+                            step: (d / directed).max(0.0),
+                            relaxed,
+                            width: bounds.upper - bounds.lower,
+                        });
+                    }
+                    filter.skipped = skipped;
+                    Ok(())
+                }
+
                 #[inline]
                 pub(super) fn scan_dense_lower<const BOUNDED: bool, const DIR_POS: bool>(
                     &mut self,
@@ -216,13 +484,19 @@ mod breakpoint {
                     for ((alpha_chunk, side_chunk), d_chunk) in
                         alpha_chunks.iter().zip(side_chunks).zip(d_chunks)
                     {
-                        self.scan_dense_lower_chunk::<BOUNDED, DIR_POS>(
-                            base,
-                            (alpha_chunk, side_chunk, d_chunk),
-                            scaled,
-                            limits,
-                            filter,
-                        )?;
+                        if alpha_chunk
+                            .iter()
+                            .fold(0_u64, |acc, v| acc | (v.to_bits() << 1))
+                            != 0
+                        {
+                            self.scan_dense_lower_chunk::<BOUNDED, DIR_POS>(
+                                base,
+                                (alpha_chunk, side_chunk, d_chunk),
+                                scaled,
+                                limits,
+                                filter,
+                            )?;
+                        }
                         base = base.saturating_add(8);
                     }
                     self.scan_dense_lower_rem::<BOUNDED>(
@@ -267,6 +541,45 @@ mod breakpoint {
                 }
 
                 #[inline]
+                fn tidy_and_dir_chunk8<const DIR_POS: bool>(
+                    sub: &mut [f64; 8],
+                    zero_bits: u64,
+                ) -> (u8, u8) {
+                    let any = sub.iter().fold(0_u64, |acc, v| acc | v.to_bits());
+                    if any == 0 {
+                        return (0, 0);
+                    }
+                    const SIGN_BIT: u64 = 0x8000_0000_0000_0000;
+                    const INF_BITS: u64 = 0x7ff0_0000_0000_0000;
+                    let mut kept = 0_u8;
+                    let mut clear = 0_u8;
+                    let mut dir_mask = 0_u8;
+                    for (offset, &value) in sub.iter().enumerate() {
+                        let bits = value.to_bits();
+                        let abs_bits = bits & !SIGN_BIT;
+                        let keep = abs_bits >= zero_bits;
+                        let nonzero = bits != 0;
+                        let is_nan = abs_bits > INF_BITS;
+                        let sign_ok = if DIR_POS {
+                            (bits & SIGN_BIT) == 0
+                        } else {
+                            (bits & SIGN_BIT) != 0
+                        };
+                        kept |= u8::from(keep) << offset;
+                        clear |= u8::from(nonzero != keep) << offset;
+                        dir_mask |= u8::from(keep & (is_nan | sign_ok)) << offset;
+                    }
+                    while clear != 0 {
+                        let offset = clear.trailing_zeros() as usize;
+                        clear &= clear - 1;
+                        if let Some(entry) = sub.get_mut(offset) {
+                            *entry = 0.0;
+                        }
+                    }
+                    (kept, dir_mask)
+                }
+
+                #[inline]
                 fn scan_dense_lower_masked<const BOUNDED: bool, const DIR_POS: bool>(
                     &mut self,
                     base: u32,
@@ -287,7 +600,7 @@ mod breakpoint {
                     while dir_mask != 0 {
                         let bit = dir_mask.trailing_zeros();
                         dir_mask &= dir_mask - 1;
-                        let lane = bit as usize;
+                        let lane = (bit & 7) as usize;
                         if *side_chunk.get(lane).ok_or(missing)? == 0 {
                             continue;
                         }
@@ -387,6 +700,7 @@ mod breakpoint {
             pub(super) min_relaxed: f64,
             pub(super) thresh: f64,
             pub(super) skipped: bool,
+            pub(super) fixed_thresh: bool,
         }
 
         impl Filter {
@@ -397,12 +711,13 @@ mod breakpoint {
                     min_relaxed: f64::INFINITY,
                     thresh: f64::INFINITY,
                     skipped: false,
+                    fixed_thresh: false,
                 }
             }
 
             #[inline]
             pub(super) fn seed(&mut self, relaxed: f64) {
-                if relaxed < self.min_relaxed {
+                if !self.fixed_thresh && relaxed < self.min_relaxed {
                     self.min_relaxed = relaxed;
                     self.thresh = breakpoint::Breakpoints::threshold(relaxed);
                 }
@@ -450,6 +765,151 @@ mod breakpoint {
                     self.scan::<false>(row, state, (direction, limits), &mut filter)?;
                 }
                 Ok(self.finish_bounded(filter))
+            }
+
+            // Second-pass bounded scan using a sampled slope-absorbing window cutoff. When any
+            // candidate above `limit` is skipped, `ScanMode::Window(window)` records `window` so
+            // `walk_within` remains bit-identical to full collection while `threshold(window)`
+            // maintains a floating-point safety margin above `window`.
+            pub(crate) fn collect_windowed(
+                &mut self,
+                row: &scattered::Scattered<index::Var>,
+                state: &state::State,
+                direction: f64,
+                limits: ratio::Limits,
+                rem_slope: f64,
+            ) -> Result<breakpoint::Scan, invariant::Error> {
+                self.clear();
+                let mut filter = Filter::new();
+                let window = breakpoint::Breakpoints::probe_window(
+                    row,
+                    state,
+                    (direction, limits),
+                    rem_slope,
+                );
+                if window.is_finite() {
+                    let limit = breakpoint::Breakpoints::threshold(window);
+                    filter.min_relaxed = window;
+                    filter.thresh = limit;
+                    filter.fixed_thresh = true;
+                    self.scan::<true>(row, state, (direction, limits), &mut filter)?;
+                    let mode = if filter.skipped {
+                        breakpoint::ScanMode::Window(window)
+                    } else {
+                        breakpoint::ScanMode::Complete
+                    };
+                    Ok(breakpoint::Scan {
+                        hidden: filter.hidden,
+                        eligible: filter.eligible,
+                        mode,
+                    })
+                } else {
+                    self.scan::<false>(row, state, (direction, limits), &mut filter)?;
+                    Ok(breakpoint::Scan {
+                        hidden: filter.hidden,
+                        eligible: filter.eligible,
+                        mode: breakpoint::ScanMode::Complete,
+                    })
+                }
+            }
+
+            fn probe_window(
+                row: &scattered::Scattered<index::Var>,
+                state: &state::State,
+                (direction, limits): (f64, ratio::Limits),
+                rem_slope: f64,
+            ) -> f64 {
+                const WINDOW_SAMPLES: usize = 192;
+                let sides = state.partition().side_slice();
+                let scaled = state.domain().scaled_slice();
+                let (fixed, fixed_count) = state.domain().fixed_bitmap();
+                let reduced = state.price().reduced_slice();
+                let row_values = row.values();
+                let mut samples = [(0.0_f64, 0.0_f64); WINDOW_SAMPLES];
+                let mut n_samples = 0_usize;
+
+                let step = if row.is_dense_tidy() || row.is_dense_dirty() {
+                    let total = row_values.len();
+                    let stride = (total / WINDOW_SAMPLES).max(1);
+                    let tidy = row.pattern() == scattered::Pattern::Tidy;
+                    let mut slot = 0;
+                    while let Some(&alpha) = row_values.get(slot) {
+                        if alpha != 0.0
+                            && (tidy || alpha.abs() >= tolerance::ZERO)
+                            && let Some(&side) = sides.get(slot)
+                            && side != 0
+                        {
+                            let directed = direction * alpha;
+                            let side_f = f64::from(side);
+                            if side_f * directed > 0.0
+                                && limits.admits(alpha)
+                                && (fixed_count == 0
+                                    || !fixed.contains(u32::try_from(slot).unwrap_or(u32::MAX)))
+                                && let (Some(&d), Some(b), Some(dst)) = (
+                                    reduced.get(slot),
+                                    scaled.get(slot),
+                                    samples.get_mut(n_samples),
+                                )
+                            {
+                                let relaxed = (d + side_f * limits.dual()) / directed;
+                                let drop = (b.upper - b.lower) * alpha.abs();
+                                *dst = (relaxed, drop);
+                                n_samples += 1;
+                            }
+                        }
+                        slot = slot.saturating_add(stride);
+                    }
+                    stride as f64
+                } else {
+                    let keys = row.keys_slice();
+                    let stride = (keys.len() / WINDOW_SAMPLES).max(1);
+                    let tidy = row.pattern() == scattered::Pattern::Tidy;
+                    let mut at = 0;
+                    while let Some(&var) = keys.get(at) {
+                        let slot = var.slot();
+                        if let (Some(&alpha), Some(&side)) = (row_values.get(slot), sides.get(slot))
+                            && (tidy || alpha.abs() >= tolerance::ZERO)
+                            && side != 0
+                        {
+                            let directed = direction * alpha;
+                            let side_f = f64::from(side);
+                            if side_f * directed > 0.0
+                                && limits.admits(alpha)
+                                && (fixed_count == 0
+                                    || !fixed.contains(u32::try_from(slot).unwrap_or(u32::MAX)))
+                                && let (Some(&d), Some(b), Some(dst)) = (
+                                    reduced.get(slot),
+                                    scaled.get(slot),
+                                    samples.get_mut(n_samples),
+                                )
+                            {
+                                let relaxed = (d + side_f * limits.dual()) / directed;
+                                let drop = (b.upper - b.lower) * alpha.abs();
+                                *dst = (relaxed, drop);
+                                n_samples += 1;
+                            }
+                        }
+                        at = at.saturating_add(stride);
+                    }
+                    stride as f64
+                };
+
+                let Some(used) = samples.get_mut(..n_samples) else {
+                    return f64::INFINITY;
+                };
+                if used.len() < 8 {
+                    return f64::INFINITY;
+                }
+                used.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                let target = rem_slope * 4.0;
+                let mut cum = 0.0;
+                for &(relaxed, drop) in used.iter() {
+                    cum += drop * step;
+                    if cum >= target {
+                        return relaxed;
+                    }
+                }
+                f64::INFINITY
             }
 
             // Same bounded scan, fusing dense row tidying with scanning when `row` is untidy dense.
@@ -632,6 +1092,22 @@ mod breakpoint {
                         }
                         return Ok(());
                     }
+                    if direction.abs() == 1.0 {
+                        if direction > 0.0 {
+                            return self.scan_dense_general::<BOUNDED, true>(
+                                (row_values, sides),
+                                (scaled, reduced, fixed),
+                                limits,
+                                filter,
+                            );
+                        }
+                        return self.scan_dense_general::<BOUNDED, false>(
+                            (row_values, sides),
+                            (scaled, reduced, fixed),
+                            limits,
+                            filter,
+                        );
+                    }
                     let n = row_values.len();
                     let (alpha_chunks, alpha_rem) = row_values.as_chunks::<8>();
                     let (side_chunks, side_rem) = sides.get(..n).ok_or(missing)?.as_chunks::<8>();
@@ -668,21 +1144,39 @@ mod breakpoint {
                             filter,
                         )?;
                     }
-                } else if fast_lower && row.pattern() == scattered::Pattern::Tidy {
+                } else if row.pattern() == scattered::Pattern::Tidy && direction.abs() == 1.0 {
                     let sorted = row.tracking() == scattered::Index::Listed;
-                    if direction > 0.0 {
-                        self.scan_sparse_lower::<BOUNDED, true>(
-                            (row.keys_slice(), structurals, sorted),
+                    if fast_lower {
+                        if direction > 0.0 {
+                            self.scan_sparse_lower::<BOUNDED, true>(
+                                (row.keys_slice(), structurals, sorted),
+                                (row_values, sides, scaled, reduced),
+                                (direction, limits),
+                                fixed,
+                                filter,
+                            )?;
+                        } else {
+                            self.scan_sparse_lower::<BOUNDED, false>(
+                                (row.keys_slice(), structurals, sorted),
+                                (row_values, sides, scaled, reduced),
+                                (direction, limits),
+                                fixed,
+                                filter,
+                            )?;
+                        }
+                    } else if direction > 0.0 {
+                        self.scan_sparse_general::<BOUNDED, true>(
+                            row.keys_slice(),
                             (row_values, sides, scaled, reduced),
-                            (direction, limits),
+                            limits,
                             fixed,
                             filter,
                         )?;
                     } else {
-                        self.scan_sparse_lower::<BOUNDED, false>(
-                            (row.keys_slice(), structurals, sorted),
+                        self.scan_sparse_general::<BOUNDED, false>(
+                            row.keys_slice(),
                             (row_values, sides, scaled, reduced),
-                            (direction, limits),
+                            limits,
                             fixed,
                             filter,
                         )?;
@@ -787,6 +1281,69 @@ mod breakpoint {
                 Ok(())
             }
 
+            fn scan_sparse_general<const BOUNDED: bool, const DIR_POS: bool>(
+                &mut self,
+                keys: &[index::Var],
+                (row_values, sides, scaled, reduced): (&[f64], &[i8], &[domain::Scaled], &[f64]),
+                limits: ratio::Limits,
+                (fixed, fixed_count): (&bitmap::Bitmap, u32),
+                filter: &mut Filter,
+            ) -> Result<(), invariant::Error> {
+                let missing = invariant::Error {
+                    at: "breakpoint::collect",
+                };
+                let dual_tol = limits.dual();
+                let pivot_tol = limits.pivot();
+                let has_fixed = fixed_count != 0;
+                let mut eligible = filter.eligible;
+                let mut skipped = filter.skipped;
+                let mut thresh = filter.thresh;
+                for &var in keys {
+                    let slot = var.slot();
+                    let &side = sides.get(slot).ok_or(missing)?;
+                    if side == 0 {
+                        continue;
+                    }
+                    let alpha = *row_values.get(slot).ok_or(missing)?;
+                    let directed = if DIR_POS { alpha } else { -alpha };
+                    let side_f = f64::from(side);
+                    if side_f * directed <= 0.0 {
+                        continue;
+                    }
+                    if has_fixed && fixed.contains(u32::try_from(slot).unwrap_or(u32::MAX)) {
+                        continue;
+                    }
+                    let abs_alpha = alpha.abs();
+                    if abs_alpha < pivot_tol || abs_alpha.is_nan() {
+                        let bounds = *scaled.get(slot).ok_or(missing)?;
+                        filter.hidden += abs_alpha * (bounds.upper - bounds.lower);
+                        continue;
+                    }
+                    eligible += 1;
+                    let &d = reduced.get(slot).ok_or(missing)?;
+                    if BOUNDED && side_f * d > thresh * abs_alpha {
+                        skipped = true;
+                        continue;
+                    }
+                    let bounds = *scaled.get(slot).ok_or(missing)?;
+                    let relaxed = (d + side_f * dual_tol) / directed;
+                    if BOUNDED {
+                        filter.seed(relaxed);
+                        thresh = filter.thresh;
+                    }
+                    self.candidates.push(breakpoint::Candidate {
+                        var,
+                        alpha,
+                        step: (d / directed).max(0.0),
+                        relaxed,
+                        width: bounds.upper - bounds.lower,
+                    });
+                }
+                filter.eligible = eligible;
+                filter.skipped = skipped;
+                Ok(())
+            }
+
             #[inline]
             pub(super) fn push_entry<const BOUNDED: bool>(
                 &mut self,
@@ -881,12 +1438,19 @@ mod breakpoint {
         pub(crate) mode: ScanMode,
     }
 
-    // Whether `candidates` holds every eligible candidate in the row, or only the first breakpoint
-    // group (candidates provably beyond the lowest relaxed breakpoint were skipped).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    // Whether `candidates` holds every eligible candidate in the row, only Group 1, or
+    // candidates within a sampled step window `limit`.
+    #[derive(Clone, Copy, Debug, PartialEq)]
     pub(crate) enum ScanMode {
         Complete,
         FirstGroup,
+        Window(f64),
+    }
+
+    pub(crate) enum NextWithin {
+        Done,
+        ExceedsLimit,
+        Group(usize),
     }
 
     impl Breakpoints {
@@ -910,6 +1474,43 @@ mod breakpoint {
                 Sorting::Scanning => self.pass(start),
                 Sorting::Sorted { from } => self.walk(start, from),
             })
+        }
+
+        // Next group only when `min_relaxed <= limit` so skipped candidates `> limit` cannot enter.
+        pub(crate) fn next_within(&mut self, start: usize, limit: f64) -> NextWithin {
+            if start >= self.candidates.len() {
+                return NextWithin::Done;
+            }
+            if self.sorting == Sorting::Scanning
+                && self.passes >= tolerance::BFRT_PASSES_BEFORE_SORT
+            {
+                self.settle();
+                self.sort(start);
+            }
+            match self.sorting {
+                Sorting::Scanning => {
+                    self.settle();
+                    let remaining = self.candidates.get(start..).unwrap_or_default();
+                    let reach = remaining.iter().fold(f64::INFINITY, |lowest, candidate| {
+                        lowest.min(candidate.relaxed())
+                    });
+                    if reach > limit || reach.is_nan() {
+                        return NextWithin::ExceedsLimit;
+                    }
+                    NextWithin::Group(self.pass(start))
+                }
+                Sorting::Sorted { from } => {
+                    let reach = self
+                        .reach
+                        .get(start - from)
+                        .copied()
+                        .unwrap_or(f64::INFINITY);
+                    if reach > limit || reach.is_nan() {
+                        return NextWithin::ExceedsLimit;
+                    }
+                    NextWithin::Group(self.walk(start, from))
+                }
+            }
         }
 
         #[cfg(test)]
@@ -1936,40 +2537,126 @@ impl Ratio {
         self.hidden = scan.hidden;
         self.tally.tested(row.count(), scan.eligible);
 
-        let choice = if scan.mode == breakpoint::ScanMode::FirstGroup {
-            let group = 0..self.breakpoints.candidates().len();
-            if !group.is_empty()
-                && matches!(
-                    self.breakpoints.cross(group.clone(), params.slope),
-                    breakpoint::Crossing::Turns
-                )
-            {
-                let members = self
-                    .breakpoints
-                    .candidates()
-                    .get(group.clone())
-                    .unwrap_or_default();
-                if members
-                    .iter()
-                    .any(|candidate| candidate.absorbs(scaling, params.slope))
-                {
-                    self.tally.widely();
+        let choice = match scan.mode {
+            breakpoint::ScanMode::FirstGroup => {
+                let group = 0..self.breakpoints.candidates().len();
+                if !group.is_empty() {
+                    match self.breakpoints.cross(group.clone(), params.slope) {
+                        breakpoint::Crossing::Turns => {
+                            let members = self
+                                .breakpoints
+                                .candidates()
+                                .get(group.clone())
+                                .unwrap_or_default();
+                            if members
+                                .iter()
+                                .any(|candidate| candidate.absorbs(scaling, params.slope))
+                            {
+                                self.tally.widely();
+                            }
+                            self.turn(group, None, &excluded)
+                        }
+                        breakpoint::Crossing::Passes { drop } => {
+                            let pass2 = self.breakpoints.collect_windowed(
+                                row,
+                                state,
+                                params.direction,
+                                params.limits,
+                                params.slope - drop,
+                            )?;
+                            self.hidden = pass2.hidden;
+                            match pass2.mode {
+                                breakpoint::ScanMode::Window(limit) => {
+                                    if let Some(found) = self.walk_within(
+                                        limit,
+                                        scaling,
+                                        params.slope,
+                                        params.limits,
+                                        &excluded,
+                                    ) {
+                                        found
+                                    } else {
+                                        self.flips.clear();
+                                        self.hidden = self.breakpoints.collect(
+                                            row,
+                                            state,
+                                            params.direction,
+                                            params.limits,
+                                        )?;
+                                        self.walk(scaling, params.slope, params.limits, excluded)
+                                    }
+                                }
+                                _ => self.walk(scaling, params.slope, params.limits, excluded),
+                            }
+                        }
+                    }
+                } else {
+                    self.hidden =
+                        self.breakpoints
+                            .collect(row, state, params.direction, params.limits)?;
+                    self.walk(scaling, params.slope, params.limits, excluded)
                 }
-                self.turn(group, None, &excluded)
-            } else {
-                self.hidden =
-                    self.breakpoints
-                        .collect(row, state, params.direction, params.limits)?;
-                self.walk(scaling, params.slope, params.limits, excluded)
             }
-        } else {
-            self.walk(scaling, params.slope, params.limits, excluded)
+            _ => self.walk(scaling, params.slope, params.limits, excluded),
         };
         self.gain = match choice {
             Choice::Enter { step, .. } => self.gained(params.slope, step),
             _ => 0.0,
         };
         Ok(choice)
+    }
+
+    fn walk_within(
+        &mut self,
+        limit: f64,
+        scaling: &scale::Scaling,
+        mut slope: f64,
+        limits: Limits,
+        excluded: &impl Fn(index::Var) -> bool,
+    ) -> Option<Choice> {
+        let mut start = 0;
+        let mut passed_groups = 0_u32;
+        let mut strongest: Option<Strongest> = None;
+        loop {
+            let length = match self.breakpoints.next_within(start, limit) {
+                breakpoint::NextWithin::Group(len) => len,
+                breakpoint::NextWithin::ExceedsLimit | breakpoint::NextWithin::Done => return None,
+            };
+            let group = start..start + length;
+            let crossing = self.breakpoints.cross(group.clone(), slope);
+            let members = self
+                .breakpoints
+                .candidates()
+                .get(group.clone())
+                .unwrap_or_default();
+
+            let breakpoint::Crossing::Passes { drop } = crossing else {
+                for _ in 0..passed_groups {
+                    self.tally.passed();
+                }
+                if members
+                    .iter()
+                    .any(|candidate| candidate.absorbs(scaling, slope))
+                {
+                    self.tally.widely();
+                }
+                return Some(self.turn(group, strongest, excluded));
+            };
+
+            let largest = Selection::largest(
+                members
+                    .iter()
+                    .filter(|candidate| !excluded(candidate.var())),
+            );
+            strongest = Strongest::keep(strongest, largest, group, self.flips.len());
+
+            self.flips
+                .extend(members.iter().map(breakpoint::Candidate::var));
+            passed_groups += 1;
+            slope -= drop;
+            start += length;
+            let _ = limits;
+        }
     }
 
     fn walk(

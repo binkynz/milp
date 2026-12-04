@@ -11,7 +11,6 @@ use milp_core::control::{net, work};
 use milp_core::lp::accounting;
 use milp_core::model::{ids, problem};
 use milp_search::settings as engine_settings_mod;
-use milp_simplex::engine::settings as simplex_settings;
 use milp_simplex::{bound as simplex_bound, engine, outcome, solve as simplex_solve};
 
 use crate::engine::settings as map_settings;
@@ -22,7 +21,7 @@ pub(crate) enum DirectLpResult {
     Fallback { spent_work: u64 },
 }
 
-const PURE_LP_CHUNK_PIVOTS: u32 = 64;
+const PURE_LP_CHUNK_PIVOTS: u32 = 4_096;
 
 pub(crate) fn try_solve_pure_lp(
     mdl: &model::Model,
@@ -75,7 +74,7 @@ pub(crate) fn try_solve_pure_lp(
     }
 
     let mut simplex_engine =
-        engine::Engine::new(Arc::new(built_lp), simplex_settings::Settings::default());
+        engine::Engine::new(Arc::new(built_lp), lp::equilibrated_simplex_settings());
     if let Some(obj_id) = ids.objective(listed.objective())
         && simplex_engine.activate(obj_id).is_err()
     {
@@ -83,9 +82,6 @@ pub(crate) fn try_solve_pure_lp(
     }
 
     let Some(active_cols) = build_active_cols(problem, &ids, &simplex_engine) else {
-        return DirectLpResult::Fallback { spent_work: 0 };
-    };
-    let Some(row_metas) = build_row_metas(problem, &ids) else {
         return DirectLpResult::Fallback { spent_work: 0 };
     };
 
@@ -156,7 +152,7 @@ pub(crate) fn try_solve_pure_lp(
                 pivots: simplex_solve::Pivots::new(ask),
             },
             cutoff: None,
-            bound: simplex_solve::Bound::Each,
+            bound: simplex_solve::Bound::Asked,
         }) else {
             return DirectLpResult::Fallback {
                 spent_work: work_units,
@@ -172,26 +168,26 @@ pub(crate) fn try_solve_pure_lp(
                         model::Sense::Maximize => -raw,
                     }
                 };
-                let evaluated = lp::evaluate_optimal_exact(
-                    &view,
-                    &active_cols,
-                    &row_metas,
-                    &costs_min,
-                    offset_min,
-                    sense,
-                );
-                StepResult::Optimal(approx_root, Box::new(evaluated))
+                match build_row_views(problem, &ids) {
+                    Some(row_views) => {
+                        let evaluated = lp::evaluate_optimal_exact(
+                            &view,
+                            &active_cols,
+                            &row_views,
+                            &costs_min,
+                            offset_min,
+                            sense,
+                            lp::NeedDuals::No,
+                        );
+                        StepResult::Optimal(approx_root, Box::new(evaluated))
+                    }
+                    None => StepResult::Fallback,
+                }
             }
             outcome::Outcome::Unsolved(unsolved) if unsolved.cause == outcome::Cause::Budget => {
                 StepResult::Budget
             }
-            outcome::Outcome::Cutoff(_) | outcome::Outcome::Unsolved(_) => {
-                let after = simplex_engine.counters();
-                work_units = lp_work_units(initial_counters, after, weights);
-                return DirectLpResult::Fallback {
-                    spent_work: work_units,
-                };
-            }
+            outcome::Outcome::Cutoff(_) | outcome::Outcome::Unsolved(_) => StepResult::Fallback,
         };
         let after = simplex_engine.counters();
         work_units = lp_work_units(initial_counters, after, weights);
@@ -343,6 +339,11 @@ pub(crate) fn try_solve_pure_lp(
                 }
                 continue;
             }
+            StepResult::Fallback => {
+                return DirectLpResult::Fallback {
+                    spent_work: work_units,
+                };
+            }
         }
     }
 }
@@ -384,6 +385,7 @@ enum StepResult {
     Infeasible,
     Optimal(f64, Box<lp::EvaluatedView>),
     Budget,
+    Fallback,
 }
 
 fn build_active_cols(
@@ -407,17 +409,16 @@ fn build_active_cols(
     Some(out)
 }
 
-fn build_row_metas(
-    problem: &problem::MipProblem,
+fn build_row_views<'a>(
+    problem: &'a problem::MipProblem,
     ids: &ids::EngineIds,
-) -> Option<Vec<lp::RowMeta>> {
+) -> Option<Vec<lp::RowView<'a>>> {
     let mut out = Vec::with_capacity(problem.rows().len());
     for (row_id, listed) in problem.rows().iter() {
         let eng_row = ids.row(row_id)?;
-        let terms = listed.terms().iter().map(|&(c, a)| (c.get(), a)).collect();
-        out.push(lp::RowMeta {
+        out.push(lp::RowView {
             id: eng_row,
-            terms,
+            terms: lp::RowTerms::Core(listed.terms()),
             range: listed.range(),
         });
     }

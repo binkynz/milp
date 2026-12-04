@@ -1642,24 +1642,85 @@ impl<'c, 'i> Vertex<'c, 'i> {
             return Ok(None);
         }
 
-        let x_nums: Vec<BigInt> = (0..layout.n + layout.m)
-            .map(|var| match layout.unknown.get(var).copied().flatten() {
-                Some(slot) => x_nums_basic.get(slot).cloned().unwrap_or_else(BigInt::zero),
-                None => Self::scaled_bound(
-                    Self::nonbasic_value(var, &layout.statuses, &layout.boxes),
-                    &x_den,
-                ),
-            })
-            .collect();
+        if self.costs.iter().all(BigRational::is_integer) {
+            let mut obj_num_i128 = 0_i128;
+            let mut obj_num_big: Option<BigInt> = None;
+            let x_den_i128 = x_den.to_i128();
+            for (var, cost) in self.costs.iter().enumerate() {
+                if cost.is_zero() {
+                    continue;
+                }
+                let c_num = cost.numer();
+                match layout.unknown.get(var).copied().flatten() {
+                    Some(slot) => {
+                        let Some(x_num) = x_nums_basic.get(slot) else {
+                            continue;
+                        };
+                        if x_num.is_zero() {
+                            continue;
+                        }
+                        if obj_num_big.is_none()
+                            && let Some(c_i) = c_num.to_i128()
+                            && let Some(x_i) = x_num.to_i128()
+                            && let Some(prod) = c_i.checked_mul(x_i)
+                            && let Some(next) = obj_num_i128.checked_add(prod)
+                        {
+                            obj_num_i128 = next;
+                        } else {
+                            let acc = obj_num_big.get_or_insert_with(|| BigInt::from(obj_num_i128));
+                            *acc += c_num * x_num;
+                        }
+                    }
+                    None => {
+                        let nb = Self::nonbasic_value(var, &layout.statuses, &layout.boxes);
+                        if nb == 0 {
+                            continue;
+                        }
+                        if obj_num_big.is_none()
+                            && let (Some(c_i), Some(den_i)) = (c_num.to_i128(), x_den_i128)
+                            && let Some(cn) = c_i.checked_mul(i128::from(nb))
+                            && let Some(prod) = cn.checked_mul(den_i)
+                            && let Some(next) = obj_num_i128.checked_add(prod)
+                        {
+                            obj_num_i128 = next;
+                        } else {
+                            let acc = obj_num_big.get_or_insert_with(|| BigInt::from(obj_num_i128));
+                            *acc += c_num * Self::scaled_bound(nb, &x_den);
+                        }
+                    }
+                }
+            }
+            let total_num = obj_num_big.unwrap_or_else(|| BigInt::from(obj_num_i128));
+            return Ok(Some(BigRational::new(total_num, x_den)));
+        }
 
-        Ok(Some(rational::Rational::dot_scaled(
-            self.costs, &x_nums, &x_den,
-        )))
+        let mut objective = BigRational::zero();
+        for (var, cost) in self.costs.iter().enumerate() {
+            if cost.is_zero() {
+                continue;
+            }
+            let x_var = match layout.unknown.get(var).copied().flatten() {
+                Some(slot) => {
+                    let num = x_nums_basic.get(slot).cloned().unwrap_or_else(BigInt::zero);
+                    BigRational::new(num, x_den.clone())
+                }
+                None => BigRational::from_integer(BigInt::from(Self::nonbasic_value(
+                    var,
+                    &layout.statuses,
+                    &layout.boxes,
+                ))),
+            };
+            objective += cost * x_var;
+        }
+        Ok(Some(objective))
     }
 
     fn reduced_signs_scaled(&self, y_nums: &[BigInt], y_den: &BigInt) -> Option<Vec<Ordering>> {
         if !self.costs.iter().all(BigRational::is_integer) {
             return None;
+        }
+        if let Some(signs) = self.reduced_signs_i128(y_nums, y_den) {
+            return Some(signs);
         }
         let mut d_num: Vec<BigInt> = if y_den.is_one() {
             self.costs.iter().map(|c| c.numer().clone()).collect()
@@ -1685,11 +1746,268 @@ impl<'c, 'i> Vertex<'c, 'i> {
         Some(d_num.into_iter().map(|n| n.cmp(&zero)).collect())
     }
 
+    fn reduced_signs_i128(&self, y_nums: &[BigInt], y_den: &BigInt) -> Option<Vec<Ordering>> {
+        let den_i128 = y_den.to_i128()?;
+        let y_i128: Vec<i128> = y_nums.iter().map(BigInt::to_i128).collect::<Option<_>>()?;
+        let mut d_num = Vec::with_capacity(self.costs.len());
+        for cost in self.costs {
+            let c_i128 = cost.numer().to_i128()?;
+            d_num.push(c_i128.checked_mul(den_i128)?);
+        }
+        for (row, &y_i) in self.instance.rows.iter().zip(&y_i128) {
+            if y_i == 0 {
+                continue;
+            }
+            for term in &row.terms {
+                let slot = d_num.get_mut(term.column as usize)?;
+                let prod = y_i.checked_mul(i128::from(term.value))?;
+                *slot = slot.checked_sub(prod)?;
+            }
+        }
+        Some(d_num.into_iter().map(|v| v.cmp(&0_i128)).collect())
+    }
+
     fn solve_pair_fast(&self, layout: &BasisLayout) -> Result<Option<dixon::ScaledPair>, Failure> {
         if layout.m == 0 {
             let empty = (Vec::new(), BigInt::one());
             return Ok(Some((empty.clone(), empty)));
         }
+        for r in 0..layout.m {
+            let var = layout.n + r;
+            if layout.unknown.get(var).copied().flatten().is_some()
+                && self.costs.get(var).is_some_and(|c| !c.is_zero())
+            {
+                return self.solve_pair_fast_full(layout);
+            }
+        }
+
+        let mut struct_slot = vec![None; layout.n];
+        let mut dual_rhs = Vec::new();
+        for (col, slot_out) in struct_slot.iter_mut().enumerate() {
+            if layout.unknown.get(col).copied().flatten().is_some() {
+                let Ok(idx) = u32::try_from(dual_rhs.len()) else {
+                    return Ok(None);
+                };
+                match self.costs.get(col) {
+                    None => {
+                        *slot_out = Some(idx);
+                        dual_rhs.push(BigInt::zero());
+                    }
+                    Some(val) if val.is_integer() => {
+                        *slot_out = Some(idx);
+                        dual_rhs.push(val.numer().clone());
+                    }
+                    Some(_) => return Ok(None),
+                }
+            }
+        }
+
+        let k = dual_rhs.len();
+        let mut piv_rows = Vec::with_capacity(k);
+        let mut primal_rows = Vec::with_capacity(k);
+        let mut primal_rhs = Vec::with_capacity(k);
+        let mut basic_logical_nb: Vec<Option<i128>> = vec![Some(0); layout.m];
+        let mut basic_logical_nb_big: Vec<Option<BigInt>> = Vec::new();
+        let mut scratch: Vec<(u32, i64)> = Vec::new();
+
+        for (row_idx, constraint) in self.instance.rows.iter().enumerate() {
+            scratch.clear();
+            let mut nb_small = 0_i128;
+            let mut nb_big: Option<BigInt> = None;
+
+            for term in &constraint.terms {
+                let col = term.column as usize;
+                let value = term.value;
+                if value == 0 {
+                    continue;
+                }
+                if let Some(s_idx) = struct_slot.get(col).copied().flatten() {
+                    scratch.push((s_idx, value));
+                } else {
+                    let nonbasic = Self::nonbasic_value(col, &layout.statuses, &layout.boxes);
+                    if nonbasic != 0 {
+                        let prod = i128::from(value) * i128::from(nonbasic);
+                        if let Some(big) = nb_big.as_mut() {
+                            *big += prod;
+                        } else if let Some(next) = nb_small.checked_add(prod) {
+                            nb_small = next;
+                        } else {
+                            nb_big = Some(BigInt::from(nb_small) + prod);
+                        }
+                    }
+                }
+            }
+
+            if layout
+                .unknown
+                .get(layout.n + row_idx)
+                .copied()
+                .flatten()
+                .is_some()
+            {
+                if let Some(big) = nb_big {
+                    if basic_logical_nb_big.is_empty() {
+                        basic_logical_nb_big.resize(layout.m, None);
+                    }
+                    if let Some(slot) = basic_logical_nb_big.get_mut(row_idx) {
+                        *slot = Some(big);
+                    }
+                } else if let Some(slot) = basic_logical_nb.get_mut(row_idx) {
+                    *slot = Some(nb_small);
+                }
+                continue;
+            }
+
+            let Some(merged) = Self::merge_row_terms(&mut scratch) else {
+                return Ok(None);
+            };
+            if merged.is_empty() {
+                return Err(Failure::Singular);
+            }
+            let s_nb = Self::nonbasic_value(layout.n + row_idx, &layout.statuses, &layout.boxes);
+            let rhs = match nb_big {
+                Some(big) => BigInt::from(s_nb) - big,
+                None => match i128::from(s_nb).checked_sub(nb_small) {
+                    Some(v) => BigInt::from(v),
+                    None => BigInt::from(s_nb) - BigInt::from(nb_small),
+                },
+            };
+            piv_rows.push(row_idx);
+            primal_rows.push(merged);
+            primal_rhs.push(rhs);
+        }
+
+        if piv_rows.len() != k {
+            return Err(Failure::Singular);
+        }
+
+        let (x_s_nums, x_den, y_p_nums, y_den) = if k == 0 {
+            (Vec::new(), BigInt::one(), Vec::new(), BigInt::one())
+        } else {
+            let Some(((xn, xd), (yn, yd))) =
+                dixon::solve_pair_i64_scaled(k, &primal_rows, &primal_rhs, &dual_rhs)
+            else {
+                return Ok(None);
+            };
+            (xn, xd, yn, yd)
+        };
+
+        let mut y_nums = vec![BigInt::zero(); layout.m];
+        for (&row_idx, y_val) in piv_rows.iter().zip(y_p_nums) {
+            if let Some(slot) = y_nums.get_mut(row_idx) {
+                *slot = y_val;
+            }
+        }
+
+        let mut x_nums_basic = vec![BigInt::zero(); layout.m];
+        for (col, s_opt) in struct_slot.iter().enumerate() {
+            if let Some(s_idx) = *s_opt
+                && let Some(full_slot) = layout.unknown.get(col).copied().flatten()
+                && let (Some(dst), Some(src)) = (
+                    x_nums_basic.get_mut(full_slot),
+                    x_s_nums.get(s_idx as usize),
+                )
+            {
+                *dst = src.clone();
+            }
+        }
+
+        let x_den_i128 = x_den.to_i128();
+        let x_s_i128: Option<Vec<i128>> = if x_s_nums.is_empty() {
+            Some(Vec::new())
+        } else {
+            x_s_nums.iter().map(BigInt::to_i128).collect()
+        };
+
+        for (row_idx, constraint) in self.instance.rows.iter().enumerate() {
+            let Some(full_slot) = layout.unknown.get(layout.n + row_idx).copied().flatten() else {
+                continue;
+            };
+            let nb_big = basic_logical_nb_big.get(row_idx).and_then(|o| o.as_ref());
+            let nb_small = basic_logical_nb
+                .get(row_idx)
+                .copied()
+                .flatten()
+                .unwrap_or(0);
+
+            if nb_big.is_none()
+                && let (Some(den_i), Some(xs_i)) = (x_den_i128, x_s_i128.as_deref())
+                && let Some(init) = nb_small.checked_mul(den_i)
+            {
+                let mut acc = Some(init);
+                for term in &constraint.terms {
+                    let Some(s_idx) = struct_slot.get(term.column as usize).copied().flatten()
+                    else {
+                        continue;
+                    };
+                    let Some(&x_j) = xs_i.get(s_idx as usize) else {
+                        acc = None;
+                        break;
+                    };
+                    let Some(prod) = i128::from(term.value).checked_mul(x_j) else {
+                        acc = None;
+                        break;
+                    };
+                    let Some(next) = acc.and_then(|v| v.checked_add(prod)) else {
+                        acc = None;
+                        break;
+                    };
+                    acc = Some(next);
+                }
+                if let (Some(val), Some(dst)) = (acc, x_nums_basic.get_mut(full_slot)) {
+                    *dst = BigInt::from(val);
+                    continue;
+                }
+            }
+
+            let mut val = match nb_big {
+                Some(b) => b * &x_den,
+                None if nb_small == 0 => BigInt::zero(),
+                None => BigInt::from(nb_small) * &x_den,
+            };
+            for term in &constraint.terms {
+                if term.value == 0 {
+                    continue;
+                }
+                if let Some(s_idx) = struct_slot.get(term.column as usize).copied().flatten()
+                    && let Some(x_j) = x_s_nums.get(s_idx as usize)
+                    && !x_j.is_zero()
+                {
+                    val += x_j * term.value;
+                }
+            }
+            if let Some(dst) = x_nums_basic.get_mut(full_slot) {
+                *dst = val;
+            }
+        }
+
+        Ok(Some(((x_nums_basic, x_den), (y_nums, y_den))))
+    }
+
+    fn merge_row_terms(scratch: &mut [(u32, i64)]) -> Option<Vec<(u32, i64)>> {
+        scratch.sort_unstable_by_key(|&(col, _)| col);
+        let mut merged: Vec<(u32, i64)> = Vec::with_capacity(scratch.len());
+        for &(col, val) in scratch.iter() {
+            if let Some((last_col, last_val)) = merged.last_mut()
+                && *last_col == col
+            {
+                let sum = last_val.checked_add(val)?;
+                if sum == 0 {
+                    merged.pop();
+                } else {
+                    *last_val = sum;
+                }
+            } else {
+                merged.push((col, val));
+            }
+        }
+        Some(merged)
+    }
+
+    fn solve_pair_fast_full(
+        &self,
+        layout: &BasisLayout,
+    ) -> Result<Option<dixon::ScaledPair>, Failure> {
         let mut dual_rhs = Vec::with_capacity(layout.m);
         for &var in &layout.basic {
             match self.costs.get(var) {
@@ -1739,24 +2057,9 @@ impl<'c, 'i> Vertex<'c, 'i> {
                 }
             }
 
-            scratch.sort_unstable_by_key(|&(col, _)| col);
-            let mut merged: Vec<(u32, i64)> = Vec::with_capacity(scratch.len());
-            for &(col, val) in &scratch {
-                if let Some((last_col, last_val)) = merged.last_mut()
-                    && *last_col == col
-                {
-                    let Some(sum) = last_val.checked_add(val) else {
-                        return Ok(None);
-                    };
-                    if sum == 0 {
-                        merged.pop();
-                    } else {
-                        *last_val = sum;
-                    }
-                } else {
-                    merged.push((col, val));
-                }
-            }
+            let Some(merged) = Self::merge_row_terms(&mut scratch) else {
+                return Ok(None);
+            };
             if merged.is_empty() {
                 return Err(Failure::Singular);
             }
@@ -1892,9 +2195,18 @@ impl<'c, 'i> Vertex<'c, 'i> {
         d_signs: &[Ordering],
         y_signs: &[Ordering],
     ) -> (bool, bool) {
+        let den_i128 = den.to_i128();
         let feasible = layout.boxes.iter().enumerate().all(|(var, &(lo, hi))| {
             match layout.unknown.get(var).copied().flatten() {
                 Some(slot) => x_nums.get(slot).is_some_and(|v| {
+                    if let (Some(vi), Some(di)) = (v.to_i128(), den_i128)
+                        && let (Some(s_lo), Some(s_hi)) = (
+                            i128::from(lo).checked_mul(di),
+                            i128::from(hi).checked_mul(di),
+                        )
+                    {
+                        return vi >= s_lo && vi <= s_hi;
+                    }
                     *v >= Self::scaled_bound(lo, den) && *v <= Self::scaled_bound(hi, den)
                 }),
                 None => {
@@ -1926,6 +2238,7 @@ impl<'c, 'i> Vertex<'c, 'i> {
         y_signs: &[Ordering],
         in_force: &Boxes,
     ) -> (bool, bool) {
+        let den_i128 = den.to_i128();
         let feasible = layout.boxes.iter().enumerate().all(|(var, &(lo, hi))| {
             let (free_lo, free_hi) = in_force.sides(var);
             let (written_lo, written_hi) = in_force.written(var);
@@ -1933,6 +2246,14 @@ impl<'c, 'i> Vertex<'c, 'i> {
             let upper = (!free_hi).then_some(hi).or(written_hi);
             match layout.unknown.get(var).copied().flatten() {
                 Some(slot) => x_nums.get(slot).is_some_and(|v| {
+                    if let (Some(vi), Some(di)) = (v.to_i128(), den_i128)
+                        && let (Some(s_lo), Some(s_hi)) = (
+                            lower.map_or(Some(None), |l| i128::from(l).checked_mul(di).map(Some)),
+                            upper.map_or(Some(None), |u| i128::from(u).checked_mul(di).map(Some)),
+                        )
+                    {
+                        return s_lo.is_none_or(|b| vi >= b) && s_hi.is_none_or(|b| vi <= b);
+                    }
                     lower.is_none_or(|l| *v >= Self::scaled_bound(l, den))
                         && upper.is_none_or(|u| *v <= Self::scaled_bound(u, den))
                 }),

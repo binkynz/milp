@@ -525,11 +525,24 @@ fn verify_common_den_i64(
             let Some(num) = nums.get(col as usize) else {
                 return false;
             };
-            if !num.is_zero() {
-                lhs += num * coeff;
+            if num.is_zero() {
+                continue;
+            }
+            match coeff {
+                0 => {}
+                1 => lhs += num,
+                -1 => lhs -= num,
+                val => lhs += num * val,
             }
         }
-        if lhs != target * common_den {
+        let matches = if target.is_zero() {
+            lhs.is_zero()
+        } else if target.is_one() {
+            lhs == *common_den
+        } else {
+            lhs == target * common_den
+        };
+        if !matches {
             return false;
         }
     }

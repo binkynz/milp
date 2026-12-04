@@ -128,6 +128,9 @@ impl Recompute {
         let rows = scaling.rows() as usize;
         let by_col = scaling.by_column();
         let row_values = self.rows.values_mut();
+        if row_values.len() < rows {
+            return Err(missing);
+        }
         for col in 0..structurals {
             if *sides.get(col).ok_or(missing)? == 0 {
                 continue;
@@ -218,6 +221,9 @@ impl Recompute {
         let rows = scaling.rows() as usize;
         let by_col = scaling.by_column();
         let row_values = self.rows.values_mut();
+        if row_values.len() < rows {
+            return Err(missing);
+        }
         let mut largest: f64 = 0.0;
         for col in 0..structurals {
             let value = *values.get(col).ok_or(missing)?;

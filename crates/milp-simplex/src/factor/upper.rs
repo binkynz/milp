@@ -20,16 +20,19 @@ mod sweep {
 
     impl super::Upper {
         pub(super) fn ftran_sweep_sparse(
-            &self,
+            &mut self,
             y: &mut scattered::Scattered<index::Row>,
             x: &mut scattered::Scattered<index::Position>,
         ) -> Result<u64, invariant::Error> {
+            self.pack_columns_if_needed()?;
             let missing = invariant::Error { at: "upper::ftran" };
             let mut touched: u64 = 0;
             let y_values = y.values_mut();
             let (x_values, x_index) = x.listed_parts_mut();
             for pivot in self.order.pivots().rev() {
-                let y_slot = y_values.get_mut(pivot.row.slot()).ok_or(missing)?;
+                let Some(y_slot) = y_values.get_mut(pivot.row.slot()) else {
+                    return Err(missing);
+                };
                 let value = *y_slot;
                 if value.to_bits() == 0 {
                     touched += 1;
@@ -46,20 +49,25 @@ mod sweep {
                     x_index.push(pivot.position);
                 }
                 let neg_solved = -solved;
-                let (rows, values) = self.entries.column(pivot.position).ok_or(missing)?;
+                let Some((rows, values)) = self.entries.column(pivot.position) else {
+                    return Err(missing);
+                };
                 touched += 1 + rows.len() as u64;
                 for (&above, &entry) in rows.iter().zip(values) {
-                    *y_values.get_mut(above.slot()).ok_or(missing)? += entry * neg_solved;
+                    if let Some(dst) = y_values.get_mut(above.slot()) {
+                        *dst += entry * neg_solved;
+                    }
                 }
             }
             Ok(touched)
         }
 
         pub(super) fn btran_sweep_sparse(
-            &self,
+            &mut self,
             w: &mut scattered::Scattered<index::Position>,
             z: &mut scattered::Scattered<index::Row>,
         ) -> Result<u64, invariant::Error> {
+            self.pack_rows_if_needed()?;
             let missing = invariant::Error { at: "upper::btran" };
             let mut touched: u64 = 0;
             let w_values = w.values_mut();
@@ -85,7 +93,9 @@ mod sweep {
                 let (positions, values) = self.entries.row(pivot.row).ok_or(missing)?;
                 touched += 1 + positions.len() as u64;
                 for (&after, &entry) in positions.iter().zip(values) {
-                    *w_values.get_mut(after.slot()).ok_or(missing)? += entry * neg_solved;
+                    if let Some(dst) = w_values.get_mut(after.slot()) {
+                        *dst += entry * neg_solved;
+                    }
                 }
             }
             Ok(touched)
@@ -159,19 +169,32 @@ mod table {
                 .compact_ordered(order, (index::Row::from_slot(0), 0.0), 2)
         }
 
+        pub(super) fn pack_rows(
+            &mut self,
+            order: impl Iterator<Item = index::Row>,
+        ) -> Result<(), invariant::Error> {
+            self.rows
+                .compact_ordered(order, (index::Position::from_slot(0), 0.0), 2)
+        }
+
         pub(super) fn push(
             &mut self,
             row: index::Row,
             position: index::Position,
             value: f64,
         ) -> Result<(), invariant::Error> {
-            self.rows.push(row, position, value)?;
-            self.columns.push(position, row, value)?;
+            let missing = invariant::Error {
+                at: "entries::push",
+            };
+            let row_slot = self.rows.length(row).ok_or(missing)?;
+            let col_slot = self.columns.length(position).ok_or(missing)?;
+            self.rows.push_twin(row, position, value, col_slot)?;
+            self.columns.push_twin(position, row, value, row_slot)?;
             self.nonzeros += 1;
             Ok(())
         }
 
-        // Each removal returns the entries its searches of the other lines read.
+        // Twin-indexed O(1) removal per entry.
         pub(super) fn remove_column(
             &mut self,
             position: index::Position,
@@ -180,20 +203,17 @@ mod table {
                 at: "entries::remove_column",
             };
 
-            let mut searched = 0_u64;
-            for &row in self.columns.keys(position).ok_or(missing)? {
-                let (_, _, slot) = self
-                    .rows
-                    .remove(row, |&entry| entry == position)?
-                    .ok_or(missing)?;
-                searched = searched.saturating_add(u64::from(slot)).saturating_add(1);
+            let len = self.columns.length(position).ok_or(missing)? as usize;
+            for slot in 0..len {
+                let (row, twin_in_row) = self.columns.key_twin_at(position, slot).ok_or(missing)?;
+                if let Some((moved_pos, moved_twin)) = self.rows.swap_remove_at(row, twin_in_row)? {
+                    self.columns
+                        .set_twin_at(moved_pos, moved_twin, twin_in_row)?;
+                }
             }
-            self.nonzeros = self
-                .nonzeros
-                .checked_sub(self.columns.length(position).ok_or(missing)? as usize)
-                .ok_or(missing)?;
+            self.nonzeros = self.nonzeros.checked_sub(len).ok_or(missing)?;
             self.columns.clear(position)?;
-            Ok(searched)
+            Ok(u64::try_from(len).unwrap_or(u64::MAX))
         }
 
         pub(super) fn remove_row(&mut self, row: index::Row) -> Result<u64, invariant::Error> {
@@ -201,20 +221,18 @@ mod table {
                 at: "entries::remove_row",
             };
 
-            let mut searched = 0_u64;
-            for &after in self.rows.keys(row).ok_or(missing)? {
-                let (_, _, slot) = self
-                    .columns
-                    .remove(after, |&entry| entry == row)?
-                    .ok_or(missing)?;
-                searched = searched.saturating_add(u64::from(slot)).saturating_add(1);
+            let len = self.rows.length(row).ok_or(missing)? as usize;
+            for slot in 0..len {
+                let (position, twin_in_col) = self.rows.key_twin_at(row, slot).ok_or(missing)?;
+                if let Some((moved_row, moved_twin)) =
+                    self.columns.swap_remove_at(position, twin_in_col)?
+                {
+                    self.rows.set_twin_at(moved_row, moved_twin, twin_in_col)?;
+                }
             }
-            self.nonzeros = self
-                .nonzeros
-                .checked_sub(self.rows.length(row).ok_or(missing)? as usize)
-                .ok_or(missing)?;
+            self.nonzeros = self.nonzeros.checked_sub(len).ok_or(missing)?;
             self.rows.clear(row)?;
-            Ok(searched)
+            Ok(u64::try_from(len).unwrap_or(u64::MAX))
         }
     }
 
@@ -289,11 +307,6 @@ mod table {
 
         pub(super) fn row(&self, position: index::Position) -> Option<index::Row> {
             self.by_position.get(position).map(|&(row, _)| row)
-        }
-
-        #[inline]
-        pub(super) fn rank(&self, position: index::Position) -> Option<u32> {
-            self.by_position.get(position).map(|&(_, rank)| rank)
         }
 
         #[inline]
@@ -491,6 +504,7 @@ pub(crate) struct Upper {
     pending: Vec<Reverse<u32>>,
     reach: reach::Reach,
     columns_packed: bool,
+    rows_packed: bool,
 }
 
 // What a Forrest-Tomlin replacement produced: the new diagonal, the spike's ‖·‖∞, and the
@@ -512,6 +526,7 @@ impl Upper {
             pending: Vec::new(),
             reach: reach::Reach::new(),
             columns_packed: false,
+            rows_packed: false,
         }
     }
 
@@ -521,6 +536,25 @@ impl Upper {
         self.order.reset(size);
         self.reach.reset(size);
         self.columns_packed = false;
+        self.rows_packed = false;
+    }
+
+    fn pack_columns_if_needed(&mut self) -> Result<(), invariant::Error> {
+        if !self.columns_packed && self.entries.nonzeros() >= 256 {
+            self.entries
+                .pack_columns(self.order.pivots().rev().map(|pivot| pivot.position))?;
+            self.columns_packed = true;
+        }
+        Ok(())
+    }
+
+    fn pack_rows_if_needed(&mut self) -> Result<(), invariant::Error> {
+        if !self.rows_packed && self.entries.nonzeros() >= 256 {
+            self.entries
+                .pack_rows(self.order.pivots().map(|pivot| pivot.row))?;
+            self.rows_packed = true;
+        }
+        Ok(())
     }
 
     // The search starts afresh, as after `reset`.
@@ -584,11 +618,7 @@ impl Upper {
 
         match route {
             route::Route::Sweep(scattered::Mode::Dense) => {
-                if !self.columns_packed && self.entries.nonzeros() >= 256 {
-                    self.entries
-                        .pack_columns(self.order.pivots().rev().map(|pivot| pivot.position))?;
-                    self.columns_packed = true;
-                }
+                self.pack_columns_if_needed()?;
                 let x_values = x.begin_dense_only_tidy();
                 y.set_lost();
                 let y_values = y.values_mut();
@@ -614,7 +644,9 @@ impl Upper {
                     let (rows, values) = self.entries.column(pivot.position).ok_or(missing)?;
                     touched += 1 + rows.len() as u64;
                     for (&above, &entry) in rows.iter().zip(values) {
-                        *y_values.get_mut(above.slot()).ok_or(missing)? += entry * neg_solved;
+                        if let Some(dst) = y_values.get_mut(above.slot()) {
+                            *dst += entry * neg_solved;
+                        }
                     }
                 }
                 x.finish_dense_only_tidy(dense_count);
@@ -639,8 +671,12 @@ impl Upper {
                 let y_values = y.values_mut();
                 let (x_values, x_index) = x.listed_parts_mut();
                 while let Some(rank) = queue.pop_backward() {
-                    let pivot = self.order.at(rank).ok_or(missing)?;
-                    let y_slot = y_values.get_mut(pivot.row.slot()).ok_or(missing)?;
+                    let Some(pivot) = self.order.at(rank) else {
+                        return Err(missing);
+                    };
+                    let Some(y_slot) = y_values.get_mut(pivot.row.slot()) else {
+                        return Err(missing);
+                    };
                     let value = *y_slot;
                     if value.to_bits() != 0 {
                         *y_slot = 0.0;
@@ -655,13 +691,18 @@ impl Upper {
                         x_index.push(pivot.position);
                     }
                     let neg_solved = -solved;
-                    let (rows, values) = self.entries.column(pivot.position).ok_or(missing)?;
+                    let Some((rows, values)) = self.entries.column(pivot.position) else {
+                        return Err(missing);
+                    };
                     touched += 1 + rows.len() as u64;
                     for (&above, &entry) in rows.iter().zip(values) {
                         let above_slot = above.slot();
-                        *y_values.get_mut(above_slot).ok_or(missing)? += entry * neg_solved;
-                        let above_rank = *order_ranks.get(above_slot).ok_or(missing)?;
-                        queue.insert_backward(above_rank)?;
+                        if let Some(dst) = y_values.get_mut(above_slot) {
+                            *dst += entry * neg_solved;
+                            if let Some(&above_rank) = order_ranks.get(above_slot) {
+                                queue.insert_backward(above_rank)?;
+                            }
+                        }
                     }
                 }
                 return Ok(touched + queue.close());
@@ -680,14 +721,17 @@ impl Upper {
         }
         let mut visited: u64 = 0;
         while let Some(pos_slot) = self.reach.pop_bfs_slot() {
-            let rows = self
+            let Some(rows) = self
                 .entries
                 .column_keys(index::Position::from_slot(pos_slot))
-                .ok_or(missing)?;
+            else {
+                return Err(missing);
+            };
             visited = visited.saturating_add(1 + rows.len() as u64);
             for &above in rows {
-                if self.reach.mark_row(above)? {
-                    let &(next_pos, rank) = by_row.get(above.slot()).ok_or(missing)?;
+                if self.reach.mark_row(above)?
+                    && let Some(&(next_pos, rank)) = by_row.get(above.slot())
+                {
                     self.reach.push_bfs_slot(next_pos.slot());
                     self.reach.record_place(rank);
                 }
@@ -699,8 +743,12 @@ impl Upper {
         let y_values = y.values_mut();
         let (x_values, x_index) = x.listed_parts_mut();
         for rank in self.reach.places() {
-            let pivot = self.order.at(rank).ok_or(missing)?;
-            let y_slot = y_values.get_mut(pivot.row.slot()).ok_or(missing)?;
+            let Some(pivot) = self.order.at(rank) else {
+                return Err(missing);
+            };
+            let Some(y_slot) = y_values.get_mut(pivot.row.slot()) else {
+                return Err(missing);
+            };
             let value = *y_slot;
             if value.to_bits() != 0 {
                 *y_slot = 0.0;
@@ -715,10 +763,14 @@ impl Upper {
                 x_index.push(pivot.position);
             }
             let neg_solved = -solved;
-            let (rows, values) = self.entries.column(pivot.position).ok_or(missing)?;
+            let Some((rows, values)) = self.entries.column(pivot.position) else {
+                return Err(missing);
+            };
             touched += 1 + rows.len() as u64;
             for (&above, &entry) in rows.iter().zip(values) {
-                *y_values.get_mut(above.slot()).ok_or(missing)? += entry * neg_solved;
+                if let Some(dst) = y_values.get_mut(above.slot()) {
+                    *dst += entry * neg_solved;
+                }
             }
         }
         Ok(touched)
@@ -737,6 +789,7 @@ impl Upper {
 
         match route {
             route::Route::Sweep(scattered::Mode::Dense) => {
+                self.pack_rows_if_needed()?;
                 z.set_lost();
                 w.set_lost();
                 let w_values = w.values_mut();
@@ -759,7 +812,9 @@ impl Upper {
                     let (positions, values) = self.entries.row(pivot.row).ok_or(missing)?;
                     touched += 1 + positions.len() as u64;
                     for (&after, &entry) in positions.iter().zip(values) {
-                        *w_values.get_mut(after.slot()).ok_or(missing)? += entry * neg_solved;
+                        if let Some(dst) = w_values.get_mut(after.slot()) {
+                            *dst += entry * neg_solved;
+                        }
                     }
                 }
                 if self.order.active() == w.values().len() {
@@ -783,8 +838,12 @@ impl Upper {
                 let w_values = w.values_mut();
                 let (z_values, z_member, z_index) = z.sparse_parts_mut();
                 while let Some(rank) = queue.pop_forward() {
-                    let pivot = self.order.at(rank).ok_or(missing)?;
-                    let w_slot = w_values.get_mut(pivot.position.slot()).ok_or(missing)?;
+                    let Some(pivot) = self.order.at(rank) else {
+                        return Err(missing);
+                    };
+                    let Some(w_slot) = w_values.get_mut(pivot.position.slot()) else {
+                        return Err(missing);
+                    };
                     let value = *w_slot;
                     if value.to_bits() != 0 {
                         *w_slot = 0.0;
@@ -795,17 +854,22 @@ impl Upper {
                     }
                     let solved = value / pivot.diagonal;
                     let row_slot = pivot.row.slot();
+                    *z_values.get_mut(row_slot).ok_or(missing)? = solved;
                     z_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX));
                     z_index.push(pivot.row);
-                    *z_values.get_mut(row_slot).ok_or(missing)? = solved;
                     let neg_solved = -solved;
-                    let (positions, values) = self.entries.row(pivot.row).ok_or(missing)?;
+                    let Some((positions, values)) = self.entries.row(pivot.row) else {
+                        return Err(missing);
+                    };
                     touched += 1 + positions.len() as u64;
                     for (&after, &entry) in positions.iter().zip(values) {
                         let after_slot = after.slot();
-                        *w_values.get_mut(after_slot).ok_or(missing)? += entry * neg_solved;
-                        let &(_, after_rank) = by_pos.get(after_slot).ok_or(missing)?;
-                        queue.insert_forward(after_rank)?;
+                        if let Some(dst) = w_values.get_mut(after_slot) {
+                            *dst += entry * neg_solved;
+                            if let Some(&(_, after_rank)) = by_pos.get(after_slot) {
+                                queue.insert_forward(after_rank)?;
+                            }
+                        }
                     }
                 }
                 return Ok(touched + queue.close());
@@ -894,17 +958,31 @@ impl Upper {
         work.clear();
         let mut pending = BinaryHeap::from(std::mem::take(&mut self.pending));
         pending.clear();
+        let by_pos = self.pivots.by_position_slice();
+        let (w_values, w_member, w_index) = work.sparse_parts_mut();
         let (positions, values) = self.entries.row(leaving).ok_or(missing)?;
         for (&after, &value) in positions.iter().zip(values) {
             entries = entries.saturating_add(1);
-            if work.add_marked(after, value)? {
-                pending.push(Reverse(self.pivots.rank(after).ok_or(missing)?));
+            let slot = after.slot();
+            if let Some(dst) = w_values.get_mut(slot) {
+                if w_member.insert(u32::try_from(slot).unwrap_or(u32::MAX)) {
+                    w_index.push(after);
+                    let rank = by_pos.get(slot).ok_or(missing)?.1;
+                    pending.push(Reverse(rank));
+                }
+                *dst += value;
+            } else {
+                return Err(missing);
             }
         }
 
         while let Some(Reverse(next)) = pending.pop() {
             let pivot = self.order.at(next).ok_or(missing)?;
-            let value = work.take(pivot.position)?;
+            let w_slot = w_values.get_mut(pivot.position.slot()).ok_or(missing)?;
+            let value = *w_slot;
+            if value.to_bits() != 0 {
+                *w_slot = 0.0;
+            }
             if value.abs() < tolerance::ZERO {
                 continue;
             }
@@ -913,15 +991,25 @@ impl Upper {
             etas.push(pivot.row, multiplier);
             let (positions, values) = self.entries.row(pivot.row).ok_or(missing)?;
             entries = entries.saturating_add(positions.len() as u64);
+            let neg_mult = -multiplier;
             for (&after, &entry) in positions.iter().zip(values) {
                 if after == position {
-                    diagonal -= multiplier * entry;
-                } else if work.add_marked(after, -multiplier * entry)? {
-                    let rank = self.pivots.rank(after).ok_or(missing)?;
-                    if rank <= next {
+                    diagonal += neg_mult * entry;
+                } else {
+                    let slot = after.slot();
+                    if let Some(dst) = w_values.get_mut(slot) {
+                        if w_member.insert(u32::try_from(slot).unwrap_or(u32::MAX)) {
+                            w_index.push(after);
+                            let rank = by_pos.get(slot).ok_or(missing)?.1;
+                            if rank <= next {
+                                return Err(missing);
+                            }
+                            pending.push(Reverse(rank));
+                        }
+                        *dst += neg_mult * entry;
+                    } else {
                         return Err(missing);
                     }
-                    pending.push(Reverse(rank));
                 }
             }
         }
@@ -951,6 +1039,7 @@ impl Clone for Upper {
             pending: self.pending.clone(),
             reach: self.reach.clone(),
             columns_packed: self.columns_packed,
+            rows_packed: self.rows_packed,
         }
     }
 
@@ -961,5 +1050,6 @@ impl Clone for Upper {
         self.pending.clone_from(&source.pending);
         self.reach.clone_from(&source.reach);
         self.columns_packed = source.columns_packed;
+        self.rows_packed = source.rows_packed;
     }
 }

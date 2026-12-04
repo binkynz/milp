@@ -119,7 +119,7 @@ mod tidy {
         // Sorts an `Index::Listed` vector whose keys are already unique and above tolerance (with all
         // other slots zero), switching to a linear chunk scan when dense enough to beat `O(k log k)`.
         pub(crate) fn sort_listed(&mut self) {
-            if self.index.len().saturating_mul(8) >= self.value.len() {
+            if self.index.len().saturating_mul(4) >= self.value.len() {
                 self.rebuild_listed_from_tidy_dense();
                 return;
             }
@@ -187,6 +187,9 @@ mod tidy {
             }
             let zero_bits = tolerance::ZERO.to_bits();
             self.index.clear();
+            if self.value.len() <= 32_768 {
+                self.index.reserve(self.value.len() / 2);
+            }
             let mut base = 0_u32;
             let (chunks, rem) = self.value.as_chunks_mut::<8>();
             for sub in chunks {
@@ -300,10 +303,10 @@ mod tidy {
             self.pattern = super::Pattern::Tidy;
         }
 
-        // Whether a dense vector samples dense (>= 3/4 above tolerance).
+        // Whether a large dense vector samples at least `min_hits` out of 512 above tolerance.
         #[inline]
-        pub(crate) fn samples_dense(&self, zero_bits: u64) -> bool {
-            super::Scattered::<I>::sample_dense(&self.value, zero_bits)
+        pub(crate) fn samples_at_least(&self, zero_bits: u64, min_hits: usize) -> bool {
+            super::Scattered::<I>::sample_dense_min(&self.value, zero_bits, min_hits)
         }
 
         // Prepares an untidy dense vector for a dense-only fused tidy-and-scan pass.
@@ -335,6 +338,19 @@ mod tidy {
                 index.clear();
                 return false;
             }
+            if kept == 0xFF {
+                index.extend_from_slice(&[
+                    I::from_slot(base),
+                    I::from_slot(base.saturating_add(1)),
+                    I::from_slot(base.saturating_add(2)),
+                    I::from_slot(base.saturating_add(3)),
+                    I::from_slot(base.saturating_add(4)),
+                    I::from_slot(base.saturating_add(5)),
+                    I::from_slot(base.saturating_add(6)),
+                    I::from_slot(base.saturating_add(7)),
+                ]);
+                return true;
+            }
             while kept != 0 {
                 index.push(I::from_slot(base.saturating_add(kept.trailing_zeros())));
                 kept &= kept - 1;
@@ -346,6 +362,10 @@ mod tidy {
         // building and discarding a large sparse index.
         #[inline]
         fn sample_dense(values: &[f64], zero_bits: u64) -> bool {
+            Self::sample_dense_min(values, zero_bits, 384)
+        }
+
+        fn sample_dense_min(values: &[f64], zero_bits: u64, min_hits: usize) -> bool {
             if values.len() < 4096 {
                 return false;
             }
@@ -356,7 +376,7 @@ mod tidy {
                 hits += usize::from((v.to_bits() & 0x7fff_ffff_ffff_ffff) >= zero_bits);
                 at = at.saturating_add(step);
             }
-            hits >= 384
+            hits >= min_hits
         }
 
         #[inline]
@@ -629,7 +649,14 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
         (&mut self.value, &mut self.index)
     }
 
+    pub(crate) fn finish_listed_tidy(&mut self) {
+        debug_assert!(self.index.windows(2).all(|w| w.first() < w.get(1)));
+        self.tracking = Index::Listed;
+        self.pattern = Pattern::Tidy;
+    }
+
     // Adds `delta` to `key` in sparse mode and returns whether `key` was newly marked.
+    #[cfg(test)]
     pub(crate) fn add_marked(&mut self, key: I, delta: f64) -> Result<bool, invariant::Error> {
         self.restore_member();
         let missing = invariant::Error {
@@ -671,6 +698,7 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn take(&mut self, key: I) -> Result<f64, invariant::Error> {
         let slot = self.value.get_mut(key.slot()).ok_or(invariant::Error {
             at: "scattered::take",

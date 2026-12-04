@@ -155,7 +155,11 @@ impl Workspace {
                 PriceFinish::DeferDenseTidy => {}
             }
         } else {
-            self.price_columns(scaling, state.partition())?;
+            let output = match finish {
+                PriceFinish::TidyExact => ColumnOutput::Ordered,
+                PriceFinish::TidyDense | PriceFinish::DeferDenseTidy => ColumnOutput::Listed,
+            };
+            self.price_columns(scaling, state.partition(), output)?;
         }
         Ok(())
     }
@@ -260,6 +264,9 @@ impl Workspace {
         if dense {
             self.row.set_lost();
             let row_values = self.row.values_mut();
+            if row_values.len() < total_vars {
+                return Err(missing);
+            }
             for (row, rho) in self.rho.entries() {
                 if state.nonbasic().keeps(row) {
                     #[cfg(debug_assertions)]
@@ -271,23 +278,31 @@ impl Workspace {
                     let (vars, values) = state.nonbasic().row_slices(row).ok_or(missing)?;
                     priced += vars.len() as u64;
                     for (&var, &value) in vars.iter().zip(values) {
-                        *row_values.get_mut(var.slot()).ok_or(missing)? += rho * value;
+                        if let Some(target) = row_values.get_mut(var.slot()) {
+                            *target += rho * value;
+                        }
                     }
                 } else {
                     let line = u32::try_from(row.slot()).map_err(|_| missing)?;
                     let (vars, values) = scaling.by_row().line_slices(line).ok_or(missing)?;
                     priced += vars.len() as u64;
                     for (&var, &value) in vars.iter().zip(values) {
-                        *row_values.get_mut(var.slot()).ok_or(missing)? += rho * value;
+                        if let Some(target) = row_values.get_mut(var.slot()) {
+                            *target += rho * value;
+                        }
                     }
                 }
 
                 priced += 1;
                 let logical = scaling.logical_of(row).ok_or(missing)?;
-                *row_values.get_mut(logical.slot()).ok_or(missing)? -= rho;
+                if let Some(target) = row_values.get_mut(logical.slot()) {
+                    *target -= rho;
+                }
             }
             for &basic in partition.basic_slice() {
-                *row_values.get_mut(basic.slot()).ok_or(missing)? = 0.0;
+                if let Some(target) = row_values.get_mut(basic.slot()) {
+                    *target = 0.0;
+                }
             }
         } else {
             let sides = partition.side_slice();
@@ -335,10 +350,65 @@ impl Workspace {
         &mut self,
         scaling: &scale::Scaling,
         partition: &partition::Partition,
+        output: ColumnOutput,
     ) -> Result<(), invariant::Error> {
         let missing = invariant::Error {
             at: "workspace::price_columns",
         };
+        let structurals = scaling.structurals() as usize;
+        let total_vars = structurals.saturating_add(scaling.rows() as usize);
+        let rho_values = self.rho.values();
+        let sides = partition.side_slice();
+        let by_col = scaling.by_column();
+        if sides.len() < total_vars {
+            return Err(missing);
+        }
+
+        if matches!(output, ColumnOutput::Listed) {
+            let mut priced = 0_u64;
+            let (row_values, row_index) = self.row.listed_parts_mut();
+            if row_values.len() < total_vars {
+                return Err(missing);
+            }
+            for (column, &side) in (0..scaling.structurals()).zip(sides.iter().take(structurals)) {
+                priced += 1;
+                if side == 0 {
+                    continue;
+                }
+                let (rows, values) = by_col.line_slices(column).ok_or(missing)?;
+                priced += rows.len() as u64;
+                let mut sum = 0.0;
+                let mut hit = false;
+                for (&row, &value) in rows.iter().zip(values) {
+                    if let Some(&rho) = rho_values.get(row.slot())
+                        && rho != 0.0
+                    {
+                        sum += rho * value;
+                        hit = true;
+                    }
+                }
+                if hit && (sum.abs() >= tolerance::ZERO || sum.is_nan()) {
+                    *row_values.get_mut(column as usize).ok_or(missing)? = sum;
+                    row_index.push(index::Var::from_slot(column));
+                }
+            }
+
+            for (row, rho) in self.rho.entries() {
+                priced += 1;
+                let logical = scaling.logical_of(row).ok_or(missing)?;
+                let slot = logical.slot();
+                if sides.get(slot).copied().unwrap_or(0) != 0 {
+                    let val = -rho;
+                    if val.abs() >= tolerance::ZERO || val.is_nan() {
+                        *row_values.get_mut(slot).ok_or(missing)? = val;
+                        row_index.push(logical);
+                    }
+                }
+            }
+            self.row.finish_listed_tidy();
+            self.priced += priced;
+            return Ok(());
+        }
 
         for column in 0..scaling.structurals() {
             let var = index::Var::from_slot(column);
@@ -348,9 +418,9 @@ impl Workspace {
             }
 
             let mut sum = None;
-            for (row, value) in scaling.by_column().line(column).ok_or(missing)? {
+            for (row, value) in by_col.line(column).ok_or(missing)? {
                 self.priced += 1;
-                let rho = self.rho.value(row).ok_or(missing)?;
+                let rho = *rho_values.get(row.slot()).ok_or(missing)?;
                 if rho != 0.0 {
                     sum = Some(sum.unwrap_or(0.0) + rho * value);
                 }
@@ -369,6 +439,12 @@ impl Workspace {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+enum ColumnOutput {
+    Listed,
+    Ordered,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

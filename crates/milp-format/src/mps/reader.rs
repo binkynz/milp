@@ -1,10 +1,109 @@
 //! Free- and fixed-format MPS line parser.
 
-mod fixed {
-    use std::collections::BTreeMap;
+mod names {
+    pub(super) struct NameMap<'a> {
+        slots: Vec<u32>,
+        entries: Vec<(&'a str, usize)>,
+    }
 
+    impl<'a> NameMap<'a> {
+        pub(super) fn new() -> NameMap<'a> {
+            NameMap {
+                slots: Vec::new(),
+                entries: Vec::new(),
+            }
+        }
+
+        #[inline]
+        fn hash(name: &str) -> usize {
+            let mut h = 0xcbf2_9ce4_8422_2325_u64;
+            for &b in name.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            (h ^ (h >> 32)) as usize
+        }
+
+        #[inline]
+        pub(super) fn get(&self, name: &str) -> Option<&usize> {
+            if self.slots.is_empty() {
+                return None;
+            }
+            let mask = self.slots.len() - 1;
+            let mut pos = Self::hash(name) & mask;
+            loop {
+                let slot = *self.slots.get(pos)?;
+                if slot == 0 {
+                    return None;
+                }
+                let idx = (slot - 1) as usize;
+                let (key, value) = self.entries.get(idx)?;
+                if *key == name {
+                    return Some(value);
+                }
+                pos = (pos + 1) & mask;
+            }
+        }
+
+        #[inline]
+        pub(super) fn contains_key(&self, name: &str) -> bool {
+            self.get(name).is_some()
+        }
+
+        pub(super) fn insert(&mut self, name: &'a str, value: usize) {
+            if self.slots.is_empty() || (self.entries.len() + 1) * 2 > self.slots.len() {
+                let next_cap = (self.slots.len() * 2).max(16);
+                self.rehash(next_cap);
+            }
+            let mask = self.slots.len() - 1;
+            let mut pos = Self::hash(name) & mask;
+            loop {
+                let Some(&slot) = self.slots.get(pos) else {
+                    return;
+                };
+                if slot == 0 {
+                    let entry_id = u32::try_from(self.entries.len()).unwrap_or(u32::MAX - 1);
+                    self.entries.push((name, value));
+                    if let Some(dst) = self.slots.get_mut(pos) {
+                        *dst = entry_id + 1;
+                    }
+                    return;
+                }
+                let idx = (slot - 1) as usize;
+                if let Some((key, stored)) = self.entries.get_mut(idx)
+                    && *key == name
+                {
+                    *stored = value;
+                    return;
+                }
+                pos = (pos + 1) & mask;
+            }
+        }
+
+        fn rehash(&mut self, cap: usize) {
+            self.slots.clear();
+            self.slots.resize(cap, 0);
+            let mask = cap - 1;
+            for (idx, (key, _)) in self.entries.iter().enumerate() {
+                let mut pos = Self::hash(key) & mask;
+                while let Some(&slot) = self.slots.get(pos) {
+                    if slot == 0 {
+                        if let Some(dst) = self.slots.get_mut(pos) {
+                            *dst = u32::try_from(idx).unwrap_or(u32::MAX - 1) + 1;
+                        }
+                        break;
+                    }
+                    pos = (pos + 1) & mask;
+                }
+            }
+        }
+    }
+}
+
+mod fixed {
     use milp_exact::decimal;
 
+    use crate::mps::reader::names::NameMap;
     use crate::{instance, mps};
 
     pub(super) enum ColumnCard<'a> {
@@ -41,7 +140,7 @@ mod fixed {
     pub(super) fn column<'a>(
         number: usize,
         line: &'a str,
-        rows: &BTreeMap<&'a str, usize>,
+        rows: &NameMap<'a>,
         out: &mut Vec<mps::Entry>,
     ) -> Result<ColumnCard<'a>, mps::Error> {
         let malformed = |reason| mps::Error::Malformed {
@@ -84,7 +183,7 @@ mod fixed {
     pub(super) fn entries<'a>(
         number: usize,
         line: &'a str,
-        rows: &BTreeMap<&'a str, usize>,
+        rows: &NameMap<'a>,
         out: &mut Vec<mps::Entry>,
     ) -> Result<(), mps::Error> {
         let malformed = || mps::Error::Malformed {
@@ -105,7 +204,7 @@ mod fixed {
     pub(super) fn bound<'a>(
         number: usize,
         line: &'a str,
-        columns: &BTreeMap<&'a str, usize>,
+        columns: &NameMap<'a>,
     ) -> Result<mps::Bound, mps::Error> {
         let malformed = |reason| mps::Error::Malformed {
             line: number,
@@ -202,7 +301,7 @@ mod fixed {
 
     fn pairs(
         number: usize,
-        rows: &BTreeMap<&str, usize>,
+        rows: &NameMap<'_>,
         (row1, val1): (&str, &str),
         (row2, val2): (&str, &str),
         out: &mut Vec<mps::Entry>,
@@ -223,7 +322,7 @@ mod fixed {
 
     fn entry(
         number: usize,
-        rows: &BTreeMap<&str, usize>,
+        rows: &NameMap<'_>,
         row: &str,
         value: &str,
     ) -> Result<mps::Entry, mps::Error> {
@@ -279,12 +378,11 @@ mod section {
     }
 }
 
-use std::collections::BTreeMap;
-
 use milp_exact::decimal;
 
 use crate::instance;
 use crate::mps;
+use crate::mps::reader::names::NameMap;
 use crate::mps::reader::section::Section;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -313,8 +411,8 @@ struct Parser<'a> {
     name: String,
     sense: mps::Sense,
     sections: mps::Sections,
-    rows: BTreeMap<&'a str, usize>,
-    columns: BTreeMap<&'a str, usize>,
+    rows: NameMap<'a>,
+    columns: NameMap<'a>,
     last_column: Option<(&'a str, usize)>,
     section: Section,
     format: Format,
@@ -329,8 +427,8 @@ impl<'a> Parser<'a> {
             name: String::new(),
             sense: mps::Sense::Minimise,
             sections: mps::Sections::default(),
-            rows: BTreeMap::new(),
-            columns: BTreeMap::new(),
+            rows: NameMap::new(),
+            columns: NameMap::new(),
             last_column: None,
             section: Section::Start,
             format: Format::Free,
@@ -344,6 +442,36 @@ impl<'a> Parser<'a> {
         for (index, line) in text.lines().enumerate() {
             let number = index + 1;
             if line.starts_with('*') {
+                continue;
+            }
+            if self.format == Format::Fixed
+                && line.as_bytes().first().is_some_and(u8::is_ascii_whitespace)
+                && matches!(
+                    self.section,
+                    Section::Rows
+                        | Section::Columns
+                        | Section::Rhs
+                        | Section::Ranges
+                        | Section::Bounds
+                )
+            {
+                if line.as_bytes().iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                match self.section {
+                    Section::Rows => self.row(number, line, &[])?,
+                    Section::Columns => self.column(number, line, &[])?,
+                    Section::Rhs => {
+                        self.read_entries(number, line, &[])?;
+                        self.sections.extend_rhs(self.entries_buf.drain(..));
+                    }
+                    Section::Ranges => {
+                        self.read_entries(number, line, &[])?;
+                        self.sections.extend_ranges(self.entries_buf.drain(..));
+                    }
+                    Section::Bounds => self.bound(number, line, &[])?,
+                    Section::Start | Section::Sense | Section::End => {}
+                }
                 continue;
             }
             tokens.clear();
@@ -614,7 +742,7 @@ impl<'a> Parser<'a> {
                     reason: "a value is missing its row",
                 });
             };
-            let row = *self.rows.get(*row).ok_or_else(|| mps::Error::UnknownName {
+            let row = *self.rows.get(row).ok_or_else(|| mps::Error::UnknownName {
                 line: number,
                 name: (*row).to_owned(),
             })?;
@@ -681,7 +809,7 @@ impl<'a> Parser<'a> {
             }
             (false, [_, column, value]) if kind == mps::Limit::Binary => (*column, Some(*value)),
             (false, [first, second]) if kind == mps::Limit::Binary => {
-                if self.columns.contains_key(*first) && second.parse::<decimal::Decimal>().is_ok() {
+                if self.columns.contains_key(first) && second.parse::<decimal::Decimal>().is_ok() {
                     (*first, Some(*second))
                 } else {
                     (*second, None)

@@ -289,10 +289,67 @@ impl Decimal {
     }
 }
 
+fn parse_short_decimal(text: &str) -> Option<Decimal> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes.len() > 18 {
+        return None;
+    }
+    let (negative, rest) = match *bytes.first()? {
+        b'-' => (true, bytes.get(1..)?),
+        b'+' => (false, bytes.get(1..)?),
+        _ => (false, bytes),
+    };
+    if rest.is_empty() {
+        return None;
+    }
+
+    let mut value = 0_u64;
+    let mut frac = 0_i32;
+    let mut seen_dot = false;
+    let mut digits = false;
+    for &byte in rest {
+        if byte.is_ascii_digit() {
+            digits = true;
+            value = value * 10 + u64::from(byte - b'0');
+            if seen_dot {
+                frac += 1;
+            }
+        } else if byte == b'.' && !seen_dot {
+            seen_dot = true;
+        } else {
+            return None;
+        }
+    }
+    if !digits {
+        return None;
+    }
+    if value == 0 {
+        return Some(Decimal {
+            mantissa: Mantissa::Small(0),
+            exponent: 0,
+        });
+    }
+
+    let mut exponent = -frac;
+    while value.is_multiple_of(10) {
+        value /= 10;
+        exponent += 1;
+    }
+    let signed = i128::from(value);
+    Some(Decimal {
+        mantissa: Mantissa::Small(if negative { -signed } else { signed }),
+        exponent,
+    })
+}
+
 impl FromStr for Decimal {
     type Err = Error;
 
     fn from_str(text: &str) -> Result<Decimal, Error> {
+        if let Some(parsed) = parse_short_decimal(text) {
+            return Ok(parsed);
+        }
+
         let invalid = || Error::Invalid {
             text: text.to_owned(),
         };

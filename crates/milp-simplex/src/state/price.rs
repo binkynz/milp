@@ -134,7 +134,11 @@ impl Price {
         let structurals = scaling.structurals() as usize;
         let rows = scaling.rows() as usize;
         let total_vars = structurals.saturating_add(rows);
-        if working.len() < total_vars || sides.len() < total_vars || d_values.len() < total_vars {
+        if y_values.len() < rows
+            || working.len() < total_vars
+            || sides.len() < total_vars
+            || d_values.len() < total_vars
+        {
             return Err(missing);
         }
 
@@ -145,7 +149,9 @@ impl Price {
             let (col_rows, col_values) = by_col.line_slices(line).ok_or(missing)?;
             let mut dot = 0.0;
             for (&row, &value) in col_rows.iter().zip(col_values) {
-                dot += value * *y_values.get(row.slot()).ok_or(missing)?;
+                if let Some(&y) = y_values.get(row.slot()) {
+                    dot += value * y;
+                }
             }
             let d = *working.get(col).ok_or(missing)? - dot;
             let reduced = d_values.get_mut(col).ok_or(missing)?;
@@ -299,15 +305,22 @@ impl Price {
                 }
             }
         } else {
+            let neg_tol = -tolerance;
             for &var in row.keys_slice() {
                 let slot = var.slot();
-                let side = *sides.get(slot).ok_or(missing)?;
+                let (Some(&side), Some(&alpha), Some(d)) =
+                    (sides.get(slot), row_values.get(slot), reduced.get_mut(slot))
+                else {
+                    return Err(missing);
+                };
                 if side == 0 {
                     continue;
                 }
-                let alpha = *row_values.get(slot).ok_or(missing)?;
-                let d = reduced.get_mut(slot).ok_or(missing)?;
-                Price::step_entry(var, alpha, side, d, (theta, tolerance), &mut self.crossed);
+                let next = *d - theta * alpha;
+                *d = next;
+                if f64::from(side) * next < neg_tol {
+                    self.crossed.push(var);
+                }
             }
         }
         self.set_reduced(leaving, -theta)
@@ -329,26 +342,29 @@ impl Price {
             .zip(side_chunks)
             .zip(d_chunks.iter_mut())
         {
-            let any = alpha_chunk.iter().fold(0_u64, |acc, v| acc | v.to_bits());
-            if any != 0 {
-                let mut crossed_flags = [false; 8];
-                for (((&alpha, &side), d), flag) in alpha_chunk
-                    .iter()
-                    .zip(side_chunk)
-                    .zip(ds.iter_mut())
-                    .zip(&mut crossed_flags)
+            let mut crossed_mask = 0_u8;
+            if *side_chunk == [1_i8; 8] {
+                for (offset, (&alpha, d)) in (0_u32..).zip(alpha_chunk.iter().zip(ds.iter_mut())) {
+                    let next = *d - theta * alpha;
+                    *d = next;
+                    crossed_mask |= u8::from(next < neg_tol) << offset;
+                }
+            } else {
+                for (offset, ((&alpha, &side), d)) in
+                    (0_u32..).zip(alpha_chunk.iter().zip(side_chunk).zip(ds.iter_mut()))
                 {
                     let active = (alpha != 0.0) & (side != 0);
                     let next = *d - theta * alpha;
                     *d = if active { next } else { *d };
-                    *flag = active & (next < neg_tol);
+                    crossed_mask |= u8::from(active & (next < neg_tol)) << offset;
                 }
-                if crossed_flags.iter().any(|&flag| flag) {
-                    for (offset, &flag) in (0_u32..).zip(&crossed_flags) {
-                        if flag {
-                            crossed.push(index::Var::from_slot(base.saturating_add(offset)));
-                        }
-                    }
+            }
+            if crossed_mask != 0 {
+                let mut m = crossed_mask;
+                while m != 0 {
+                    let bit = m.trailing_zeros();
+                    m &= m - 1;
+                    crossed.push(index::Var::from_slot(base.saturating_add(bit)));
                 }
             }
             base = base.saturating_add(8);
@@ -373,6 +389,7 @@ impl Price {
         (theta, tolerance): (f64, f64),
         crossed: &mut Vec<index::Var>,
     ) {
+        let neg_tol = -tolerance;
         let (alpha_chunks, alpha_rem) = alphas.as_chunks::<8>();
         let (side_chunks, side_rem) = sides.as_chunks::<8>();
         let (d_chunks, d_rem) = reduced.as_chunks_mut::<8>();
@@ -381,17 +398,19 @@ impl Price {
             .zip(side_chunks)
             .zip(d_chunks.iter_mut())
         {
-            let any = alpha_chunk.iter().fold(0_u64, |acc, v| acc | v.to_bits());
-            if any != 0 {
+            let any = alpha_chunk
+                .iter()
+                .fold(0_u64, |acc, v| acc | (v.to_bits() << 1))
+                != 0;
+            if any {
                 let mut crossed_mask = 0_u8;
                 for (offset, ((&alpha, &side), d)) in
                     (0_u32..).zip(alpha_chunk.iter().zip(side_chunk).zip(ds.iter_mut()))
                 {
-                    let active = alpha != 0.0 && side != 0;
+                    let active = (alpha != 0.0) & (side != 0);
                     let next = *d - theta * alpha;
                     *d = if active { next } else { *d };
-                    crossed_mask |=
-                        u8::from(active && f64::from(side) * next < -tolerance) << offset;
+                    crossed_mask |= u8::from(active & (f64::from(side) * next < neg_tol)) << offset;
                 }
                 while crossed_mask != 0 {
                     let bit = crossed_mask.trailing_zeros();

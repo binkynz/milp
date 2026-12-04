@@ -149,6 +149,7 @@ fn reconstruct_loop(
     let mut col_rev = vec![0_u64; k];
     let mut col_prefix_rev = vec![0_u64; prefix_len];
     let mut u_digits = vec![0_u64; k];
+    let mut mul_scratch = Vec::new();
     let mut scratch = Vec::with_capacity(bounds.bound_digits_len);
     let mut hint_tried = false;
 
@@ -208,16 +209,26 @@ fn reconstruct_loop(
         den_digits = digits::to_base_p(&common_den, p_big);
     }
 
+    let transposed = (unknowns.saturating_mul(k) >= 16_384 && k >= 16)
+        .then(|| digits::transpose_digits_le(p_digits, unknowns));
     let mut nums = Vec::with_capacity(unknowns);
     let mut step_dens = Vec::with_capacity(unknowns);
     for col in 0..unknowns {
-        if !digits::gather_col_digits_rev(p_digits.get(..prefix_len)?, col, &mut col_prefix_rev) {
+        let col_digits: &[u64] = match &transposed {
+            Some(table) => table.get(col * k..(col + 1) * k)?,
+            None => {
+                digits::gather_col_digits_le(p_digits, col, &mut col_rev);
+                &col_rev
+            }
+        };
+        let col_prefix = col_digits.get(..prefix_len)?;
+        if col_prefix.iter().all(|&d| d == 0) {
             nums.push(BigInt::zero());
             step_dens.push(None);
             continue;
         }
         let u_prefix = u_digits.get_mut(..prefix_len)?;
-        digits::mul_mod_pk(&col_prefix_rev, &den_digits, u_prefix);
+        digits::mul_mod_pk_le_into(col_prefix, &den_digits, u_prefix, &mut mul_scratch);
         if let Some(centered) = try_small_centered(
             u_prefix,
             &bounds.num_bound,
@@ -230,8 +241,7 @@ fn reconstruct_loop(
             continue;
         }
 
-        digits::gather_col_digits_rev(p_digits, col, &mut col_rev);
-        digits::mul_mod_pk(&col_rev, &den_digits, &mut u_digits);
+        digits::mul_mod_pk_le_into(col_digits, &den_digits, &mut u_digits, &mut mul_scratch);
         if let Some(centered) = try_small_centered(
             &u_digits,
             &bounds.num_bound,

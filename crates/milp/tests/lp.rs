@@ -334,3 +334,37 @@ fn model_into_lp_solver_lowers_pure_lp_with_offset_and_rejects_milp() {
         Err(lp::Error::NotPureLp { .. })
     ));
 }
+
+#[test]
+fn wide_row_spread_pure_lp_solves_via_model_and_lp_solver() {
+    // Pure LP with row coefficient spreads well above 4 binary exponents (2^14 and 2^18),
+    // exercising equilibrated scaling on both direct_lp (Model::solve) and lp::Solver.
+    let mut mdl = model::Builder::new();
+    let x0 = mdl.add_continuous(0, 10_000).unwrap();
+    let x1 = mdl.add_continuous(0, 10_000).unwrap();
+    let x2 = mdl.add_continuous(0, 10_000).unwrap();
+    let x3 = mdl.add_continuous(0, 10_000).unwrap();
+
+    mdl.add_ge([(x0, 16_384), (x1, 1)], 32_771).unwrap();
+    mdl.add_le([(x1, 1), (x2, 16_384)], 49_155).unwrap();
+    mdl.add_ge([(x2, 262_144), (x3, 1)], 786_436).unwrap();
+    mdl.add_ge([(x0, 1), (x1, 1), (x2, 1), (x3, 1)], 12)
+        .unwrap();
+    mdl.add_le([(x0, 1), (x3, -1)], -2).unwrap();
+    mdl.set_objective(
+        model::Sense::Minimize,
+        [(x0, 16_386), (x1, 2), (x2, 229_379), (x3, 5)],
+    )
+    .unwrap();
+
+    let built = mdl.build().unwrap();
+    let out = built.solve(&options::Options::default()).unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    assert_eq!(out.objective(), Some(&exact::Rational::from(720_935)));
+    assert_eq!(out.stats().nodes, 0);
+
+    let mut lp_solver = built.into_lp_solver().unwrap();
+    let lp_out = lp_solver.solve().unwrap();
+    assert_eq!(lp_out.status(), lp::Status::Optimal);
+    assert_eq!(lp_out.objective(), Some(&exact::Rational::from(720_935)));
+}

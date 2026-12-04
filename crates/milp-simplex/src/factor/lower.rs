@@ -164,7 +164,9 @@ impl Lower {
                         queue.insert_forward(next_slot)?;
                     }
                 }
-                *x_values.get_mut(row_slot).ok_or(missing)? += multiplier * neg_value;
+                if let Some(dst) = x_values.get_mut(row_slot) {
+                    *dst += multiplier * neg_value;
+                }
             }
         }
         Ok(touched + queue.close())
@@ -264,7 +266,9 @@ impl Lower {
                     .ok_or(missing)?;
                 let mut sum = 0.0;
                 for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                    sum += multiplier * *x_values.get(row.slot()).ok_or(missing)?;
+                    if let Some(&v) = x_values.get(row.slot()) {
+                        sum += multiplier * v;
+                    }
                 }
                 touched += 1 + rows.len() as u64;
                 if sum == 0.0 {

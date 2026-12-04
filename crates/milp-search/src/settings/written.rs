@@ -2433,6 +2433,9 @@ pub mod node {
         /// Minimum tree nodes processed before node cut rounds run.
         #[serde(default, skip_serializing_if = "is_zero")]
         pub min_nodes: u64,
+        /// Optional maximum depth at which node cut rounds run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub max_depth: Option<u32>,
     }
 
     fn is_zero(value: &u64) -> bool {
@@ -2452,6 +2455,7 @@ pub mod node {
                 aside: Aside::Root,
                 work: None,
                 min_nodes: 0,
+                max_depth: None,
             }
         }
 
@@ -2482,6 +2486,7 @@ pub mod node {
                     .work
                     .map(|share| (share.numerator(), share.denominator())),
                 min_nodes: settings.min_nodes,
+                max_depth: settings.max_depth,
             }
         }
 
@@ -2518,6 +2523,7 @@ pub mod node {
                     })
                     .transpose()?,
                 min_nodes: self.min_nodes,
+                max_depth: self.max_depth,
             })
         }
     }
@@ -2622,6 +2628,7 @@ pub mod node {
                 work: settings::Share::new(1, 5),
                 pool_scan: node::Scan::On,
                 min_nodes: 48,
+                max_depth: Some(4),
                 ..node::Node::default()
             };
             let written = written::node::Node::of(gated);
@@ -2631,6 +2638,7 @@ pub mod node {
                 return;
             };
             assert!(serialized.contains("\"min_nodes\":48"));
+            assert!(serialized.contains("\"max_depth\":4"));
             let decoded: Result<written::node::Node, _> = serde_json::from_str(&serialized);
             assert_eq!(decoded.ok().and_then(|n| n.rebuild().ok()), Some(gated));
 
@@ -2638,6 +2646,7 @@ pub mod node {
             assert!(default_json.is_ok());
             if let Ok(default_json) = default_json {
                 assert!(!default_json.contains("min_nodes"));
+                assert!(!default_json.contains("max_depth"));
             }
         }
     }

@@ -20,11 +20,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{Signed as _, Zero as _};
+use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 use thiserror::Error;
 
 use milp_core::invariant as core_invariant;
 use milp_core::model::{column as core_column, row as core_row};
+use milp_exact::dixon;
 use milp_simplex::engine::settings as simplex_settings;
 use milp_simplex::model::builder as simplex_builder;
 use milp_simplex::{
@@ -1401,6 +1402,12 @@ fn range_magnitude(range: simplex_row::Range) -> i64 {
     }
 }
 
+pub(crate) fn equilibrated_simplex_settings() -> simplex_settings::Settings {
+    let mut settings = simplex_settings::Settings::default();
+    settings.dual.scaling = simplex_settings::Scaling::Equilibrated;
+    settings
+}
+
 fn build_engine_from_state(
     user_bounds: &[model::Bounds],
     pending_rows: &[PendingRow],
@@ -1465,8 +1472,7 @@ fn build_engine_from_state(
     }
     let obj_terms = simplex_term::Terms::from_values(obj_pairs).map_err(|_| Error::Overflow)?;
     let (sb, _) = sb.objective(obj_terms).map_err(|_| Error::Overflow)?;
-    let simplex_engine =
-        engine::Engine::new(Arc::new(sb.build()), simplex_settings::Settings::default());
+    let simplex_engine = engine::Engine::new(Arc::new(sb.build()), equilibrated_simplex_settings());
 
     Ok((simplex_engine, col_meta, row_meta))
 }
@@ -1475,6 +1481,60 @@ fn build_engine_from_state(
 pub(crate) struct RowMeta {
     pub(crate) id: simplex_row::Id,
     pub(crate) terms: Vec<(u32, i64)>,
+    pub(crate) range: simplex_row::Range,
+}
+
+impl RowMeta {
+    pub(crate) fn as_view(&self) -> RowView<'_> {
+        RowView {
+            id: self.id,
+            terms: RowTerms::Indexed(&self.terms),
+            range: self.range,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum NeedDuals {
+    Yes,
+    No,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RowTerms<'a> {
+    Indexed(&'a [(u32, i64)]),
+    Core(&'a [(core_column::Id, i64)]),
+}
+
+impl<'a> RowTerms<'a> {
+    fn iter(self) -> RowTermsIter<'a> {
+        match self {
+            RowTerms::Indexed(slice) => RowTermsIter::Indexed(slice.iter()),
+            RowTerms::Core(slice) => RowTermsIter::Core(slice.iter()),
+        }
+    }
+}
+
+enum RowTermsIter<'a> {
+    Indexed(std::slice::Iter<'a, (u32, i64)>),
+    Core(std::slice::Iter<'a, (core_column::Id, i64)>),
+}
+
+impl Iterator for RowTermsIter<'_> {
+    type Item = (u32, i64);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            RowTermsIter::Indexed(it) => it.next().copied(),
+            RowTermsIter::Core(it) => it.next().map(|&(col, coeff)| (col.get(), coeff)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RowView<'a> {
+    pub(crate) id: simplex_row::Id,
+    pub(crate) terms: RowTerms<'a>,
     pub(crate) range: simplex_row::Range,
 }
 
@@ -1508,10 +1568,11 @@ pub(crate) enum EvaluatedView {
 pub(crate) fn evaluate_optimal_exact(
     view: &simplex_solution::View<'_>,
     cols: &[ActiveCol],
-    rows: &[RowMeta],
+    rows: &[RowView<'_>],
     costs_min: &[i64],
     offset_min: i128,
     sense: model::Sense,
+    need_duals: NeedDuals,
 ) -> EvaluatedView {
     // 1. If any variable has a free side, check for a verified exact recession ray first.
     if cols.iter().any(|c| c.free_lower || c.free_upper) {
@@ -1523,7 +1584,9 @@ pub(crate) fn evaluate_optimal_exact(
                     .map(|&(id, val)| (id.get(), val))
                     .collect();
                 if verify_recession_ray(&entries, cols, rows, costs_min) {
-                    if let Some(primals) = reconstruct_primals(view, cols, rows, true) {
+                    if let Some(primals) =
+                        reconstruct_primals(view, cols, rows, SteeringMode::AllowSteered)
+                    {
                         let values = primals.into_iter().map(exact::Rational::from_big).collect();
                         return EvaluatedView::Unbounded {
                             ray: entries,
@@ -1549,17 +1612,33 @@ pub(crate) fn evaluate_optimal_exact(
         }
     }
 
-    // 2. Reconstruct exact dual multipliers first, then exact primal point from the optimal basis.
-    // Because `reconstruct_duals_and_reduced_costs` enforces `rc == 0` on every nonbasic column
-    // resting on a steering bound, both a canonical zero-shifted doubly-free point (when feasible)
-    // and the exact simplex vertex (keeping steering nonbasic values) certify exact optimality.
+    // 2. Reconstruct and verify the exact optimal primal/dual basis solution.
+    // Fast modular/Dixon + checked i128 verification first, falling back to sparse rational
+    // Gaussian elimination only if modular factorization or lifting declines.
+    match reconstruct_basis_fast(view, cols, rows, costs_min, offset_min, sense, need_duals) {
+        BasisSolve::Exact(opt) => EvaluatedView::Optimal(*opt),
+        BasisSolve::InvalidBasis => EvaluatedView::Unsolved,
+        BasisSolve::NeedsFallback => {
+            evaluate_optimal_rational_fallback(view, cols, rows, costs_min, offset_min, sense)
+        }
+    }
+}
+
+fn evaluate_optimal_rational_fallback(
+    view: &simplex_solution::View<'_>,
+    cols: &[ActiveCol],
+    rows: &[RowView<'_>],
+    costs_min: &[i64],
+    offset_min: i128,
+    sense: model::Sense,
+) -> EvaluatedView {
     let Some((duals_min, rc_min)) =
         reconstruct_duals_and_reduced_costs(view, cols, rows, costs_min)
     else {
         return EvaluatedView::Unsolved;
     };
-    let Some(primals) = reconstruct_primals(view, cols, rows, false)
-        .or_else(|| reconstruct_primals(view, cols, rows, true))
+    let Some(primals) = reconstruct_primals(view, cols, rows, SteeringMode::ExactOnly)
+        .or_else(|| reconstruct_primals(view, cols, rows, SteeringMode::AllowSteered))
     else {
         return EvaluatedView::Unsolved;
     };
@@ -1604,7 +1683,16 @@ fn evaluate_optimal_view(
     sense: model::Sense,
     pivots: u64,
 ) -> Outcome {
-    match evaluate_optimal_exact(view, cols, rows, costs_min, offset_min, sense) {
+    let row_views: Vec<RowView<'_>> = rows.iter().map(RowMeta::as_view).collect();
+    match evaluate_optimal_exact(
+        view,
+        cols,
+        &row_views,
+        costs_min,
+        offset_min,
+        sense,
+        NeedDuals::Yes,
+    ) {
         EvaluatedView::Optimal(opt) => Outcome {
             status: Status::Optimal,
             objective: Some(opt.objective),
@@ -1667,7 +1755,7 @@ fn evaluate_optimal_view(
 fn verify_recession_ray(
     entries: &[(u32, i128)],
     cols: &[ActiveCol],
-    rows: &[RowMeta],
+    rows: &[RowView<'_>],
     costs_min: &[i64],
 ) -> bool {
     if entries.is_empty() {
@@ -1695,7 +1783,7 @@ fn verify_recession_ray(
 
     for row in rows {
         let mut act = BigInt::zero();
-        for &(slot, coeff) in &row.terms {
+        for (slot, coeff) in row.terms.iter() {
             if let Some(d) = ray_map.get(&slot) {
                 act += d * BigInt::from(coeff);
             }
@@ -1714,12 +1802,25 @@ fn verify_recession_ray(
     true
 }
 
+#[derive(Clone, Copy)]
+enum SteeringMode {
+    ExactOnly,
+    AllowSteered,
+}
+
+#[derive(Clone, Copy)]
+enum BasicRowTerms {
+    Collect,
+    Skip,
+}
+
 fn reconstruct_primals(
     view: &simplex_solution::View<'_>,
     cols: &[ActiveCol],
-    rows: &[RowMeta],
-    allow_steering_nonbasic: bool,
+    rows: &[RowView<'_>],
+    steering: SteeringMode,
 ) -> Option<Vec<BigRational>> {
+    let allow_steering_nonbasic = matches!(steering, SteeringMode::AllowSteered);
     let rat_i64 = |v: i64| BigRational::from_integer(BigInt::from(v));
     let mut col_statuses = Vec::with_capacity(cols.len());
     let mut fixed: Vec<Option<BigRational>> = Vec::with_capacity(cols.len());
@@ -1757,22 +1858,13 @@ fn reconstruct_primals(
     let mut equations: Vec<completion::Equation<u32>> = Vec::new();
     for row in rows {
         let status = view.row_status(row.id)?;
-        let side = match status {
-            basis::Status::Basic => continue,
-            basis::Status::Lower => match row.range {
-                simplex_row::Range::Equal(v) | simplex_row::Range::AtLeast(v) => Some(v),
-                simplex_row::Range::Between(b) => Some(b.lower()),
-                simplex_row::Range::AtMost(_) => None,
-            },
-            basis::Status::Upper => match row.range {
-                simplex_row::Range::Equal(v) | simplex_row::Range::AtMost(v) => Some(v),
-                simplex_row::Range::Between(b) => Some(b.upper()),
-                simplex_row::Range::AtLeast(_) => None,
-            },
-        }?;
+        if status == basis::Status::Basic {
+            continue;
+        }
+        let side = nonbasic_row_side(row.range, status)?;
         let mut rhs = rat_i64(side);
         let mut terms: BTreeMap<u32, BigRational> = BTreeMap::new();
-        for &(slot, coeff) in &row.terms {
+        for (slot, coeff) in row.terms.iter() {
             let a = rat_i64(coeff);
             match fixed.get(slot as usize).and_then(Option::as_ref) {
                 Some(val) => rhs -= a * val,
@@ -1806,7 +1898,7 @@ fn reconstruct_primals(
     }
     for row in rows {
         let mut act = BigRational::zero();
-        for &(slot, coeff) in &row.terms {
+        for (slot, coeff) in row.terms.iter() {
             let v = primals.get(slot as usize)?;
             act += v * rat_i64(coeff);
         }
@@ -1829,7 +1921,7 @@ fn reconstruct_primals(
 fn reconstruct_duals_and_reduced_costs(
     view: &simplex_solution::View<'_>,
     cols: &[ActiveCol],
-    rows: &[RowMeta],
+    rows: &[RowView<'_>],
     costs_min: &[i64],
 ) -> Option<(Vec<BigRational>, Vec<BigRational>)> {
     let rat_i64 = |v: i64| BigRational::from_integer(BigInt::from(v));
@@ -1850,7 +1942,7 @@ fn reconstruct_duals_and_reduced_costs(
         }
         let r_slot = u32::try_from(r_idx).ok()?;
         nonbasic_rows.push(r_slot);
-        for &(c_slot, coeff) in &row.terms {
+        for (c_slot, coeff) in row.terms.iter() {
             if col_statuses.get(c_slot as usize) == Some(&basis::Status::Basic) {
                 by_col
                     .entry(c_slot)
@@ -1901,7 +1993,7 @@ fn reconstruct_duals_and_reduced_costs(
         if y.is_zero() {
             continue;
         }
-        for &(c_slot, coeff) in &row.terms {
+        for (c_slot, coeff) in row.terms.iter() {
             if let Some(rc) = reduced_costs.get_mut(c_slot as usize) {
                 *rc -= y * rat_i64(coeff);
             }
@@ -1927,13 +2019,821 @@ fn reconstruct_duals_and_reduced_costs(
     Some((duals, reduced_costs))
 }
 
+enum BasisSolve {
+    Exact(Box<VerifiedOptimal>),
+    InvalidBasis,
+    NeedsFallback,
+}
+
+struct EvalContext<'a> {
+    cols: &'a [ActiveCol],
+    rows: &'a [RowView<'a>],
+    costs_min: &'a [i64],
+    offset_min: i128,
+    col_statuses: &'a [basis::Status],
+    row_statuses: &'a [basis::Status],
+    col_to_basic: &'a [u32],
+    nonbasic_rows: &'a [u32],
+    sense: model::Sense,
+    need_duals: NeedDuals,
+}
+
+fn nonbasic_row_side(range: simplex_row::Range, status: basis::Status) -> Option<i64> {
+    match status {
+        basis::Status::Basic => None,
+        basis::Status::Lower => match range {
+            simplex_row::Range::Equal(v) | simplex_row::Range::AtLeast(v) => Some(v),
+            simplex_row::Range::Between(b) => Some(b.lower()),
+            simplex_row::Range::AtMost(_) => None,
+        },
+        basis::Status::Upper => match range {
+            simplex_row::Range::Equal(v) | simplex_row::Range::AtMost(v) => Some(v),
+            simplex_row::Range::Between(b) => Some(b.upper()),
+            simplex_row::Range::AtLeast(_) => None,
+        },
+    }
+}
+
+fn assign_nonbasic_i64(
+    col: &ActiveCol,
+    status: basis::Status,
+    steering: SteeringMode,
+) -> Option<i64> {
+    let allow_steering = matches!(steering, SteeringMode::AllowSteered);
+    match status {
+        basis::Status::Basic => Some(0),
+        basis::Status::Lower => {
+            if col.free_lower && !allow_steering {
+                col.free_upper.then_some(0)
+            } else {
+                Some(col.lower)
+            }
+        }
+        basis::Status::Upper => {
+            if col.free_upper && !allow_steering {
+                col.free_lower.then_some(0)
+            } else {
+                Some(col.upper)
+            }
+        }
+    }
+}
+
+fn rational_from_i128_pair(num: i128, den: i128) -> exact::Rational {
+    match exact::Rational::new(num, den) {
+        Ok(r) => r,
+        Err(_) => exact::Rational::from_big(BigRational::new(BigInt::from(num), BigInt::from(den))),
+    }
+}
+
+fn orient_i128_ratio(num: i128, den: i128, sense: model::Sense) -> exact::Rational {
+    let oriented = match sense {
+        model::Sense::Minimize => Some(num),
+        model::Sense::Maximize => num.checked_neg(),
+    };
+    match oriented {
+        Some(n) => rational_from_i128_pair(n, den),
+        None => exact::Rational::from_big(BigRational::new(-BigInt::from(num), BigInt::from(den))),
+    }
+}
+
+fn rational_from_big_pair(num: &BigInt, den: &BigInt) -> exact::Rational {
+    if let (Some(n), Some(d)) = (num.to_i128(), den.to_i128())
+        && d != 0
+    {
+        return rational_from_i128_pair(n, d);
+    }
+    exact::Rational::from_big(BigRational::new(num.clone(), den.clone()))
+}
+
+fn orient_big_ratio(num: &BigInt, den: &BigInt, sense: model::Sense) -> exact::Rational {
+    if let (Some(n), Some(d)) = (num.to_i128(), den.to_i128())
+        && d != 0
+    {
+        return orient_i128_ratio(n, d, sense);
+    }
+    match sense {
+        model::Sense::Minimize => {
+            exact::Rational::from_big(BigRational::new(num.clone(), den.clone()))
+        }
+        model::Sense::Maximize => exact::Rational::from_big(BigRational::new(-num, den.clone())),
+    }
+}
+
+fn normalize_positive_den(nums: &mut [BigInt], den: &mut BigInt) {
+    if den.is_negative() {
+        *den = -&*den;
+        for num in nums {
+            *num = -&*num;
+        }
+    }
+}
+
+fn build_nonbasic_rhs(
+    rows: &[RowView<'_>],
+    nonbasic_rows: &[u32],
+    row_statuses: &[basis::Status],
+    col_to_basic: &[u32],
+    nonbasic_vals: &[i64],
+    basic_terms: BasicRowTerms,
+) -> Option<(Vec<BigInt>, Vec<Vec<(u32, i64)>>)> {
+    let collect_basic_rows = matches!(basic_terms, BasicRowTerms::Collect);
+    let mut primal_rhs = Vec::with_capacity(nonbasic_rows.len());
+    let mut primal_rows = if collect_basic_rows {
+        Vec::with_capacity(nonbasic_rows.len())
+    } else {
+        Vec::new()
+    };
+    for &r_slot in nonbasic_rows {
+        let r_idx = usize::try_from(r_slot).ok()?;
+        let row = rows.get(r_idx)?;
+        let status = *row_statuses.get(r_idx)?;
+        let side = nonbasic_row_side(row.range, status)?;
+        let mut rhs_small = Some(i128::from(side));
+        let mut rhs_big: Option<BigInt> = None;
+        let mut b_terms = Vec::new();
+
+        for (c_slot, coeff) in row.terms.iter() {
+            let c_idx = usize::try_from(c_slot).ok()?;
+            let &b_slot = col_to_basic.get(c_idx)?;
+            if b_slot != u32::MAX {
+                if collect_basic_rows {
+                    b_terms.push((b_slot, coeff));
+                }
+                continue;
+            }
+            let &nb_val = nonbasic_vals.get(c_idx)?;
+            if nb_val == 0 {
+                continue;
+            }
+            if let Some(acc) = rhs_small {
+                if let Some(prod) = i128::from(coeff).checked_mul(i128::from(nb_val))
+                    && let Some(next) = acc.checked_sub(prod)
+                {
+                    rhs_small = Some(next);
+                    continue;
+                }
+                rhs_big = Some(BigInt::from(acc) - BigInt::from(coeff) * BigInt::from(nb_val));
+                rhs_small = None;
+            } else if let Some(ref mut big) = rhs_big {
+                *big -= BigInt::from(coeff) * BigInt::from(nb_val);
+            }
+        }
+        if collect_basic_rows {
+            primal_rows.push(b_terms);
+        }
+        primal_rhs.push(match (rhs_small, rhs_big) {
+            (Some(s), _) => BigInt::from(s),
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        });
+    }
+    Some((primal_rhs, primal_rows))
+}
+
+fn verify_duals_fast(
+    ctx: &EvalContext<'_>,
+    y_n_nums: &[BigInt],
+    y_den: &BigInt,
+) -> Option<Option<(Vec<exact::Rational>, Vec<exact::Rational>)>> {
+    if !y_den.is_positive() {
+        return None;
+    }
+    if let Some(den_i128) = y_den.to_i128()
+        && let Some(y_i128) = y_n_nums
+            .iter()
+            .map(BigInt::to_i128)
+            .collect::<Option<Vec<_>>>()
+        && let Some(res) = verify_duals_i128(ctx, &y_i128, den_i128)
+    {
+        return Some(res);
+    }
+
+    verify_duals_big(ctx, y_n_nums, y_den).map(Some)
+}
+
+fn verify_duals_i128(
+    ctx: &EvalContext<'_>,
+    y_n_nums: &[i128],
+    y_den: i128,
+) -> Option<Option<(Vec<exact::Rational>, Vec<exact::Rational>)>> {
+    for (&r_slot, &y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+        let r_idx = usize::try_from(r_slot).ok()?;
+        let row = ctx.rows.get(r_idx)?;
+        let status = *ctx.row_statuses.get(r_idx)?;
+        let sign_ok = match row.range {
+            simplex_row::Range::Equal(_) => true,
+            _ => match status {
+                basis::Status::Lower => y >= 0,
+                basis::Status::Upper => y <= 0,
+                basis::Status::Basic => false,
+            },
+        };
+        if !sign_ok {
+            return Some(None);
+        }
+    }
+
+    let mut rc_nums = Vec::with_capacity(ctx.cols.len());
+    for &c in ctx.costs_min {
+        rc_nums.push(i128::from(c).checked_mul(y_den)?);
+    }
+    for (&r_slot, &y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+        if y == 0 {
+            continue;
+        }
+        let r_idx = usize::try_from(r_slot).ok()?;
+        let row = ctx.rows.get(r_idx)?;
+        for (c_slot, coeff) in row.terms.iter() {
+            let c_idx = usize::try_from(c_slot).ok()?;
+            let prod = i128::from(coeff).checked_mul(y)?;
+            let slot = rc_nums.get_mut(c_idx)?;
+            *slot = slot.checked_sub(prod)?;
+        }
+    }
+
+    for ((col, &status), &rc) in ctx.cols.iter().zip(ctx.col_statuses).zip(&rc_nums) {
+        if !col.free_lower && !col.free_upper && col.lower == col.upper {
+            continue;
+        }
+        let ok = match status {
+            basis::Status::Basic => rc == 0,
+            basis::Status::Lower if col.free_lower => rc == 0,
+            basis::Status::Upper if col.free_upper => rc == 0,
+            basis::Status::Lower => rc >= 0,
+            basis::Status::Upper => rc <= 0,
+        };
+        if !ok {
+            return Some(None);
+        }
+    }
+
+    match ctx.need_duals {
+        NeedDuals::No => Some(Some((Vec::new(), Vec::new()))),
+        NeedDuals::Yes => {
+            let mut duals = vec![exact::Rational::from(0); ctx.rows.len()];
+            for (&r_slot, &y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+                let r_idx = usize::try_from(r_slot).ok()?;
+                if let Some(dst) = duals.get_mut(r_idx) {
+                    *dst = orient_i128_ratio(y, y_den, ctx.sense);
+                }
+            }
+            let reduced_costs = rc_nums
+                .into_iter()
+                .map(|rc| orient_i128_ratio(rc, y_den, ctx.sense))
+                .collect();
+            Some(Some((duals, reduced_costs)))
+        }
+    }
+}
+
+fn verify_duals_big(
+    ctx: &EvalContext<'_>,
+    y_n_nums: &[BigInt],
+    y_den: &BigInt,
+) -> Option<(Vec<exact::Rational>, Vec<exact::Rational>)> {
+    for (&r_slot, y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+        let r_idx = usize::try_from(r_slot).ok()?;
+        let row = ctx.rows.get(r_idx)?;
+        let status = *ctx.row_statuses.get(r_idx)?;
+        let sign_ok = match row.range {
+            simplex_row::Range::Equal(_) => true,
+            _ => match status {
+                basis::Status::Lower => !y.is_negative(),
+                basis::Status::Upper => !y.is_positive(),
+                basis::Status::Basic => false,
+            },
+        };
+        if !sign_ok {
+            return None;
+        }
+    }
+
+    let mut rc_nums: Vec<BigInt> = ctx
+        .costs_min
+        .iter()
+        .map(|&c| BigInt::from(c) * y_den)
+        .collect();
+    for (&r_slot, y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+        if y.is_zero() {
+            continue;
+        }
+        let r_idx = usize::try_from(r_slot).ok()?;
+        let row = ctx.rows.get(r_idx)?;
+        for (c_slot, coeff) in row.terms.iter() {
+            let c_idx = usize::try_from(c_slot).ok()?;
+            if let Some(rc) = rc_nums.get_mut(c_idx) {
+                *rc -= y * coeff;
+            }
+        }
+    }
+
+    for ((col, &status), rc) in ctx.cols.iter().zip(ctx.col_statuses).zip(&rc_nums) {
+        if !col.free_lower && !col.free_upper && col.lower == col.upper {
+            continue;
+        }
+        let ok = match status {
+            basis::Status::Basic => rc.is_zero(),
+            basis::Status::Lower if col.free_lower => rc.is_zero(),
+            basis::Status::Upper if col.free_upper => rc.is_zero(),
+            basis::Status::Lower => !rc.is_negative(),
+            basis::Status::Upper => !rc.is_positive(),
+        };
+        if !ok {
+            return None;
+        }
+    }
+
+    match ctx.need_duals {
+        NeedDuals::No => Some((Vec::new(), Vec::new())),
+        NeedDuals::Yes => {
+            let mut duals = vec![exact::Rational::from(0); ctx.rows.len()];
+            for (&r_slot, y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+                let r_idx = usize::try_from(r_slot).ok()?;
+                if let Some(dst) = duals.get_mut(r_idx) {
+                    *dst = orient_big_ratio(y, y_den, ctx.sense);
+                }
+            }
+            let reduced_costs = rc_nums
+                .iter()
+                .map(|rc| orient_big_ratio(rc, y_den, ctx.sense))
+                .collect();
+            Some((duals, reduced_costs))
+        }
+    }
+}
+
+fn verify_primals_fast(
+    ctx: &EvalContext<'_>,
+    nonbasic_vals: &[i64],
+    x_b_nums: &[BigInt],
+    x_den: &BigInt,
+) -> Option<(exact::Rational, Vec<exact::Rational>)> {
+    if !x_den.is_positive() {
+        return None;
+    }
+    if let Some(den_i128) = x_den.to_i128()
+        && let Some(x_i128) = x_b_nums
+            .iter()
+            .map(BigInt::to_i128)
+            .collect::<Option<Vec<_>>>()
+        && let Some(res) = verify_primals_i128(ctx, nonbasic_vals, &x_i128, den_i128)
+    {
+        return res;
+    }
+
+    verify_primals_big(ctx, nonbasic_vals, x_b_nums, x_den)
+}
+
+fn verify_primals_i128(
+    ctx: &EvalContext<'_>,
+    nonbasic_vals: &[i64],
+    x_b_nums: &[i128],
+    x_den: i128,
+) -> Option<Option<(exact::Rational, Vec<exact::Rational>)>> {
+    for ((col, &b_slot), &nb_val) in ctx.cols.iter().zip(ctx.col_to_basic).zip(nonbasic_vals) {
+        if b_slot == u32::MAX {
+            if (!col.free_lower && nb_val < col.lower) || (!col.free_upper && nb_val > col.upper) {
+                return Some(None);
+            }
+            continue;
+        }
+        let b_idx = usize::try_from(b_slot).ok()?;
+        let x_num = *x_b_nums.get(b_idx)?;
+        if !col.free_lower {
+            let lo = i128::from(col.lower).checked_mul(x_den)?;
+            if x_num < lo {
+                return Some(None);
+            }
+        }
+        if !col.free_upper {
+            let hi = i128::from(col.upper).checked_mul(x_den)?;
+            if x_num > hi {
+                return Some(None);
+            }
+        }
+    }
+
+    for row in ctx.rows {
+        let mut basic_acc = 0_i128;
+        let mut nonbasic_acc = 0_i128;
+        for (c_slot, coeff) in row.terms.iter() {
+            let c_idx = usize::try_from(c_slot).ok()?;
+            let &b_slot = ctx.col_to_basic.get(c_idx)?;
+            if b_slot == u32::MAX {
+                let &nb_val = nonbasic_vals.get(c_idx)?;
+                if nb_val != 0 {
+                    let prod = i128::from(coeff).checked_mul(i128::from(nb_val))?;
+                    nonbasic_acc = nonbasic_acc.checked_add(prod)?;
+                }
+            } else {
+                let b_idx = usize::try_from(b_slot).ok()?;
+                let x_num = *x_b_nums.get(b_idx)?;
+                if x_num != 0 {
+                    let prod = i128::from(coeff).checked_mul(x_num)?;
+                    basic_acc = basic_acc.checked_add(prod)?;
+                }
+            }
+        }
+        let nb_scaled = nonbasic_acc.checked_mul(x_den)?;
+        let act_scaled = basic_acc.checked_add(nb_scaled)?;
+        let ok = match row.range {
+            simplex_row::Range::Equal(v) => act_scaled == i128::from(v).checked_mul(x_den)?,
+            simplex_row::Range::AtLeast(v) => act_scaled >= i128::from(v).checked_mul(x_den)?,
+            simplex_row::Range::AtMost(v) => act_scaled <= i128::from(v).checked_mul(x_den)?,
+            simplex_row::Range::Between(b) => {
+                act_scaled >= i128::from(b.lower()).checked_mul(x_den)?
+                    && act_scaled <= i128::from(b.upper()).checked_mul(x_den)?
+            }
+        };
+        if !ok {
+            return Some(None);
+        }
+    }
+
+    let mut obj_basic = 0_i128;
+    let mut obj_nonbasic = 0_i128;
+    for ((&c, &b_slot), &nb_val) in ctx
+        .costs_min
+        .iter()
+        .zip(ctx.col_to_basic)
+        .zip(nonbasic_vals)
+    {
+        if c == 0 {
+            continue;
+        }
+        if b_slot == u32::MAX {
+            if nb_val != 0 {
+                let prod = i128::from(c).checked_mul(i128::from(nb_val))?;
+                obj_nonbasic = obj_nonbasic.checked_add(prod)?;
+            }
+        } else {
+            let b_idx = usize::try_from(b_slot).ok()?;
+            let x_num = *x_b_nums.get(b_idx)?;
+            if x_num != 0 {
+                let prod = i128::from(c).checked_mul(x_num)?;
+                obj_basic = obj_basic.checked_add(prod)?;
+            }
+        }
+    }
+    let obj_const = ctx.offset_min.checked_add(obj_nonbasic)?;
+    let obj_scaled = obj_const.checked_mul(x_den)?;
+    let obj_num = obj_scaled.checked_add(obj_basic)?;
+    let objective = orient_i128_ratio(obj_num, x_den, ctx.sense);
+
+    let mut primals = Vec::with_capacity(ctx.cols.len());
+    for (&b_slot, &nb_val) in ctx.col_to_basic.iter().zip(nonbasic_vals) {
+        if b_slot == u32::MAX {
+            primals.push(exact::Rational::from(i128::from(nb_val)));
+        } else {
+            let b_idx = usize::try_from(b_slot).ok()?;
+            let x_num = *x_b_nums.get(b_idx)?;
+            primals.push(rational_from_i128_pair(x_num, x_den));
+        }
+    }
+
+    Some(Some((objective, primals)))
+}
+
+fn verify_primals_big(
+    ctx: &EvalContext<'_>,
+    nonbasic_vals: &[i64],
+    x_b_nums: &[BigInt],
+    x_den: &BigInt,
+) -> Option<(exact::Rational, Vec<exact::Rational>)> {
+    for ((col, &b_slot), &nb_val) in ctx.cols.iter().zip(ctx.col_to_basic).zip(nonbasic_vals) {
+        if b_slot == u32::MAX {
+            if (!col.free_lower && nb_val < col.lower) || (!col.free_upper && nb_val > col.upper) {
+                return None;
+            }
+            continue;
+        }
+        let b_idx = usize::try_from(b_slot).ok()?;
+        let x_num = x_b_nums.get(b_idx)?;
+        if !col.free_lower && *x_num < x_den * col.lower {
+            return None;
+        }
+        if !col.free_upper && *x_num > x_den * col.upper {
+            return None;
+        }
+    }
+
+    for row in ctx.rows {
+        let mut basic_acc = BigInt::zero();
+        let mut nonbasic_acc = 0_i128;
+        let mut nonbasic_big: Option<BigInt> = None;
+        for (c_slot, coeff) in row.terms.iter() {
+            let c_idx = usize::try_from(c_slot).ok()?;
+            let &b_slot = ctx.col_to_basic.get(c_idx)?;
+            if b_slot == u32::MAX {
+                let &nb_val = nonbasic_vals.get(c_idx)?;
+                if nb_val == 0 {
+                    continue;
+                }
+                if let Some(ref mut big) = nonbasic_big {
+                    *big += BigInt::from(coeff) * BigInt::from(nb_val);
+                } else if let Some(prod) = i128::from(coeff).checked_mul(i128::from(nb_val))
+                    && let Some(next) = nonbasic_acc.checked_add(prod)
+                {
+                    nonbasic_acc = next;
+                } else {
+                    nonbasic_big = Some(
+                        BigInt::from(nonbasic_acc) + BigInt::from(coeff) * BigInt::from(nb_val),
+                    );
+                }
+            } else {
+                let b_idx = usize::try_from(b_slot).ok()?;
+                let x_num = x_b_nums.get(b_idx)?;
+                if !x_num.is_zero() {
+                    basic_acc += x_num * coeff;
+                }
+            }
+        }
+        let nb_total = nonbasic_big.unwrap_or_else(|| BigInt::from(nonbasic_acc));
+        let act_scaled = basic_acc + nb_total * x_den;
+        let ok = match row.range {
+            simplex_row::Range::Equal(v) => act_scaled == x_den * v,
+            simplex_row::Range::AtLeast(v) => act_scaled >= x_den * v,
+            simplex_row::Range::AtMost(v) => act_scaled <= x_den * v,
+            simplex_row::Range::Between(b) => {
+                act_scaled >= x_den * b.lower() && act_scaled <= x_den * b.upper()
+            }
+        };
+        if !ok {
+            return None;
+        }
+    }
+
+    let mut obj_num = BigInt::from(ctx.offset_min) * x_den;
+    for ((&c, &b_slot), &nb_val) in ctx
+        .costs_min
+        .iter()
+        .zip(ctx.col_to_basic)
+        .zip(nonbasic_vals)
+    {
+        if c == 0 {
+            continue;
+        }
+        if b_slot == u32::MAX {
+            if nb_val != 0 {
+                obj_num += (BigInt::from(c) * BigInt::from(nb_val)) * x_den;
+            }
+        } else {
+            let b_idx = usize::try_from(b_slot).ok()?;
+            let x_num = x_b_nums.get(b_idx)?;
+            if !x_num.is_zero() {
+                obj_num += x_num * c;
+            }
+        }
+    }
+    let objective = orient_big_ratio(&obj_num, x_den, ctx.sense);
+
+    let mut primals = Vec::with_capacity(ctx.cols.len());
+    for (&b_slot, &nb_val) in ctx.col_to_basic.iter().zip(nonbasic_vals) {
+        if b_slot == u32::MAX {
+            primals.push(exact::Rational::from(i128::from(nb_val)));
+        } else {
+            let b_idx = usize::try_from(b_slot).ok()?;
+            let x_num = x_b_nums.get(b_idx)?;
+            primals.push(rational_from_big_pair(x_num, x_den));
+        }
+    }
+
+    Some((objective, primals))
+}
+
+fn reconstruct_basis_fast(
+    view: &simplex_solution::View<'_>,
+    cols: &[ActiveCol],
+    rows: &[RowView<'_>],
+    costs_min: &[i64],
+    offset_min: i128,
+    sense: model::Sense,
+    need_duals: NeedDuals,
+) -> BasisSolve {
+    let Some(col_statuses) = cols
+        .iter()
+        .map(|col| view.status(col.id))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return BasisSolve::InvalidBasis;
+    };
+    let Some(row_statuses) = rows
+        .iter()
+        .map(|row| view.row_status(row.id))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return BasisSolve::InvalidBasis;
+    };
+
+    let mut col_to_basic = vec![u32::MAX; cols.len()];
+    let mut basic_cols = Vec::new();
+    let mut singly_steered = false;
+    let mut doubly_steered_nonzero = false;
+    for (c_idx, (col, &status)) in cols.iter().zip(&col_statuses).enumerate() {
+        match status {
+            basis::Status::Basic => {
+                let Ok(b_slot) = u32::try_from(basic_cols.len()) else {
+                    return BasisSolve::InvalidBasis;
+                };
+                let Ok(c_slot) = u32::try_from(c_idx) else {
+                    return BasisSolve::InvalidBasis;
+                };
+                if let Some(dst) = col_to_basic.get_mut(c_idx) {
+                    *dst = b_slot;
+                }
+                basic_cols.push(c_slot);
+            }
+            basis::Status::Lower => {
+                if col.free_lower {
+                    if !col.free_upper {
+                        singly_steered = true;
+                    } else if col.lower != 0 {
+                        doubly_steered_nonzero = true;
+                    }
+                }
+            }
+            basis::Status::Upper => {
+                if col.free_upper {
+                    if !col.free_lower {
+                        singly_steered = true;
+                    } else if col.upper != 0 {
+                        doubly_steered_nonzero = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut nonbasic_rows = Vec::new();
+    for (r_idx, &status) in row_statuses.iter().enumerate() {
+        if status != basis::Status::Basic {
+            let Ok(r_slot) = u32::try_from(r_idx) else {
+                return BasisSolve::InvalidBasis;
+            };
+            nonbasic_rows.push(r_slot);
+        }
+    }
+    if basic_cols.len() != nonbasic_rows.len() {
+        return BasisSolve::InvalidBasis;
+    }
+
+    let initial_steering = if singly_steered {
+        SteeringMode::AllowSteered
+    } else {
+        SteeringMode::ExactOnly
+    };
+    let mut nonbasic_vals = Vec::with_capacity(cols.len());
+    for (col, &status) in cols.iter().zip(&col_statuses) {
+        let Some(val) = assign_nonbasic_i64(col, status, initial_steering) else {
+            return BasisSolve::InvalidBasis;
+        };
+        nonbasic_vals.push(val);
+    }
+
+    let ctx = EvalContext {
+        cols,
+        rows,
+        costs_min,
+        offset_min,
+        col_statuses: &col_statuses,
+        row_statuses: &row_statuses,
+        col_to_basic: &col_to_basic,
+        nonbasic_rows: &nonbasic_rows,
+        sense,
+        need_duals,
+    };
+
+    let k = basic_cols.len();
+    if k == 0 {
+        let one = BigInt::one();
+        let Some(dual_out) = verify_duals_fast(&ctx, &[], &one) else {
+            return BasisSolve::InvalidBasis;
+        };
+        let Some((duals, reduced_costs)) = dual_out else {
+            return BasisSolve::InvalidBasis;
+        };
+
+        let primal_out = verify_primals_fast(&ctx, &nonbasic_vals, &[], &one).or_else(|| {
+            if singly_steered || !doubly_steered_nonzero {
+                return None;
+            }
+            let mut steered_vals = Vec::with_capacity(cols.len());
+            for (col, &status) in cols.iter().zip(&col_statuses) {
+                steered_vals.push(assign_nonbasic_i64(
+                    col,
+                    status,
+                    SteeringMode::AllowSteered,
+                )?);
+            }
+            verify_primals_fast(&ctx, &steered_vals, &[], &one)
+        });
+        let Some((objective, primals)) = primal_out else {
+            return BasisSolve::InvalidBasis;
+        };
+        let bound = objective.clone();
+        return BasisSolve::Exact(Box::new(VerifiedOptimal {
+            objective,
+            bound,
+            primals,
+            duals,
+            reduced_costs,
+        }));
+    }
+
+    let Some((primal_rhs, primal_rows)) = build_nonbasic_rhs(
+        rows,
+        &nonbasic_rows,
+        &row_statuses,
+        &col_to_basic,
+        &nonbasic_vals,
+        BasicRowTerms::Collect,
+    ) else {
+        return BasisSolve::InvalidBasis;
+    };
+
+    let mut dual_rhs = Vec::with_capacity(k);
+    for &c_slot in &basic_cols {
+        let c_idx = usize::try_from(c_slot).unwrap_or(usize::MAX);
+        let cost = costs_min.get(c_idx).copied().unwrap_or(0);
+        dual_rhs.push(BigInt::from(cost));
+    }
+
+    let Some(((mut x_b_nums, mut x_den), (mut y_n_nums, mut y_den))) =
+        dixon::solve_pair_i64_scaled(k, &primal_rows, &primal_rhs, &dual_rhs)
+    else {
+        return BasisSolve::NeedsFallback;
+    };
+    normalize_positive_den(&mut x_b_nums, &mut x_den);
+    normalize_positive_den(&mut y_n_nums, &mut y_den);
+
+    let Some(dual_out) = verify_duals_fast(&ctx, &y_n_nums, &y_den) else {
+        return BasisSolve::InvalidBasis;
+    };
+    let Some((duals, reduced_costs)) = dual_out else {
+        return BasisSolve::InvalidBasis;
+    };
+
+    if let Some((objective, primals)) = verify_primals_fast(&ctx, &nonbasic_vals, &x_b_nums, &x_den)
+    {
+        let bound = objective.clone();
+        return BasisSolve::Exact(Box::new(VerifiedOptimal {
+            objective,
+            bound,
+            primals,
+            duals,
+            reduced_costs,
+        }));
+    }
+
+    if !singly_steered && doubly_steered_nonzero {
+        let mut steered_vals = Vec::with_capacity(cols.len());
+        for (col, &status) in cols.iter().zip(&col_statuses) {
+            let Some(val) = assign_nonbasic_i64(col, status, SteeringMode::AllowSteered) else {
+                return BasisSolve::InvalidBasis;
+            };
+            steered_vals.push(val);
+        }
+        let Some((steered_rhs, _)) = build_nonbasic_rhs(
+            rows,
+            &nonbasic_rows,
+            &row_statuses,
+            &col_to_basic,
+            &steered_vals,
+            BasicRowTerms::Skip,
+        ) else {
+            return BasisSolve::InvalidBasis;
+        };
+        let Some((mut x2_nums, mut x2_den)) =
+            dixon::solve_i64_scaled(k, &primal_rows, &steered_rhs)
+        else {
+            return BasisSolve::NeedsFallback;
+        };
+        normalize_positive_den(&mut x2_nums, &mut x2_den);
+        if let Some((objective, primals)) =
+            verify_primals_fast(&ctx, &steered_vals, &x2_nums, &x2_den)
+        {
+            let bound = objective.clone();
+            return BasisSolve::Exact(Box::new(VerifiedOptimal {
+                objective,
+                bound,
+                primals,
+                duals,
+                reduced_costs,
+            }));
+        }
+    }
+
+    BasisSolve::InvalidBasis
+}
+
 enum FeasibilityCheck {
     Feasible(Vec<BigRational>),
     Infeasible(FarkasProof),
     Unknown,
 }
 
-fn check_zero_objective_feasibility(cols: &[ActiveCol], rows: &[RowMeta]) -> FeasibilityCheck {
+fn check_zero_objective_feasibility(cols: &[ActiveCol], rows: &[RowView<'_>]) -> FeasibilityCheck {
     let mut sb = simplex_builder::Builder::new();
     let mut new_cols = Vec::with_capacity(cols.len());
     for col in cols {
@@ -1965,7 +2865,7 @@ fn check_zero_objective_feasibility(cols: &[ActiveCol], rows: &[RowMeta]) -> Fea
         let Some(pairs) = row
             .terms
             .iter()
-            .map(|&(slot, coeff)| new_cols.get(slot as usize).map(|c| (c.id, coeff)))
+            .map(|(slot, coeff)| new_cols.get(slot as usize).map(|c| (c.id, coeff)))
             .collect::<Option<Vec<_>>>()
         else {
             return FeasibilityCheck::Unknown;
@@ -1976,16 +2876,16 @@ fn check_zero_objective_feasibility(cols: &[ActiveCol], rows: &[RowMeta]) -> Fea
         let Ok(id) = sb.row(terms, row.range) else {
             return FeasibilityCheck::Unknown;
         };
-        new_rows.push(RowMeta {
+        new_rows.push(RowView {
             id,
-            terms: row.terms.clone(),
+            terms: row.terms,
             range: row.range,
         });
     }
     let Ok((sb, _)) = sb.objective(simplex_term::Terms::default()) else {
         return FeasibilityCheck::Unknown;
     };
-    let mut eng = engine::Engine::new(Arc::new(sb.build()), simplex_settings::Settings::default());
+    let mut eng = engine::Engine::new(Arc::new(sb.build()), equilibrated_simplex_settings());
     let req = simplex_solve::Request {
         budget: simplex_solve::Budget {
             pivots: simplex_solve::Pivots::new(50_000),
@@ -1995,7 +2895,7 @@ fn check_zero_objective_feasibility(cols: &[ActiveCol], rows: &[RowMeta]) -> Fea
     };
     match eng.solve(req) {
         Ok(outcome::Outcome::Optimal(view)) => {
-            match reconstruct_primals(&view, &new_cols, &new_rows, true) {
+            match reconstruct_primals(&view, &new_cols, &new_rows, SteeringMode::AllowSteered) {
                 Some(primals) => FeasibilityCheck::Feasible(primals),
                 None => FeasibilityCheck::Unknown,
             }
