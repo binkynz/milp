@@ -30,8 +30,8 @@ use milp_simplex::engine::settings as simplex_settings;
 use milp_simplex::model::builder as simplex_builder;
 use milp_simplex::{
     basis, bound as simplex_bound, column as simplex_column, cut as simplex_cut, engine, outcome,
-    row as simplex_row, solution as simplex_solution, solve as simplex_solve, term as simplex_term,
-    trail,
+    presolve as simplex_presolve, row as simplex_row, solution as simplex_solution,
+    solve as simplex_solve, term as simplex_term, trail,
 };
 
 use crate::engine::completion;
@@ -1471,7 +1471,7 @@ fn build_engine_from_state(
         obj_pairs.push((col_id, min_coeff));
     }
     let obj_terms = simplex_term::Terms::from_values(obj_pairs).map_err(|_| Error::Overflow)?;
-    let (sb, _) = sb.objective(obj_terms).map_err(|_| Error::Overflow)?;
+    let (sb, _) = sb.lp_objective(obj_terms).map_err(|_| Error::Overflow)?;
     let simplex_engine = engine::Engine::new(Arc::new(sb.build()), equilibrated_simplex_settings());
 
     Ok((simplex_engine, col_meta, row_meta))
@@ -3012,6 +3012,140 @@ fn map_simplex_row_err(err: simplex_builder::Error) -> Error {
         },
         _ => Error::Overflow,
     }
+}
+
+pub(crate) struct OriginalLp<'a> {
+    pub(crate) cols: &'a [ActiveCol],
+    pub(crate) rows: &'a [RowView<'a>],
+    pub(crate) costs_min: &'a [i64],
+    pub(crate) offset_min: i128,
+    pub(crate) sense: model::Sense,
+}
+
+pub(crate) fn postsolve_and_verify_presolved(
+    stack: &simplex_presolve::PostsolveStack,
+    red_primals: &[exact::Rational],
+    red_obj_min: &exact::Rational,
+    orig: OriginalLp<'_>,
+) -> Option<VerifiedOptimal> {
+    let OriginalLp {
+        cols: orig_cols,
+        rows: orig_rows,
+        costs_min: orig_costs_min,
+        offset_min,
+        sense,
+    } = orig;
+    let n_orig = usize::try_from(stack.orig_columns()).ok()?;
+    if orig_cols.len() != n_orig || orig_costs_min.len() != n_orig {
+        return None;
+    }
+    let expected_red = stack.col_map().iter().filter(|m| m.is_some()).count();
+    if red_primals.len() != expected_red {
+        return None;
+    }
+
+    let mut primals = vec![BigRational::zero(); n_orig];
+    for (orig_slot, mapped) in stack.col_map().iter().enumerate() {
+        if let Some(red_slot) = mapped
+            && let Some(val) = red_primals.get(*red_slot as usize)
+            && let Some(dst) = primals.get_mut(orig_slot)
+        {
+            *dst = val.to_big();
+        }
+    }
+
+    for step in stack.steps().iter().rev() {
+        match step {
+            simplex_presolve::Reduction::FixedVar { col, value }
+            | simplex_presolve::Reduction::ParallelFixed { col, value, .. } => {
+                *primals.get_mut(*col as usize)? = BigRational::from_integer(BigInt::from(*value));
+            }
+            simplex_presolve::Reduction::SubstitutedCol {
+                col,
+                coeff,
+                rhs,
+                terms,
+            } => {
+                let mut acc = BigRational::from_integer(BigInt::from(*rhs));
+                for &(other, a) in terms {
+                    let x_other = primals.get(other as usize)?;
+                    acc -= x_other * BigInt::from(a);
+                }
+                *primals.get_mut(*col as usize)? = acc * BigInt::from(*coeff);
+            }
+            simplex_presolve::Reduction::ParallelMerged {
+                col,
+                partner,
+                partner_upper,
+                col_lower,
+                ..
+            } => {
+                let sum_val = primals.get(*partner as usize)?.clone();
+                let col_lo = BigRational::from_integer(BigInt::from(*col_lower));
+                let part_hi = BigRational::from_integer(BigInt::from(*partner_upper));
+                let cand = &sum_val - &col_lo;
+                let x_partner = if cand <= part_hi { cand } else { part_hi };
+                let x_col = &sum_val - &x_partner;
+                *primals.get_mut(*partner as usize)? = x_partner;
+                *primals.get_mut(*col as usize)? = x_col;
+            }
+            _ => return None,
+        }
+    }
+
+    for (col, val) in orig_cols.iter().zip(&primals) {
+        if !col.free_lower && *val < BigRational::from_integer(BigInt::from(col.lower)) {
+            return None;
+        }
+        if !col.free_upper && *val > BigRational::from_integer(BigInt::from(col.upper)) {
+            return None;
+        }
+    }
+    for row in orig_rows {
+        let mut act = BigRational::zero();
+        for (slot, coeff) in row.terms.iter() {
+            let v = primals.get(slot as usize)?;
+            act += v * BigInt::from(coeff);
+        }
+        let rat_i64 = |v: i64| BigRational::from_integer(BigInt::from(v));
+        let ok = match row.range {
+            simplex_row::Range::Equal(v) => act == rat_i64(v),
+            simplex_row::Range::AtLeast(v) => act >= rat_i64(v),
+            simplex_row::Range::AtMost(v) => act <= rat_i64(v),
+            simplex_row::Range::Between(b) => {
+                act >= rat_i64(b.lower()) && act <= rat_i64(b.upper())
+            }
+        };
+        if !ok {
+            return None;
+        }
+    }
+
+    let mut obj_min = BigRational::from_integer(BigInt::from(offset_min));
+    for (&c, x) in orig_costs_min.iter().zip(&primals) {
+        if c != 0 {
+            obj_min += x * BigInt::from(c);
+        }
+    }
+    let expected_obj_min = BigRational::from_integer(
+        BigInt::from(offset_min) + BigInt::from(stack.objective_offset()),
+    ) + red_obj_min.to_big() * BigInt::from(stack.objective_gcd());
+    if obj_min != expected_obj_min {
+        return None;
+    }
+
+    let oriented = match sense {
+        model::Sense::Minimize => exact::Rational::from_big(obj_min),
+        model::Sense::Maximize => exact::Rational::from_big(-obj_min),
+    };
+    let primal_vals = primals.into_iter().map(exact::Rational::from_big).collect();
+    Some(VerifiedOptimal {
+        objective: oriented.clone(),
+        bound: oriented,
+        primals: primal_vals,
+        duals: Vec::new(),
+        reduced_costs: Vec::new(),
+    })
 }
 
 #[cfg(test)]

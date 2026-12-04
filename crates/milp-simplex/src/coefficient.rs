@@ -7,8 +7,8 @@
 pub struct Coefficient(i64);
 
 impl Coefficient {
-    /// Maximum allowed absolute value (`2^40`) for a matrix or objective coefficient.
-    pub const LIMIT: i64 = 1 << 40;
+    /// Maximum allowed absolute value (`2^46`) for a matrix or objective coefficient.
+    pub const LIMIT: i64 = 1 << 46;
 
     /// Returns the underlying non-zero `i64` value.
     pub fn get(self) -> i64 {

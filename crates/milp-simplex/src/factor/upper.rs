@@ -502,6 +502,7 @@ pub(crate) struct Upper {
     pivots: table::Pivots,
     order: table::Order,
     pending: Vec<Reverse<u32>>,
+    small_pending: Vec<u32>,
     reach: reach::Reach,
     columns_packed: bool,
     rows_packed: bool,
@@ -524,6 +525,7 @@ impl Upper {
             pivots: table::Pivots::new(),
             order: table::Order::new(),
             pending: Vec::new(),
+            small_pending: Vec::new(),
             reach: reach::Reach::new(),
             columns_packed: false,
             rows_packed: false,
@@ -956,8 +958,32 @@ impl Upper {
         }
 
         work.clear();
-        let mut pending = BinaryHeap::from(std::mem::take(&mut self.pending));
-        pending.clear();
+        let mut small = std::mem::take(&mut self.small_pending);
+        small.clear();
+        let mut heap: Option<BinaryHeap<Reverse<u32>>> = None;
+        let push_rank = |rank: u32,
+                         small: &mut Vec<u32>,
+                         heap: &mut Option<BinaryHeap<Reverse<u32>>>,
+                         pending: &mut Vec<Reverse<u32>>| {
+            if let Some(h) = heap.as_mut() {
+                h.push(Reverse(rank));
+                return;
+            }
+            if small.len() < 32 {
+                // Keep descending order so `pop()` yields the minimum rank in O(1).
+                let pos = small.partition_point(|&r| r > rank);
+                small.insert(pos, rank);
+            } else {
+                let mut h = BinaryHeap::from(std::mem::take(pending));
+                h.clear();
+                for r in small.drain(..) {
+                    h.push(Reverse(r));
+                }
+                h.push(Reverse(rank));
+                *heap = Some(h);
+            }
+        };
+
         let by_pos = self.pivots.by_position_slice();
         let (w_values, w_member, w_index) = work.sparse_parts_mut();
         let (positions, values) = self.entries.row(leaving).ok_or(missing)?;
@@ -968,7 +994,7 @@ impl Upper {
                 if w_member.insert(u32::try_from(slot).unwrap_or(u32::MAX)) {
                     w_index.push(after);
                     let rank = by_pos.get(slot).ok_or(missing)?.1;
-                    pending.push(Reverse(rank));
+                    push_rank(rank, &mut small, &mut heap, &mut self.pending);
                 }
                 *dst += value;
             } else {
@@ -976,7 +1002,10 @@ impl Upper {
             }
         }
 
-        while let Some(Reverse(next)) = pending.pop() {
+        while let Some(next) = heap
+            .as_mut()
+            .map_or_else(|| small.pop(), |h| h.pop().map(|Reverse(r)| r))
+        {
             let pivot = self.order.at(next).ok_or(missing)?;
             let w_slot = w_values.get_mut(pivot.position.slot()).ok_or(missing)?;
             let value = *w_slot;
@@ -1004,7 +1033,7 @@ impl Upper {
                             if rank <= next {
                                 return Err(missing);
                             }
-                            pending.push(Reverse(rank));
+                            push_rank(rank, &mut small, &mut heap, &mut self.pending);
                         }
                         *dst += neg_mult * entry;
                     } else {
@@ -1015,7 +1044,10 @@ impl Upper {
         }
         etas.finish(leaving)?;
         work.clear();
-        self.pending = pending.into_vec();
+        self.small_pending = small;
+        if let Some(h) = heap {
+            self.pending = h.into_vec();
+        }
 
         entries = entries.saturating_add(self.entries.remove_row(leaving)?);
         let rank = self.order.move_to_end(leaving, position, diagonal)?;
@@ -1037,6 +1069,7 @@ impl Clone for Upper {
             pivots: self.pivots.clone(),
             order: self.order.clone(),
             pending: self.pending.clone(),
+            small_pending: self.small_pending.clone(),
             reach: self.reach.clone(),
             columns_packed: self.columns_packed,
             rows_packed: self.rows_packed,
@@ -1048,6 +1081,7 @@ impl Clone for Upper {
         self.pivots.clone_from(&source.pivots);
         self.order.clone_from(&source.order);
         self.pending.clone_from(&source.pending);
+        self.small_pending.clone_from(&source.small_pending);
         self.reach.clone_from(&source.reach);
         self.columns_packed = source.columns_packed;
         self.rows_packed = source.rows_packed;

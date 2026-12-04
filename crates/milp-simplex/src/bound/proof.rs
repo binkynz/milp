@@ -97,6 +97,7 @@ mod optimum {
 }
 
 use std::cmp::Ordering;
+use std::sync::{Mutex, PoisonError};
 
 use crate::bound::{self, correction, effort, evaluation, listing, multiplier, vertex};
 use crate::index::Key as _;
@@ -108,7 +109,8 @@ use crate::{certificate, column, counter, exact, index, invariant, model, row, s
 // view to ask for it.
 #[derive(Debug)]
 pub(crate) struct Proof {
-    scratch: Evaluated,
+    scratch: Option<Evaluated>,
+    leaving_scratch: Mutex<Option<Evaluated>>,
     // What the scratch's last bound was proved against; None once the rows it used changed.
     current: Option<certificate::Binding>,
     optimum: optimum::Optimum,
@@ -138,12 +140,13 @@ pub(crate) struct Ray<'a> {
 pub(crate) struct Verification;
 
 impl Proof {
-    pub(crate) fn new(rows: u32, columns: u32) -> Proof {
+    pub(crate) fn new(_rows: u32, _columns: u32) -> Proof {
         Proof {
-            scratch: Evaluated::new(rows, columns),
+            scratch: None,
+            leaving_scratch: Mutex::new(None),
             current: None,
             optimum: optimum::Optimum::new(),
-            vertex: vertex::Vertex::new(columns),
+            vertex: vertex::Vertex::new(),
             tallied: counter::Diagnostics::default(),
         }
     }
@@ -210,10 +213,13 @@ impl Proof {
         binding: certificate::Binding,
         counters: &mut counter::Counters,
     ) -> Result<Option<exact::Value>, invariant::Error> {
-        let reading = self.scratch.evaluate(model, scaling, state)?;
+        let scratch = self
+            .scratch
+            .get_or_insert_with(|| Evaluated::new(model.rows(), model.columns()));
+        let reading = scratch.evaluate(model, scaling, state)?;
         self.current = Some(binding);
         counters.passed_bound(model.pass());
-        counters.corrected(self.scratch.effort());
+        counters.corrected(scratch.effort());
 
         counters.read(reading);
         self.tallied.read(reading);
@@ -233,10 +239,19 @@ impl Proof {
         state: &state::State,
         counters: &mut counter::Counters,
     ) -> Result<Option<exact::Value>, invariant::Error> {
-        let mut evaluated = Evaluated::new(model.rows(), model.columns());
-        let reading = evaluated.evaluate(model, scaling, state)?;
+        let mut evaluated = self
+            .leaving_scratch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_else(|| Evaluated::new(model.rows(), model.columns()));
+        let reading = evaluated.evaluate(model, scaling, state);
         counters.corrected(evaluated.effort());
-        Ok(reading.value())
+        *self
+            .leaving_scratch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(evaluated);
+        Ok(reading?.value())
     }
 
     // The corrections the bounds counted so far tried, with the standing optimum's once its
@@ -251,20 +266,24 @@ impl Proof {
 
     // The evaluation of the last bound `current` read, while it was read against `binding`.
     pub(crate) fn last(&self, binding: certificate::Binding) -> Option<&Evaluated> {
-        (self.current == Some(binding)).then_some(&self.scratch)
+        self.scratch
+            .as_ref()
+            .filter(|_| self.current == Some(binding))
     }
 
     // The corrected multipliers behind the last bound `current` evaluated, while it gave one.
     pub(crate) fn current_correction(
         &self,
     ) -> Option<(certificate::Binding, &correction::Correction)> {
-        self.current.zip(self.scratch.correction())
+        self.current
+            .zip(self.scratch.as_ref().and_then(Evaluated::correction))
     }
 
     // The wide pass's multipliers behind that same bound, where its multipliers leave 384 bits or
     // its value was floored, the list then proving the exact value above the floored bound.
     pub(crate) fn current_widened(&self) -> Option<(certificate::Binding, &listing::Widened)> {
-        self.current.zip(self.scratch.widened())
+        self.current
+            .zip(self.scratch.as_ref().and_then(Evaluated::widened))
     }
 
     // The multipliers of the last bound `current` evaluated, while it gave one, with what they
@@ -272,7 +291,8 @@ impl Proof {
     pub(crate) fn current_multipliers(
         &self,
     ) -> Option<(certificate::Binding, &[(row::Id, bound::Multiplier)])> {
-        self.current.zip(self.scratch.listed())
+        self.current
+            .zip(self.scratch.as_ref().and_then(Evaluated::listed))
     }
 
     // The bound from caller-supplied duals in model units, with scratch of its own so the
@@ -310,16 +330,16 @@ impl Proof {
         ray: Ray<'_>,
         counters: &mut counter::Counters,
     ) -> Result<Option<certificate::Farkas>, invariant::Error> {
-        let (margin, overflows) =
-            self.scratch
-                .certify(model, scaling, state, ray.rho, ray.direction)?;
+        let scratch = self
+            .scratch
+            .get_or_insert_with(|| Evaluated::new(model.rows(), model.columns()));
+        let (margin, overflows) = scratch.certify(model, scaling, state, ray.rho, ray.direction)?;
 
         for _ in 0..overflows {
             counters.overflowed();
         }
-        let farkas = margin.map(|margin| {
-            certificate::Farkas::new(self.scratch.ray().to_vec(), margin, ray.binding)
-        });
+        let farkas = margin
+            .map(|margin| certificate::Farkas::new(scratch.ray().to_vec(), margin, ray.binding));
         if farkas.is_some() {
             counters.certified();
         }

@@ -237,13 +237,33 @@ impl MipProblem {
                 Err(_) => return Err(Error::Engine),
             }
         }
+        let single_level =
+            self.objectives.levels().count() <= 1 && self.objectives.objectives().len() == 1;
         let objectives = self
             .objectives
             .objectives()
             .iter()
             .map(|obj| terms(obj.terms()))
             .collect::<Result<Vec<_>, _>>()?;
-        let (built, engine) = built.objectives(objectives).map_err(|_| Error::Engine)?;
+        let (built, engine) = match built.objectives(objectives) {
+            Ok(pair) => pair,
+            Err(rejected)
+                if single_level
+                    && matches!(
+                        rejected.error(),
+                        builder::Error::ObjectiveNotRepresentable { .. }
+                    ) =>
+            {
+                let first = self.objectives.objectives().first().ok_or(Error::Engine)?;
+                let first_terms = terms(first.terms())?;
+                let (built, id) = rejected
+                    .into_builder()
+                    .lp_objective(first_terms)
+                    .map_err(|_| Error::Engine)?;
+                (built, vec![id])
+            }
+            Err(_) => return Err(Error::Engine),
+        };
 
         Ok((built.build(), ids::EngineIds::new(col_ids, rows, engine)))
     }

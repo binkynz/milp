@@ -126,6 +126,9 @@ pub enum Crash {
     /// back once to the slack basis if initial factorization or residual verification fails at
     /// pivot zero.
     Triangular,
+    /// Use [`Crash::Triangular`] on models with at least `500` rows and `500` structural
+    /// columns, and [`Crash::Off`] on smaller models.
+    Auto,
 }
 
 /// Controls whether leaving-row selection scans infeasible rows or ranks them in a heap.
@@ -250,6 +253,14 @@ mod tests {
         assert_ne!(
             hash_of(&settings::Crash::Off),
             hash_of(&settings::Crash::Triangular)
+        );
+        assert_ne!(
+            hash_of(&settings::Crash::Off),
+            hash_of(&settings::Crash::Auto)
+        );
+        assert_ne!(
+            hash_of(&settings::Crash::Triangular),
+            hash_of(&settings::Crash::Auto)
         );
         assert_ne!(
             hash_of(&settings::Scaling::BoxRow),

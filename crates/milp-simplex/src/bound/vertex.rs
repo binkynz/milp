@@ -44,9 +44,9 @@ pub(crate) enum Scope {
 impl Vertex {
     const GRID: i32 = 128;
 
-    pub(crate) fn new(columns: u32) -> Vertex {
+    pub(crate) fn new() -> Vertex {
         Vertex {
-            columns: Vec::with_capacity(usize::try_from(columns).unwrap_or(0)),
+            columns: Vec::new(),
         }
     }
 
@@ -61,6 +61,8 @@ impl Vertex {
         };
 
         self.columns.clear();
+        self.columns
+            .reserve(usize::try_from(model.columns()).unwrap_or(0));
         for slot in 0..model.columns() {
             let var = index::Var::from_slot(slot);
             let value = state.primal().value(var)? * scaling.column_factor(var);
@@ -104,6 +106,9 @@ impl Vertex {
                 .ok_or(invariant::Error {
                     at: "vertex::activity",
                 })?;
+            if interval.lower == wide::Wide::ZERO && interval.upper == wide::Wide::ZERO {
+                continue;
+            }
             let coefficient = i128::from(coefficient);
             let (from, to) = if coefficient < 0 {
                 (interval.upper, interval.lower)
@@ -262,7 +267,7 @@ mod tests {
         let scaling = scale::Scaling::new(&model);
         let state = state::State::slack(&model, &scaling);
 
-        vertex::Vertex::new(model.columns())
+        vertex::Vertex::new()
             .check(&model, &scaling, &state)
             .unwrap()
     }

@@ -21,6 +21,8 @@ use crate::{index, invariant, sparse, tolerance};
 // of ρ_r, and the pattern of α_r is tidied after, so that order changes no bit.
 #[derive(Debug)]
 pub(crate) struct Nonbasic {
+    // True when no row reaches `PRICE_DENSE_ROW`, skipping all per-entry/column buffers.
+    empty: bool,
     // Whether each row is kept, where its block starts and how many entries it holds.
     kept: Vec<bool>,
     start: Vec<u32>,
@@ -50,6 +52,23 @@ impl Nonbasic {
         let kept: Vec<bool> = (0..rows)
             .map(|row| by_row.length(row).unwrap_or(0) >= tolerance::PRICE_DENSE_ROW)
             .collect();
+        if !kept.iter().any(|&row_kept| row_kept) {
+            return Nonbasic {
+                empty: true,
+                kept,
+                start: Vec::new(),
+                held: Vec::new(),
+                var: Vec::new(),
+                value: Vec::new(),
+                holds: Vec::new(),
+                row: Vec::new(),
+                entry_value: Vec::new(),
+                slot: Vec::new(),
+                column_start: Vec::new(),
+                column: Vec::new(),
+                upkeep: 0,
+            };
+        }
         let start: Vec<u32> = std::iter::once(0)
             .chain((0..rows).zip(&kept).scan(0_u32, |total, (row, &kept)| {
                 let length = u32::try_from(by_row.length(row).unwrap_or(0)).unwrap_or(u32::MAX);
@@ -95,6 +114,7 @@ impl Nonbasic {
         }
 
         Nonbasic {
+            empty: false,
             kept,
             held: start
                 .windows(2)
@@ -117,15 +137,21 @@ impl Nonbasic {
     }
 
     pub(crate) fn keeps(&self, row: index::Row) -> bool {
-        self.kept.get(row.slot()).copied().unwrap_or(false)
+        !self.empty && self.kept.get(row.slot()).copied().unwrap_or(false)
     }
 
     pub(crate) fn row_len(&self, row: index::Row) -> Option<usize> {
+        if self.empty {
+            return Some(0);
+        }
         self.held.get(row.slot()).map(|&held| held as usize)
     }
 
     // The nonbasic entries of a kept row as contiguous slices, in no particular order.
     pub(crate) fn row_slices(&self, row: index::Row) -> Option<(&[index::Var], &[f64])> {
+        if self.empty {
+            return None;
+        }
         let begin = *self.start.get(row.slot())? as usize;
         let end = begin + *self.held.get(row.slot())? as usize;
         let vars = self.var.get(begin..end)?;
@@ -139,6 +165,9 @@ impl Nonbasic {
         &mut self,
         partition: &partition::Partition,
     ) -> Result<(), invariant::Error> {
+        if self.empty {
+            return Ok(());
+        }
         self.held.fill(0);
         self.slot.fill(Nonbasic::ABSENT);
         for slot in 0..self.structurals() {
@@ -156,6 +185,9 @@ impl Nonbasic {
         entering: index::Var,
         leaving: index::Var,
     ) -> Result<(), invariant::Error> {
+        if self.empty {
+            return Ok(());
+        }
         if entering.slot() < self.structurals() as usize {
             self.remove(entering)?;
         }
@@ -168,12 +200,19 @@ impl Nonbasic {
     // Just built and refilled afresh over a model with rows appended at once: the upkeep becomes
     // that of a refill over its leading `rows` rows only, the model the first of them made.
     pub(crate) fn refilled_to(&mut self, rows: usize) {
+        if self.empty {
+            self.upkeep = 0;
+            return;
+        }
         self.upkeep = self.held_through(rows);
     }
 
     // Adds the upkeep that refills over the models of each of `models` leading rows would count,
     // from the entries the rows hold now.
     pub(crate) fn refilled_over(&mut self, models: std::ops::Range<usize>) {
+        if self.empty {
+            return;
+        }
         let mut model = self.held_through(models.start);
         let mut over: u64 = 0;
         for row in models {
@@ -211,7 +250,7 @@ impl Nonbasic {
         let line = u32::try_from(row.slot()).map_err(|_| missing)?;
         let line_entries = by_row.line(line).ok_or(missing)?;
         if !self.keeps(row) {
-            return Ok(self.held.get(row.slot()).copied() == Some(0));
+            return Ok(self.empty || self.held.get(row.slot()).copied() == Some(0));
         }
         let begin = *self.start.get(row.slot()).ok_or(missing)?;
         let next_row = row.slot().checked_add(1).ok_or(missing)?;
@@ -347,7 +386,8 @@ impl Nonbasic {
 // back at it, or nothing while it is absent.
 impl PartialEq for Nonbasic {
     fn eq(&self, other: &Nonbasic) -> bool {
-        self.kept == other.kept
+        self.empty == other.empty
+            && self.kept == other.kept
             && self.start == other.start
             && self.held == other.held
             && self.row == other.row
@@ -368,6 +408,7 @@ impl PartialEq for Nonbasic {
 impl Clone for Nonbasic {
     fn clone(&self) -> Nonbasic {
         Nonbasic {
+            empty: self.empty,
             kept: self.kept.clone(),
             start: self.start.clone(),
             held: self.held.clone(),
@@ -384,6 +425,7 @@ impl Clone for Nonbasic {
     }
 
     fn clone_from(&mut self, source: &Nonbasic) {
+        self.empty = source.empty;
         self.kept.clone_from(&source.kept);
         self.start.clone_from(&source.start);
         self.held.clone_from(&source.held);

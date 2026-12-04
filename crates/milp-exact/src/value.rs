@@ -27,6 +27,18 @@ pub struct Value {
 }
 
 impl Value {
+    /// Additive identity (`0`).
+    pub const ZERO: Value = Value {
+        numerator: wide::Wide::ZERO,
+        exponent: 0,
+        denominator: wide::Wide::ONE,
+    };
+
+    /// Constructs an exact integer value `value`.
+    pub fn from_i128(value: i128) -> Value {
+        Value::new(wide::Wide::from_i128(value), 0)
+    }
+
     /// Constructs a dyadic value `numerator / 2^exponent`.
     pub fn new(numerator: wide::Wide, exponent: u16) -> Value {
         Value {
@@ -183,6 +195,44 @@ impl Value {
             exponent: self.exponent,
             denominator: self.denominator,
         })
+    }
+
+    /// Returns `self + other` in exact arithmetic, or `None` on 384-bit overflow.
+    pub fn checked_add(self, other: Value) -> Option<Value> {
+        let exponent = self.exponent.max(other.exponent);
+        let first = self
+            .numerator
+            .checked_mul(other.denominator)?
+            .checked_shl(u32::from(exponent - self.exponent))?;
+        let second = other
+            .numerator
+            .checked_mul(self.denominator)?
+            .checked_shl(u32::from(exponent - other.exponent))?;
+        let numerator = first.checked_add(second)?;
+        if self.dyadic() && other.dyadic() {
+            Some(Value::new(numerator, exponent))
+        } else {
+            Value::fraction(
+                numerator,
+                u32::from(exponent),
+                self.denominator.checked_mul(other.denominator)?,
+            )
+        }
+    }
+
+    /// Returns `self - other` in exact arithmetic, or `None` on 384-bit overflow.
+    pub fn checked_sub(self, other: Value) -> Option<Value> {
+        self.checked_add(other.negated()?)
+    }
+
+    /// Returns `self * factor` in exact arithmetic, or `None` on 384-bit overflow.
+    pub fn checked_mul_i128(self, factor: i128) -> Option<Value> {
+        let numerator = self.numerator.checked_mul_i128(factor)?;
+        if self.dyadic() {
+            Some(Value::new(numerator, self.exponent))
+        } else {
+            Value::fraction(numerator, u32::from(self.exponent), self.denominator)
+        }
     }
 
     /// Computes `floor((cutoff - self) / step)` in exact arithmetic for reduced-cost fixing,

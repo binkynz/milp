@@ -368,3 +368,40 @@ fn wide_row_spread_pure_lp_solves_via_model_and_lp_solver() {
     assert_eq!(lp_out.status(), lp::Status::Optimal);
     assert_eq!(lp_out.objective(), Some(&exact::Rational::from(720_935)));
 }
+
+#[test]
+fn direct_lp_presolve_reduces_and_postsolves_exact_optimum_with_offset() {
+    let mut mdl = model::Builder::new();
+    let fixed = mdl.add_continuous(3, 3).unwrap();
+    let free = mdl
+        .add_var(model::Bounds::free(), model::VarKind::Continuous)
+        .unwrap();
+    let p1 = mdl.add_continuous(0, 5).unwrap();
+    let p2 = mdl.add_continuous(0, 5).unwrap();
+    let mut extras = Vec::new();
+    for _ in 0..16 {
+        extras.push(mdl.add_continuous(0, 10).unwrap());
+    }
+    // free + 2*p1 + 2*p2 = 10; fixed = 3; extras[i] >= 1 (16 singleton rows)
+    mdl.add_eq([(free, 1), (p1, 2), (p2, 2)], 10).unwrap();
+    mdl.add_ge([(p1, 1), (p2, 1)], 3).unwrap();
+    for &ex in &extras {
+        mdl.add_ge([(ex, 1), (fixed, 1)], 4).unwrap();
+    }
+    // Redundant row over p1 + p2 <= 100
+    mdl.add_le([(p1, 1), (p2, 1)], 100).unwrap();
+
+    let mut obj = vec![(fixed, 10), (free, 3), (p1, 10), (p2, 10)];
+    for &ex in &extras {
+        obj.push((ex, 2));
+    }
+    mdl.set_objective_with_offset(model::Sense::Minimize, obj, 5)
+        .unwrap();
+    let built = mdl.build().unwrap();
+    let out = built.solve(&options::Options::default()).unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    // fixed=3 (30) + free=4,p1+p2=3 (12+30? 3*4 + 10*3 = 42) + 16*(2*1) (32) + offset(5) = 109
+    assert_eq!(out.objective(), Some(&exact::Rational::from(109)));
+    assert_eq!(out.bound(), Some(&exact::Rational::from(109)));
+    assert_eq!(out.stats().nodes, 0);
+}

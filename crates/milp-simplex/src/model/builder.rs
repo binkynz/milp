@@ -72,7 +72,7 @@ pub(crate) mod activity {
     }
 
     impl Activity {
-        // Saturation cannot happen: a line has at most 2^24 terms of at most 2^93 each.
+        // Saturation cannot happen: a line has at most 2^24 terms of at most 2^99 each.
         pub(crate) fn of(
             terms: impl IntoIterator<Item = (i64, column::Bounds, column::Steering)>,
         ) -> Activity {
@@ -239,9 +239,41 @@ impl Builder<Pending> {
         terms: term::Terms,
     ) -> Result<(Builder<Objectives>, objective::Id), Rejected> {
         match self.objective_line(&terms, 0) {
-            Ok((objective, line)) => Ok((self.ready(line, Vec::new()), objective)),
+            Ok((objective, line)) => Ok((
+                self.ready(line, Vec::new(), model::ObjectiveMode::MultiLevel),
+                objective,
+            )),
             Err(error) => Err(Rejected::new(self, error)),
         }
+    }
+
+    /// Registers a single-level LP minimization objective and transitions the builder to the ready
+    /// state without requiring its activity range to fit as a constraint row.
+    ///
+    /// Subsequent calls to [`Builder<Objectives>::objective`] on the returned builder fail with
+    /// [`Error::ObjectiveNotRepresentable`]. Fails with [`Rejected`] (returning the builder
+    /// unchanged) if any column is unknown or the objective limit is exceeded.
+    pub fn lp_objective(
+        self,
+        terms: term::Terms,
+    ) -> Result<(Builder<Objectives>, objective::Id), Rejected> {
+        let objective = match self.limits.objective(0) {
+            Ok(objective) => objective,
+            Err(error) => return Err(Rejected::new(self, error)),
+        };
+        let line = match self.columns.resolve(&terms) {
+            Ok(line) => line,
+            Err(error) => return Err(Rejected::new(self, error)),
+        };
+
+        Ok((
+            self.ready(
+                line.into_entries(),
+                Vec::new(),
+                model::ObjectiveMode::SingleLevel,
+            ),
+            objective,
+        ))
     }
 
     /// Registers one or more minimization objectives at once and transitions to the ready state.
@@ -264,16 +296,24 @@ impl Builder<Pending> {
 
         let mut lines = lines.into_iter();
         match lines.next() {
-            Some(first) => Ok((self.ready(first, lines.collect()), ids)),
+            Some(first) => Ok((
+                self.ready(first, lines.collect(), model::ObjectiveMode::MultiLevel),
+                ids,
+            )),
             None => Err(Rejected::new(self, Error::NoObjective)),
         }
     }
 
-    fn ready(self, first: model::Entries, rest: Vec<model::Entries>) -> Builder<Objectives> {
+    fn ready(
+        self,
+        first: model::Entries,
+        rest: Vec<model::Entries>,
+        mode: model::ObjectiveMode,
+    ) -> Builder<Objectives> {
         Builder {
             columns: self.columns,
             rows: self.rows,
-            objectives: Objectives::new(first, rest),
+            objectives: Objectives::new(first, rest, mode),
             limits: self.limits,
         }
     }
@@ -282,9 +322,14 @@ impl Builder<Pending> {
 impl Builder<Objectives> {
     /// Adds an additional minimization objective to the model.
     ///
-    /// Fails if any column is unknown, the objective activity range cannot be represented as a
-    /// row, or the objective count limit is exceeded. On error, the builder is left unchanged.
+    /// Fails if the builder was transitioned via [`Builder<Pending>::lp_objective`], if any
+    /// column is unknown, if the objective activity range cannot be represented as a row, or if
+    /// the objective count limit is exceeded. On error, the builder is left unchanged.
     pub fn objective(&mut self, terms: term::Terms) -> Result<objective::Id, Error> {
+        let objective = self.limits.objective(self.objectives.count())?;
+        if self.objectives.mode() == model::ObjectiveMode::SingleLevel {
+            return Err(Error::ObjectiveNotRepresentable { objective });
+        }
         let (objective, line) = self.objective_line(&terms, self.objectives.count())?;
 
         self.objectives.push(line);
@@ -297,9 +342,11 @@ impl Builder<Objectives> {
         let by_column = by_row.transposed(self.columns.count());
         let (columns, steering) = self.columns.into_boxes();
         let rows = self.rows.into_ranges();
+        let mode = self.objectives.mode();
 
         model::Model {
             steered: model::Model::any_steering(&steering, &rows),
+            mode,
             columns,
             steering,
             rows,
@@ -444,13 +491,23 @@ pub enum Quantity {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Objectives {
     lines: Vec<model::Entries>,
+    mode: model::ObjectiveMode,
 }
 
 impl Objectives {
-    fn new(first: model::Entries, rest: Vec<model::Entries>) -> Objectives {
+    fn new(
+        first: model::Entries,
+        rest: Vec<model::Entries>,
+        mode: model::ObjectiveMode,
+    ) -> Objectives {
         Objectives {
             lines: std::iter::once(first).chain(rest).collect(),
+            mode,
         }
+    }
+
+    fn mode(&self) -> model::ObjectiveMode {
+        self.mode
     }
 
     fn count(&self) -> usize {
@@ -1873,6 +1930,24 @@ mod tests {
                 objective: objective::Id::new(1),
             })
         );
+    }
+
+    #[test]
+    fn lp_objective_admits_wide_activity_and_rejects_second_level() {
+        let mut builder = builder::Builder::new();
+        let x = builder.column(bounds(0, BOUND)).unwrap();
+        let y = builder.column(bounds(0, 1)).unwrap();
+
+        let (mut builder, first) = builder.lp_objective(terms([(y, 1), (x, 2)])).unwrap();
+        assert_eq!(first, objective::Id::new(0));
+        assert_eq!(
+            builder.objective(terms([(y, 1)])),
+            Err(builder::Error::ObjectiveNotRepresentable {
+                objective: objective::Id::new(1),
+            })
+        );
+        let model = builder.build();
+        assert_eq!(model.objectives(), 1);
     }
 
     #[test]

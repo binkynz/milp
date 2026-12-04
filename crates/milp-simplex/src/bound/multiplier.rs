@@ -299,7 +299,7 @@ mod tests {
         let mut builder = builder::Builder::new();
         let columns = [
             builder.column(bounds(-BOUND, BOUND)).unwrap(),
-            builder.column(bounds(0, 1 << 12)).unwrap(),
+            builder.column(bounds(0, 1 << 6)).unwrap(),
             builder.column(bounds(-BOUND, BOUND)).unwrap(),
         ];
         builder

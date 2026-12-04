@@ -707,7 +707,7 @@ mod remedies {
         state.lose_moved();
         dual.basis.primal(&mut state, &scaling).unwrap();
 
-        let mut vertex = bound::vertex::Vertex::new(model.columns());
+        let mut vertex = bound::vertex::Vertex::new();
         assert_eq!(
             vertex.check(&model, &scaling, &state).unwrap(),
             bound::vertex::Fit::Outside

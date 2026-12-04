@@ -131,23 +131,34 @@ impl Workspace {
         state: &state::State,
         finish: PriceFinish,
     ) -> Result<(), invariant::Error> {
-        let density = self.rho.count() as f64 / f64::from(scaling.rows().max(1));
-        let by_rows = density < tolerance::PRICE_ROW_DENSITY || {
-            let rows: usize = self
-                .rho
+        let estimated_entries = || -> usize {
+            self.rho
                 .keys()
                 .map(|row| {
-                    let line = u32::try_from(row.slot()).unwrap_or(u32::MAX);
-                    scaling.by_row().length(line).unwrap_or(0) + 1
+                    if state.nonbasic().keeps(row) {
+                        state.nonbasic().row_len(row).unwrap_or(0)
+                    } else {
+                        let line = u32::try_from(row.slot()).unwrap_or(u32::MAX);
+                        scaling.by_row().length(line).unwrap_or(0)
+                    }
                 })
-                .sum();
+                .sum()
+        };
+        let density = self.rho.count() as f64 / f64::from(scaling.rows().max(1));
+        let wide_matrix = scaling.structurals() > scaling.rows().saturating_mul(4);
+        let mut cached_entries: Option<usize> = None;
+        let by_rows = (!wide_matrix && density < tolerance::PRICE_ROW_DENSITY) || {
+            let entries = estimated_entries();
+            cached_entries = Some(entries);
+            let rows = entries.saturating_add(self.rho.count());
             let columns = scaling.structurals() as usize + scaling.by_column().nonzeros();
             rows <= columns
         };
 
         self.row.clear();
         if by_rows {
-            self.price_rows(scaling, state)?;
+            let entries = cached_entries.unwrap_or_else(estimated_entries);
+            self.price_rows(scaling, state, entries)?;
             match finish {
                 PriceFinish::TidyExact => self.row.tidy(),
                 PriceFinish::TidyDense => self.row.tidy_dense(),
@@ -240,23 +251,12 @@ impl Workspace {
         &mut self,
         scaling: &scale::Scaling,
         state: &state::State,
+        estimated_entries: usize,
     ) -> Result<(), invariant::Error> {
         let missing = invariant::Error {
             at: "workspace::price_rows",
         };
         let partition = state.partition();
-        let estimated_entries: usize = self
-            .rho
-            .keys()
-            .map(|row| {
-                if state.nonbasic().keeps(row) {
-                    state.nonbasic().row_len(row).unwrap_or(0)
-                } else {
-                    let line = u32::try_from(row.slot()).unwrap_or(u32::MAX);
-                    scaling.by_row().length(line).unwrap_or(0)
-                }
-            })
-            .sum();
         let total_vars = (scaling.structurals() as usize).saturating_add(scaling.rows() as usize);
         let dense = total_vars > 0 && estimated_entries.saturating_mul(2) >= total_vars;
         let mut priced = 0_u64;

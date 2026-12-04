@@ -11,7 +11,7 @@ use milp_core::control::{net, work};
 use milp_core::lp::accounting;
 use milp_core::model::{ids, problem};
 use milp_search::settings as engine_settings_mod;
-use milp_simplex::{bound as simplex_bound, engine, outcome, solve as simplex_solve};
+use milp_simplex::{bound as simplex_bound, engine, outcome, presolve, solve as simplex_solve};
 
 use crate::engine::settings as map_settings;
 use crate::{exact, lp, model, options, solve};
@@ -27,7 +27,7 @@ pub(crate) fn try_solve_pure_lp(
     mdl: &model::Model,
     budget: options::Budget,
     safety_net: net::SafetyNet,
-    observer: Option<&mut dyn solve::Observer>,
+    mut observer: Option<&mut dyn solve::Observer>,
 ) -> DirectLpResult {
     let problem = mdl.base_problem();
     let sense = mdl
@@ -51,7 +51,14 @@ pub(crate) fn try_solve_pure_lp(
     let (built_lp, ids) = match problem.engine() {
         Ok(pair) => pair,
         Err(problem::Error::Unreachable) => {
-            emit_terminal_events(observer, level0, solve::Status::Infeasible, None, None, 0);
+            emit_terminal_events(
+                &mut observer,
+                level0,
+                solve::Status::Infeasible,
+                None,
+                None,
+                0,
+            );
             return DirectLpResult::Completed(Box::new(assemble_simple_outcome(
                 solve::Status::Infeasible,
                 solve::StopReason::Completed,
@@ -73,18 +80,6 @@ pub(crate) fn try_solve_pure_lp(
         }
     }
 
-    let mut simplex_engine =
-        engine::Engine::new(Arc::new(built_lp), lp::equilibrated_simplex_settings());
-    if let Some(obj_id) = ids.objective(listed.objective())
-        && simplex_engine.activate(obj_id).is_err()
-    {
-        return DirectLpResult::Fallback { spent_work: 0 };
-    }
-
-    let Some(active_cols) = build_active_cols(problem, &ids, &simplex_engine) else {
-        return DirectLpResult::Fallback { spent_work: 0 };
-    };
-
     let weights = engine_settings_mod::Settings::default().weights;
     let tick_limit = match budget {
         options::Budget::Unlimited => u64::MAX,
@@ -99,6 +94,39 @@ pub(crate) fn try_solve_pure_lp(
     )
     .unwrap_or(u32::MAX);
 
+    if built_lp.rows() >= 16
+        && let Some(presolved_result) = try_solve_presolved(
+            PresolvedSolveCtx {
+                problem,
+                ids: &ids,
+                built_lp: &built_lp,
+                costs_min: &costs_min,
+                offset_min,
+                sense,
+                level0,
+                weights,
+                tick_limit,
+                max_total_pivots,
+                safety_net,
+            },
+            &mut observer,
+        )
+    {
+        return presolved_result;
+    }
+
+    let mut simplex_engine =
+        engine::Engine::new(Arc::new(built_lp), lp::equilibrated_simplex_settings());
+    if let Some(obj_id) = ids.objective(listed.objective())
+        && simplex_engine.activate(obj_id).is_err()
+    {
+        return DirectLpResult::Fallback { spent_work: 0 };
+    }
+
+    let Some(active_cols) = build_active_cols(problem, &ids, &simplex_engine) else {
+        return DirectLpResult::Fallback { spent_work: 0 };
+    };
+
     let initial_counters = simplex_engine.counters();
     let mut work_units = 0_u64;
     let mut pivots_left = max_total_pivots;
@@ -106,7 +134,7 @@ pub(crate) fn try_solve_pure_lp(
     loop {
         if safety_net.fired() {
             emit_terminal_events(
-                observer,
+                &mut observer,
                 level0,
                 solve::Status::Unknown,
                 None,
@@ -126,7 +154,7 @@ pub(crate) fn try_solve_pure_lp(
         }
         if work_units >= tick_limit {
             emit_terminal_events(
-                observer,
+                &mut observer,
                 level0,
                 solve::Status::Unknown,
                 None,
@@ -203,7 +231,7 @@ pub(crate) fn try_solve_pure_lp(
         match step_result {
             StepResult::Infeasible => {
                 emit_terminal_events(
-                    observer,
+                    &mut observer,
                     level0,
                     solve::Status::Infeasible,
                     None,
@@ -224,7 +252,7 @@ pub(crate) fn try_solve_pure_lp(
             StepResult::Optimal(approx_root, evaluated) => match *evaluated {
                 lp::EvaluatedView::Optimal(opt) => {
                     emit_terminal_events(
-                        observer,
+                        &mut observer,
                         level0,
                         solve::Status::Optimal,
                         Some(&opt.objective),
@@ -272,7 +300,7 @@ pub(crate) fn try_solve_pure_lp(
                             .collect(),
                     );
                     emit_terminal_events(
-                        observer,
+                        &mut observer,
                         level0,
                         status,
                         objective.as_ref(),
@@ -292,7 +320,7 @@ pub(crate) fn try_solve_pure_lp(
                 }
                 lp::EvaluatedView::Infeasible(_) => {
                     emit_terminal_events(
-                        observer,
+                        &mut observer,
                         level0,
                         solve::Status::Infeasible,
                         None,
@@ -319,7 +347,7 @@ pub(crate) fn try_solve_pure_lp(
             StepResult::Budget => {
                 if pivots_left == 0 {
                     emit_terminal_events(
-                        observer,
+                        &mut observer,
                         level0,
                         solve::Status::Unknown,
                         None,
@@ -349,14 +377,14 @@ pub(crate) fn try_solve_pure_lp(
 }
 
 fn emit_terminal_events(
-    observer: Option<&mut dyn solve::Observer>,
+    observer: &mut Option<&mut dyn solve::Observer>,
     level: model::LevelId,
     status: solve::Status,
     incumbent: Option<&exact::Rational>,
     bound: Option<&exact::Rational>,
     work_units: u64,
 ) {
-    let Some(obs) = observer else {
+    let Some(obs) = observer.as_deref_mut() else {
         return;
     };
     obs.on_event(&solve::ProgressEvent::LevelStarted { level });
@@ -386,6 +414,358 @@ enum StepResult {
     Optimal(f64, Box<lp::EvaluatedView>),
     Budget,
     Fallback,
+}
+
+struct PresolvedSolveCtx<'a> {
+    problem: &'a problem::MipProblem,
+    ids: &'a ids::EngineIds,
+    built_lp: &'a milp_simplex::model::Model,
+    costs_min: &'a [i64],
+    offset_min: i128,
+    sense: model::Sense,
+    level0: model::LevelId,
+    weights: work::Weights,
+    tick_limit: u64,
+    max_total_pivots: u32,
+    safety_net: net::SafetyNet,
+}
+
+fn try_solve_presolved(
+    ctx: PresolvedSolveCtx<'_>,
+    observer: &mut Option<&mut dyn solve::Observer>,
+) -> Option<DirectLpResult> {
+    let presolved = match presolve::presolve(ctx.built_lp) {
+        presolve::Outcome::Infeasible => {
+            emit_terminal_events(
+                observer,
+                ctx.level0,
+                solve::Status::Infeasible,
+                None,
+                None,
+                0,
+            );
+            return Some(DirectLpResult::Completed(Box::new(
+                assemble_simple_outcome(
+                    solve::Status::Infeasible,
+                    solve::StopReason::Completed,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    0,
+                ),
+            )));
+        }
+        presolve::Outcome::Presolved(p) => p,
+        _ => return None,
+    };
+
+    if presolved.model().columns() >= ctx.built_lp.columns()
+        && presolved.model().rows() >= ctx.built_lp.rows()
+    {
+        return None;
+    }
+
+    let orig_cols: Vec<lp::ActiveCol> = ctx
+        .problem
+        .columns()
+        .iter()
+        .filter_map(|(col_id, listed)| {
+            let eng_col = ctx.ids.column(col_id)?;
+            Some(lp::ActiveCol {
+                id: eng_col,
+                lower: listed.lower().finite().unwrap_or(0),
+                upper: listed.upper().finite().unwrap_or(0),
+                free_lower: listed.lower().is_free(),
+                free_upper: listed.upper().is_free(),
+            })
+        })
+        .collect();
+    if orig_cols.len() != ctx.problem.columns().len() {
+        return None;
+    }
+    let orig_rows = build_row_views(ctx.problem, ctx.ids)?;
+
+    if presolved.model().columns() == 0 && presolved.model().rows() == 0 {
+        let opt = lp::postsolve_and_verify_presolved(
+            presolved.stack(),
+            &[],
+            &exact::Rational::zero(),
+            lp::OriginalLp {
+                cols: &orig_cols,
+                rows: &orig_rows,
+                costs_min: ctx.costs_min,
+                offset_min: ctx.offset_min,
+                sense: ctx.sense,
+            },
+        )?;
+        let approx_root = {
+            let raw = (ctx.offset_min + presolved.stack().objective_offset()) as f64;
+            match ctx.sense {
+                model::Sense::Minimize => raw,
+                model::Sense::Maximize => -raw,
+            }
+        };
+        emit_terminal_events(
+            observer,
+            ctx.level0,
+            solve::Status::Optimal,
+            Some(&opt.objective),
+            Some(&opt.bound),
+            0,
+        );
+        return Some(DirectLpResult::Completed(Box::new(
+            assemble_simple_outcome(
+                solve::Status::Optimal,
+                solve::StopReason::Completed,
+                Some(opt.objective),
+                Some(opt.bound),
+                Some(approx_root),
+                Some(solve::Solution::new(opt.primals)),
+                None,
+                0,
+            ),
+        )));
+    }
+
+    let red_cols: Vec<lp::ActiveCol> = presolved
+        .reduced_columns()
+        .iter()
+        .map(|c| lp::ActiveCol {
+            id: c.id,
+            lower: c.lower,
+            upper: c.upper,
+            free_lower: c.steering.lower,
+            free_upper: c.steering.upper,
+        })
+        .collect();
+    let red_rows: Vec<lp::RowView<'_>> = presolved
+        .reduced_rows()
+        .iter()
+        .map(|r| lp::RowView {
+            id: r.id,
+            terms: lp::RowTerms::Indexed(&r.terms),
+            range: r.range,
+        })
+        .collect();
+    let red_costs: Vec<i64> = presolved.reduced_columns().iter().map(|c| c.cost).collect();
+    let mut red_engine = engine::Engine::new(
+        Arc::new(presolved.model().clone()),
+        lp::equilibrated_simplex_settings(),
+    );
+    let initial_counters = red_engine.counters();
+    let mut work_units = 0_u64;
+    let mut pivots_left = ctx.max_total_pivots;
+
+    loop {
+        if ctx.safety_net.fired() {
+            emit_terminal_events(
+                observer,
+                ctx.level0,
+                solve::Status::Unknown,
+                None,
+                None,
+                work_units,
+            );
+            return Some(DirectLpResult::Completed(Box::new(
+                assemble_simple_outcome(
+                    solve::Status::Unknown,
+                    solve::StopReason::TimeLimit,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    work_units,
+                ),
+            )));
+        }
+        if work_units >= ctx.tick_limit {
+            emit_terminal_events(
+                observer,
+                ctx.level0,
+                solve::Status::Unknown,
+                None,
+                None,
+                work_units,
+            );
+            return Some(DirectLpResult::Completed(Box::new(
+                assemble_simple_outcome(
+                    solve::Status::Unknown,
+                    solve::StopReason::WorkLimit,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    work_units,
+                ),
+            )));
+        }
+
+        let before = red_engine.counters();
+        let ask = PURE_LP_CHUNK_PIVOTS.min(pivots_left);
+        let Ok(solved) = red_engine.solve(simplex_solve::Request {
+            budget: simplex_solve::Budget {
+                pivots: simplex_solve::Pivots::new(ask),
+            },
+            cutoff: None,
+            bound: simplex_solve::Bound::Asked,
+        }) else {
+            return None;
+        };
+        enum RedStep {
+            Infeasible,
+            Optimal(f64, Box<lp::EvaluatedView>),
+            Budget,
+            Fallback,
+        }
+        let step = match solved {
+            outcome::Outcome::Infeasible(_) => RedStep::Infeasible,
+            outcome::Outcome::Optimal(view) => {
+                let approx_root = {
+                    let raw = (view.objective() * (presolved.stack().objective_gcd() as f64))
+                        + (ctx.offset_min + presolved.stack().objective_offset()) as f64;
+                    match ctx.sense {
+                        model::Sense::Minimize => raw,
+                        model::Sense::Maximize => -raw,
+                    }
+                };
+                let evaluated = lp::evaluate_optimal_exact(
+                    &view,
+                    &red_cols,
+                    &red_rows,
+                    &red_costs,
+                    0,
+                    model::Sense::Minimize,
+                    lp::NeedDuals::No,
+                );
+                RedStep::Optimal(approx_root, Box::new(evaluated))
+            }
+            outcome::Outcome::Unsolved(u) if u.cause == outcome::Cause::Budget => RedStep::Budget,
+            outcome::Outcome::Cutoff(_) | outcome::Outcome::Unsolved(_) => RedStep::Fallback,
+        };
+        let after = red_engine.counters();
+        work_units = lp_work_units(initial_counters, after, ctx.weights);
+        let actual_pivots =
+            u32::try_from(after.pivots.saturating_sub(before.pivots)).unwrap_or(u32::MAX);
+        let deduct = if matches!(step, RedStep::Budget) && actual_pivots == 0 {
+            ask.max(1)
+        } else {
+            actual_pivots
+        };
+        pivots_left = pivots_left.saturating_sub(deduct);
+
+        match step {
+            RedStep::Infeasible => {
+                emit_terminal_events(
+                    observer,
+                    ctx.level0,
+                    solve::Status::Infeasible,
+                    None,
+                    None,
+                    work_units,
+                );
+                return Some(DirectLpResult::Completed(Box::new(
+                    assemble_simple_outcome(
+                        solve::Status::Infeasible,
+                        solve::StopReason::Completed,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        work_units,
+                    ),
+                )));
+            }
+            RedStep::Optimal(approx_root, evaluated) => match *evaluated {
+                lp::EvaluatedView::Optimal(red_opt) => {
+                    let opt = lp::postsolve_and_verify_presolved(
+                        presolved.stack(),
+                        &red_opt.primals,
+                        &red_opt.objective,
+                        lp::OriginalLp {
+                            cols: &orig_cols,
+                            rows: &orig_rows,
+                            costs_min: ctx.costs_min,
+                            offset_min: ctx.offset_min,
+                            sense: ctx.sense,
+                        },
+                    )?;
+                    emit_terminal_events(
+                        observer,
+                        ctx.level0,
+                        solve::Status::Optimal,
+                        Some(&opt.objective),
+                        Some(&opt.bound),
+                        work_units,
+                    );
+                    return Some(DirectLpResult::Completed(Box::new(
+                        assemble_simple_outcome(
+                            solve::Status::Optimal,
+                            solve::StopReason::Completed,
+                            Some(opt.objective),
+                            Some(opt.bound),
+                            Some(approx_root),
+                            Some(solve::Solution::new(opt.primals)),
+                            None,
+                            work_units,
+                        ),
+                    )));
+                }
+                lp::EvaluatedView::Infeasible(_) => {
+                    emit_terminal_events(
+                        observer,
+                        ctx.level0,
+                        solve::Status::Infeasible,
+                        None,
+                        None,
+                        work_units,
+                    );
+                    return Some(DirectLpResult::Completed(Box::new(
+                        assemble_simple_outcome(
+                            solve::Status::Infeasible,
+                            solve::StopReason::Completed,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            work_units,
+                        ),
+                    )));
+                }
+                lp::EvaluatedView::Unbounded { .. } | lp::EvaluatedView::Unsolved => return None,
+            },
+            RedStep::Budget => {
+                if pivots_left == 0 {
+                    emit_terminal_events(
+                        observer,
+                        ctx.level0,
+                        solve::Status::Unknown,
+                        None,
+                        None,
+                        work_units,
+                    );
+                    return Some(DirectLpResult::Completed(Box::new(
+                        assemble_simple_outcome(
+                            solve::Status::Unknown,
+                            solve::StopReason::WorkLimit,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            work_units,
+                        ),
+                    )));
+                }
+            }
+            RedStep::Fallback => return None,
+        }
+    }
 }
 
 fn build_active_cols(

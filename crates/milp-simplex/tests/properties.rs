@@ -97,6 +97,9 @@ fn value() -> impl Strategy<Value = i64> {
         Just(1 << 40),
         Just((1 << 40) + 1),
         Just(-(1 << 40)),
+        Just(1 << 46),
+        Just((1 << 46) + 1),
+        Just(-(1 << 46)),
         Just(1 << 53),
         Just((1 << 53) + 1),
         Just(-(1 << 53) - 1),
@@ -140,7 +143,7 @@ struct Reference {
 }
 
 impl Reference {
-    const COEFFICIENT: u64 = 1 << 40;
+    const COEFFICIENT: u64 = 1 << 46;
     const BOUND: i64 = 1 << 53;
 
     fn column(&self, lower: i64, upper: i64) -> Result<(), Failure> {

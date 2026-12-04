@@ -147,6 +147,10 @@ impl Engine {
         let state = match settings.dual.crash {
             settings::Crash::Off => state::State::slack(model, scaling),
             settings::Crash::Triangular => state::State::crash(model, scaling),
+            settings::Crash::Auto if model.rows() >= 500 && model.columns() >= 500 => {
+                state::State::crash(model, scaling)
+            }
+            settings::Crash::Auto => state::State::slack(model, scaling),
         };
         let mut dual = dual::Dual::new(scaling, settings);
         if state.partition().has_structurals(model.columns()) {

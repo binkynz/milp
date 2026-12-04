@@ -422,7 +422,7 @@ mod tests {
     #[test]
     fn coefficient_limit_matches_engine_limit() {
         assert_eq!(row::Row::COEFFICIENT_LIMIT, coefficient::Coefficient::LIMIT);
-        assert_eq!(row::Row::COEFFICIENT_LIMIT, 1_i64 << 40);
+        assert_eq!(row::Row::COEFFICIENT_LIMIT, 1_i64 << 46);
     }
 
     #[test]

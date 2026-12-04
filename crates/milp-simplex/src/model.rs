@@ -10,6 +10,14 @@ use crate::cut;
 use crate::index::Key as _;
 use crate::{bound, column, counter, identity, index, objective, row, sparse};
 
+/// Whether a model admits additional lexicographic objectives or is locked to one LP objective.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ObjectiveMode {
+    #[default]
+    MultiLevel,
+    SingleLevel,
+}
+
 /// An immutable, validated integer-data linear program shared across engines via `Arc`.
 ///
 /// Constructed through [`builder::Builder`]. Every structural column and row logical has finite
@@ -23,6 +31,7 @@ pub struct Model {
     steering: index::Vec<index::Var, column::Steering>,
     // Whether any column or row has a steering side, so a model with none skips every check.
     steered: bool,
+    mode: ObjectiveMode,
     rows: index::Vec<index::Row, row::Clipped>,
     objectives: Vec<Entries>,
     by_column: sparse::Lines<index::Row>,
@@ -136,6 +145,10 @@ impl Model {
             .map_or(column::Steering::NONE, |range| range.steering())
     }
 
+    pub(crate) fn is_single_level(&self) -> bool {
+        self.mode == ObjectiveMode::SingleLevel
+    }
+
     pub(crate) fn objective(&self, objective: objective::Id) -> Option<&[(index::Var, i64)]> {
         self.objectives
             .get(objective.get() as usize)
@@ -209,6 +222,7 @@ impl Model {
             columns: self.columns.clone(),
             steering: self.steering.clone(),
             steered: Model::any_steering(&self.steering, &rows),
+            mode: self.mode,
             rows,
             objectives: self.objectives.clone(),
             by_column: by_row.transposed(self.columns()),

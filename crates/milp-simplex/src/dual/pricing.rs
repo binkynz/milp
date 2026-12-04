@@ -2603,6 +2603,7 @@ mod selection {
             excluded: impl Fn(index::Position) -> bool,
         ) -> Result<Option<pivot::Leaving>, invariant::Error> {
             let mut best: Option<Choice> = None;
+            let mut best_threshold = 0.0_f64;
             let mut ordered = Order::Free;
             let rows = Rows::new(state, weights, allowance, "pricing::listed");
 
@@ -2617,7 +2618,14 @@ mod selection {
                 }
                 if !excluded(position) {
                     let weight = rows.weight(position)?;
-                    best = Choice::better(best, position, var, (infeasibility, weight));
+                    let sq = infeasibility * infeasibility;
+                    let below = best.is_some() && sq < best_threshold * weight;
+                    if !below {
+                        best = Choice::better(best, position, var, (infeasibility, weight));
+                        if let Some(top) = best {
+                            best_threshold = top.score * (1.0 - 1e-12);
+                        }
+                    }
                 }
                 Ok(true)
             })?;

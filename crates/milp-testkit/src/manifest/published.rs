@@ -58,7 +58,7 @@ pub struct PublishedMps {
 impl PublishedMps {
     /// Steering stand-in bound magnitude (`2^53`).
     pub const STEERING: i64 = 1 << 53;
-    const COEFFICIENT: i64 = 1 << 40;
+    const COEFFICIENT: i64 = 1 << 46;
 
     /// Lowers a parsed [`mps::Mps`] into a steered integer [`PublishedMps`].
     pub fn read(original: &mps::Mps) -> Result<PublishedMps, PublishedError> {

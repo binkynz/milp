@@ -49,7 +49,7 @@ pub enum ScalingError {
     /// Scaling a coefficient or right-hand side overflowed exact 64-bit integer limits.
     #[error("scaled coefficient or right-hand side overflowed exact i64 limits")]
     Overflow,
-    /// A scaled coefficient exceeded the engine coefficient limit (`±2^40`).
+    /// A scaled coefficient exceeded the engine coefficient limit (`±2^46`).
     #[error("scaled coefficient {coefficient} exceeds the exact engine limit")]
     CoefficientLimitExceeded {
         /// Out-of-range scaled integer coefficient.

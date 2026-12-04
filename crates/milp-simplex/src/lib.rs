@@ -34,6 +34,7 @@
 //! | [`engine`] | Stateful [`engine::Engine`], [`engine::settings::Settings`], and [`engine::rebuilt::Rebuilt`] |
 //! | [`solve`] | [`solve::Request`], deterministic [`solve::Budget`] / [`solve::Pivots`], and [`solve::Bound`] |
 //! | [`outcome`] | [`outcome::Outcome`] (`Optimal`, `Infeasible`, `Cutoff`, `Unsolved`) and [`outcome::Cause`] / [`outcome::Trouble`] |
+//! | [`presolve`] | Exact `i128` LP presolve reductions and primal postsolve reconstruction |
 //! | [`solution`], [`iterate`], [`tableau`], [`ray`] | Optimal [`solution::View`], stopped [`iterate::Iterate`], cut-separation [`tableau::Tableau`], and exact [`ray::Ray`] edges |
 //! | [`bound`] | Exact [`bound::Safe`] bounds, [`bound::Reduced`] costs, [`bound::correction::Correction`], [`bound::listing::Listing`], [`bound::deferred::Deferred`], and mutation enums |
 //! | [`certificate`] | Exact [`certificate::Farkas`] infeasibility proofs, [`certificate::Binding`], and confirmation errors |
@@ -115,6 +116,7 @@ pub mod iterate;
 pub mod model;
 pub mod objective;
 pub mod outcome;
+pub mod presolve;
 pub mod ray;
 pub mod row;
 pub mod solution;
