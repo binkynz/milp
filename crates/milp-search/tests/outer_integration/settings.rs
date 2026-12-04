@@ -106,12 +106,17 @@ fn the_calibrated_settings_are_the_measured_ones() {
                     defaults_settings.grain,
                 ),
                 tree_rens: milp_search::tree::settings::tree::TreeRens::Periodic {
-                    start: milp_search::tree::settings::Nodes::new(4),
-                    period: milp_search::tree::settings::Nodes::new(12),
-                    max_runs: 6,
+                    start: milp_search::tree::settings::Nodes::new(0),
+                    period: milp_search::tree::settings::Nodes::new(8),
+                    max_runs: 8,
                     grains: 32,
                 },
                 polish_gap: milp_search::tree::propagate::Switch::On,
+                restarts: milp_search::tree::settings::Restarts::Bounded {
+                    max_restarts: 3,
+                    cooldown_nodes: 256,
+                    min_activity: 256,
+                },
                 ..milp_search::tree::settings::Frontier::default()
             },
             propagation: milp_search::tree::settings::Propagation {
@@ -127,7 +132,7 @@ fn the_calibrated_settings_are_the_measured_ones() {
                 conflict: milp_search::conflict::Settings {
                     proofs: milp_search::conflict::Switch::On,
                     objective: milp_search::conflict::Switch::On,
-                    children: milp_search::conflict::Children::Skipped,
+                    children: milp_search::conflict::Children::AnalyzeClosed,
                     levels: milp_search::conflict::Levels::Last,
                     clauses: milp_search::conflict::Learning::On,
                     ..milp_search::conflict::Settings::default()
@@ -142,9 +147,10 @@ fn the_calibrated_settings_are_the_measured_ones() {
                     part: None
                 },
                 pump: milp_search::tree::pump::Settings {
+                    mode: milp_search::tree::pump::Mode::Objective,
                     seat: milp_search::tree::pump::Seat::RootLp,
                     work: 2,
-                    ..milp_search::tree::pump::Settings::feasibility()
+                    ..milp_search::tree::pump::Settings::default()
                 },
                 submit_per_64: 64,
                 ..milp_search::tree::settings::Level::default()

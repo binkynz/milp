@@ -143,6 +143,10 @@ mod state {
             self.values.get(slot).copied().unwrap_or(0)
         }
 
+        pub(super) fn violated_rows(&self) -> usize {
+            self.rows.iter().filter(|row| row.violated).count()
+        }
+
         pub(super) fn select(
             &self,
             activities: &activity::Activities<'_>,
@@ -495,13 +499,24 @@ impl<'a> ShiftPropagate<'a> {
             (state::Start::LpConfidence, share_2_5, 4_usize),
             (state::Start::LpCeil, limit, 0_usize),
         ];
+        let mut best_viols: Option<usize> = None;
         for (start, share, max_stack) in plan {
             let left = limit.saturating_sub(total_touched);
             if left == 0 {
                 break;
             }
             let cap = share.min(left);
-            let result = self.pass(bounds, lp_values, &costs, start, cap, max_stack);
+            let (result, initial_viols) = self.pass(
+                bounds,
+                lp_values,
+                &costs,
+                start,
+                cap,
+                (max_stack, best_viols),
+            );
+            if let Some(viols) = initial_viols {
+                best_viols = Some(best_viols.map_or(viols, |prev| prev.min(viols)));
+            }
             total_touched = total_touched.saturating_add(result.touched);
             if result.point.is_some() {
                 return Outcome {
@@ -535,26 +550,34 @@ impl<'a> ShiftPropagate<'a> {
         costs: &[i64],
         start: state::Start,
         limit: u64,
-        max_stack: usize,
-    ) -> Outcome {
+        (max_stack, best_viols): (usize, Option<usize>),
+    ) -> (Outcome, Option<usize>) {
         let mut activities = activity::Activities::new(self.problem, &[], &[]);
         for (slot, (lo, hi)) in bounds.iter().enumerate() {
             let Ok(col_u32) = u32::try_from(slot) else {
-                return Outcome::none(activities.touched());
+                return (Outcome::none(activities.touched()), None);
             };
             let id = column::Id::new(col_u32);
             if activities.place(id, (i128::from(*lo), i128::from(*hi))) != activity::Verdict::Holds
             {
-                return Outcome::none(activities.touched());
+                return (Outcome::none(activities.touched()), None);
             }
         }
         if activities.propagate(limit) != activity::Verdict::Holds {
-            return Outcome::none(activities.touched());
+            return (Outcome::none(activities.touched()), None);
         }
         let Some(mut work) = state::WorkState::new(self.problem, &activities, lp_values, start)
         else {
-            return Outcome::none(activities.touched());
+            return (Outcome::none(activities.touched()), None);
         };
+        let initial_viols = work.violated_rows();
+        if let Some(best) = best_viols
+            && start != state::Start::LpConfidence
+            && best > 0
+            && initial_viols > best.saturating_mul(2)
+        {
+            return (Outcome::none(activities.touched()), Some(initial_viols));
+        }
 
         let mut stack: Vec<Frame> = Vec::new();
         let mut trail: Vec<(usize, i128)> = Vec::new();
@@ -568,7 +591,7 @@ impl<'a> ShiftPropagate<'a> {
                         break;
                     };
                     let Some((lo, hi)) = activities.range(chosen) else {
-                        return Outcome::none(activities.touched());
+                        return (Outcome::none(activities.touched()), Some(initial_viols));
                     };
                     let raw = work.candidates(chosen, (lo, hi), lp_values, &activities);
                     let cost = costs.get(chosen.slot()).copied().unwrap_or(0);
@@ -623,32 +646,35 @@ impl<'a> ShiftPropagate<'a> {
                         activities.undo(mark);
                         backtracks = backtracks.saturating_add(1);
                         if backtracks > ShiftPropagate::MAX_BACKTRACKS {
-                            return Outcome::none(activities.touched());
+                            return (Outcome::none(activities.touched()), Some(initial_viols));
                         }
                     }
                     activity::Verdict::Spent => {
-                        return Outcome::none(activities.touched());
+                        return (Outcome::none(activities.touched()), Some(initial_viols));
                     }
                 }
             }
             if !fixed {
                 let Some(frame) = stack.pop() else {
-                    return Outcome::none(activities.touched());
+                    return (Outcome::none(activities.touched()), Some(initial_viols));
                 };
                 activities.undo(frame.mark);
                 work.undo_trail(frame.trail_len, self.problem, &activities, &mut trail);
                 backtracks = backtracks.saturating_add(1);
                 if backtracks > ShiftPropagate::MAX_BACKTRACKS {
-                    return Outcome::none(activities.touched());
+                    return (Outcome::none(activities.touched()), Some(initial_viols));
                 }
                 pending = Some((frame.column, frame.remaining));
             }
         }
 
-        Outcome {
-            point: work.build_point(self.problem, &activities),
-            touched: activities.touched(),
-        }
+        (
+            Outcome {
+                point: work.build_point(self.problem, &activities),
+                touched: activities.touched(),
+            },
+            Some(initial_viols),
+        )
     }
 }
 

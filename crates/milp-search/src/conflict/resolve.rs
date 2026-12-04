@@ -12,40 +12,74 @@ mod explain {
     //!
     //! - Tobias Achterberg (2007). Constraint Integer Programming. PhD thesis, Technische Universität Berlin. Published by Cuvillier, Göttingen, 2009.
 
+    use std::cmp::Reverse;
     use std::collections::BTreeMap;
 
+    use milp_core::cut;
     use milp_core::lp::analysis;
-    use milp_core::lp::{column, propagation};
+    use milp_core::lp::{column, propagation, trail as lp_trail};
     use milp_core::model::column as core_column;
     use milp_simplex::bound;
 
     use crate::conflict::clause::literal;
     use crate::conflict::resolve::trail;
 
+    pub(super) struct ExplainBoxes<'a> {
+        pub(super) boxes: &'a BTreeMap<column::Id, (i64, i64)>,
+        pub(super) before_level: Option<&'a BTreeMap<column::Id, (i64, i64)>>,
+        pub(super) col_depths: Option<&'a BTreeMap<literal::SideKey, u32>>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum LinearExplain {
+        Pure(Vec<literal::Literal>, literal::Scope),
+        Partial {
+            integer_premises: Vec<literal::Literal>,
+            remaining_continuous: Vec<(column::Id, bound::Side, i64)>,
+            terms: Vec<(column::Id, i128)>,
+            rhs: i128,
+            scope: literal::Scope,
+        },
+    }
+
+    struct TermState {
+        col: column::Id,
+        coeff: i128,
+        req_side: bound::Side,
+        cur_val: i64,
+        base_val: Option<i64>,
+        d0_val: Option<i64>,
+        d0_scope: literal::Scope,
+        is_integer: bool,
+        tighter_than_base: bool,
+        at_current: bool,
+        depth: u32,
+    }
+
     impl<'a> super::Resolver<'a> {
         pub(super) fn explain_line_contradiction(
             &self,
             row_line: &analysis::Line<'_>,
-            boxes: &BTreeMap<column::Id, (i64, i64)>,
+            explain: &ExplainBoxes<'_>,
             touched: &mut u64,
-        ) -> Option<Vec<literal::Literal>> {
+        ) -> Option<(Vec<literal::Literal>, literal::Scope)> {
             let open = row_line.steering();
             if !open.upper
-                && let Some(premises) = self.explain_inequality(
+                && let Some(res) = self.explain_inequality(
                     row_line.terms(),
                     1,
                     i128::from(row_line.upper()),
                     None,
-                    boxes,
+                    explain,
                     touched,
                 )
             {
-                return Some(premises);
+                return Some(res);
             }
             if !open.lower
                 && let Some(rhs) = i128::from(row_line.lower()).checked_neg()
             {
-                return self.explain_inequality(row_line.terms(), -1, rhs, None, boxes, touched);
+                return self.explain_inequality(row_line.terms(), -1, rhs, None, explain, touched);
             }
 
             None
@@ -55,9 +89,9 @@ mod explain {
             &self,
             row_line: &analysis::Line<'_>,
             conclusion: literal::Literal,
-            boxes: &BTreeMap<column::Id, (i64, i64)>,
+            explain: &ExplainBoxes<'_>,
             touched: &mut u64,
-        ) -> Option<Vec<literal::Literal>> {
+        ) -> Option<(Vec<literal::Literal>, literal::Scope)> {
             let open = row_line.steering();
             let mut coeff = None;
             for &(id, a) in row_line.terms() {
@@ -88,7 +122,7 @@ mod explain {
                     1,
                     i128::from(row_line.upper()),
                     Some(conclusion),
-                    boxes,
+                    explain,
                     touched,
                 )
             } else {
@@ -96,24 +130,60 @@ mod explain {
                     return None;
                 }
                 let rhs = i128::from(row_line.lower()).checked_neg()?;
-                self.explain_inequality(row_line.terms(), -1, rhs, Some(conclusion), boxes, touched)
+                self.explain_inequality(
+                    row_line.terms(),
+                    -1,
+                    rhs,
+                    Some(conclusion),
+                    explain,
+                    touched,
+                )
             }
         }
 
-        // Core exact `i128` linear explanation with greedy bound widening (Achterberg 2007 §10.4).
-        // Inequality is `sum_j (sign * a_j) x_j <= rhs` (`sign` is `+1` or `-1`).
-        // If `conclusion` is `None`, explains infeasibility over `boxes`.
-        // If `conclusion` is `Some(L)`, explains why `L` is forced on integer column `L.column()`
-        // (equivalently, infeasibility when `L.column()` is clamped to `L.negated()`).
-        pub(super) fn explain_inequality(
+        fn depth_zero_bound(
+            node_trail: &lp_trail::Trail,
+            col: column::Id,
+            side: bound::Side,
+            base_val: Option<i64>,
+        ) -> Option<(i64, literal::Scope)> {
+            let mut best: Option<i64> = base_val;
+            let mut scope = literal::Scope::Global;
+            let mut tightened = false;
+            for entry in node_trail.entries() {
+                if entry.depth() != 0 {
+                    break;
+                }
+                if entry.change().column() != col || entry.change().side() != side {
+                    continue;
+                }
+                let val = entry.change().value();
+                let tighter = match (side, best) {
+                    (_, None) => true,
+                    (bound::Side::Lower, Some(b)) => val > b,
+                    (bound::Side::Upper, Some(b)) => val < b,
+                };
+                if tighter {
+                    best = Some(val);
+                    tightened = true;
+                    let entry_scope = match entry.reason() {
+                        lp_trail::Reason::Model(_) => literal::Scope::Global,
+                        _ => literal::Scope::Level,
+                    };
+                    scope = scope.join(entry_scope);
+                }
+            }
+            tightened.then_some((best?, scope))
+        }
+
+        pub(super) fn explain_inequality_partial(
             &self,
-            terms: &[(column::Id, i64)],
-            sign: i128,
+            terms: &[(column::Id, i128)],
             rhs: i128,
             conclusion: Option<literal::Literal>,
-            boxes: &BTreeMap<column::Id, (i64, i64)>,
+            explain: &ExplainBoxes<'_>,
             touched: &mut u64,
-        ) -> Option<Vec<literal::Literal>> {
+        ) -> Option<LinearExplain> {
             if *touched >= self.max_reads {
                 return None;
             }
@@ -133,22 +203,11 @@ mod explain {
                 None => None,
             };
 
-            struct TermState {
-                col: column::Id,
-                coeff: i128,
-                req_side: bound::Side,
-                cur_val: i64,
-                base_val: Option<i64>,
-                is_integer: bool,
-                tighter_than_base: bool,
-            }
-
             let mut min_activity = 0_i128;
             let mut active_terms: Vec<TermState> = Vec::with_capacity(terms.len());
             let mut saw_forced = forced_neg.is_none();
 
-            for &(col, a_raw) in terms {
-                let c = i128::from(a_raw).checked_mul(sign)?;
+            for &(col, c) in terms {
                 if c == 0 {
                     continue;
                 }
@@ -169,7 +228,7 @@ mod explain {
                     continue;
                 }
 
-                let cur = trail::read_box(boxes, node_trail, col);
+                let cur = trail::read_box(explain.boxes, node_trail, col);
                 let steer = node_trail.steered(col).steering(cur);
                 let req_side = if c > 0 {
                     bound::Side::Lower
@@ -207,6 +266,22 @@ mod explain {
                 };
                 let is_integer =
                     analysis.integrality(col) == Some(core_column::Integrality::Integer);
+                let (d0_val, d0_scope) = if !is_integer && tighter_than_base {
+                    match Self::depth_zero_bound(node_trail, col, req_side, base_val) {
+                        Some((v, sc)) => (Some(v), sc),
+                        None => (base_val, literal::Scope::Global),
+                    }
+                } else {
+                    (base_val, literal::Scope::Global)
+                };
+                let at_current = explain.before_level.is_some_and(|before| {
+                    let b = trail::read_box(before, node_trail, col);
+                    !trail::bound_met(cur_val, req_side, b, node_trail.steered(col))
+                });
+                let depth = explain
+                    .col_depths
+                    .and_then(|map| map.get(&literal::SideKey::new(col, req_side)).copied())
+                    .unwrap_or(0);
 
                 active_terms.push(TermState {
                     col,
@@ -214,8 +289,12 @@ mod explain {
                     req_side,
                     cur_val,
                     base_val,
+                    d0_val,
+                    d0_scope,
                     is_integer,
                     tighter_than_base,
+                    at_current,
+                    depth,
                 });
             }
 
@@ -228,33 +307,121 @@ mod explain {
                 return None;
             }
 
-            // Pass 1: Continuous columns tighter than base MUST be relaxed all the way to base,
-            // otherwise bail out cleanly (clauses only carry integer bound literals).
+            let mut out_scope = literal::Scope::Global;
+
+            // Pass 1: Continuous columns tighter than base/depth-0. Relax to `d0_val` (or `base_val`)
+            // when slack suffices; otherwise relax partially as far as `slack` permits.
+            let mut unresolved_continuous = false;
             for term in &mut active_terms {
                 if !term.tighter_than_base || term.is_integer {
                     continue;
                 }
-                let base_v = term.base_val?;
-                let abs_c = term.coeff.checked_abs()?;
-                let gap = match term.req_side {
-                    bound::Side::Lower => {
-                        i128::from(term.cur_val).checked_sub(i128::from(base_v))?
-                    }
-                    bound::Side::Upper => {
-                        i128::from(base_v).checked_sub(i128::from(term.cur_val))?
-                    }
+                let Some(abs_c) = term.coeff.checked_abs() else {
+                    unresolved_continuous = true;
+                    continue;
                 };
-                let cost = abs_c.checked_mul(gap)?;
-                if cost > slack {
-                    return None;
+                if let Some(target_v) = term.d0_val {
+                    let gap = match term.req_side {
+                        bound::Side::Lower => {
+                            i128::from(term.cur_val).checked_sub(i128::from(target_v))?
+                        }
+                        bound::Side::Upper => {
+                            i128::from(target_v).checked_sub(i128::from(term.cur_val))?
+                        }
+                    };
+                    if gap <= 0 {
+                        term.tighter_than_base = false;
+                        out_scope = out_scope.join(term.d0_scope);
+                        continue;
+                    }
+                    if let Some(cost) = abs_c.checked_mul(gap)
+                        && cost <= slack
+                    {
+                        slack = slack.checked_sub(cost)?;
+                        term.cur_val = target_v;
+                        term.tighter_than_base = false;
+                        out_scope = out_scope.join(term.d0_scope);
+                        continue;
+                    }
                 }
-                slack = slack.checked_sub(cost)?;
-                term.cur_val = base_v;
-                term.tighter_than_base = false;
+                if abs_c > 0 && slack >= abs_c {
+                    let max_delta = slack / abs_c;
+                    let candidate = match term.req_side {
+                        bound::Side::Lower => {
+                            let cand = i128::from(term.cur_val).checked_sub(max_delta)?;
+                            match term.d0_val {
+                                Some(b) => cand.max(i128::from(b)),
+                                None => cand.max(i128::from(i64::MIN)),
+                            }
+                        }
+                        bound::Side::Upper => {
+                            let cand = i128::from(term.cur_val).checked_add(max_delta)?;
+                            match term.d0_val {
+                                Some(b) => cand.min(i128::from(b)),
+                                None => cand.min(i128::from(i64::MAX)),
+                            }
+                        }
+                    };
+                    if let Ok(new_val) = i64::try_from(candidate) {
+                        let actual_delta = match term.req_side {
+                            bound::Side::Lower => {
+                                i128::from(term.cur_val).checked_sub(i128::from(new_val))?
+                            }
+                            bound::Side::Upper => {
+                                i128::from(new_val).checked_sub(i128::from(term.cur_val))?
+                            }
+                        };
+                        if actual_delta > 0 {
+                            let cost = abs_c.checked_mul(actual_delta)?;
+                            if cost <= slack {
+                                slack = slack.checked_sub(cost)?;
+                                term.cur_val = new_val;
+                                if term.d0_val == Some(new_val) {
+                                    term.tighter_than_base = false;
+                                    out_scope = out_scope.join(term.d0_scope);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                unresolved_continuous = true;
             }
 
+            // Sort integer candidate relaxations deterministically: earlier-depth / removable
+            // premises first (`at_current == false`), then higher depth, larger |coeff|, smaller col.
+            let mut order: Vec<usize> = (0..active_terms.len())
+                .filter(|&idx| {
+                    active_terms
+                        .get(idx)
+                        .is_some_and(|term| term.is_integer && term.tighter_than_base)
+                })
+                .collect();
+            order.sort_by(|&left_idx, &right_idx| {
+                let (Some(left), Some(right)) =
+                    (active_terms.get(left_idx), active_terms.get(right_idx))
+                else {
+                    return std::cmp::Ordering::Equal;
+                };
+                (
+                    left.at_current,
+                    Reverse(left.depth),
+                    Reverse(left.coeff.checked_abs().unwrap_or(i128::MAX)),
+                    left.col,
+                )
+                    .cmp(&(
+                        right.at_current,
+                        Reverse(right.depth),
+                        Reverse(right.coeff.checked_abs().unwrap_or(i128::MAX)),
+                        right.col,
+                    ))
+            });
+
             // Pass 2: Greedily drop non-base integer premises back to base whenever slack covers them.
-            for term in &mut active_terms {
+            for &idx in &order {
+                let Some(term) = active_terms.get_mut(idx) else {
+                    continue;
+                };
                 if !term.tighter_than_base || slack == 0 {
                     continue;
                 }
@@ -280,7 +447,10 @@ mod explain {
             }
 
             // Pass 3: Partially widen remaining integer premises using leftover slack.
-            for term in &mut active_terms {
+            for &idx in &order {
+                let Some(term) = active_terms.get_mut(idx) else {
+                    continue;
+                };
                 if !term.tighter_than_base || slack == 0 {
                     continue;
                 }
@@ -333,23 +503,33 @@ mod explain {
                 }
             }
 
-            // Exact self-verification: recompute min activity from the widened premises + base bounds
+            // Exact self-verification: recompute min activity from the widened premises + base/d0 bounds
             // and confirm the contradiction/implication still holds in exact `i128`.
             let mut check_activity = match forced_neg {
                 Some(neg) => {
-                    let (_, a_raw) = terms.iter().find(|(id, _)| *id == neg.column())?;
-                    let c = i128::from(*a_raw).checked_mul(sign)?;
+                    let (_, c) = terms.iter().find(|(id, _)| *id == neg.column())?;
                     c.checked_mul(i128::from(neg.value()))?
                 }
                 None => 0_i128,
             };
-            let mut result = Vec::new();
+            let mut integer_premises = Vec::new();
+            let mut remaining_continuous = Vec::new();
             for term in &active_terms {
                 let val = if term.tighter_than_base {
-                    result.push(literal::Literal::new(term.col, term.req_side, term.cur_val));
+                    if term.is_integer {
+                        integer_premises.push(literal::Literal::new(
+                            term.col,
+                            term.req_side,
+                            term.cur_val,
+                        ));
+                    } else {
+                        remaining_continuous.push((term.col, term.req_side, term.cur_val));
+                    }
                     term.cur_val
-                } else {
+                } else if term.is_integer {
                     term.base_val?
+                } else {
+                    term.d0_val.or(term.base_val)?
                 };
                 let contrib = term.coeff.checked_mul(i128::from(val))?;
                 check_activity = check_activity.checked_add(contrib)?;
@@ -362,7 +542,187 @@ mod explain {
                 return None;
             }
 
-            Some(result)
+            if !unresolved_continuous && remaining_continuous.is_empty() {
+                Some(LinearExplain::Pure(integer_premises, out_scope))
+            } else {
+                Some(LinearExplain::Partial {
+                    integer_premises,
+                    remaining_continuous,
+                    terms: terms.to_vec(),
+                    rhs,
+                    scope: out_scope,
+                })
+            }
+        }
+
+        // Attempts 1-step exact Fourier-Motzkin elimination of a single remaining continuous column
+        // against the model/pool row on the trail that tightened it.
+        fn eliminate_single_continuous(
+            &self,
+            terms: &[(column::Id, i128)],
+            rhs: i128,
+            (cont_col, cont_side): (column::Id, bound::Side),
+            conclusion: Option<literal::Literal>,
+            explain: &ExplainBoxes<'_>,
+            touched: &mut u64,
+        ) -> Option<(Vec<literal::Literal>, literal::Scope)> {
+            let entry = self.lp.trail().entries().iter().rev().find(|entry| {
+                entry.depth() > 0
+                    && entry.change().column() == cont_col
+                    && entry.change().side() == cont_side
+            })?;
+            let analysis = self.lp.analysis();
+            let c1 = terms
+                .iter()
+                .find(|(id, _)| *id == cont_col)
+                .map(|(_, c)| *c)?;
+            let mut combined: BTreeMap<column::Id, i128> = BTreeMap::new();
+            let (row_scope, rhs2, c2, row2_terms): (
+                literal::Scope,
+                i128,
+                i128,
+                Vec<(column::Id, i128)>,
+            ) = match entry.reason() {
+                lp_trail::Reason::Model(row_id) => {
+                    let row_line = analysis.problem_line(row_id)?;
+                    Self::align_row_for_cancel(self, &row_line, cont_col, c1)?
+                }
+                lp_trail::Reason::Pool(cut::RowRef::Conflict(at)) => {
+                    let (row, validity) = self.pool.conflict_row(at)?;
+                    let row_scope = self.validity_scope(validity, lp_trail::RangeSource::Model)?;
+                    let c2_raw = row
+                        .terms()
+                        .iter()
+                        .find(|(id, _)| *id == cont_col)
+                        .map(|(_, a)| *a)?;
+                    let c2 = i128::from(c2_raw).checked_neg()?;
+                    let rhs2 = i128::from(row.lower()).checked_neg()?;
+                    let row2_terms = row
+                        .terms()
+                        .iter()
+                        .map(|&(id, a)| Some((id, i128::from(a).checked_neg()?)))
+                        .collect::<Option<Vec<_>>>()?;
+                    (row_scope, rhs2, c2, row2_terms)
+                }
+                lp_trail::Reason::Pool(row_ref) => {
+                    let engine_row = self.lp.row(row_ref)?;
+                    let id = self.lp.current(engine_row).ok()?;
+                    let row_line = analysis.line(id)?;
+                    Self::align_row_for_cancel(self, &row_line, cont_col, c1)?
+                }
+                lp_trail::Reason::Appended(id) => {
+                    let row_line = analysis.line(id)?;
+                    Self::align_row_for_cancel(self, &row_line, cont_col, c1)?
+                }
+                _ => return None,
+            };
+            if c1 == 0 || c2 == 0 || (c1 > 0) == (c2 > 0) {
+                return None;
+            }
+            let (w1, w2) = (c2.checked_abs()?, c1.checked_abs()?);
+            for &(col, a) in terms {
+                let scaled = a.checked_mul(w1)?;
+                let entry = combined.entry(col).or_insert(0);
+                *entry = entry.checked_add(scaled)?;
+            }
+            for (col, a) in row2_terms {
+                let scaled = a.checked_mul(w2)?;
+                let entry = combined.entry(col).or_insert(0);
+                *entry = entry.checked_add(scaled)?;
+            }
+            combined.remove(&cont_col);
+            let comb_terms: Vec<(column::Id, i128)> =
+                combined.into_iter().filter(|(_, c)| *c != 0).collect();
+            let comb_rhs = rhs.checked_mul(w1)?.checked_add(rhs2.checked_mul(w2)?)?;
+            if let Some(LinearExplain::Pure(lits, sc)) =
+                self.explain_inequality_partial(&comb_terms, comb_rhs, conclusion, explain, touched)
+            {
+                return Some((lits, row_scope.join(sc)));
+            }
+
+            None
+        }
+
+        fn align_row_for_cancel(
+            &self,
+            row_line: &analysis::Line<'_>,
+            cont_col: column::Id,
+            c1: i128,
+        ) -> Option<(literal::Scope, i128, i128, Vec<(column::Id, i128)>)> {
+            let row_scope = self.line_scope(row_line)?;
+            let a2_raw = row_line
+                .terms()
+                .iter()
+                .find(|(id, _)| *id == cont_col)
+                .map(|(_, a)| *a)?;
+            let open = row_line.steering();
+            let (sign2, rhs2) = match (c1 > 0, a2_raw > 0) {
+                (true, true) | (false, false) => {
+                    if open.lower {
+                        return None;
+                    }
+                    (-1_i128, i128::from(row_line.lower()).checked_neg()?)
+                }
+                (true, false) | (false, true) => {
+                    if open.upper {
+                        return None;
+                    }
+                    (1_i128, i128::from(row_line.upper()))
+                }
+            };
+            let c2 = i128::from(a2_raw).checked_mul(sign2)?;
+            let terms = row_line
+                .terms()
+                .iter()
+                .map(|&(id, a)| Some((id, i128::from(a).checked_mul(sign2)?)))
+                .collect::<Option<Vec<_>>>()?;
+
+            Some((row_scope, rhs2, c2, terms))
+        }
+
+        // Core exact `i128` linear explanation with greedy bound widening (Achterberg 2007 §10.4).
+        // Inequality is `sum_j (sign * a_j) x_j <= rhs` (`sign` is `+1` or `-1`).
+        // If `conclusion` is `None`, explains infeasibility over `boxes`.
+        // If `conclusion` is `Some(L)`, explains why `L` is forced on integer column `L.column()`
+        // (equivalently, infeasibility when `L.column()` is clamped to `L.negated()`).
+        pub(super) fn explain_inequality(
+            &self,
+            terms: &[(column::Id, i64)],
+            sign: i128,
+            rhs: i128,
+            conclusion: Option<literal::Literal>,
+            explain: &ExplainBoxes<'_>,
+            touched: &mut u64,
+        ) -> Option<(Vec<literal::Literal>, literal::Scope)> {
+            let scaled: Option<Vec<(column::Id, i128)>> = terms
+                .iter()
+                .map(|&(col, a)| Some((col, i128::from(a).checked_mul(sign)?)))
+                .collect();
+            let scaled = scaled?;
+            match self.explain_inequality_partial(&scaled, rhs, conclusion, explain, touched)? {
+                LinearExplain::Pure(lits, scope) => Some((lits, scope)),
+                LinearExplain::Partial {
+                    remaining_continuous,
+                    terms: scaled_terms,
+                    rhs,
+                    scope: base_scope,
+                    ..
+                } => {
+                    if let [(cont_col, cont_side, _)] = remaining_continuous.as_slice()
+                        && let Some((lits, elim_scope)) = self.eliminate_single_continuous(
+                            &scaled_terms,
+                            rhs,
+                            (*cont_col, *cont_side),
+                            conclusion,
+                            explain,
+                            touched,
+                        )
+                    {
+                        return Some((lits, base_scope.join(elim_scope)));
+                    }
+                    None
+                }
+            }
         }
 
         // Computes the exact integer `(from, to)` implied on `column` by `row_line` over `boxes`.
@@ -445,6 +805,7 @@ mod trail {
     use milp_core::space::validity;
     use milp_simplex::{bound, column as engine_column};
 
+    use super::explain::ExplainBoxes;
     use crate::conflict::clause::literal;
 
     pub(super) struct TrailItem {
@@ -665,7 +1026,7 @@ mod trail {
         pub(super) fn seed_propagation(
             &self,
             source: propagation::Emptied,
-            boxes: &BTreeMap<column::Id, (i64, i64)>,
+            explain: &ExplainBoxes<'_>,
             premises: &mut PremiseSet<'_>,
             scope: &mut literal::Scope,
             touched: &mut u64,
@@ -679,12 +1040,12 @@ mod trail {
                     let Some(row_scope) = self.line_scope(&row_line) else {
                         return false;
                     };
-                    let Some(extracted) =
-                        self.explain_line_contradiction(&row_line, boxes, touched)
+                    let Some((extracted, ex_scope)) =
+                        self.explain_line_contradiction(&row_line, explain, touched)
                     else {
                         return false;
                     };
-                    *scope = scope.join(row_scope);
+                    *scope = scope.join(row_scope).join(ex_scope);
                     self.add_all_integer(extracted, premises)
                 }
                 propagation::Emptied::Column { column, line, .. } => {
@@ -698,62 +1059,62 @@ mod trail {
                         return false;
                     };
                     // First try direct row-activity contradiction.
-                    if let Some(extracted) =
-                        self.explain_line_contradiction(&row_line, boxes, touched)
+                    if let Some((extracted, ex_scope)) =
+                        self.explain_line_contradiction(&row_line, explain, touched)
                     {
-                        *scope = scope.join(row_scope);
+                        *scope = scope.join(row_scope).join(ex_scope);
                         return self.add_all_integer(extracted, premises);
                     }
 
-                    let cur = read_box(boxes, self.lp.trail(), column);
+                    let cur = read_box(explain.boxes, self.lp.trail(), column);
                     let steer = self.lp.trail().steered(column).steering(cur);
                     // Subcase 1: row forces `column >= cur.1 + 1`, contradicting finite `column <= cur.1`.
                     if !steer.upper
                         && let Some(above) = cur.1.checked_add(1)
-                        && let Some(extracted) = self.explain_line_implication(
+                        && let Some((extracted, ex_scope)) = self.explain_line_implication(
                             &row_line,
                             literal::Literal::new(column, bound::Side::Lower, above),
-                            boxes,
+                            explain,
                             touched,
                         )
                     {
-                        *scope = scope.join(row_scope);
+                        *scope = scope.join(row_scope).join(ex_scope);
                         premises.insert(literal::Literal::new(column, bound::Side::Upper, cur.1));
                         return self.add_all_integer(extracted, premises);
                     }
                     // Subcase 2: row forces `column <= cur.0 - 1`, contradicting finite `column >= cur.0`.
                     if !steer.lower
                         && let Some(below) = cur.0.checked_sub(1)
-                        && let Some(extracted) = self.explain_line_implication(
+                        && let Some((extracted, ex_scope)) = self.explain_line_implication(
                             &row_line,
                             literal::Literal::new(column, bound::Side::Upper, below),
-                            boxes,
+                            explain,
                             touched,
                         )
                     {
-                        *scope = scope.join(row_scope);
+                        *scope = scope.join(row_scope).join(ex_scope);
                         premises.insert(literal::Literal::new(column, bound::Side::Lower, cur.0));
                         return self.add_all_integer(extracted, premises);
                     }
                     // Subcase 3: integer rounding on a two-sided row forces `from > to` inside `[cur.0, cur.1]`.
                     if let Some((from, to)) =
-                        self.column_bounds_from_line(&row_line, column, boxes, touched)
+                        self.column_bounds_from_line(&row_line, column, explain.boxes, touched)
                         && from > to
                         && let Some(from_minus_1) = from.checked_sub(1)
-                        && let Some(p_lo) = self.explain_line_implication(
+                        && let Some((p_lo, s_lo)) = self.explain_line_implication(
                             &row_line,
                             literal::Literal::new(column, bound::Side::Lower, from),
-                            boxes,
+                            explain,
                             touched,
                         )
-                        && let Some(p_hi) = self.explain_line_implication(
+                        && let Some((p_hi, s_hi)) = self.explain_line_implication(
                             &row_line,
                             literal::Literal::new(column, bound::Side::Upper, from_minus_1),
-                            boxes,
+                            explain,
                             touched,
                         )
                     {
-                        *scope = scope.join(row_scope);
+                        *scope = scope.join(row_scope).join(s_lo).join(s_hi);
                         return self.add_all_integer(p_lo, premises)
                             && self.add_all_integer(p_hi, premises);
                     }
@@ -798,7 +1159,7 @@ mod trail {
         pub(super) fn seed_conflict_row(
             &self,
             at: cut::ConflictRef,
-            boxes: &BTreeMap<column::Id, (i64, i64)>,
+            explain: &ExplainBoxes<'_>,
             premises: &mut PremiseSet<'_>,
             scope: &mut literal::Scope,
             touched: &mut u64,
@@ -813,12 +1174,12 @@ mod trail {
             let Some(rhs) = i128::from(row.lower()).checked_neg() else {
                 return false;
             };
-            let Some(extracted) =
-                self.explain_inequality(row.terms(), -1, rhs, None, boxes, touched)
+            let Some((extracted, ex_scope)) =
+                self.explain_inequality(row.terms(), -1, rhs, None, explain, touched)
             else {
                 return false;
             };
-            *scope = scope.join(row_scope);
+            *scope = scope.join(row_scope).join(ex_scope);
 
             self.add_all_integer(extracted, premises)
         }
@@ -868,7 +1229,7 @@ mod trail {
     }
 }
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::cut;
 use milp_core::cut::pool;
@@ -896,6 +1257,7 @@ pub(crate) struct Resolver<'a> {
 
 impl<'a> Resolver<'a> {
     pub(crate) const MAX_STEPS: usize = 256;
+    pub(crate) const MAX_MIN_STEPS: usize = 64;
 
     pub(crate) fn new(
         lp: &'a lp::NodeLp,
@@ -972,23 +1334,51 @@ impl<'a> Resolver<'a> {
             }
         }
 
+        // Precompute `(col, side) -> depth` over earlier-depth trail entries (bounded) so Pass 2/3
+        // widening and LBD scoring run deterministically without repeated trail scans.
+        let mut col_depths: BTreeMap<literal::SideKey, u32> = BTreeMap::new();
+        let scan_cap = level_start.min(4_096);
+        for t_idx in 0..scan_cap {
+            if let Some(entry) = self.lp.trail().entries().get(t_idx) {
+                col_depths.insert(
+                    literal::SideKey::new(entry.change().column(), entry.change().side()),
+                    entry.depth(),
+                );
+            }
+        }
+
         let mut premises = trail::PremiseSet::new(self.lp.trail(), &before_level);
         let mut scope = literal::Scope::Global;
+        let mut resolved_columns: BTreeSet<column::Id> = BTreeSet::new();
+        let mut resolved_clauses: BTreeSet<lp_trail::ClauseRef> = BTreeSet::new();
+        let seed_explain = explain::ExplainBoxes {
+            boxes: &current,
+            before_level: Some(&before_level),
+            col_depths: Some(&col_depths),
+        };
 
         // Seed initial conflict premises.
         let seeded = match conflict {
-            Conflict::Propagation { source, .. } => {
-                self.seed_propagation(source, &current, &mut premises, &mut scope, &mut touched)
-            }
+            Conflict::Propagation { source, .. } => self.seed_propagation(
+                source,
+                &seed_explain,
+                &mut premises,
+                &mut scope,
+                &mut touched,
+            ),
             Conflict::Clause { id } => {
+                resolved_clauses.insert(id);
                 self.seed_clause(id, &current, &mut premises, &mut scope, &mut touched)
             }
             Conflict::Row { at } => {
-                self.seed_conflict_row(at, &current, &mut premises, &mut scope, &mut touched)
+                self.seed_conflict_row(at, &seed_explain, &mut premises, &mut scope, &mut touched)
             }
         };
         if !seeded {
             return Outcome::empty(touched, steps);
+        }
+        for (key, _) in premises.iter() {
+            resolved_columns.insert(key.column);
         }
 
         let max_premises = self.clauses.max_width().saturating_mul(4);
@@ -1054,10 +1444,15 @@ impl<'a> Resolver<'a> {
                 }
             }
 
+            let step_explain = explain::ExplainBoxes {
+                boxes: &current,
+                before_level: Some(&before_level),
+                col_depths: Some(&col_depths),
+            };
             let explained = self.explain_entry(
                 item.reason,
                 literal::Literal::new(item.column, item.side, req_val),
-                &current,
+                &step_explain,
                 &mut touched,
             );
 
@@ -1079,9 +1474,14 @@ impl<'a> Resolver<'a> {
                 continue;
             }
 
+            resolved_columns.insert(item.column);
+            if let lp_trail::Reason::Clause(cid) = item.reason {
+                resolved_clauses.insert(cid);
+            }
             premises.remove(item.column, item.side);
             scope = scope.join(reason_scope);
             for lit in new_premises {
+                resolved_columns.insert(lit.column());
                 premises.insert(lit);
             }
             steps = steps.saturating_add(1);
@@ -1090,10 +1490,28 @@ impl<'a> Resolver<'a> {
             }
         }
 
+        // Bounded recursive 1-UIP clause minimization over earlier-depth Clause/Clique/Implication
+        // trail reasons (Sörensson & Biere 2009 / Achterberg 2007).
+        if premises.len() > 1 && level_start > 0 && touched < self.max_reads {
+            let mut progress = MinProgress {
+                scope: &mut scope,
+                resolved_clauses: &mut resolved_clauses,
+                touched: &mut touched,
+            };
+            self.minimize_premises(
+                &view,
+                level_start,
+                &before_level,
+                &mut premises,
+                &mut progress,
+            );
+        }
+
         // Convert surviving premises into the negated disjunction.
         if premises.is_empty() {
             return Outcome::empty(touched, steps);
         }
+        let mut distinct_depths: BTreeSet<u32> = BTreeSet::new();
         let mut literals = Vec::with_capacity(premises.len());
         for (&key, &val) in premises.iter() {
             if self.lp.analysis().integrality(key.column) != Some(core_column::Integrality::Integer)
@@ -1103,6 +1521,11 @@ impl<'a> Resolver<'a> {
             let Some(neg) = literal::Literal::new(key.column, key.side, val).negated() else {
                 return Outcome::empty(touched, steps);
             };
+            resolved_columns.insert(key.column);
+            let lit_depth = self.premise_depth(&view, total_len, level_start, key, val);
+            if lit_depth > 0 {
+                distinct_depths.insert(lit_depth);
+            }
             literals.push(neg);
         }
         let Some(normalized) = literal::normalize_disjunction(literals) else {
@@ -1111,19 +1534,271 @@ impl<'a> Resolver<'a> {
         if normalized.is_empty() || normalized.len() > self.clauses.max_width() {
             return Outcome::empty(touched, steps);
         }
+        let lbd = u16::try_from(distinct_depths.len().max(1)).unwrap_or(u16::MAX);
 
         Outcome {
             clause: Some((normalized, scope)),
+            lbd,
+            resolved_columns: resolved_columns.into_iter().collect(),
+            resolved_clauses: resolved_clauses.into_iter().collect(),
             touched,
             steps,
         }
+    }
+
+    fn premise_depth(
+        &self,
+        view: &trail::CombinedTrail<'_>,
+        total_len: usize,
+        level_start: usize,
+        key: literal::SideKey,
+        val: i64,
+    ) -> u32 {
+        let mut current = trail::read_box(&BTreeMap::new(), self.lp.trail(), key.column);
+        for idx in (level_start..total_len).rev() {
+            let Some(item) = view.get(idx) else {
+                continue;
+            };
+            if item.column == key.column && item.side == key.side {
+                let steered = self.lp.trail().steered(key.column);
+                let mut before = current;
+                match key.side {
+                    bound::Side::Lower => before.0 = item.previous,
+                    bound::Side::Upper => before.1 = item.previous,
+                }
+                if !trail::bound_met(val, key.side, before, steered)
+                    && trail::bound_met(val, key.side, current, steered)
+                {
+                    return item.depth;
+                }
+                current = before;
+            }
+        }
+        let entries = self.lp.trail().entries();
+        let scan_end = level_start.min(entries.len());
+        let mut best_depth = 0_u32;
+        for entry in entries.iter().take(scan_end) {
+            if entry.change().column() == key.column && entry.change().side() == key.side {
+                let met = match key.side {
+                    bound::Side::Lower => entry.change().value() >= val,
+                    bound::Side::Upper => entry.change().value() <= val,
+                };
+                if met {
+                    return entry.depth();
+                }
+                best_depth = entry.depth();
+            }
+        }
+        best_depth
+    }
+
+    fn minimize_premises(
+        &self,
+        view: &trail::CombinedTrail<'_>,
+        level_start: usize,
+        before_level: &BTreeMap<column::Id, (i64, i64)>,
+        premises: &mut trail::PremiseSet<'_>,
+        progress: &mut MinProgress<'_>,
+    ) {
+        let earlier: Vec<(literal::SideKey, i64)> = premises
+            .iter()
+            .filter(|(key, val)| {
+                let before = trail::read_box(before_level, self.lp.trail(), key.column);
+                let steered = self.lp.trail().steered(key.column);
+                trail::bound_met(**val, key.side, before, steered)
+            })
+            .map(|(key, val)| (*key, *val))
+            .collect();
+        if earlier.is_empty() {
+            return;
+        }
+        let mut memo: BTreeMap<literal::Literal, Option<literal::Scope>> = BTreeMap::new();
+        let mut active: BTreeSet<literal::Literal> = BTreeSet::new();
+        let mut min_steps = 0_usize;
+
+        for (key, val) in earlier {
+            if premises.len() <= 1
+                || min_steps >= Self::MAX_MIN_STEPS
+                || *progress.touched >= self.max_reads
+            {
+                break;
+            }
+            let lit = literal::Literal::new(key.column, key.side, val);
+            let mut ctx = MinimizeCtx {
+                view,
+                level_start,
+                before_level,
+                premises,
+                memo: &mut memo,
+                active: &mut active,
+                resolved_clauses: progress.resolved_clauses,
+                steps: &mut min_steps,
+                touched: progress.touched,
+            };
+            if let Some(min_scope) = self.is_redundant(lit, true, level_start, &mut ctx) {
+                memo.insert(lit, Some(min_scope));
+                premises.remove(key.column, key.side);
+                *progress.scope = progress.scope.join(min_scope);
+            }
+        }
+    }
+
+    fn is_redundant(
+        &self,
+        lit: literal::Literal,
+        is_root: bool,
+        max_idx: usize,
+        ctx: &mut MinimizeCtx<'_, '_>,
+    ) -> Option<literal::Scope> {
+        let base_box = self.lp.trail().base().get(lit.column().slot()).copied()?;
+        let steered = self.lp.trail().steered(lit.column());
+        if !is_root {
+            if trail::bound_met(lit.value(), lit.side(), base_box, steered) {
+                return Some(literal::Scope::Global);
+            }
+            if let Some(req) = ctx.premises.get(lit.column(), lit.side()) {
+                let implied = match lit.side() {
+                    bound::Side::Lower => req >= lit.value(),
+                    bound::Side::Upper => req <= lit.value(),
+                };
+                if implied {
+                    return Some(literal::Scope::Global);
+                }
+            }
+            if let Some(cached) = ctx.memo.get(&lit) {
+                return *cached;
+            }
+        }
+        if *ctx.steps >= Self::MAX_MIN_STEPS
+            || *ctx.touched >= self.max_reads
+            || !ctx.active.insert(lit)
+        {
+            return None;
+        }
+
+        let found_entry = self.find_establishing_entry(ctx.view, max_idx, lit, ctx.touched);
+        let result = found_entry.and_then(|(e_idx, item)| match item.reason {
+            lp_trail::Reason::Clause(cid) => {
+                *ctx.steps = ctx.steps.saturating_add(1);
+                let cl = self.clauses.get(cid)?;
+                let mut matched = false;
+                let mut reqs = Vec::with_capacity(cl.literals().len().saturating_sub(1));
+                for &cl_lit in cl.literals() {
+                    let implies = cl_lit.column() == lit.column()
+                        && cl_lit.side() == lit.side()
+                        && match lit.side() {
+                            bound::Side::Lower => cl_lit.value() >= lit.value(),
+                            bound::Side::Upper => cl_lit.value() <= lit.value(),
+                        };
+                    if !matched && implies {
+                        matched = true;
+                        continue;
+                    }
+                    let req = cl_lit.negated()?;
+                    if self.lp.analysis().integrality(req.column())
+                        != Some(core_column::Integrality::Integer)
+                    {
+                        return None;
+                    }
+                    reqs.push(req);
+                }
+                if !matched {
+                    return None;
+                }
+                let mut combined = cl.scope();
+                for req in reqs {
+                    let sub_scope = self.is_redundant(req, false, e_idx, ctx)?;
+                    combined = combined.join(sub_scope);
+                }
+                ctx.resolved_clauses.insert(cid);
+                Some(combined)
+            }
+            lp_trail::Reason::Clique(_) | lp_trail::Reason::Implication(_) => {
+                if ctx.level_start.saturating_sub(e_idx) > 512 {
+                    return None;
+                }
+                *ctx.steps = ctx.steps.saturating_add(1);
+                let mut boxes = ctx.before_level.clone();
+                for back in (item.start..ctx.level_start).rev() {
+                    *ctx.touched = ctx.touched.saturating_add(1);
+                    if *ctx.touched >= self.max_reads {
+                        return None;
+                    }
+                    if let Some(earlier) = ctx.view.get(back) {
+                        trail::set_box(
+                            &mut boxes,
+                            self.lp.trail(),
+                            earlier.column,
+                            earlier.side,
+                            earlier.previous,
+                        );
+                    }
+                }
+                let explain = explain::ExplainBoxes {
+                    boxes: &boxes,
+                    before_level: None,
+                    col_depths: None,
+                };
+                let (reqs, reason_scope) =
+                    self.explain_entry(item.reason, lit, &explain, ctx.touched)?;
+                let mut combined = reason_scope;
+                for req in reqs {
+                    if self.lp.analysis().integrality(req.column())
+                        != Some(core_column::Integrality::Integer)
+                    {
+                        return None;
+                    }
+                    let sub_scope = self.is_redundant(req, false, item.start, ctx)?;
+                    combined = combined.join(sub_scope);
+                }
+                Some(combined)
+            }
+            _ => None,
+        });
+
+        ctx.active.remove(&lit);
+        ctx.memo.insert(lit, result);
+        result
+    }
+
+    fn find_establishing_entry(
+        &self,
+        view: &trail::CombinedTrail<'_>,
+        max_idx: usize,
+        lit: literal::Literal,
+        touched: &mut u64,
+    ) -> Option<(usize, trail::TrailItem)> {
+        let mut cur = trail::read_box(&BTreeMap::new(), self.lp.trail(), lit.column());
+        let steered = self.lp.trail().steered(lit.column());
+        let total = view.len();
+        for idx in (0..total).rev() {
+            *touched = touched.saturating_add(1);
+            if *touched >= self.max_reads {
+                return None;
+            }
+            let item = view.get(idx)?;
+            if item.column == lit.column() && item.side == lit.side() {
+                let after = cur;
+                match item.side {
+                    bound::Side::Lower => cur.0 = item.previous,
+                    bound::Side::Upper => cur.1 = item.previous,
+                }
+                if idx < max_idx
+                    && !trail::bound_met(lit.value(), lit.side(), cur, steered)
+                    && trail::bound_met(lit.value(), lit.side(), after, steered)
+                {
+                    return Some((idx, item));
+                }
+            }
+        }
+        None
     }
 
     fn explain_entry(
         &self,
         entry_reason: lp_trail::Reason,
         conclusion: literal::Literal,
-        boxes: &BTreeMap<column::Id, (i64, i64)>,
+        explain: &explain::ExplainBoxes<'_>,
         touched: &mut u64,
     ) -> Option<(Vec<literal::Literal>, literal::Scope)> {
         let analysis = self.lp.analysis();
@@ -1131,39 +1806,39 @@ impl<'a> Resolver<'a> {
             lp_trail::Reason::Model(row_id) => {
                 let row_line = analysis.problem_line(row_id)?;
                 let row_scope = self.line_scope(&row_line)?;
-                let premises =
-                    self.explain_line_implication(&row_line, conclusion, boxes, touched)?;
-                Some((premises, row_scope))
+                let (premises, ex_scope) =
+                    self.explain_line_implication(&row_line, conclusion, explain, touched)?;
+                Some((premises, row_scope.join(ex_scope)))
             }
             lp_trail::Reason::Pool(cut::RowRef::Conflict(at)) => {
                 let (row, validity) = self.pool.conflict_row(at)?;
                 let row_scope = self.validity_scope(validity, lp_trail::RangeSource::Model)?;
                 let rhs = i128::from(row.lower()).checked_neg()?;
-                let premises = self.explain_inequality(
+                let (premises, ex_scope) = self.explain_inequality(
                     row.terms(),
                     -1,
                     rhs,
                     Some(conclusion),
-                    boxes,
+                    explain,
                     touched,
                 )?;
-                Some((premises, row_scope))
+                Some((premises, row_scope.join(ex_scope)))
             }
             lp_trail::Reason::Pool(row_ref) => {
                 let engine_row = self.lp.row(row_ref)?;
                 let id = self.lp.current(engine_row).ok()?;
                 let row_line = analysis.line(id)?;
                 let row_scope = self.line_scope(&row_line)?;
-                let premises =
-                    self.explain_line_implication(&row_line, conclusion, boxes, touched)?;
-                Some((premises, row_scope))
+                let (premises, ex_scope) =
+                    self.explain_line_implication(&row_line, conclusion, explain, touched)?;
+                Some((premises, row_scope.join(ex_scope)))
             }
             lp_trail::Reason::Appended(id) => {
                 let row_line = analysis.line(id)?;
                 let row_scope = self.line_scope(&row_line)?;
-                let premises =
-                    self.explain_line_implication(&row_line, conclusion, boxes, touched)?;
-                Some((premises, row_scope))
+                let (premises, ex_scope) =
+                    self.explain_line_implication(&row_line, conclusion, explain, touched)?;
+                Some((premises, row_scope.join(ex_scope)))
             }
             lp_trail::Reason::Clause(cid) => {
                 let cl = self.clauses.get(cid)?;
@@ -1184,7 +1859,7 @@ impl<'a> Resolver<'a> {
                         matched = true;
                         continue;
                     }
-                    let cur = trail::read_box(boxes, self.lp.trail(), lit.column());
+                    let cur = trail::read_box(explain.boxes, self.lp.trail(), lit.column());
                     let steer = self.lp.trail().steered(lit.column()).steering(cur);
                     if lit.evaluate(cur, steer) != literal::State::Falsified {
                         return None;
@@ -1208,10 +1883,10 @@ impl<'a> Resolver<'a> {
                     let Some(row_scope) = self.line_scope(&row_line) else {
                         continue;
                     };
-                    if let Some(premises) =
-                        self.explain_line_implication(&row_line, conclusion, boxes, touched)
+                    if let Some((premises, ex_scope)) =
+                        self.explain_line_implication(&row_line, conclusion, explain, touched)
                     {
-                        return Some((premises, exp_scope.join(row_scope)));
+                        return Some((premises, exp_scope.join(row_scope).join(ex_scope)));
                     }
                 }
                 None
@@ -1225,10 +1900,31 @@ impl<'a> Resolver<'a> {
     }
 }
 
+struct MinProgress<'b> {
+    scope: &'b mut literal::Scope,
+    resolved_clauses: &'b mut BTreeSet<lp_trail::ClauseRef>,
+    touched: &'b mut u64,
+}
+
+struct MinimizeCtx<'a, 'b> {
+    view: &'a trail::CombinedTrail<'a>,
+    level_start: usize,
+    before_level: &'a BTreeMap<column::Id, (i64, i64)>,
+    premises: &'a trail::PremiseSet<'a>,
+    memo: &'b mut BTreeMap<literal::Literal, Option<literal::Scope>>,
+    active: &'b mut BTreeSet<literal::Literal>,
+    resolved_clauses: &'b mut BTreeSet<lp_trail::ClauseRef>,
+    steps: &'b mut usize,
+    touched: &'b mut u64,
+}
+
 // Result of one first-UIP resolution attempt, with deterministic work counts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Outcome {
     pub(crate) clause: Option<(Vec<literal::Literal>, literal::Scope)>,
+    pub(crate) lbd: u16,
+    pub(crate) resolved_columns: Vec<column::Id>,
+    pub(crate) resolved_clauses: Vec<lp_trail::ClauseRef>,
     pub(crate) touched: u64,
     pub(crate) steps: u64,
 }
@@ -1252,6 +1948,9 @@ impl Outcome {
     fn empty(touched: u64, steps: u64) -> Outcome {
         Outcome {
             clause: None,
+            lbd: 1,
+            resolved_columns: Vec::new(),
+            resolved_clauses: Vec::new(),
             touched,
             steps,
         }
@@ -1589,5 +2288,245 @@ mod tests {
             1,
         );
         assert_eq!(out.clause, None);
+    }
+
+    // 1-UIP minimization test:
+    //   x0, x1, x2, x3 in {0, 1}
+    //   Stored clause c0: (x0 <= 0 OR x2 >= 1)
+    //   Stored clause c1: (x0 <= 0 OR x1 <= 0 OR x3 >= 1)
+    //   Conflict row r0: x1 + x2 + x3 <= 2
+    //   Depth 1: branch x0 >= 1, unit-prop c0 => x2 >= 1.
+    //   Depth 2: branch x1 >= 1, unit-prop c1 => x3 >= 1.
+    //   Resolution gives unminimized 1-UIP `(x0 <= 0 OR x1 <= 0 OR x2 <= 0)`.
+    //   Recursive 1-UIP minimization sees `x2 >= 1` is implied by `x0 >= 1` via `c0`,
+    //   so it eliminates `x2 <= 0` and produces the strictly stronger clause `(x0 <= 0 OR x1 <= 0)`.
+    //   Every assignment satisfying {c0, c1, r0} satisfies `(x0 <= 0 OR x1 <= 0)`.
+    #[test]
+    fn minimize_1uip_strictly_subsumes_and_remains_sound() {
+        let (mut node_lp, cols, rows) = build_lp(
+            &[(0, 1, core_column::Integrality::Integer); 4],
+            &[(vec![(1, 1), (2, 1), (3, 1)], row::Range::AtMost(2))],
+        );
+        let (x0, x1, x2, x3) = (at(&cols, 0), at(&cols, 1), at(&cols, 2), at(&cols, 3));
+        let r0_id = node_lp.formulation().ids().row(at(&rows, 0)).unwrap();
+        let cut_pool = pool::CutPool::new();
+        let st = store::Store::default();
+        let mut clauses = clause::ClauseStore::default();
+        let empty = BTreeSet::new();
+        let (c0_ref, _) = clauses.insert(
+            vec![
+                literal::Literal::new(x0, bound::Side::Upper, 0),
+                literal::Literal::new(x2, bound::Side::Lower, 1),
+            ],
+            literal::Scope::Global,
+            &empty,
+        );
+        let (c1_ref, _) = clauses.insert(
+            vec![
+                literal::Literal::new(x0, bound::Side::Upper, 0),
+                literal::Literal::new(x1, bound::Side::Upper, 0),
+                literal::Literal::new(x3, bound::Side::Lower, 1),
+            ],
+            literal::Scope::Global,
+            &empty,
+        );
+
+        node_lp
+            .tighten(
+                &[change::Change::new(x0, bound::Side::Lower, 1)],
+                trail::Reason::Branch,
+                1,
+            )
+            .unwrap();
+        node_lp
+            .tighten(
+                &[change::Change::new(x2, bound::Side::Lower, 1)],
+                trail::Reason::Clause(c0_ref.expect("c0 kept")),
+                1,
+            )
+            .unwrap();
+        node_lp
+            .tighten(
+                &[change::Change::new(x1, bound::Side::Lower, 1)],
+                trail::Reason::Branch,
+                2,
+            )
+            .unwrap();
+        node_lp
+            .tighten(
+                &[change::Change::new(x3, bound::Side::Lower, 1)],
+                trail::Reason::Clause(c1_ref.expect("c1 kept")),
+                2,
+            )
+            .unwrap();
+
+        let out = resolve::Resolver::new(
+            &node_lp,
+            &cut_pool,
+            &st,
+            &clauses,
+            level::Id::new(0),
+            65_536,
+        )
+        .resolve(
+            resolve::Conflict::Propagation {
+                source: propagation::Emptied::Line {
+                    line: propagation::Line::Row(r0_id),
+                    pass: 0,
+                },
+                log: &[],
+            },
+            2,
+        );
+        let (learned, scope) = out.clause.expect("expected minimized 1-UIP clause");
+        assert_eq!(scope, literal::Scope::Global);
+        assert_eq!(
+            learned,
+            vec![
+                literal::Literal::new(x0, bound::Side::Upper, 0),
+                literal::Literal::new(x1, bound::Side::Upper, 0),
+            ]
+        );
+        // Oracle check across all 16 {0, 1}^4 assignments: every assignment satisfying c0, c1, r0
+        // satisfies the learned minimized clause and any assignment falsifying the minimized clause
+        // also falsifies the unminimized (x0 <= 0 OR x1 <= 0 OR x2 <= 0) on feasible (c0) points.
+        for mask in 0_u8..16 {
+            let v = [
+                i64::from(mask & 1),
+                i64::from((mask >> 1) & 1),
+                i64::from((mask >> 2) & 1),
+                i64::from((mask >> 3) & 1),
+            ];
+            let sat_c0 = at(&v, 0) <= 0 || at(&v, 2) >= 1;
+            let sat_c1 = at(&v, 0) <= 0 || at(&v, 1) <= 0 || at(&v, 3) >= 1;
+            let sat_r0 = at(&v, 1) + at(&v, 2) + at(&v, 3) <= 2;
+            let sat_learned = at(&v, 0) <= 0 || at(&v, 1) <= 0;
+            if sat_c0 && sat_c1 && sat_r0 {
+                assert!(sat_learned, "minimized clause cut feasible mask {mask}");
+            }
+        }
+    }
+
+    // Continuous partial-relaxation and single-step Fourier-Motzkin fallback test:
+    // Part A: x0 in [0, 10] int, y in [0, 10] cont, r0: 2*x0 + y <= 10.
+    //   y >= 2 (tightened) and x0 >= 6 -> even relaxing y back to 0 leaves 2*6 = 12 > 10,
+    //   so partial continuous relaxation succeeds and yields valid pure-integer `x0 <= 5`.
+    // Part B: x0, x1 in {0, 1} int, y in [0, 10] cont.
+    //   r0: -3*x0 + y >= 0  (so x0 >= 1 => y >= 3 by propagation)
+    //   r1: 2*x1 + y <= 4   (so x1 >= 1, y >= 3 => 5 > 4!)
+    //   y cannot relax to base 0 at x1 = 1 (2*1 + 0 = 2 <= 4), so single-step FM combines r0 + r1
+    //   into `3*x0 + 2*x1 <= 4`, yielding exact pure-integer clause `x0 <= 0 OR x1 <= 0`!
+    #[test]
+    fn explain_inequality_partial_continuous_fallback_sound() {
+        // Part A: tightened continuous relaxes back to base when slack exceeds gap.
+        let (mut lp_a, cols_a, rows_a) = build_lp(
+            &[
+                (0, 10, core_column::Integrality::Integer),
+                (0, 10, core_column::Integrality::Continuous),
+            ],
+            &[(vec![(0, 2), (1, 1)], row::Range::AtMost(10))],
+        );
+        let (x0_a, y_a) = (at(&cols_a, 0), at(&cols_a, 1));
+        let r0_a = lp_a.formulation().ids().row(at(&rows_a, 0)).unwrap();
+        let cut_pool = pool::CutPool::new();
+        let st = store::Store::default();
+        let clauses = clause::ClauseStore::default();
+
+        lp_a.tighten(
+            &[
+                change::Change::new(y_a, bound::Side::Lower, 2),
+                change::Change::new(x0_a, bound::Side::Lower, 6),
+            ],
+            trail::Reason::Branch,
+            1,
+        )
+        .unwrap();
+        let out_a =
+            resolve::Resolver::new(&lp_a, &cut_pool, &st, &clauses, level::Id::new(0), 65_536)
+                .resolve(
+                    resolve::Conflict::Propagation {
+                        source: propagation::Emptied::Line {
+                            line: propagation::Line::Row(r0_a),
+                            pass: 0,
+                        },
+                        log: &[],
+                    },
+                    1,
+                );
+        assert_eq!(
+            out_a.clause,
+            Some((
+                vec![literal::Literal::new(x0_a, bound::Side::Upper, 5)],
+                literal::Scope::Global,
+            ))
+        );
+
+        // Part B: 1-step exact continuous elimination recovers pure-integer conflict clause.
+        let (mut lp_b, cols_b, rows_b) = build_lp(
+            &[
+                (0, 1, core_column::Integrality::Integer),
+                (0, 1, core_column::Integrality::Integer),
+                (0, 10, core_column::Integrality::Continuous),
+            ],
+            &[
+                (vec![(0, -3), (2, 1)], row::Range::AtLeast(0)),
+                (vec![(1, 2), (2, 1)], row::Range::AtMost(4)),
+            ],
+        );
+        let (x0_b, x1_b, y_b) = (at(&cols_b, 0), at(&cols_b, 1), at(&cols_b, 2));
+        let r0_b = lp_b.formulation().ids().row(at(&rows_b, 0)).unwrap();
+        let r1_b = lp_b.formulation().ids().row(at(&rows_b, 1)).unwrap();
+
+        lp_b.tighten(
+            &[change::Change::new(x0_b, bound::Side::Lower, 1)],
+            trail::Reason::Branch,
+            1,
+        )
+        .unwrap();
+        let derived_y = propagation::Derived::new(
+            y_b,
+            bound::Side::Lower,
+            3,
+            0,
+            propagation::Line::Row(r0_b),
+            0,
+            0,
+        );
+        lp_b.tighten(
+            &[change::Change::new(y_b, bound::Side::Lower, 3)],
+            trail::Reason::Model(at(&rows_b, 0)),
+            1,
+        )
+        .unwrap();
+        lp_b.tighten(
+            &[change::Change::new(x1_b, bound::Side::Lower, 1)],
+            trail::Reason::Branch,
+            2,
+        )
+        .unwrap();
+
+        let out_b =
+            resolve::Resolver::new(&lp_b, &cut_pool, &st, &clauses, level::Id::new(0), 65_536)
+                .resolve(
+                    resolve::Conflict::Propagation {
+                        source: propagation::Emptied::Line {
+                            line: propagation::Line::Row(r1_b),
+                            pass: 1,
+                        },
+                        log: &[derived_y],
+                    },
+                    2,
+                );
+        let (learned_b, scope_b) = out_b
+            .clause
+            .expect("single-continuous FM elimination should learn binary clause");
+        assert_eq!(scope_b, literal::Scope::Global);
+        assert_eq!(
+            learned_b,
+            vec![
+                literal::Literal::new(x0_b, bound::Side::Upper, 0),
+                literal::Literal::new(x1_b, bound::Side::Upper, 0),
+            ]
+        );
     }
 }

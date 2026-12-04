@@ -637,7 +637,7 @@ fn the_learnings_form_rebuilds_each_of_its_values() {
         (
             milp_search::conflict::Switch::On,
             milp_search::conflict::Switch::On,
-            milp_search::conflict::Children::Skipped,
+            milp_search::conflict::Children::AnalyzeClosed,
             milp_search::conflict::Levels::Last,
             milp_search::conflict::Learning::On,
         )

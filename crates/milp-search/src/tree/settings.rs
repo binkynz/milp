@@ -384,6 +384,7 @@ mod defaults {
                 rins: tree::Tree::Off,
                 tree_rens: tree::TreeRens::Off,
                 polish_gap: propagate::Switch::Off,
+                restarts: super::Restarts::Off,
                 memory: tree_memory::TreeMemory::default(),
             }
         }
@@ -525,6 +526,8 @@ pub struct Frontier {
     pub tree_rens: tree::TreeRens,
     /// Allow in-tree neighbourhood lending down to any positive gap and relax early node gates when gap <= 5%.
     pub polish_gap: propagate::Switch,
+    /// Deterministic bounded root-restart policy when conflict/closure updates accumulate.
+    pub restarts: Restarts,
     /// Tree byte budgets, depth-first switch, and warm-start weight policy.
     pub memory: tree_memory::TreeMemory,
 }
@@ -758,6 +761,25 @@ pub enum Plunging {
     Never,
     /// Always plunge while the level holds no incumbent, then follow [`Plunging::Rule`].
     Unheld,
+}
+
+/// Deterministic bounded root-restart policy when conflict/closure updates accumulate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Restarts {
+    /// Never restart the tree frontier (required under VIPR certification).
+    #[default]
+    Off,
+    /// Restart back to the root frontier up to `max_restarts` times after at least
+    /// `cooldown_nodes` processed nodes when at least `min_activity` conflict or closure
+    /// updates have accumulated.
+    Bounded {
+        /// Maximum number of root restarts permitted per level.
+        max_restarts: u32,
+        /// Minimum processed nodes between consecutive restarts.
+        cooldown_nodes: u64,
+        /// Minimum conflict/closure updates required to justify a restart.
+        min_activity: u64,
+    },
 }
 
 /// When an unfinished chunk of a level's root LP proves its exact dual bound.

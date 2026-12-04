@@ -99,25 +99,35 @@ pub(crate) mod reliability {
             match probe {
                 None => scan.estimated(estimated, candidate),
                 Some((down, up)) if down.closed() && up.closed() => {
+                    self.pseudocosts.record_closure(column);
                     return Ok(branch::Scanned::Done(Some(branch::Choice::Prune)));
                 }
-                Some((down, _)) if down.closed() => scan.fix(change::Change::new(
-                    column,
-                    bound::Side::Lower,
-                    candidate.below() + 1,
-                )),
-                Some((_, up)) if up.closed() => scan.fix(change::Change::new(
-                    column,
-                    bound::Side::Upper,
-                    candidate.below(),
-                )),
+                Some((down, _)) if down.closed() => {
+                    self.pseudocosts.record_closure(column);
+                    scan.fix(change::Change::new(
+                        column,
+                        bound::Side::Lower,
+                        candidate.below() + 1,
+                    ));
+                }
+                Some((_, up)) if up.closed() => {
+                    self.pseudocosts.record_closure(column);
+                    scan.fix(change::Change::new(
+                        column,
+                        bound::Side::Upper,
+                        candidate.below(),
+                    ));
+                }
                 Some((down, up)) => {
                     let gain_down =
                         self.learn(candidate, vertex, branch::Direction::Down, &down, objective);
                     let gain_up =
                         self.learn(candidate, vertex, branch::Direction::Up, &up, objective);
+                    let dist_down = candidate.distance(vertex, branch::Direction::Down);
+                    let dist_up = candidate.distance(vertex, branch::Direction::Up);
                     scan.probed(
-                        pseudocost::Pseudocosts::score(gain_down, gain_up),
+                        self.pseudocosts
+                            .hybrid_score(column, gain_down, gain_up, dist_down, dist_up),
                         candidate,
                         Reliability::kept(down),
                         Reliability::kept(up),
@@ -131,7 +141,7 @@ pub(crate) mod reliability {
             })
         }
 
-        // The candidates with their pseudocost scores, best first.
+        // The candidates with their hybrid pseudocost/conflict/fractionality scores, best first.
         fn ordered(
             &self,
             candidates: &[branch::Candidate],
@@ -141,17 +151,19 @@ pub(crate) mod reliability {
                 .iter()
                 .map(|candidate| {
                     let column = candidate.column();
-                    let down = self.pseudocosts.estimate(
-                        column,
-                        branch::Direction::Down,
-                        candidate.distance(vertex, branch::Direction::Down),
-                    );
-                    let up = self.pseudocosts.estimate(
-                        column,
-                        branch::Direction::Up,
-                        candidate.distance(vertex, branch::Direction::Up),
-                    );
-                    (pseudocost::Pseudocosts::score(down, up), *candidate)
+                    let dist_down = candidate.distance(vertex, branch::Direction::Down);
+                    let dist_up = candidate.distance(vertex, branch::Direction::Up);
+                    let down =
+                        self.pseudocosts
+                            .estimate(column, branch::Direction::Down, dist_down);
+                    let up = self
+                        .pseudocosts
+                        .estimate(column, branch::Direction::Up, dist_up);
+                    (
+                        self.pseudocosts
+                            .hybrid_score(column, down, up, dist_down, dist_up),
+                        *candidate,
+                    )
                 })
                 .collect();
 
@@ -504,6 +516,66 @@ pub(crate) mod reliability {
                     bound::Bound::At(value::Value::from(31))
                 ]
             );
+        }
+
+        #[test]
+        fn unprobed_tie_break_prefers_fractional_conflict_over_column_id() {
+            let mut pseudocosts = pseudocost::Pseudocosts::default();
+            // Zero-gain baseline forces pure-pseudocost score(0, 0) = 1e-12 across every column.
+            pseudocosts.observe(column(0), branch::Direction::Down, 1.0, 0.0);
+            pseudocosts.observe(column(0), branch::Direction::Up, 1.0, 0.0);
+
+            // Column 1 is barely fractional (0.05), column 2 is nearly 0.5 (0.45), column 3 has
+            // strong conflict activity (same fractionality as column 1).
+            pseudocosts.bump_conflict(column(3), 5.0);
+
+            let candidates = vec![
+                branch::Candidate::new(column(0), 0),
+                branch::Candidate::new(column(1), 0),
+                branch::Candidate::new(column(2), 0),
+                branch::Candidate::new(column(3), 0),
+            ];
+            let vertex = vertex::Vertex::new(vec![0.02, 0.05, 0.45, 0.05]);
+            let mut scan: branch::Scan<bound::Bound> =
+                reliability::Reliability::new(&mut pseudocosts, settings::Settings::default())
+                    .scan(&candidates, &vertex);
+
+            let mut order = Vec::new();
+            while let Some((_, c)) = scan.take() {
+                order.push(c.column().slot());
+            }
+            // Conflict-hit col 3 ranks first, then balanced-fractional col 2, then col 1, then col 0.
+            assert_eq!(order, vec![3, 2, 1, 0]);
+        }
+
+        #[test]
+        fn closed_probe_updates_conflict_and_breaks_symmetric_ties_deterministically() {
+            let mut pseudocosts = pseudocost::Pseudocosts::default();
+            let mut script = Script::default()
+                .answer(0, branch::Direction::Down, solved(0.0))
+                .answer(0, branch::Direction::Up, solved(0.0))
+                .answer(1, branch::Direction::Down, solved(0.0))
+                .answer(1, branch::Direction::Up, solved(0.0))
+                .answer(2, branch::Direction::Down, branch::Probe::Infeasible);
+            let candidates = vec![
+                branch::Candidate::new(column(0), 0),
+                branch::Candidate::new(column(1), 0),
+                branch::Candidate::new(column(2), 0),
+            ];
+            let vertex = vertex::Vertex::new(vec![0.5, 0.5, 0.5]);
+
+            let choice =
+                reliability::Reliability::new(&mut pseudocosts, settings::Settings::default())
+                    .choose(&candidates, &vertex, OBJECTIVE, Some(&mut script))
+                    .unwrap();
+            assert!(matches!(choice, Some(branch::Choice::Fix(_))));
+            assert_eq!(pseudocosts.closure_hits(column(2)), 1);
+
+            // On an identical later zero-gain tie, closed probe col 2 breaks ahead of 0 and 1.
+            let mut scan: branch::Scan<bound::Bound> =
+                reliability::Reliability::new(&mut pseudocosts, settings::Settings::default())
+                    .scan(&candidates, &vertex);
+            assert_eq!(scan.take().unwrap().1.column().slot(), 2);
         }
     }
 }

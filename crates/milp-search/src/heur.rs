@@ -46,6 +46,9 @@ pub mod allowance {
         /// Returns the deterministic work cap for the heuristic's next call given its `ledger` and
         /// `main` work spent, or `None` when the allowance does not justify running yet.
         pub fn cap(&self, ledger: &ledger::Ledger, main: work::Units) -> Option<work::Units> {
+            if !ledger.cooled_down() {
+                return None;
+            }
             let allow = self.allow(ledger, main);
             let spent = u128::from(ledger.spent().get());
             let covers = match spent {
@@ -78,10 +81,10 @@ pub mod allowance {
                     .checked_mul(part)
                     .map_or(u128::MAX, |product| product / whole.max(1)),
             );
+            let shift = ledger.consecutive_misses().saturating_sub(1).min(3);
+            let scaled = u128::from(self.offset.get()).saturating_add(grown) >> shift;
 
-            u128::from(self.offset.get())
-                .saturating_add(grown)
-                .saturating_sub(u128::from(ledger.spent().get()))
+            scaled.saturating_sub(u128::from(ledger.spent().get()))
         }
 
         // `min(boost_cap, boost * rate)` as a numerator over a denominator, at most one.
@@ -194,6 +197,32 @@ pub mod allowance {
             }));
             assert!(caps.iter().any(Option::is_none));
             assert!(caps.iter().any(Option::is_some));
+        }
+
+        #[test]
+        fn consecutive_misses_trigger_exponential_cooldown_and_backoff() {
+            let l0 = ledger::Ledger::default();
+            assert_eq!((l0.consecutive_misses(), l0.cooldown_left()), (0, 0));
+            assert!(l0.cooled_down());
+
+            let l1 = l0.ran(units(100), ledger::Found::Empty);
+            assert_eq!((l1.consecutive_misses(), l1.cooldown_left()), (1, 0));
+            assert!(l1.cooled_down());
+
+            let l2 = l1.ran(units(100), ledger::Found::Refused);
+            assert_eq!((l2.consecutive_misses(), l2.cooldown_left()), (2, 1));
+            assert_eq!(allowance().cap(&l2, units(100_000)), None);
+            let l2_step = l2.gated();
+            assert_eq!(l2_step.cooldown_left(), 0);
+            assert!(l2_step.cooled_down());
+            assert!(allowance().cap(&l2_step, units(100_000)).is_some());
+
+            let l3 = l2_step.ran(units(100), ledger::Found::Empty);
+            assert_eq!((l3.consecutive_misses(), l3.cooldown_left()), (3, 2));
+
+            let ok = l3.ran(units(100), ledger::Found::Yes);
+            assert_eq!((ok.consecutive_misses(), ok.cooldown_left()), (0, 0));
+            assert!(ok.cooled_down());
         }
     }
 }
@@ -455,6 +484,8 @@ pub mod ledger {
         empty: u32,
         faulted: u32,
         closed: u32,
+        consecutive_misses: u32,
+        cooldown_left: u32,
     }
 
     /// Outcome of a single heuristic invocation recorded in [`Ledger`].
@@ -511,10 +542,27 @@ pub mod ledger {
             self.closed
         }
 
-        /// Returns a ledger with one additional closed-gate skip recorded.
+        /// Returns consecutive non-installing calls since the most recent success.
+        pub fn consecutive_misses(&self) -> u32 {
+            self.consecutive_misses
+        }
+
+        /// Returns remaining gated cooldown skips before the heuristic re-opens.
+        pub fn cooldown_left(&self) -> u32 {
+            self.cooldown_left
+        }
+
+        /// Returns `true` when failure-backoff cooldown has elapsed.
+        pub fn cooled_down(&self) -> bool {
+            self.cooldown_left == 0
+        }
+
+        /// Returns a ledger with one additional closed-gate skip recorded, decrementing active
+        /// failure-backoff cooldown by one step.
         pub fn gated(self) -> Ledger {
             Ledger {
                 closed: self.closed.saturating_add(1),
+                cooldown_left: self.cooldown_left.saturating_sub(1),
                 ..self
             }
         }
@@ -530,10 +578,15 @@ pub mod ledger {
                 empty: self.empty.saturating_add(other.empty),
                 faulted: self.faulted.saturating_add(other.faulted),
                 closed: self.closed.saturating_add(other.closed),
+                consecutive_misses: self
+                    .consecutive_misses
+                    .saturating_add(other.consecutive_misses),
+                cooldown_left: self.cooldown_left.max(other.cooldown_left),
             }
         }
 
-        /// Returns a ledger updated for one completed call spending `spent` units with outcome `found`.
+        /// Returns a ledger updated for one completed call spending `spent` units with outcome
+        /// `found`, updating deterministic failure-backoff cooldown.
         pub fn ran(self, spent: work::Units, found: Found) -> Ledger {
             let failed = match found {
                 Found::Yes => self.failed,
@@ -542,6 +595,17 @@ pub mod ledger {
             let count = |count: u32, kind: Found| match found == kind {
                 true => count.saturating_add(1),
                 false => count,
+            };
+            let (consecutive_misses, cooldown_left) = match found {
+                Found::Yes => (0, 0),
+                Found::Refused | Found::Empty | Found::Faulted => {
+                    let next = self.consecutive_misses.saturating_add(1);
+                    let cooldown = match next {
+                        0 | 1 => 0,
+                        n => 1_u32 << (n - 2).min(3),
+                    };
+                    (next, cooldown)
+                }
             };
 
             Ledger {
@@ -553,6 +617,8 @@ pub mod ledger {
                 empty: count(self.empty, Found::Empty),
                 faulted: count(self.faulted, Found::Faulted),
                 closed: self.closed,
+                consecutive_misses,
+                cooldown_left,
             }
         }
     }
@@ -570,8 +636,15 @@ pub(crate) mod manager {
     /// Before starting each eligible heuristic, queries [`Caller::gate`]. After every grain-bounded
     /// call to [`heur::Heuristic::advance`], delivers the step and work spent to [`Caller::step`],
     /// letting the caller stop early, advance to the next heuristic, or continue.
+    #[derive(Clone, Copy, Debug, Default)]
+    struct Backoff {
+        misses: u32,
+        cooldown: u32,
+    }
+
     pub struct Manager {
         heuristics: Vec<Box<dyn heur::Heuristic>>,
+        backoff: Vec<Backoff>,
     }
 
     /// Callback interface driving [`Manager::run`].
@@ -612,7 +685,11 @@ pub(crate) mod manager {
     impl Manager {
         /// Creates a manager owning the ordered list `heuristics`.
         pub fn new(heuristics: Vec<Box<dyn heur::Heuristic>>) -> Manager {
-            Manager { heuristics }
+            let len = heuristics.len();
+            Manager {
+                heuristics,
+                backoff: vec![Backoff::default(); len],
+            }
         }
 
         /// Runs every heuristic scheduled for `at` against `view`, capping each by the corresponding
@@ -624,8 +701,14 @@ pub(crate) mod manager {
             caps: &[work::Units],
             caller: &mut dyn Caller,
         ) {
-            for (heuristic, cap) in self.heuristics.iter_mut().zip(caps) {
+            for (idx, (heuristic, cap)) in self.heuristics.iter_mut().zip(caps).enumerate() {
                 if heuristic.when() != at {
+                    continue;
+                }
+                if let Some(entry) = self.backoff.get_mut(idx)
+                    && entry.cooldown > 0
+                {
+                    entry.cooldown = entry.cooldown.saturating_sub(1);
                     continue;
                 }
                 let id = heuristic.id();
@@ -633,11 +716,17 @@ pub(crate) mod manager {
                     continue;
                 }
                 let mut used = work::Units::new(0);
+                let mut produced = false;
                 while used < *cap {
                     let mut meter = work::Meter::default();
                     let step = heuristic.advance(view, &mut meter);
                     let spent = meter.spent();
                     used = used.add(spent);
+                    match &step {
+                        heur::Step::Done(points) if !points.is_empty() => produced = true,
+                        heur::Step::Yield => produced = true,
+                        _ => {}
+                    }
                     let ended = !matches!(step, heur::Step::Yield) || spent.get() == 0;
                     match caller.step(id, step, (spent, meter.tally())) {
                         Flow::Stop => return,
@@ -649,6 +738,18 @@ pub(crate) mod manager {
                     // A call that charged nothing would yield forever.
                     if ended {
                         break;
+                    }
+                }
+                if let Some(entry) = self.backoff.get_mut(idx) {
+                    if produced {
+                        entry.misses = 0;
+                        entry.cooldown = 0;
+                    } else {
+                        entry.misses = entry.misses.saturating_add(1);
+                        entry.cooldown = match entry.misses {
+                            0 | 1 => 0,
+                            n => 1_u32 << (n - 2).min(3),
+                        };
                     }
                 }
             }

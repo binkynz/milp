@@ -17,11 +17,12 @@ mod clause {
     use milp_core::control::{tally, work};
     use milp_core::invariant;
     use milp_core::lp::{self, domain, propagation, trail};
-    use milp_core::space::{record, shared};
+    use milp_core::model::level;
+    use milp_core::space::{self, record, shared, validity};
 
     use super::stored;
     use crate::conflict;
-    use crate::conflict::clause::propagate;
+    use crate::conflict::clause::{literal, propagate};
     use crate::conflict::resolve;
     use crate::tree::{lowered, root};
 
@@ -225,7 +226,21 @@ mod clause {
             .resolve(conflict, depth);
 
             let mut total_touched = outcome.touched;
+            for cid in outcome.resolved_clauses {
+                self.tree.clauses_mut().bump_resolved(cid);
+            }
+            if !outcome.resolved_columns.is_empty() {
+                self.tree.queue_conflict_columns(&outcome.resolved_columns);
+            }
             if let Some((literals, scope)) = outcome.clause {
+                let unit_global = if literals.len() == 1
+                    && scope == literal::Scope::Global
+                    && self.shared.record().sink().is_none()
+                {
+                    literals.first().copied()
+                } else {
+                    None
+                };
                 let live: BTreeSet<trail::ClauseRef> =
                     if self.tree.clauses().needs_eviction(literals.len()) {
                         let entries = self.lp.trail().entries();
@@ -240,14 +255,44 @@ mod clause {
                     } else {
                         BTreeSet::new()
                     };
-                let (_, insert_touched) = self.tree.clauses_mut().insert(literals, scope, &live);
+                let (_, insert_touched) =
+                    self.tree
+                        .clauses_mut()
+                        .insert_with_lbd(literals, scope, outcome.lbd, &live);
                 total_touched = total_touched.saturating_add(insert_touched);
+                if let Some(unit) = unit_global {
+                    self.push_global_unit(unit);
+                }
             }
             if total_touched > 0 {
                 self.shared.count(tally::Tally::conflict(total_touched, 0));
             }
 
             weights.propagation(total_touched)
+        }
+
+        fn push_global_unit(&mut self, lit: literal::Literal) {
+            if !literal::safe_to_tighten(self.lp.trail(), lit) {
+                return;
+            }
+            let after = |held: &milp_core::space::hold::Hold| {
+                level::View::new(held.level(), level::Position::Earlier).after()
+            };
+            let Some(validity) = self.lp.formulation().validity().and_then(|base| {
+                validity::Validity::joined(base.unscoped(), self.shared.held().iter().map(after))
+            }) else {
+                return;
+            };
+            let Some(out) = space::Space::outward(self.context.domain(), lit.to_change().problem())
+            else {
+                return;
+            };
+            let known = self.shared.fixings().fixings().iter().any(|fixing| {
+                fixing.change() == out && fixing.validity().reach().covers(validity.reach())
+            });
+            if !known {
+                self.shared.fix(out, validity);
+            }
         }
     }
 }
@@ -433,7 +478,7 @@ use milp_core::{cut, invariant};
 
 use crate::conflict;
 use crate::conflict::resolve;
-use crate::node::{self, bound, fork};
+use crate::node::{self, bound, fork, path};
 use crate::tree::{self, approach, closing, context, lowered, root, tie};
 
 /// Borrowed handles for one [`Visit`] call.
@@ -557,6 +602,14 @@ where
             Ok(attachment) => attachment,
             Err(error) => return (Err(error), none),
         };
+        let synced_fixings = match self.sync_global_fixings(route, depth) {
+            Ok(synced) => synced,
+            Err(error) => return (Err(error), none),
+        };
+        if !synced_fixings.open() {
+            self.closed(record::Site::BoxEmpty, depth);
+            return (pruned(), none);
+        }
 
         let pre_work = match self.pre_propagate_clauses(depth) {
             Ok((clause::Sweep::Open, work)) => work,
@@ -569,8 +622,10 @@ where
             record::Route::Plunge | record::Route::Resume => parent_fixpoint,
             record::Route::Jump | record::Route::Fallback => self.tree.root().fixpoint(),
         };
-        let seed: Option<Vec<column::Id>> = match (attachment, base_fixpoint) {
-            (BatchAttachment::None, Some(fixpoint)) => fixpoint.changed_columns(self.lp),
+        let seed: Option<Vec<column::Id>> = match (attachment, base_fixpoint, synced_fixings) {
+            (BatchAttachment::None, Some(fixpoint), GlobalFixings::Unchanged) => {
+                fixpoint.changed_columns(self.lp)
+            }
             _ => None,
         };
         let steering = self.lp.trail().steering();
@@ -873,6 +928,40 @@ where
                 false => BatchAttachment::None,
             })
     }
+
+    fn sync_global_fixings(
+        &mut self,
+        route: record::Route,
+        depth: u32,
+    ) -> Result<GlobalFixings, invariant::Error> {
+        if !matches!(route, record::Route::Plunge | record::Route::Resume)
+            || self.shared.record().sink().is_some()
+        {
+            return Ok(GlobalFixings::Unchanged);
+        }
+        let fixings = self.shared.fixings();
+        let from = self.tree.root().fixed();
+        if fixings.len() <= from {
+            return Ok(GlobalFixings::Unchanged);
+        }
+        let decisions =
+            path::Decision::fixings(fixings, from, self.context.domain(), self.lp.formulation())
+                .ok_or_else(|| invariant::Error::new(&"search::visit::sync_global_fixings"))?;
+        let before = self.lp.trail().entries().len();
+        for decision in decisions {
+            if self
+                .lp
+                .tighten(&[decision.change()], decision.reason(), depth)?
+                == lp::Arrival::Empty
+            {
+                return Ok(GlobalFixings::Empty);
+            }
+        }
+        Ok(match self.lp.trail().entries().len() > before {
+            true => GlobalFixings::Tightened,
+            false => GlobalFixings::Unchanged,
+        })
+    }
 }
 
 /// Outcome of pre-LP node preparation in [`Visit::run`].
@@ -910,6 +999,19 @@ pub enum Visited {
 enum BatchAttachment {
     None,
     Attached,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GlobalFixings {
+    Unchanged,
+    Tightened,
+    Empty,
+}
+
+impl GlobalFixings {
+    fn open(self) -> bool {
+        self != GlobalFixings::Empty
+    }
 }
 
 #[cfg(test)]
