@@ -85,6 +85,14 @@ impl<'w> Primal<'w> {
             .is_some_and(|slot| self.working.is_substituted(slot))
     }
 
+    pub(crate) fn column_view(&self) -> row::ColumnView<'w> {
+        self.working.column_view()
+    }
+
+    pub(crate) fn probe_matrix(&self) -> working::probe::WorkingMatrix<'w> {
+        working::probe::WorkingMatrix::new(self.working)
+    }
+
     // The sides of standing rows that stop the column from rising and from falling, and one
     // up-lock when it is protected, since a hold may lower it.
     pub(crate) fn locks(&self, column: u32) -> locks::Locks {

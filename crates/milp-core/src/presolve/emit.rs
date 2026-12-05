@@ -161,6 +161,8 @@ mod validate {
                 record::Record::RowScaled { .. }
                     | record::Record::SideDropped { .. }
                     | record::Record::CoefficientTightened { .. }
+                    | record::Record::CliqueCoefficientTightened { .. }
+                    | record::Record::ProbedCoefficientTightened { .. }
                     | record::Record::RowMerged { .. }
                     | record::Record::Substituted { .. }
                     | record::Record::ProbedSubstituted { .. }
@@ -373,8 +375,11 @@ impl Emit {
                 | record::Record::ProbedTightened { .. }
                 | record::Record::RowRemoved { .. }
                 | record::Record::SideDropped { .. }
+                | record::Record::CliqueSubsumedRemoved { .. }
                 | record::Record::RowScaled { .. }
                 | record::Record::CoefficientTightened { .. }
+                | record::Record::CliqueCoefficientTightened { .. }
+                | record::Record::ProbedCoefficientTightened { .. }
                 | record::Record::RowMerged { .. }
                 | record::Record::ImpliedInteger { .. }
                 | record::Record::Substituted { .. }
@@ -535,8 +540,11 @@ impl Emit {
                 | record::Record::ProbedTightened { .. }
                 | record::Record::RowRemoved { .. }
                 | record::Record::SideDropped { .. }
+                | record::Record::CliqueSubsumedRemoved { .. }
                 | record::Record::RowScaled { .. }
                 | record::Record::CoefficientTightened { .. }
+                | record::Record::CliqueCoefficientTightened { .. }
+                | record::Record::ProbedCoefficientTightened { .. }
                 | record::Record::RowMerged { .. }
                 | record::Record::ImpliedInteger { .. }
                 | record::Record::Substituted { .. }

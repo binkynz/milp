@@ -15,6 +15,7 @@ pub mod replay;
 pub mod settings;
 pub mod stage;
 
+pub(crate) mod clique;
 pub(crate) mod emit;
 pub(crate) mod implied;
 pub(crate) mod pass;
@@ -125,6 +126,7 @@ impl Presolve {
         let mut total_probe_entries = 0_u64;
         let max_total_probe_budget = nonzeros.saturating_mul(16).clamp(8_192, 1_000_000);
         let mut prev_sub_rewrote = false;
+        let mut prev_implications: Option<clique::ImplicationGraph> = None;
         while !queue.is_empty() && rounds < caps.rounds() && working.entries() < limit {
             let mut before = working.entries();
             let found = clean::Clean::run(&view::Primal::new(&working), &queue);
@@ -173,9 +175,73 @@ impl Presolve {
                     return Presolve::stopped(working.entries());
                 }
                 let gcd_rows = working.take_rewritten();
-                let coeff_queue = Presolve::merge_queues(&gcd_queue, &gcd_rows);
-                let (found, scanned) =
-                    coefficient::Coefficient::run(&view::Primal::new(&working), &coeff_queue);
+                let should_refresh_cliques = rounds == 0
+                    || fixed_any
+                    || !upgraded.is_empty()
+                    || !gcd_rows.is_empty()
+                    || prev_sub_rewrote;
+                let (mut cliques, mut implications) = if should_refresh_cliques {
+                    let Some(ctx) = Presolve::build_clique_context(
+                        &mut working,
+                        prev_implications.as_ref(),
+                        &mut before,
+                        pace,
+                    ) else {
+                        return Presolve::stopped(working.entries());
+                    };
+                    ctx
+                } else {
+                    (
+                        clique::CliqueTable::default(),
+                        prev_implications.take().unwrap_or_default(),
+                    )
+                };
+
+                let mut clique_rows = Vec::new();
+                if should_refresh_cliques
+                    && (!cliques.cliques().is_empty() || !implications.is_empty())
+                    && working.entries() < limit
+                {
+                    let outcome = match clique::CliquePass::run(
+                        &mut working,
+                        &cliques,
+                        &implications,
+                        limit,
+                        pace,
+                    ) {
+                        Ok(outcome) => outcome,
+                        Err(proof) => return Presolve::infeasible(problem, working, proof, rounds),
+                    };
+                    before = working.entries();
+                    let Some(clique_narrowed) = outcome else {
+                        return Presolve::stopped(working.entries());
+                    };
+                    clique_rows = working.take_rewritten();
+                    if !clique_narrowed.is_empty() || !clique_rows.is_empty() {
+                        prev_implications = Some(implications);
+                        let Some(ctx) = Presolve::build_clique_context(
+                            &mut working,
+                            prev_implications.as_ref(),
+                            &mut before,
+                            pace,
+                        ) else {
+                            return Presolve::stopped(working.entries());
+                        };
+                        cliques = ctx.0;
+                        implications = ctx.1;
+                    }
+                }
+
+                let coeff_queue = Presolve::merge_queues(
+                    &Presolve::merge_queues(&gcd_queue, &gcd_rows),
+                    &clique_rows,
+                );
+                let (found, scanned) = coefficient::Coefficient::run(
+                    &view::Primal::new(&working),
+                    &coeff_queue,
+                    &cliques,
+                    &implications,
+                );
                 working.charge(scanned);
                 if let Err(proof) = Presolve::apply(&mut working, &found) {
                     return Presolve::infeasible(problem, working, proof, rounds);
@@ -190,6 +256,7 @@ impl Presolve {
                     || !upgraded.is_empty()
                     || !gcd_rows.is_empty()
                     || !coeff_rows.is_empty()
+                    || !clique_rows.is_empty()
                     || prev_sub_rewrote)
                     && working.entries() < limit
                 {
@@ -229,6 +296,7 @@ impl Presolve {
                 next_queue = Presolve::merge_queues(&next_queue, &upgraded_rows);
                 next_queue = Presolve::merge_queues(&next_queue, &gcd_rows);
                 next_queue = Presolve::merge_queues(&next_queue, &coeff_rows);
+                next_queue = Presolve::merge_queues(&next_queue, &clique_rows);
                 next_queue = Presolve::merge_queues(&next_queue, &merged_rows);
                 next_queue = Presolve::merge_queues(&next_queue, &sub_rows);
 
@@ -236,6 +304,7 @@ impl Presolve {
                     || !upgraded.is_empty()
                     || !gcd_rows.is_empty()
                     || !coeff_rows.is_empty()
+                    || !clique_rows.is_empty()
                     || !merged_rows.is_empty()
                     || !sub_rows.is_empty()
                 {
@@ -258,13 +327,18 @@ impl Presolve {
                     let probe_limit =
                         limit.min(working.entries().saturating_add(remaining_probe_entries));
                     let probe_before = working.entries();
-                    let probed_outcome =
-                        match probe::Probe::run(&mut working, nonzeros, probe_limit, pace) {
-                            Ok(outcome) => outcome,
-                            Err(proof) => {
-                                return Presolve::infeasible(problem, working, proof, rounds);
-                            }
-                        };
+                    let probed_outcome = match probe::Probe::run(
+                        &mut working,
+                        nonzeros,
+                        probe_limit,
+                        (&cliques, &mut implications),
+                        pace,
+                    ) {
+                        Ok(outcome) => outcome,
+                        Err(proof) => {
+                            return Presolve::infeasible(problem, working, proof, rounds);
+                        }
+                    };
                     total_probe_entries = total_probe_entries
                         .saturating_add(working.entries().saturating_sub(probe_before));
                     before = working.entries();
@@ -283,6 +357,9 @@ impl Presolve {
                             }
                         }
                     }
+                }
+                if !implications.is_empty() {
+                    prev_implications = Some(implications);
                 }
             }
             queue = next_queue;
@@ -317,6 +394,7 @@ impl Presolve {
             .saturating_add(counts.probed_fixed)
             .saturating_add(counts.probed_tightened)
             .saturating_add(counts.equivalences)
+            .saturating_add(counts.clique_removed)
             .saturating_add(counts.sides_dropped);
         if !caps.enough(counts.nonzeros, nonzeros) && adopted == 0 && strengthened == 0 {
             return Presolve::unchanged(counts.entries);
@@ -350,9 +428,12 @@ impl Presolve {
     pub(crate) fn removes(records: &[record::Record]) -> bool {
         records.iter().any(|listed| match listed {
             record::Record::RowRemoved { .. }
+            | record::Record::CliqueSubsumedRemoved { .. }
             | record::Record::SideDropped { .. }
             | record::Record::RowScaled { .. }
             | record::Record::CoefficientTightened { .. }
+            | record::Record::CliqueCoefficientTightened { .. }
+            | record::Record::ProbedCoefficientTightened { .. }
             | record::Record::RowMerged { .. }
             | record::Record::ImpliedInteger { .. }
             | record::Record::Substituted { .. }
@@ -450,6 +531,7 @@ impl Presolve {
             probed_fixed: strengthened.probed_fixed,
             probed_tightened: strengthened.probed_tightened,
             equivalences: strengthened.equivalences,
+            clique_removed: strengthened.clique_removed,
             sides_dropped: strengthened.sides_dropped,
             merged: count(|listed| matches!(listed, postsolve::Fate::Merged { .. })),
             dominated: count(|listed| {
@@ -530,6 +612,83 @@ impl Presolve {
         merged
     }
 
+    fn build_clique_context(
+        working: &mut working::Working,
+        prev_implications: Option<&clique::ImplicationGraph>,
+        before: &mut u64,
+        pace: &mut job::Pace,
+    ) -> Option<(clique::CliqueTable, clique::ImplicationGraph)> {
+        let num_cols = working.boxes().len();
+        let (live_rows, live_nonzeros) = working
+            .rows()
+            .iter()
+            .filter(|listed| {
+                listed.liveness() == liveness::Liveness::Live
+                    && listed.guard() != guard::Guard::Aside
+            })
+            .fold((0_usize, 0_u64), |(rows, nz), listed| {
+                (rows.saturating_add(1), nz.saturating_add(listed.entries()))
+            });
+        if num_cols > clique::MAX_PROBLEM_COLS
+            || live_rows > clique::MAX_PROBLEM_ROWS
+            || live_nonzeros > clique::MAX_PROBLEM_NONZEROS
+        {
+            return Some((
+                clique::CliqueTable::default(),
+                clique::ImplicationGraph::default(),
+            ));
+        }
+
+        let (cliques, clique_scan) = clique::CliqueTable::extract(
+            num_cols,
+            (0_u32..).zip(working.rows()).filter_map(|(slot, listed)| {
+                (listed.liveness() == liveness::Liveness::Live
+                    && listed.guard() != guard::Guard::Aside)
+                    .then_some((
+                        slot,
+                        clique::RowSlice {
+                            terms: listed.terms(),
+                            lower: listed.lower(),
+                            upper: listed.upper(),
+                        },
+                    ))
+            }),
+            working.column_view(),
+        );
+        working.charge(clique_scan);
+        if !Presolve::meter_pace(working, before, pace) {
+            return None;
+        }
+        let mut implications = clique::ImplicationGraph::new(num_cols);
+        let impl_scan = implications.populate_from_rows(
+            (0_u32..).zip(working.rows()).filter_map(|(slot, listed)| {
+                (listed.liveness() == liveness::Liveness::Live
+                    && listed.guard() != guard::Guard::Aside)
+                    .then_some((
+                        slot,
+                        clique::RowSlice {
+                            terms: listed.terms(),
+                            lower: listed.lower(),
+                            upper: listed.upper(),
+                        },
+                    ))
+            }),
+            &cliques,
+            working.column_view(),
+        );
+        if let Some(prev) = prev_implications {
+            implications.merge_probed_from(prev, working.column_view(), |slot| {
+                working.is_substituted(slot)
+            });
+        }
+        working.charge(impl_scan);
+        if !Presolve::meter_pace(working, before, pace) {
+            return None;
+        }
+
+        Some((cliques, implications))
+    }
+
     fn infeasible(
         problem: &problem::MipProblem,
         working: working::Working,
@@ -550,6 +709,7 @@ impl Presolve {
             probed_fixed: strengthened.probed_fixed,
             probed_tightened: strengthened.probed_tightened,
             equivalences: strengthened.equivalences,
+            clique_removed: strengthened.clique_removed,
             sides_dropped: strengthened.sides_dropped,
             ..outcome::Counts::default()
         };
@@ -581,7 +741,12 @@ impl Presolve {
                 record::Record::SideDropped { .. } => {
                     counts.sides_dropped = counts.sides_dropped.saturating_add(1)
                 }
-                record::Record::CoefficientTightened { .. } => {
+                record::Record::CliqueSubsumedRemoved { .. } => {
+                    counts.clique_removed = counts.clique_removed.saturating_add(1)
+                }
+                record::Record::CoefficientTightened { .. }
+                | record::Record::CliqueCoefficientTightened { .. }
+                | record::Record::ProbedCoefficientTightened { .. } => {
                     counts.coefficients = counts.coefficients.saturating_add(1)
                 }
                 record::Record::RowMerged { .. } => {
@@ -621,5 +786,6 @@ struct StrengthenedCounts {
     probed_fixed: u64,
     probed_tightened: u64,
     equivalences: u64,
+    clique_removed: u64,
     sides_dropped: u64,
 }

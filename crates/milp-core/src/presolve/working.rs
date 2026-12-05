@@ -432,7 +432,7 @@ pub(crate) mod probe {
     use crate::model::column;
     use crate::presolve::protected::guard;
     use crate::presolve::working::row::{self as working_row, liveness, open, span};
-    use crate::presolve::{implied, record, working};
+    use crate::presolve::{clique, implied, record, working};
 
     // Maximum number of dirty-row propagation passes per speculative branch in presolve.
     const MAX_BRANCH_PASSES: usize = 8;
@@ -486,6 +486,22 @@ pub(crate) mod probe {
             overlay: BTreeMap<u32, BranchBound>,
             entries: u64,
         },
+    }
+
+    // Activity bound on a row when a unit-span column is pinned to its slack value across binary
+    // probing branches.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum ProbedRowBound {
+        Bounded(i128),
+        Vacuous,
+        Unknown,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum BranchEval {
+        Bounded(i128),
+        Refuted,
+        Unknown,
     }
 
     impl BranchOutcome {
@@ -608,6 +624,25 @@ pub(crate) mod probe {
             branch_value: i64,
             limits: Limits,
         ) -> BranchOutcome {
+            ProbeMath::propagate_with_cliques(
+                matrix,
+                columns,
+                probe_slot,
+                branch_value,
+                limits,
+                None,
+            )
+        }
+
+        // Speculative branch propagation optionally accelerated by 1-step clique propagation.
+        pub(crate) fn propagate_with_cliques(
+            matrix: &impl ProbeMatrix,
+            columns: working_row::ColumnView<'_>,
+            probe_slot: u32,
+            branch_value: i64,
+            limits: Limits,
+            cliques: Option<&clique::CliqueTable>,
+        ) -> BranchOutcome {
             let Ok(probe_idx) = usize::try_from(probe_slot) else {
                 return BranchOutcome::Open {
                     overlay: BTreeMap::new(),
@@ -648,6 +683,22 @@ pub(crate) mod probe {
             let mut entries = 0_u64;
             let mut tightenings = 0_usize;
             let mut seed_cols = vec![probe_slot];
+            if let Some(table) = cliques
+                && let Some(pol) = clique::Polarity::from_value(branch_value)
+                && let Some(lit) = clique::Literal::new(probe_slot, pol)
+            {
+                match ProbeMath::propagate_clique(
+                    table,
+                    columns,
+                    &mut overlay,
+                    lit,
+                    (&mut entries, &mut tightenings, &mut seed_cols),
+                    (max_entries, max_tightenings),
+                ) {
+                    Ok(()) => {}
+                    Err(spent) => return BranchOutcome::Infeasible { entries: spent },
+                }
+            }
             seed_cols.sort_unstable();
             seed_cols.dedup();
             let mut dirty_rows: Vec<u32> = Vec::new();
@@ -831,6 +882,27 @@ pub(crate) mod probe {
                         }
                         if changed {
                             next_cols.push(col_slot);
+                            if let Some(table) = cliques
+                                && cur.bounds.lower() == cur.bounds.upper()
+                                && !cur.open.any()
+                                && ProbeMath::is_binary(columns, col_idx)
+                                && let Some(pol) = clique::Polarity::from_value(cur.bounds.lower())
+                                && let Some(lit) = clique::Literal::new(col_slot, pol)
+                            {
+                                match ProbeMath::propagate_clique(
+                                    table,
+                                    columns,
+                                    &mut overlay,
+                                    lit,
+                                    (&mut entries, &mut tightenings, &mut next_cols),
+                                    (max_entries, max_tightenings),
+                                ) {
+                                    Ok(()) => {}
+                                    Err(spent) => {
+                                        return BranchOutcome::Infeasible { entries: spent };
+                                    }
+                                }
+                            }
                         }
                         if tightenings >= max_tightenings {
                             break;
@@ -870,6 +942,66 @@ pub(crate) mod probe {
             BranchOutcome::Open { overlay, entries }
         }
 
+        fn propagate_clique(
+            table: &clique::CliqueTable,
+            columns: working_row::ColumnView<'_>,
+            overlay: &mut BTreeMap<u32, BranchBound>,
+            lit: clique::Literal,
+            (entries, tightenings, next_cols): (&mut u64, &mut usize, &mut Vec<u32>),
+            (max_entries, max_tightenings): (u64, usize),
+        ) -> Result<(), u64> {
+            for &c_idx in table.by_literal(lit) {
+                if *entries >= max_entries || *tightenings >= max_tightenings {
+                    break;
+                }
+                let Some(clique) = table.get(c_idx) else {
+                    continue;
+                };
+                if clique.literals.len() > clique::CliqueTable::MAX_PROBE_CLIQUE {
+                    continue;
+                }
+                for &partner in &clique.literals {
+                    if partner == lit {
+                        continue;
+                    }
+                    if *entries >= max_entries || *tightenings >= max_tightenings {
+                        break;
+                    }
+                    *entries = entries.saturating_add(1);
+                    let partner_col = partner.column();
+                    let Some(cur) = ProbeMath::lookup(overlay, columns, partner_col) else {
+                        continue;
+                    };
+                    let forced_val = 1 - partner.polarity().value();
+                    if !cur.open.lower && forced_val < cur.bounds.lower()
+                        || !cur.open.upper && forced_val > cur.bounds.upper()
+                    {
+                        return Err(*entries);
+                    }
+                    if cur.bounds.lower() == forced_val
+                        && cur.bounds.upper() == forced_val
+                        && !cur.open.any()
+                    {
+                        continue;
+                    }
+                    let Ok(fixed) = engine_column::Bounds::new(forced_val, forced_val) else {
+                        return Err(*entries);
+                    };
+                    overlay.insert(
+                        partner_col,
+                        BranchBound {
+                            bounds: fixed,
+                            open: open::Open::NONE,
+                        },
+                    );
+                    *tightenings = tightenings.saturating_add(1);
+                    next_cols.push(partner_col);
+                }
+            }
+
+            Ok(())
+        }
+
         // Returns whether `outcome` proves that column `col_slot` satisfies `side` bound `value`
         // (vacuously true when the branch is infeasible).
         pub(crate) fn branch_implies(
@@ -906,6 +1038,101 @@ pub(crate) mod probe {
             let free = open::Open::at(columns.opens, idx);
 
             Some(BranchBound { bounds, open: free })
+        }
+
+        // Exact activity bound on `terms` when `column` is pinned to `slack_val`, derived by
+        // propagating `probe = 0` and `probe = 1` over `matrix`. Returns `(bound, entries)`.
+        pub(crate) fn probed_row_bound(
+            matrix: &impl ProbeMatrix,
+            columns: working_row::ColumnView<'_>,
+            terms: &[(u32, i64)],
+            (column, slack_val): (u32, i64),
+            (probe, sense): (u32, record::Side),
+            limits: Limits,
+            cliques: Option<&clique::CliqueTable>,
+        ) -> (ProbedRowBound, u64) {
+            let Ok(probe_idx) = usize::try_from(probe) else {
+                return (ProbedRowBound::Unknown, 0);
+            };
+            if !ProbeMath::is_binary(columns, probe_idx) {
+                return (ProbedRowBound::Unknown, 0);
+            }
+            let Ok(pinned_bounds) = engine_column::Bounds::new(slack_val, slack_val) else {
+                return (ProbedRowBound::Unknown, 0);
+            };
+            let eval_branch = |outcome: &BranchOutcome| -> BranchEval {
+                match outcome {
+                    BranchOutcome::Infeasible { .. } => BranchEval::Refuted,
+                    BranchOutcome::Open { overlay, .. } => {
+                        if column != probe {
+                            let Some(cur) = ProbeMath::lookup(overlay, columns, column) else {
+                                return BranchEval::Unknown;
+                            };
+                            if (!cur.open.lower && slack_val < cur.bounds.lower())
+                                || (!cur.open.upper && slack_val > cur.bounds.upper())
+                            {
+                                return BranchEval::Refuted;
+                            }
+                        }
+                        let Some(row_span) = span::Span::over_with(terms, |col_slot| {
+                            if col_slot == column {
+                                return Some((pinned_bounds, open::Open::NONE));
+                            }
+                            let found = ProbeMath::lookup(overlay, columns, col_slot)?;
+                            Some((found.bounds, found.open))
+                        }) else {
+                            return BranchEval::Unknown;
+                        };
+                        let bound = match sense {
+                            record::Side::Upper => {
+                                (row_span.open().1 == 0).then_some(row_span.most())
+                            }
+                            record::Side::Lower => {
+                                (row_span.open().0 == 0).then_some(row_span.least())
+                            }
+                        };
+                        match bound {
+                            Some(val) => BranchEval::Bounded(val),
+                            None => BranchEval::Unknown,
+                        }
+                    }
+                }
+            };
+
+            let mut total_entries = 0_u64;
+            let mut combined: Option<i128> = None;
+            let branches: &[i64] = match probe == column {
+                true => match slack_val {
+                    0 => &[0],
+                    1 => &[1],
+                    _ => return (ProbedRowBound::Unknown, 0),
+                },
+                false => &[0, 1],
+            };
+            for &branch_val in branches {
+                let outcome = ProbeMath::propagate_with_cliques(
+                    matrix, columns, probe, branch_val, limits, cliques,
+                );
+                total_entries = total_entries.saturating_add(outcome.entries());
+                match eval_branch(&outcome) {
+                    BranchEval::Unknown => return (ProbedRowBound::Unknown, total_entries),
+                    BranchEval::Refuted => {}
+                    BranchEval::Bounded(val) => {
+                        combined = Some(match (combined, sense) {
+                            (None, _) => val,
+                            (Some(prev), record::Side::Upper) => prev.max(val),
+                            (Some(prev), record::Side::Lower) => prev.min(val),
+                        });
+                    }
+                }
+            }
+
+            let bound = match combined {
+                Some(val) => ProbedRowBound::Bounded(val),
+                None => ProbedRowBound::Vacuous,
+            };
+
+            (bound, total_entries)
         }
     }
 }
@@ -2017,7 +2244,7 @@ pub(crate) mod rewrite {
     use crate::presolve::working::reshape::{cost, objective};
     use crate::presolve::working::row::{liveness, span};
     use crate::presolve::working::{canonical, probe, strengthen, substitute};
-    use crate::presolve::{outcome, record, transaction, working};
+    use crate::presolve::{clique, outcome, record, transaction, working};
 
     // Exact row-strengthening and equality-reduction updates (`ScaleRow`, `TightenCoefficient`,
     // `MergeRow`, `ImpliedInteger`, `Substitute`) applied to live `Guard::Open` working rows while
@@ -2114,6 +2341,272 @@ pub(crate) mod rewrite {
                 .journal
                 .records
                 .push(record::Record::SideDropped { row, side });
+        }
+
+        // Remove a live `Guard::Open` binary at-most-one row subsumed by a live non-`Aside`
+        // clique witness row `by`.
+        pub(crate) fn clique_subsumed_remove(&mut self, row: row::Id, by: row::Id) {
+            if row == by {
+                return;
+            }
+            let (Some(target), Some(witness)) = (
+                self.working.matrix.rows.get(row.slot()).filter(|listed| {
+                    listed.liveness() == liveness::Liveness::Live
+                        && listed.guard() == guard::Guard::Open
+                }),
+                self.working.matrix.rows.get(by.slot()).filter(|listed| {
+                    listed.liveness() == liveness::Liveness::Live
+                        && listed.guard() != guard::Guard::Aside
+                }),
+            ) else {
+                return;
+            };
+            let read = target.entries().saturating_add(witness.entries());
+            let subsumed = clique::CliqueTable::row_subsumed_by(
+                clique::RowSlice {
+                    terms: target.terms(),
+                    lower: target.lower(),
+                    upper: target.upper(),
+                },
+                clique::RowSlice {
+                    terms: witness.terms(),
+                    lower: witness.lower(),
+                    upper: witness.upper(),
+                },
+                self.working.column_view(),
+            );
+            self.working.charge(read);
+            if !subsumed {
+                return;
+            }
+            if let Some(target) = self.working.matrix.rows.get_mut(row.slot()) {
+                target.remove();
+            }
+            self.working
+                .journal
+                .records
+                .push(record::Record::CliqueSubsumedRemoved { row, by });
+        }
+
+        // Tighten a single binary coefficient using a clique witness row (or full clique
+        // partition when `witness` is `None`).
+        pub(crate) fn clique_tighten_coefficient(
+            &mut self,
+            row: row::Id,
+            column: column::Id,
+            delta: i64,
+            witness: Option<row::Id>,
+        ) {
+            if delta <= 0 {
+                return;
+            }
+            let Some(listed) = self.working.matrix.rows.get(row.slot()).filter(|listed| {
+                listed.liveness() == liveness::Liveness::Live
+                    && listed.guard() == guard::Guard::Open
+            }) else {
+                return;
+            };
+            let (lower, upper) = (listed.lower(), listed.upper());
+            if !matches!((lower, upper), (None, Some(_)) | (Some(_), None)) {
+                return;
+            }
+            let read = listed.entries();
+            let terms = listed.terms().to_vec();
+            let col_view = self.working.column_view();
+            let Some(slack_val) = strengthen::RowMath::unit_span_slack_value(
+                &terms,
+                lower,
+                upper,
+                col_view,
+                column.get(),
+            ) else {
+                self.working.charge(read);
+                return;
+            };
+            let (m_bound, extra_read) = match witness {
+                Some(w_id) => {
+                    if w_id == row {
+                        self.working.charge(read);
+                        return;
+                    }
+                    let Some(w_row) = self.working.matrix.rows.get(w_id.slot()).filter(|r| {
+                        r.liveness() == liveness::Liveness::Live && r.guard() != guard::Guard::Aside
+                    }) else {
+                        self.working.charge(read);
+                        return;
+                    };
+                    let w_entries = w_row.entries();
+                    let bounds = clique::CliqueTable::single_clique_bounds(
+                        &terms,
+                        col_view,
+                        (column.get(), slack_val),
+                        clique::RowSlice {
+                            terms: w_row.terms(),
+                            lower: w_row.lower(),
+                            upper: w_row.upper(),
+                        },
+                    );
+                    let bound = match (lower, upper, bounds) {
+                        (None, Some(_), Some((_, Some(hi)))) => Some(hi),
+                        (Some(_), None, Some((Some(lo), _))) => Some(lo),
+                        _ => None,
+                    };
+                    (bound, w_entries)
+                }
+                None => {
+                    let (table, extract_read) = clique::CliqueTable::extract(
+                        self.working.columns.boxes.len(),
+                        (0_u32..)
+                            .zip(&self.working.matrix.rows)
+                            .filter_map(|(s, r)| {
+                                (r.liveness() == liveness::Liveness::Live
+                                    && r.guard() != guard::Guard::Aside)
+                                    .then_some((
+                                        s,
+                                        clique::RowSlice {
+                                            terms: r.terms(),
+                                            lower: r.lower(),
+                                            upper: r.upper(),
+                                        },
+                                    ))
+                            }),
+                        col_view,
+                    );
+                    let bound = match table.row_clique_bounds(
+                        &terms,
+                        col_view,
+                        Some((column.get(), slack_val)),
+                    ) {
+                        clique::CliqueBounds::Bounded { least, most, .. } => match (lower, upper) {
+                            (None, Some(_)) => most,
+                            (Some(_), None) => least,
+                            _ => None,
+                        },
+                        clique::CliqueBounds::Infeasible => None,
+                    };
+                    (bound, extract_read)
+                }
+            };
+            self.working.charge(read.saturating_add(extra_read));
+            let Some(m_bound) = m_bound else {
+                return;
+            };
+            let Some(tightened) = strengthen::RowMath::apply_coefficient_tighten_with_bound(
+                &terms,
+                lower,
+                upper,
+                self.working.column_view(),
+                column.get(),
+                delta,
+                m_bound,
+            ) else {
+                return;
+            };
+            self.commit_coefficient_update(row, column, tightened);
+            self.working
+                .journal
+                .records
+                .push(record::Record::CliqueCoefficientTightened {
+                    row,
+                    column,
+                    delta,
+                    witness,
+                });
+        }
+
+        // Tighten a single binary coefficient using implied bounds from probing `probe_col`.
+        pub(crate) fn probed_tighten_coefficient(
+            &mut self,
+            row: row::Id,
+            column: column::Id,
+            delta: i64,
+            probe_col: column::Id,
+        ) {
+            if delta <= 0 {
+                return;
+            }
+            let Some(listed) = self.working.matrix.rows.get(row.slot()).filter(|listed| {
+                listed.liveness() == liveness::Liveness::Live
+                    && listed.guard() == guard::Guard::Open
+            }) else {
+                return;
+            };
+            let (lower, upper) = (listed.lower(), listed.upper());
+            let sense = match (lower, upper) {
+                (None, Some(_)) => record::Side::Upper,
+                (Some(_), None) => record::Side::Lower,
+                _ => return,
+            };
+            let read = listed.entries();
+            let terms = listed.terms().to_vec();
+            let col_view = self.working.column_view();
+            let Some(slack_val) = strengthen::RowMath::unit_span_slack_value(
+                &terms,
+                lower,
+                upper,
+                col_view,
+                column.get(),
+            ) else {
+                self.working.charge(read);
+                return;
+            };
+            let (probed_bound, probe_read) = probe::ProbeMath::probed_row_bound(
+                &probe::WorkingMatrix::new(self.working),
+                col_view,
+                &terms,
+                (column.get(), slack_val),
+                (probe_col.get(), sense),
+                probe::Limits::Enforced,
+                None,
+            );
+            self.working.charge(read.saturating_add(probe_read));
+            let probe::ProbedRowBound::Bounded(m_bound) = probed_bound else {
+                return;
+            };
+            let Some(tightened) = strengthen::RowMath::apply_coefficient_tighten_with_bound(
+                &terms,
+                lower,
+                upper,
+                self.working.column_view(),
+                column.get(),
+                delta,
+                m_bound,
+            ) else {
+                return;
+            };
+            self.commit_coefficient_update(row, column, tightened);
+            self.working
+                .journal
+                .records
+                .push(record::Record::ProbedCoefficientTightened {
+                    row,
+                    column,
+                    delta,
+                    probe: probe_col,
+                });
+        }
+
+        fn commit_coefficient_update(
+            &mut self,
+            row: row::Id,
+            column: column::Id,
+            tightened: strengthen::Tightened,
+        ) {
+            if let Some(listed) = self.working.matrix.rows.get_mut(row.slot()) {
+                listed.update_term(
+                    tightened.pos,
+                    tightened.coeff,
+                    tightened.lower,
+                    tightened.upper,
+                );
+            }
+            if let Some(entries) = self.working.matrix.by_column.get_mut(column.slot())
+                && let Ok(idx) = entries.binary_search_by_key(&row.get(), |(r, _)| *r)
+                && let Some(entry) = entries.get_mut(idx)
+            {
+                entry.1 = tightened.coeff;
+            }
+            self.working.journal.rewritten.push(row.get());
         }
 
         pub(crate) fn tighten_coefficient(&mut self, row: row::Id, column: column::Id, delta: i64) {
@@ -3394,6 +3887,45 @@ pub(crate) mod strengthen {
             }
         }
 
+        // Slack value (`l` or `l + 1`) of a unit-span integer column in a strictly one-sided row.
+        pub(crate) fn unit_span_slack_value(
+            terms: &[(u32, i64)],
+            lower: Option<i128>,
+            upper: Option<i128>,
+            columns: crate::presolve::working::row::ColumnView<'_>,
+            column: u32,
+        ) -> Option<i64> {
+            let idx = usize::try_from(column).ok()?;
+            if !RowMath::is_unit_span_integer(idx, columns.boxes, columns.opens, columns.kinds) {
+                return None;
+            }
+            let bounds = *columns.boxes.get(idx)?;
+            let mut found_a: Option<i64> = None;
+            for &(slot, a) in terms {
+                if slot == column {
+                    if found_a.is_some() {
+                        return None;
+                    }
+                    found_a = Some(a);
+                }
+            }
+            let a = found_a?;
+            if a == 0 {
+                return None;
+            }
+            match (lower, upper) {
+                (None, Some(_)) => match a > 0 {
+                    true => Some(bounds.lower()),
+                    false => Some(bounds.upper()),
+                },
+                (Some(_), None) => match a < 0 {
+                    true => Some(bounds.lower()),
+                    false => Some(bounds.upper()),
+                },
+                _ => None,
+            }
+        }
+
         // Global slack activity bound `m_b` for unit-span integer term `a` in an `AtMost` row.
         pub(crate) fn global_slack_bound_at_most(most: i128, a: i64) -> Option<i128> {
             match a > 0 {
@@ -3648,6 +4180,30 @@ pub(crate) mod strengthen {
                 lower: step.next_lower,
                 upper: step.next_upper,
             })
+        }
+
+        // Verify and compute one in-place unit-span coefficient tightening step when the slack
+        // value of `column` was proven infeasible (making any `1 <= delta < |a|` vacuously valid).
+        pub(crate) fn apply_vacuous_coefficient_tighten(
+            terms: &[(u32, i64)],
+            lower: Option<i128>,
+            upper: Option<i128>,
+            columns: crate::presolve::working::row::ColumnView<'_>,
+            column: u32,
+            delta: i64,
+        ) -> Option<Tightened> {
+            if delta <= 0 {
+                return None;
+            }
+            let m_slack = match (lower, upper) {
+                (None, Some(u)) => u.checked_sub(i128::from(delta))?,
+                (Some(lo), None) => lo.checked_add(i128::from(delta))?,
+                _ => return None,
+            };
+
+            RowMath::apply_coefficient_tighten_with_bound(
+                terms, lower, upper, columns, column, delta, m_slack,
+            )
         }
     }
 
@@ -5102,8 +5658,11 @@ impl Working {
                 | record::Record::ProbedTightened { .. }
                 | record::Record::RowRemoved { .. }
                 | record::Record::SideDropped { .. }
+                | record::Record::CliqueSubsumedRemoved { .. }
                 | record::Record::RowScaled { .. }
                 | record::Record::CoefficientTightened { .. }
+                | record::Record::CliqueCoefficientTightened { .. }
+                | record::Record::ProbedCoefficientTightened { .. }
                 | record::Record::RowMerged { .. }
                 | record::Record::ImpliedInteger { .. }
                 | record::Record::Substituted { .. }
@@ -5211,11 +5770,32 @@ impl Working {
                 transaction::Change::DropSide { row, side } => {
                     rewrite::Rewrite::new(self).drop_side(row, side);
                 }
+                transaction::Change::CliqueSubsumedRemove { row, by } => {
+                    rewrite::Rewrite::new(self).clique_subsumed_remove(row, by);
+                }
                 transaction::Change::ScaleRow { row, divisor } => {
                     rewrite::Rewrite::new(self).scale(row, divisor)?;
                 }
                 transaction::Change::TightenCoefficient { row, column, delta } => {
                     rewrite::Rewrite::new(self).tighten_coefficient(row, column, delta);
+                }
+                transaction::Change::CliqueCoefficientTighten {
+                    row,
+                    column,
+                    delta,
+                    witness,
+                } => {
+                    rewrite::Rewrite::new(self)
+                        .clique_tighten_coefficient(row, column, delta, witness);
+                }
+                transaction::Change::ProbedCoefficientTighten {
+                    row,
+                    column,
+                    delta,
+                    probe,
+                } => {
+                    rewrite::Rewrite::new(self)
+                        .probed_tighten_coefficient(row, column, delta, probe);
                 }
                 transaction::Change::MergeRow { row, into } => {
                     rewrite::Rewrite::new(self).merge_row(row, into)?;

@@ -3883,6 +3883,9 @@ mod mapping {
                             }
                             record::Record::Merged { .. }
                             | record::Record::Joined { .. }
+                            | record::Record::CliqueSubsumedRemoved { .. }
+                            | record::Record::CliqueCoefficientTightened { .. }
+                            | record::Record::ProbedCoefficientTightened { .. }
                             | record::Record::ProbedTightened { .. }
                             | record::Record::ProbedSubstituted { .. }
                             | record::Record::RowScaled { .. }
@@ -5745,7 +5748,21 @@ mod probe_cases {
                 working::Working::new(&problem, guard_map, costs, &mut job::Pace::idle()).unwrap();
             let before = work_state.entries();
             let mut pace = job::Pace::idle();
-            let result = probe_pass::Probe::run(&mut work_state, 8, u64::MAX, &mut pace).unwrap();
+            let (cliques, _) = crate::presolve::clique::CliqueTable::extract(
+                work_state.boxes().len(),
+                std::iter::empty(),
+                work_state.column_view(),
+            );
+            let mut implications =
+                crate::presolve::clique::ImplicationGraph::new(work_state.boxes().len());
+            let result = probe_pass::Probe::run(
+                &mut work_state,
+                8,
+                u64::MAX,
+                (&cliques, &mut implications),
+                &mut pace,
+            )
+            .unwrap();
 
             (work_state.entries().saturating_sub(before), result)
         };
@@ -6229,6 +6246,9 @@ mod round_trip {
                             // checked against the best rank instead.
                             record::Record::Merged { .. }
                             | record::Record::Joined { .. }
+                            | record::Record::CliqueSubsumedRemoved { .. }
+                            | record::Record::CliqueCoefficientTightened { .. }
+                            | record::Record::ProbedCoefficientTightened { .. }
                             | record::Record::ProbedTightened { .. }
                             | record::Record::ProbedSubstituted { .. }
                             | record::Record::RowScaled { .. }
@@ -7905,8 +7925,18 @@ mod strengthen_cases {
         let (gcd_tx, gcd_scanned) = gcd::Gcd::run(&view::Primal::new(&working), &[0]);
         assert!(gcd_tx.is_empty());
         assert_eq!(gcd_scanned, 12);
-        let (coeff_tx, coeff_scanned) =
-            coefficient::Coefficient::run(&view::Primal::new(&working), &[0]);
+        let (cliques, _) = crate::presolve::clique::CliqueTable::extract(
+            working.boxes().len(),
+            std::iter::empty(),
+            working.column_view(),
+        );
+        let implications = crate::presolve::clique::ImplicationGraph::new(working.boxes().len());
+        let (coeff_tx, coeff_scanned) = coefficient::Coefficient::run(
+            &view::Primal::new(&working),
+            &[0],
+            &cliques,
+            &implications,
+        );
         assert!(coeff_tx.is_empty());
         assert_eq!(coeff_scanned, 24);
 
@@ -10355,7 +10385,9 @@ mod upgrade_suite {
     use crate::presolve::protected::guard;
     use crate::presolve::tests::{brute, holds, instance, rank};
     use crate::presolve::working::{canonical, probe as working_probe, row::open, strengthen};
-    use crate::presolve::{self, outcome, postsolve, record, replay, settings, stage, working};
+    use crate::presolve::{
+        self, clique, outcome, postsolve, record, replay, settings, stage, working,
+    };
     use crate::space::{acceptor, point};
 
     struct Lcg(u64);
@@ -10451,6 +10483,406 @@ mod upgrade_suite {
         ));
         // Valid DropSide(Lower) alone holds and chain agrees.
         let _ = r_bet;
+    }
+
+    #[test]
+    fn clique_subsumed_removal_and_replay_guards() {
+        let mut built = builder::Builder::new();
+        let x0 = bin_col(&mut built);
+        let x1 = bin_col(&mut built);
+        let x2 = bin_col(&mut built);
+        let r_witness = built
+            .row(
+                vec![(x0, 1), (x1, 1), (x2, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(0)),
+            )
+            .unwrap();
+        let r_subsumed = built
+            .row(
+                vec![(x0, 1), (x1, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(1)),
+            )
+            .unwrap();
+        let r_eq = built
+            .row(
+                vec![(x0, 1), (x1, 1), (x2, 1)],
+                engine_row::Range::Equal(1),
+                row::Origin::Model(row::Tag::new(2)),
+            )
+            .unwrap();
+        let problem = built.build();
+
+        let res = presolve::Presolve::new(settings::Settings::strengthened())
+            .run(&problem, &holds::Holds::default());
+        let outcome::Outcome::Reduced(reduced) = res else {
+            panic!("expected clique subsumed removal: {res:?}");
+        };
+        assert!(
+            reduced.counts().clique_removed >= 1,
+            "{:?}",
+            reduced.counts()
+        );
+
+        // `ExactlyOne` row `r_eq` MUST NEVER be subsumed by `AtMostOne` witness `r_witness`.
+        assert!(!replay::Replay::check(
+            &problem,
+            &[
+                record::Record::CliqueSubsumedRemoved {
+                    row: r_eq,
+                    by: r_witness,
+                },
+                record::Record::CliqueSubsumedRemoved {
+                    row: r_subsumed,
+                    by: r_witness,
+                },
+            ],
+            outcome::Contradiction::Row(r_witness),
+        ));
+        // Valid `CliqueSubsumedRemoved` step succeeds; non-subsuming witness fails.
+        assert!(!replay::Replay::check(
+            &problem,
+            &[record::Record::CliqueSubsumedRemoved {
+                row: r_witness,
+                by: r_subsumed,
+            }],
+            outcome::Contradiction::Row(r_witness),
+        ));
+    }
+
+    #[test]
+    fn clique_and_probed_coefficient_tightening_replay_and_scc_equivalences() {
+        let mut built = builder::Builder::new();
+        let x0 = bin_col(&mut built);
+        let x1 = bin_col(&mut built);
+        let r_knap = built
+            .row(
+                vec![(x0, 10), (x1, 10)],
+                engine_row::Range::AtMost(12),
+                row::Origin::Model(row::Tag::new(0)),
+            )
+            .unwrap();
+        let r_clique = built
+            .row(
+                vec![(x0, 1), (x1, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(1)),
+            )
+            .unwrap();
+        let r_x0 = built
+            .row(
+                vec![(x0, 1)],
+                engine_row::Range::Equal(1),
+                row::Origin::Model(row::Tag::new(2)),
+            )
+            .unwrap();
+        let r_x1 = built
+            .row(
+                vec![(x1, 1)],
+                engine_row::Range::Equal(1),
+                row::Origin::Model(row::Tag::new(3)),
+            )
+            .unwrap();
+        let problem = built.build();
+        assert!(replay::Replay::check(
+            &problem,
+            &[
+                record::Record::CliqueCoefficientTightened {
+                    row: r_knap,
+                    column: x0,
+                    delta: 2,
+                    witness: Some(r_clique),
+                },
+                record::Record::Tightened {
+                    column: x0,
+                    side: record::Side::Lower,
+                    value: 1,
+                    row: r_x0,
+                },
+                record::Record::Tightened {
+                    column: x1,
+                    side: record::Side::Lower,
+                    value: 1,
+                    row: r_x1,
+                },
+            ],
+            outcome::Contradiction::Row(r_knap),
+        ));
+        assert!(replay::Replay::check(
+            &problem,
+            &[
+                record::Record::CliqueCoefficientTightened {
+                    row: r_knap,
+                    column: x0,
+                    delta: 2,
+                    witness: None,
+                },
+                record::Record::Tightened {
+                    column: x0,
+                    side: record::Side::Lower,
+                    value: 1,
+                    row: r_x0,
+                },
+                record::Record::Tightened {
+                    column: x1,
+                    side: record::Side::Lower,
+                    value: 1,
+                    row: r_x1,
+                },
+            ],
+            outcome::Contradiction::Row(r_knap),
+        ));
+        // Tampered delta (> allowed = 2) MUST be rejected!
+        assert!(!replay::Replay::check(
+            &problem,
+            &[
+                record::Record::CliqueCoefficientTightened {
+                    row: r_knap,
+                    column: x0,
+                    delta: 3,
+                    witness: Some(r_clique),
+                },
+                record::Record::Tightened {
+                    column: x0,
+                    side: record::Side::Lower,
+                    value: 1,
+                    row: r_x0,
+                },
+                record::Record::Tightened {
+                    column: x1,
+                    side: record::Side::Lower,
+                    value: 1,
+                    row: r_x1,
+                },
+            ],
+            outcome::Contradiction::Row(r_knap),
+        ));
+
+        // Complemented & direct binary equivalence via 2-SAT SCC + `ProbedSubstituted`.
+        let mut scc_b = builder::Builder::new();
+        let a = bin_col(&mut scc_b);
+        let b = bin_col(&mut scc_b);
+        let c = bin_col(&mut scc_b);
+        scc_b
+            .row(
+                vec![(a, 1), (b, 1)],
+                engine_row::Range::Equal(1),
+                row::Origin::Model(row::Tag::new(0)),
+            )
+            .unwrap();
+        scc_b
+            .row(
+                vec![(b, 1), (c, 1)],
+                engine_row::Range::Equal(1),
+                row::Origin::Model(row::Tag::new(1)),
+            )
+            .unwrap();
+        let scc_prob = scc_b.build();
+        let scc_res = presolve::Presolve::new(settings::Settings::strengthened())
+            .run(&scc_prob, &holds::Holds::default());
+        let outcome::Outcome::Reduced(scc_red) = scc_res else {
+            panic!("expected equivalence reduction: {scc_res:?}");
+        };
+        assert!(
+            scc_red.counts().equivalences + scc_red.counts().substituted >= 1,
+            "{:?}",
+            scc_red.counts()
+        );
+        for v in 0_i64..=1 {
+            let p = point::Point::new(vec![v; scc_red.problem().columns().len()]);
+            if brute::Brute::feasible(scc_red.problem(), &p) {
+                let x = scc_red.postsolve().uncrush(&p).into_owned();
+                assert!(brute::Brute::feasible(&scc_prob, &x));
+            }
+        }
+    }
+
+    #[test]
+    fn exactly_one_clique_extraction_and_probed_vacuous_replay() {
+        let boxes = vec![engine_column::Bounds::new(0, 1).unwrap(); 3];
+        let opens = vec![open::Open::NONE; 3];
+        let kinds = vec![column::Integrality::Integer; 3];
+        let cols = crate::presolve::working::row::ColumnView {
+            boxes: &boxes,
+            opens: &opens,
+            kinds: &kinds,
+        };
+
+        // 1. Standard `x0 + x1 + x2 == 1` -> `ExactlyOne` with positive literals.
+        let c_std = clique::CliqueTable::cliques_of_row(
+            0,
+            clique::RowSlice {
+                terms: &[(0, 1), (1, 1), (2, 1)],
+                lower: Some(1),
+                upper: Some(1),
+            },
+            cols,
+        );
+        assert_eq!(c_std.len(), 1);
+        assert_eq!(
+            c_std.first().map(|c| c.kind),
+            Some(clique::CliqueKind::ExactlyOne)
+        );
+
+        // 2. Mixed-sign `x0 - x1 + x2 == 0` -> `ExactlyOne` (`x0 + (1 - x1) + x2 == 1`).
+        let c_mixed = clique::CliqueTable::cliques_of_row(
+            1,
+            clique::RowSlice {
+                terms: &[(0, 1), (1, -1), (2, 1)],
+                lower: Some(0),
+                upper: Some(0),
+            },
+            cols,
+        );
+        assert_eq!(c_mixed.len(), 1);
+        assert_eq!(
+            c_mixed.first().map(|c| c.kind),
+            Some(clique::CliqueKind::ExactlyOne)
+        );
+
+        // 3. Lower-extracted `x0 + x1 + x2 == 2` -> `ExactlyOne` on negated literals.
+        let c_two = clique::CliqueTable::cliques_of_row(
+            2,
+            clique::RowSlice {
+                terms: &[(0, 1), (1, 1), (2, 1)],
+                lower: Some(2),
+                upper: Some(2),
+            },
+            cols,
+        );
+        assert_eq!(c_two.len(), 1);
+        assert_eq!(
+            c_two.first().map(|c| c.kind),
+            Some(clique::CliqueKind::ExactlyOne)
+        );
+
+        // 4. `ProbedCoefficientTightened` replays soundly when `Limits::Replay` refutes all
+        // branches for `column = slack_val` (`ProbedRowBound::Vacuous`), while rejecting
+        // tampered deltas `>= |a|`.
+        let mut built = builder::Builder::new();
+        let x0 = bin_col(&mut built);
+        let x1 = bin_col(&mut built);
+        let p = bin_col(&mut built);
+        let r_knap = built
+            .row(
+                vec![(x0, 5), (x1, 2)],
+                engine_row::Range::AtMost(5),
+                row::Origin::Model(row::Tag::new(0)),
+            )
+            .unwrap();
+        // `p = 0 => x1 >= 1 => x0 <= 0` and `p = 1 => x1 >= 1 => x0 <= 0` (so `x0 = 0` is
+        // refuted by neither, wait: let `x0 = 0` be refuted by `p = 0` and `p = 1` via `x0 + p >= 1`
+        // and `x0 - p >= 0` -> `p = 0 => x0 >= 1`, `p = 1 => x0 >= 1`? That refutes `x0 = 0`!).
+        built
+            .row(
+                vec![(x0, 1), (p, 1)],
+                engine_row::Range::AtLeast(1),
+                row::Origin::Model(row::Tag::new(1)),
+            )
+            .unwrap();
+        built
+            .row(
+                vec![(x0, 1), (p, -1)],
+                engine_row::Range::AtLeast(0),
+                row::Origin::Model(row::Tag::new(2)),
+            )
+            .unwrap();
+        // Also make `x1 = 1` so `x0 <= 0` contradicts `x0 >= 1` after tightening `5*x0 + 2*x1 <= 5`.
+        let r_x1 = built
+            .row(
+                vec![(x1, 1)],
+                engine_row::Range::Equal(1),
+                row::Origin::Model(row::Tag::new(3)),
+            )
+            .unwrap();
+        let r_x0 = built
+            .row(
+                vec![(x0, 1)],
+                engine_row::Range::Equal(1),
+                row::Origin::Model(row::Tag::new(4)),
+            )
+            .unwrap();
+        let vac_prob = built.build();
+        assert!(replay::Replay::check(
+            &vac_prob,
+            &[
+                record::Record::ProbedCoefficientTightened {
+                    row: r_knap,
+                    column: x0,
+                    delta: 4,
+                    probe: p,
+                },
+                record::Record::Tightened {
+                    column: x0,
+                    side: record::Side::Lower,
+                    value: 1,
+                    row: r_x0,
+                },
+                record::Record::Tightened {
+                    column: x1,
+                    side: record::Side::Lower,
+                    value: 1,
+                    row: r_x1,
+                },
+            ],
+            outcome::Contradiction::Row(r_knap),
+        ));
+        assert!(!replay::Replay::check(
+            &vac_prob,
+            &[record::Record::ProbedCoefficientTightened {
+                row: r_knap,
+                column: x0,
+                delta: 5,
+                probe: p,
+            }],
+            outcome::Contradiction::Row(r_knap),
+        ));
+    }
+
+    #[test]
+    fn aside_indicator_rows_never_leak_into_cliques_or_implications() {
+        let mut built = builder::Builder::new();
+        let lit = bin_col(&mut built);
+        let forced = bin_col(&mut built);
+        let x2 = bin_col(&mut built);
+        let r_knap = built
+            .row(
+                vec![(lit, 5), (forced, 5), (x2, 1)],
+                engine_row::Range::AtMost(6),
+                row::Origin::Model(row::Tag::new(0)),
+            )
+            .unwrap();
+        let r_aside = built
+            .row(
+                vec![(forced, 1), (lit, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(1)),
+            )
+            .unwrap();
+        built.indicator(lit, forced, r_aside).unwrap();
+        let prob_with_aside = built.build();
+
+        assert!(!replay::Replay::check(
+            &prob_with_aside,
+            &[record::Record::CliqueCoefficientTightened {
+                row: r_knap,
+                column: lit,
+                delta: 1,
+                witness: Some(r_aside),
+            }],
+            outcome::Contradiction::Row(r_knap),
+        ));
+        assert!(!replay::Replay::check(
+            &prob_with_aside,
+            &[record::Record::CliqueCoefficientTightened {
+                row: r_knap,
+                column: lit,
+                delta: 1,
+                witness: None,
+            }],
+            outcome::Contradiction::Row(r_knap),
+        ));
     }
 
     #[test]
@@ -10607,10 +11039,11 @@ mod upgrade_suite {
     }
 
     #[test]
-    fn ten_thousand_random_mixed_probe_between_and_unboxed_mips() {
+    fn ten_thousand_random_mixed_clique_probe_between_and_unboxed_mips() {
         let mut reduced_cnt = 0_usize;
         let mut infeasible_cnt = 0_usize;
         let mut side_drops = 0_u64;
+        let mut clique_rm = 0_u64;
         let mut equivs = 0_u64;
         let mut coeffs = 0_u64;
 
@@ -10710,6 +11143,7 @@ mod upgrade_suite {
                     reduced_cnt += 1;
                     let counts = reduced.counts();
                     side_drops = side_drops.saturating_add(counts.sides_dropped);
+                    clique_rm = clique_rm.saturating_add(counts.clique_removed);
                     equivs = equivs.saturating_add(counts.equivalences);
                     coeffs = coeffs.saturating_add(counts.coefficients);
 
@@ -10792,7 +11226,10 @@ mod upgrade_suite {
         assert!(infeasible_cnt > 500, "infeasible_cnt={infeasible_cnt}");
         assert!(side_drops > 50, "side_drops={side_drops}");
         assert!(coeffs > 50, "coeffs={coeffs}");
-        let _ = equivs;
+        assert!(
+            clique_rm > 0 || equivs > 0,
+            "clique_rm={clique_rm}, equivs={equivs}"
+        );
 
         // Also sweep 1,000 random boxed + unboxed instances through `Stage` + `DualFix::On`.
         let mut stage_reduced = 0_usize;
@@ -10821,7 +11258,253 @@ mod upgrade_suite {
                 value: 0,
                 fixing: record::Fixing::Chosen,
             },
+            clique::CliqueTable::cliques,
             working::substitute::Limits::Enforced,
         );
+    }
+
+    #[test]
+    fn randomized_clique_equivalence_and_shifted_binary_replay_properties() {
+        for seed in 0_u64..2_000 {
+            let mut rng = Lcg(seed ^ 0xA24B_AED4_963E_E407);
+            let n_cols = usize::try_from(rng.range(4, 6)).unwrap_or(4);
+            let mut built = builder::Builder::new();
+            let mut full_boxes = Vec::with_capacity(n_cols);
+            let mut kinds = Vec::with_capacity(n_cols);
+            let mut cols = Vec::with_capacity(n_cols);
+            for idx in 0..n_cols {
+                let is_int = idx < n_cols - 1 || rng.range(0, 1) == 0;
+                let kind = match is_int {
+                    true => column::Integrality::Integer,
+                    false => column::Integrality::Continuous,
+                };
+                let (lo, hi) = if is_int && idx < 3 {
+                    if idx < 2 || seed.is_multiple_of(4) {
+                        (0, 1)
+                    } else {
+                        let s = rng.range(-2, 1);
+                        (s, s + 1)
+                    }
+                } else if is_int && rng.range(0, 2) == 0 {
+                    let s = rng.range(-2, 1);
+                    (s, s + 1)
+                } else {
+                    let lo = rng.range(-1, 1);
+                    (lo, lo + rng.range(1, 2))
+                };
+                let b = engine_column::Bounds::new(lo, hi).unwrap();
+                cols.push(built.column(b, kind).unwrap());
+                full_boxes.push(b);
+                kinds.push(kind);
+            }
+            // Inject at least one packing/partitioning clique or 2-literal implication row.
+            let (Some(&c0), Some(&c1), Some(&c2)) = (cols.first(), cols.get(1), cols.get(2)) else {
+                continue;
+            };
+            match seed % 4 {
+                0 => {
+                    built
+                        .row(
+                            vec![(c0, 1), (c1, 1), (c2, 1)],
+                            engine_row::Range::Equal(1),
+                            row::Origin::Model(row::Tag::new(0)),
+                        )
+                        .unwrap();
+                }
+                1 => {
+                    built
+                        .row(
+                            vec![(c0, 1), (c1, -1)],
+                            engine_row::Range::Equal(0),
+                            row::Origin::Model(row::Tag::new(0)),
+                        )
+                        .unwrap();
+                }
+                2 => {
+                    built
+                        .row(
+                            vec![(c0, 1), (c1, 1)],
+                            engine_row::Range::between(0, 1).unwrap(),
+                            row::Origin::Model(row::Tag::new(0)),
+                        )
+                        .unwrap();
+                }
+                _ => {
+                    built
+                        .row(
+                            vec![(c0, 1), (c1, 1)],
+                            engine_row::Range::AtMost(1),
+                            row::Origin::Model(row::Tag::new(0)),
+                        )
+                        .unwrap();
+                }
+            }
+            let extra_rows = usize::try_from(rng.range(2, 5)).unwrap_or(2);
+            for r_idx in 1..=extra_rows {
+                let mut terms = Vec::new();
+                for &c in &cols {
+                    if rng.range(0, 2) != 0 {
+                        let coeff = rng.range(-4, 6);
+                        if coeff != 0 {
+                            terms.push((c, coeff));
+                        }
+                    }
+                }
+                if terms.is_empty() {
+                    terms.push((c0, 1));
+                }
+                let range = match rng.range(0, 3) {
+                    0 => engine_row::Range::AtMost(rng.range(-2, 8)),
+                    1 => engine_row::Range::AtLeast(rng.range(-2, 4)),
+                    2 => {
+                        let lo = rng.range(-3, 2);
+                        engine_row::Range::between(lo, lo + rng.range(0, 5)).unwrap()
+                    }
+                    _ => engine_row::Range::Equal(rng.range(-1, 4)),
+                };
+                if built
+                    .row(
+                        terms,
+                        range,
+                        row::Origin::Model(row::Tag::new(r_idx as u32)),
+                    )
+                    .is_err()
+                {
+                    // Skip rows rejected at build time as statically unreachable.
+                    continue;
+                }
+            }
+            let obj_terms: Vec<(column::Id, i64)> = cols
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| (i + seed as usize).is_multiple_of(2))
+                .map(|(_, &c)| (c, rng.range(-3, 3)))
+                .filter(|&(_, c)| c != 0)
+                .collect();
+            let obj = built
+                .objective(if obj_terms.is_empty() {
+                    vec![(c0, 1)]
+                } else {
+                    obj_terms
+                })
+                .unwrap();
+            built
+                .level(level::Level::new(
+                    obj,
+                    0,
+                    Some(1),
+                    level::Rule::Exact,
+                    None,
+                    level::Position::Last,
+                ))
+                .unwrap();
+            let prob = built.build();
+            let res = presolve::Presolve::new(settings::Settings::strengthened())
+                .run(&prob, &holds::Holds::default());
+            match res {
+                outcome::Outcome::Reduced(reduced) => {
+                    assert!(reduced.postsolve().keeps_every_point());
+                    let expected = rank::best_over(&prob, &full_boxes);
+                    let actual =
+                        rank::best_over(reduced.problem(), &brute::Brute::boxes(reduced.problem()));
+                    assert_eq!(actual, expected, "seed {seed}: optimum mismatch");
+                    let red_kinds = brute::Brute::kinds(reduced.problem());
+                    let red_boxes = brute::Brute::boxes(reduced.problem());
+                    if red_kinds.iter().all(|k| *k == column::Integrality::Integer)
+                        && red_boxes.iter().all(|b| b.upper() - b.lower() <= 4)
+                    {
+                        for values in brute::Brute::points(&red_boxes, &red_kinds, 1) {
+                            if !brute::Brute::meets(reduced.problem(), &values, 1) {
+                                continue;
+                            }
+                            let y = point::Point::new(values);
+                            let x = reduced.postsolve().uncrush(&y).into_owned();
+                            assert!(
+                                brute::Brute::feasible(&prob, &x),
+                                "seed {seed}: uncrush infeasible"
+                            );
+                        }
+                    }
+                }
+                outcome::Outcome::Infeasible(found) => {
+                    let proof = found.contradiction();
+                    let scale = match kinds
+                        .iter()
+                        .filter(|k| **k == column::Integrality::Continuous)
+                        .count()
+                        <= 1
+                    {
+                        true => 2,
+                        false => 1,
+                    };
+                    for pt in brute::Brute::points(&full_boxes, &kinds, scale) {
+                        assert!(
+                            !brute::Brute::meets(&prob, &pt, scale),
+                            "seed {seed}: false infeasibility {proof:?} at {pt:?}"
+                        );
+                    }
+                    assert!(replay::Replay::check(&prob, found.records(), proof));
+                    assert!(replay::Replay::check(&prob, found.chain(), proof));
+                    assert!(found.chain().len() <= found.records().len());
+                }
+                outcome::Outcome::Unchanged(_) => {}
+                outcome::Outcome::Stopped(_) => panic!("seed {seed}: unexpected Stop"),
+            }
+        }
+    }
+
+    #[test]
+    fn clique_table_and_implication_caps_truncate_deterministically() {
+        let num_cols = 4_usize;
+        let boxes = vec![engine_column::Bounds::new(0, 1).unwrap(); num_cols];
+        let opens = vec![
+            working::row::open::Open {
+                lower: false,
+                upper: false
+            };
+            num_cols
+        ];
+        let kinds = vec![column::Integrality::Integer; num_cols];
+        let view = working::row::ColumnView {
+            boxes: &boxes,
+            opens: &opens,
+            kinds: &kinds,
+        };
+
+        // 1. `MAX_PROBLEM_COLS` cleanly yields empty table without allocating.
+        let (over_cols, scan) =
+            clique::CliqueTable::extract(clique::MAX_PROBLEM_COLS + 1, std::iter::empty(), view);
+        assert!(over_cols.cliques().is_empty());
+        assert_eq!(scan, 0);
+
+        // 2. Exceeding `MAX_CLIQUES` deterministically marks `Truncation::Capped` and bounds length.
+        let mut synthetic_rows = Vec::with_capacity(clique::MAX_CLIQUES + 10);
+        for idx in 0..(clique::MAX_CLIQUES + 10) {
+            let mut built_row = Vec::with_capacity(3);
+            built_row.push((0_u32, 1_i64));
+            built_row.push((1_u32, 1_i64));
+            let _ = idx;
+            synthetic_rows.push(built_row);
+        }
+        let (capped, _) = clique::CliqueTable::extract(
+            num_cols,
+            (0_u32..).zip(synthetic_rows.iter()).map(|(slot, terms)| {
+                (
+                    slot,
+                    clique::RowSlice {
+                        terms: terms.as_slice(),
+                        lower: None,
+                        upper: Some(1),
+                    },
+                )
+            }),
+            view,
+        );
+        assert_eq!(capped.cliques().len(), clique::MAX_CLIQUES);
+        assert_eq!(capped.truncation(), clique::Truncation::Capped);
+
+        // 3. Bucket lookup is capped at `MAX_BUCKET_LEN` for O(1) deterministic queries.
+        let lit = clique::Literal::new(0, clique::Polarity::Positive).unwrap();
+        assert!(capped.by_literal(lit).len() <= 128);
     }
 }
