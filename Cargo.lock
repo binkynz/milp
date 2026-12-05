@@ -711,6 +711,7 @@ name = "milp-format"
 version = "0.1.0-dev"
 dependencies = [
  "flate2",
+ "milp-core",
  "milp-exact",
  "num-bigint",
  "num-integer",

@@ -8,6 +8,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
+- `feat(format)`: added direct `milp_core::raw::RawModel` conversion and deterministic permutation
+  (`Mps::to_raw`, `Mps::to_raw_permuted`, `Mps::from_raw`), preserving exact decimal literals,
+  `OBJSENSE`/`RANGES`/`BOUNDS`/`INTORG` semantics, and objective offsets.
 - `feat(simplex)`: added cooperative cancellation (`Engine::solve_with_cancel`,
   `outcome::Cause::Cancelled`) with sound LU invalidation on mid-factorisation cancellation, and
   exposed `crossover::EngineSnapshot` (`Engine::crossover_snapshot`, `Engine::restore_crossover`)

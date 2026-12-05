@@ -3,6 +3,7 @@
 pub mod reader;
 
 mod lowering;
+mod raw;
 mod writer;
 
 use std::fs;
@@ -13,6 +14,7 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 
+use milp_core::raw as core_raw;
 use milp_exact::decimal;
 
 use crate::instance;
@@ -251,6 +253,46 @@ impl Mps {
         lowering::canonical::Canonical::new(instance).mps()
     }
 
+    /// Lowers this parsed MPS model into an unscaled exact-decimal [`core_raw::RawModel`].
+    ///
+    /// Preserves free variable sides, exact decimal literals, `INTORG`/`INTEND` and `LI`/`UI`/`BV`
+    /// integrality, `OBJSENSE`, the primary objective row (first `N` row) and its constant offset,
+    /// and `RHS`/`RANGES` constraint bounds. Secondary `N` rows are ignored.
+    ///
+    /// Returns an error if any column contains duplicate non-zero entries on the same row, if a
+    /// bound or row side places an infinite value on an infeasible side, if a constraint row (or a
+    /// ranged row side) becomes infinite under [`Self::infinity`], or if any row index is out of
+    /// bounds.
+    pub fn to_raw(&self) -> Result<core_raw::RawModel, Error> {
+        raw::to_raw(self)
+    }
+
+    /// Lowers this parsed MPS model into an unscaled [`core_raw::RawModel`] with constraint rows
+    /// and variable columns deterministically permuted via [`milp_core::clock::DeterministicRng`]
+    /// seeded by `seed`.
+    ///
+    /// Preserves objective priority order and exact mathematical equivalence, sorting remapped row
+    /// and objective terms by the new column order. Returns the same errors as [`Self::to_raw`].
+    pub fn to_raw_permuted(&self, seed: u64) -> Result<core_raw::RawModel, Error> {
+        raw::to_raw_permuted(self, seed)
+    }
+
+    /// Reconstructs a canonical [`Mps`] model from an unscaled [`core_raw::RawModel`].
+    ///
+    /// Maps at most one objective (`raw.objectives`) to the primary `N` row with matching
+    /// `OBJSENSE` and negated `RHS` constant offset, maps constraint rows to `E`/`L`/`G` + `RANGES`,
+    /// preserves continuous/integer variable kinds and exact decimal bounds, and raises the `Mps`
+    /// infinity threshold above the largest finite value when any bound, side, or range width
+    /// reaches `10^20`.
+    ///
+    /// Returns an error if `raw` fails [`core_raw::RawModel::validate`], if `raw.objectives`
+    /// contains more than one objective (since MPS carries a single global `OBJSENSE` and selects
+    /// the first `N` row as the primary objective), or if a range width or threshold calculation
+    /// overflows [`decimal::Decimal`] exponent limits.
+    pub fn from_raw(raw: &core_raw::RawModel) -> Result<Mps, Error> {
+        raw::from_raw(raw)
+    }
+
     /// Returns a copy with constraint rows and variable columns deterministically permuted via
     /// Fisher-Yates using `seed`, preserving primary objective row identity and exact semantics.
     pub fn permute(&self, seed: PermuteSeed) -> Mps {
@@ -470,6 +512,15 @@ pub enum Error {
         what: &'static str,
         /// Out-of-range index.
         index: usize,
+    },
+    /// Validation failure from [`core_raw::RawModel`].
+    #[error(transparent)]
+    Raw(#[from] core_raw::RawError),
+    /// Multi-objective [`core_raw::RawModel`] cannot be represented as a single-sense MPS file.
+    #[error("MPS conversion supports at most one objective, got {count}")]
+    MultipleObjectives {
+        /// Number of objectives present in the raw model.
+        count: usize,
     },
 }
 

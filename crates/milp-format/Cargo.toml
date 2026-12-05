@@ -22,6 +22,7 @@ vipr = ["dep:sha2"]
 
 [dependencies]
 flate2.workspace = true
+milp-core.workspace = true
 milp-exact = { workspace = true, features = ["bigint"] }
 num-bigint.workspace = true
 num-integer.workspace = true
