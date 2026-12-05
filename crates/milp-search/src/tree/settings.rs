@@ -774,7 +774,7 @@ pub enum Restarts {
     /// updates have accumulated.
     Bounded {
         /// Maximum number of root restarts permitted per level.
-        max_restarts: u32,
+        max_restarts: u16,
         /// Minimum processed nodes between consecutive restarts.
         cooldown_nodes: u64,
         /// Minimum conflict/closure updates required to justify a restart.

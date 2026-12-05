@@ -2923,7 +2923,7 @@ pub mod plunging {
         /// Bounded root restart policy.
         Bounded {
             /// Maximum root restarts per level.
-            max_restarts: u32,
+            max_restarts: u16,
             /// Minimum nodes between consecutive restarts.
             cooldown_nodes: u64,
             /// Minimum accumulated conflict/closure updates.

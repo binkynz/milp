@@ -634,7 +634,7 @@ fn try_presolved_netlib(
     let mut red_cols = Vec::with_capacity(presolved.reduced_columns().len());
     let mut obj_terms = Vec::new();
     for (slot, col) in presolved.reduced_columns().iter().enumerate() {
-        if col.id.get() as usize != slot {
+        if usize::try_from(col.id.get()).ok() != Some(slot) {
             return PresolvedRun::Fallback(0);
         }
         red_inst.column(
@@ -878,7 +878,9 @@ fn postsolve_and_verify(
     for r in &orig.rows {
         let mut act = BigInt::zero();
         for term in &r.terms {
-            let v = primals.get(term.column as usize)?;
+            let v = usize::try_from(term.column)
+                .ok()
+                .and_then(|c| primals.get(c))?;
             if !v.is_zero() {
                 act += v * term.value;
             }
@@ -899,7 +901,9 @@ fn postsolve_and_verify(
     let mut orig_obj_num = BigInt::zero();
     if let Some(obj) = orig.objectives.first() {
         for term in &obj.terms {
-            let v = primals.get(term.column as usize)?;
+            let v = usize::try_from(term.column)
+                .ok()
+                .and_then(|c| primals.get(c))?;
             if !v.is_zero() {
                 orig_obj_num += v * term.value;
             }

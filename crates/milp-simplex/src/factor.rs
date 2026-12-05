@@ -422,8 +422,8 @@ impl Factor {
         let rebuild_cost = if rows > 10_000 {
             built
                 .saturating_add(scanned)
-                .saturating_add(rows as u64)
-                .saturating_add(matrix.nonzeros() as u64)
+                .saturating_add(u64::try_from(rows).unwrap_or(u64::MAX))
+                .saturating_add(u64::try_from(matrix.nonzeros()).unwrap_or(u64::MAX))
         } else {
             built.saturating_add(scanned)
         };

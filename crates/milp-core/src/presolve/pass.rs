@@ -41,12 +41,14 @@ pub(crate) mod coefficient {
             const MAX_CLIQUE_ROW_TERMS: usize = 128;
             const MAX_CLIQUE_CHECKS_PER_ROW: usize = 16;
             const MAX_COEFF_CLIQUE_WORK: u64 = 80_000;
+            const MAX_MULTI_CLIQUE_TIGHTENS: u32 = 16;
             const MAX_PROBE_CHECKS_PER_ROW: usize = 4;
             const MAX_COEFF_PROBE_ENTRIES: u64 = 30_000;
 
             let mut transactions = Vec::new();
             let mut scanned = 0_u64;
             let mut pass_clique_work = 0_u64;
+            let mut pass_multi_clique_tightens = 0_u32;
             let mut pass_probe_entries = 0_u64;
             let col_view = view.column_view();
             let probe_matrix = view.probe_matrix();
@@ -274,7 +276,9 @@ pub(crate) mod coefficient {
                                     clique::CliqueWitness::Single(w) if w != id => Some(Some(w)),
                                     clique::CliqueWitness::Single(_)
                                     | clique::CliqueWitness::Multiple
-                                        if cliques.truncation() == clique::Truncation::Complete =>
+                                        if cliques.truncation() == clique::Truncation::Complete
+                                            && pass_multi_clique_tightens
+                                                < MAX_MULTI_CLIQUE_TIGHTENS =>
                                     {
                                         Some(None)
                                     }
@@ -334,6 +338,14 @@ pub(crate) mod coefficient {
                                         most = step.next_most;
                                         least = step.next_least;
                                         base_clique_bounds = None;
+                                        if witness.is_none() {
+                                            pass_multi_clique_tightens =
+                                                pass_multi_clique_tightens.saturating_add(1);
+                                            let rebuild_est = u64::from(view.rows_len());
+                                            scanned = scanned.saturating_add(rebuild_est);
+                                            pass_clique_work =
+                                                pass_clique_work.saturating_add(rebuild_est);
+                                        }
                                         changes.push(
                                             transaction::Change::CliqueCoefficientTighten {
                                                 row: id,
@@ -2297,7 +2309,8 @@ pub(crate) mod substitute {
                 let has_hub = raw_candidates.last().is_some_and(|&(deg, _, _)| deg > 64);
                 let mut chosen: Option<u32> = None;
                 let mut offset = 0_usize;
-                while offset < raw_candidates.len() && chosen.is_none() {
+                while offset < raw_candidates.len() && chosen.is_none() && working.entries() < limit
+                {
                     let threshold = if has_hub {
                         raw_candidates
                             .get(offset)
@@ -2317,6 +2330,9 @@ pub(crate) mod substitute {
                     for &(_, col_slot, a_k) in
                         raw_candidates.get(offset..batch_end).unwrap_or_default()
                     {
+                        if working.entries() >= limit {
+                            break;
+                        }
                         if substitute::SubMath::build_implied_free(
                             eff_rhs,
                             &live,

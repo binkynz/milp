@@ -167,7 +167,7 @@ many-15x25-s2-A: 4 bounds, at most 4 in a run
 many-15x25-s2-B: 0 bounds, at most 0 in a run
 spread-15x25-s2-A: 6 bounds, at most 5 in a run
 spread-15x25-s2-B: 1 bounds, at most 1 in a run
-few-15x25-s3-A: 5 bounds, at most 2 in a run
+few-15x25-s3-A: 3 bounds, at most 1 in a run
 few-15x25-s3-B: 3 bounds, at most 2 in a run
 many-15x25-s3-A: 4 bounds, at most 4 in a run
 many-15x25-s3-B: 0 bounds, at most 0 in a run

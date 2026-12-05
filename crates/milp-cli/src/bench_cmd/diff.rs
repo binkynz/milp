@@ -71,19 +71,42 @@ pub fn read_tsv(path: &Path) -> Result<Vec<BenchRow>, String> {
     Ok(rows)
 }
 
+/// Regression gate applied by [`evaluate_diff`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Gate {
+    /// Report paired metrics without asserting a suite gate.
+    #[default]
+    None,
+    /// Enforce Netlib exact-count and no-loss regression checks.
+    Netlib,
+    /// Enforce MIPLIB proven/incumbent/bounded/wrong regression checks.
+    Miplib,
+}
+
 /// Summary of a paired ledger comparison.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DiffSummary {
+    /// Number of paired `(suite, instance)` rows present in both ledgers.
     pub paired: usize,
+    /// Aggregate outcome counts for the base ledger across paired instances.
     pub base_counts: SummaryCounts,
+    /// Aggregate outcome counts for the candidate ledger across paired instances.
     pub cand_counts: SummaryCounts,
+    /// Shifted geometric mean wall-clock ratio (`(cand + 10ms) / (base + 10ms)`) over paired rows.
     pub geomean_wall_ratio: f64,
+    /// Number of paired instances verified `exact` in both ledgers.
     pub common_exact_count: usize,
+    /// Total base wall-clock milliseconds across commonly exact instances.
     pub common_exact_base_ms: u128,
+    /// Total candidate wall-clock milliseconds across commonly exact instances.
     pub common_exact_cand_ms: u128,
+    /// Shifted geometric mean wall-clock ratio across commonly exact instances.
     pub common_exact_geomean_ratio: f64,
+    /// Formatted outcome improvements from base to candidate.
     pub gains: Vec<String>,
+    /// Formatted outcome regressions from base to candidate.
     pub losses: Vec<String>,
+    /// Descriptions of violated gate assertions, empty when passing.
     pub gate_failures: Vec<String>,
 }
 
@@ -91,8 +114,7 @@ pub struct DiffSummary {
 pub fn evaluate_diff(
     base_rows: &[BenchRow],
     cand_rows: &[BenchRow],
-    gate_netlib: bool,
-    gate_miplib: bool,
+    gate: Gate,
 ) -> Result<DiffSummary, String> {
     let base_map: BTreeMap<(String, String), &BenchRow> = base_rows
         .iter()
@@ -169,56 +191,60 @@ pub fn evaluate_diff(
 
     let all_cand_wrong = cand_rows.iter().filter(|r| r.is_wrong()).count();
     let mut gate_failures = Vec::new();
-    if gate_netlib {
-        if all_cand_wrong > 0 {
-            gate_failures.push(format!(
-                "netlib gate: candidate has {all_cand_wrong} wrong/error rows"
-            ));
-        }
-        if cand_counts.exact < base_counts.exact {
-            gate_failures.push(format!(
-                "netlib gate: exact count regressed {} -> {}",
-                base_counts.exact, cand_counts.exact
-            ));
-        }
-        for (b, c) in paired_base.iter().zip(&paired_cand) {
-            if b.verdict == "exact" && c.verdict != "exact" {
+    match gate {
+        Gate::None => {}
+        Gate::Netlib => {
+            if all_cand_wrong > 0 {
                 gate_failures.push(format!(
-                    "netlib gate: {}/{} lost exact verdict ({} -> {})",
-                    b.suite, b.instance, b.verdict, c.verdict
-                ));
-            } else if !matches!(b.verdict.as_str(), "unsolved" | "unrepresentable")
-                && c.verdict == "unsolved"
-            {
-                gate_failures.push(format!(
-                    "netlib gate: {}/{} regressed to unsolved ({} -> {})",
-                    b.suite, b.instance, b.verdict, c.verdict
+                    "netlib gate: candidate has {all_cand_wrong} wrong/error rows"
                 ));
             }
+            if cand_counts.exact < base_counts.exact {
+                gate_failures.push(format!(
+                    "netlib gate: exact count regressed {} -> {}",
+                    base_counts.exact, cand_counts.exact
+                ));
+            }
+            for (b, c) in paired_base.iter().zip(&paired_cand) {
+                if b.verdict == "exact" && c.verdict != "exact" {
+                    gate_failures.push(format!(
+                        "netlib gate: {}/{} lost exact verdict ({} -> {})",
+                        b.suite, b.instance, b.verdict, c.verdict
+                    ));
+                } else if !matches!(b.verdict.as_str(), "unsolved" | "unrepresentable")
+                    && c.verdict == "unsolved"
+                {
+                    gate_failures.push(format!(
+                        "netlib gate: {}/{} regressed to unsolved ({} -> {})",
+                        b.suite, b.instance, b.verdict, c.verdict
+                    ));
+                }
+            }
         }
-    } else if gate_miplib {
-        if all_cand_wrong > 0 {
-            gate_failures.push(format!(
-                "miplib gate: candidate has {all_cand_wrong} wrong/error rows"
-            ));
-        }
-        if cand_counts.proven < base_counts.proven {
-            gate_failures.push(format!(
-                "miplib gate: proven count regressed {} -> {}",
-                base_counts.proven, cand_counts.proven
-            ));
-        }
-        if cand_counts.inc < base_counts.inc {
-            gate_failures.push(format!(
-                "miplib gate: incumbent count regressed {} -> {}",
-                base_counts.inc, cand_counts.inc
-            ));
-        }
-        if cand_counts.bnd < base_counts.bnd {
-            gate_failures.push(format!(
-                "miplib gate: bounded count regressed {} -> {}",
-                base_counts.bnd, cand_counts.bnd
-            ));
+        Gate::Miplib => {
+            if all_cand_wrong > 0 {
+                gate_failures.push(format!(
+                    "miplib gate: candidate has {all_cand_wrong} wrong/error rows"
+                ));
+            }
+            if cand_counts.proven < base_counts.proven {
+                gate_failures.push(format!(
+                    "miplib gate: proven count regressed {} -> {}",
+                    base_counts.proven, cand_counts.proven
+                ));
+            }
+            if cand_counts.inc < base_counts.inc {
+                gate_failures.push(format!(
+                    "miplib gate: incumbent count regressed {} -> {}",
+                    base_counts.inc, cand_counts.inc
+                ));
+            }
+            if cand_counts.bnd < base_counts.bnd {
+                gate_failures.push(format!(
+                    "miplib gate: bounded count regressed {} -> {}",
+                    base_counts.bnd, cand_counts.bnd
+                ));
+            }
         }
     }
 
@@ -241,7 +267,14 @@ pub fn evaluate_diff(
 pub fn run_diff(args: DiffArgs) -> Result<ExitCode, String> {
     let base_rows = read_tsv(&args.base)?;
     let cand_rows = read_tsv(&args.cand)?;
-    let summary = evaluate_diff(&base_rows, &cand_rows, args.gate_netlib, args.gate_miplib)?;
+    let gate = if args.gate_netlib {
+        Gate::Netlib
+    } else if args.gate_miplib {
+        Gate::Miplib
+    } else {
+        Gate::None
+    };
+    let summary = evaluate_diff(&base_rows, &cand_rows, gate)?;
 
     println!(
         "paired: {} instances (base={}, cand={})",
@@ -332,7 +365,7 @@ fn row_rank(row: &BenchRow) -> i32 {
 #[cfg(test)]
 mod tests {
     use crate::bench_cmd::BenchRow;
-    use crate::bench_cmd::diff::evaluate_diff;
+    use crate::bench_cmd::diff::{Gate, evaluate_diff};
 
     fn row(name: &str, status: &str, verdict: &str, wall_ms: u128) -> BenchRow {
         BenchRow {
@@ -365,7 +398,7 @@ mod tests {
             row("afiro", "optimal", "exact", 50),
             row("ken-18", "unsolved", "unsolved", 2000),
         ];
-        let summary = evaluate_diff(&base, &cand, true, false).unwrap();
+        let summary = evaluate_diff(&base, &cand, Gate::Netlib).unwrap();
         assert_eq!(summary.common_exact_count, 1);
         assert_eq!(summary.common_exact_base_ms, 100);
         assert_eq!(summary.common_exact_cand_ms, 50);
@@ -376,11 +409,11 @@ mod tests {
     fn netlib_gate_rejects_lost_exact_and_wrong() {
         let base = vec![row("afiro", "optimal", "exact", 10)];
         let cand_lost = vec![row("afiro", "unsolved", "unsolved", 10)];
-        let summary_lost = evaluate_diff(&base, &cand_lost, true, false).unwrap();
+        let summary_lost = evaluate_diff(&base, &cand_lost, Gate::Netlib).unwrap();
         assert!(!summary_lost.gate_failures.is_empty());
 
         let cand_wrong = vec![row("afiro", "optimal", "wrong", 10)];
-        let summary_wrong = evaluate_diff(&base, &cand_wrong, true, false).unwrap();
+        let summary_wrong = evaluate_diff(&base, &cand_wrong, Gate::Netlib).unwrap();
         assert!(!summary_wrong.gate_failures.is_empty());
     }
 }

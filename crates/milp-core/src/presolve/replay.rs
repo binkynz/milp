@@ -626,7 +626,7 @@ mod probe {
             columns: working_row::ColumnView<'_>,
         ) -> &clique::CliqueTable {
             self.table.get_or_insert_with(|| {
-                let (extracted, _) = clique::CliqueTable::extract(
+                let (extracted, _) = clique::CliqueTable::extract_with_limits(
                     columns.boxes.len(),
                     (0_u32..).zip(rows).filter_map(|(slot, listed)| {
                         (listed.liveness == liveness::Liveness::Live
@@ -641,6 +641,7 @@ mod probe {
                             ))
                     }),
                     columns,
+                    clique::Limits::Replay,
                 );
                 extracted
             })
@@ -1403,6 +1404,7 @@ impl Replay {
                                 }
                             }
                             clique::CliqueBounds::Infeasible => CliqueCheck::Vacuous,
+                            clique::CliqueBounds::Unknown => CliqueCheck::Unknown,
                         }
                     }
                 };

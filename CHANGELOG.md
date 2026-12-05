@@ -8,31 +8,40 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
-- `feat(simplex,exact)`: added exact `i128` LP presolve (`milp_simplex::presolve`) with primal
-  postsolve reconstruction (`PostsolveStack::restore_dyadic`), `Builder<Pending>::lp_objective` for
-  wide single-level LP objectives, `Crash::Auto`, and exact `Value` arithmetic helpers
-  (`Value::{ZERO, from_i128, checked_add, checked_sub, checked_mul_i128}`).
-- `feat(presolve)`: added multi-round adaptive binary probing, single-side `Between` drops,
-  shifted-binary `[l, l + 1]` coefficient tightening, mixed-row GCD scaling, relaxed degree-2
-  equality substitution, 256-bit `Canonical` parallel-row merging with dominance fallback, and
-  unboxed presolve staging with full `Replay` proof verification.
+- `feat(simplex,exact)`: added exact `i128` LP presolve (`milp_simplex::presolve`) with
+  generalized implied-free column singletons, dual variable fixing, steering-safe row bound
+  retention, and primal postsolve reconstruction (`PostsolveStack::restore_dyadic`),
+  `Builder<Pending>::lp_objective` for wide single-level LP objectives, `Crash::Auto`, and exact
+  `Value` arithmetic helpers (`Value::{ZERO, from_i128, checked_add, checked_sub, checked_mul_i128}`).
+- `feat(presolve)`: added multi-round adaptive binary probing, work-capped binary clique and
+  implication graph passes with iterative Tarjan SCC harvesting, single-side `Between` drops,
+  shifted-binary `[l, l + 1]` coefficient tightening, mixed-row GCD scaling, hub-aware
+  `Substitute` batching and relaxed degree-2 equality substitution, 256-bit `Canonical`
+  parallel-row merging with dominance fallback, and unboxed presolve staging with full `Replay`
+  proof verification.
+- `feat(search)`: added sound 1-UIP conflict learning and minimization (`AnalyzeClosed`), hybrid
+  conflict-driven reliability branching, and bounded root restarts (`Restarts::Bounded`).
 - `fix(search)`: stopped first-level portfolio execution as soon as a level closes as tied
   (`Closure::Tied`), preserving strict prefix determinism under larger work budgets.
 
 ### Changed
 
 - `perf(simplex,lp)`: raised `Coefficient::LIMIT` (and `PublishedMps::COEFFICIENT`) from `2^40` to
-  `2^46`; wired exact LP presolve and `BigRational` verification into `direct_lp`; and added
-  `Nonbasic::empty`, lazy `Vertex` allocation, pooled `Proof` scratch, and small-vec `Upper::replace`
-  fast paths.
+  `2^46`; wired exact LP presolve, `BigInt` primal postsolve verification, `1e-12` basis polishing,
+  and `>10k`-row `Trigger::Amortised` refactorisation into `direct_lp` and the benchmark runner;
+  and added `Nonbasic::empty`, lazy `Vertex` allocation, pooled `Proof` scratch, and small-vec
+  `Upper::replace` fast paths.
 - `perf(cut)`: improved `Flow` cover lifting, extended Gomory `k in [1, 2, 3]` with `RelaxedTrace`
-  VIPR support and premise deduplication, and added `Score::Integral` scaling and `O(K)`
-  orthogonality selection presets (`Settings::balanced`).
+  VIPR support and premise deduplication, added capped C-MIR multi-row aggregation, Letchford-Lodi
+  k-split `StrongCG` integer strengthening, and capped general-integer `ZeroHalf` separation, and
+  added `Score::Integral` scaling and `O(K)` orthogonality selection presets (`Settings::balanced`).
 - `perf(simplex)`: added reverse-rank packed rows in `Upper` (`ftran`/`btran`), `O(1)` twin-indexed
-  LU table removals, lazy `u128` row-eta masks, sparse general ratio scans and sampled Pass-2
-  slope-absorbing window collection, branch-free dense chunk and fused lower/general ratio
-  scanning, SIMD `step_dense_lower`, branchless `Upper::ftran`/`btran` walks, hoisted
-  Forrest-Tomlin replacement work buffers, and `i128`-checked verification in `milp-testkit`.
+  LU table removals, 512-eta `[u128; 4]` `ftran_row` bitmask walks, `Trigger::Amortised` rebuild
+  cost accounting, sparse general ratio scans and sampled Pass-2 slope-absorbing window collection,
+  branch-free dense chunk and fused lower/general ratio scanning, SIMD `step_dense_lower`,
+  branchless `Upper::ftran`/`btran` walks, hoisted Forrest-Tomlin replacement work buffers, and
+  row-GCD / column-GCD / coupled `[10, 2, 5]` MPS scaling with common-denominator
+  `LpChecker::optimum_scaled_with_primals` verification in `milp-testkit`.
 - `perf(exact)`: added branchless Mersenne prime division, cache-striped transpose, zero-allocation
   recursive base-$p$ Karatsuba multiplication in `milp_exact::dixon` reconstruction, fast
   short-token parsing in `Decimal::from_str`, and zero/unit fast paths in common-denominator
@@ -48,8 +57,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   `max_depth` filter on node-level cut rounds.
 - `perf(search)`: enabled incumbent-seeded objective-cutoff jump polishing and root LP-jump polishing
   for near-proven mixed models (`gap <= 20`) via exact continuous completion, added LP-steered
-  rescue fallback after unseeded feasibility jump, added post-rescue RENS fallback for unheld open
-  levels, and scaled no-incumbent dive limits on wide models (`rows >= 1,500`, `cols <= 8,192`).
+  rescue fallback after unseeded feasibility jump, added post-rescue `TreeRens` fallback and
+  heuristic backoff, and scaled no-incumbent dive limits on wide models (`rows >= 1,500`, `cols <= 8,192`).
+- `refactor(cli)`: added structured `milp bench diff` summary output and `Gate` regression checks.
 - `ci(workflows)`: installed the `rust-src` rustup component in CI workflows matching `flake.nix`.
 - `refactor(facade)`: unified `milp::exact::Rational` and `milp::solve::Value` into a single
   canonical `exact::Rational` with a fast 128-bit reduced-fraction path and transparent

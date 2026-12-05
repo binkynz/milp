@@ -2482,7 +2482,7 @@ pub(crate) mod rewrite {
                             (Some(_), None) => least,
                             _ => None,
                         },
-                        clique::CliqueBounds::Infeasible => None,
+                        clique::CliqueBounds::Infeasible | clique::CliqueBounds::Unknown => None,
                     };
                     (bound, extract_read)
                 }

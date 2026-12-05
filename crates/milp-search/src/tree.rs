@@ -1803,7 +1803,7 @@ struct CutState {
     purged: Vec<cut::PoolRef>,
     pump: Option<work::Units>,
     clauses: clause::ClauseStore,
-    restarts: u32,
+    restarts: u16,
     last_restart_node: u64,
     root_epoch: u32,
     pending_conflict_columns: Vec<column::Id>,
@@ -2089,6 +2089,9 @@ impl Tree {
         if !triggers {
             return Ok(false);
         }
+        let Some(next_restarts) = self.cuts.restarts.checked_add(1) else {
+            return Ok(false);
+        };
         let Some(floor) = self.least() else {
             return Ok(false);
         };
@@ -2106,11 +2109,11 @@ impl Tree {
         self.frontier.propagation.reset();
         self.frontier.created = 1;
         self.metrics.account.emptied();
-        self.cuts.root_epoch = self.cuts.root_epoch.saturating_add(1);
+        self.cuts.root_epoch = space::node::NodeId::epoch_of(self.spec.level, next_restarts);
         let root_node = node::Node::root(floor, self.cuts.root_epoch);
         self.metrics.account.enter(&root_node);
         self.frontier.queue.push(root_node);
-        self.cuts.restarts = self.cuts.restarts.saturating_add(1);
+        self.cuts.restarts = next_restarts;
         self.cuts.last_restart_node = input.processed;
         pseudocosts.clear_restart_updates();
         tracing::debug!(

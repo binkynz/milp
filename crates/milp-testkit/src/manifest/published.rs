@@ -559,15 +559,17 @@ impl PublishedMps {
             }
         }
 
-        let mut row_bounds: Vec<Option<(Option<BigInt>, Option<BigInt>, bool)>> =
-            Vec::with_capacity(num_rows);
+        let mut row_bounds: Vec<Option<ScaledRowBounds>> = Vec::with_capacity(num_rows);
         for (((_, row), rhs), range) in kept_rows.iter().zip(rhs_by_row).zip(range_by_row) {
             if row.kind == mps::Kind::Free {
                 row_bounds.push(None);
                 continue;
             }
             let rhs = rhs.unwrap_or_else(|| decimal::Decimal::integer(0));
-            let ranged = range.is_some();
+            let form = match range {
+                Some(_) => ScaledRowForm::Ranged,
+                None => ScaledRowForm::Single,
+            };
             let (lower, upper) = match (row.kind, range) {
                 (mps::Kind::Equal, None) => (Some(rhs.clone()), Some(rhs)),
                 (mps::Kind::Equal, Some(r)) if r.is_negative() => {
@@ -591,7 +593,11 @@ impl PublishedMps {
             };
             let lo_big = lower.as_ref().map(dec_to_big).transpose()?;
             let hi_big = upper.as_ref().map(dec_to_big).transpose()?;
-            row_bounds.push(Some((lo_big, hi_big, ranged)));
+            row_bounds.push(Some(ScaledRowBounds {
+                lower: lo_big,
+                upper: hi_big,
+                form,
+            }));
         }
 
         let steering_big = BigInt::from(Self::STEERING);
@@ -682,7 +688,6 @@ impl PublishedMps {
         );
 
         // Pass 3: coupled (row-multiply, col-divide) relaxation for coefficients > COEFFICIENT.
-        let one = BigInt::one();
         for _ in 0..32 {
             let mut offending_cols: Vec<usize> = Vec::new();
             for terms in &row_terms {
@@ -756,12 +761,12 @@ impl PublishedMps {
                                 feasible = false;
                                 break;
                             }
-                            if let Some(Some((lo, hi, _))) = row_bounds.get(k) {
+                            if let Some(Some(bounds)) = row_bounds.get(k) {
                                 let side_ok = |s: &Option<BigInt>| {
                                     s.as_ref()
                                         .is_none_or(|b| (b.abs() * &r_mul) <= steering_big)
                                 };
-                                if !side_ok(lo) || !side_ok(hi) {
+                                if !side_ok(&bounds.lower) || !side_ok(&bounds.upper) {
                                     feasible = false;
                                     break;
                                 }
@@ -780,11 +785,11 @@ impl PublishedMps {
                             }
                             if k == kept_objective {
                                 obj_mul *= &r_mul;
-                            } else if let Some(Some((lo, hi, _))) = row_bounds.get_mut(k) {
-                                if let Some(b) = lo {
+                            } else if let Some(Some(bounds)) = row_bounds.get_mut(k) {
+                                if let Some(b) = &mut bounds.lower {
                                     *b *= &r_mul;
                                 }
-                                if let Some(b) = hi {
+                                if let Some(b) = &mut bounds.upper {
                                     *b *= &r_mul;
                                 }
                             }
@@ -803,7 +808,6 @@ impl PublishedMps {
                             *hi *= &d;
                         }
                         progress = true;
-                        let _ = &one;
                     }
                 }
             }
@@ -859,7 +863,12 @@ impl PublishedMps {
 
         let mut row_ranges: Vec<Option<instance::Range>> = Vec::with_capacity(num_rows);
         for ((_, row), bounds) in kept_rows.iter().zip(row_bounds) {
-            let Some((lo, hi, ranged)) = bounds else {
+            let Some(ScaledRowBounds {
+                lower: lo,
+                upper: hi,
+                form,
+            }) = bounds
+            else {
                 row_ranges.push(None);
                 continue;
             };
@@ -867,18 +876,18 @@ impl PublishedMps {
                 Self::big_within(side, i64::MAX)
                     .ok_or_else(|| Self::unrep_big("row side", &row.name, side))
             };
-            let built_range = match (row.kind, lo.as_ref(), hi.as_ref()) {
-                (mps::Kind::Equal, Some(l), Some(h)) if !ranged => {
+            let built_range = match (row.kind, form, lo.as_ref(), hi.as_ref()) {
+                (mps::Kind::Equal, ScaledRowForm::Single, Some(l), Some(h)) => {
                     let l = check(l)?;
                     let _ = check(h)?;
                     instance::Range::Equal(l)
                 }
-                (_, Some(l), Some(h)) => instance::Range::Between {
+                (_, _, Some(l), Some(h)) => instance::Range::Between {
                     lower: check(l)?,
                     upper: check(h)?,
                 },
-                (_, Some(l), None) if !ranged => instance::Range::AtLeast(check(l)?),
-                (_, None, Some(h)) if !ranged => instance::Range::AtMost(check(h)?),
+                (_, ScaledRowForm::Single, Some(l), None) => instance::Range::AtLeast(check(l)?),
+                (_, ScaledRowForm::Single, None, Some(h)) => instance::Range::AtMost(check(h)?),
                 _ => {
                     return Err(mps::Error::InfiniteRow {
                         row: row.name.clone(),
@@ -927,7 +936,7 @@ impl PublishedMps {
 
     fn reduce_row_gcds(
         row_terms: &mut [Vec<(usize, BigInt)>],
-        row_bounds: &mut [Option<(Option<BigInt>, Option<BigInt>, bool)>],
+        row_bounds: &mut [Option<ScaledRowBounds>],
         kept_objective: usize,
         obj_div: &mut BigInt,
     ) {
@@ -943,7 +952,12 @@ impl PublishedMps {
             if g <= one {
                 continue;
             }
-            if let Some((lo, hi, _)) = bounds {
+            if let Some(ScaledRowBounds {
+                lower: lo,
+                upper: hi,
+                ..
+            }) = bounds
+            {
                 if let Some(l) = lo {
                     g = g.gcd(&l.abs());
                 }
@@ -1045,6 +1059,19 @@ pub struct KochReference {
 pub enum KochVerdict {
     Exact { digits: u32 },
     Wrong { digits: u32, reason: String },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScaledRowForm {
+    Single,
+    Ranged,
+}
+
+#[derive(Clone)]
+struct ScaledRowBounds {
+    lower: Option<BigInt>,
+    upper: Option<BigInt>,
+    form: ScaledRowForm,
 }
 
 impl KochReference {

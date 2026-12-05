@@ -62,7 +62,7 @@ mod breakpoint {
                     }
                     let fixed = state.domain().fixed_bitmap();
                     let fast_lower = state.partition().upper_structurals() == 0 && fixed.1 == 0;
-                    if !filter.fixed_thresh {
+                    if filter.threshold_mode == super::ThresholdMode::Dynamic {
                         breakpoint::Breakpoints::probe(row, state, (direction, limits), filter);
                     }
                     let values = row.begin_dense_only_tidy();
@@ -695,6 +695,12 @@ mod breakpoint {
         use crate::state::domain;
         use crate::{index, invariant, state, tolerance};
 
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub(super) enum ThresholdMode {
+            Dynamic,
+            Fixed,
+        }
+
         #[derive(Clone, Copy)]
         pub(super) struct Filter {
             pub(super) hidden: f64,
@@ -702,7 +708,7 @@ mod breakpoint {
             pub(super) min_relaxed: f64,
             pub(super) thresh: f64,
             pub(super) skipped: bool,
-            pub(super) fixed_thresh: bool,
+            pub(super) threshold_mode: ThresholdMode,
         }
 
         impl Filter {
@@ -713,13 +719,13 @@ mod breakpoint {
                     min_relaxed: f64::INFINITY,
                     thresh: f64::INFINITY,
                     skipped: false,
-                    fixed_thresh: false,
+                    threshold_mode: ThresholdMode::Dynamic,
                 }
             }
 
             #[inline]
             pub(super) fn seed(&mut self, relaxed: f64) {
-                if !self.fixed_thresh && relaxed < self.min_relaxed {
+                if self.threshold_mode == ThresholdMode::Dynamic && relaxed < self.min_relaxed {
                     self.min_relaxed = relaxed;
                     self.thresh = breakpoint::Breakpoints::threshold(relaxed);
                 }
@@ -793,7 +799,7 @@ mod breakpoint {
                     let limit = breakpoint::Breakpoints::threshold(window);
                     filter.min_relaxed = window;
                     filter.thresh = limit;
-                    filter.fixed_thresh = true;
+                    filter.threshold_mode = ThresholdMode::Fixed;
                     self.scan::<true>(row, state, (direction, limits), &mut filter)?;
                     let mode = if filter.skipped {
                         breakpoint::ScanMode::Window(window)
@@ -937,7 +943,7 @@ mod breakpoint {
                     if window.is_finite() {
                         filter.min_relaxed = window;
                         filter.thresh = breakpoint::Breakpoints::threshold(window);
-                        filter.fixed_thresh = true;
+                        filter.threshold_mode = ThresholdMode::Fixed;
                     }
                 }
                 if row.is_dense_dirty() {
@@ -949,7 +955,7 @@ mod breakpoint {
                 let bounded = row.is_dense_tidy()
                     || row.keys_slice().len() >= breakpoint::Breakpoints::BOUNDED_MIN_KEYS;
                 if bounded {
-                    if !filter.fixed_thresh {
+                    if filter.threshold_mode == ThresholdMode::Dynamic {
                         breakpoint::Breakpoints::probe(
                             row,
                             state,
@@ -972,7 +978,7 @@ mod breakpoint {
                         mode: breakpoint::ScanMode::Complete,
                     };
                 }
-                if filter.fixed_thresh {
+                if filter.threshold_mode == ThresholdMode::Fixed {
                     return breakpoint::Scan {
                         hidden: filter.hidden,
                         eligible: filter.eligible,
@@ -2455,6 +2461,21 @@ use crate::dual::{pivot, recovery};
 use crate::sparse::scattered;
 use crate::{index, invariant, scale, state, tolerance};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FlipWindow(u8);
+
+impl FlipWindow {
+    const BURST: FlipWindow = FlipWindow(8);
+
+    fn is_active(self) -> bool {
+        self.0 > 0
+    }
+
+    fn tick(&mut self) {
+        self.0 = self.0.saturating_sub(1);
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Ratio {
     breakpoints: breakpoint::Breakpoints,
@@ -2466,7 +2487,7 @@ pub(crate) struct Ratio {
     // The dual objective's gain over the last step chosen, Σ (t_g − t_{g−1})·slope_g up to it.
     gain: f64,
     // Remaining pivots in a burst where BFRT flips were recently seen; seeds Pass-1 window.
-    flip_window: u8,
+    flip_window: FlipWindow,
     tally: Tally,
 }
 
@@ -2551,7 +2572,7 @@ impl Ratio {
         excluded: impl Fn(index::Var) -> bool,
     ) -> Result<Choice, invariant::Error> {
         let window_slope =
-            (self.flip_window > 0 && row.values().len() >= 4096).then_some(params.slope);
+            (self.flip_window.is_active() && row.values().len() >= 4096).then_some(params.slope);
         let scan = self.breakpoints.collect_bounded_mut(
             row,
             state,
@@ -2561,9 +2582,9 @@ impl Ratio {
         )?;
         let choice = self.finish_choose(row, scan, params, state, scaling, excluded)?;
         if !self.flips.is_empty() {
-            self.flip_window = 8;
+            self.flip_window = FlipWindow::BURST;
         } else {
-            self.flip_window = self.flip_window.saturating_sub(1);
+            self.flip_window.tick();
         }
         Ok(choice)
     }

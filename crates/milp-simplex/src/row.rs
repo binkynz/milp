@@ -200,6 +200,15 @@ impl Version {
     }
 }
 
+// Original requested bounds retained for steering sides that `Activity::clip` clipped onto a
+// column-steering activity stand-in, so presolve never mistakes a clipped finite constraint for an
+// open side.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Written {
+    pub(crate) lower: Option<i64>,
+    pub(crate) upper: Option<i64>,
+}
+
 // A row's range once clipped to its activity range: ordered, and within the model's magnitude
 // limit on both sides, which makes it the box of the row's logical. A side taken from an
 // activity that a steering side contributes to steers only, and is saturated at the limit.
@@ -207,16 +216,30 @@ impl Version {
 pub(crate) struct Clipped {
     bounds: column::Bounds,
     steering: column::Steering,
+    written: Written,
 }
 
 impl Clipped {
     pub(crate) fn new(lower: i128, upper: i128, steering: column::Steering) -> Option<Clipped> {
+        Clipped::with_written(lower, upper, steering, Written::default())
+    }
+
+    pub(crate) fn with_written(
+        lower: i128,
+        upper: i128,
+        steering: column::Steering,
+        written: Written,
+    ) -> Option<Clipped> {
         let lower = i64::try_from(lower).ok()?;
         let upper = i64::try_from(upper).ok()?;
 
         column::Bounds::new(lower, upper)
             .ok()
-            .map(|bounds| Clipped { bounds, steering })
+            .map(|bounds| Clipped {
+                bounds,
+                steering,
+                written,
+            })
     }
 
     pub(crate) fn lower(self) -> i64 {
@@ -233,6 +256,10 @@ impl Clipped {
 
     pub(crate) fn steering(self) -> column::Steering {
         self.steering
+    }
+
+    pub(crate) fn written(self) -> Written {
+        self.written
     }
 }
 

@@ -160,6 +160,13 @@ impl CliqueWitness {
     }
 }
 
+// Whether clique extraction enforces table/work caps or runs uncapped during proof replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Limits {
+    Enforced,
+    Replay,
+}
+
 // Outcome of computing clique-aware activity bounds over a row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CliqueBounds {
@@ -170,6 +177,7 @@ pub(crate) enum CliqueBounds {
         most_witness: CliqueWitness,
     },
     Infeasible,
+    Unknown,
 }
 
 // Extracted binary cliques and their inverted literal index.
@@ -192,14 +200,25 @@ impl CliqueTable {
         rows: impl Iterator<Item = (u32, RowSlice<'a>)>,
         columns: working_row::ColumnView<'_>,
     ) -> (CliqueTable, u64) {
-        if num_cols > MAX_PROBLEM_COLS {
+        CliqueTable::extract_with_limits(num_cols, rows, columns, Limits::Enforced)
+    }
+
+    pub(crate) fn extract_with_limits<'a>(
+        num_cols: usize,
+        rows: impl Iterator<Item = (u32, RowSlice<'a>)>,
+        columns: working_row::ColumnView<'_>,
+        limits: Limits,
+    ) -> (CliqueTable, u64) {
+        if limits == Limits::Enforced && num_cols > MAX_PROBLEM_COLS {
             return (CliqueTable::default(), 0);
         }
         let mut cliques = Vec::new();
         let mut scanned = 0_u64;
         let mut truncation = Truncation::Complete;
         for (row_slot, slice) in rows {
-            if cliques.len() >= MAX_CLIQUES || scanned >= MAX_EXTRACT_WORK {
+            if limits == Limits::Enforced
+                && (cliques.len() >= MAX_CLIQUES || scanned >= MAX_EXTRACT_WORK)
+            {
                 truncation = Truncation::Capped;
                 break;
             }
@@ -211,7 +230,7 @@ impl CliqueTable {
             for clique in CliqueTable::cliques_of_row(row_slot, slice, columns) {
                 if clique.literals.len() <= MAX_CLIQUE_LEN {
                     cliques.push(clique);
-                    if cliques.len() >= MAX_CLIQUES {
+                    if limits == Limits::Enforced && cliques.len() >= MAX_CLIQUES {
                         truncation = Truncation::Capped;
                         break;
                     }
@@ -225,7 +244,7 @@ impl CliqueTable {
                 if let Some(pos) = lit.index()
                     && let Some(bucket) = by_literal.get_mut(pos)
                 {
-                    if bucket.len() < MAX_BUCKET_LEN {
+                    if limits == Limits::Replay || bucket.len() < MAX_BUCKET_LEN {
                         bucket.push(idx);
                     } else {
                         truncation = Truncation::Capped;
@@ -421,8 +440,10 @@ impl CliqueTable {
                 most_witness: CliqueWitness::None,
             };
         }
-        let Some((base, forced)) = build_pinned_base(self, terms, columns, pinned) else {
-            return CliqueBounds::Infeasible;
+        let (base, forced) = match build_pinned_base(self, terms, columns, pinned) {
+            PinnedBaseOutcome::Base(base, forced) => (base, forced),
+            PinnedBaseOutcome::Infeasible => return CliqueBounds::Infeasible,
+            PinnedBaseOutcome::Unknown => return CliqueBounds::Unknown,
         };
         let (most, most_witness) = match base.open_most {
             0 => partition_side(self, &base, &forced, SideSense::Upper),
@@ -1831,39 +1852,45 @@ fn find_col_in_clique(clique: &Clique, col: u32) -> Option<Literal> {
     None
 }
 
+enum PinnedBaseOutcome {
+    Base(PinnedBase, BTreeMap<u32, i64>),
+    Infeasible,
+    Unknown,
+}
+
 fn build_pinned_base(
     table: &CliqueTable,
     terms: &[(u32, i64)],
     columns: working_row::ColumnView<'_>,
     pinned: Option<(u32, i64)>,
-) -> Option<(PinnedBase, BTreeMap<u32, i64>)> {
+) -> PinnedBaseOutcome {
     let mut forced: BTreeMap<u32, i64> = BTreeMap::new();
     if let Some((pin_col, pin_val)) = pinned {
         forced.insert(pin_col, pin_val);
         if let Some(pol) = Polarity::from_value(pin_val)
             && let Some(pin_lit) = Literal::new(pin_col, pol)
-            && strengthen::RowMath::is_binary(
-                usize::try_from(pin_col).ok()?,
-                columns.boxes,
-                columns.opens,
-                columns.kinds,
-            )
         {
-            for &c_idx in table.by_literal(pin_lit) {
-                let Some(clique) = table.get(c_idx) else {
-                    continue;
-                };
-                for &other in &clique.literals {
-                    if other == pin_lit {
+            let Ok(pin_idx) = usize::try_from(pin_col) else {
+                return PinnedBaseOutcome::Unknown;
+            };
+            if strengthen::RowMath::is_binary(pin_idx, columns.boxes, columns.opens, columns.kinds)
+            {
+                for &c_idx in table.by_literal(pin_lit) {
+                    let Some(clique) = table.get(c_idx) else {
                         continue;
+                    };
+                    for &other in &clique.literals {
+                        if other == pin_lit {
+                            continue;
+                        }
+                        let val = 1 - other.polarity().value();
+                        if let Some(&prev) = forced.get(&other.column())
+                            && prev != val
+                        {
+                            return PinnedBaseOutcome::Infeasible;
+                        }
+                        forced.insert(other.column(), val);
                     }
-                    let val = 1 - other.polarity().value();
-                    if let Some(&prev) = forced.get(&other.column())
-                        && prev != val
-                    {
-                        return None;
-                    }
-                    forced.insert(other.column(), val);
                 }
             }
         }
@@ -1878,19 +1905,37 @@ fn build_pinned_base(
         if a == 0 {
             continue;
         }
-        let idx = usize::try_from(slot).ok()?;
-        let listed = *columns.boxes.get(idx)?;
+        let Ok(idx) = usize::try_from(slot) else {
+            return PinnedBaseOutcome::Unknown;
+        };
+        let Some(&listed) = columns.boxes.get(idx) else {
+            return PinnedBaseOutcome::Unknown;
+        };
         let free = open::Open::at(columns.opens, idx);
         if let Some(&fval) = forced.get(&slot) {
-            let term = i128::from(a).checked_mul(i128::from(fval))?;
-            base_least = base_least.checked_add(term)?;
-            base_most = base_most.checked_add(term)?;
+            let Some(term) = i128::from(a).checked_mul(i128::from(fval)) else {
+                return PinnedBaseOutcome::Unknown;
+            };
+            let (Some(n_lo), Some(n_hi)) =
+                (base_least.checked_add(term), base_most.checked_add(term))
+            else {
+                return PinnedBaseOutcome::Unknown;
+            };
+            base_least = n_lo;
+            base_most = n_hi;
             continue;
         }
         if listed.lower() == listed.upper() && !free.any() {
-            let term = i128::from(a).checked_mul(i128::from(listed.lower()))?;
-            base_least = base_least.checked_add(term)?;
-            base_most = base_most.checked_add(term)?;
+            let Some(term) = i128::from(a).checked_mul(i128::from(listed.lower())) else {
+                return PinnedBaseOutcome::Unknown;
+            };
+            let (Some(n_lo), Some(n_hi)) =
+                (base_least.checked_add(term), base_most.checked_add(term))
+            else {
+                return PinnedBaseOutcome::Unknown;
+            };
+            base_least = n_lo;
+            base_most = n_hi;
             continue;
         }
         if strengthen::RowMath::is_binary(idx, columns.boxes, columns.opens, columns.kinds) {
@@ -1898,16 +1943,26 @@ fn build_pinned_base(
         }
         let (t_min, t_max) = span::Span::reach(a, listed, free);
         match t_min {
-            Some(lo) => base_least = base_least.checked_add(lo)?,
+            Some(lo) => {
+                let Some(next) = base_least.checked_add(lo) else {
+                    return PinnedBaseOutcome::Unknown;
+                };
+                base_least = next;
+            }
             None => open_least = open_least.saturating_add(1),
         }
         match t_max {
-            Some(hi) => base_most = base_most.checked_add(hi)?,
+            Some(hi) => {
+                let Some(next) = base_most.checked_add(hi) else {
+                    return PinnedBaseOutcome::Unknown;
+                };
+                base_most = next;
+            }
             None => open_most = open_most.saturating_add(1),
         }
     }
 
-    Some((
+    PinnedBaseOutcome::Base(
         PinnedBase {
             base_least,
             base_most,
@@ -1916,7 +1971,7 @@ fn build_pinned_base(
             bin_terms,
         },
         forced,
-    ))
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

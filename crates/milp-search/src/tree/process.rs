@@ -621,7 +621,7 @@ pub(crate) mod guarding {
     use crate::tree::holdout::scan;
     use crate::tree::process::{choosing, deciding};
     use crate::tree::settle::solving;
-    use crate::tree::{self, context, lowered, process, settle, visit};
+    use crate::tree::{self, closing, context, lowered, process, settle, visit};
 
     // A node's optimum read against the problem rows held out of the engine. The rows its point
     // breaks are loaded, as rows of the problem that hold everywhere, and the node is solved again
@@ -858,6 +858,19 @@ pub(crate) mod guarding {
                     Err(at())
                 }
                 settle::Solved::Infeasible | settle::Solved::Cutoff => {
+                    if let Some(analyzer) = step
+                        .closing
+                        .as_deref_mut()
+                        .and_then(closing::Closing::analyzer)
+                    {
+                        let learned_cols = analyzer.take_learned_columns();
+                        if !learned_cols.is_empty() {
+                            step.pseudocosts.step_conflict_decay();
+                            for col in learned_cols {
+                                step.pseudocosts.bump_conflict(col, 1.0);
+                            }
+                        }
+                    }
                     step.lp.forget();
                     settled(visit::Visited::Pruned)
                 }

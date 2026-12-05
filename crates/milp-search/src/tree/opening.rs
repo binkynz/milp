@@ -826,6 +826,7 @@ pub(crate) mod rooting {
                     None,
                 );
                 let analysed = analyzer.take_analysed();
+                let _ = analyzer.take_learned_columns();
                 self.shared.count(tally::Tally::conflict(analysed, 0));
                 learnt = self.context.weights().propagation(analysed);
             }

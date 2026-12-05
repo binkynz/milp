@@ -3250,4 +3250,56 @@ mod tests {
         assert_eq!(restored.status(), lp::Status::Optimal);
         assert_eq!(restored.objective(), Some(&exact::Rational::from(9)));
     }
+
+    #[test]
+    fn steered_free_column_with_wide_other_coefficient_solves_to_true_optimum() {
+        use crate::{options, solve};
+
+        // Trigger the clipped-steering-row scenario via both `lp::Builder` and `Model::solve`:
+        // a free column `x` alongside a `1 << 39` coefficient elsewhere (producing a narrow
+        // steering box) and a ranged constraint whose lower bound lies below the steering box.
+        let m = 1_i64 << 19;
+        let big_coeff = 1_i64 << 39;
+        let expected = exact::Rational::from(-199 * i128::from(m) - 10_880);
+
+        let mut b = lp::Builder::new();
+        let x = b.add_free().unwrap();
+        let y = b.add_bounded(m, m + 10).unwrap();
+        let z = b.add_bounded(0, 1000).unwrap();
+        let big = b.add_bounded(0, 0).unwrap();
+        b.add_ge([(big, big_coeff), (x, 0)], 0).unwrap();
+        b.add_range([(x, 1), (y, 1)], -m - 100, m).unwrap();
+        b.add_ge([(x, 1), (z, 1)], -2 * m).unwrap();
+        b.set_objective(model::Sense::Minimize, [(x, 100), (y, 1), (z, 1)])
+            .unwrap();
+        let mut solver = b.build().unwrap();
+        let out = solver.solve().unwrap();
+        assert_eq!(out.status(), lp::Status::Optimal);
+        assert_eq!(out.objective(), Some(&expected));
+
+        // Now via `Model::solve` (`direct_lp` presolve path, >= 16 rows).
+        let mut mb = model::Builder::new();
+        let mx = mb
+            .add_var(model::Bounds::free(), model::VarKind::Continuous)
+            .unwrap();
+        let my = mb.add_continuous(m, m + 10).unwrap();
+        let mz = mb.add_continuous(0, 1000).unwrap();
+        let mbig = mb.add_continuous(0, 0).unwrap();
+        mb.add_ge([(mbig, big_coeff)], 0).unwrap();
+        mb.add_range([(mx, 1), (my, 1)], -m - 100, m).unwrap();
+        mb.add_ge([(mx, 1), (mz, 1)], -2 * m).unwrap();
+        for _ in 0..14 {
+            let aux = mb.add_continuous(0, 1).unwrap();
+            mb.add_le([(aux, 1)], 1).unwrap();
+        }
+        mb.set_objective(model::Sense::Minimize, [(mx, 100), (my, 1), (mz, 1)])
+            .unwrap();
+        let outcome = mb
+            .build()
+            .unwrap()
+            .solve(&options::Options::default())
+            .unwrap();
+        assert_eq!(outcome.status(), solve::Status::Optimal);
+        assert_eq!(outcome.objective(), Some(&expected));
+    }
 }

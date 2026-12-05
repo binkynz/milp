@@ -429,9 +429,8 @@ struct ColState {
 
 #[derive(Clone)]
 struct RowState {
-    lower: i64,
-    upper: i64,
-    steering: column::Steering,
+    lower: Option<i64>,
+    upper: Option<i64>,
     alive: bool,
     entries: Vec<(u32, i64)>,
 }
@@ -483,9 +482,15 @@ impl Working {
         for r_slot in 0..model.rows() {
             let row_id = index::Row::from_slot(r_slot);
             let clipped = model.ranges().get(row_id).copied();
-            let (lower, upper, steering) = match clipped {
-                Some(c) => (c.lower(), c.upper(), c.steering()),
-                None => (0, 0, column::Steering::NONE),
+            let (lower, upper) = match clipped {
+                Some(c) => {
+                    let st = c.steering();
+                    let wr = c.written();
+                    let lo = if st.lower { wr.lower } else { Some(c.lower()) };
+                    let hi = if st.upper { wr.upper } else { Some(c.upper()) };
+                    (lo, hi)
+                }
+                None => (Some(0), Some(0)),
             };
             let mut entries = Vec::new();
             if let Some(line) = model.by_row().line(r_slot) {
@@ -500,7 +505,6 @@ impl Working {
             rows.push(RowState {
                 lower,
                 upper,
-                steering,
                 alive: true,
                 entries,
             });
@@ -557,10 +561,9 @@ impl Working {
                 continue;
             }
             let g_i128 = i128::from(g);
-            if !row.steering.lower && i128::from(row.lower) % g_i128 != 0 {
-                continue;
-            }
-            if !row.steering.upper && i128::from(row.upper) % g_i128 != 0 {
+            if row.lower.is_some_and(|lo| i128::from(lo) % g_i128 != 0)
+                || row.upper.is_some_and(|hi| i128::from(hi) % g_i128 != 0)
+            {
                 continue;
             }
             let mut divided = Vec::with_capacity(row.entries.len());
@@ -576,18 +579,26 @@ impl Working {
             if !ok {
                 continue;
             }
-            if !row.steering.lower {
-                let Ok(lo) = i64::try_from(i128::from(row.lower) / g_i128) else {
-                    continue;
-                };
-                row.lower = lo;
-            }
-            if !row.steering.upper {
-                let Ok(hi) = i64::try_from(i128::from(row.upper) / g_i128) else {
-                    continue;
-                };
-                row.upper = hi;
-            }
+            let new_lo = match row.lower {
+                Some(lo) => {
+                    let Ok(q) = i64::try_from(i128::from(lo) / g_i128) else {
+                        continue;
+                    };
+                    Some(q)
+                }
+                None => None,
+            };
+            let new_hi = match row.upper {
+                Some(hi) => {
+                    let Ok(q) = i64::try_from(i128::from(hi) / g_i128) else {
+                        continue;
+                    };
+                    Some(q)
+                }
+                None => None,
+            };
+            row.lower = new_lo;
+            row.upper = new_hi;
             row.entries = divided;
             self.stats.gcd_scaled_rows = self.stats.gcd_scaled_rows.saturating_add(1);
         }
@@ -665,7 +676,7 @@ impl Working {
         let Some(row_list) = self.col_rows.get(c_slot as usize).cloned() else {
             return false;
         };
-        let mut updates: Vec<(usize, i64, i64)> = Vec::new();
+        let mut updates: Vec<(usize, Option<i64>, Option<i64>)> = Vec::new();
         for r_slot in row_list {
             let Some(row) = self.rows.get(r_slot as usize) else {
                 continue;
@@ -679,33 +690,35 @@ impl Working {
             let Some(delta) = i128::from(a).checked_mul(i128::from(val)) else {
                 return false;
             };
-            let new_lo = if row.steering.lower {
-                row.lower
-            } else {
-                let Some(shifted) = i128::from(row.lower).checked_sub(delta) else {
-                    return false;
-                };
-                if !column::Bounds::admits(shifted) {
-                    return false;
+            let new_lo = match row.lower {
+                None => None,
+                Some(lo) => {
+                    let Some(shifted) = i128::from(lo).checked_sub(delta) else {
+                        return false;
+                    };
+                    if delta != 0 && !column::Bounds::admits(shifted) {
+                        return false;
+                    }
+                    let Ok(lo) = i64::try_from(shifted) else {
+                        return false;
+                    };
+                    Some(lo)
                 }
-                let Ok(lo) = i64::try_from(shifted) else {
-                    return false;
-                };
-                lo
             };
-            let new_hi = if row.steering.upper {
-                row.upper
-            } else {
-                let Some(shifted) = i128::from(row.upper).checked_sub(delta) else {
-                    return false;
-                };
-                if !column::Bounds::admits(shifted) {
-                    return false;
+            let new_hi = match row.upper {
+                None => None,
+                Some(hi) => {
+                    let Some(shifted) = i128::from(hi).checked_sub(delta) else {
+                        return false;
+                    };
+                    if delta != 0 && !column::Bounds::admits(shifted) {
+                        return false;
+                    }
+                    let Ok(hi) = i64::try_from(shifted) else {
+                        return false;
+                    };
+                    Some(hi)
                 }
-                let Ok(hi) = i64::try_from(shifted) else {
-                    return false;
-                };
-                hi
             };
             updates.push((r_slot as usize, new_lo, new_hi));
         }
@@ -757,8 +770,8 @@ impl Working {
             };
 
             if alive_and_pruned.entries.is_empty() {
-                if (!alive_and_pruned.steering.lower && alive_and_pruned.lower > 0)
-                    || (!alive_and_pruned.steering.upper && alive_and_pruned.upper < 0)
+                if alive_and_pruned.lower.is_some_and(|lo| lo > 0)
+                    || alive_and_pruned.upper.is_some_and(|hi| hi < 0)
                 {
                     return WorkingStatus::Infeasible;
                 }
@@ -769,7 +782,13 @@ impl Working {
                 continue;
             }
 
-            if alive_and_pruned.steering.lower && alive_and_pruned.steering.upper {
+            if let (Some(lo), Some(hi)) = (alive_and_pruned.lower, alive_and_pruned.upper)
+                && lo > hi
+            {
+                return WorkingStatus::Infeasible;
+            }
+
+            if alive_and_pruned.lower.is_none() && alive_and_pruned.upper.is_none() {
                 if let Some(row) = self.rows.get_mut(r_idx) {
                     row.alive = false;
                 }
@@ -790,17 +809,23 @@ impl Working {
             }
 
             if let Some(act) = self.row_activity(&alive_and_pruned.entries) {
-                let lo = i128::from(alive_and_pruned.lower);
-                let hi = i128::from(alive_and_pruned.upper);
-                if (!act.free_hi && !alive_and_pruned.steering.lower && act.max < lo)
-                    || (!act.free_lo && !alive_and_pruned.steering.upper && act.min > hi)
+                if !act.free_hi
+                    && alive_and_pruned
+                        .lower
+                        .is_some_and(|lo| act.max < i128::from(lo))
+                    || !act.free_lo
+                        && alive_and_pruned
+                            .upper
+                            .is_some_and(|hi| act.min > i128::from(hi))
                 {
                     return WorkingStatus::Infeasible;
                 }
-                let lo_redundant =
-                    alive_and_pruned.steering.lower || (!act.free_lo && act.min >= lo);
-                let hi_redundant =
-                    alive_and_pruned.steering.upper || (!act.free_hi && act.max <= hi);
+                let lo_redundant = alive_and_pruned
+                    .lower
+                    .is_none_or(|lo| !act.free_lo && act.min >= i128::from(lo));
+                let hi_redundant = alive_and_pruned
+                    .upper
+                    .is_none_or(|hi| !act.free_hi && act.max <= i128::from(hi));
                 if lo_redundant && hi_redundant {
                     if let Some(row) = self.rows.get_mut(r_idx) {
                         row.alive = false;
@@ -808,8 +833,14 @@ impl Working {
                     self.stats.redundant_rows = self.stats.redundant_rows.saturating_add(1);
                     continue;
                 }
-                let forced_max = !act.free_hi && !alive_and_pruned.steering.lower && act.max == lo;
-                let forced_min = !act.free_lo && !alive_and_pruned.steering.upper && act.min == hi;
+                let forced_max = !act.free_hi
+                    && alive_and_pruned
+                        .lower
+                        .is_some_and(|lo| act.max == i128::from(lo));
+                let forced_min = !act.free_lo
+                    && alive_and_pruned
+                        .upper
+                        .is_some_and(|hi| act.min == i128::from(hi));
                 if forced_max || forced_min {
                     let mut all_fixed = true;
                     for &(c_u32, a) in &alive_and_pruned.entries {
@@ -843,60 +874,35 @@ impl Working {
         row: &RowState,
     ) -> SingletonOutcome {
         let a = i128::from(coeff);
-        let cand_lo = if a > 0 {
-            if row.steering.lower {
-                None
-            } else {
-                let v = i128::from(row.lower);
-                if v % a != 0 {
-                    return SingletonOutcome::Kept;
-                }
-                let q = v / a;
-                if !column::Bounds::admits(q) {
-                    return SingletonOutcome::Kept;
-                }
-                i64::try_from(q).ok()
-            }
-        } else if row.steering.upper {
-            None
-        } else {
-            let v = i128::from(row.upper);
+        let div_exact = |side: i64| -> Option<Option<i64>> {
+            let v = i128::from(side);
             if v % a != 0 {
-                return SingletonOutcome::Kept;
+                return None;
             }
             let q = v / a;
             if !column::Bounds::admits(q) {
-                return SingletonOutcome::Kept;
+                return None;
             }
-            i64::try_from(q).ok()
+            Some(i64::try_from(q).ok())
         };
-
-        let cand_hi = if a > 0 {
-            if row.steering.upper {
-                None
-            } else {
-                let v = i128::from(row.upper);
-                if v % a != 0 {
-                    return SingletonOutcome::Kept;
-                }
-                let q = v / a;
-                if !column::Bounds::admits(q) {
-                    return SingletonOutcome::Kept;
-                }
-                i64::try_from(q).ok()
-            }
-        } else if row.steering.lower {
-            None
+        let (raw_lo, raw_hi) = if a > 0 {
+            (row.lower, row.upper)
         } else {
-            let v = i128::from(row.lower);
-            if v % a != 0 {
-                return SingletonOutcome::Kept;
-            }
-            let q = v / a;
-            if !column::Bounds::admits(q) {
-                return SingletonOutcome::Kept;
-            }
-            i64::try_from(q).ok()
+            (row.upper, row.lower)
+        };
+        let cand_lo = match raw_lo {
+            Some(side) => match div_exact(side) {
+                Some(q) => q,
+                None => return SingletonOutcome::Kept,
+            },
+            None => None,
+        };
+        let cand_hi = match raw_hi {
+            Some(side) => match div_exact(side) {
+                Some(q) => q,
+                None => return SingletonOutcome::Kept,
+            },
+            None => None,
         };
 
         let Some(col) = self.cols.get_mut(col_idx as usize) else {
@@ -1005,7 +1011,10 @@ impl Working {
             let Some(row) = self.rows.get(r_u32 as usize).cloned() else {
                 continue;
             };
-            if !row.alive || row.steering.lower || row.steering.upper || row.lower != row.upper {
+            let (Some(rhs), Some(rhs_hi)) = (row.lower, row.upper) else {
+                continue;
+            };
+            if !row.alive || rhs != rhs_hi {
                 continue;
             }
             let Some(&(_, a_col)) = row.entries.iter().find(|&&(c, _)| c == c_u32) else {
@@ -1075,7 +1084,7 @@ impl Working {
                 if !rest_ok {
                     continue;
                 }
-                let rhs_i128 = i128::from(row.lower);
+                let rhs_i128 = i128::from(rhs);
                 let (implied_lo, implied_hi) = match a_col {
                     1 => (
                         !rest_free_hi
@@ -1103,7 +1112,6 @@ impl Working {
                 }
             }
 
-            let rhs = row.lower;
             let Some(scale) = col.cost.checked_mul(i128::from(a_col)) else {
                 continue;
             };
@@ -1253,11 +1261,11 @@ impl Working {
                     continue;
                 };
                 if a > 0 {
-                    lock_lower &= row.steering.lower;
-                    lock_upper &= row.steering.upper;
+                    lock_lower &= row.lower.is_none();
+                    lock_upper &= row.upper.is_none();
                 } else if a < 0 {
-                    lock_lower &= row.steering.upper;
-                    lock_upper &= row.steering.lower;
+                    lock_lower &= row.upper.is_none();
+                    lock_upper &= row.lower.is_none();
                 }
                 if !lock_lower && !lock_upper {
                     break;
@@ -1457,14 +1465,12 @@ impl Working {
                 }
             }
             let terms = term::Terms::from_values(pairs).ok()?;
-            let range = match (row_state.steering.lower, row_state.steering.upper) {
-                (true, true) => continue,
-                (true, false) => row::Range::AtMost(row_state.upper),
-                (false, true) => row::Range::AtLeast(row_state.lower),
-                (false, false) if row_state.lower == row_state.upper => {
-                    row::Range::Equal(row_state.lower)
-                }
-                (false, false) => row::Range::between(row_state.lower, row_state.upper).ok()?,
+            let range = match (row_state.lower, row_state.upper) {
+                (None, None) => continue,
+                (None, Some(upper)) => row::Range::AtMost(upper),
+                (Some(lower), None) => row::Range::AtLeast(lower),
+                (Some(lower), Some(upper)) if lower == upper => row::Range::Equal(lower),
+                (Some(lower), Some(upper)) => row::Range::between(lower, upper).ok()?,
             };
             let row_id = built.row(terms, range).ok()?;
             reduced_rows.push(ReducedRow {
@@ -1670,6 +1676,47 @@ mod tests {
                 .unwrap()
                 .checked_add(*restored.get(2).unwrap()),
             Some(exact::Value::from_i128(3))
+        );
+    }
+
+    #[test]
+    fn steered_row_retains_written_bound_against_dual_fixing_and_emission() {
+        let m = 1_i64 << 50;
+        let mut b = builder::Builder::new();
+        let w = b.column(bounds(0, 0)).unwrap();
+        let x = b
+            .steered(
+                bounds(-2 * m, 2 * m),
+                column::Steering {
+                    lower: true,
+                    upper: true,
+                },
+            )
+            .unwrap();
+        let y = b.column(bounds(m, m + 10)).unwrap();
+        let z = b.column(bounds(0, 1000)).unwrap();
+        // R1: -m - 100 <= w + x + y <= m (lower bound is below steering activity -m)
+        b.row(terms([(w, 1), (x, 1), (y, 1)]), between(-m - 100, m))
+            .unwrap();
+        // R2: x + z >= -2m
+        b.row(terms([(x, 1), (z, 1)]), row::Range::AtLeast(-2 * m))
+            .unwrap();
+        let (b, _) = b.lp_objective(terms([(x, 100), (y, 1), (z, 1)])).unwrap();
+        let orig = Arc::new(b.build());
+
+        let Outcome::Presolved(presolved) = presolve::presolve(&orig) else {
+            panic!("expected presolved outcome");
+        };
+        assert_eq!(presolved.stats().fixed_vars, 1);
+        assert_eq!(presolved.model().columns(), 3);
+        assert_eq!(presolved.model().rows(), 2);
+        assert_eq!(
+            presolved.reduced_rows().first().map(|r| r.range),
+            Some(between(-m - 100, m))
+        );
+        assert_eq!(
+            presolved.reduced_rows().get(1).map(|r| r.range),
+            Some(row::Range::AtLeast(-2 * m))
         );
     }
 

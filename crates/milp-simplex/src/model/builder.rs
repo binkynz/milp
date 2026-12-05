@@ -135,10 +135,15 @@ pub(crate) mod activity {
                 upper: self.steering_upper != 0
                     && own_upper.is_none_or(|own| i128::from(own) > self.upper),
             };
-            row::Clipped::new(
+            let written = row::Written {
+                lower: own_lower.filter(|_| steering.lower),
+                upper: own_upper.filter(|_| steering.upper),
+            };
+            row::Clipped::with_written(
                 Activity::saturate(lower, steering.lower),
                 Activity::saturate(upper, steering.upper),
                 steering,
+                written,
             )
             .ok_or(builder::Error::RowNotRepresentable {
                 range,

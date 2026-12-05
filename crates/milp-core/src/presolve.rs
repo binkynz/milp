@@ -198,6 +198,7 @@ impl Presolve {
                 };
 
                 let mut clique_rows = Vec::new();
+                let mut clique_narrowed_rows = Vec::new();
                 if should_refresh_cliques
                     && (!cliques.cliques().is_empty() || !implications.is_empty())
                     && working.entries() < limit
@@ -217,6 +218,10 @@ impl Presolve {
                         return Presolve::stopped(working.entries());
                     };
                     clique_rows = working.take_rewritten();
+                    if !clique_narrowed.is_empty() {
+                        clique_narrowed_rows = working.rows_of(&clique_narrowed);
+                        probe_dirty = true;
+                    }
                     if !clique_narrowed.is_empty() || !clique_rows.is_empty() {
                         prev_implications = Some(implications);
                         let Some(ctx) = Presolve::build_clique_context(
@@ -243,8 +248,13 @@ impl Presolve {
                     &implications,
                 );
                 working.charge(scanned);
-                if let Err(proof) = Presolve::apply(&mut working, &found) {
-                    return Presolve::infeasible(problem, working, proof, rounds);
+                if !Presolve::meter_pace(&working, &mut before, pace) {
+                    return Presolve::stopped(working.entries());
+                }
+                match Presolve::apply_within(&mut working, &found, limit, &mut before, pace) {
+                    Ok(ApplyWithin::Done | ApplyWithin::LimitReached) => {}
+                    Ok(ApplyWithin::PaceStopped) => return Presolve::stopped(working.entries()),
+                    Err(proof) => return Presolve::infeasible(problem, working, proof, rounds),
                 }
                 if !Presolve::meter_pace(&working, &mut before, pace) {
                     return Presolve::stopped(working.entries());
@@ -270,8 +280,12 @@ impl Presolve {
                     if status != job::Verdict::Go {
                         return Presolve::stopped(working.entries());
                     }
-                    if let Err(proof) = Presolve::apply(&mut working, &found) {
-                        return Presolve::infeasible(problem, working, proof, rounds);
+                    match Presolve::apply_within(&mut working, &found, limit, &mut before, pace) {
+                        Ok(ApplyWithin::Done | ApplyWithin::LimitReached) => {}
+                        Ok(ApplyWithin::PaceStopped) => {
+                            return Presolve::stopped(working.entries());
+                        }
+                        Err(proof) => return Presolve::infeasible(problem, working, proof, rounds),
                     }
                     merged_rows = working.take_rewritten();
                 }
@@ -297,6 +311,7 @@ impl Presolve {
                 next_queue = Presolve::merge_queues(&next_queue, &gcd_rows);
                 next_queue = Presolve::merge_queues(&next_queue, &coeff_rows);
                 next_queue = Presolve::merge_queues(&next_queue, &clique_rows);
+                next_queue = Presolve::merge_queues(&next_queue, &clique_narrowed_rows);
                 next_queue = Presolve::merge_queues(&next_queue, &merged_rows);
                 next_queue = Presolve::merge_queues(&next_queue, &sub_rows);
 
@@ -458,6 +473,26 @@ impl Presolve {
         }
 
         Ok(narrowed)
+    }
+
+    fn apply_within(
+        working: &mut working::Working,
+        found: &[transaction::Transaction],
+        limit: u64,
+        before: &mut u64,
+        pace: &mut job::Pace,
+    ) -> Result<ApplyWithin, outcome::Contradiction> {
+        for listed in found {
+            if !Presolve::meter_pace(working, before, pace) {
+                return Ok(ApplyWithin::PaceStopped);
+            }
+            if working.entries() >= limit {
+                return Ok(ApplyWithin::LimitReached);
+            }
+            let _ = working.apply(listed)?;
+        }
+
+        Ok(ApplyWithin::Done)
     }
 
     pub(crate) fn counts(
@@ -774,6 +809,13 @@ impl Presolve {
 
         counts
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApplyWithin {
+    Done,
+    LimitReached,
+    PaceStopped,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

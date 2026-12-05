@@ -456,8 +456,10 @@ impl Etas {
                         }
                         let k = word_base + usize::try_from(bit_idx).map_err(|_| missing)?;
                         let pivot = *self.pivot.get(k).ok_or(missing)?;
-                        let begin = *self.start.get(k).ok_or(missing)? as usize;
-                        let end = *self.start.get(k + 1).ok_or(missing)? as usize;
+                        let begin = usize::try_from(*self.start.get(k).ok_or(missing)?)
+                            .map_err(|_| missing)?;
+                        let end = usize::try_from(*self.start.get(k + 1).ok_or(missing)?)
+                            .map_err(|_| missing)?;
                         let rows = self.index.get(begin..end).ok_or(missing)?;
                         let multipliers = self.value.get(begin..end).ok_or(missing)?;
                         let mut sum = 0.0;
@@ -466,7 +468,7 @@ impl Etas {
                                 sum += multiplier * v;
                             }
                         }
-                        touched += 1 + rows.len() as u64;
+                        touched += 1 + u64::try_from(rows.len()).unwrap_or(u64::MAX);
 
                         if sum != 0.0 {
                             let pivot_slot = pivot.slot();
@@ -502,7 +504,8 @@ impl Etas {
                         let &[begin, end] = span else {
                             return Err(missing);
                         };
-                        let (begin, end) = (begin as usize, end as usize);
+                        let begin = usize::try_from(begin).map_err(|_| missing)?;
+                        let end = usize::try_from(end).map_err(|_| missing)?;
                         let rows = self.index.get(begin..end).ok_or(missing)?;
                         let multipliers = self.value.get(begin..end).ok_or(missing)?;
                         let mut sum = 0.0;
@@ -511,7 +514,7 @@ impl Etas {
                                 sum += multiplier * v;
                             }
                         }
-                        touched += 1 + rows.len() as u64;
+                        touched += 1 + u64::try_from(rows.len()).unwrap_or(u64::MAX);
 
                         if sum != 0.0 {
                             let pivot_slot = pivot.slot();
@@ -604,7 +607,8 @@ impl Etas {
                         let &[begin, end] = span else {
                             return Err(missing);
                         };
-                        let (begin, end) = (begin as usize, end as usize);
+                        let begin = usize::try_from(begin).map_err(|_| missing)?;
+                        let end = usize::try_from(end).map_err(|_| missing)?;
                         let rows = self.index.get(begin..end).ok_or(missing)?;
                         let multipliers = self.value.get(begin..end).ok_or(missing)?;
                         let neg_value = -value;
@@ -632,7 +636,8 @@ impl Etas {
                         let &[begin, end] = span else {
                             return Err(missing);
                         };
-                        let (begin, end) = (begin as usize, end as usize);
+                        let begin = usize::try_from(begin).map_err(|_| missing)?;
+                        let end = usize::try_from(end).map_err(|_| missing)?;
                         let rows = self.index.get(begin..end).ok_or(missing)?;
                         let multipliers = self.value.get(begin..end).ok_or(missing)?;
                         if !rows.is_empty() {
