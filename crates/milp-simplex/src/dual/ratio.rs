@@ -790,22 +790,26 @@ mod breakpoint {
             ) -> Result<breakpoint::Scan, invariant::Error> {
                 self.clear();
                 let mut filter = Filter::new();
-                let window = breakpoint::Breakpoints::probe_window(
+                let (inner, outer) = breakpoint::Breakpoints::probe_window(
                     row,
                     state,
                     (direction, limits),
                     rem_slope,
                 );
-                if window.is_finite() {
-                    let limit = breakpoint::Breakpoints::threshold(window);
-                    filter.min_relaxed = window;
+                if outer.is_finite() {
+                    let limit = breakpoint::Breakpoints::threshold(outer);
+                    filter.min_relaxed = outer;
                     filter.thresh = limit;
                     filter.threshold_mode = ThresholdMode::Fixed;
                     self.scan::<true>(row, state, (direction, limits), &mut filter)?;
-                    let mode = if filter.skipped {
-                        breakpoint::ScanMode::Window(window)
-                    } else {
+                    let mode = if !filter.skipped {
                         breakpoint::ScanMode::Complete
+                    } else if inner.is_finite() && outer > inner {
+                        let inner_thresh = breakpoint::Breakpoints::threshold(inner);
+                        self.partition_overflow(inner_thresh);
+                        breakpoint::ScanMode::TwoBucket { inner, outer }
+                    } else {
+                        breakpoint::ScanMode::Window(outer)
                     };
                     Ok(breakpoint::Scan {
                         hidden: filter.hidden,
@@ -827,7 +831,7 @@ mod breakpoint {
                 state: &state::State,
                 (direction, limits): (f64, ratio::Limits),
                 rem_slope: f64,
-            ) -> f64 {
+            ) -> (f64, f64) {
                 const WINDOW_SAMPLES: usize = 192;
                 let sides = state.partition().side_slice();
                 let scaled = state.domain().scaled_slice();
@@ -904,21 +908,28 @@ mod breakpoint {
                 };
 
                 let Some(used) = samples.get_mut(..n_samples) else {
-                    return f64::INFINITY;
+                    return (f64::INFINITY, f64::INFINITY);
                 };
                 if used.len() < 8 {
-                    return f64::INFINITY;
+                    return (f64::INFINITY, f64::INFINITY);
                 }
                 used.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                let target = rem_slope * 4.0;
+                let inner_target = rem_slope * 4.0;
+                let outer_target = rem_slope * 12.0;
+                let mut inner = f64::INFINITY;
+                let mut outer = f64::INFINITY;
                 let mut cum = 0.0;
                 for &(relaxed, drop) in used.iter() {
                     cum += drop * step;
-                    if cum >= target {
-                        return relaxed;
+                    if !inner.is_finite() && cum >= inner_target {
+                        inner = relaxed;
+                    }
+                    if cum >= outer_target {
+                        outer = relaxed;
+                        break;
                     }
                 }
-                f64::INFINITY
+                (inner, outer)
             }
 
             // Same bounded scan, fusing dense row tidying with scanning when `row` is untidy dense.
@@ -935,7 +946,7 @@ mod breakpoint {
                 self.clear();
                 let mut filter = Filter::new();
                 if let Some(slope) = window_slope {
-                    let window = breakpoint::Breakpoints::probe_window(
+                    let (window, _) = breakpoint::Breakpoints::probe_window(
                         row,
                         state,
                         (direction, limits),
@@ -1464,6 +1475,7 @@ mod breakpoint {
     #[derive(Clone, Debug, Default, PartialEq)]
     pub(crate) struct Breakpoints {
         candidates: Vec<Candidate>,
+        overflow: Vec<Candidate>,
         reach: Vec<f64>,
         passes: u32,
         sorting: Sorting,
@@ -1492,6 +1504,7 @@ mod breakpoint {
         Complete,
         FirstGroup,
         Window(f64),
+        TwoBucket { inner: f64, outer: f64 },
     }
 
     pub(crate) enum NextWithin {
@@ -1595,8 +1608,35 @@ mod breakpoint {
             }
         }
 
+        pub(crate) fn merge_overflow(&mut self) {
+            if !self.overflow.is_empty() {
+                self.candidates.append(&mut self.overflow);
+                self.passes = 0;
+                self.sorting = Sorting::Scanning;
+                self.loose = None;
+                self.reach.clear();
+            }
+        }
+
+        fn partition_overflow(&mut self, inner_thresh: f64) {
+            self.overflow.clear();
+            let mut idx = 0;
+            while idx < self.candidates.len() {
+                let keep = self
+                    .candidates
+                    .get(idx)
+                    .is_some_and(|c| c.step() <= inner_thresh);
+                if keep {
+                    idx += 1;
+                } else {
+                    self.overflow.push(self.candidates.swap_remove(idx));
+                }
+            }
+        }
+
         fn clear(&mut self) {
             self.candidates.clear();
+            self.overflow.clear();
             self.reach.clear();
             self.passes = 0;
             self.sorting = Sorting::Scanning;
@@ -2642,6 +2682,43 @@ impl Ratio {
                             )?;
                             self.hidden = pass2.hidden;
                             match pass2.mode {
+                                breakpoint::ScanMode::TwoBucket { inner, outer } => {
+                                    if let Some(found) = self.walk_within(
+                                        inner,
+                                        scaling,
+                                        params.slope,
+                                        params.limits,
+                                        &excluded,
+                                    ) {
+                                        found
+                                    } else {
+                                        self.flips.clear();
+                                        self.breakpoints.merge_overflow();
+                                        if let Some(found) = self.walk_within(
+                                            outer,
+                                            scaling,
+                                            params.slope,
+                                            params.limits,
+                                            &excluded,
+                                        ) {
+                                            found
+                                        } else {
+                                            self.flips.clear();
+                                            self.hidden = self.breakpoints.collect(
+                                                row,
+                                                state,
+                                                params.direction,
+                                                params.limits,
+                                            )?;
+                                            self.walk(
+                                                scaling,
+                                                params.slope,
+                                                params.limits,
+                                                excluded,
+                                            )
+                                        }
+                                    }
+                                }
                                 breakpoint::ScanMode::Window(limit) => {
                                     if let Some(found) = self.walk_within(
                                         limit,

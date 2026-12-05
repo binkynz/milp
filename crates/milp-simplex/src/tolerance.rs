@@ -399,9 +399,10 @@ pub(crate) const CYCLE_WINDOW: usize = 64;
 
 pub(crate) const FILL_GROWTH: f64 = 2.0;
 
-// Below this running density a solve finds the pattern of its result first and works on that
-// alone; below SPARSE_DENSITY it sweeps every pivot but tracks the result's pattern.
-pub(crate) const HYPERSPARSE_DENSITY: f64 = 0.10;
+// Below REACH_DENSITY on very large bases a solve finds the pattern of its result first and
+// works on that alone; below SPARSE_DENSITY it walks or sweeps every pivot while tracking the
+// result's pattern.
+pub(crate) const REACH_DENSITY: f64 = 0.04;
 
 pub(crate) const SPARSE_DENSITY: f64 = 0.50;
 

@@ -425,11 +425,13 @@ impl Kernel {
 
         let mut best: Option<Candidate> = None;
         for &(row, slot) in rows {
-            let value = active.at(position, (row, slot)).ok_or(missing)?;
+            let (value, row_len) = active
+                .at_with_row_length(position, (row, slot))
+                .ok_or(missing)?;
             if !active::Active::acceptable(value, max, threshold) {
                 continue;
             }
-            let row_count = u64::from(active.row_length(row).ok_or(missing)?);
+            let row_count = u64::from(row_len);
             let candidate = Candidate {
                 cost: (row_count - 1) * u64::from(count - 1),
                 position,

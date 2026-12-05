@@ -42,9 +42,9 @@ impl Density {
     pub(crate) fn route(&self, purpose: Purpose) -> Route {
         let density = self.averages.of(purpose).unwrap_or(0.0);
 
-        const WALK_CROSSOVER_ROWS: u32 = 8_192;
+        const WALK_CROSSOVER_ROWS: u32 = 32_768;
         let on = self.hypersparsity == settings::Hypersparsity::On;
-        if density < tolerance::HYPERSPARSE_DENSITY && on && self.rows > WALK_CROSSOVER_ROWS {
+        if density < tolerance::REACH_DENSITY && on && self.rows > WALK_CROSSOVER_ROWS {
             Route::Reach
         } else if density < tolerance::SPARSE_DENSITY && on {
             Route::Walk

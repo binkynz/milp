@@ -2507,18 +2507,25 @@ mod selection {
     impl Shortlist {
         const LIMIT: usize = 64;
         const MAX_ENTRIES: usize = 256;
-        const MAX_DIRTY: usize = 1024;
+        const MIN_MAX_DIRTY: usize = 1024;
         const MIN_LISTED: u64 = 256;
 
-        fn new(rows: u32) -> Shortlist {
-            let mut flags = index::Vec::new();
-            flags.fill(rows, false);
+        fn new(_rows: u32) -> Shortlist {
             Shortlist {
                 entries: Vec::new(),
-                in_entries: flags.clone(),
+                in_entries: index::Vec::new(),
                 dirty: Vec::new(),
-                in_dirty: flags,
+                in_dirty: index::Vec::new(),
                 floor: None,
+            }
+        }
+
+        fn ensure_allocated(&mut self, rows: u32) {
+            if self.in_entries.count() < rows {
+                self.in_entries.fill(rows, false);
+            }
+            if self.in_dirty.count() < rows {
+                self.in_dirty.fill(rows, false);
             }
         }
 
@@ -2531,8 +2538,12 @@ mod selection {
         }
 
         fn append(&mut self) {
-            self.in_entries.push(false);
-            self.in_dirty.push(false);
+            if self.in_entries.count() > 0 {
+                self.in_entries.push(false);
+            }
+            if self.in_dirty.count() > 0 {
+                self.in_dirty.push(false);
+            }
             self.clear();
         }
 
@@ -2550,10 +2561,11 @@ mod selection {
             self.floor = None;
         }
 
-        fn is_active(&self) -> bool {
+        fn is_active(&self, listed: u64) -> bool {
+            let max_dirty = Shortlist::MIN_MAX_DIRTY.max((listed as usize) / 2);
             self.floor.is_some()
                 && self.entries.len() <= Shortlist::MAX_ENTRIES
-                && self.dirty.len() <= Shortlist::MAX_DIRTY
+                && self.dirty.len() <= max_dirty
         }
 
         #[inline]
@@ -2828,7 +2840,8 @@ mod selection {
             excluded: impl Fn(index::Position) -> bool,
         ) -> Result<Option<pivot::Leaving>, invariant::Error> {
             let rows = Rows::new(state, weights, allowance, "pricing::listed");
-            if self.shortlist.is_active()
+            let examined = self.candidates.listed();
+            if self.shortlist.is_active(examined)
                 && let Some(top) = self.listed_from_shortlist(&rows, &excluded)?
             {
                 self.tally.chose(top.tie());
@@ -2839,7 +2852,6 @@ mod selection {
             let mut best: Option<Choice> = None;
             let mut best_threshold = 0.0_f64;
             let mut ordered = Order::Free;
-            let examined = self.candidates.listed();
             let collect_shortlist = examined >= Shortlist::MIN_LISTED;
             let mut top_k: Vec<(f64, index::Position)> = if collect_shortlist {
                 Vec::with_capacity(Shortlist::LIMIT + 1)
@@ -2932,6 +2944,7 @@ mod selection {
             Ok(match ordered {
                 Order::Free => {
                     if collect_shortlist && dropped_floor.is_finite() && !top_k.is_empty() {
+                        self.shortlist.ensure_allocated(self.candidates.rows());
                         for (score, pos) in top_k {
                             if score > dropped_floor
                                 && let Some(flag) = self.shortlist.in_entries.get_mut(pos)

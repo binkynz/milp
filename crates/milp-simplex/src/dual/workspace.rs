@@ -24,6 +24,7 @@ pub(crate) struct Workspace {
     tau: scattered::Scattered<index::Position>,
     flip: scattered::Scattered<index::Position>,
     rhs: scattered::Scattered<index::Row>,
+    rho_bits: Vec<u64>,
     priced: u64,
 }
 
@@ -39,6 +40,7 @@ impl Workspace {
             tau: scattered::Scattered::new(rows),
             flip: scattered::Scattered::new(rows),
             rhs: scattered::Scattered::new(rows),
+            rho_bits: Vec::new(),
             priced: 0,
         }
     }
@@ -378,10 +380,23 @@ impl Workspace {
 
         if matches!(output, ColumnOutput::Listed) {
             let mut priced = 0_u64;
+            let use_rho_bits = self.rho.count().saturating_mul(4) <= scaling.rows() as usize;
+            if use_rho_bits {
+                let words = (scaling.rows() as usize).div_ceil(64);
+                self.rho_bits.resize(words, 0);
+                self.rho_bits.fill(0);
+                for (row, _) in self.rho.entries() {
+                    let slot = row.slot();
+                    if let Some(word) = self.rho_bits.get_mut(slot >> 6) {
+                        *word |= 1_u64 << (slot & 63);
+                    }
+                }
+            }
             let (row_values, row_index) = self.row.listed_parts_mut();
             if row_values.len() < total_vars {
                 return Err(missing);
             }
+            let rho_bits = &self.rho_bits;
             for (column, &side) in (0..scaling.structurals()).zip(sides.iter().take(structurals)) {
                 priced += 1;
                 if side == 0 {
@@ -391,12 +406,28 @@ impl Workspace {
                 priced += rows.len() as u64;
                 let mut sum = 0.0;
                 let mut hit = false;
-                for (&row, &value) in rows.iter().zip(values) {
-                    if let Some(&rho) = rho_values.get(row.slot())
-                        && rho != 0.0
-                    {
-                        sum += rho * value;
-                        hit = true;
+                if use_rho_bits {
+                    for (&row, &value) in rows.iter().zip(values) {
+                        let slot = row.slot();
+                        let active = rho_bits
+                            .get(slot >> 6)
+                            .is_some_and(|&w| ((w >> (slot & 63)) & 1) != 0);
+                        if active
+                            && let Some(&rho) = rho_values.get(slot)
+                            && rho != 0.0
+                        {
+                            sum += rho * value;
+                            hit = true;
+                        }
+                    }
+                } else {
+                    for (&row, &value) in rows.iter().zip(values) {
+                        if let Some(&rho) = rho_values.get(row.slot())
+                            && rho != 0.0
+                        {
+                            sum += rho * value;
+                            hit = true;
+                        }
                     }
                 }
                 if hit && (sum.abs() >= tolerance::ZERO || sum.is_nan()) {

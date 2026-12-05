@@ -1184,7 +1184,7 @@ impl Working {
     }
 
     fn eliminate_equality_doubletons(&mut self) -> WorkingStatus {
-        const MAX_OTHER_DEGREE: usize = 1;
+        let max_other_degree: usize = if self.rows.len() >= 16_384 { 2 } else { 1 };
 
         for r_idx in 0..self.rows.len() {
             let Some(row) = self.rows.get(r_idx).cloned() else {
@@ -1245,7 +1245,7 @@ impl Working {
                     rhs,
                     (e_u32, a_e),
                     (k_u32, a_k),
-                    MAX_OTHER_DEGREE,
+                    max_other_degree,
                 ) {
                     SingletonOutcome::Eliminated => break,
                     SingletonOutcome::Kept => {}
@@ -1877,7 +1877,7 @@ struct Activity {
     free_hi: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SingletonOutcome {
     Eliminated,
     Kept,
@@ -2391,5 +2391,76 @@ mod tests {
             .unwrap();
         let orig_safe = vo.safe().unwrap().unwrap().value();
         assert_eq!(restored_obj, orig_safe);
+    }
+
+    #[test]
+    fn degree_two_equality_doubleton_substitutes_and_postsolves_exactly() {
+        let mut b = builder::Builder::new();
+        let x = b.column(bounds(0, 10)).unwrap();
+        let y = b.column(bounds(1, 20)).unwrap();
+        let z = b.column(bounds(0, 10)).unwrap();
+        let w = b.column(bounds(0, 10)).unwrap();
+        // y - x == 3 => y = 3 + x
+        b.row(terms([(y, 1), (x, -1)]), row::Range::Equal(3))
+            .unwrap();
+        // y appears in two other rows: y + z >= 8, y + w >= 9
+        b.row(terms([(y, 1), (z, 1)]), row::Range::AtLeast(8))
+            .unwrap();
+        b.row(terms([(y, 1), (w, 1)]), row::Range::AtLeast(9))
+            .unwrap();
+        let (b, _) = b
+            .objective(terms([(x, 1), (y, 2), (z, 5), (w, 5)]))
+            .unwrap();
+        let orig = Arc::new(b.build());
+
+        // Verify degree-2 doubleton substitution directly when `max_other_degree = 2` is enabled.
+        let mut working = super::Working::from_model(&orig);
+        let outcome = working.try_substitute_doubleton(0, 3, (1, 1), (0, -1), 2);
+        assert_eq!(outcome, super::SingletonOutcome::Eliminated);
+        let presolved = working.into_presolved(&orig).unwrap();
+        assert_eq!(presolved.stats().doubletons, 1);
+
+        let req = solve::Request {
+            budget: solve::Budget {
+                pivots: solve::Pivots::new(1000),
+            },
+            cutoff: None,
+            bound: solve::Bound::Each,
+        };
+        let mut orig_eng =
+            engine::Engine::new(Arc::clone(&orig), engine::settings::Settings::default());
+        let outcome::Outcome::Optimal(vo) = orig_eng.solve(req).unwrap() else {
+            panic!("expected orig optimal");
+        };
+        let red = Arc::new(presolved.model().clone());
+        let mut red_eng =
+            engine::Engine::new(Arc::clone(&red), engine::settings::Settings::default());
+        let outcome::Outcome::Optimal(vr) = red_eng.solve(req).unwrap() else {
+            panic!("expected red optimal");
+        };
+        let red_vals: Vec<exact::Value> = (0..red.columns())
+            .map(|c| {
+                let v = vr.value(column::Id::new(c)).unwrap();
+                exact::Value::from_i128(v.round() as i128)
+            })
+            .collect();
+        let orig_vals = presolved.stack().restore_dyadic(&red_vals).unwrap();
+        assert_eq!(
+            orig_vals
+                .get(1)
+                .unwrap()
+                .checked_sub(*orig_vals.first().unwrap())
+                .unwrap(),
+            exact::Value::from_i128(3)
+        );
+        let red_safe = vr.safe().unwrap().unwrap().value();
+        let restored_obj = red_safe
+            .checked_mul_i128(presolved.stack().objective_gcd())
+            .unwrap()
+            .checked_add(exact::Value::from_i128(
+                presolved.stack().objective_offset(),
+            ))
+            .unwrap();
+        assert_eq!(restored_obj, vo.safe().unwrap().unwrap().value());
     }
 }

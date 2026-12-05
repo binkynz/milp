@@ -26,9 +26,10 @@ mod sweep {
         ) -> Result<u64, invariant::Error> {
             let missing = invariant::Error { at: "upper::ftran" };
             let mut touched: u64 = 0;
+            self.order.ensure_dense();
             let y_values = y.values_mut();
             let (x_values, x_index) = x.listed_parts_mut();
-            for pivot in self.order.pivots().rev() {
+            for &pivot in self.order.dense_slice().iter().rev() {
                 let Some(y_slot) = y_values.get_mut(pivot.row.slot()) else {
                     return Err(missing);
                 };
@@ -68,9 +69,10 @@ mod sweep {
         ) -> Result<u64, invariant::Error> {
             let missing = invariant::Error { at: "upper::btran" };
             let mut touched: u64 = 0;
+            self.order.ensure_dense();
             let w_values = w.values_mut();
             let (z_values, z_member, z_index) = z.sparse_parts_mut();
-            for pivot in self.order.pivots() {
+            for &pivot in self.order.dense_slice() {
                 let w_slot = w_values.get_mut(pivot.position.slot()).ok_or(missing)?;
                 let value = *w_slot;
                 if value.to_bits() == 0 {
@@ -352,28 +354,40 @@ mod table {
         }
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum DenseCache {
+        Clean,
+        Dirty,
+    }
+
     // The order U's rows pivot in. A row that moves to the end leaves a hole at its old rank, so
     // ranks only grow and stay comparable within one factorisation.
     #[derive(Debug, PartialEq)]
     pub(super) struct Order {
         sequence: Vec<RankPivot>,
+        dense: Vec<RankPivot>,
         rank: index::Vec<index::Row, u32>,
         active: usize,
+        dense_cache: DenseCache,
     }
 
     impl Order {
         pub(super) fn new() -> Order {
             Order {
                 sequence: Vec::new(),
+                dense: Vec::new(),
                 rank: index::Vec::new(),
                 active: 0,
+                dense_cache: DenseCache::Clean,
             }
         }
 
         pub(super) fn reset(&mut self, size: u32) {
             self.sequence.clear();
+            self.dense.clear();
             self.rank.fill(size, 0);
             self.active = 0;
+            self.dense_cache = DenseCache::Clean;
         }
 
         #[inline]
@@ -381,6 +395,26 @@ mod table {
             self.active
         }
 
+        pub(super) fn ensure_dense(&mut self) {
+            if self.sequence.len() != self.active && self.dense_cache == DenseCache::Dirty {
+                self.dense.clear();
+                self.dense.reserve(self.active);
+                self.dense
+                    .extend(self.sequence.iter().copied().filter(|p| !p.is_hole()));
+                self.dense_cache = DenseCache::Clean;
+            }
+        }
+
+        #[inline]
+        pub(super) fn dense_slice(&self) -> &[RankPivot] {
+            if self.sequence.len() == self.active {
+                &self.sequence
+            } else {
+                &self.dense
+            }
+        }
+
+        #[cfg(test)]
         pub(super) fn pivots(&self) -> impl DoubleEndedIterator<Item = RankPivot> + '_ {
             self.sequence
                 .iter()
@@ -444,6 +478,7 @@ mod table {
 
             *self.sequence.get_mut(rank).ok_or(missing)? = RankPivot::hole();
             self.active = self.active.saturating_sub(1);
+            self.dense_cache = DenseCache::Dirty;
             self.append(row, position, diagonal)
         }
 
@@ -471,15 +506,19 @@ mod table {
         fn clone(&self) -> Order {
             Order {
                 sequence: self.sequence.clone(),
+                dense: self.dense.clone(),
                 rank: self.rank.clone(),
                 active: self.active,
+                dense_cache: self.dense_cache,
             }
         }
 
         fn clone_from(&mut self, source: &Order) {
             self.sequence.clone_from(&source.sequence);
+            self.dense.clone_from(&source.dense);
             self.rank.clone_from(&source.rank);
             self.active = source.active;
+            self.dense_cache = source.dense_cache;
         }
     }
 }
@@ -541,8 +580,9 @@ impl Upper {
 
     fn pack_columns_if_needed(&mut self) -> Result<(), invariant::Error> {
         if !self.columns_packed && self.entries.nonzeros() >= 256 {
+            self.order.ensure_dense();
             self.entries
-                .pack_columns(self.order.pivots().rev().map(|pivot| pivot.position))?;
+                .pack_columns(self.order.dense_slice().iter().rev().map(|p| p.position))?;
             self.columns_packed = true;
         }
         Ok(())
@@ -550,8 +590,9 @@ impl Upper {
 
     fn pack_rows_if_needed(&mut self) -> Result<(), invariant::Error> {
         if !self.rows_packed && self.entries.nonzeros() >= 256 {
+            self.order.ensure_dense();
             self.entries
-                .pack_rows(self.order.pivots().map(|pivot| pivot.row))?;
+                .pack_rows(self.order.dense_slice().iter().map(|p| p.row))?;
             self.rows_packed = true;
         }
         Ok(())
@@ -619,11 +660,12 @@ impl Upper {
 
         match route {
             route::Route::Sweep(scattered::Mode::Dense) => {
+                self.order.ensure_dense();
                 let x_values = x.begin_dense_only_tidy();
                 y.set_lost();
                 let y_values = y.values_mut();
                 let mut dense_count = 0_usize;
-                for pivot in self.order.pivots().rev() {
+                for &pivot in self.order.dense_slice().iter().rev() {
                     let y_slot = y_values.get_mut(pivot.row.slot()).ok_or(missing)?;
                     let value = *y_slot;
                     if value.to_bits() == 0 {
@@ -790,11 +832,12 @@ impl Upper {
 
         match route {
             route::Route::Sweep(scattered::Mode::Dense) => {
+                self.order.ensure_dense();
                 z.set_lost();
                 w.set_lost();
                 let w_values = w.values_mut();
                 let z_values = z.values_mut();
-                for pivot in self.order.pivots() {
+                for &pivot in self.order.dense_slice() {
                     let w_slot = w_values.get_mut(pivot.position.slot()).ok_or(missing)?;
                     let value = *w_slot;
                     if value.to_bits() == 0 {

@@ -97,7 +97,7 @@ pub(crate) fn try_solve_pure_lp(
     )
     .unwrap_or(u32::MAX);
 
-    let (presolved_work, mut pivots_left) = if built_lp.rows() >= 16 {
+    let (presolved_work, mut pivots_left) = if built_lp.rows() >= 128 && built_lp.columns() >= 128 {
         match try_solve_presolved(
             PresolvedSolveCtx {
                 problem,

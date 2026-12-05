@@ -1465,6 +1465,55 @@ fn forrest_tomlin_replace_deduplicates_overlapping_rows_and_preserves_solves() {
     }
 }
 
+#[test]
+fn row_etas_sparse_index_matches_dense_sweep_past_512() {
+    let rows = 640_u32;
+    let mut etas = super::eta::Etas::new();
+    let mut rng = Rng(99);
+    for step in 0..720_u32 {
+        let pivot = index::Row::from_slot((step * 7) % rows);
+        let r1 = index::Row::from_slot((step * 11 + 3) % rows);
+        let r2 = index::Row::from_slot((step * 19 + 5) % rows);
+        if r1 != pivot {
+            etas.push(r1, rng.unit());
+        }
+        if r2 != pivot && r2 != r1 {
+            etas.push(r2, rng.unit());
+        }
+        etas.finish(pivot).unwrap();
+    }
+
+    for count in [3_u32, 32] {
+        let mut rhs = scattered::Scattered::new(rows);
+        for _ in 0..count {
+            let slot = rng.below(rows);
+            rhs.add(
+                index::Row::from_slot(slot),
+                rng.unit(),
+                scattered::Mode::Sparse,
+            )
+            .unwrap();
+        }
+        rhs.tidy();
+
+        let mut ftran_indexed = rhs.clone();
+        etas.ftran_row(&mut ftran_indexed, scattered::Mode::Sparse)
+            .unwrap();
+        let mut ftran_dense = rhs.clone();
+        etas.ftran_row(&mut ftran_dense, scattered::Mode::Dense)
+            .unwrap();
+        assert_eq!(bits(ftran_indexed.values()), bits(ftran_dense.values()));
+
+        let mut btran_indexed = rhs.clone();
+        etas.btran_row(&mut btran_indexed, scattered::Mode::Sparse)
+            .unwrap();
+        let mut btran_dense = rhs.clone();
+        etas.btran_row(&mut btran_dense, scattered::Mode::Dense)
+            .unwrap();
+        assert_eq!(bits(btran_indexed.values()), bits(btran_dense.values()));
+    }
+}
+
 fn bits(values: &[f64]) -> Vec<u64> {
     values.iter().map(|value| value.to_bits()).collect()
 }

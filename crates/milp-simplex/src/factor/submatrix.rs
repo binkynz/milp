@@ -108,6 +108,7 @@ impl Submatrix {
     // The value at the end of one of the position's pattern entries. A link left stale would
     // otherwise read another position's value and steer the search by it unnoticed, so the read
     // checks that the row entry it lands on is the position's own.
+    #[inline]
     pub(crate) fn at(
         &self,
         position: index::Position,
@@ -116,6 +117,19 @@ impl Submatrix {
         let &(owner, value, _) = self.row(row)?.get(slot as usize)?;
 
         (owner == position).then_some(value)
+    }
+
+    #[inline]
+    pub(crate) fn at_with_row_length(
+        &self,
+        position: index::Position,
+        (row, slot): (index::Row, u32),
+    ) -> Option<(f64, u32)> {
+        let line = self.row(row)?;
+        let &(owner, value, _) = line.get(slot as usize)?;
+        let len = u32::try_from(line.len()).ok()?;
+
+        (owner == position).then_some((value, len))
     }
 
     pub(crate) fn value(&self, row: index::Row, position: index::Position) -> Option<f64> {
@@ -303,6 +317,7 @@ impl Maxima {
 
     // One entry of the position went from `old` to `new`; zero stands for an entry that is
     // absent before or after.
+    #[inline]
     fn change(
         &mut self,
         position: index::Position,
@@ -312,16 +327,18 @@ impl Maxima {
         let maximum = self.columns.get_mut(position).ok_or(invariant::Error {
             at: "maxima::change",
         })?;
+        let Maximum::Known(value) = *maximum else {
+            return Ok(());
+        };
         let (old, new) = (old.abs(), new.abs());
-
-        if let Maximum::Known(value) = *maximum {
-            *maximum = if old < value {
-                Maximum::Known(value.max(new))
-            } else if new >= old {
-                Maximum::Known(new)
-            } else {
-                Maximum::Stale
-            };
+        if old < value {
+            if new > value || new.is_nan() {
+                *maximum = Maximum::Known(new);
+            }
+        } else if new >= old {
+            *maximum = Maximum::Known(new);
+        } else {
+            *maximum = Maximum::Stale;
         }
         Ok(())
     }

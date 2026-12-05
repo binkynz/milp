@@ -237,8 +237,13 @@ impl Active {
     }
 
     // The value at the end of one of a position's pattern entries.
-    pub(crate) fn at(&self, position: index::Position, entry: (index::Row, u32)) -> Option<f64> {
-        self.matrix.at(position, entry)
+    #[inline]
+    pub(crate) fn at_with_row_length(
+        &self,
+        position: index::Position,
+        entry: (index::Row, u32),
+    ) -> Option<(f64, u32)> {
+        self.matrix.at_with_row_length(position, entry)
     }
 
     pub(crate) fn touched_rows(&self) -> &[index::Row] {
