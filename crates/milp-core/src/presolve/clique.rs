@@ -12,44 +12,24 @@ use std::collections::BTreeMap;
 use milp_simplex::column as engine_column;
 
 use crate::control::{job, tally};
-use crate::model::{column, row};
+use crate::model::{column, problem, row};
 use crate::presolve::protected::guard;
 use crate::presolve::working::probe as working_probe;
 use crate::presolve::working::row::{self as working_row, liveness, open, span};
 use crate::presolve::working::strengthen;
-use crate::presolve::{implied, outcome, record, transaction, working};
+use crate::presolve::{budget, implied, outcome, protected, record, transaction, working};
 
-// Hard deterministic problem-size gates keeping clique construction and partitioning bounded on
-// large or dense instances.
-pub(crate) const MAX_PROBLEM_ROWS: usize = 100_000;
-pub(crate) const MAX_STAGE_ROWS: usize = 8_000;
-pub(crate) const MAX_PROBLEM_NONZEROS: u64 = 400_000;
-pub(crate) const MAX_PROBLEM_COLS: usize = 25_000;
-
-pub(crate) const MAX_ROW_TERMS: usize = 512;
-const MAX_CLIQUE_LEN: usize = 256;
-const MAX_UNIT_CLIQUE_LEN: usize = 512;
+// Per-row and per-literal complexity/overflow guards keeping individual clique queries bounded.
 const MAX_IMPL_CLIQUE_LEN: usize = 64;
 const MAX_CLIQUE_TIGHTEN_LEN: usize = 32;
-const MAX_CLIQUE_TIGHTEN_WORK: u64 = 150_000;
 const MAX_LOCAL_CLIQUE_REFRESHES: usize = 4;
-pub(crate) const MAX_CLIQUES: usize = 3_000;
 const MAX_BUCKET_LEN: usize = 128;
-const MAX_EXTRACT_WORK: u64 = 150_000;
-const MAX_GRAPH_EDGES: usize = 64_000;
-const MAX_IMPL_WORK: u64 = 150_000;
 const MAX_REACH_VISITS: usize = 128;
-const MAX_TOTAL_REACH_VISITS: usize = 32_768;
-const MAX_SUBSUME_WORK: u64 = 50_000;
-const MAX_SCC_PROBES: usize = 128;
-const MAX_SCC_ROWS: usize = 20_000;
-const MAX_LARGE_SCC_WORK: u64 = 50_000;
 const MAX_PARTITION_CANDIDATES: usize = 64;
 const MAX_STAR_CLIQUES_PER_ROW: usize = 4;
 const MAX_KNAPSACK_STAR_EDGES_PER_ROW: usize = 64;
 const MAX_VUB_ROW_TERMS: usize = 16;
 const MAX_VUB_UNIT_SPANS_PER_ROW: usize = 4;
-const MAX_MULTI_CLIQUE_SUBSUME_ROWS: usize = 512;
 
 // Polarity of a binary literal (`Negated` = `x == 0`, `Positive` = `x == 1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -156,7 +136,7 @@ pub(crate) enum CliqueKind {
 }
 
 // Whether an extracted clique is a pure unit-coefficient packing/partition (`coeff == rhs`)
-// eligible for the wider `MAX_UNIT_CLIQUE_LEN` cap, or a general/knapsack clique (`MAX_CLIQUE_LEN`).
+// or a general knapsack clique.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CliqueShape {
     UnitUniform,
@@ -228,6 +208,7 @@ impl ColumnScope {
         }
     }
 
+    #[expect(dead_code, reason = "live column count on scoped column view")]
     pub(crate) fn live(self) -> usize {
         match self {
             ColumnScope::Uniform(slots) | ColumnScope::Live { live: slots, .. } => slots,
@@ -284,6 +265,37 @@ impl CliqueTable {
         CliqueTable::extract_with_scope(scope, rows, columns, Limits::Enforced)
     }
 
+    pub(crate) fn extract_scoped_auxiliary<'a>(
+        scope: ColumnScope,
+        rows: impl Iterator<Item = (u32, RowSlice<'a>)>,
+        columns: working_row::ColumnView<'_>,
+    ) -> (CliqueTable, u64) {
+        let row_items: Vec<(u32, RowSlice<'a>)> = rows.collect();
+        let total_nonzeros: u64 = row_items
+            .iter()
+            .map(|(_, slice)| u64::try_from(slice.terms.len()).unwrap_or(u64::MAX))
+            .sum();
+        let mut ctrl = budget::YieldController::with_spec(
+            budget::PassKind::CliqueExtract,
+            (total_nonzeros / 32).min(16_384),
+            budget::EffortSpec {
+                min_floor: 2_048,
+                nnz_multiplier: 1,
+                hard_multiplier: 1,
+                min_samples: 8,
+                min_yield_milli: 2,
+            },
+        );
+
+        CliqueTable::extract_with_controller(
+            scope,
+            &row_items,
+            columns,
+            Limits::Enforced,
+            &mut ctrl,
+        )
+    }
+
     pub(crate) fn extract_with_limits<'a>(
         num_cols: usize,
         rows: impl Iterator<Item = (u32, RowSlice<'a>)>,
@@ -299,39 +311,88 @@ impl CliqueTable {
         columns: working_row::ColumnView<'_>,
         limits: Limits,
     ) -> (CliqueTable, u64) {
-        if limits == Limits::Enforced && scope.live() > MAX_PROBLEM_COLS {
-            return (CliqueTable::default(), 0);
-        }
+        let row_items: Vec<(u32, RowSlice<'a>)> = rows.collect();
+        let total_nonzeros: u64 = row_items
+            .iter()
+            .map(|(_, slice)| u64::try_from(slice.terms.len()).unwrap_or(u64::MAX))
+            .sum();
+        let mut ctrl =
+            budget::YieldController::new(budget::PassKind::CliqueExtract, total_nonzeros);
+
+        CliqueTable::extract_with_controller(scope, &row_items, columns, limits, &mut ctrl)
+    }
+
+    pub(crate) fn extract_with_controller<'a>(
+        scope: ColumnScope,
+        row_items: &[(u32, RowSlice<'a>)],
+        columns: working_row::ColumnView<'_>,
+        limits: Limits,
+        ctrl: &mut budget::YieldController,
+    ) -> (CliqueTable, u64) {
         let mut cliques = Vec::new();
         let mut scanned = 0_u64;
         let mut truncation = Truncation::Complete;
-        for (row_slot, slice) in rows {
-            if limits == Limits::Enforced
-                && (cliques.len() >= MAX_CLIQUES || scanned >= MAX_EXTRACT_WORK)
-            {
-                truncation = Truncation::Capped;
-                break;
+        if limits == Limits::Replay {
+            for &(row_slot, slice) in row_items {
+                let row_len = u64::try_from(slice.terms.len()).unwrap_or(u64::MAX);
+                scanned = scanned.saturating_add(row_len);
+                cliques.extend(CliqueTable::cliques_of_row(row_slot, slice, columns));
             }
-            if slice.terms.len() > MAX_ROW_TERMS {
-                scanned = scanned.saturating_add(1);
-                continue;
-            }
-            let row_len = u64::try_from(slice.terms.len()).unwrap_or(u64::MAX);
-            scanned = scanned.saturating_add(row_len);
-            for clique in CliqueTable::cliques_of_row(row_slot, slice, columns) {
-                let max_len = match clique.shape {
-                    CliqueShape::UnitUniform => MAX_UNIT_CLIQUE_LEN,
-                    CliqueShape::General => MAX_CLIQUE_LEN,
+        } else {
+            let mut ordered: Vec<(usize, u32, usize)> = row_items
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &(row_slot, slice))| {
+                    let row_len = slice.terms.len();
+                    (row_len >= 2).then_some((row_len, row_slot, idx))
+                })
+                .collect();
+            ordered.sort_unstable_by_key(|&(row_len, row_slot, _)| (row_len, row_slot));
+
+            for (_, row_slot, idx) in ordered {
+                if !ctrl.status().allows_more() {
+                    truncation = Truncation::Capped;
+                    break;
+                }
+                let Some(&(_, slice)) = row_items.get(idx) else {
+                    continue;
                 };
-                if clique.literals.len() <= max_len {
-                    cliques.push(clique);
-                    if limits == Limits::Enforced && cliques.len() >= MAX_CLIQUES {
-                        truncation = Truncation::Capped;
-                        break;
+                let row_len = slice.terms.len();
+                let ticks = u64::try_from(row_len).unwrap_or(u64::MAX).max(1);
+                scanned = scanned.saturating_add(ticks);
+                ctrl.record_item(ticks);
+                if row_len <= MAX_IMPL_CLIQUE_LEN {
+                    let unit_cols = slice
+                        .terms
+                        .iter()
+                        .filter(|&&(col, a)| {
+                            a != 0
+                                && usize::try_from(col).ok().is_some_and(|c_idx| {
+                                    strengthen::RowMath::is_unit_span_integer(
+                                        c_idx,
+                                        columns.boxes,
+                                        columns.opens,
+                                        columns.kinds,
+                                    )
+                                })
+                        })
+                        .count();
+                    if unit_cols < 2 {
+                        continue;
                     }
                 }
+                let extracted = CliqueTable::cliques_of_row(row_slot, slice, columns);
+                ctrl.record_yield(
+                    budget::ReductionYield::EdgeOrClique,
+                    u64::try_from(extracted.len()).unwrap_or(u64::MAX),
+                );
+                cliques.extend(extracted);
             }
+            // Restore canonical row order so `Truncation::Complete` matches `Limits::Replay`
+            // bit-for-bit, including `partition_side` candidate truncation order.
+            cliques.sort_by_key(|clique| clique.row);
         }
+
         let lit_count = scope.slots().saturating_mul(2);
         let mut by_literal = vec![Vec::new(); lit_count];
         for (idx, clique) in cliques.iter().enumerate() {
@@ -388,9 +449,6 @@ impl CliqueTable {
         slice: RowSlice<'_>,
         columns: working_row::ColumnView<'_>,
     ) -> Vec<Clique> {
-        if slice.terms.len() > MAX_ROW_TERMS {
-            return Vec::new();
-        }
         let Some(folded) = strengthen::RowMath::fold(
             slice.terms,
             slice.lower,
@@ -505,10 +563,7 @@ impl CliqueTable {
                         .all(|lit| clique.literals.binary_search(lit).is_ok())
             });
         }
-        if target.terms.len() > MAX_ROW_TERMS
-            || (target.lower.is_none() && target.upper.is_none())
-            || has_duplicate_slots(target.terms)
-        {
+        if (target.lower.is_none() && target.upper.is_none()) || has_duplicate_slots(target.terms) {
             return false;
         }
 
@@ -656,7 +711,7 @@ impl CliqueTable {
         mode: EvalColumnMode,
         allow_clique: impl Fn(usize, u32) -> bool,
     ) -> CliqueBounds {
-        if self.cliques.is_empty() || terms.len() > MAX_ROW_TERMS {
+        if self.cliques.is_empty() {
             return CliqueBounds::Bounded {
                 least: None,
                 most: None,
@@ -731,6 +786,7 @@ pub(crate) struct ImplicationGraph {
     edges: Vec<Vec<(Literal, Witness)>>,
     implied_bounds: Vec<Vec<ImpliedBound>>,
     edge_count: usize,
+    bound_count: usize,
 }
 
 impl ImplicationGraph {
@@ -743,16 +799,14 @@ impl ImplicationGraph {
         ImplicationGraph::new_with_limits(scope, Limits::Enforced)
     }
 
-    pub(crate) fn new_with_limits(scope: ColumnScope, limits: Limits) -> ImplicationGraph {
-        if limits == Limits::Enforced && scope.live() > MAX_PROBLEM_COLS {
-            return ImplicationGraph::default();
-        }
+    pub(crate) fn new_with_limits(scope: ColumnScope, _limits: Limits) -> ImplicationGraph {
         let lit_count = scope.slots().saturating_mul(2);
 
         ImplicationGraph {
             edges: vec![Vec::new(); lit_count],
             implied_bounds: vec![Vec::new(); lit_count],
             edge_count: 0,
+            bound_count: 0,
         }
     }
 
@@ -783,7 +837,7 @@ impl ImplicationGraph {
         witness: Witness,
         limits: Limits,
     ) {
-        if from == to || (limits == Limits::Enforced && self.edge_count >= MAX_GRAPH_EDGES) {
+        if from == to {
             return;
         }
         if let Some(idx) = from.index()
@@ -796,7 +850,6 @@ impl ImplicationGraph {
         let contra_from = to.negated();
         let contra_to = from.negated();
         if contra_from != contra_to
-            && (limits == Limits::Replay || self.edge_count < MAX_GRAPH_EDGES)
             && let Some(idx) = contra_from.index()
             && let Some(list) = self.edges.get_mut(idx)
             && (limits == Limits::Replay || list.len() < MAX_BUCKET_LEN)
@@ -839,6 +892,7 @@ impl ImplicationGraph {
                 value,
                 witness,
             });
+            self.bound_count = self.bound_count.saturating_add(1);
         }
     }
 
@@ -861,32 +915,116 @@ impl ImplicationGraph {
         if self.edges.is_empty() {
             return 0;
         }
+        let row_items: Vec<(u32, RowSlice<'a>)> = rows.collect();
         let mut scanned = 0_u64;
-        let mut short_rows: Vec<(u32, RowSlice<'a>)> = Vec::new();
-        for (row_slot, slice) in rows {
-            if slice.terms.len() <= MAX_ROW_TERMS {
-                short_rows.push((row_slot, slice));
-            } else {
-                scanned = scanned.saturating_add(1);
+        if limits == Limits::Replay {
+            for &(row_slot, slice) in &row_items {
+                scanned =
+                    scanned.saturating_add(u64::try_from(slice.terms.len()).unwrap_or(u64::MAX));
+                self.extract_two_var_row(row_slot, slice, columns, limits);
+                self.extract_vub_and_star_row(row_slot, slice, columns, limits);
             }
-        }
-        if limits == Limits::Enforced {
-            short_rows.sort_unstable_by_key(|&(row_slot, slice)| (slice.terms.len(), row_slot));
-        }
-        for (row_slot, slice) in short_rows {
-            if limits == Limits::Enforced
-                && (self.edge_count >= MAX_GRAPH_EDGES || scanned >= MAX_IMPL_WORK)
-            {
-                break;
+        } else {
+            let total_nonzeros: u64 = row_items
+                .iter()
+                .map(|(_, slice)| u64::try_from(slice.terms.len()).unwrap_or(u64::MAX))
+                .sum();
+            let mut ctrl =
+                budget::YieldController::new(budget::PassKind::ImplicationGraph, total_nonzeros);
+            let mut ordered: Vec<(usize, u32, usize)> = row_items
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &(row_slot, slice))| {
+                    let row_len = slice.terms.len();
+                    (row_len >= 2).then_some((row_len, row_slot, idx))
+                })
+                .collect();
+            ordered.sort_unstable_by_key(|&(row_len, row_slot, _)| (row_len, row_slot));
+
+            for (_, row_slot, idx) in ordered {
+                if !ctrl.status().allows_more() {
+                    break;
+                }
+                let Some(&(_, slice)) = row_items.get(idx) else {
+                    continue;
+                };
+                let row_len = slice.terms.len();
+                let ticks = u64::try_from(row_len).unwrap_or(u64::MAX).max(1);
+                scanned = scanned.saturating_add(ticks);
+                if row_len <= MAX_IMPL_CLIQUE_LEN {
+                    let unit_cols = slice
+                        .terms
+                        .iter()
+                        .filter(|&&(col, a)| {
+                            a != 0
+                                && usize::try_from(col).ok().is_some_and(|c_idx| {
+                                    strengthen::RowMath::is_unit_span_integer(
+                                        c_idx,
+                                        columns.boxes,
+                                        columns.opens,
+                                        columns.kinds,
+                                    )
+                                })
+                        })
+                        .count();
+                    if unit_cols == 0 {
+                        ctrl.record_item(ticks);
+                        continue;
+                    }
+                }
+                let edges_before = self.edge_count;
+                let bounds_before = self.bound_count;
+                self.extract_two_var_row(row_slot, slice, columns, limits);
+                self.extract_vub_and_star_row(row_slot, slice, columns, limits);
+                ctrl.record_item(ticks);
+                let added = self
+                    .edge_count
+                    .saturating_sub(edges_before)
+                    .saturating_add(self.bound_count.saturating_sub(bounds_before));
+                ctrl.record_yield(
+                    budget::ReductionYield::EdgeOrClique,
+                    u64::try_from(added).unwrap_or(u64::MAX),
+                );
             }
-            scanned = scanned.saturating_add(u64::try_from(slice.terms.len()).unwrap_or(u64::MAX));
-            self.extract_two_var_row(row_slot, slice, columns, limits);
-            self.extract_vub_and_star_row(row_slot, slice, columns, limits);
+            for clique in cliques.cliques() {
+                if !ctrl.status().allows_more() {
+                    break;
+                }
+                if clique.literals.len() > CliqueTable::MAX_GRAPH_CLIQUE {
+                    continue;
+                }
+                let pairs = clique
+                    .literals
+                    .len()
+                    .saturating_mul(clique.literals.len().saturating_sub(1))
+                    / 2;
+                let ticks = u64::try_from(pairs).unwrap_or(u64::MAX).max(1);
+                let edges_before = self.edge_count;
+                let witness = Witness::Row(clique.row);
+                for (i, &lit_i) in clique.literals.iter().enumerate() {
+                    for &lit_j in clique.literals.iter().skip(i.saturating_add(1)) {
+                        self.add_implication_with_limits(lit_i, lit_j.negated(), witness, limits);
+                    }
+                }
+                if clique.kind == CliqueKind::ExactlyOne
+                    && clique.literals.len() == 2
+                    && let (Some(&l0), Some(&l1)) =
+                        (clique.literals.first(), clique.literals.get(1))
+                {
+                    self.add_implication_with_limits(l0.negated(), l1, witness, limits);
+                }
+                ctrl.record_item(ticks);
+                let added = self.edge_count.saturating_sub(edges_before);
+                ctrl.record_yield(
+                    budget::ReductionYield::EdgeOrClique,
+                    u64::try_from(added).unwrap_or(u64::MAX),
+                );
+            }
+            self.normalize();
+
+            return scanned;
         }
         for clique in cliques.cliques() {
-            if limits == Limits::Enforced && self.edge_count >= MAX_GRAPH_EDGES {
-                break;
-            }
             if clique.literals.len() > CliqueTable::MAX_GRAPH_CLIQUE {
                 continue;
             }
@@ -916,10 +1054,13 @@ impl ImplicationGraph {
             count = count.saturating_add(list.len());
         }
         self.edge_count = count;
+        let mut bcount = 0_usize;
         for list in &mut self.implied_bounds {
             list.sort_unstable();
             list.dedup();
+            bcount = bcount.saturating_add(list.len());
         }
+        self.bound_count = bcount;
     }
 
     // Carry forward still-valid `Witness::Probed` implications and bounds from a previous
@@ -933,13 +1074,14 @@ impl ImplicationGraph {
         if self.edges.is_empty() || previous.edges.is_empty() {
             return;
         }
+        let max_edges = self.edges.len().saturating_mul(16).max(65_536);
         let live_unit_span = |col: u32| -> bool {
             usize::try_from(col).ok().is_some_and(|slot| {
                 !is_substituted(slot) && working_probe::ProbeMath::is_unit_span(columns, slot)
             })
         };
         for (raw_idx, list) in previous.edges.iter().enumerate() {
-            if self.edge_count >= MAX_GRAPH_EDGES {
+            if self.edge_count >= max_edges {
                 break;
             }
             let Some(from) = u32::try_from(raw_idx).ok().and_then(Literal::from_raw) else {
@@ -1500,53 +1642,49 @@ impl ImplicationGraph {
         }
 
         // Case B: varied-weight knapsack star edges for items beyond the primary prefix cutoff.
-        if folded.live.len() <= MAX_ROW_TERMS {
-            for (sense, side_opt) in [
-                (SideSense::Upper, folded.upper),
-                (SideSense::Lower, folded.lower),
-            ] {
-                let Some(side_val) = side_opt else {
-                    continue;
-                };
-                let Some((bin_weights, cap_u128, cutoff)) =
-                    sorted_varied_knapsack(&folded.live, side_val, sense, columns)
-                else {
-                    continue;
-                };
-                let Some(&(_, w_0)) = bin_weights.first() else {
-                    continue;
-                };
-                let mut m = cutoff;
-                let mut row_edges = 0_usize;
-                for &(lit_k, w_k) in bin_weights.iter().skip(cutoff.saturating_add(1)) {
-                    if row_edges >= MAX_KNAPSACK_STAR_EDGES_PER_ROW
-                        || (limits == Limits::Enforced && self.edge_count >= MAX_GRAPH_EDGES)
-                    {
-                        break;
-                    }
-                    if w_0.saturating_add(w_k) <= cap_u128 {
-                        break;
-                    }
-                    while m > 0
-                        && bin_weights
-                            .get(m)
-                            .is_none_or(|&(_, w_m)| w_m.saturating_add(w_k) <= cap_u128)
-                    {
-                        m = m.saturating_sub(1);
-                    }
-                    if !bin_weights
+        for (sense, side_opt) in [
+            (SideSense::Upper, folded.upper),
+            (SideSense::Lower, folded.lower),
+        ] {
+            let Some(side_val) = side_opt else {
+                continue;
+            };
+            let Some((bin_weights, cap_u128, cutoff)) =
+                sorted_varied_knapsack(&folded.live, side_val, sense, columns)
+            else {
+                continue;
+            };
+            let Some(&(_, w_0)) = bin_weights.first() else {
+                continue;
+            };
+            let mut m = cutoff;
+            let mut row_edges = 0_usize;
+            for &(lit_k, w_k) in bin_weights.iter().skip(cutoff.saturating_add(1)) {
+                if row_edges >= MAX_KNAPSACK_STAR_EDGES_PER_ROW {
+                    break;
+                }
+                if w_0.saturating_add(w_k) <= cap_u128 {
+                    break;
+                }
+                while m > 0
+                    && bin_weights
                         .get(m)
-                        .is_some_and(|&(_, w_m)| w_m.saturating_add(w_k) > cap_u128)
-                    {
-                        continue;
+                        .is_none_or(|&(_, w_m)| w_m.saturating_add(w_k) <= cap_u128)
+                {
+                    m = m.saturating_sub(1);
+                }
+                if !bin_weights
+                    .get(m)
+                    .is_some_and(|&(_, w_m)| w_m.saturating_add(w_k) > cap_u128)
+                {
+                    continue;
+                }
+                for &(lit_i, _) in bin_weights.iter().take(m.saturating_add(1)) {
+                    if row_edges >= MAX_KNAPSACK_STAR_EDGES_PER_ROW {
+                        break;
                     }
-                    for &(lit_i, _) in bin_weights.iter().take(m.saturating_add(1)) {
-                        if row_edges >= MAX_KNAPSACK_STAR_EDGES_PER_ROW {
-                            break;
-                        }
-                        self.add_implication_with_limits(lit_k, lit_i.negated(), witness, limits);
-                        row_edges = row_edges.saturating_add(1);
-                    }
+                    self.add_implication_with_limits(lit_k, lit_i.negated(), witness, limits);
+                    row_edges = row_edges.saturating_add(1);
                 }
             }
         }
@@ -1591,26 +1729,11 @@ enum WitnessResolution {
     Unavailable,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SccWorkBudget {
-    ProbeCapped,
-    WorkCapped(u64),
-}
-
-impl SccWorkBudget {
-    fn exhausted(self, spent: u64) -> bool {
-        match self {
-            SccWorkBudget::ProbeCapped => false,
-            SccWorkBudget::WorkCapped(cap) => spent >= cap,
-        }
-    }
-}
-
 struct TightenState {
     retired_cliques: Vec<CliqueValidity>,
     cliques_by_row: BTreeMap<u32, Vec<usize>>,
     unit_fix_state: UnitFixState,
-    work_spent: u64,
+    controller: budget::YieldController,
     changed_cols: Vec<u32>,
 }
 
@@ -1668,7 +1791,8 @@ impl CliquePass {
             changed_cols.extend(tightened);
         }
 
-        if CliquePass::remove_subsumed_with(working, cliques, &in_clique, limit, pace)?.is_none() {
+        if CliquePass::remove_subsumed_with(working, cliques, &in_clique, limit, 1, pace)?.is_none()
+        {
             return Ok(None);
         }
 
@@ -1686,66 +1810,107 @@ impl CliquePass {
         Ok(Some(changed_cols))
     }
 
-    pub(crate) fn remove_subsumed(
+    pub(crate) fn remove_subsumed_auxiliary(
         working: &mut working::Working,
         cliques: &CliqueTable,
         limit: u64,
         pace: &mut job::Pace,
     ) -> Result<Option<()>, outcome::Contradiction> {
         let in_clique = CliquePass::build_in_clique(working.boxes().len(), cliques);
-        CliquePass::remove_subsumed_with(working, cliques, &in_clique, limit, pace)
+        CliquePass::remove_subsumed_with(working, cliques, &in_clique, limit, 32, pace)
     }
 
-    fn remove_subsumed_with(
-        working: &mut working::Working,
-        cliques: &CliqueTable,
-        in_clique: &[CliqueMembership],
-        limit: u64,
-        pace: &mut job::Pace,
-    ) -> Result<Option<()>, outcome::Contradiction> {
-        if cliques.cliques().is_empty() {
-            return Ok(Some(()));
-        }
-        let mut subsumed_txs = Vec::new();
-        let mut removed_rows = vec![RowMark::Keep; working.rows().len()];
-        let mut subsume_work = 0_u64;
+    pub(crate) fn any_subsumable_in_problem(
+        problem: &problem::MipProblem,
+        protected: &protected::Protected,
+    ) -> bool {
+        let boxes: Vec<engine_column::Bounds> = problem
+            .columns()
+            .iter()
+            .map(|(_, col)| col.bounds())
+            .collect();
+        let opens = open::Open::read(problem);
+        let kinds: Vec<column::Integrality> = problem
+            .columns()
+            .iter()
+            .map(|(_, col)| col.integrality())
+            .collect();
+        let col_view = working_row::ColumnView {
+            boxes: &boxes,
+            opens: &opens,
+            kinds: &kinds,
+        };
 
-        // 1. Remove `Guard::Open` pure unit-span at-most-one rows superseded by a surviving clique
-        // row over the same literal set, and general `Guard::Open` rows subsumed by one clique
-        // witness row.
-        for (row_slot, listed) in (0_u32..).zip(working.rows()) {
-            if working.entries() >= limit || subsume_work >= MAX_SUBSUME_WORK {
+        let mut ordered: Vec<(usize, u32)> = problem
+            .rows()
+            .iter()
+            .filter_map(|(id, listed)| {
+                let held = protected.row(id.slot());
+                (held != guard::Guard::Aside && listed.terms().len() >= 2)
+                    .then_some((listed.terms().len(), id.get()))
+            })
+            .collect();
+        ordered.sort_unstable();
+
+        let mut rows_buf: Vec<(u32, Vec<(u32, i64)>, Option<i128>, Option<i128>)> = Vec::new();
+        let mut budget_ticks = 0_u64;
+        for &(len, slot) in &ordered {
+            if budget_ticks >= 32_768 && rows_buf.len() >= 16 {
                 break;
             }
-            if listed.liveness() != liveness::Liveness::Live
-                || listed.guard() != guard::Guard::Open
-                || listed.terms().len() > MAX_ROW_TERMS
-            {
+            let Some(listed) = problem.rows().get(row::Id::new(slot)) else {
                 continue;
-            }
-            let row_clique_cols = listed
-                .terms()
-                .iter()
-                .filter(|&&(col, a)| {
-                    a != 0
-                        && usize::try_from(col).ok().and_then(|idx| in_clique.get(idx))
-                            == Some(&CliqueMembership::Present)
-                })
-                .count();
-            if row_clique_cols < 2 {
-                continue;
-            }
-            subsume_work = subsume_work.saturating_add(listed.entries());
-            let slice = RowSlice {
-                terms: listed.terms(),
-                lower: listed.lower(),
-                upper: listed.upper(),
             };
-            let col_view = working.column_view();
+            let terms: Vec<(u32, i64)> =
+                listed.terms().iter().map(|&(c, a)| (c.get(), a)).collect();
+            let (lower, upper) = working::Working::sides(listed.range());
+            budget_ticks =
+                budget_ticks.saturating_add(u64::try_from(len).unwrap_or(u64::MAX).max(1));
+            rows_buf.push((slot, terms, lower, upper));
+        }
+
+        let row_items: Vec<(u32, RowSlice<'_>)> = rows_buf
+            .iter()
+            .map(|(slot, terms, lower, upper)| {
+                (
+                    *slot,
+                    RowSlice {
+                        terms,
+                        lower: *lower,
+                        upper: *upper,
+                    },
+                )
+            })
+            .collect();
+        let mut ctrl = budget::YieldController::with_spec(
+            budget::PassKind::CliqueExtract,
+            budget_ticks.min(16_384),
+            budget::EffortSpec {
+                min_floor: 2_048,
+                nnz_multiplier: 1,
+                hard_multiplier: 1,
+                min_samples: 8,
+                min_yield_milli: 2,
+            },
+        );
+        let (cliques, _) = CliqueTable::extract_with_controller(
+            ColumnScope::Uniform(boxes.len()),
+            &row_items,
+            col_view,
+            Limits::Enforced,
+            &mut ctrl,
+        );
+        if cliques.cliques().is_empty() {
+            return false;
+        }
+        for &(row_slot, slice) in &row_items {
+            let Ok(idx) = usize::try_from(row_slot) else {
+                continue;
+            };
+            if protected.row(idx) != guard::Guard::Open {
+                continue;
+            }
             if let Some(target_lits) = pure_at_most_one_literals(slice, col_view) {
-                if target_lits.len() > MAX_UNIT_CLIQUE_LEN {
-                    continue;
-                }
                 let Some(&rarest_lit) = target_lits
                     .iter()
                     .min_by_key(|&&lit| (cliques.by_literal(lit).len(), lit))
@@ -1754,6 +1919,148 @@ impl CliquePass {
                 };
                 let bucket = cliques.by_literal(rarest_lit);
                 if bucket.len() > MAX_BUCKET_LEN {
+                    continue;
+                }
+                for &c_idx in bucket {
+                    let Some(witness) = cliques.get(c_idx) else {
+                        continue;
+                    };
+                    if witness.row.get() != row_slot
+                        && witness.literals.len() >= target_lits.len()
+                        && target_lits.iter().all(|lit| witness.literals.contains(lit))
+                    {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            if (slice.lower.is_none() && slice.upper.is_none()) || has_duplicate_slots(slice.terms)
+            {
+                continue;
+            }
+            let mut unit_cols = 0_usize;
+            for &(col_slot, a) in slice.terms {
+                if a == 0 {
+                    continue;
+                }
+                let Ok(col_idx) = usize::try_from(col_slot) else {
+                    continue;
+                };
+                if !strengthen::RowMath::is_unit_span_integer(
+                    col_idx,
+                    col_view.boxes,
+                    col_view.opens,
+                    col_view.kinds,
+                ) || !cliques.has_column(col_slot)
+                {
+                    continue;
+                }
+                unit_cols = unit_cols.saturating_add(1);
+                if unit_cols >= 2 {
+                    break;
+                }
+            }
+            if unit_cols >= 2 {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    fn remove_subsumed_with(
+        working: &mut working::Working,
+        cliques: &CliqueTable,
+        in_clique: &[CliqueMembership],
+        limit: u64,
+        budget_divisor: u64,
+        pace: &mut job::Pace,
+    ) -> Result<Option<()>, outcome::Contradiction> {
+        if cliques.cliques().is_empty() {
+            return Ok(Some(()));
+        }
+        let nonzeros: u64 = working
+            .rows()
+            .iter()
+            .filter(|listed| {
+                listed.liveness() == liveness::Liveness::Live
+                    && listed.guard() != guard::Guard::Aside
+            })
+            .map(working::row::Row::entries)
+            .sum();
+        let mut subsumed_txs = Vec::new();
+        let mut removed_rows = vec![RowMark::Keep; working.rows().len()];
+        let mut candidates: Vec<(usize, u32)> = (0_u32..)
+            .zip(working.rows())
+            .filter_map(|(row_slot, listed)| {
+                (listed.liveness() == liveness::Liveness::Live
+                    && listed.guard() == guard::Guard::Open
+                    && listed.terms().len() >= 2)
+                    .then_some((listed.terms().len(), row_slot))
+            })
+            .collect();
+        candidates.sort_unstable();
+        let mut ctrl = budget::YieldController::with_spec(
+            budget::PassKind::CliqueExtract,
+            nonzeros / budget_divisor.max(1),
+            budget::EffortSpec {
+                min_floor: 2_048,
+                nnz_multiplier: 1,
+                hard_multiplier: 2,
+                min_samples: 16,
+                min_yield_milli: 2,
+            },
+        );
+
+        // 1. Remove `Guard::Open` pure unit-span at-most-one rows superseded by a surviving clique
+        // row over the same literal set, and general `Guard::Open` rows subsumed by one clique
+        // witness row.
+        for &(_, row_slot) in &candidates {
+            if working.entries() >= limit || !ctrl.status().allows_more() {
+                break;
+            }
+            let Some(listed) = usize::try_from(row_slot)
+                .ok()
+                .and_then(|idx| working.rows().get(idx))
+            else {
+                continue;
+            };
+            if listed.liveness() != liveness::Liveness::Live || listed.guard() != guard::Guard::Open
+            {
+                continue;
+            }
+            let has_two_cliques = listed
+                .terms()
+                .iter()
+                .filter(|&&(col, a)| {
+                    a != 0
+                        && usize::try_from(col).ok().and_then(|idx| in_clique.get(idx))
+                            == Some(&CliqueMembership::Present)
+                })
+                .take(2)
+                .count()
+                >= 2;
+            if !has_two_cliques {
+                continue;
+            }
+            let mut item_ticks = listed.entries().max(1);
+            let slice = RowSlice {
+                terms: listed.terms(),
+                lower: listed.lower(),
+                upper: listed.upper(),
+            };
+            let col_view = working.column_view();
+            if let Some(target_lits) = pure_at_most_one_literals(slice, col_view) {
+                let Some(&rarest_lit) = target_lits
+                    .iter()
+                    .min_by_key(|&&lit| (cliques.by_literal(lit).len(), lit))
+                else {
+                    ctrl.record_item(item_ticks);
+                    continue;
+                };
+                let bucket = cliques.by_literal(rarest_lit);
+                if bucket.len() > MAX_BUCKET_LEN {
+                    ctrl.record_item(item_ticks);
                     continue;
                 }
                 let mut best_witness: Option<row::Id> = None;
@@ -1771,7 +2078,7 @@ impl CliquePass {
                     if !strictly_stronger {
                         continue;
                     }
-                    subsume_work = subsume_work
+                    item_ticks = item_ticks
                         .saturating_add(u64::try_from(target_lits.len()).unwrap_or(u64::MAX));
                     if target_lits
                         .iter()
@@ -1783,6 +2090,7 @@ impl CliquePass {
                         }
                     }
                 }
+                ctrl.record_item(item_ticks);
                 if let Some(by) = best_witness {
                     let is_eq_one = CliqueTable::cliques_of_row(row_slot, slice, col_view)
                         .iter()
@@ -1796,6 +2104,7 @@ impl CliquePass {
                     {
                         *mark = RowMark::Subsumed;
                     }
+                    ctrl.record_yield(budget::ReductionYield::RowElim, 1);
                     let row_id = row::Id::new(row_slot);
                     subsumed_txs.push(transaction::Transaction::new(
                         vec![
@@ -1812,6 +2121,7 @@ impl CliquePass {
             if (listed.lower().is_none() && listed.upper().is_none())
                 || has_duplicate_slots(listed.terms())
             {
+                ctrl.record_item(item_ticks);
                 continue;
             }
             let mut candidate_cliques: Vec<usize> = Vec::new();
@@ -1843,6 +2153,7 @@ impl CliquePass {
                 }
             }
             if unit_cols_in_cliques < 2 || candidate_cliques.is_empty() {
+                ctrl.record_item(item_ticks);
                 continue;
             }
             candidate_cliques.sort_unstable();
@@ -1864,7 +2175,7 @@ impl CliquePass {
             ranked_cliques.sort_unstable_by_key(|&(c_idx, count)| (Reverse(count), c_idx));
             let mut best_witness: Option<row::Id> = None;
             for &(c_idx, _) in ranked_cliques.iter().take(16) {
-                if subsume_work >= MAX_SUBSUME_WORK {
+                if !ctrl.status().allows_more() {
                     break;
                 }
                 let Some(witness) = cliques.get(c_idx) else {
@@ -1885,8 +2196,9 @@ impl CliquePass {
                     lower: w_row.lower(),
                     upper: w_row.upper(),
                 };
-                subsume_work =
-                    subsume_work.saturating_add(listed.entries().saturating_add(w_row.entries()));
+                let check_ticks = listed.entries().saturating_add(w_row.entries());
+                item_ticks = item_ticks.saturating_add(check_ticks);
+                ctrl.charge_work(check_ticks);
                 if !CliqueTable::row_subsumed_by(slice, w_slice, col_view) {
                     continue;
                 }
@@ -1896,6 +2208,8 @@ impl CliquePass {
                     best_witness = Some(witness.row);
                 }
             }
+            ctrl.record_item(listed.entries().max(1));
+            let _ = item_ticks;
             if let Some(by) = best_witness {
                 if let Some(mark) = usize::try_from(row_slot)
                     .ok()
@@ -1903,6 +2217,7 @@ impl CliquePass {
                 {
                     *mark = RowMark::Subsumed;
                 }
+                ctrl.record_yield(budget::ReductionYield::RowElim, 1);
                 let row_id = row::Id::new(row_slot);
                 subsumed_txs.push(transaction::Transaction::new(
                     vec![
@@ -1929,24 +2244,36 @@ impl CliquePass {
         // table is complete.
         if cliques.truncation() == Truncation::Complete
             && working.entries() < limit
-            && subsume_work < MAX_SUBSUME_WORK
+            && ctrl.status().allows_more()
         {
-            let mut multi_checked = 0_usize;
             let mut step1b_changes = Vec::new();
             let col_view = working.column_view();
-            for (row_slot, listed) in (0_u32..).zip(working.rows()) {
-                if working.entries() >= limit
-                    || subsume_work >= MAX_SUBSUME_WORK
-                    || multi_checked >= MAX_MULTI_CLIQUE_SUBSUME_ROWS
-                {
+            for &(_, row_slot) in &candidates {
+                if working.entries() >= limit || !ctrl.status().allows_more() {
                     break;
                 }
                 let row_idx = usize::try_from(row_slot).unwrap_or(usize::MAX);
+                let Some(listed) = working.rows().get(row_idx) else {
+                    continue;
+                };
                 if removed_rows.get(row_idx) != Some(&RowMark::Keep)
                     || listed.liveness() != liveness::Liveness::Live
                     || listed.guard() != guard::Guard::Open
-                    || listed.terms().len() > MAX_ROW_TERMS
                 {
+                    continue;
+                }
+                let has_two_cliques = listed
+                    .terms()
+                    .iter()
+                    .filter(|&&(col, a)| {
+                        a != 0
+                            && usize::try_from(col).ok().and_then(|idx| in_clique.get(idx))
+                                == Some(&CliqueMembership::Present)
+                    })
+                    .take(2)
+                    .count()
+                    >= 2;
+                if !has_two_cliques {
                     continue;
                 }
                 let clique_terms = listed
@@ -1967,8 +2294,7 @@ impl CliquePass {
                 if clique_terms < 2 {
                     continue;
                 }
-                multi_checked = multi_checked.saturating_add(1);
-                subsume_work = subsume_work.saturating_add(listed.entries());
+                ctrl.record_item(listed.entries().max(1));
                 let bounds = cliques.row_clique_bounds_filtered(
                     listed.terms(),
                     col_view,
@@ -2004,6 +2330,7 @@ impl CliquePass {
                     if let Some(mark) = removed_rows.get_mut(row_idx) {
                         *mark = RowMark::Subsumed;
                     }
+                    ctrl.record_yield(budget::ReductionYield::RowElim, 1);
                     step1b_changes.push(transaction::Change::CliqueRowRemove { row: row_id });
                 } else if let (Some(lo), Some(hi)) = (listed.lower(), listed.upper())
                     && lo < hi
@@ -2012,6 +2339,7 @@ impl CliquePass {
                         if let Some(mark) = removed_rows.get_mut(row_idx) {
                             *mark = RowMark::Subsumed;
                         }
+                        ctrl.record_yield(budget::ReductionYield::Bound, 1);
                         step1b_changes.push(transaction::Change::CliqueDropSide {
                             row: row_id,
                             side: record::Side::Lower,
@@ -2020,6 +2348,7 @@ impl CliquePass {
                         if let Some(mark) = removed_rows.get_mut(row_idx) {
                             *mark = RowMark::Subsumed;
                         }
+                        ctrl.record_yield(budget::ReductionYield::Bound, 1);
                         step1b_changes.push(transaction::Change::CliqueDropSide {
                             row: row_id,
                             side: record::Side::Upper,
@@ -2093,20 +2422,63 @@ impl CliquePass {
         if cliques.cliques().is_empty() {
             return Ok(Some(Vec::new()));
         }
+        let nonzeros: u64 = working
+            .rows()
+            .iter()
+            .filter(|listed| {
+                listed.liveness() == liveness::Liveness::Live
+                    && listed.guard() != guard::Guard::Aside
+            })
+            .map(working::row::Row::entries)
+            .sum();
         let mut state = TightenState {
             retired_cliques: vec![CliqueValidity::Active; cliques.cliques().len()],
             cliques_by_row: CliquePass::build_cliques_by_row(cliques),
             unit_fix_state: UnitFixState::Clean,
-            work_spent: 0,
+            controller: budget::YieldController::with_spec(
+                budget::PassKind::CliqueExtract,
+                nonzeros,
+                budget::EffortSpec {
+                    min_floor: 2_048,
+                    nnz_multiplier: 1,
+                    hard_multiplier: 2,
+                    min_samples: 16,
+                    min_yield_milli: 2,
+                },
+            ),
             changed_cols: Vec::new(),
         };
         let mut local_cliques: Option<CliqueTable> = None;
         let mut local_in_clique: Option<Vec<CliqueMembership>> = None;
         let mut refreshes = 0_usize;
         let num_rows = working.rows().len();
+        let mut ordered_rows: Vec<(usize, Reverse<usize>, usize)> = (0..num_rows)
+            .filter_map(|row_idx| {
+                let listed = working.rows().get(row_idx)?;
+                if listed.liveness() != liveness::Liveness::Live
+                    || listed.guard() == guard::Guard::Aside
+                    || listed.terms().len() < 2
+                    || listed.terms().len() > MAX_CLIQUE_TIGHTEN_LEN
+                    || (listed.lower().is_none() && listed.upper().is_none())
+                {
+                    return None;
+                }
+                let clique_cols = listed
+                    .terms()
+                    .iter()
+                    .filter(|&&(col, a)| {
+                        a != 0
+                            && usize::try_from(col).ok().and_then(|idx| in_clique.get(idx))
+                                == Some(&CliqueMembership::Present)
+                    })
+                    .count();
+                (clique_cols >= 2).then_some((listed.terms().len(), Reverse(clique_cols), row_idx))
+            })
+            .collect();
+        ordered_rows.sort_unstable();
 
-        for row_idx in 0..num_rows {
-            if working.entries() >= limit || state.work_spent >= MAX_CLIQUE_TIGHTEN_WORK {
+        for (_, _, row_idx) in ordered_rows {
+            if working.entries() >= limit || !state.controller.status().allows_more() {
                 break;
             }
             let Ok(row_slot) = u32::try_from(row_idx) else {
@@ -2119,7 +2491,7 @@ impl CliquePass {
                 continue;
             };
             working.charge(entries);
-            state.work_spent = state.work_spent.saturating_add(entries);
+            state.controller.charge_work(entries);
             if pace.step(tally::Tally::read(entries), entries.max(1)) != job::Verdict::Go {
                 return Ok(None);
             }
@@ -2149,7 +2521,7 @@ impl CliquePass {
                 TightenRowOutcome::NeedsRefresh
                     if refreshes < MAX_LOCAL_CLIQUE_REFRESHES
                         && working.entries() < limit
-                        && state.work_spent < MAX_CLIQUE_TIGHTEN_WORK =>
+                        && state.controller.status().allows_more() =>
                 {
                     let (refreshed, scan) = CliqueTable::extract_scoped(
                         working.column_scope(),
@@ -2168,7 +2540,7 @@ impl CliquePass {
                         working.column_view(),
                     );
                     working.charge(scan);
-                    state.work_spent = state.work_spent.saturating_add(scan);
+                    state.controller.charge_work(scan);
                     if pace.step(tally::Tally::read(scan), scan.max(1)) != job::Verdict::Go {
                         return Ok(None);
                     }
@@ -2298,7 +2670,7 @@ impl CliquePass {
         let term_len = u64::try_from(row_ctx.terms.len()).unwrap_or(0);
         let bound_limit = i128::from(engine_column::Bounds::LIMIT).unsigned_abs();
         for &(col_slot, a) in row_ctx.terms {
-            if working.entries() >= limit || state.work_spent >= MAX_CLIQUE_TIGHTEN_WORK {
+            if working.entries() >= limit || !state.controller.status().allows_more() {
                 break;
             }
             if a == 0 {
@@ -2326,7 +2698,7 @@ impl CliquePass {
                 continue;
             };
             working.charge(term_len);
-            state.work_spent = state.work_spent.saturating_add(term_len);
+            state.controller.record_item(term_len.max(1));
             if pace.step(tally::Tally::read(term_len), term_len.max(1)) != job::Verdict::Go {
                 return Ok(TightenRowOutcome::Stopped);
             }
@@ -2428,6 +2800,10 @@ impl CliquePass {
                 );
                 let applied = working.apply(&tx)?;
                 if !applied.is_empty() {
+                    state.controller.record_yield(
+                        budget::ReductionYield::Bound,
+                        u64::try_from(applied.len()).unwrap_or(u64::MAX),
+                    );
                     state.changed_cols.extend(applied);
                     if CliquePass::retire_witnesses_of_column(working, col_idx, state)
                         == WitnessImpact::Invalidated
@@ -2492,25 +2868,17 @@ impl CliquePass {
             })
         };
         let analysis = implications.analyze(can_sub);
-        let live_rows = working
+        let nonzeros: u64 = working
             .rows()
             .iter()
             .filter(|listed| {
                 listed.liveness() == liveness::Liveness::Live
                     && listed.guard() != guard::Guard::Aside
             })
-            .count();
-        if live_rows > MAX_SCC_ROWS {
-            return Ok(Some(Vec::new()));
-        }
-        let scc_budget = if live_rows > MAX_STAGE_ROWS {
-            SccWorkBudget::WorkCapped(MAX_LARGE_SCC_WORK)
-        } else {
-            SccWorkBudget::ProbeCapped
-        };
+            .map(working::row::Row::entries)
+            .sum();
+        let mut ctrl = budget::YieldController::new(budget::PassKind::Scc, nonzeros);
         let mut changed = Vec::new();
-        let mut probe_count = 0_usize;
-        let mut scc_work = 0_u64;
         let branch_cliques = (!cliques.cliques().is_empty()).then_some(cliques);
         let branch_impls = (!implications.is_empty()).then_some(implications);
         if let Some(conflict_col) = analysis.conflict_col {
@@ -2534,7 +2902,7 @@ impl CliquePass {
                     );
                     let spent = branch.entries();
                     working.charge(spent);
-                    scc_work = scc_work.saturating_add(spent);
+                    ctrl.record_item(spent.max(1));
                     if pace.step(tally::Tally::read(spent), spent.max(1)) != job::Verdict::Go {
                         return Ok(None);
                     }
@@ -2547,7 +2915,12 @@ impl CliquePass {
                             }],
                             0,
                         );
-                        changed.extend(working.apply(&tx)?);
+                        let applied = working.apply(&tx)?;
+                        ctrl.record_yield(
+                            budget::ReductionYield::Fix,
+                            u64::try_from(applied.len()).unwrap_or(1),
+                        );
+                        changed.extend(applied);
                         break;
                     }
                 }
@@ -2556,10 +2929,7 @@ impl CliquePass {
         }
 
         for (col_u32, pol) in analysis.forced {
-            if working.entries() >= limit
-                || probe_count >= MAX_SCC_PROBES
-                || scc_budget.exhausted(scc_work)
-            {
+            if working.entries() >= limit || !ctrl.status().allows_more() {
                 break;
             }
             let Ok(idx) = usize::try_from(col_u32) else {
@@ -2580,7 +2950,6 @@ impl CliquePass {
             ) else {
                 continue;
             };
-            probe_count = probe_count.saturating_add(1);
             let branch = working_probe::ProbeMath::propagate_with_implications(
                 &working_probe::WorkingMatrix::new(working),
                 col_view,
@@ -2592,7 +2961,7 @@ impl CliquePass {
             );
             let spent = branch.entries();
             working.charge(spent);
-            scc_work = scc_work.saturating_add(spent);
+            ctrl.record_item(spent.max(1));
             if pace.step(tally::Tally::read(spent), spent.max(1)) != job::Verdict::Go {
                 return Ok(None);
             }
@@ -2605,7 +2974,12 @@ impl CliquePass {
                     }],
                     0,
                 );
-                changed.extend(working.apply(&tx)?);
+                let applied = working.apply(&tx)?;
+                ctrl.record_yield(
+                    budget::ReductionYield::Fix,
+                    u64::try_from(applied.len()).unwrap_or(1),
+                );
+                changed.extend(applied);
             }
         }
 
@@ -2634,10 +3008,9 @@ impl CliquePass {
             if let std::collections::btree_map::Entry::Vacant(slot) =
                 verified_targets.entry(target_u32)
             {
-                if probe_count >= MAX_SCC_PROBES || scc_budget.exhausted(scc_work) {
+                if !ctrl.status().allows_more() {
                     continue;
                 }
-                probe_count = probe_count.saturating_add(1);
                 let b0 = working_probe::ProbeMath::propagate_with_implications(
                     &working_probe::WorkingMatrix::new(working),
                     working.column_view(),
@@ -2649,7 +3022,6 @@ impl CliquePass {
                 );
                 let e0 = b0.entries();
                 working.charge(e0);
-                scc_work = scc_work.saturating_add(e0);
                 if pace.step(tally::Tally::read(e0), e0.max(1)) != job::Verdict::Go {
                     return Ok(None);
                 }
@@ -2664,7 +3036,7 @@ impl CliquePass {
                 );
                 let e1 = b1.entries();
                 working.charge(e1);
-                scc_work = scc_work.saturating_add(e1);
+                ctrl.record_item(e0.saturating_add(e1).max(1));
                 if pace.step(tally::Tally::read(e1), e1.max(1)) != job::Verdict::Go {
                     return Ok(None);
                 }
@@ -2686,7 +3058,12 @@ impl CliquePass {
                         }],
                         0,
                     );
-                    changed.extend(working.apply(&tx)?);
+                    let applied = working.apply(&tx)?;
+                    ctrl.record_yield(
+                        budget::ReductionYield::Fix,
+                        u64::try_from(applied.len()).unwrap_or(1),
+                    );
+                    changed.extend(applied);
                     verified_targets.remove(&target_u32);
                     continue;
                 }
@@ -2702,7 +3079,12 @@ impl CliquePass {
                         }],
                         0,
                     );
-                    changed.extend(working.apply(&tx)?);
+                    let applied = working.apply(&tx)?;
+                    ctrl.record_yield(
+                        budget::ReductionYield::Fix,
+                        u64::try_from(applied.len()).unwrap_or(1),
+                    );
+                    changed.extend(applied);
                     verified_targets.remove(&target_u32);
                     continue;
                 }
@@ -2718,7 +3100,12 @@ impl CliquePass {
                         }],
                         0,
                     );
-                    changed.extend(working.apply(&tx)?);
+                    let applied = working.apply(&tx)?;
+                    ctrl.record_yield(
+                        budget::ReductionYield::Fix,
+                        u64::try_from(applied.len()).unwrap_or(1),
+                    );
+                    changed.extend(applied);
                     verified_targets.remove(&target_u32);
                     continue;
                 }
@@ -2769,7 +3156,12 @@ impl CliquePass {
                     }],
                     0,
                 );
-                changed.extend(working.apply(&tx)?);
+                let applied = working.apply(&tx)?;
+                ctrl.record_yield(
+                    budget::ReductionYield::Fix,
+                    u64::try_from(applied.len()).unwrap_or(1),
+                );
+                changed.extend(applied);
             }
         }
 
@@ -2853,7 +3245,7 @@ impl ReachScratch {
             stamp: vec![0_u32; node_count],
             epoch: 0,
             queue: Vec::new(),
-            remaining_visits: MAX_TOTAL_REACH_VISITS,
+            remaining_visits: node_count.saturating_mul(8).clamp(32_768, 2_000_000),
         }
     }
 
@@ -3106,9 +3498,6 @@ fn pure_at_most_one_literals(
     slice: RowSlice<'_>,
     columns: working_row::ColumnView<'_>,
 ) -> Option<Vec<Literal>> {
-    if slice.terms.len() > MAX_ROW_TERMS {
-        return None;
-    }
     let folded = strengthen::RowMath::fold(
         slice.terms,
         slice.lower,
@@ -3545,17 +3934,20 @@ fn partition_side(
         return (Some(acc), CliqueWitness::None);
     }
 
-    let mut bin_cols: Vec<(u32, i128)> = Vec::with_capacity(base.bin_terms.len());
-    for &(slot, a) in &base.bin_terms {
-        match bin_cols.binary_search_by_key(&slot, |(s, _)| *s) {
-            Ok(idx) => {
-                if let Some(entry) = bin_cols.get_mut(idx) {
-                    entry.1 = entry.1.saturating_add(i128::from(a));
-                }
-            }
-            Err(idx) => bin_cols.insert(idx, (slot, i128::from(a))),
+    let mut bin_cols: Vec<(u32, i128)> = base
+        .bin_terms
+        .iter()
+        .map(|&(slot, a)| (slot, i128::from(a)))
+        .collect();
+    bin_cols.sort_unstable_by_key(|&(slot, _)| slot);
+    bin_cols.dedup_by(|right, left| {
+        if left.0 == right.0 {
+            left.1 = left.1.saturating_add(right.1);
+            true
+        } else {
+            false
         }
-    }
+    });
     let find_bin =
         |slot: u32| -> Option<usize> { bin_cols.binary_search_by_key(&slot, |(s, _)| *s).ok() };
 

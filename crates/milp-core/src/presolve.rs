@@ -15,6 +15,7 @@ pub mod replay;
 pub mod settings;
 pub mod stage;
 
+pub(crate) mod budget;
 pub(crate) mod clique;
 pub(crate) mod emit;
 pub(crate) mod implied;
@@ -112,21 +113,14 @@ impl Presolve {
         }
         // The rows set aside count towards neither the round cap's entries nor the share a
         // reduction must remove: both are of the rows the passes read.
-        let nonzeros = working
-            .rows()
-            .iter()
-            .filter(|listed| listed.guard() != guard::Guard::Aside)
-            .map(working::row::Row::entries)
-            .sum();
+        let nonzeros = working.live_nonzeros();
         let limit = working.entries().saturating_add(caps.entries(nonzeros));
         let mut queue: Vec<u32> = (0_u32..).take(problem.rows().len()).collect();
         let mut rounds = 0_u32;
         let mut probe_rounds = 0_u32;
-        let mut int_probe_rounds = 0_u32;
         let mut int_probe_eligible = true;
         let mut probe_dirty = true;
-        let mut total_probe_entries = 0_u64;
-        let max_total_probe_budget = nonzeros.saturating_mul(16).clamp(8_192, 1_000_000);
+        let mut probe_ctrl = budget::YieldController::new(budget::PassKind::Probe, nonzeros);
         let mut prev_sub_rewrote = false;
         let mut prev_clique_changed = false;
         let mut prev_implications: Option<clique::ImplicationGraph> = None;
@@ -229,16 +223,20 @@ impl Presolve {
                     if !clique_narrowed.is_empty() || !clique_rows.is_empty() {
                         prev_clique_changed = true;
                         prev_implications = Some(implications);
-                        let Some(ctx) = Presolve::build_clique_context(
-                            &mut working,
-                            prev_implications.as_ref(),
-                            &mut before,
-                            pace,
-                        ) else {
-                            return Presolve::stopped(working.entries());
-                        };
-                        cliques = ctx.0;
-                        implications = ctx.1;
+                        if !clique_rows.is_empty() {
+                            let Some(ctx) = Presolve::build_clique_context(
+                                &mut working,
+                                prev_implications.as_ref(),
+                                &mut before,
+                                pace,
+                            ) else {
+                                return Presolve::stopped(working.entries());
+                            };
+                            cliques = ctx.0;
+                            implications = ctx.1;
+                        } else {
+                            implications = prev_implications.take().unwrap_or_default();
+                        }
                     } else {
                         prev_clique_changed = false;
                     }
@@ -335,10 +333,11 @@ impl Presolve {
                     probe_dirty = true;
                 }
 
+                const MAX_PROBE_ROUNDS_SAFETY: u32 = 64;
                 let run_probe = (next_queue.is_empty() || (rounds >= 2 && probe_rounds == 0))
                     && probe_dirty
-                    && probe_rounds < working_probe::MAX_PROBE_ROUNDS
-                    && total_probe_entries < max_total_probe_budget
+                    && probe_rounds < MAX_PROBE_ROUNDS_SAFETY
+                    && probe_ctrl.status().allows_more()
                     && working.entries() < limit;
                 if run_probe {
                     if !Presolve::meter_pace(&working, &mut before, pace) {
@@ -346,25 +345,18 @@ impl Presolve {
                     }
                     probe_dirty = false;
                     probe_rounds = probe_rounds.saturating_add(1);
-                    let remaining_probe_entries =
-                        max_total_probe_budget.saturating_sub(total_probe_entries);
-                    let probe_limit =
-                        limit.min(working.entries().saturating_add(remaining_probe_entries));
-                    let probe_before = working.entries();
-                    let int_policy = if int_probe_rounds < working_probe::MAX_INT_PROBE_ROUNDS
-                        && int_probe_eligible
-                    {
-                        int_probe_rounds = int_probe_rounds.saturating_add(1);
+                    let int_policy = if int_probe_eligible {
                         working_probe::IntProbePolicy::Run
                     } else {
                         working_probe::IntProbePolicy::Skip
                     };
-                    let probed_outcome = match probe::Probe::run_with_policy(
+                    let probed_outcome = match probe::Probe::run_with_controller(
                         &mut working,
                         nonzeros,
-                        probe_limit,
+                        limit,
                         (&cliques, &mut implications),
                         int_policy,
+                        &mut probe_ctrl,
                         pace,
                     ) {
                         Ok(outcome) => outcome,
@@ -372,8 +364,6 @@ impl Presolve {
                             return Presolve::infeasible(problem, working, proof, rounds);
                         }
                     };
-                    total_probe_entries = total_probe_entries
-                        .saturating_add(working.entries().saturating_sub(probe_before));
                     before = working.entries();
                     match probed_outcome {
                         probe::ProbeResult::Stopped => {
@@ -691,26 +681,6 @@ impl Presolve {
         pace: &mut job::Pace,
     ) -> Option<(clique::CliqueTable, clique::ImplicationGraph)> {
         let scope = working.column_scope();
-        let (live_rows, live_nonzeros) = working
-            .rows()
-            .iter()
-            .filter(|listed| {
-                listed.liveness() == liveness::Liveness::Live
-                    && listed.guard() != guard::Guard::Aside
-            })
-            .fold((0_usize, 0_u64), |(rows, nz), listed| {
-                (rows.saturating_add(1), nz.saturating_add(listed.entries()))
-            });
-        if scope.live() > clique::MAX_PROBLEM_COLS
-            || live_rows > clique::MAX_PROBLEM_ROWS
-            || live_nonzeros > clique::MAX_PROBLEM_NONZEROS
-        {
-            return Some((
-                clique::CliqueTable::default(),
-                clique::ImplicationGraph::default(),
-            ));
-        }
-
         let (cliques, clique_scan) = clique::CliqueTable::extract_scoped(
             scope,
             (0_u32..).zip(working.rows()).filter_map(|(slot, listed)| {

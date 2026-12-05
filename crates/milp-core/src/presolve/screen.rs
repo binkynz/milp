@@ -220,7 +220,7 @@ use crate::presolve::screen::table::{costs, read, tuples};
 use crate::presolve::view::bearing;
 use crate::presolve::working::canonical;
 use crate::presolve::working::row::{open, span};
-use crate::presolve::{clique, protected, settings, working};
+use crate::presolve::{protected, settings, working};
 
 // What the passes would see at the stage's start, read straight from the problem with no copy of
 // its rows: each row's bearing, and for each column the key the dominated pass compares within
@@ -242,6 +242,8 @@ pub(crate) struct Screen;
 pub(crate) enum Verdict {
     Nothing,
     Maybe,
+    CliqueCheckOnly,
+    ContractCheckOnly,
     Stopped,
 }
 
@@ -294,11 +296,8 @@ impl Screen {
         let mut bearings: Vec<bearing::Bearing> = Vec::with_capacity(height);
         let check_clean_activity = !problem.boxed() || dual_fix == settings::DualFix::On;
         let mut clean_activity_maybe = false;
-        let mut live_rows = 0_usize;
-        let mut live_nonzeros = 0_u64;
         let mut unit_span_rows = 0_usize;
         let mut eq2_count = 0_usize;
-        let max_parallel_rows = clique::MAX_STAGE_ROWS.saturating_mul(2);
         let mut seen_parallel: BTreeSet<u64> = BTreeSet::new();
         let mut parallel_row_maybe = false;
         for (row, (id, listed)) in problem.rows().iter().enumerate() {
@@ -306,14 +305,11 @@ impl Screen {
             let (lower, upper) = working::Working::sides(listed.range());
             let held = protected.row(id.slot());
             if held != guard::Guard::Aside {
-                live_rows = live_rows.saturating_add(1);
-                live_nonzeros =
-                    live_nonzeros.saturating_add(u64::try_from(terms.len()).unwrap_or(u64::MAX));
                 if dual_fix == settings::DualFix::On
                     && held == guard::Guard::Open
                     && terms.len() >= 2
                 {
-                    if lower.is_some() && lower == upper && width <= clique::MAX_PROBLEM_COLS {
+                    if lower.is_some() && lower == upper {
                         let mut live_terms = 0_usize;
                         for &(col, a) in terms {
                             if a == 0 {
@@ -336,7 +332,6 @@ impl Screen {
                         }
                     }
                     if !parallel_row_maybe
-                        && live_rows <= max_parallel_rows
                         && let Some(canon) = canonical::Canonical::canonicalize(
                             terms, lower, upper, &boxes, &opens, &kinds,
                         )
@@ -398,10 +393,7 @@ impl Screen {
                 return (Verdict::Stopped, read, 0, read.saturating_mul(2));
             }
         }
-        if clean_activity_maybe
-            || (eq2_count > 0 && width <= clique::MAX_PROBLEM_COLS)
-            || (parallel_row_maybe && live_rows <= max_parallel_rows)
-        {
+        if clean_activity_maybe {
             return (Verdict::Maybe, read, 0, read.saturating_mul(2));
         }
         let columns = rows.transposed(width);
@@ -671,13 +663,11 @@ impl Screen {
             }
         }
 
-        if dual_fix == settings::DualFix::On
-            && unit_span_rows >= 2
-            && width <= clique::MAX_PROBLEM_COLS
-            && live_rows <= clique::MAX_STAGE_ROWS
-            && live_nonzeros <= clique::MAX_PROBLEM_NONZEROS
-        {
-            return (Verdict::Maybe, read, compared, hashed);
+        if eq2_count > 0 || parallel_row_maybe {
+            return (Verdict::ContractCheckOnly, read, compared, hashed);
+        }
+        if dual_fix == settings::DualFix::On && unit_span_rows >= 2 {
+            return (Verdict::CliqueCheckOnly, read, compared, hashed);
         }
 
         (Verdict::Nothing, read, compared, hashed)

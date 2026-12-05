@@ -803,7 +803,9 @@ mod columns {
                     );
                     assert_eq!(counts.merged + counts.dominated, 0, "{context}");
                 }
-                screen::Verdict::Maybe => {
+                screen::Verdict::Maybe
+                | screen::Verdict::CliqueCheckOnly
+                | screen::Verdict::ContractCheckOnly => {
                     seen.maybe += 1;
                     seen.sent += usize::from(!reduced);
                 }
@@ -7958,7 +7960,7 @@ mod strengthen_cases {
             &implications,
         );
         assert!(coeff_tx.is_empty());
-        assert_eq!(coeff_scanned, 24);
+        assert_eq!(coeff_scanned, 12);
 
         // Apply GCD scale, coefficient tighten, and parallel row merge directly on `working` and
         // verify `by_column` stays strictly sorted by row id after every rewrite.
@@ -11826,20 +11828,43 @@ mod upgrade_suite {
             kinds: &kinds,
         };
 
-        // 1. `MAX_PROBLEM_COLS` cleanly yields empty table without allocating.
-        let (over_cols, scan) =
-            clique::CliqueTable::extract(clique::MAX_PROBLEM_COLS + 1, std::iter::empty(), view);
-        assert!(over_cols.cliques().is_empty());
-        assert_eq!(scan, 0);
+        // 1. Large column counts (> 25,000) still extract cliques without problem-wide lockout.
+        let large_cols = 25_001_usize;
+        let large_boxes = vec![engine_column::Bounds::new(0, 1).unwrap(); large_cols];
+        let large_opens = vec![
+            working::row::open::Open {
+                lower: false,
+                upper: false
+            };
+            large_cols
+        ];
+        let large_kinds = vec![column::Integrality::Integer; large_cols];
+        let large_view = working::row::ColumnView {
+            boxes: &large_boxes,
+            opens: &large_opens,
+            kinds: &large_kinds,
+        };
+        let row_terms = [(0_u32, 1_i64), (1_u32, 1_i64)];
+        let (large_table, scan) = clique::CliqueTable::extract(
+            large_cols,
+            std::iter::once((
+                0_u32,
+                clique::RowSlice {
+                    terms: &row_terms,
+                    lower: None,
+                    upper: Some(1),
+                },
+            )),
+            large_view,
+        );
+        assert_eq!(large_table.cliques().len(), 1);
+        assert_eq!(scan, 2);
 
-        // 2. Exceeding `MAX_CLIQUES` deterministically marks `Truncation::Capped` and bounds length.
-        let mut synthetic_rows = Vec::with_capacity(clique::MAX_CLIQUES + 10);
-        for idx in 0..(clique::MAX_CLIQUES + 10) {
-            let mut built_row = Vec::with_capacity(3);
-            built_row.push((0_u32, 1_i64));
-            built_row.push((1_u32, 1_i64));
-            let _ = idx;
-            synthetic_rows.push(built_row);
+        // 2. Exceeding `MAX_BUCKET_LEN` / `YieldController` deterministically marks `Truncation::Capped`.
+        let row_count = 3_010_usize;
+        let mut synthetic_rows = Vec::with_capacity(row_count);
+        for _ in 0..row_count {
+            synthetic_rows.push(vec![(0_u32, 1_i64), (1_u32, 1_i64)]);
         }
         let (capped, _) = clique::CliqueTable::extract(
             num_cols,
@@ -11855,10 +11880,9 @@ mod upgrade_suite {
             }),
             view,
         );
-        assert_eq!(capped.cliques().len(), clique::MAX_CLIQUES);
         assert_eq!(capped.truncation(), clique::Truncation::Capped);
 
-        // 3. Bucket lookup is capped at `MAX_BUCKET_LEN` for O(1) deterministic queries.
+        // 3. Bucket lookup is capped at `MAX_BUCKET_LEN` (128) for O(1) deterministic queries.
         let lit = clique::Literal::new(0, clique::Polarity::Positive).unwrap();
         assert!(capped.by_literal(lit).len() <= 128);
     }
@@ -13755,6 +13779,192 @@ mod upgrade_suite {
             assert!(replay::Replay::check(&prob, &chain, contra));
             // Removing the dependency step `RowRemoved(r_rem)` must fail replay.
             assert!(!replay::Replay::check(&prob, &records[1..], contra));
+        }
+    }
+
+    #[test]
+    fn yield_controller_priority_and_strict_prefix_determinism_w_vs_8w() {
+        use crate::control::{self, job, work};
+        use crate::presolve::{budget, clique, stage};
+        use crate::space::acceptor;
+
+        // 1. CliqueTable priority ordering under tight YieldController budget keeps shortest
+        // binary-dominated rows ahead of longer rows.
+        {
+            let num_cols = 20_usize;
+            let boxes = vec![engine_column::Bounds::new(0, 1).unwrap(); num_cols];
+            let opens = vec![
+                working::row::open::Open {
+                    lower: false,
+                    upper: false,
+                };
+                num_cols
+            ];
+            let kinds = vec![column::Integrality::Integer; num_cols];
+            let col_view = working::row::ColumnView {
+                boxes: &boxes,
+                opens: &opens,
+                kinds: &kinds,
+            };
+            let long_terms: Vec<(u32, i64)> = (0..12_u32).map(|c| (c, 1_i64)).collect();
+            let short_terms = vec![(0_u32, 1_i64), (1_u32, 1_i64)];
+            let row_items = [
+                (
+                    0_u32,
+                    clique::RowSlice {
+                        terms: &long_terms,
+                        lower: None,
+                        upper: Some(1),
+                    },
+                ),
+                (
+                    1_u32,
+                    clique::RowSlice {
+                        terms: &short_terms,
+                        lower: None,
+                        upper: Some(1),
+                    },
+                ),
+            ];
+            let mut ctrl = budget::YieldController::with_spec(
+                budget::PassKind::CliqueExtract,
+                2,
+                budget::EffortSpec {
+                    min_floor: 2,
+                    nnz_multiplier: 1,
+                    hard_multiplier: 1,
+                    min_samples: 1,
+                    min_yield_milli: 1,
+                },
+            );
+            let (table, _) = clique::CliqueTable::extract_with_controller(
+                clique::ColumnScope::Uniform(num_cols),
+                &row_items,
+                col_view,
+                clique::Limits::Enforced,
+                &mut ctrl,
+            );
+            assert_eq!(table.cliques().len(), 1);
+            assert_eq!(table.cliques().first().map(|c| c.row.get()), Some(1));
+            assert_eq!(table.truncation(), clique::Truncation::Capped);
+        }
+
+        // 2. Strict prefix determinism across `W` vs `8 * W` work budgets on strengthened
+        // presolve (`Presolve::within`) and column stage (`Stage::within`), ensuring zero
+        // budget-cutoff leakage into reduction choices.
+        let mut built = builder::Builder::new();
+        let bins: Vec<column::Id> = (0..24)
+            .map(|_| {
+                built
+                    .column(
+                        engine_column::Bounds::new(0, 1).unwrap(),
+                        column::Integrality::Integer,
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let ints: Vec<column::Id> = (0..12)
+            .map(|_| {
+                built
+                    .column(
+                        engine_column::Bounds::new(0, 10).unwrap(),
+                        column::Integrality::Integer,
+                    )
+                    .unwrap()
+            })
+            .collect();
+        for pair in bins.chunks(2) {
+            if let [a, b] = pair {
+                built
+                    .row(
+                        vec![(*a, 1), (*b, 1)],
+                        engine_row::Range::AtMost(1),
+                        row::Origin::Model(row::Tag::new(0)),
+                    )
+                    .unwrap();
+            }
+        }
+        for (idx, chunk) in bins.chunks(4).enumerate() {
+            let mut terms: Vec<(column::Id, i64)> = chunk.iter().map(|&c| (c, 3)).collect();
+            if let Some(&y) = ints.get(idx) {
+                terms.push((y, 1));
+            }
+            built
+                .row(
+                    terms,
+                    engine_row::Range::AtMost(4),
+                    row::Origin::Model(row::Tag::new(0)),
+                )
+                .unwrap();
+        }
+        for (idx, pair) in ints.windows(2).enumerate() {
+            if let [a, b] = pair {
+                built
+                    .row(
+                        vec![(*a, 1), (*b, 2)],
+                        engine_row::Range::Equal(i64::try_from(idx + 3).unwrap()),
+                        row::Origin::Model(row::Tag::new(0)),
+                    )
+                    .unwrap();
+            }
+        }
+        let problem = built.build();
+        let none = holds::Holds::default();
+        let s = settings::Settings::strengthened();
+
+        let grain = work::Grain::new(work::Units::new(64), work::Units::new(64));
+        for w in [256_u64, 1_024_u64, 4_096_u64, 16_384_u64] {
+            let run_budget = |limit_units: u64| {
+                working::reshape::trace::Trace::start();
+                let job = job::Job::new(work::Limit::At(work::Units::new(limit_units)), None);
+                let mut pace = job::Pace::new(Some(&job), control::Point::PresolveRule, grain);
+                let out = presolve::Presolve::new(s).within(&problem, &none, Some(&mut pace));
+                (out, working::reshape::trace::Trace::take())
+            };
+            let (out_w, trace_w) = run_budget(w);
+            let (out_8w, trace_8w) = run_budget(w.saturating_mul(8));
+            assert!(
+                trace_w.len() <= trace_8w.len(),
+                "w={w}: trace_w={} > trace_8w={}",
+                trace_w.len(),
+                trace_8w.len()
+            );
+            assert_eq!(
+                Some(trace_w.as_slice()),
+                trace_8w.get(..trace_w.len()),
+                "w={w}: budget cutoff leaked into presolve reduction prefix"
+            );
+            if !matches!(out_w, outcome::Outcome::Stopped(_))
+                && !matches!(out_8w, outcome::Outcome::Stopped(_))
+            {
+                assert_eq!(out_w.counts(), out_8w.counts(), "w={w}: completed counts");
+            }
+        }
+
+        let col_stage = stage::Stage::new(settings::Columns::on()).dual_fix(settings::DualFix::On);
+        for w in [512_u64, 4_096_u64] {
+            let run_stage = |limit_units: u64| {
+                working::reshape::trace::Trace::start();
+                let job = job::Job::new(work::Limit::At(work::Units::new(limit_units)), None);
+                let mut pace = job::Pace::new(Some(&job), control::Point::PresolveRule, grain);
+                let out = col_stage.within(
+                    &problem,
+                    &none,
+                    acceptor::Acceptance::Every,
+                    None,
+                    Some(&mut pace),
+                );
+                (out, working::reshape::trace::Trace::take())
+            };
+            let (out_w, trace_w) = run_stage(w);
+            let (out_8w, trace_8w) = run_stage(w.saturating_mul(8));
+            assert!(trace_w.len() <= trace_8w.len());
+            assert_eq!(Some(trace_w.as_slice()), trace_8w.get(..trace_w.len()));
+            if !matches!(out_w, outcome::Outcome::Stopped(_))
+                && !matches!(out_8w, outcome::Outcome::Stopped(_))
+            {
+                assert_eq!(out_w.counts(), out_8w.counts());
+            }
         }
     }
 }

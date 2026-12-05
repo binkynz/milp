@@ -61,6 +61,10 @@ impl<'w> Primal<'w> {
         u32::try_from(self.working.rows().len()).unwrap_or(u32::MAX)
     }
 
+    pub(crate) fn nonzeros(&self) -> u64 {
+        self.working.live_nonzeros()
+    }
+
     pub(crate) fn columns(&self) -> u32 {
         u32::try_from(self.working.boxes().len()).unwrap_or(u32::MAX)
     }

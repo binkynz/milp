@@ -24,13 +24,29 @@ pub(crate) mod coefficient {
     use crate::presolve::working::probe as working_probe;
     use crate::presolve::working::row::span;
     use crate::presolve::working::strengthen;
-    use crate::presolve::{clique, record, transaction, view};
+    use crate::presolve::{budget, clique, record, transaction, view};
 
     // Exact unit-span (`upper - lower == 1`) integer coefficient tightening on strictly one-sided
-    // (`AtMost` or `AtLeast`) live `Guard::Open` rows with finite relevant activity. Candidates
-    // inside each row are processed in descending `|a_j|` order so large coefficients tighten first,
-    // combining global activity slack, clique-partitioned bounds, and probing implications.
+    // (`AtMost` or `AtLeast`) live `Guard::Open` rows with finite relevant activity. Candidate rows
+    // are prioritized by highest tightenable potential and positive slack, and candidates inside
+    // each row are processed in descending `|a_j|` order, combining global activity slack,
+    // clique-partitioned bounds, and probing implications.
     pub(crate) struct Coefficient;
+
+    struct CoeffRowCandidate {
+        slot: u32,
+        sense: record::Side,
+        row_span: span::Span,
+        fixed_sum: i128,
+        terms: Vec<(u32, i64)>,
+        lower: Option<i128>,
+        upper: Option<i128>,
+        candidates: Vec<(u128, u32, usize)>,
+        max_global_delta: u128,
+        positive_slack: u8,
+        max_abs_a: u128,
+        row_len: usize,
+    }
 
     impl Coefficient {
         pub(crate) fn run(
@@ -41,20 +57,49 @@ pub(crate) mod coefficient {
         ) -> (Vec<transaction::Transaction>, u64) {
             const MAX_CLIQUE_ROW_TERMS: usize = 128;
             const MAX_CLIQUE_CHECKS_PER_ROW: usize = 16;
-            const MAX_COEFF_CLIQUE_WORK: u64 = 80_000;
-            const MAX_MULTI_CLIQUE_TIGHTENS: u32 = 16;
             const MAX_PROBE_CHECKS_PER_ROW: usize = 4;
-            const MAX_COEFF_PROBE_ENTRIES: u64 = 30_000;
 
+            let nonzeros = view.nonzeros();
+            let mut scan_ctrl =
+                budget::YieldController::new(budget::PassKind::CoefficientStrengthen, nonzeros);
+            let mut clique_ctrl =
+                budget::YieldController::new(budget::PassKind::CoefficientStrengthen, nonzeros);
+            let mut probe_ctrl = budget::YieldController::with_spec(
+                budget::PassKind::CoefficientStrengthen,
+                nonzeros,
+                budget::EffortSpec {
+                    min_floor: 4_096,
+                    nnz_multiplier: 1,
+                    hard_multiplier: 2,
+                    min_samples: 8,
+                    min_yield_milli: 3,
+                },
+            );
             let mut transactions = Vec::new();
             let mut scanned = 0_u64;
-            let mut pass_clique_work = 0_u64;
-            let mut pass_multi_clique_tightens = 0_u32;
-            let mut pass_probe_entries = 0_u64;
             let col_view = view.column_view();
             let probe_matrix = view.probe_matrix();
 
-            for &slot in rows {
+            let mut ordered_slots: Vec<(usize, u32)> = rows
+                .iter()
+                .filter_map(|&slot| {
+                    let listed = view.row(slot)?;
+                    if listed.guard() != guard::Guard::Open {
+                        return None;
+                    }
+                    match (listed.lower(), listed.upper()) {
+                        (None, Some(_)) | (Some(_), None) => Some((listed.terms().len(), slot)),
+                        _ => None,
+                    }
+                })
+                .collect();
+            ordered_slots.sort_unstable();
+
+            let mut row_queue: Vec<CoeffRowCandidate> = Vec::new();
+            for &(_, slot) in &ordered_slots {
+                if !scan_ctrl.status().allows_more() {
+                    break;
+                }
                 let Some(listed) = view.row(slot) else {
                     continue;
                 };
@@ -68,6 +113,7 @@ pub(crate) mod coefficient {
                 };
                 let read = listed.entries();
                 scanned = scanned.saturating_add(read);
+                scan_ctrl.record_item(read.max(1));
                 let Some(row_span) = span::Span::over(listed.terms(), view.boxes(), view.opens())
                 else {
                     continue;
@@ -79,7 +125,7 @@ pub(crate) mod coefficient {
                 if relevant_open != 0 {
                     continue;
                 }
-                scanned = scanned.saturating_add(read);
+                scan_ctrl.record_yield(budget::ReductionYield::Coefficient, 1);
                 let Some(fixed_sum) =
                     strengthen::RowMath::fixed_sum(listed.terms(), view.boxes(), view.opens())
                 else {
@@ -118,10 +164,70 @@ pub(crate) mod coefficient {
                 }
                 candidates.sort_unstable_by_key(|&(abs_a, col_slot, _)| (Reverse(abs_a), col_slot));
 
+                let mut max_global_delta = 0_u128;
+                let mut max_abs_a = 0_u128;
+                for &(abs_a, col_slot, pos) in &candidates {
+                    max_abs_a = max_abs_a.max(abs_a);
+                    if let Some(&(_, a)) = listed.terms().get(pos) {
+                        let _ = col_slot;
+                        let delta_opt = match sense {
+                            record::Side::Upper => listed.upper().and_then(|u| {
+                                strengthen::RowMath::max_delta_at_most(row_span.most(), u, a)
+                            }),
+                            record::Side::Lower => listed.lower().and_then(|l| {
+                                strengthen::RowMath::max_delta_at_least(row_span.least(), l, a)
+                            }),
+                        };
+                        if let Some(d) = delta_opt
+                            && let Ok(du) = u128::try_from(d)
+                        {
+                            max_global_delta = max_global_delta.max(du);
+                        }
+                    }
+                }
+                let positive_slack = match sense {
+                    record::Side::Upper => {
+                        u8::from(listed.upper().is_some_and(|u| row_span.most() > u))
+                    }
+                    record::Side::Lower => {
+                        u8::from(listed.lower().is_some_and(|l| row_span.least() < l))
+                    }
+                };
+                row_queue.push(CoeffRowCandidate {
+                    slot,
+                    sense,
+                    row_span,
+                    fixed_sum,
+                    terms: listed.terms().to_vec(),
+                    lower: listed.lower(),
+                    upper: listed.upper(),
+                    candidates,
+                    max_global_delta,
+                    positive_slack,
+                    max_abs_a,
+                    row_len: listed.terms().len(),
+                });
+            }
+            row_queue.sort_unstable_by_key(|item| {
+                (
+                    Reverse(item.max_global_delta),
+                    Reverse(item.positive_slack),
+                    Reverse(item.max_abs_a),
+                    item.row_len,
+                    item.slot,
+                )
+            });
+
+            for item in row_queue {
+                let slot = item.slot;
+                let sense = item.sense;
+                let row_span = item.row_span;
+                let fixed_sum = item.fixed_sum;
+                let candidates = item.candidates;
                 let id = row::Id::new(slot);
-                let mut cur_terms = listed.terms().to_vec();
-                let mut cur_lower = listed.lower();
-                let mut cur_upper = listed.upper();
+                let mut cur_terms = item.terms;
+                let mut cur_lower = item.lower;
+                let mut cur_upper = item.upper;
                 let mut most = row_span.most();
                 let mut least = row_span.least();
                 let mut changes = Vec::new();
@@ -129,14 +235,14 @@ pub(crate) mod coefficient {
                 let mut clique_checks = 0_usize;
                 let row_clique_eligible = !cliques.cliques().is_empty()
                     && cur_terms.len() <= MAX_CLIQUE_ROW_TERMS
-                    && pass_clique_work < MAX_COEFF_CLIQUE_WORK
+                    && clique_ctrl.status().allows_more()
                     && cur_terms.iter().any(|&(c, _)| cliques.has_column(c));
                 let mut base_clique_bounds: Option<clique::CliqueBounds> = if row_clique_eligible
                     && cliques.truncation() == clique::Truncation::Complete
                 {
                     let work = u64::try_from(cur_terms.len()).unwrap_or(0);
                     scanned = scanned.saturating_add(work);
-                    pass_clique_work = pass_clique_work.saturating_add(work);
+                    clique_ctrl.charge_work(work);
                     Some(cliques.row_clique_bounds(&cur_terms, col_view, None))
                 } else {
                     None
@@ -211,7 +317,7 @@ pub(crate) mod coefficient {
                     };
 
                     // 2. Clique-aware tightening (single witness row or multi-clique partition).
-                    if row_clique_eligible && pass_clique_work < MAX_COEFF_CLIQUE_WORK {
+                    if row_clique_eligible && clique_ctrl.status().allows_more() {
                         let col_in_clique = cliques.has_column(col_slot);
                         if !col_in_clique
                             && base_clique_bounds.is_none()
@@ -219,7 +325,7 @@ pub(crate) mod coefficient {
                         {
                             let work = u64::try_from(cur_terms.len()).unwrap_or(0);
                             scanned = scanned.saturating_add(work);
-                            pass_clique_work = pass_clique_work.saturating_add(work);
+                            clique_ctrl.charge_work(work);
                             base_clique_bounds =
                                 Some(cliques.row_clique_bounds(&cur_terms, col_view, None));
                         }
@@ -228,7 +334,7 @@ pub(crate) mod coefficient {
                                 clique_checks = clique_checks.saturating_add(1);
                                 let work = u64::try_from(cur_terms.len()).unwrap_or(0);
                                 scanned = scanned.saturating_add(work);
-                                pass_clique_work = pass_clique_work.saturating_add(work);
+                                clique_ctrl.record_item(work.max(1));
                                 Some(cliques.row_clique_bounds(
                                     &cur_terms,
                                     col_view,
@@ -277,9 +383,7 @@ pub(crate) mod coefficient {
                                     clique::CliqueWitness::Single(w) if w != id => Some(Some(w)),
                                     clique::CliqueWitness::Single(_)
                                     | clique::CliqueWitness::Multiple
-                                        if cliques.truncation() == clique::Truncation::Complete
-                                            && pass_multi_clique_tightens
-                                                < MAX_MULTI_CLIQUE_TIGHTENS =>
+                                        if cliques.truncation() == clique::Truncation::Complete =>
                                     {
                                         Some(None)
                                     }
@@ -340,13 +444,12 @@ pub(crate) mod coefficient {
                                         least = step.next_least;
                                         base_clique_bounds = None;
                                         if witness.is_none() {
-                                            pass_multi_clique_tightens =
-                                                pass_multi_clique_tightens.saturating_add(1);
                                             let rebuild_est = u64::from(view.rows_len());
                                             scanned = scanned.saturating_add(rebuild_est);
-                                            pass_clique_work =
-                                                pass_clique_work.saturating_add(rebuild_est);
+                                            clique_ctrl.charge_work(rebuild_est);
                                         }
+                                        clique_ctrl
+                                            .record_yield(budget::ReductionYield::Coefficient, 1);
                                         changes.push(
                                             transaction::Change::CliqueCoefficientTighten {
                                                 row: id,
@@ -363,7 +466,7 @@ pub(crate) mod coefficient {
 
                     if a.unsigned_abs() <= 1
                         || probe_checks >= MAX_PROBE_CHECKS_PER_ROW
-                        || pass_probe_entries >= MAX_COEFF_PROBE_ENTRIES
+                        || !probe_ctrl.status().allows_more()
                         || implications.is_empty()
                     {
                         continue;
@@ -381,7 +484,7 @@ pub(crate) mod coefficient {
                             collect_candidate_probes(implications, lit, col_slot, &cur_terms, view);
                         for probe_col in candidate_probes {
                             if probe_checks >= MAX_PROBE_CHECKS_PER_ROW
-                                || pass_probe_entries >= MAX_COEFF_PROBE_ENTRIES
+                                || !probe_ctrl.status().allows_more()
                             {
                                 break;
                             }
@@ -397,7 +500,7 @@ pub(crate) mod coefficient {
                                     None,
                                 );
                             scanned = scanned.saturating_add(probe_entries);
-                            pass_probe_entries = pass_probe_entries.saturating_add(probe_entries);
+                            probe_ctrl.record_item(probe_entries.max(1));
                             let working_probe::ProbedRowBound::Bounded(m_slack) = probed_bound
                             else {
                                 continue;
@@ -433,6 +536,7 @@ pub(crate) mod coefficient {
                             most = step.next_most;
                             least = step.next_least;
                             base_clique_bounds = None;
+                            probe_ctrl.record_yield(budget::ReductionYield::Coefficient, 1);
                             changes.push(transaction::Change::ProbedCoefficientTighten {
                                 row: id,
                                 column: col_id,
@@ -1325,7 +1429,7 @@ pub(crate) mod parallel_row {
     use crate::model::row;
     use crate::presolve::protected::guard;
     use crate::presolve::working::canonical;
-    use crate::presolve::{outcome, transaction, view};
+    use crate::presolve::{budget, outcome, transaction, view};
 
     // Groups live `Guard::Open` rows with at least two live terms by their primitive positive-leading
     // canonical coefficient vector (using a deterministic `BTreeMap`). Within each parallel group,
@@ -1339,9 +1443,35 @@ pub(crate) mod parallel_row {
             view: &view::Primal<'_>,
             pace: &mut job::Pace,
         ) -> (Vec<transaction::Transaction>, u64, job::Verdict) {
+            ParallelRow::run_within_spec(
+                view,
+                view.nonzeros(),
+                budget::PassKind::ColumnStage.default_spec(),
+                pace,
+            )
+        }
+
+        pub(crate) fn run_within_spec(
+            view: &view::Primal<'_>,
+            nonzeros: u64,
+            spec: budget::EffortSpec,
+            pace: &mut job::Pace,
+        ) -> (Vec<transaction::Transaction>, u64, job::Verdict) {
+            let mut ctrl =
+                budget::YieldController::with_spec(budget::PassKind::ColumnStage, nonzeros, spec);
+            let mut ordered_slots: Vec<(usize, u32)> = (0..view.rows_len())
+                .filter_map(|slot| {
+                    let listed = view.row(slot)?;
+                    (listed.guard() == guard::Guard::Open).then_some((listed.terms().len(), slot))
+                })
+                .collect();
+            ordered_slots.sort_unstable();
             let mut groups: BTreeMap<Vec<(u32, i128)>, Vec<Grouped>> = BTreeMap::new();
             let mut scanned = 0_u64;
-            for slot in 0..view.rows_len() {
+            for (_, slot) in ordered_slots {
+                if !ctrl.status().allows_more() {
+                    break;
+                }
                 let Some(listed) = view.row(slot) else {
                     continue;
                 };
@@ -1350,6 +1480,7 @@ pub(crate) mod parallel_row {
                 }
                 let entries = listed.entries();
                 scanned = scanned.saturating_add(entries);
+                ctrl.record_item(entries.max(1));
                 let status = pace.step(tally::Tally::read(entries), entries.max(1));
                 if status != job::Verdict::Go {
                     return (Vec::new(), scanned, status);
@@ -1367,7 +1498,11 @@ pub(crate) mod parallel_row {
                 let Some((lo, hi)) = canon.bounds() else {
                     continue;
                 };
-                groups.entry(canon.key).or_default().push(Grouped {
+                let entry = groups.entry(canon.key).or_default();
+                if !entry.is_empty() {
+                    ctrl.record_yield(budget::ReductionYield::RowElim, 1);
+                }
+                entry.push(Grouped {
                     row: row::Id::new(slot),
                     scale: canon.scale,
                     lo,
@@ -1531,7 +1666,7 @@ pub(crate) mod probe {
     use crate::presolve::protected::guard;
     use crate::presolve::working::probe;
     use crate::presolve::working::row::{liveness, open};
-    use crate::presolve::{self, clique, outcome, record, transaction, view, working};
+    use crate::presolve::{self, budget, clique, outcome, record, transaction, view, working};
 
     // Exact, deterministic binary probing pass over unfixed `[0, 1]` integer columns appearing in at
     // least two live non-`Aside` rows. Speculatively propagates `b = 0` and `b = 1` over a sparse
@@ -1565,49 +1700,13 @@ pub(crate) mod probe {
         Present,
     }
 
-    struct ProbeBudget {
-        limit: u64,
-        base_budget: u64,
-        hard_budget: u64,
-        probe_entries: u64,
-        int_base_budget: u64,
-        int_budget: u64,
-        int_probe_entries: u64,
-    }
-
-    struct ProbeYieldGate {
-        probed_count: u64,
-        yield_score: u64,
-        yield_tenths: u64,
-        min_probes: u64,
-    }
-
-    impl ProbeYieldGate {
-        fn new(min_probes: u64) -> ProbeYieldGate {
-            ProbeYieldGate {
-                probed_count: 0,
-                yield_score: 0,
-                yield_tenths: 10,
-                min_probes,
-            }
-        }
-
-        fn record(&mut self, step_score: u64) {
-            self.probed_count = self.probed_count.saturating_add(1);
-            self.yield_score = self.yield_score.saturating_add(step_score);
-            self.yield_tenths = (self.yield_score / self.probed_count).clamp(1, 100);
-        }
-
-        fn should_stop(&self, spent: u64, base_budget: u64) -> bool {
-            self.probed_count >= self.min_probes
-                && u128::from(spent).saturating_mul(10)
-                    >= u128::from(base_budget).saturating_mul(u128::from(self.yield_tenths))
-        }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum UnitEligibility {
+        Ineligible,
+        Eligible,
     }
 
     impl Probe {
-        const MAX_LEARNED_COLS: usize = 256;
-
         #[cfg(test)]
         pub(crate) fn run(
             working: &mut working::Working,
@@ -1626,12 +1725,34 @@ pub(crate) mod probe {
             )
         }
 
+        #[cfg(test)]
         pub(crate) fn run_with_policy(
             working: &mut working::Working,
             nonzeros: u64,
             limit: u64,
             (cliques, implications): (&clique::CliqueTable, &mut clique::ImplicationGraph),
             int_policy: probe::IntProbePolicy,
+            pace: &mut job::Pace,
+        ) -> Result<ProbeResult, outcome::Contradiction> {
+            let mut ctrl = budget::YieldController::new(budget::PassKind::Probe, nonzeros);
+            Probe::run_with_controller(
+                working,
+                nonzeros,
+                limit,
+                (cliques, implications),
+                int_policy,
+                &mut ctrl,
+                pace,
+            )
+        }
+
+        pub(crate) fn run_with_controller(
+            working: &mut working::Working,
+            _nonzeros: u64,
+            limit: u64,
+            (cliques, implications): (&clique::CliqueTable, &mut clique::ImplicationGraph),
+            int_policy: probe::IntProbePolicy,
+            unit_ctrl: &mut budget::YieldController,
             pace: &mut job::Pace,
         ) -> Result<ProbeResult, outcome::Contradiction> {
             let Some((unit_candidates, int_candidates)) =
@@ -1647,18 +1768,17 @@ pub(crate) mod probe {
                 });
             }
 
-            let base_budget = probe::ProbeMath::entry_budget(nonzeros);
-            let hard_budget = base_budget.saturating_mul(10);
-            let int_base_budget = (nonzeros / 8).clamp(2_048, 32_768);
-            let mut budget = ProbeBudget {
-                limit,
-                base_budget,
-                hard_budget,
-                probe_entries: 0,
-                int_base_budget,
-                int_budget: int_base_budget.saturating_mul(10),
-                int_probe_entries: 0,
-            };
+            let mut int_ctrl = budget::YieldController::with_spec(
+                budget::PassKind::Probe,
+                working.live_nonzeros(),
+                budget::EffortSpec {
+                    min_floor: 2_048,
+                    nnz_multiplier: 1,
+                    hard_multiplier: 4,
+                    min_samples: 8,
+                    min_yield_milli: 2,
+                },
+            );
             let mut narrowed = Vec::new();
             let mut learned_cols = Vec::new();
 
@@ -1666,7 +1786,8 @@ pub(crate) mod probe {
                 working,
                 &unit_candidates,
                 (cliques, implications),
-                &mut budget,
+                limit,
+                unit_ctrl,
                 (&mut narrowed, &mut learned_cols),
                 pace,
             )? {
@@ -1680,7 +1801,8 @@ pub(crate) mod probe {
                         working,
                         &int_candidates,
                         (cliques, implications),
-                        &mut budget,
+                        limit,
+                        &mut int_ctrl,
                         &mut narrowed,
                         pace,
                     )? {
@@ -1710,7 +1832,6 @@ pub(crate) mod probe {
             narrowed.dedup();
             learned_cols.sort_unstable();
             learned_cols.dedup();
-            learned_cols.truncate(Probe::MAX_LEARNED_COLS);
 
             Ok(ProbeResult::Done {
                 narrowed,
@@ -1723,17 +1844,13 @@ pub(crate) mod probe {
             working: &mut working::Working,
             candidates: &[Candidate],
             (cliques, implications): (&clique::CliqueTable, &mut clique::ImplicationGraph),
-            budget: &mut ProbeBudget,
+            limit: u64,
+            ctrl: &mut budget::YieldController,
             (narrowed, learned_cols): (&mut Vec<u32>, &mut Vec<u32>),
             pace: &mut job::Pace,
         ) -> Result<bool, outcome::Contradiction> {
-            let mut gate = ProbeYieldGate::new(32);
-
             for candidate in candidates {
-                if working.entries() >= budget.limit
-                    || budget.probe_entries >= budget.hard_budget
-                    || gate.should_stop(budget.probe_entries, budget.base_budget)
-                {
+                if working.entries() >= limit || !ctrl.status().allows_more() {
                     break;
                 }
                 let Ok(col_idx) = usize::try_from(candidate.column) else {
@@ -1762,7 +1879,6 @@ pub(crate) mod probe {
                 );
                 let e0 = branch_lo.entries();
                 working.charge(e0);
-                budget.probe_entries = budget.probe_entries.saturating_add(e0);
                 if pace.step(tally::Tally::read(e0), e0.max(1)) != job::Verdict::Go {
                     return Ok(false);
                 }
@@ -1778,12 +1894,11 @@ pub(crate) mod probe {
                 );
                 let e1 = branch_hi.entries();
                 working.charge(e1);
-                budget.probe_entries = budget.probe_entries.saturating_add(e1);
+                ctrl.record_item(e0.saturating_add(e1).max(1));
                 if pace.step(tally::Tally::read(e1), e1.max(1)) != job::Verdict::Go {
                     return Ok(false);
                 }
 
-                let mut step_points = 0_u64;
                 let col_id = column::Id::new(candidate.column);
                 match (branch_lo, branch_hi) {
                     (
@@ -1799,21 +1914,24 @@ pub(crate) mod probe {
                             0,
                         );
                         let applied = working.apply(&tx)?;
-                        step_points = step_points.saturating_add(20);
+                        ctrl.record_yield(
+                            budget::ReductionYield::Fix,
+                            u64::try_from(applied.len()).unwrap_or(1),
+                        );
                         narrowed.extend(applied);
                         match Probe::close_infeasible(working, candidate.column, pace)? {
                             job::Verdict::Go => {}
                             job::Verdict::Stop(_) => return Ok(false),
                         }
-                        gate.record(step_points);
                         break;
                     }
                     (
                         probe::BranchOutcome::Infeasible { .. },
                         probe::BranchOutcome::Open { overlay: map1, .. },
                     ) => {
-                        let (pts, extra) = Probe::apply_single_branch(working, &map1, col_id)?;
-                        step_points = step_points.saturating_add(pts);
+                        let (bounds_added, extra) =
+                            Probe::apply_single_branch(working, &map1, col_id)?;
+                        ctrl.record_yield(budget::ReductionYield::Bound, bounds_added);
                         narrowed.extend(extra);
                         let tx = transaction::Transaction::new(
                             Vec::new(),
@@ -1824,8 +1942,9 @@ pub(crate) mod probe {
                             0,
                         );
                         let applied = working.apply(&tx)?;
-                        step_points = step_points.saturating_add(
-                            u64::try_from(applied.len()).unwrap_or(1).saturating_mul(20),
+                        ctrl.record_yield(
+                            budget::ReductionYield::Fix,
+                            u64::try_from(applied.len()).unwrap_or(1),
                         );
                         narrowed.extend(applied);
                     }
@@ -1833,8 +1952,9 @@ pub(crate) mod probe {
                         probe::BranchOutcome::Open { overlay: map0, .. },
                         probe::BranchOutcome::Infeasible { .. },
                     ) => {
-                        let (pts, extra) = Probe::apply_single_branch(working, &map0, col_id)?;
-                        step_points = step_points.saturating_add(pts);
+                        let (bounds_added, extra) =
+                            Probe::apply_single_branch(working, &map0, col_id)?;
+                        ctrl.record_yield(budget::ReductionYield::Bound, bounds_added);
                         narrowed.extend(extra);
                         let tx = transaction::Transaction::new(
                             Vec::new(),
@@ -1845,8 +1965,9 @@ pub(crate) mod probe {
                             0,
                         );
                         let applied = working.apply(&tx)?;
-                        step_points = step_points.saturating_add(
-                            u64::try_from(applied.len()).unwrap_or(1).saturating_mul(20),
+                        ctrl.record_yield(
+                            budget::ReductionYield::Fix,
+                            u64::try_from(applied.len()).unwrap_or(1),
                         );
                         narrowed.extend(applied);
                     }
@@ -1881,16 +2002,18 @@ pub(crate) mod probe {
                         if !tighten_changes.is_empty() {
                             let tx = transaction::Transaction::new(Vec::new(), tighten_changes, 0);
                             let applied = working.apply(&tx)?;
-                            step_points = step_points.saturating_add(
-                                u64::try_from(applied.len()).unwrap_or(0).saturating_mul(10),
+                            ctrl.record_yield(
+                                budget::ReductionYield::Bound,
+                                u64::try_from(applied.len()).unwrap_or(0),
                             );
                             narrowed.extend(applied);
                         }
                         if !equivs.is_empty() {
                             let tx = transaction::Transaction::new(Vec::new(), equivs, 0);
                             let applied = working.apply(&tx)?;
-                            step_points = step_points.saturating_add(
-                                u64::try_from(applied.len()).unwrap_or(0).saturating_mul(20),
+                            ctrl.record_yield(
+                                budget::ReductionYield::Fix,
+                                u64::try_from(applied.len()).unwrap_or(0),
                             );
                             narrowed.extend(applied);
                         }
@@ -1902,12 +2025,11 @@ pub(crate) mod probe {
                                 (hi, &map1),
                                 implications,
                             );
-                            step_points = step_points.saturating_add(learned);
+                            ctrl.record_yield(budget::ReductionYield::EdgeOrClique, learned);
                             learned_cols.extend(cols);
                         }
                     }
                 }
-                gate.record(step_points);
             }
 
             Ok(true)
@@ -1917,21 +2039,17 @@ pub(crate) mod probe {
             working: &mut working::Working,
             candidates: &[IntCandidate],
             (cliques, implications): (&clique::CliqueTable, &clique::ImplicationGraph),
-            budget: &mut ProbeBudget,
+            limit: u64,
+            ctrl: &mut budget::YieldController,
             narrowed: &mut Vec<u32>,
             pace: &mut job::Pace,
         ) -> Result<CandidateFlow, outcome::Contradiction> {
             let branch_cliques = (!cliques.cliques().is_empty()).then_some(cliques);
             let branch_impls = (!implications.is_empty()).then_some(implications);
-            let mut gate = ProbeYieldGate::new(32);
             let mut yielded = probe::IntProbeYield::None;
 
             for candidate in candidates {
-                if working.entries() >= budget.limit
-                    || budget.probe_entries >= budget.hard_budget
-                    || budget.int_probe_entries >= budget.int_budget
-                    || gate.should_stop(budget.int_probe_entries, budget.int_base_budget)
-                {
+                if working.entries() >= limit || !ctrl.status().allows_more() {
                     break;
                 }
                 let Ok(col_idx) = usize::try_from(candidate.column) else {
@@ -1955,7 +2073,7 @@ pub(crate) mod probe {
                 }
                 let (lo, hi) = (bounds.lower(), bounds.upper());
                 let col_id = column::Id::new(candidate.column);
-                let mut step_points = 0_u64;
+                let mut cand_spent = 0_u64;
 
                 if span <= probe::MAX_INT_PROBE_SPAN {
                     let mut open_branches: Vec<(i64, BTreeMap<u32, probe::BranchBound>)> =
@@ -1973,8 +2091,7 @@ pub(crate) mod probe {
                         );
                         let spent = outcome.entries();
                         working.charge(spent);
-                        budget.probe_entries = budget.probe_entries.saturating_add(spent);
-                        budget.int_probe_entries = budget.int_probe_entries.saturating_add(spent);
+                        cand_spent = cand_spent.saturating_add(spent);
                         if pace.step(tally::Tally::read(spent), spent.max(1)) != job::Verdict::Go {
                             return Ok(CandidateFlow::Stopped);
                         }
@@ -1985,6 +2102,7 @@ pub(crate) mod probe {
                             }
                         }
                     }
+                    ctrl.record_item(cand_spent.max(1));
 
                     if open_branches.is_empty() {
                         let mut shaves = Vec::new();
@@ -2004,6 +2122,7 @@ pub(crate) mod probe {
                         let applied = working.apply(&tx)?;
                         if !applied.is_empty() {
                             yielded = probe::IntProbeYield::Tightened;
+                            ctrl.record_yield(budget::ReductionYield::Fix, 1);
                         }
                         narrowed.extend(applied);
                         match Probe::close_infeasible(working, candidate.column, pace)? {
@@ -2015,8 +2134,9 @@ pub(crate) mod probe {
                     if open_branches.len() == 1
                         && let Some((v_star, map_v)) = open_branches.pop()
                     {
-                        let (pts, extra) = Probe::apply_single_branch(working, &map_v, col_id)?;
-                        step_points = step_points.saturating_add(pts);
+                        let (bounds_added, extra) =
+                            Probe::apply_single_branch(working, &map_v, col_id)?;
+                        ctrl.record_yield(budget::ReductionYield::Bound, bounds_added);
                         if !extra.is_empty() {
                             yielded = probe::IntProbeYield::Tightened;
                         }
@@ -2031,11 +2151,13 @@ pub(crate) mod probe {
                         );
                         let applied = working.apply(&tx)?;
                         if !applied.is_empty() {
-                            step_points = step_points.saturating_add(20);
+                            ctrl.record_yield(
+                                budget::ReductionYield::Fix,
+                                u64::try_from(applied.len()).unwrap_or(1),
+                            );
                             yielded = probe::IntProbeYield::Tightened;
                         }
                         narrowed.extend(applied);
-                        gate.record(step_points);
                         continue;
                     }
 
@@ -2074,8 +2196,9 @@ pub(crate) mod probe {
                         let tx = transaction::Transaction::new(Vec::new(), shave_changes, 0);
                         let applied = working.apply(&tx)?;
                         if !applied.is_empty() {
-                            step_points = step_points.saturating_add(
-                                u64::try_from(applied.len()).unwrap_or(0).saturating_mul(10),
+                            ctrl.record_yield(
+                                budget::ReductionYield::Bound,
+                                u64::try_from(applied.len()).unwrap_or(0),
                             );
                             yielded = probe::IntProbeYield::Tightened;
                         }
@@ -2088,14 +2211,14 @@ pub(crate) mod probe {
                         let tx = transaction::Transaction::new(Vec::new(), tighten_changes, 0);
                         let applied = working.apply(&tx)?;
                         if !applied.is_empty() {
-                            step_points = step_points.saturating_add(
-                                u64::try_from(applied.len()).unwrap_or(0).saturating_mul(10),
+                            ctrl.record_yield(
+                                budget::ReductionYield::Bound,
+                                u64::try_from(applied.len()).unwrap_or(0),
                             );
                             yielded = probe::IntProbeYield::Tightened;
                         }
                         narrowed.extend(applied);
                     }
-                    gate.record(step_points);
                     continue;
                 }
 
@@ -2104,9 +2227,8 @@ pub(crate) mod probe {
                 let mut cur_hi = hi;
                 for _ in 0..probe::MAX_SHAVES_PER_BOUND {
                     if cur_lo >= cur_hi
-                        || working.entries() >= budget.limit
-                        || budget.probe_entries >= budget.hard_budget
-                        || budget.int_probe_entries >= budget.int_budget
+                        || working.entries() >= limit
+                        || !ctrl.status().allows_more()
                     {
                         break;
                     }
@@ -2121,8 +2243,7 @@ pub(crate) mod probe {
                     );
                     let spent = outcome.entries();
                     working.charge(spent);
-                    budget.probe_entries = budget.probe_entries.saturating_add(spent);
-                    budget.int_probe_entries = budget.int_probe_entries.saturating_add(spent);
+                    cand_spent = cand_spent.saturating_add(spent);
                     if pace.step(tally::Tally::read(spent), spent.max(1)) != job::Verdict::Go {
                         return Ok(CandidateFlow::Stopped);
                     }
@@ -2140,7 +2261,10 @@ pub(crate) mod probe {
                         );
                         let applied = working.apply(&tx)?;
                         if !applied.is_empty() {
-                            step_points = step_points.saturating_add(10);
+                            ctrl.record_yield(
+                                budget::ReductionYield::Bound,
+                                u64::try_from(applied.len()).unwrap_or(0),
+                            );
                             yielded = probe::IntProbeYield::Tightened;
                         }
                         narrowed.extend(applied);
@@ -2150,9 +2274,8 @@ pub(crate) mod probe {
                 }
                 for _ in 0..probe::MAX_SHAVES_PER_BOUND {
                     if cur_hi <= cur_lo
-                        || working.entries() >= budget.limit
-                        || budget.probe_entries >= budget.hard_budget
-                        || budget.int_probe_entries >= budget.int_budget
+                        || working.entries() >= limit
+                        || !ctrl.status().allows_more()
                     {
                         break;
                     }
@@ -2167,8 +2290,7 @@ pub(crate) mod probe {
                     );
                     let spent = outcome.entries();
                     working.charge(spent);
-                    budget.probe_entries = budget.probe_entries.saturating_add(spent);
-                    budget.int_probe_entries = budget.int_probe_entries.saturating_add(spent);
+                    cand_spent = cand_spent.saturating_add(spent);
                     if pace.step(tally::Tally::read(spent), spent.max(1)) != job::Verdict::Go {
                         return Ok(CandidateFlow::Stopped);
                     }
@@ -2186,7 +2308,10 @@ pub(crate) mod probe {
                         );
                         let applied = working.apply(&tx)?;
                         if !applied.is_empty() {
-                            step_points = step_points.saturating_add(10);
+                            ctrl.record_yield(
+                                budget::ReductionYield::Bound,
+                                u64::try_from(applied.len()).unwrap_or(0),
+                            );
                             yielded = probe::IntProbeYield::Tightened;
                         }
                         narrowed.extend(applied);
@@ -2194,7 +2319,7 @@ pub(crate) mod probe {
                         break;
                     }
                 }
-                gate.record(step_points);
+                ctrl.record_item(cand_spent.max(1));
             }
 
             Ok(CandidateFlow::Completed(yielded))
@@ -2275,7 +2400,8 @@ pub(crate) mod probe {
                 }
             }
 
-            let mut eligible_unit = vec![false; num_columns];
+            let mut eligible_unit = vec![UnitEligibility::Ineligible; num_columns];
+            let mut lock_scores = vec![0_usize; num_columns];
             let mut int_candidates = Vec::new();
             for col_idx in 0..num_columns {
                 if working.entries() >= limit {
@@ -2303,13 +2429,15 @@ pub(crate) mod probe {
                 if !is_unit && int_span.is_none() {
                     continue;
                 }
-                let (scan, non_aside_scan, col_degree) = {
+                let (scan, non_aside_scan, col_degree, lock_score) = {
                     let Some(incident) = working.by_column().get(col_idx) else {
                         continue;
                     };
                     let scan = u64::try_from(incident.len()).unwrap_or(u64::MAX);
                     let mut non_aside_scan = 0_u64;
                     let mut col_degree = 0_usize;
+                    let mut up_locks = 0_usize;
+                    let mut down_locks = 0_usize;
                     let mut prev: Option<u32> = None;
                     for &(row_slot, coeff) in incident {
                         let Ok(row_idx) = usize::try_from(row_slot) else {
@@ -2328,9 +2456,22 @@ pub(crate) mod probe {
                         prev = Some(row_slot);
                         if listed.liveness() == liveness::Liveness::Live {
                             col_degree = col_degree.saturating_add(1);
+                            let rising = listed.upper().is_some();
+                            let falling = listed.lower().is_some();
+                            if coeff > 0 {
+                                up_locks = up_locks.saturating_add(usize::from(rising));
+                                down_locks = down_locks.saturating_add(usize::from(falling));
+                            } else {
+                                up_locks = up_locks.saturating_add(usize::from(falling));
+                                down_locks = down_locks.saturating_add(usize::from(rising));
+                            }
                         }
                     }
-                    (scan, non_aside_scan, col_degree)
+                    let lock_score = up_locks
+                        .min(down_locks)
+                        .saturating_mul(2)
+                        .saturating_add(up_locks.saturating_add(down_locks));
+                    (scan, non_aside_scan, col_degree, lock_score)
                 };
                 working.charge(non_aside_scan);
                 if pace.step(tally::Tally::read(scan), scan.max(1)) != job::Verdict::Go {
@@ -2339,10 +2480,13 @@ pub(crate) mod probe {
                 if let Some(slot) = degree.get_mut(col_idx) {
                     *slot = col_degree;
                 }
+                if let Some(slot) = lock_scores.get_mut(col_idx) {
+                    *slot = lock_score;
+                }
                 if (2..=probe::MAX_CANDIDATE_DEGREE).contains(&col_degree) {
                     if is_unit {
                         if let Some(flag) = eligible_unit.get_mut(col_idx) {
-                            *flag = true;
+                            *flag = UnitEligibility::Eligible;
                         }
                     } else if let Some(span_width) = int_span
                         && let Ok(col_u32) = u32::try_from(col_idx)
@@ -2350,7 +2494,10 @@ pub(crate) mod probe {
                         let two = two_term_degree.get(col_idx).copied().unwrap_or(0);
                         int_candidates.push(IntCandidate {
                             span_width,
-                            score: two.saturating_mul(4).saturating_add(col_degree),
+                            score: two
+                                .saturating_mul(4)
+                                .saturating_add(lock_score)
+                                .saturating_add(col_degree),
                             column: col_u32,
                         });
                     }
@@ -2359,7 +2506,7 @@ pub(crate) mod probe {
 
             let mut unit_candidates = Vec::new();
             for col_idx in 0..num_columns {
-                if eligible_unit.get(col_idx) != Some(&true)
+                if eligible_unit.get(col_idx) != Some(&UnitEligibility::Eligible)
                     || two_var_eq_binary.get(col_idx) == Some(&BinaryEqPresence::Present)
                 {
                     continue;
@@ -2367,6 +2514,7 @@ pub(crate) mod probe {
                 if let Ok(column) = u32::try_from(col_idx) {
                     let deg = degree.get(col_idx).copied().unwrap_or(0);
                     let two = two_term_degree.get(col_idx).copied().unwrap_or(0);
+                    let lock = lock_scores.get(col_idx).copied().unwrap_or(0);
                     let neg = clique::Literal::new(column, clique::Polarity::Negated);
                     let pos = clique::Literal::new(column, clique::Polarity::Positive);
                     let clique_degree = neg
@@ -2375,15 +2523,14 @@ pub(crate) mod probe {
                     let score = two
                         .saturating_mul(8)
                         .saturating_add(clique_degree.saturating_mul(6))
+                        .saturating_add(lock)
                         .saturating_add(deg);
                     unit_candidates.push(Candidate { score, column });
                 }
             }
 
             unit_candidates.sort_unstable_by_key(|c| (Reverse(c.score), c.column));
-            unit_candidates.truncate(probe::MAX_CANDIDATES);
             int_candidates.sort_unstable_by_key(|c| (c.span_width, Reverse(c.score), c.column));
-            int_candidates.truncate(probe::MAX_INT_PROBE_CANDIDATES);
 
             Some((unit_candidates, int_candidates))
         }
@@ -2435,9 +2582,9 @@ pub(crate) mod probe {
             }
             let tx = transaction::Transaction::new(Vec::new(), changes, 0);
             let applied = working.apply(&tx)?;
-            let pts = u64::try_from(applied.len()).unwrap_or(0).saturating_mul(10);
+            let count = u64::try_from(applied.len()).unwrap_or(0);
 
-            Ok((pts, applied))
+            Ok((count, applied))
         }
 
         // Detect eligible binary equivalences/complements (`y = probe` or `y = 1 - probe`) from
@@ -2542,7 +2689,7 @@ pub(crate) mod probe {
                         && let Some(to_lit) = clique::Literal::new(col_slot, to_pol)
                     {
                         implications.add_implication(from_lit, to_lit, witness);
-                        points = points.saturating_add(20);
+                        points = points.saturating_add(1);
                         learned_cols.push(probe.get());
                         learned_cols.push(col_slot);
                         continue;
@@ -2559,7 +2706,7 @@ pub(crate) mod probe {
                             bb.bounds.lower(),
                             witness,
                         );
-                        points = points.saturating_add(10);
+                        points = points.saturating_add(1);
                         learned_cols.push(probe.get());
                     }
                     if !bb.open.upper && (orig_open.upper || bb.bounds.upper() < orig.upper()) {
@@ -2570,7 +2717,7 @@ pub(crate) mod probe {
                             bb.bounds.upper(),
                             witness,
                         );
-                        points = points.saturating_add(10);
+                        points = points.saturating_add(1);
                         learned_cols.push(probe.get());
                     }
                 }
@@ -2716,7 +2863,7 @@ pub(crate) mod substitute {
     use crate::presolve::working::reshape::objective;
     use crate::presolve::working::row::{liveness, open};
     use crate::presolve::working::substitute;
-    use crate::presolve::{transaction, working};
+    use crate::presolve::{budget, transaction, working};
 
     // Exact capped unit-pivot implied-free equality substitution over live `Guard::Open` equality rows
     // with `2 <= live_len <= MAX_LIVE_LEN`. Candidates in each row are ordered deterministically by
@@ -2782,16 +2929,34 @@ pub(crate) mod substitute {
             limit: u64,
             pace: &mut job::Pace,
         ) -> job::Verdict {
-            Substitute::run_with_policy(working, rows, limit, DegreePolicy::Full, pace)
+            Substitute::run_with_policy(
+                working,
+                rows,
+                limit,
+                DegreePolicy::Full,
+                (
+                    working.live_nonzeros(),
+                    budget::PassKind::DoubletonSubstitute.default_spec(),
+                ),
+                pace,
+            )
         }
 
-        pub(crate) fn run_unit_eq2(
+        pub(crate) fn run_unit_eq2_within_spec(
             working: &mut working::Working,
             rows: &[u32],
             limit: u64,
+            (ctrl_nonzeros, ctrl_spec): (u64, budget::EffortSpec),
             pace: &mut job::Pace,
         ) -> job::Verdict {
-            Substitute::run_with_policy(working, rows, limit, DegreePolicy::UnitEq2Only, pace)
+            Substitute::run_with_policy(
+                working,
+                rows,
+                limit,
+                DegreePolicy::UnitEq2Only,
+                (ctrl_nonzeros, ctrl_spec),
+                pace,
+            )
         }
 
         fn run_with_policy(
@@ -2799,11 +2964,53 @@ pub(crate) mod substitute {
             rows: &[u32],
             limit: u64,
             policy: DegreePolicy,
+            (ctrl_nonzeros, ctrl_spec): (u64, budget::EffortSpec),
             pace: &mut job::Pace,
         ) -> job::Verdict {
-            let mut singleton_queue: Vec<u32> = Vec::new();
+            let mut ordered_rows: Vec<(usize, usize, usize, u32)> = Vec::new();
             for &row_slot in rows {
-                if working.entries() >= limit {
+                let Ok(row_idx) = usize::try_from(row_slot) else {
+                    continue;
+                };
+                let Some(listed) = working.rows().get(row_idx) else {
+                    continue;
+                };
+                if listed.liveness() != liveness::Liveness::Live
+                    || listed.guard() != guard::Guard::Open
+                    || listed.lower().is_none()
+                    || listed.lower() != listed.upper()
+                {
+                    continue;
+                }
+                let min_deg = listed
+                    .terms()
+                    .iter()
+                    .filter(|&&(_, a)| a != 0)
+                    .filter_map(|&(col, _)| {
+                        usize::try_from(col)
+                            .ok()
+                            .and_then(|idx| working.by_column().get(idx))
+                            .map(Vec::len)
+                    })
+                    .min()
+                    .unwrap_or(usize::MAX);
+                ordered_rows.push((
+                    listed.terms().len().saturating_add(min_deg),
+                    min_deg,
+                    listed.terms().len(),
+                    row_slot,
+                ));
+            }
+            ordered_rows.sort_unstable();
+
+            let mut ctrl = budget::YieldController::with_spec(
+                budget::PassKind::DoubletonSubstitute,
+                ctrl_nonzeros,
+                ctrl_spec,
+            );
+            let mut singleton_queue: Vec<u32> = Vec::new();
+            for &(_, _, _, row_slot) in &ordered_rows {
+                if working.entries() >= limit || !ctrl.status().allows_more() {
                     break;
                 }
                 let Ok(row_idx) = usize::try_from(row_slot) else {
@@ -2832,6 +3039,7 @@ pub(crate) mod substitute {
                     (read, folded)
                 };
                 working.charge(read);
+                ctrl.record_item(read.max(1));
                 let status = pace.step(tally::Tally::read(read), read.max(1));
                 if status != job::Verdict::Go {
                     return status;
@@ -2850,6 +3058,7 @@ pub(crate) mod substitute {
                         == Some(&column::Integrality::Integer)
                 });
 
+                let entries_before_pivot = working.entries();
                 let mut chosen: Option<u32> = None;
                 if policy == DegreePolicy::UnitEq2Only
                     || live.len() <= substitute::MAX_DEG2_LIVE_LEN
@@ -2911,6 +3120,7 @@ pub(crate) mod substitute {
                     while offset < raw_candidates.len()
                         && chosen.is_none()
                         && working.entries() < limit
+                        && ctrl.status().allows_more()
                     {
                         let threshold = if has_hub {
                             raw_candidates
@@ -2931,7 +3141,7 @@ pub(crate) mod substitute {
                         for &(_, obj_hit, col_slot, a_k) in
                             raw_candidates.get(offset..batch_end).unwrap_or_default()
                         {
-                            if working.entries() >= limit {
+                            if working.entries() >= limit || !ctrl.status().allows_more() {
                                 break;
                             }
                             if substitute::SubMath::build_implied_free(
@@ -2977,6 +3187,7 @@ pub(crate) mod substitute {
                                 (scan, all_open, live_degree)
                             };
                             working.charge(scan);
+                            ctrl.charge_work(scan);
                             let status = pace.step(tally::Tally::read(scan), scan.max(1));
                             if status != job::Verdict::Go {
                                 return status;
@@ -2990,14 +3201,17 @@ pub(crate) mod substitute {
                                 });
                             }
                         }
+                        if !ctrl.status().allows_more() {
+                            break;
+                        }
                         candidates.sort_unstable_by_key(|c| (c.obj_hit, c.live_degree, c.col_slot));
                         chosen = match Substitute::select_pivot(
                             working,
                             row_slot,
-                            eff_rhs,
-                            &live,
+                            (eff_rhs, &live),
                             &candidates,
                             limit,
+                            &mut ctrl,
                             pace,
                         ) {
                             Ok(choice) => choice,
@@ -3006,6 +3220,7 @@ pub(crate) mod substitute {
                         offset = batch_end;
                     }
                 }
+                let _ = entries_before_pivot;
                 if let Some(col_slot) = chosen {
                     let row_id = row::Id::new(row_slot);
                     let col_id = column::Id::new(col_slot);
@@ -3020,6 +3235,8 @@ pub(crate) mod substitute {
                     );
                     let _ = working.apply(&tx);
                     let spent = working.entries().saturating_sub(before);
+                    ctrl.charge_work(spent);
+                    ctrl.record_yield(budget::ReductionYield::RowElim, 1);
                     let status = pace.step(tally::Tally::read(spent), spent.max(1));
                     if status != job::Verdict::Go {
                         return status;
@@ -3031,7 +3248,7 @@ pub(crate) mod substitute {
 
             if policy == DegreePolicy::Full {
                 for &row_slot in &singleton_queue {
-                    if working.entries() >= limit {
+                    if working.entries() >= limit || !ctrl.status().allows_more() {
                         break;
                     }
                     let Ok(row_idx) = usize::try_from(row_slot) else {
@@ -3060,6 +3277,7 @@ pub(crate) mod substitute {
                         (read, folded)
                     };
                     working.charge(read);
+                    ctrl.record_item(read.max(1));
                     let status = pace.step(tally::Tally::read(read), read.max(1));
                     if status != job::Verdict::Go {
                         return status;
@@ -3086,6 +3304,7 @@ pub(crate) mod substitute {
                             live_terms,
                         },
                         limit,
+                        &mut ctrl,
                         pace,
                     ) {
                         Ok(choice) => choice,
@@ -3112,6 +3331,8 @@ pub(crate) mod substitute {
                         );
                         let _ = working.apply(&tx);
                         let spent = working.entries().saturating_sub(before);
+                        ctrl.charge_work(spent);
+                        ctrl.record_yield(budget::ReductionYield::RowElim, 1);
                         let status = pace.step(tally::Tally::read(spent), spent.max(1));
                         if status != job::Verdict::Go {
                             return status;
@@ -3119,7 +3340,6 @@ pub(crate) mod substitute {
                     }
                 }
             }
-
             job::Verdict::Go
         }
 
@@ -3128,6 +3348,7 @@ pub(crate) mod substitute {
             row_slot: u32,
             eq: SingletonEquality<'_>,
             limit: u64,
+            ctrl: &mut budget::YieldController,
             pace: &mut job::Pace,
         ) -> Result<Option<(u32, SingletonMode)>, job::Verdict> {
             let Ok(row_idx) = usize::try_from(row_slot) else {
@@ -3135,7 +3356,7 @@ pub(crate) mod substitute {
             };
             let mut best_bound: Option<u32> = None;
             for &(col_slot, a_k) in eq.live {
-                if working.entries() >= limit {
+                if working.entries() >= limit || !ctrl.status().allows_more() {
                     break;
                 }
                 if a_k == 0 {
@@ -3212,6 +3433,7 @@ pub(crate) mod substitute {
                     (scan, singleton_only && saw_defining)
                 };
                 working.charge(scan);
+                ctrl.charge_work(scan);
                 let status = pace.step(tally::Tally::read(scan), scan.max(1));
                 if status != job::Verdict::Go {
                     return Err(status);
@@ -3236,6 +3458,7 @@ pub(crate) mod substitute {
                             .get(row_idx)
                             .map_or(0, |listed| listed.entries());
                         working.charge(row_entries);
+                        ctrl.charge_work(row_entries);
                         let status = pace.step(tally::Tally::read(row_entries), row_entries.max(1));
                         if status != job::Verdict::Go {
                             return Err(status);
@@ -3272,10 +3495,10 @@ pub(crate) mod substitute {
         fn select_pivot(
             working: &mut working::Working,
             row_slot: u32,
-            eff_rhs: i128,
-            live: &[(u32, i64)],
+            (eff_rhs, live): (i128, &[(u32, i64)]),
             candidates: &[PivotCandidate],
             limit: u64,
+            ctrl: &mut budget::YieldController,
             pace: &mut job::Pace,
         ) -> Result<Option<u32>, job::Verdict> {
             for &PivotCandidate {
@@ -3284,7 +3507,7 @@ pub(crate) mod substitute {
                 ..
             } in candidates
             {
-                if working.entries() >= limit {
+                if working.entries() >= limit || !ctrl.status().allows_more() {
                     return Ok(None);
                 }
                 let Some(formula) = substitute::SubMath::build_implied_free(
@@ -3308,14 +3531,17 @@ pub(crate) mod substitute {
                     .unwrap_or_default();
                 let inc_len = u64::try_from(incident.len()).unwrap_or(u64::MAX);
                 working.charge(inc_len);
+                ctrl.charge_work(inc_len);
                 let status = pace.step(tally::Tally::read(inc_len), inc_len.max(1));
                 if status != job::Verdict::Go {
                     return Err(status);
                 }
+                let write_cap = ctrl.remaining_hard_budget().max(8_192);
+                let mut est_write = 0_u64;
                 let mut net_fill = 0_i64;
                 let mut rows_ok = true;
                 for other_slot in incident {
-                    if working.entries() >= limit {
+                    if working.entries() >= limit || !ctrl.status().allows_more() {
                         return Ok(None);
                     }
                     if other_slot == row_slot {
@@ -3325,27 +3551,58 @@ pub(crate) mod substitute {
                         rows_ok = false;
                         break;
                     };
-                    let Some(other) = working.rows().get(other_idx) else {
+                    let Some((read, rewritten, row_write)) = ({
+                        let Some(other) = working.rows().get(other_idx) else {
+                            continue;
+                        };
+                        if other.liveness() != liveness::Liveness::Live {
+                            continue;
+                        }
+                        if other.guard() != guard::Guard::Open {
+                            rows_ok = false;
+                            break;
+                        }
+                        let read = other.entries();
+                        let rewritten = substitute::SubMath::substitute_into_row(
+                            other.terms(),
+                            other.lower(),
+                            other.upper(),
+                            working.boxes(),
+                            working.opens(),
+                            &formula,
+                            substitute::Limits::Enforced,
+                        );
+                        let row_write = rewritten.as_ref().map_or(0, |rw| {
+                            let mut w = read
+                                .saturating_add(u64::try_from(rw.terms.len()).unwrap_or(u64::MAX));
+                            for &(t_col, _) in other.terms() {
+                                if !rw.terms.iter().any(|&(c, _)| c == t_col)
+                                    && let Ok(t_idx) = usize::try_from(t_col)
+                                    && let Some(t_inc) = working.by_column().get(t_idx)
+                                {
+                                    w = w.saturating_add(
+                                        u64::try_from(t_inc.len()).unwrap_or(u64::MAX),
+                                    );
+                                }
+                            }
+                            for &(t_col, _) in &rw.terms {
+                                if !other.terms().iter().any(|&(c, _)| c == t_col)
+                                    && let Ok(t_idx) = usize::try_from(t_col)
+                                    && let Some(t_inc) = working.by_column().get(t_idx)
+                                {
+                                    w = w.saturating_add(
+                                        u64::try_from(t_inc.len()).unwrap_or(u64::MAX),
+                                    );
+                                }
+                            }
+                            w
+                        });
+                        Some((read, rewritten, row_write))
+                    }) else {
                         continue;
                     };
-                    if other.liveness() != liveness::Liveness::Live {
-                        continue;
-                    }
-                    if other.guard() != guard::Guard::Open {
-                        rows_ok = false;
-                        break;
-                    }
-                    let read = other.entries();
-                    let rewritten = substitute::SubMath::substitute_into_row(
-                        other.terms(),
-                        other.lower(),
-                        other.upper(),
-                        working.boxes(),
-                        working.opens(),
-                        &formula,
-                        substitute::Limits::Enforced,
-                    );
                     working.charge(read);
+                    ctrl.charge_work(read);
                     let status = pace.step(tally::Tally::read(read), read.max(1));
                     if status != job::Verdict::Go {
                         return Err(status);
@@ -3354,6 +3611,11 @@ pub(crate) mod substitute {
                         rows_ok = false;
                         break;
                     };
+                    est_write = est_write.saturating_add(row_write);
+                    if est_write > write_cap {
+                        rows_ok = false;
+                        break;
+                    }
                     let Some(next_fill) = net_fill.checked_add(rewritten.net_fill) else {
                         rows_ok = false;
                         break;
@@ -3400,6 +3662,7 @@ pub(crate) mod substitute {
                         }
                     };
                     working.charge(charge);
+                    ctrl.charge_work(charge);
                     let status = pace.step(tally::Tally::read(charge), charge.max(1));
                     if status != job::Verdict::Go {
                         return Err(status);

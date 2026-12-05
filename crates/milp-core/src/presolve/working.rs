@@ -448,15 +448,6 @@ pub(crate) mod probe {
     // Maximum number of matrix entries read inside one speculative branch in presolve.
     const MAX_BRANCH_ENTRIES: u64 = 16_384;
 
-    // Maximum number of binary candidates probed per presolve probing invocation.
-    pub(crate) const MAX_CANDIDATES: usize = 1_024;
-
-    // Maximum number of probing rounds per presolve invocation.
-    pub(crate) const MAX_PROBE_ROUNDS: u32 = 4;
-
-    // Maximum number of bounded-integer shaving rounds per presolve invocation.
-    pub(crate) const MAX_INT_PROBE_ROUNDS: u32 = 2;
-
     // Whether bounded-integer probing runs in a probing round.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum IntProbePolicy {
@@ -478,13 +469,8 @@ pub(crate) mod probe {
     // Maximum integer bound span `u - l` for multi-branch integer probing and boundary shaving.
     pub(crate) const MAX_INT_PROBE_SPAN: i128 = 4;
     pub(crate) const MAX_SHAVE_PROBE_SPAN: i128 = 64;
-    pub(crate) const MAX_INT_PROBE_CANDIDATES: usize = 128;
     pub(crate) const MAX_INT_BRANCH_ENTRIES: u64 = 4_096;
     pub(crate) const MAX_SHAVES_PER_BOUND: u32 = 2;
-
-    // Lower and upper bounds on the base probing entry budget derived from problem nonzeros.
-    const MIN_PROBE_ENTRY_BUDGET: u64 = 4_096;
-    const MAX_PROBE_ENTRY_BUDGET: u64 = 250_000;
 
     // Whether speculative branch propagation enforces heuristic presolve caps (`Enforced`) or checks
     // mathematical validity independently of entry/tightening caps (`Replay`).
@@ -642,13 +628,6 @@ pub(crate) mod probe {
                 columns.opens,
                 columns.kinds,
             )
-        }
-
-        // Deterministic base probing entry budget derived strictly from problem nonzeros.
-        pub(crate) fn entry_budget(nonzeros: u64) -> u64 {
-            nonzeros
-                .saturating_mul(8)
-                .clamp(MIN_PROBE_ENTRY_BUDGET, MAX_PROBE_ENTRY_BUDGET)
         }
 
         // Speculative branch propagation optionally accelerated by 1-step clique propagation.
@@ -6642,6 +6621,18 @@ impl Working {
 
     pub(crate) fn rows(&self) -> &[row::Row] {
         &self.matrix.rows
+    }
+
+    pub(crate) fn live_nonzeros(&self) -> u64 {
+        self.matrix
+            .rows
+            .iter()
+            .filter(|listed| {
+                listed.liveness() == liveness::Liveness::Live
+                    && listed.guard() != guard::Guard::Aside
+            })
+            .map(row::Row::entries)
+            .sum()
     }
 
     // Each column's rows with its coefficient there, in row order.

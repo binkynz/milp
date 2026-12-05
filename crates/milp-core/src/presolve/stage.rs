@@ -16,8 +16,8 @@ use crate::presolve::pass::{
 use crate::presolve::protected::guard;
 use crate::presolve::working::row::{liveness, open, span};
 use crate::presolve::{
-    self, clique, emit, outcome, postsolve, protected, record, screen, settings, transaction, view,
-    working,
+    self, budget, clique, emit, outcome, postsolve, protected, record, screen, settings,
+    transaction, view, working,
 };
 use crate::space::{acceptor, hold};
 
@@ -36,10 +36,15 @@ pub struct Stage {
     dual_fix: settings::DualFix,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StageMode {
+    Full,
+    CliqueCheckOnly,
+    ContractCheckOnly,
+}
+
 impl Stage {
-    const DUAL_FIX_ROUNDS: u32 = 8;
-    const MAX_STAGE_ACTIVITY_ROUNDS: u32 = 4;
-    const MAX_POST_DUAL_ACTIVITY_ROUNDS: u32 = 2;
+    const MAX_SAFETY_ROUNDS: u32 = 64;
 
     /// Creates a column-reduction stage with `settings` and lock-based dual fixing disabled.
     pub fn new(settings: settings::Columns) -> Stage {
@@ -99,22 +104,53 @@ impl Stage {
             hashed,
             ..outcome::Counts::default()
         };
-        match verdict {
+        let mode = match verdict {
             screen::Verdict::Nothing => return outcome::Outcome::Unchanged(counts),
             screen::Verdict::Stopped => return outcome::Outcome::Stopped(counts),
-            screen::Verdict::Maybe => {}
+            screen::Verdict::Maybe => StageMode::Full,
+            screen::Verdict::CliqueCheckOnly => StageMode::CliqueCheckOnly,
+            screen::Verdict::ContractCheckOnly => StageMode::ContractCheckOnly,
+        };
+        if mode == StageMode::CliqueCheckOnly
+            && !clique::CliquePass::any_subsumable_in_problem(problem, &protected)
+        {
+            return outcome::Outcome::Unchanged(counts);
         }
 
-        self.passes(problem, protected, (screened, scans, hashed), (room, pace))
+        self.passes_with_mode(
+            problem,
+            protected,
+            (screened, scans, hashed),
+            (room, pace),
+            mode,
+        )
     }
 
     // The passes over the problem from its protection, charged with what came before them.
+    #[cfg(test)]
     pub(crate) fn passes(
+        &self,
+        problem: &problem::MipProblem,
+        protected: protected::Protected,
+        (screened, scans, hashed): (u64, u64, u64),
+        (room, pace): (Option<u64>, &mut job::Pace),
+    ) -> outcome::Outcome {
+        self.passes_with_mode(
+            problem,
+            protected,
+            (screened, scans, hashed),
+            (room, pace),
+            StageMode::Full,
+        )
+    }
+
+    fn passes_with_mode(
         &self,
         problem: &problem::MipProblem,
         protected: protected::Protected,
         (screened, mut scans, hashed): (u64, u64, u64),
         (room, pace): (Option<u64>, &mut job::Pace),
+        mode: StageMode,
     ) -> outcome::Outcome {
         let none = outcome::Outcome::Unchanged(outcome::Counts {
             entries: screened,
@@ -139,19 +175,16 @@ impl Stage {
             }
         };
         working.charge(screened);
-        let nonzeros: u64 = working
-            .rows()
-            .iter()
-            .filter(|listed| listed.guard() != guard::Guard::Aside)
-            .map(working::row::Row::entries)
-            .sum();
+        let nonzeros = working.live_nonzeros();
         let Some(limit) = self.settings.scans(nonzeros) else {
             return none;
         };
-        if !problem.boxed() || self.dual_fix == settings::DualFix::On {
+        if mode == StageMode::Full && (!problem.boxed() || self.dual_fix == settings::DualFix::On) {
             let mut dirty_rows: Vec<u32> = (0_u32..).take(problem.rows().len()).collect();
-            for _ in 0..Stage::MAX_STAGE_ACTIVITY_ROUNDS {
-                if dirty_rows.is_empty() {
+            let mut act_ctrl =
+                budget::YieldController::new(budget::PassKind::PrimalFixpoint, nonzeros);
+            for _ in 0..Stage::MAX_SAFETY_ROUNDS {
+                if dirty_rows.is_empty() || !act_ctrl.status().allows_more() {
                     break;
                 }
                 let before = working.entries();
@@ -170,13 +203,18 @@ impl Stage {
                     });
                 }
                 let clean_rows = working.take_rewritten();
-                let before = working.entries();
+                let before_act = working.entries();
                 let found = activity::Activity::run(&view::Primal::new(&working), &dirty_rows);
                 let Ok(narrowed) = presolve::Presolve::apply(&mut working, &found) else {
                     return Stage::unchanged(&working, (screened, scans, hashed));
                 };
-                let delta = working.entries().saturating_sub(before);
-                if pace.step(tally::Tally::read(delta), delta.max(1)) != job::Verdict::Go {
+                let delta_act = working.entries().saturating_sub(before_act);
+                act_ctrl.record_item(delta.saturating_add(delta_act).max(1));
+                act_ctrl.record_yield(
+                    budget::ReductionYield::Bound,
+                    u64::try_from(clean_rows.len().saturating_add(narrowed.len())).unwrap_or(0),
+                );
+                if pace.step(tally::Tally::read(delta_act), delta_act.max(1)) != job::Verdict::Go {
                     return outcome::Outcome::Stopped(outcome::Counts {
                         entries: working.entries(),
                         scans,
@@ -196,9 +234,14 @@ impl Stage {
             }
         }
         let mut dual_rounds = 0_u32;
-        if self.dual_fix == settings::DualFix::On {
+        if mode == StageMode::Full && self.dual_fix == settings::DualFix::On {
             let dual_limit = limit.max(u64::try_from(working.boxes().len()).unwrap_or(u64::MAX));
-            for _ in 0..Stage::DUAL_FIX_ROUNDS {
+            let mut dual_ctrl =
+                budget::YieldController::new(budget::PassKind::ColumnStage, nonzeros);
+            for _ in 0..Stage::MAX_SAFETY_ROUNDS {
+                if !dual_ctrl.status().allows_more() {
+                    break;
+                }
                 if room.is_some_and(|room| scans >= room) {
                     return outcome::Outcome::Stopped(outcome::Counts {
                         entries: working.entries(),
@@ -228,6 +271,7 @@ impl Stage {
                 let read = read.saturating_add(viewed);
                 working.charge(read);
                 scans = scans.saturating_add(compared);
+                dual_ctrl.record_item(read.saturating_add(compared).max(1));
                 if left.is_some_and(|left| left < dual_limit && compared >= left)
                     || pace.did() != job::Verdict::Go
                 {
@@ -249,6 +293,10 @@ impl Stage {
                 if working.refused() > 0 || fixed.is_empty() {
                     return Stage::unchanged(&working, (screened, scans, hashed));
                 }
+                dual_ctrl.record_yield(
+                    budget::ReductionYield::Fix,
+                    u64::try_from(fixed.len()).unwrap_or(0),
+                );
                 dual_rounds = dual_rounds.saturating_add(1);
                 let (redundant, scanned, stopped) = Stage::redundant(&working, &fixed, pace);
                 working.charge(scanned);
@@ -268,8 +316,10 @@ impl Stage {
                     let _ = working.take_rewritten();
                 }
                 let mut act_dirty = working.rows_of(&fixed);
-                for _ in 0..Stage::MAX_POST_DUAL_ACTIVITY_ROUNDS {
-                    if act_dirty.is_empty() {
+                let mut post_ctrl =
+                    budget::YieldController::new(budget::PassKind::PrimalFixpoint, nonzeros);
+                for _ in 0..Stage::MAX_SAFETY_ROUNDS {
+                    if act_dirty.is_empty() || !post_ctrl.status().allows_more() {
                         break;
                     }
                     let before = working.entries();
@@ -280,6 +330,11 @@ impl Stage {
                         return Stage::unchanged(&working, (screened, scans, hashed));
                     };
                     let delta = working.entries().saturating_sub(before);
+                    post_ctrl.record_item(delta.max(1));
+                    post_ctrl.record_yield(
+                        budget::ReductionYield::Bound,
+                        u64::try_from(act_narrowed.len()).unwrap_or(0),
+                    );
                     if pace.step(tally::Tally::read(delta), delta.max(1)) != job::Verdict::Go {
                         return outcome::Outcome::Stopped(outcome::Counts {
                             entries: working.entries(),
@@ -296,22 +351,9 @@ impl Stage {
                 }
             }
 
-            let scope = working.column_scope();
-            let (live_rows, live_nonzeros) = working
-                .rows()
-                .iter()
-                .filter(|listed| {
-                    listed.liveness() == liveness::Liveness::Live
-                        && listed.guard() != guard::Guard::Aside
-                })
-                .fold((0_usize, 0_u64), |(rows, nz), listed| {
-                    (rows.saturating_add(1), nz.saturating_add(listed.entries()))
-                });
-            if scope.live() <= clique::MAX_PROBLEM_COLS
-                && live_rows <= clique::MAX_STAGE_ROWS
-                && live_nonzeros <= clique::MAX_PROBLEM_NONZEROS
-            {
-                let (cliques, clique_scan) = clique::CliqueTable::extract_scoped(
+            if mode != StageMode::ContractCheckOnly {
+                let scope = working.column_scope();
+                let (cliques, clique_scan) = clique::CliqueTable::extract_scoped_auxiliary(
                     scope,
                     (0_u32..).zip(working.rows()).filter_map(|(slot, listed)| {
                         (listed.liveness() == liveness::Liveness::Live
@@ -341,7 +383,7 @@ impl Stage {
                 }
                 if !cliques.cliques().is_empty() {
                     let clique_limit = working.entries().saturating_add(limit);
-                    match clique::CliquePass::remove_subsumed(
+                    match clique::CliquePass::remove_subsumed_auxiliary(
                         &mut working,
                         &cliques,
                         clique_limit,
@@ -362,6 +404,9 @@ impl Stage {
                         Err(_) => return Stage::unchanged(&working, (screened, scans, hashed)),
                     }
                 }
+                if mode == StageMode::CliqueCheckOnly && working.records().is_empty() {
+                    return Stage::unchanged(&working, (screened, scans, hashed));
+                }
             }
             match Stage::contract_for_columns(&mut working, limit, pace) {
                 ContractOutcome::Done => {}
@@ -377,6 +422,9 @@ impl Stage {
                 ContractOutcome::Contradiction => {
                     return Stage::unchanged(&working, (screened, scans, hashed));
                 }
+            }
+            if mode == StageMode::ContractCheckOnly && working.records().is_empty() {
+                return Stage::unchanged(&working, (screened, scans, hashed));
             }
         }
         for pass in [Pass::Dominated, Pass::Parallel, Pass::Again] {
@@ -625,35 +673,48 @@ impl Stage {
         (found, read, false)
     }
 
-    // Bounded pre-Parallel row contraction: merges parallel open rows (`live_rows <= 2 * MAX_STAGE_ROWS`),
-    // eliminates unit-pivot 2-variable equalities (`live.len() == 2`), and runs Clean/Activity over
-    // rewritten rows before `Dominated -> Parallel -> Dominated(Again)` runs.
+    // Bounded pre-Parallel row contraction: merges parallel open rows, eliminates unit-pivot
+    // 2-variable equalities (`live.len() == 2`), and runs Clean/Activity over rewritten rows
+    // before `Dominated -> Parallel -> Dominated(Again)` runs.
     fn contract_for_columns(
         working: &mut working::Working,
         limit: u64,
         pace: &mut job::Pace,
     ) -> ContractOutcome {
         let contract_limit = working.entries().saturating_add(limit);
-        let max_parallel_rows = clique::MAX_STAGE_ROWS.saturating_mul(2);
+        let nonzeros = working.live_nonzeros();
+        let aux_nonzeros = (nonzeros / 32).min(16_384);
+        let aux_spec = budget::EffortSpec {
+            min_floor: 2_048,
+            nnz_multiplier: 1,
+            hard_multiplier: 1,
+            min_samples: 4,
+            min_yield_milli: 2,
+        };
+        let mut ctrl = budget::YieldController::with_spec(
+            budget::PassKind::ColumnStage,
+            aux_nonzeros,
+            aux_spec,
+        );
         let mut dirty_rows: Vec<u32> = (0_u32..).take(working.rows().len()).collect();
         let mut run_parallel_rows = true;
 
-        for _ in 0..Stage::MAX_STAGE_ACTIVITY_ROUNDS {
-            if working.entries() >= contract_limit || dirty_rows.is_empty() {
+        for _ in 0..Stage::MAX_SAFETY_ROUNDS {
+            if working.entries() >= contract_limit
+                || dirty_rows.is_empty()
+                || !ctrl.status().allows_more()
+            {
                 break;
             }
+            let round_before = working.entries();
             let mut merged_rows = Vec::new();
-            let live_rows = working
-                .rows()
-                .iter()
-                .filter(|listed| {
-                    listed.liveness() == liveness::Liveness::Live
-                        && listed.guard() != guard::Guard::Aside
-                })
-                .count();
-            if run_parallel_rows && live_rows <= max_parallel_rows {
-                let (found, scanned, status) =
-                    parallel_row::ParallelRow::run(&view::Primal::new(working), pace);
+            if run_parallel_rows {
+                let (found, scanned, status) = parallel_row::ParallelRow::run_within_spec(
+                    &view::Primal::new(working),
+                    aux_nonzeros,
+                    aux_spec,
+                    pace,
+                );
                 working.charge(scanned);
                 let mut before = working.entries();
                 if status != job::Verdict::Go {
@@ -688,12 +749,22 @@ impl Stage {
                 combined.dedup();
                 combined
             };
-            if substitute::Substitute::run_unit_eq2(working, &sub_queue, contract_limit, pace)
-                != job::Verdict::Go
+            if substitute::Substitute::run_unit_eq2_within_spec(
+                working,
+                &sub_queue,
+                contract_limit,
+                (aux_nonzeros, aux_spec),
+                pace,
+            ) != job::Verdict::Go
             {
                 return ContractOutcome::Stopped;
             }
             let sub_rows = working.take_rewritten();
+            ctrl.record_item(working.entries().saturating_sub(round_before).max(1));
+            ctrl.record_yield(
+                budget::ReductionYield::RowElim,
+                u64::try_from(merged_rows.len().saturating_add(sub_rows.len())).unwrap_or(0),
+            );
             if merged_rows.is_empty() && sub_rows.is_empty() {
                 break;
             }
@@ -721,6 +792,10 @@ impl Stage {
             if !presolve::Presolve::meter_pace(working, &mut before, pace) {
                 return ContractOutcome::Stopped;
             }
+            ctrl.record_yield(
+                budget::ReductionYield::Bound,
+                u64::try_from(clean_rows.len().saturating_add(narrowed.len())).unwrap_or(0),
+            );
             let mut next_dirty = working.rows_of(&narrowed);
             next_dirty.extend_from_slice(&merged_rows);
             next_dirty.extend_from_slice(&sub_rows);
