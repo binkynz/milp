@@ -117,6 +117,7 @@ impl Settings {
                     rins: search_settings::tree::Tree::Off,
                     tree_rens: search_settings::tree::TreeRens::Off,
                     polish_gap: crate::tree::propagate::Switch::Off,
+                    restarts: search_settings::Restarts::Off,
                     ..self.search.frontier
                 },
                 level: search_settings::Level {
@@ -165,6 +166,7 @@ impl Settings {
                     rins: search_settings::tree::Tree::Off,
                     tree_rens: search_settings::tree::TreeRens::Off,
                     polish_gap: crate::tree::propagate::Switch::Off,
+                    restarts: search_settings::Restarts::Off,
                     ..self.search.frontier
                 },
                 propagation: search_settings::Propagation {
@@ -179,6 +181,7 @@ impl Settings {
                     conflict: crate::conflict::Settings {
                         proofs: crate::conflict::Switch::On,
                         clauses: crate::conflict::Learning::Off,
+                        children: crate::conflict::Children::Skipped,
                         ..self.search.propagation.conflict
                     },
                     ..self.search.propagation
@@ -241,7 +244,7 @@ impl Default for Settings {
     /// (`search.diving.rapid = Switch::On`) and LP-seeded / objective-cutoff feasibility jump
     /// (`search.diving.lp_jump = Switch::On`), in-tree RINS (`period = 32`, `min_nodes = 8`,
     /// `wait = 8`), periodic no-incumbent tree RENS
-    /// (`search.frontier.tree_rens = TreeRens::Periodic { start: 4, period: 12, max_runs: 6, grains: 32 }`),
+    /// (`search.frontier.tree_rens = TreeRens::Periodic { start: 1, period: 8, max_runs: 8, grains: 32 }`),
     /// near-gap unblocked polishing (`search.frontier.polish_gap = Switch::On`), near-bound
     /// run-on, started first-point constructions with weighted feasibility jump
     /// (`jump_readings = 256`, `jump_idle = 64`, `jump_ceiling = 1 << 20`) and pre-cut root
@@ -294,9 +297,9 @@ impl Default for Settings {
                         grain,
                     ),
                     tree_rens: search_settings::tree::TreeRens::Periodic {
-                        start: search_settings::Nodes::new(4),
-                        period: search_settings::Nodes::new(12),
-                        max_runs: 6,
+                        start: search_settings::Nodes::new(1),
+                        period: search_settings::Nodes::new(8),
+                        max_runs: 8,
                         grains: 32,
                     },
                     polish_gap: crate::tree::propagate::Switch::On,
@@ -316,6 +319,7 @@ impl Default for Settings {
                         proofs: crate::conflict::Switch::On,
                         objective: crate::conflict::Switch::On,
                         clauses: crate::conflict::Learning::On,
+                        children: crate::conflict::Children::Skipped,
                         ..crate::conflict::Settings::default()
                     },
                     ..search_settings::Propagation::default()
@@ -801,9 +805,9 @@ mod tests {
         assert_eq!(
             defaults.search.frontier.tree_rens,
             search_tree::TreeRens::Periodic {
-                start: search_settings::Nodes::new(4),
-                period: search_settings::Nodes::new(12),
-                max_runs: 6,
+                start: search_settings::Nodes::new(1),
+                period: search_settings::Nodes::new(8),
+                max_runs: 8,
                 grains: 32,
             }
         );
@@ -836,6 +840,10 @@ mod tests {
         assert_eq!(
             certified.search.frontier.polish_gap,
             crate::tree::propagate::Switch::Off
+        );
+        assert_eq!(
+            certified.search.frontier.restarts,
+            search_settings::Restarts::Off
         );
         assert_eq!(
             certified.search.diving.lp_jump,

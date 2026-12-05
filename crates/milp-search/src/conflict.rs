@@ -17,7 +17,7 @@ use milp_core::lp::{
 };
 use milp_core::model::{column as core_column, level};
 use milp_core::space::{record, validity};
-use milp_simplex::{bound, certificate};
+use milp_simplex::{bound, certificate, objective as engine_objective, row as engine_row};
 
 /// Per-level conflict analyzer extracting exact global conflict rows from LP infeasibility and
 /// cutoff proofs.
@@ -32,6 +32,7 @@ pub struct Analyzer {
     certified: objective::Certified,
     stating: Stating,
     buffer: Vec<cut_conflict::Learned>,
+    learned_columns: Vec<column::Id>,
     analysed: u64,
 }
 
@@ -52,6 +53,7 @@ impl Analyzer {
             certified,
             stating,
             buffer: Vec::new(),
+            learned_columns: Vec::new(),
             analysed: 0,
         }
     }
@@ -78,9 +80,37 @@ impl Analyzer {
         lp: &lp::NodeLp,
         proof: Option<(
             certificate::Binding,
-            Vec<(milp_simplex::row::Id, bound::Multiplier)>,
+            Vec<(engine_row::Id, bound::Multiplier)>,
         )>,
-        cutoff: Option<(milp_simplex::objective::Id, i64)>,
+        cutoff: Option<(engine_objective::Id, i64)>,
+    ) {
+        self.proved_with(lp, None, proof, cutoff);
+    }
+
+    /// Extracts and buffers an exact global conflict row from a node or strong-branch closing
+    /// proof, applying bounded strong-child caps under [`Children::AnalyzeClosed`].
+    pub fn proved_site(
+        &mut self,
+        lp: &lp::NodeLp,
+        site: record::Site,
+        proof: Option<(
+            certificate::Binding,
+            Vec<(engine_row::Id, bound::Multiplier)>,
+        )>,
+        cutoff: Option<(engine_objective::Id, i64)>,
+    ) {
+        self.proved_with(lp, Some(site), proof, cutoff);
+    }
+
+    fn proved_with(
+        &mut self,
+        lp: &lp::NodeLp,
+        site: Option<record::Site>,
+        proof: Option<(
+            certificate::Binding,
+            Vec<(engine_row::Id, bound::Multiplier)>,
+        )>,
+        cutoff: Option<(engine_objective::Id, i64)>,
     ) {
         if cutoff.is_some() && self.certified == objective::Certified::No {
             return;
@@ -89,12 +119,22 @@ impl Analyzer {
         let Some((_, proved)) = proof.filter(|(binding, _)| analysis.confirms(*binding)) else {
             return;
         };
+        let is_strong = site.is_some_and(Children::is_strong_site);
+        let (max_analysis, max_support) =
+            if is_strong && self.settings.children == Children::AnalyzeClosed {
+                (
+                    self.settings.analysis.min(16_384),
+                    (self.settings.support as usize).min(128),
+                )
+            } else {
+                (self.settings.analysis, self.settings.support as usize)
+            };
         let listed: Vec<cut_conflict::Multiplier> =
             proved.iter().map(cut_conflict::Multiplier::from).collect();
         let aggregation = aggregation::Aggregation::new(analysis);
         if aggregation
             .reads(&listed)
-            .is_none_or(|reads| reads > self.settings.analysis)
+            .is_none_or(|reads| reads > max_analysis)
         {
             return;
         }
@@ -131,9 +171,12 @@ impl Analyzer {
         if !global {
             return;
         }
-        let Some(row) = aggregated.stored(&analysis, self.settings.support as usize) else {
+        let Some(row) = aggregated.stored(&analysis, max_support) else {
             return;
         };
+        for &(col, _) in row.terms() {
+            self.learned_columns.push(col);
+        }
         let stated = match self.stating {
             Stating::Stated => Analyzer::stated(lp, &proved, cutoff, &row, &proof),
             Stating::Unstated => None,
@@ -150,6 +193,11 @@ impl Analyzer {
         std::mem::take(&mut self.buffer)
     }
 
+    /// Drains column ids appearing in recently learned global conflict rows.
+    pub fn take_learned_columns(&mut self) -> Vec<column::Id> {
+        std::mem::take(&mut self.learned_columns)
+    }
+
     /// Drains the nonzero count read during conflict analysis since the previous call.
     pub fn take_analysed(&mut self) -> u64 {
         std::mem::take(&mut self.analysed)
@@ -159,12 +207,12 @@ impl Analyzer {
     // and the power of two the sum was scaled by, the cutoff it read, and the row as stored.
     fn stated(
         lp: &lp::NodeLp,
-        proved: &[(milp_simplex::row::Id, bound::Multiplier)],
-        cutoff: Option<(milp_simplex::objective::Id, i64)>,
+        proved: &[(engine_row::Id, bound::Multiplier)],
+        cutoff: Option<(engine_objective::Id, i64)>,
         stored: &cut_conflict::Row,
         proof: &pool::Proof,
     ) -> Option<derivation::Derivation> {
-        let listed: Vec<&(milp_simplex::row::Id, bound::Multiplier)> = proved
+        let listed: Vec<&(engine_row::Id, bound::Multiplier)> = proved
             .iter()
             .filter(|(_, multiplier)| multiplier.numerator() != 0)
             .collect();
@@ -407,22 +455,28 @@ pub enum Children {
     /// Skip strong-branch child proofs; analyze only node LP and root proofs.
     #[default]
     Skipped,
+    /// Analyze strong-branch child closing proofs with bounded support (`<= 128`) and work.
+    AnalyzeClosed,
     /// Analyze every closing proof, including strong-branch child probes.
     Read,
 }
 
 impl Children {
+    fn is_strong_site(site: record::Site) -> bool {
+        matches!(
+            site,
+            record::Site::StrongInfeasible
+                | record::Site::StrongCutoff
+                | record::Site::StrongEmpty
+                | record::Site::StrongBoth
+        )
+    }
+
     /// Returns `true` when proofs closed at `site` should be analyzed.
     pub fn reads(self, site: record::Site) -> bool {
         match self {
-            Children::Read => true,
-            Children::Skipped => !matches!(
-                site,
-                record::Site::StrongInfeasible
-                    | record::Site::StrongCutoff
-                    | record::Site::StrongEmpty
-                    | record::Site::StrongBoth
-            ),
+            Children::Read | Children::AnalyzeClosed => true,
+            Children::Skipped => !Children::is_strong_site(site),
         }
     }
 }

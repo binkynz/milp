@@ -4,7 +4,9 @@
 //!
 //! - Timo Berthold (2014). RENS: the optimal rounding. Mathematical Programming Computation 6(1):33-54.
 
-use milp_core::model::{column, problem, ratio};
+use std::cmp::Reverse;
+
+use milp_core::model::{column, level, problem, ratio};
 use milp_core::space::point;
 use milp_simplex::column as engine_column;
 
@@ -164,6 +166,40 @@ impl Rens {
         reference: &point::Relaxed,
         floor: ratio::Ratio,
     ) -> Option<Rens> {
+        let ncols = problem.columns().len();
+        let mut cost_abs = vec![0_u64; ncols];
+        if let Some(listed) = problem.objectives().level(level::Id::new(0))
+            && let Some(obj) = problem.objectives().objective(listed.objective())
+        {
+            for (col, coeff) in obj.terms() {
+                if let Some(entry) = cost_abs.get_mut(col.slot()) {
+                    *entry = (*entry).max(coeff.unsigned_abs());
+                }
+            }
+        }
+        let mut couplings = vec![Coupling::Uncoupled; ncols];
+        for (_, row) in problem.rows().iter() {
+            let has_continuous = row.terms().iter().any(|(col, _)| {
+                problem
+                    .columns()
+                    .get(*col)
+                    .is_some_and(|c| c.integrality() == column::Integrality::Continuous)
+            });
+            if !has_continuous {
+                continue;
+            }
+            for (col, _) in row.terms() {
+                if let Some(c) = problem.columns().get(*col)
+                    && c.integrality() == column::Integrality::Integer
+                    && c.bounds().lower() >= 0
+                    && c.bounds().upper() <= 1
+                    && let Some(entry) = couplings.get_mut(col.slot())
+                {
+                    *entry = Coupling::IndicatorOpener;
+                }
+            }
+        }
+
         let mut narrowed = Vec::new();
         let mut candidates = Vec::new();
         let mut fixed = 0_usize;
@@ -218,6 +254,11 @@ impl Rens {
                 column: id,
                 target,
                 distance,
+                coupling: couplings
+                    .get(id.slot())
+                    .copied()
+                    .unwrap_or(Coupling::Uncoupled),
+                cost_abs: cost_abs.get(id.slot()).copied().unwrap_or(0),
                 narrowed_slot,
             });
         }
@@ -233,6 +274,8 @@ impl Rens {
             candidates.sort_by(|left, right| {
                 left.distance
                     .total_cmp(&right.distance)
+                    .then_with(|| left.coupling.cmp(&right.coupling))
+                    .then_with(|| Reverse(left.cost_abs).cmp(&Reverse(right.cost_abs)))
                     .then_with(|| left.column.cmp(&right.column))
             });
             for candidate in candidates.into_iter().take(needed) {
@@ -366,11 +409,19 @@ struct Narrowing {
     upper: i64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Coupling {
+    Uncoupled,
+    IndicatorOpener,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct RelaxedCandidate {
     column: column::Id,
     target: i64,
     distance: f64,
+    coupling: Coupling,
+    cost_abs: u64,
     narrowed_slot: Option<usize>,
 }
 
@@ -856,5 +907,73 @@ mod tests {
         assert_eq!(capped.fixed(), 3);
         assert_eq!(capped.free(), 1);
         assert!(!capped.reaches(full));
+    }
+
+    #[test]
+    fn rens_of_floor_prefers_non_indicator_high_cost_variables_on_distance_ties() {
+        let mut b = builder::Builder::new();
+        let ind = b
+            .column(
+                engine_column::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let cheap = b
+            .column(
+                engine_column::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let pricey = b
+            .column(
+                engine_column::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let cont = b
+            .column(
+                engine_column::Bounds::new(0, 100).unwrap(),
+                column::Integrality::Continuous,
+            )
+            .unwrap();
+        b.row(
+            vec![(cont, 1), (ind, -100)],
+            engine_row::Range::AtMost(0),
+            row::Origin::Model(row::Tag::new(0)),
+        )
+        .unwrap();
+        let obj = b
+            .objective(vec![(ind, 1), (cheap, 1), (pricey, 50)])
+            .unwrap();
+        b.level(level::Level::new(
+            obj,
+            0,
+            Some(1),
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let problem = b.build();
+
+        // All three integers sit equally fractional at 0.25. `ind` couples to continuous `cont`
+        // (left free), and between `cheap` (cost 1) and `pricey` (cost 50), `pricey` is fixed.
+        let reference = point::Relaxed::new(vec![0.25, 0.25, 0.25, 10.0]);
+        let rens =
+            neighbourhood::Rens::of_floor(&problem, &reference, ratio::Ratio::new(1, 3).unwrap())
+                .unwrap();
+        let child = rens.child(&problem).unwrap();
+        assert_eq!(
+            child.columns().get(ind).unwrap().bounds(),
+            engine_column::Bounds::new(0, 1).unwrap()
+        );
+        assert_eq!(
+            child.columns().get(cheap).unwrap().bounds(),
+            engine_column::Bounds::new(0, 1).unwrap()
+        );
+        assert_eq!(
+            child.columns().get(pricey).unwrap().bounds(),
+            engine_column::Bounds::new(0, 0).unwrap()
+        );
     }
 }

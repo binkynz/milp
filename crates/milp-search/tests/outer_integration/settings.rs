@@ -106,9 +106,9 @@ fn the_calibrated_settings_are_the_measured_ones() {
                     defaults_settings.grain,
                 ),
                 tree_rens: milp_search::tree::settings::tree::TreeRens::Periodic {
-                    start: milp_search::tree::settings::Nodes::new(4),
-                    period: milp_search::tree::settings::Nodes::new(12),
-                    max_runs: 6,
+                    start: milp_search::tree::settings::Nodes::new(1),
+                    period: milp_search::tree::settings::Nodes::new(8),
+                    max_runs: 8,
                     grains: 32,
                 },
                 polish_gap: milp_search::tree::propagate::Switch::On,

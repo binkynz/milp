@@ -560,6 +560,8 @@ pub mod conflict {
     pub enum Children {
         /// Skip strong-branch child proofs.
         Skipped,
+        /// Analyze strong-branch child closing proofs with bounded caps.
+        AnalyzeClosed,
         /// Analyze strong-branch child proofs.
         Read,
     }
@@ -569,6 +571,7 @@ pub mod conflict {
         pub fn of(children: search_conflict::Children) -> Children {
             match children {
                 search_conflict::Children::Skipped => Children::Skipped,
+                search_conflict::Children::AnalyzeClosed => Children::AnalyzeClosed,
                 search_conflict::Children::Read => Children::Read,
             }
         }
@@ -577,6 +580,7 @@ pub mod conflict {
         pub fn rebuild(self) -> search_conflict::Children {
             match self {
                 Children::Skipped => search_conflict::Children::Skipped,
+                Children::AnalyzeClosed => search_conflict::Children::AnalyzeClosed,
                 Children::Read => search_conflict::Children::Read,
             }
         }
@@ -2908,6 +2912,68 @@ pub mod plunging {
             }
         }
     }
+
+    /// Written form of [`crate::tree::settings::Restarts`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Restarts {
+        /// Never restart the tree frontier.
+        #[default]
+        Off,
+        /// Bounded root restart policy.
+        Bounded {
+            /// Maximum root restarts per level.
+            max_restarts: u32,
+            /// Minimum nodes between consecutive restarts.
+            cooldown_nodes: u64,
+            /// Minimum accumulated conflict/closure updates.
+            min_activity: u64,
+        },
+    }
+
+    impl Restarts {
+        /// Returns the `off` baseline [`Restarts`].
+        pub fn off() -> Restarts {
+            Restarts::Off
+        }
+
+        /// Returns `true` when `self` equals the `off` baseline.
+        pub fn is_off(&self) -> bool {
+            *self == Restarts::Off
+        }
+
+        /// Converts runtime restart settings to [`Restarts`].
+        pub fn of(restarts: crate::tree::settings::Restarts) -> Restarts {
+            match restarts {
+                crate::tree::settings::Restarts::Off => Restarts::Off,
+                crate::tree::settings::Restarts::Bounded {
+                    max_restarts,
+                    cooldown_nodes,
+                    min_activity,
+                } => Restarts::Bounded {
+                    max_restarts,
+                    cooldown_nodes,
+                    min_activity,
+                },
+            }
+        }
+
+        /// Rebuilds runtime restart settings from [`Restarts`].
+        pub fn rebuild(self) -> crate::tree::settings::Restarts {
+            match self {
+                Restarts::Off => crate::tree::settings::Restarts::Off,
+                Restarts::Bounded {
+                    max_restarts,
+                    cooldown_nodes,
+                    min_activity,
+                } => crate::tree::settings::Restarts::Bounded {
+                    max_restarts,
+                    cooldown_nodes,
+                    min_activity,
+                },
+            }
+        }
+    }
 }
 pub mod polish {
     //! Written post-member polish and guided repair pass settings.
@@ -4585,6 +4651,12 @@ pub mod search {
             skip_serializing_if = "toggle::Toggle::is_off"
         )]
         pub polish_gap: toggle::Toggle,
+        /// Deterministic bounded root-restart policy.
+        #[serde(
+            default = "plunging::Restarts::off",
+            skip_serializing_if = "plunging::Restarts::is_off"
+        )]
+        pub restarts: plunging::Restarts,
         /// Open-node tree memory budget policy.
         #[serde(
             default = "tree_memory::TreeMemory::standing",
@@ -4644,6 +4716,7 @@ pub mod search {
                         rins: tree,
                         tree_rens,
                         polish_gap,
+                        restarts,
                         memory: tree_memory,
                     },
                 propagation:
@@ -4709,6 +4782,7 @@ pub mod search {
                 tree: tree::Tree::of(tree),
                 tree_rens: tree::TreeRens::of(tree_rens),
                 polish_gap: toggle::Toggle::of_propagate(polish_gap),
+                restarts: plunging::Restarts::of(restarts),
                 tree_memory: tree_memory::TreeMemory::of(tree_memory),
                 pump: pump::Pump::of(pump),
                 submit_per_64,
@@ -4757,6 +4831,7 @@ pub mod search {
                     rins: self.tree.rebuild()?,
                     tree_rens: self.tree_rens.rebuild(),
                     polish_gap: self.polish_gap.propagate(),
+                    restarts: self.restarts.rebuild(),
                     memory: self.tree_memory.rebuild()?,
                 },
                 propagation: search_settings::Propagation {

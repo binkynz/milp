@@ -73,6 +73,13 @@ where
                     closing: self.driver.closing.as_deref_mut(),
                 })
                 .run(next);
+                let resolved_cols = self.engine.tree.drain_conflict_columns();
+                if !resolved_cols.is_empty() {
+                    self.driver.pseudocosts.step_conflict_decay();
+                    for col in resolved_cols {
+                        self.driver.pseudocosts.bump_conflict(col, 1.0);
+                    }
+                }
                 self.driver.shared.count(tally::Tally::settled(units));
                 stretch.charge(units);
                 let readied = match prepared {
@@ -178,6 +185,23 @@ where
             }
             tracing::debug!(bytes = self.engine.tree.bytes().get(), "memory");
             return Ok(Taken::Stopped(stop::Cause::Memory));
+        }
+        if self.driver.shared.record().sink().is_none() {
+            let input = tree::RestartInput {
+                policy: self.driver.context.settings().frontier.restarts,
+                processed: self.driver.shared.counters().nodes(),
+                incumbent: match self.driver.shared.incumbent() {
+                    Some(_) => tree::IncumbentState::Present,
+                    None => tree::IncumbentState::Absent,
+                },
+            };
+            self.engine.tree.maybe_restart(
+                self.engine.lp,
+                self.driver.shared.fixings(),
+                self.driver.context.domain(),
+                self.driver.pseudocosts,
+                input,
+            )?;
         }
         let Some(next) = self.engine.tree.take(self.driver.shared.value()) else {
             return Ok(Taken::Empty);

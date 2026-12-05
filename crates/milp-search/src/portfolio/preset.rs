@@ -137,6 +137,7 @@ where
                         rins: tree::Tree::Off,
                         tree_rens: tree::TreeRens::Off,
                         polish_gap: crate::tree::propagate::Switch::Off,
+                        restarts: crate::tree::settings::Restarts::Off,
                         ..settings.search.frontier
                     },
                     diving: crate::tree::settings::Diving {

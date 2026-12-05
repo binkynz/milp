@@ -5,16 +5,17 @@
 //! - D. Applegate, R. Bixby, V. Chvátal, W. Cook (1995). Finding cuts in the TSP (A preliminary report). DIMACS Technical Report 95-05, Rutgers University.
 //! - Tobias Achterberg, Thorsten Koch, Alexander Martin (2005). Branching rules revisited. Operations Research Letters 33(1):42-54.
 
-use milp_core::control::work;
+use milp_core::control::{tally, work};
 use milp_core::invariant;
 use milp_core::lp::{self, accounting, change, column, objective, trail};
 use milp_core::space::{record, shared};
 use milp_simplex::bound::deferred;
 use milp_simplex::{bound as engine_bound, hot, outcome, solve};
 
+use crate::branch;
+use crate::branch::pseudocost;
 use crate::node::bound;
 use crate::tree::closing;
-use crate::{branch, conflict};
 
 // Strong branching from a node's optimum: the engine's state is anchored once, and each child is
 // tightened, solved with a few pivots, undone and resumed from the hold, so no probe pays for a
@@ -51,6 +52,7 @@ impl<'s> Strong<'s> {
             collector: ProbeCollector {
                 start,
                 probes: Vec::new(),
+                conflict_columns: Vec::new(),
                 work: work::Units::new(0),
                 analysed: 0,
             },
@@ -60,6 +62,17 @@ impl<'s> Strong<'s> {
     // The work the probes so far took.
     pub(crate) fn work(&self) -> work::Units {
         self.collector.work
+    }
+
+    // Applies harvested learned-row conflict activity bumps to cross-level pseudocosts before
+    // recording probe counters.
+    pub(crate) fn apply_feedback(&mut self, pseudocosts: &mut pseudocost::Pseudocosts) {
+        if !self.collector.conflict_columns.is_empty() {
+            pseudocosts.step_conflict_decay();
+            for column in self.collector.conflict_columns.drain(..) {
+                pseudocosts.bump_conflict(column, 1.0);
+            }
+        }
     }
 
     // Counts each probe and its pivots, each child it closed and where, and the work they took
@@ -77,10 +90,7 @@ impl<'s> Strong<'s> {
             }
         }
         if self.collector.analysed > 0 {
-            shared.count(milp_core::control::tally::Tally::conflict(
-                self.collector.analysed,
-                0,
-            ));
+            shared.count(tally::Tally::conflict(self.collector.analysed, 0));
         }
         if self.collector.work.get() > 0 {
             shared.record().event(record::Event::ProbeWork {
@@ -185,14 +195,16 @@ impl branch::Prober for Strong<'_> {
                 _ => None,
             };
             closing.proved(self.hooks.lp, *site, self.spec.depth, proof, against);
-            let analysed = closing
-                .analyzer()
-                .map_or(0, conflict::Analyzer::take_analysed);
-            self.collector.analysed = self.collector.analysed.saturating_add(analysed);
-            self.collector.work = self
-                .collector
-                .work
-                .add(self.spec.weights.propagation(analysed));
+            if let Some(analyzer) = closing.analyzer() {
+                let analysed = analyzer.take_analysed();
+                let learned_cols = analyzer.take_learned_columns();
+                self.collector.conflict_columns.extend(learned_cols);
+                self.collector.analysed = self.collector.analysed.saturating_add(analysed);
+                self.collector.work = self
+                    .collector
+                    .work
+                    .add(self.spec.weights.propagation(analysed));
+            }
         }
 
         let spent = self.hooks.lp.charge(self.spec.weights, before);
@@ -265,6 +277,7 @@ struct ProbeHooks<'s> {
 struct ProbeCollector {
     start: lp::Reading,
     probes: Vec<ProbeRecord>,
+    conflict_columns: Vec<column::Id>,
     work: work::Units,
     analysed: u64,
 }

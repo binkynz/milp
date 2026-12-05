@@ -91,6 +91,8 @@ where
                     super::Search::<F, A>::derive(lp, tree, domain, shared);
                 }
                 super::Search::<F, A>::report(tree, shared);
+            } else if tree.exhausted() {
+                super::Search::<F, A>::report(tree, shared);
             }
             return Ok(visited);
         }
