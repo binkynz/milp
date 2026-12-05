@@ -8,7 +8,7 @@ repository.workspace = true
 homepage.workspace = true
 description = "Core MIP problem model, node LP, reversible bound trail, exact presolve, cutting-plane separation, and exact continuous completion"
 readme = "README.md"
-include = ["src/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**", "examples/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
 keywords = ["milp", "mip", "presolve", "cutting-planes", "optimization"]
 categories = ["algorithms", "mathematics", "science"]
 

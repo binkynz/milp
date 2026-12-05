@@ -23,6 +23,15 @@
 //! - [`presolve`]: exact primal presolve, column reductions, postsolve, and infeasibility replay.
 //! - [`cut`]: validated integer cuts, cut families and counters, exact separators, persistent cut
 //!   pool, local node-cut store, and conflict-row learning.
+//! - [`domain`]: pure exact integer bounds, ranges, and coefficients decoupled from LP backends.
+//! - [`row_origin`]: lightweight row origin identifiers and cutting-plane family enums.
+//! - [`clock`]: worker-local monotonic deterministic work clocks, nested [`clock::ClockFrame`]
+//!   stacks, read-only [`clock::ClockView`]s, and epoch-barrier [`clock::GlobalClock`] aggregation.
+//! - [`exec`]: bounded caller-owned [`exec::ThreadPool`] and solve-partitioned epoch execution.
+//! - [`raw`]: canonical unscaled exact-decimal MILP model intermediate representation.
+//! - [`scale`]: exact rational scaling, free-side steering, constant splitting, and lossless
+//!   [`scale::Rescale`] mappings over [`raw::RawModel`].
+//! - [`check`]: independent exact rational feasibility and multi-level objective verifier.
 //! - [`completion`]: exact continuous-column completion and rational optimality certificates
 //!   backed by [`milp_exact::dixon`].
 
@@ -32,13 +41,20 @@
 pub use milp_simplex::index;
 
 pub mod certificate;
+pub mod check;
+pub mod clock;
 pub mod completion;
 pub mod control;
 pub mod cut;
+pub mod domain;
+pub mod exec;
 pub mod invariant;
 pub mod lp;
 pub mod model;
 pub mod presolve;
+pub mod raw;
+pub mod row_origin;
+pub mod scale;
 pub mod space;
 
 #[cfg(any(test, feature = "testing"))]
