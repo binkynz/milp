@@ -1,0 +1,633 @@
+//! Cutting-plane separator enablement, numerical steering, selection, and pool purging settings.
+//!
+//! All configuration parameters affect separation effort, steering thresholds, and pool retention
+//! only; cut validity rests strictly on exact integer and rational arithmetic.
+
+use milp_core::model::ratio;
+
+use crate::cut;
+
+/// Bitmask selecting which of the nine [`cut::SeparatorSlot`] families are enabled.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FamilyMask {
+    bits: u16,
+}
+
+impl Default for FamilyMask {
+    fn default() -> Self {
+        Self::standard()
+    }
+}
+
+impl FamilyMask {
+    /// Empty mask with all nine separator families disabled.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self { bits: 0 }
+    }
+
+    /// Standard four row-based families (`Knapsack`, `Mir`, `Clique`, `ZeroHalf`).
+    #[must_use]
+    pub const fn standard() -> Self {
+        Self::empty()
+            .with(cut::SeparatorSlot::Knapsack)
+            .with(cut::SeparatorSlot::Mir)
+            .with(cut::SeparatorSlot::Clique)
+            .with(cut::SeparatorSlot::ZeroHalf)
+    }
+
+    /// Full mask enabling all nine exact separator families including `Gomory` and `Cglp`.
+    #[must_use]
+    pub const fn all() -> Self {
+        Self {
+            bits: (1_u16 << cut::SEPARATOR_COUNT) - 1,
+        }
+    }
+
+    /// Returns a copy with `slot` enabled.
+    #[must_use]
+    pub const fn with(self, slot: cut::SeparatorSlot) -> Self {
+        Self {
+            bits: self.bits | (1_u16 << slot.index()),
+        }
+    }
+
+    /// Returns a copy with `slot` disabled.
+    #[must_use]
+    pub const fn without(self, slot: cut::SeparatorSlot) -> Self {
+        Self {
+            bits: self.bits & !(1_u16 << slot.index()),
+        }
+    }
+
+    /// Returns `true` iff `slot` is enabled in this mask.
+    #[must_use]
+    pub const fn runs(self, slot: cut::SeparatorSlot) -> bool {
+        (self.bits & (1_u16 << slot.index())) != 0
+    }
+
+    /// Returns `true` when no separator slot is enabled.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.bits == 0
+    }
+}
+
+/// Checked positive integer count used for candidate caps, support limits, and round limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Count(u32);
+
+impl Count {
+    /// Minimum allowed count (`0`).
+    pub const MIN: u32 = 0;
+    /// Maximum allowed count (`u32::MAX`).
+    pub const MAX: u32 = u32::MAX;
+
+    /// Creates a [`Count`] from `value`.
+    #[must_use]
+    pub const fn new(value: u32) -> Self {
+        Self(value)
+    }
+
+    /// Returns the underlying `u32` count.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    /// Returns the count as `usize`.
+    #[must_use]
+    pub fn as_usize(self) -> usize {
+        usize::try_from(self.0).unwrap_or(usize::MAX)
+    }
+}
+
+/// Checked bit-width setting bounded to `[0, 126]` for safe `i128` shifts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Bits(u32);
+
+impl Bits {
+    /// Minimum bit width (`0`).
+    pub const MIN: u32 = 0;
+    /// Maximum bit width (`126`) preserving signed `i128` powers of two.
+    pub const MAX: u32 = 126;
+
+    /// Creates a [`Bits`] clamped to `[MIN, MAX]`.
+    #[must_use]
+    pub const fn new(value: u32) -> Self {
+        if value > Self::MAX {
+            Self(Self::MAX)
+        } else {
+            Self(value)
+        }
+    }
+
+    /// Returns the bit width.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    /// Computes `2^bits` in `i128`.
+    #[must_use]
+    pub const fn power(self) -> i128 {
+        1_i128 << self.0
+    }
+}
+
+/// Positive integer ratio cap between largest and smallest coefficient magnitudes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Factor(u64);
+
+impl Factor {
+    /// Minimum factor (`1`).
+    pub const MIN: u64 = 1;
+    /// Maximum factor (`u64::MAX`).
+    pub const MAX: u64 = u64::MAX;
+
+    /// Creates a [`Factor`], clamping `0` up to `1`.
+    #[must_use]
+    pub const fn new(value: u64) -> Self {
+        if value < Self::MIN {
+            Self(Self::MIN)
+        } else {
+            Self(value)
+        }
+    }
+
+    /// Returns the raw `u64` factor.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// Returns a floating-point approximation for steering checks.
+    #[must_use]
+    pub const fn approximate(self) -> f64 {
+        self.0 as f64
+    }
+}
+
+/// Age counter (in LP rounds or pool scans) for cut deactivation and retirement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Age(u16);
+
+impl Age {
+    /// Minimum age (`0`).
+    pub const MIN: u16 = 0;
+    /// Maximum age (`u16::MAX`).
+    pub const MAX: u16 = u16::MAX;
+
+    /// Creates an [`Age`] initialized to `count`.
+    #[must_use]
+    pub const fn new(count: u16) -> Self {
+        Self(count)
+    }
+
+    /// Returns the raw age count.
+    #[must_use]
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+
+    /// Returns the saturating incremented age.
+    #[must_use]
+    pub const fn older(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+/// Non-zero-denominator rational share `numerator / denominator`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Share {
+    numerator: u32,
+    denominator: u32,
+}
+
+impl Default for Share {
+    fn default() -> Self {
+        Self {
+            numerator: 1,
+            denominator: 10,
+        }
+    }
+}
+
+impl Share {
+    /// Creates `numerator / denominator`, returning `None` when `denominator == 0`.
+    #[must_use]
+    pub const fn new(numerator: u32, denominator: u32) -> Option<Self> {
+        if denominator == 0 {
+            return None;
+        }
+
+        Some(Self {
+            numerator,
+            denominator,
+        })
+    }
+
+    /// Creates `numerator / denominator`, clamping a zero denominator to `1`.
+    #[must_use]
+    pub const fn clamped(numerator: u32, denominator: u32) -> Self {
+        Self {
+            numerator,
+            denominator: if denominator == 0 { 1 } else { denominator },
+        }
+    }
+
+    /// Returns the numerator.
+    #[must_use]
+    pub const fn numerator(self) -> u32 {
+        self.numerator
+    }
+
+    /// Returns the non-zero denominator.
+    #[must_use]
+    pub const fn denominator(self) -> u32 {
+        self.denominator
+    }
+
+    /// Returns the floating-point ratio for steering.
+    #[must_use]
+    pub const fn as_f64(self) -> f64 {
+        (self.numerator as f64) / (self.denominator as f64)
+    }
+}
+
+/// Scoring rule used to rank candidate cuts before parallelism filtering.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ScoreRule {
+    /// Euclidean violation divided by cut normal L2 norm.
+    #[default]
+    Efficacy,
+    /// Euclidean efficacy weighted upward by integral-variable support share.
+    Integral,
+    /// Violation normalized only over coordinates strictly away from tightening bounds.
+    Movable,
+}
+
+/// Parallelism filtering threshold policy between selected cuts.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ParallelPolicy {
+    /// Keep cuts with cosine parallelism `<= 0.90` (or `<= 0.95` near the best score).
+    #[default]
+    Standard,
+    /// Stricter orthogonality filter (`<= 0.75`).
+    Orthogonal,
+    /// Allow nearly parallel cuts unless identical (`<= 0.99`).
+    Permissive,
+}
+
+impl ParallelPolicy {
+    /// Returns the base cosine parallelism threshold in `(0.0, 1.0]`.
+    #[must_use]
+    pub const fn base_cosine(self) -> f64 {
+        match self {
+            Self::Standard => 0.90,
+            Self::Orthogonal => 0.75,
+            Self::Permissive => 0.99,
+        }
+    }
+
+    /// Returns `true` if `cosine` exceeds the scaled threshold for `(score, best)`.
+    #[must_use]
+    pub fn rejects(self, cosine: f64, score: f64, best: f64, max_cosine_scale: f64) -> bool {
+        let base = if best > 0.0 && score >= 0.95 * best {
+            (self.base_cosine() + 0.05).min(0.98)
+        } else {
+            self.base_cosine()
+        };
+        let threshold = (base * max_cosine_scale).clamp(0.1, 0.99);
+
+        cosine > threshold
+    }
+}
+
+/// Whether cut selection prefers one highest-scoring cut per fractional integer variable.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PerColumnPolicy {
+    /// Rank all distinct cuts globally by score and orthogonality.
+    #[default]
+    Off,
+    /// Ensure at least one cut covers each distinct fractional integer column first.
+    On,
+}
+
+/// Selection parameters controlling scoring, parallelism filtering, and round volume caps.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SelectionConfig {
+    /// Candidate cut ranking rule.
+    pub score: ScoreRule,
+    /// Parallelism / orthogonality threshold policy.
+    pub parallel: ParallelPolicy,
+    /// Per-column coverage preference.
+    pub per_column: PerColumnPolicy,
+    /// Minimum Euclidean efficacy required for a cut to be considered.
+    pub min_efficacy: ratio::Ratio,
+    /// Maximum cuts selected per round (`0` disables selection).
+    pub round_cap: Count,
+    /// Maximum total active cuts kept in the pool (`0` means unbounded).
+    pub pool_capacity: Count,
+}
+
+impl Default for SelectionConfig {
+    fn default() -> Self {
+        Self {
+            score: ScoreRule::Integral,
+            parallel: ParallelPolicy::Standard,
+            per_column: PerColumnPolicy::Off,
+            min_efficacy: ratio::Ratio::new(1, 10_000).unwrap_or(ratio::Ratio::ZERO),
+            round_cap: Count::new(64),
+            pool_capacity: Count::new(4_096),
+        }
+    }
+}
+
+impl SelectionConfig {
+    /// Creates a [`SelectionConfig`] with default parameters.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Whether deactivated pool cuts are re-offered when violated at later LP optima.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ReofferMode {
+    /// Do not re-offer deactivated cuts.
+    Off,
+    /// Re-offer violated deactivated cuts whose validity scope holds.
+    #[default]
+    On,
+}
+
+/// Whether newly appended cuts that are basic at their round's optimum are deactivated.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CleanupMode {
+    /// Keep newly appended basic cuts active.
+    #[default]
+    Off,
+    /// Deactivate newly appended basic cuts before the next round.
+    New,
+}
+
+/// Which pool scans increment a deactivated row's pool age.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PoolAgeTrigger {
+    /// Age only when the row is satisfied at the scanned LP point.
+    #[default]
+    NotViolated,
+    /// Age whenever the row is not selected during a scan.
+    NotSelected,
+}
+
+/// Aging, deactivation, re-offering, and retirement configuration for `CutPool`.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PurgeConfig {
+    /// Whether newly appended basic cuts are cleaned up immediately.
+    pub cleanup: CleanupMode,
+    /// Optional consecutive-basic optimum count after which an active cut is parked.
+    pub lp_age: Option<Age>,
+    /// Whether parked/pooled cuts are re-offered when violated.
+    pub reoffer: ReofferMode,
+    /// Optional pool-scan age limit after which an unused pooled cut is retired/evicted.
+    pub pool_age: Option<Age>,
+    /// Initial pool age assigned when a cut is parked.
+    pub start_age: Age,
+    /// Which scans increment pool age.
+    pub age_trigger: PoolAgeTrigger,
+}
+
+impl Default for PurgeConfig {
+    fn default() -> Self {
+        Self {
+            cleanup: CleanupMode::Off,
+            lp_age: Some(Age::new(4)),
+            reoffer: ReofferMode::On,
+            pool_age: Some(Age::new(8)),
+            start_age: Age::new(0),
+            age_trigger: PoolAgeTrigger::NotViolated,
+        }
+    }
+}
+
+impl PurgeConfig {
+    /// Creates a [`PurgeConfig`] with standard aging and re-offering defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Which variable boxes a root Gomory pass complements from.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GomoryScope {
+    /// Measure from level-entry boxes so cuts remain valid across later levels.
+    #[default]
+    Level,
+    /// Measure from active node boxes (local subtree validity if below root).
+    Node,
+}
+
+/// Numerical steering thresholds for Gomory mixed-integer tableau separation.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GomoryConfig {
+    /// Minimum distance from integrality required for a basic integer variable.
+    pub away: ratio::Ratio,
+    /// Minimum fractional remainder distance required for a complemented RHS.
+    pub away_rhs: ratio::Ratio,
+    /// Maximum basic candidates attempted per tableau pass.
+    pub candidates: Count,
+    /// Minimum scaled row-multiplier share retained relative to the largest entry.
+    pub min_weight: ratio::Ratio,
+    /// Maximum ratio permitted between largest and smallest retained scaled multipliers.
+    pub weight_range: Factor,
+    /// Target bit width used when rationalizing basis-inverse multipliers.
+    pub multiplier_bits: Bits,
+    /// Maximum bound magnitude exponent (`2^bound_limit`) permitted when complementing.
+    pub bound_limit: Bits,
+    /// Maximum dynamism (`max |a_j| / min |a_j|`) permitted on a derived cut.
+    pub max_range: Factor,
+    /// Maximum non-zero support permitted on a derived Gomory cut.
+    pub max_support: Count,
+    /// Minimum Euclidean efficacy required to keep a derived Gomory cut.
+    pub min_efficacy: ratio::Ratio,
+    /// Box validity scope read by the Gomory separator.
+    pub scope: GomoryScope,
+}
+
+impl Default for GomoryConfig {
+    fn default() -> Self {
+        let mk_ratio = |num, den| ratio::Ratio::new(num, den).unwrap_or(ratio::Ratio::ZERO);
+
+        Self {
+            away: mk_ratio(1, 100),
+            away_rhs: mk_ratio(1, 100),
+            candidates: Count::new(100),
+            min_weight: mk_ratio(1, 10_000),
+            weight_range: Factor::new(10_000),
+            multiplier_bits: Bits::new(20),
+            bound_limit: Bits::new(30),
+            max_range: Factor::new(1_000_000),
+            max_support: Count::new(1_000),
+            min_efficacy: mk_ratio(1, 1_000_000),
+            scope: GomoryScope::Level,
+        }
+    }
+}
+
+impl GomoryConfig {
+    /// Creates a [`GomoryConfig`] with default numerical tolerances.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Selection mode for implied-bound cuts per column side.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImpliedPerSide {
+    /// Emit only the single tightest violated cut per column side.
+    #[default]
+    Tightest,
+    /// Emit all violated implied-bound cuts per column side.
+    All,
+}
+
+/// Configuration for implied-bound and variable-upper-bound cut separation.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ImpliedConfig {
+    /// Number of violated cuts offered per column side.
+    pub per_side: ImpliedPerSide,
+    /// Minimum Euclidean efficacy required for an implied-bound cut.
+    pub min_efficacy: ratio::Ratio,
+    /// Maximum implied-bound cuts kept per round.
+    pub per_round: Count,
+}
+
+impl Default for ImpliedConfig {
+    fn default() -> Self {
+        Self {
+            per_side: ImpliedPerSide::Tightest,
+            min_efficacy: ratio::Ratio::new(1, 10_000).unwrap_or(ratio::Ratio::ZERO),
+            per_round: Count::new(200),
+        }
+    }
+}
+
+impl ImpliedConfig {
+    /// Creates an [`ImpliedConfig`] with default thresholds.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Configuration for localized lift-and-project disjunctive (CGLP) separation.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CglpConfig {
+    /// Maximum local submatrix rows per disjunction.
+    pub max_rows: Count,
+    /// Maximum local submatrix columns per disjunction.
+    pub max_cols: Count,
+    /// Deterministic dual simplex pivot limit per CGLP subproblem solve.
+    pub max_pivots: Count,
+    /// Consecutive zero-yield disjunctions before stopping the CGLP pass.
+    pub stall_limit: Count,
+    /// Maximum non-zero support permitted on an emitted CGLP cut.
+    pub max_support: Count,
+    /// Maximum coefficient dynamism permitted on an emitted CGLP cut.
+    pub max_dynamism: Factor,
+    /// Minimum fractionality distance from integer endpoints.
+    pub min_frac: ratio::Ratio,
+    /// Minimum Euclidean efficacy required for a CGLP cut.
+    pub min_efficacy: ratio::Ratio,
+}
+
+impl Default for CglpConfig {
+    fn default() -> Self {
+        let mk_ratio = |num, den| ratio::Ratio::new(num, den).unwrap_or(ratio::Ratio::ZERO);
+
+        Self {
+            max_rows: Count::new(64),
+            max_cols: Count::new(160),
+            max_pivots: Count::new(192),
+            stall_limit: Count::new(6),
+            max_support: Count::new(250),
+            max_dynamism: Factor::new(1_000_000),
+            min_frac: mk_ratio(5, 100),
+            min_efficacy: mk_ratio(1, 1_000),
+        }
+    }
+}
+
+impl CglpConfig {
+    /// Creates a [`CglpConfig`] with default submatrix and pivot limits.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Complete cutting-plane separation, selection, and pool management configuration.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CutSettings {
+    /// Enabled separator family bitmask.
+    pub families: FamilyMask,
+    /// Candidate selection and parallelism filtering parameters.
+    pub selection: SelectionConfig,
+    /// Pool aging, re-offering, and eviction parameters.
+    pub purge: PurgeConfig,
+    /// Gomory mixed-integer tableau settings.
+    pub gomory: GomoryConfig,
+    /// Implied-bound and VUB separator settings.
+    pub implied: ImpliedConfig,
+    /// Disjunctive lift-and-project (CGLP) separator settings.
+    pub cglp: CglpConfig,
+}
+
+impl Default for CutSettings {
+    fn default() -> Self {
+        Self {
+            families: FamilyMask::all(),
+            selection: SelectionConfig::default(),
+            purge: PurgeConfig::default(),
+            gomory: GomoryConfig::default(),
+            implied: ImpliedConfig::default(),
+            cglp: CglpConfig::default(),
+        }
+    }
+}
+
+impl CutSettings {
+    /// Creates default [`CutSettings`] with all nine exact separators enabled.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates [`CutSettings`] enabling only the four standard row-based families.
+    #[must_use]
+    pub fn standard() -> Self {
+        Self {
+            families: FamilyMask::standard(),
+            ..Self::default()
+        }
+    }
+}

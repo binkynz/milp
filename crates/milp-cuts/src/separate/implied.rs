@@ -1,0 +1,327 @@
+//! Implied-bound and variable-upper-bound cuts over [`milp_lp::structure::Structure`].
+//!
+//! # References
+//!
+//! - Karla L. Hoffman, Manfred Padberg (1991). Improving LP-representations of zero-one linear
+//!   programs for branch-and-cut. ORSA Journal on Computing 3(2):121-134.
+//! - Tobias Achterberg (2007). Constraint Integer Programming. PhD thesis, Technische Universität
+//!   Berlin. Published by Cuvillier, Göttingen, 2009.
+
+use std::collections::BTreeMap;
+
+use milp_core::domain;
+use milp_core::model::{column as model_col, row as model_row};
+use milp_core::space::validity;
+use milp_lp::structure::{self, graph};
+
+use crate::{cut, exact, separate, settings};
+
+const STRICT_TOL: f64 = 1e-9;
+
+#[derive(Clone, Copy)]
+struct ImpliedCandidate {
+    col: model_col::Id,
+    side: domain::Side,
+    binary: model_col::Id,
+    when_one: bool,
+    implied_val: i64,
+    global_end: i64,
+    support_row: Option<model_row::Id>,
+    validity: validity::Validity,
+    score: f64,
+}
+
+/// Separates violated implied-bound, probing, and variable-upper-bound inequalities from
+/// [`milp_lp::structure::Structure`].
+#[must_use]
+pub fn separate(env: &separate::SeparationEnv<'_>) -> separate::SeparationResult {
+    let mut work = 0_u64;
+    let mut found = Vec::new();
+    let mut by_side: BTreeMap<(model_col::Id, domain::Side), Vec<ImpliedCandidate>> =
+        BTreeMap::new();
+
+    // 1. VUB entries: `x <= factor * y + offset` => `x - factor * y <= offset`.
+    for entry in env.structure.vubs.iter() {
+        if env.is_cancelled() {
+            return separate::SeparationResult::cancelled(found, work);
+        }
+        if work >= env.budget {
+            break;
+        }
+        work = work.saturating_add(1);
+        if !structure::is_valid_at(entry.validity, env.level, env.lineage) {
+            continue;
+        }
+        if !separate::is_binary_column(env.problem, env.col_sides, entry.binary) {
+            continue;
+        }
+        if let Some(joined) = env.validity.join(entry.validity)
+            && let Some(neg_factor) = entry.factor.checked_neg()
+            && let Some(deriv) = exact::Derivation::new(
+                [(entry.variable, 1_i128), (entry.binary, neg_factor)],
+                entry.offset,
+            )
+        {
+            let proof = cut::CutProof::combined(
+                joined,
+                cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+            );
+            if let Some(cut) = deriv.into_cut(
+                cut::SeparatorSlot::Implied,
+                env.problem,
+                env.col_sides,
+                proof,
+            ) && cut.activity(env.point) > (cut.upper() as f64) + STRICT_TOL
+            {
+                found.push(cut);
+            }
+        }
+    }
+
+    // 2. Binary implications `y == 0/1 => x <=/>= b`.
+    for rec in env.structure.implications.records() {
+        if env.is_cancelled() {
+            return separate::SeparationResult::cancelled(found, work);
+        }
+        if work >= env.budget {
+            break;
+        }
+        work = work.saturating_add(1);
+        if !structure::is_valid_at(rec.validity, env.level, env.lineage) {
+            continue;
+        }
+        if !separate::is_binary_column(env.problem, env.col_sides, rec.antecedent) {
+            continue;
+        }
+        let Some(joined) = env.validity.join(rec.validity) else {
+            continue;
+        };
+        for (when_one, imp_opt) in [(true, rec.when_one), (false, rec.when_zero)] {
+            let Some(imp) = imp_opt else {
+                continue;
+            };
+            collect_implication_candidate(
+                env,
+                rec.antecedent,
+                when_one,
+                imp,
+                rec.support_row,
+                joined,
+                &mut by_side,
+            );
+        }
+    }
+
+    // 3. Binary probing deductions (infeasible branch fixings and implied tightenings).
+    for probe in env.structure.probing.records() {
+        if env.is_cancelled() {
+            return separate::SeparationResult::cancelled(found, work);
+        }
+        if work >= env.budget {
+            break;
+        }
+        work = work.saturating_add(1);
+        if !structure::is_valid_at(probe.validity, env.level, env.lineage) {
+            continue;
+        }
+        if !separate::is_binary_column(env.problem, env.col_sides, probe.binary) {
+            continue;
+        }
+        let Some(joined) = env.validity.join(probe.validity) else {
+            continue;
+        };
+        match probe.outcome {
+            graph::ProbingBranchOutcome::InfeasibleBranch => {
+                let deriv = if probe.fixed_value == 0 {
+                    exact::Derivation::new([(probe.binary, -1_i128)], -1)
+                } else if probe.fixed_value == 1 {
+                    exact::Derivation::new([(probe.binary, 1_i128)], 0)
+                } else {
+                    None
+                };
+                if let Some(deriv) = deriv {
+                    let proof = cut::CutProof::combined(
+                        joined,
+                        cut::CombinedProof::new(
+                            Vec::new(),
+                            Vec::new(),
+                            1,
+                            cut::RoundMode::IntegerRounded,
+                        ),
+                    );
+                    if let Some(cut) = deriv.into_cut(
+                        cut::SeparatorSlot::Implied,
+                        env.problem,
+                        env.col_sides,
+                        proof,
+                    ) && cut.activity(env.point) > (cut.upper() as f64) + STRICT_TOL
+                    {
+                        found.push(cut);
+                    }
+                }
+            }
+            graph::ProbingBranchOutcome::Tightened => {
+                let when_one = probe.fixed_value == 1;
+                for &imp in &probe.implied {
+                    collect_implication_candidate(
+                        env,
+                        probe.binary,
+                        when_one,
+                        imp,
+                        None,
+                        joined,
+                        &mut by_side,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Emit per-side implied cuts according to `ImpliedConfig`.
+    let per_side = env.settings.implied.per_side;
+    for ((_, side), mut candidates) in by_side {
+        candidates.sort_by(|l, r| match side {
+            domain::Side::Upper => l
+                .score
+                .total_cmp(&r.score)
+                .then_with(|| l.binary.cmp(&r.binary)),
+            domain::Side::Lower => r
+                .score
+                .total_cmp(&l.score)
+                .then_with(|| l.binary.cmp(&r.binary)),
+        });
+        if per_side == settings::ImpliedPerSide::Tightest {
+            candidates.truncate(1);
+        }
+        for cand in candidates {
+            if let Some(cut) = build_implication_cut(env, cand) {
+                found.push(cut);
+            }
+        }
+    }
+
+    let min_eff = env.settings.implied.min_efficacy.approximate();
+    let mut ranked: Vec<(f64, usize, cut::Cut)> = found
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, cut)| {
+            let eff = cut.efficacy(env.point);
+            (eff.is_finite() && eff >= min_eff).then_some((eff, idx, cut))
+        })
+        .collect();
+    ranked.sort_by(|l, r| r.0.total_cmp(&l.0).then_with(|| l.1.cmp(&r.1)));
+    ranked.truncate(env.settings.implied.per_round.as_usize());
+    ranked.sort_by_key(|&(_, idx, _)| idx);
+
+    separate::SeparationResult::completed(ranked.into_iter().map(|(_, _, cut)| cut).collect(), work)
+}
+
+fn collect_implication_candidate(
+    env: &separate::SeparationEnv<'_>,
+    binary: model_col::Id,
+    when_one: bool,
+    imp: graph::BoundImplication,
+    support_row: Option<model_row::Id>,
+    scope: validity::Validity,
+    by_side: &mut BTreeMap<(model_col::Id, domain::Side), Vec<ImpliedCandidate>>,
+) {
+    if imp.column == binary {
+        return;
+    }
+    let Some(col_sides) = env.col_sides.get(imp.column.slot()) else {
+        return;
+    };
+    if col_sides.bounds.is_fixed() {
+        return;
+    }
+    let global_end = match imp.side {
+        domain::Side::Upper => col_sides.exact_upper(),
+        domain::Side::Lower => col_sides.exact_lower(),
+    };
+    let Some(end) = global_end else {
+        return;
+    };
+    let y_val = env.point.get(binary.slot()).copied().unwrap_or(0.0);
+    let x_val = env.point.get(imp.column.slot()).copied().unwrap_or(0.0);
+    let false_by = if when_one { 1.0 - y_val } else { y_val };
+    let beta = imp.value as f64;
+    let score = beta + (end as f64 - beta) * false_by;
+    let broken = match imp.side {
+        domain::Side::Upper => x_val > score + STRICT_TOL && imp.value < end,
+        domain::Side::Lower => x_val < score - STRICT_TOL && imp.value > end,
+    };
+    if broken {
+        by_side
+            .entry((imp.column, imp.side))
+            .or_default()
+            .push(ImpliedCandidate {
+                col: imp.column,
+                side: imp.side,
+                binary,
+                when_one,
+                implied_val: imp.value,
+                global_end: end,
+                support_row,
+                validity: scope,
+                score,
+            });
+    }
+}
+
+fn build_implication_cut(
+    env: &separate::SeparationEnv<'_>,
+    cand: ImpliedCandidate,
+) -> Option<cut::Cut> {
+    let end = i128::from(cand.global_end);
+    let imp = i128::from(cand.implied_val);
+    let (terms, upper) = match (cand.side, cand.when_one) {
+        (domain::Side::Upper, true) => {
+            let delta = end.checked_sub(imp)?;
+            ([(cand.col, 1_i128), (cand.binary, delta)], end)
+        }
+        (domain::Side::Upper, false) => {
+            let delta = imp.checked_sub(end)?;
+            ([(cand.col, 1_i128), (cand.binary, delta)], imp)
+        }
+        (domain::Side::Lower, true) => {
+            let delta = imp.checked_sub(end)?;
+            (
+                [(cand.col, -1_i128), (cand.binary, delta)],
+                end.checked_neg()?,
+            )
+        }
+        (domain::Side::Lower, false) => {
+            let delta = end.checked_sub(imp)?;
+            (
+                [(cand.col, -1_i128), (cand.binary, delta)],
+                imp.checked_neg()?,
+            )
+        }
+    };
+    let deriv = exact::Derivation::new(terms, upper)?;
+    let rows = cand
+        .support_row
+        .map(|row| {
+            vec![(
+                cut::RowPremise::problem(row, cand.side, 1, cand.global_end),
+                1,
+            )]
+        })
+        .unwrap_or_default();
+    let cols = vec![(
+        cut::ColumnPremise::new(cand.col, cand.side, cand.global_end),
+        1_i128,
+    )];
+    let proof = cut::CutProof::combined(
+        cand.validity,
+        cut::CombinedProof::new(rows, cols, 1, cut::RoundMode::Exact),
+    );
+
+    deriv.into_cut(
+        cut::SeparatorSlot::Implied,
+        env.problem,
+        env.col_sides,
+        proof,
+    )
+}

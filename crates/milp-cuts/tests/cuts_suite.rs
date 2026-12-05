@@ -1,0 +1,955 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+//! Integration and property-based tests for `milp-cuts` across all nine exact separator
+//! families, eviction-safe proof archiving, persistent `CutPool` `Validity` management,
+//! cross-node persistent `CutScheduler` synchronization, and cooperative `AtomicBool`
+//! cancellation.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use proptest::prelude::*;
+
+use milp_core::model::{builder, column, level, problem, row};
+use milp_core::space::{node as space_node, validity};
+use milp_core::{clock, domain, row_origin};
+use milp_cuts::{cut, exact, pool, round, scheduler, separate, settings};
+use milp_exact::number;
+use milp_lp::{node, solver, structure};
+
+fn build_problem_and_lp(
+    build_fn: impl FnOnce(&mut builder::Builder) -> Vec<column::Id>,
+) -> (
+    Arc<problem::MipProblem>,
+    Vec<column::Id>,
+    node::NodeLp,
+    clock::WorkClock,
+) {
+    let mut pb = builder::Builder::new();
+    let cols = build_fn(&mut pb);
+    let problem = Arc::new(pb.build());
+    let mut lp = node::NodeLp::new(Arc::clone(&problem), solver::LpOptions::default()).unwrap();
+    let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let _ = lp
+        .solve_with_cancel(node::NodeSolveRequest::default(), &mut clk, None)
+        .unwrap();
+
+    (problem, cols, lp, clk)
+}
+
+fn check_cut_on_points(cut_val: &cut::Cut, points: &[Vec<i128>]) {
+    for pt in points {
+        assert!(
+            cut_val.satisfies_exact(pt),
+            "cut {:?} <= {} violated feasible point {:?}",
+            cut_val.terms(),
+            cut_val.upper(),
+            pt
+        );
+        let rat_pt: Vec<number::Rational> =
+            pt.iter().copied().map(number::Rational::from).collect();
+        assert!(
+            cut_val.satisfies_rational(&rat_pt),
+            "cut {:?} <= {} failed rational satisfaction on {:?}",
+            cut_val.terms(),
+            cut_val.upper(),
+            pt
+        );
+    }
+}
+
+fn run_single_family(
+    slot: cut::SeparatorSlot,
+    problem: &problem::MipProblem,
+    lp: &mut node::NodeLp,
+    stores: &structure::Structure,
+    scope: validity::Validity,
+    budget: u64,
+    cancel: Option<&AtomicBool>,
+) -> separate::SeparationResult {
+    let col_sides = exact::read_col_bound_sides(lp);
+    let row_sides = exact::read_row_bound_sides(lp);
+    let point = lp.iterate().unwrap().col_values();
+    let bases = separate::collect_base_inequalities(problem, &row_sides, scope);
+    let mut env = separate::SeparationEnv::new(
+        problem,
+        &col_sides,
+        &row_sides,
+        &point,
+        scope,
+        level::Id::new(0),
+        stores,
+    );
+    env.budget = budget;
+    env.cancel = cancel;
+
+    separate::run_separator(slot, lp, &env, &bases)
+}
+
+#[test]
+fn separates_all_nine_exact_families() {
+    // 1. Knapsack: 2*x0 + 2*x1 + 2*x2 <= 3, min -3*x0 - 2*x1 - x2 (LP: x=(1, 0.5, 0)).
+    {
+        let (prob, _, mut lp, _) = build_problem_and_lp(|pb| {
+            let x0 = pb
+                .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+                .unwrap();
+            let x1 = pb
+                .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+                .unwrap();
+            let x2 = pb
+                .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+                .unwrap();
+            pb.add_row(row::Row::at_most(
+                vec![(x0, 2), (x1, 2), (x2, 2)],
+                3,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+            let obj = pb.objective(vec![(x0, -3), (x1, -2), (x2, -1)]).unwrap();
+            pb.level(level::Level::new(
+                obj,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+            vec![x0, x1, x2]
+        });
+        let stores = structure::Structure::new();
+        let res = run_single_family(
+            cut::SeparatorSlot::Knapsack,
+            &prob,
+            &mut lp,
+            &stores,
+            prob.validity(),
+            10_000,
+            None,
+        );
+        assert_eq!(res.status, separate::SeparationStatus::Completed);
+        assert!(!res.cuts.is_empty(), "expected Knapsack cover cut");
+        for c in &res.cuts {
+            assert_eq!(c.separator(), cut::SeparatorSlot::Knapsack);
+            assert_eq!(c.family(), row_origin::CutFamily::Knapsack);
+            check_cut_on_points(
+                c,
+                &[vec![0, 0, 0], vec![1, 0, 0], vec![0, 1, 0], vec![0, 0, 1]],
+            );
+        }
+    }
+
+    // 2. MIR: 3*x + 2*y <= 5 with x integer in [0, 3], y integer in [0, 1], LP at fractional.
+    {
+        let (prob, _, mut lp, _) = build_problem_and_lp(|pb| {
+            let x = pb
+                .add_column(column::Column::bounded(0, 3, column::Integrality::Integer).unwrap())
+                .unwrap();
+            let y = pb
+                .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+                .unwrap();
+            pb.add_row(row::Row::at_most(
+                vec![(x, 2), (y, 2)],
+                3,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+            let obj = pb.objective(vec![(x, -3), (y, -2)]).unwrap();
+            pb.level(level::Level::new(
+                obj,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+            vec![x, y]
+        });
+        let stores = structure::Structure::new();
+        let res = run_single_family(
+            cut::SeparatorSlot::Mir,
+            &prob,
+            &mut lp,
+            &stores,
+            prob.validity(),
+            10_000,
+            None,
+        );
+        assert!(!res.cuts.is_empty(), "expected MIR cut");
+        for c in &res.cuts {
+            assert_eq!(c.separator(), cut::SeparatorSlot::Mir);
+            assert_eq!(c.family(), row_origin::CutFamily::Mir);
+            check_cut_on_points(c, &[vec![0, 0], vec![1, 0], vec![0, 1]]);
+        }
+    }
+
+    // 3. Clique (conflict graph + odd cycle): 3 binary variables with pairwise conflicts => x0+x1+x2 <= 1.
+    {
+        let (prob, cols, mut lp, _) = build_problem_and_lp(|pb| {
+            let x0 = pb
+                .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+                .unwrap();
+            let x1 = pb
+                .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+                .unwrap();
+            let x2 = pb
+                .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+                .unwrap();
+            pb.add_row(row::Row::at_most(
+                vec![(x0, 1), (x1, 1)],
+                1,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+            pb.add_row(row::Row::at_most(
+                vec![(x1, 1), (x2, 1)],
+                1,
+                row::Origin::Model(row::Tag::new(1)),
+            ))
+            .unwrap();
+            pb.add_row(row::Row::at_most(
+                vec![(x0, 1), (x2, 1)],
+                1,
+                row::Origin::Model(row::Tag::new(2)),
+            ))
+            .unwrap();
+            let obj = pb.objective(vec![(x0, -1), (x1, -1), (x2, -1)]).unwrap();
+            pb.level(level::Level::new(
+                obj,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+            vec![x0, x1, x2]
+        });
+        let [c0, c1, c2] = *cols.as_slice() else {
+            panic!("expected 3 columns");
+        };
+        let mut stores = structure::Structure::new();
+        stores.cliques.insert(structure::graph::CliqueRecord::new(
+            vec![
+                structure::graph::BinaryLiteral::new(
+                    c0,
+                    structure::graph::LiteralPolarity::Positive,
+                ),
+                structure::graph::BinaryLiteral::new(
+                    c1,
+                    structure::graph::LiteralPolarity::Positive,
+                ),
+            ],
+            structure::graph::CliqueSense::AtMostOne,
+            Some(row::Id::new(0)),
+            prob.validity(),
+        ));
+        stores.cliques.insert(structure::graph::CliqueRecord::new(
+            vec![
+                structure::graph::BinaryLiteral::new(
+                    c1,
+                    structure::graph::LiteralPolarity::Positive,
+                ),
+                structure::graph::BinaryLiteral::new(
+                    c2,
+                    structure::graph::LiteralPolarity::Positive,
+                ),
+            ],
+            structure::graph::CliqueSense::AtMostOne,
+            Some(row::Id::new(1)),
+            prob.validity(),
+        ));
+        stores.cliques.insert(structure::graph::CliqueRecord::new(
+            vec![
+                structure::graph::BinaryLiteral::new(
+                    c0,
+                    structure::graph::LiteralPolarity::Positive,
+                ),
+                structure::graph::BinaryLiteral::new(
+                    c2,
+                    structure::graph::LiteralPolarity::Positive,
+                ),
+            ],
+            structure::graph::CliqueSense::AtMostOne,
+            Some(row::Id::new(2)),
+            prob.validity(),
+        ));
+        let res = run_single_family(
+            cut::SeparatorSlot::Clique,
+            &prob,
+            &mut lp,
+            &stores,
+            prob.validity(),
+            10_000,
+            None,
+        );
+        assert!(!res.cuts.is_empty(), "expected Clique / odd-cycle cut");
+        for c in &res.cuts {
+            assert_eq!(c.separator(), cut::SeparatorSlot::Clique);
+            assert_eq!(c.family(), row_origin::CutFamily::Clique);
+            check_cut_on_points(
+                c,
+                &[vec![0, 0, 0], vec![1, 0, 0], vec![0, 1, 0], vec![0, 0, 1]],
+            );
+        }
+
+        // 4. ZeroHalf on the same triangle: (x0+x1<=1) + (x1+x2<=1) + (x0+x2<=1) => x0+x1+x2<=1!
+        let zh_res = run_single_family(
+            cut::SeparatorSlot::ZeroHalf,
+            &prob,
+            &mut lp,
+            &stores,
+            prob.validity(),
+            10_000,
+            None,
+        );
+        assert!(!zh_res.cuts.is_empty(), "expected ZeroHalf cut");
+        for c in &zh_res.cuts {
+            assert_eq!(c.separator(), cut::SeparatorSlot::ZeroHalf);
+            assert_eq!(c.family(), row_origin::CutFamily::ZeroHalf);
+            check_cut_on_points(
+                c,
+                &[vec![0, 0, 0], vec![1, 0, 0], vec![0, 1, 0], vec![0, 0, 1]],
+            );
+        }
+    }
+
+    // 5. Flow cover: y0 + y1 <= 5 with y0 <= 3*z0, y1 <= 4*z1 (continuous y, binary z).
+    {
+        let (prob, cols, mut lp, _) = build_problem_and_lp(|pb| {
+            let z0 = pb
+                .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+                .unwrap();
+            let z1 = pb
+                .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+                .unwrap();
+            let y0 = pb
+                .add_column(column::Column::bounded(0, 3, column::Integrality::Continuous).unwrap())
+                .unwrap();
+            let y1 = pb
+                .add_column(column::Column::bounded(0, 4, column::Integrality::Continuous).unwrap())
+                .unwrap();
+            pb.add_row(row::Row::at_most(
+                vec![(y0, 1), (z0, -3)],
+                0,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+            pb.add_row(row::Row::at_most(
+                vec![(y1, 1), (z1, -4)],
+                0,
+                row::Origin::Model(row::Tag::new(1)),
+            ))
+            .unwrap();
+            pb.add_row(row::Row::at_most(
+                vec![(y0, 1), (y1, 1)],
+                5,
+                row::Origin::Model(row::Tag::new(2)),
+            ))
+            .unwrap();
+            let obj = pb
+                .objective(vec![(z0, 10), (z1, 10), (y0, -10), (y1, -10)])
+                .unwrap();
+            pb.level(level::Level::new(
+                obj,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+            vec![z0, z1, y0, y1]
+        });
+        let [z0_id, z1_id, y0_id, y1_id] = *cols.as_slice() else {
+            panic!("expected 4 columns");
+        };
+        let mut stores = structure::Structure::new();
+        stores.vubs.insert(structure::tables::VubEntry::new(
+            y0_id,
+            z0_id,
+            3,
+            0,
+            prob.validity(),
+        ));
+        stores.vubs.insert(structure::tables::VubEntry::new(
+            y1_id,
+            z1_id,
+            4,
+            0,
+            prob.validity(),
+        ));
+
+        let res = run_single_family(
+            cut::SeparatorSlot::Flow,
+            &prob,
+            &mut lp,
+            &stores,
+            prob.validity(),
+            10_000,
+            None,
+        );
+        assert!(!res.cuts.is_empty(), "expected Flow cover cut");
+        for c in &res.cuts {
+            assert_eq!(c.separator(), cut::SeparatorSlot::Flow);
+            assert_eq!(c.family(), row_origin::CutFamily::Flow);
+            // Check all integer-binary vertices consistent with y0 <= 3*z0, y1 <= 4*z1, y0+y1 <= 5.
+            check_cut_on_points(
+                c,
+                &[
+                    vec![0, 0, 0, 0],
+                    vec![1, 0, 3, 0],
+                    vec![0, 1, 0, 4],
+                    vec![1, 1, 3, 2],
+                    vec![1, 1, 1, 4],
+                ],
+            );
+        }
+    }
+
+    // 6. StrongCg: 3*x0 + 3*x1 + 3*x2 <= 7 with integer x in [0, 2] => LP gives (2, 1/3, 0),
+    // Strong CG (d = 3, r = 1, k = 2) yields x0 + x1 + x2 <= 2.
+    {
+        let (prob, _, mut lp, _) = build_problem_and_lp(|pb| {
+            let x0 = pb
+                .add_column(column::Column::bounded(0, 2, column::Integrality::Integer).unwrap())
+                .unwrap();
+            let x1 = pb
+                .add_column(column::Column::bounded(0, 2, column::Integrality::Integer).unwrap())
+                .unwrap();
+            let x2 = pb
+                .add_column(column::Column::bounded(0, 2, column::Integrality::Integer).unwrap())
+                .unwrap();
+            pb.add_row(row::Row::at_most(
+                vec![(x0, 3), (x1, 3), (x2, 3)],
+                7,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+            let obj = pb.objective(vec![(x0, -5), (x1, -4), (x2, -1)]).unwrap();
+            pb.level(level::Level::new(
+                obj,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+            vec![x0, x1, x2]
+        });
+        let stores = structure::Structure::new();
+        let res = run_single_family(
+            cut::SeparatorSlot::StrongCg,
+            &prob,
+            &mut lp,
+            &stores,
+            prob.validity(),
+            10_000,
+            None,
+        );
+        assert!(!res.cuts.is_empty(), "expected StrongCg cut");
+        for c in &res.cuts {
+            assert_eq!(c.separator(), cut::SeparatorSlot::StrongCg);
+            assert_eq!(c.family(), row_origin::CutFamily::StrongCg);
+            check_cut_on_points(
+                c,
+                &[
+                    vec![0, 0, 0],
+                    vec![2, 0, 0],
+                    vec![1, 1, 0],
+                    vec![0, 2, 0],
+                    vec![1, 0, 1],
+                ],
+            );
+        }
+
+        // 7. Gomory on the same tableau (x1 is basic at 0.5)!
+        let gmi = run_single_family(
+            cut::SeparatorSlot::Gomory,
+            &prob,
+            &mut lp,
+            &stores,
+            prob.validity(),
+            10_000,
+            None,
+        );
+        assert!(!gmi.cuts.is_empty(), "expected Gomory GMI cut");
+        for c in &gmi.cuts {
+            assert_eq!(c.separator(), cut::SeparatorSlot::Gomory);
+            assert_eq!(c.family(), row_origin::CutFamily::Gomory);
+            check_cut_on_points(
+                c,
+                &[
+                    vec![0, 0, 0],
+                    vec![2, 0, 0],
+                    vec![1, 1, 0],
+                    vec![0, 2, 0],
+                    vec![1, 0, 1],
+                ],
+            );
+        }
+
+        // 9. Cglp disjunctive split cut on Balas diamond: x in {0, 1}, y in [0, 2],
+        // 2x + y <= 2 and -2x + y <= 0 => LP optimum (0.5, 1.0), disjunctive cut y <= 0!
+        {
+            let (dprob, _, mut dlp, _) = build_problem_and_lp(|pb| {
+                let x = pb
+                    .add_column(
+                        column::Column::bounded(0, 1, column::Integrality::Integer).unwrap(),
+                    )
+                    .unwrap();
+                let y = pb
+                    .add_column(
+                        column::Column::bounded(0, 2, column::Integrality::Continuous).unwrap(),
+                    )
+                    .unwrap();
+                pb.add_row(row::Row::at_most(
+                    vec![(x, 2), (y, 1)],
+                    2,
+                    row::Origin::Model(row::Tag::new(0)),
+                ))
+                .unwrap();
+                pb.add_row(row::Row::at_most(
+                    vec![(x, -2), (y, 1)],
+                    0,
+                    row::Origin::Model(row::Tag::new(1)),
+                ))
+                .unwrap();
+                let obj = pb.objective(vec![(y, -1)]).unwrap();
+                pb.level(level::Level::new(
+                    obj,
+                    0,
+                    None,
+                    level::Rule::Exact,
+                    None,
+                    level::Position::Last,
+                ))
+                .unwrap();
+                vec![x, y]
+            });
+            let dstores = structure::Structure::new();
+            let cglp = run_single_family(
+                cut::SeparatorSlot::Cglp,
+                &dprob,
+                &mut dlp,
+                &dstores,
+                dprob.validity(),
+                100_000,
+                None,
+            );
+            assert!(!cglp.cuts.is_empty(), "expected Cglp disjunctive cut");
+            for c in &cglp.cuts {
+                assert_eq!(c.separator(), cut::SeparatorSlot::Cglp);
+                assert!(
+                    c.proof().as_split().is_some(),
+                    "Cglp cut must carry SplitProof metadata"
+                );
+                check_cut_on_points(c, &[vec![0, 0], vec![1, 0]]);
+            }
+        }
+    }
+
+    // 8. Implied: x <= 5*z with LP having x = 3, z = 0.2 (without the explicit row in LP or held).
+    {
+        let (prob, cols, mut lp, _) = build_problem_and_lp(|pb| {
+            let z = pb
+                .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+                .unwrap();
+            let x = pb
+                .add_column(column::Column::bounded(0, 5, column::Integrality::Continuous).unwrap())
+                .unwrap();
+            pb.add_row(row::Row::at_most(
+                vec![(x, 1), (z, 1)],
+                5,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+            let obj = pb.objective(vec![(x, -1), (z, 10)]).unwrap();
+            pb.level(level::Level::new(
+                obj,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+            vec![z, x]
+        });
+        let [z_id, x_id] = *cols.as_slice() else {
+            panic!("expected 2 columns");
+        };
+        let mut stores = structure::Structure::new();
+        stores
+            .implications
+            .insert(structure::graph::ImplicationRecord::new(
+                z_id,
+                Some(structure::graph::BoundImplication::new(
+                    x_id,
+                    domain::Side::Upper,
+                    0,
+                )),
+                None,
+                None,
+                prob.validity(),
+            ));
+        let res = run_single_family(
+            cut::SeparatorSlot::Implied,
+            &prob,
+            &mut lp,
+            &stores,
+            prob.validity(),
+            10_000,
+            None,
+        );
+        assert!(!res.cuts.is_empty(), "expected Implied cut");
+        for c in &res.cuts {
+            assert_eq!(c.separator(), cut::SeparatorSlot::Implied);
+            assert_eq!(c.family(), row_origin::CutFamily::Implied);
+            check_cut_on_points(c, &[vec![0, 0], vec![1, 0], vec![1, 4]]);
+        }
+    }
+}
+
+#[test]
+fn cut_pool_preserves_proofs_after_eviction_and_filters_validity() {
+    let mut pb = builder::Builder::new();
+    let x = pb
+        .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+        .unwrap();
+    let y = pb
+        .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+        .unwrap();
+    pb.add_row(row::Row::at_most(
+        vec![(x, 2), (y, 2)],
+        3,
+        row::Origin::Model(row::Tag::new(0)),
+    ))
+    .unwrap();
+    let obj0 = pb.objective(vec![(x, -3), (y, -2)]).unwrap();
+    let obj1 = pb.objective(vec![(x, -1), (y, -4)]).unwrap();
+    pb.level(level::Level::new(
+        obj0,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let l1_id = pb
+        .level(level::Level::new(
+            obj1,
+            1,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+    let problem = Arc::new(pb.build());
+    let l0_id = level::Id::new(0);
+    let _ = l1_id;
+
+    let mut cut_pool = pool::CutPool::new();
+    let global_proof = cut::CutProof::combined(
+        problem.validity(),
+        cut::CombinedProof::new(
+            vec![(
+                cut::RowPremise::problem(row::Id::new(0), domain::Side::Upper, 1, 3),
+                1,
+            )],
+            Vec::new(),
+            2,
+            cut::RoundMode::IntegerRounded,
+        ),
+    );
+    let global_cut = cut::Cut::new(
+        vec![(x, 1), (y, 1)],
+        1,
+        cut::SeparatorSlot::Knapsack,
+        global_proof.clone(),
+    )
+    .unwrap();
+
+    let level0_only = level::View::new(l0_id, level::Position::Earlier).at_cutoff();
+    let level0_cut = cut::Cut::new(
+        vec![(x, 1)],
+        1,
+        cut::SeparatorSlot::Mir,
+        cut::CutProof::combined(
+            level0_only,
+            cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+        ),
+    )
+    .unwrap();
+
+    let n1 = space_node::NodeId::new(0, 1);
+    let n2 = space_node::NodeId::new(0, 2);
+    let lin1 = space_node::Lineage::root(n1);
+    let lin2 = space_node::Lineage::root(n2);
+
+    let local_cut = cut::Cut::new(
+        vec![(y, 1)],
+        0,
+        cut::SeparatorSlot::Implied,
+        cut::CutProof::combined(
+            validity::Validity::below(n1),
+            cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+        ),
+    )
+    .unwrap();
+
+    let r_global = cut_pool.commit_cut(global_cut, None, 0).unwrap();
+    let r_level0 = cut_pool.commit_cut(level0_cut, None, 0).unwrap();
+    let r_local = cut_pool.commit_cut(local_cut, Some(&lin1), 0).unwrap();
+
+    // Validity filtering across levels and subtrees:
+    let at_l0_n1 = cut_pool.cuts_valid_at(l0_id, Some(&lin1));
+    assert_eq!(at_l0_n1.len(), 3);
+    let at_l0_n2 = cut_pool.cuts_valid_at(l0_id, Some(&lin2));
+    assert_eq!(at_l0_n2.len(), 2);
+
+    // Dropping level 0 removes the level-0-only cut when viewed from level 1 while archiving proof.
+    let dropped = cut_pool.drop_level(l1_id);
+    assert_eq!(dropped.len(), 1);
+    assert!(cut_pool.proof(r_level0).is_some());
+
+    // Evicting the global cut removes it from live records, yet its exact CutProof stays intact!
+    let p_global = r_global.pool().unwrap();
+    assert!(cut_pool.evict(p_global));
+    assert!(cut_pool.get(p_global).is_none());
+    assert_eq!(cut_pool.evicted_count(), 2);
+    assert_eq!(cut_pool.proof(r_global), Some(&global_proof));
+    assert!(cut_pool.proof(r_local).is_some());
+}
+
+#[test]
+fn cut_scheduler_persists_across_nodes_and_merges_workers_deterministically() {
+    let mut sched = scheduler::CutScheduler::new(100);
+    sched.observe_separation(scheduler::SeparationObservation::new(
+        cut::SeparatorSlot::Knapsack,
+        40,
+        3,
+        2,
+        750,
+    ));
+    sched.finish_round(scheduler::RoundOutcomeSummary::new(
+        50,
+        1.5,
+        3.0,
+        scheduler::GridStep::Stepped,
+    ));
+
+    // Entering a TreeNode must preserve accumulated statistics rather than wiping per-node.
+    sched.enter_node(scheduler::ContextMode::TreeNode);
+    sched.observe_separation(scheduler::SeparationObservation::new(
+        cut::SeparatorSlot::Mir,
+        30,
+        2,
+        1,
+        500,
+    ));
+    sched.finish_round(scheduler::RoundOutcomeSummary::new(
+        25,
+        0.5,
+        2.0,
+        scheduler::GridStep::None,
+    ));
+
+    let epoch = sched.epoch_stats();
+    assert_eq!(epoch.nodes_visited, 2);
+    assert_eq!(epoch.rounds_completed, 2);
+    assert_eq!(epoch.total_generated, 5);
+    assert_eq!(epoch.total_applied, 3);
+    assert_eq!(
+        sched.telemetry(cut::SeparatorSlot::Knapsack).cuts_applied(),
+        2
+    );
+    assert_eq!(sched.telemetry(cut::SeparatorSlot::Mir).cuts_applied(), 1);
+
+    // Parallel worker delta merge must be completely invariant to snapshot slice order.
+    let mut w0 = scheduler::CutScheduler::new(10);
+    w0.observe_separation(scheduler::SeparationObservation::new(
+        cut::SeparatorSlot::Gomory,
+        20,
+        4,
+        2,
+        900,
+    ));
+    w0.finish_round(scheduler::RoundOutcomeSummary::new(
+        30,
+        0.8,
+        2.0,
+        scheduler::GridStep::None,
+    ));
+    let snap0 = w0.take_worker_snapshot(clock::WorkerId::new(1));
+
+    let mut w1 = scheduler::CutScheduler::new(10);
+    w1.observe_separation(scheduler::SeparationObservation::new(
+        cut::SeparatorSlot::Clique,
+        15,
+        2,
+        1,
+        400,
+    ));
+    w1.finish_round(scheduler::RoundOutcomeSummary::new(
+        18,
+        0.3,
+        1.5,
+        scheduler::GridStep::Stepped,
+    ));
+    let snap1 = w1.take_worker_snapshot(clock::WorkerId::new(2));
+
+    let forward = sched.clone().with_merged_workers(&[snap0, snap1]);
+    let reversed = sched.clone().with_merged_workers(&[snap1, snap0]);
+    assert_eq!(forward.epoch_stats(), reversed.epoch_stats());
+    assert_eq!(forward.all_telemetry(), reversed.all_telemetry());
+}
+
+#[test]
+fn cglp_and_cut_round_respect_cooperative_atomic_bool_cancellation() {
+    let (prob, _, mut lp, mut clk) = build_problem_and_lp(|pb| {
+        let x0 = pb
+            .add_column(column::Column::bounded(0, 2, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x1 = pb
+            .add_column(column::Column::bounded(0, 2, column::Integrality::Integer).unwrap())
+            .unwrap();
+        pb.add_row(row::Row::at_most(
+            vec![(x0, 2), (x1, 2)],
+            3,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        let obj = pb.objective(vec![(x0, -3), (x1, -2)]).unwrap();
+        pb.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        vec![x0, x1]
+    });
+
+    let cancel = AtomicBool::new(true);
+    let stores = structure::Structure::new();
+    let cglp_res = run_single_family(
+        cut::SeparatorSlot::Cglp,
+        &prob,
+        &mut lp,
+        &stores,
+        prob.validity(),
+        100_000,
+        Some(&cancel),
+    );
+    assert_eq!(cglp_res.status, separate::SeparationStatus::Cancelled);
+
+    let mut cut_pool = pool::CutPool::new();
+    let mut cut_sched = scheduler::CutScheduler::new(16);
+    let outcome = round::CutRound::new()
+        .run(
+            &mut lp,
+            &mut cut_pool,
+            &mut cut_sched,
+            &mut clk,
+            round::RoundRequest::new(
+                level::Id::new(0),
+                prob.validity(),
+                &stores,
+                settings::CutSettings::new(),
+            )
+            .with_cancel(Some(&cancel)),
+        )
+        .unwrap();
+    assert_eq!(outcome.stop, round::RoundStop::Cancelled);
+    assert!(cancel.load(Ordering::Relaxed));
+}
+
+proptest! {
+    #[test]
+    fn separated_cuts_never_cut_off_feasible_integer_points(
+        a0 in 2_i64..=9,
+        a1 in 2_i64..=9,
+        a2 in 2_i64..=9,
+        rhs in 3_i64..=14,
+        c0 in 2_i64..=10,
+        c1 in 2_i64..=10,
+        c2 in 1_i64..=8,
+    ) {
+        let mut feasible_points = Vec::new();
+        for x0 in 0_i128..=1 {
+            for x1 in 0_i128..=1 {
+                for x2 in 0_i128..=1 {
+                    let lhs = i128::from(a0) * x0 + i128::from(a1) * x1 + i128::from(a2) * x2;
+                    if lhs <= i128::from(rhs) {
+                        feasible_points.push(vec![x0, x1, x2]);
+                    }
+                }
+            }
+        }
+        prop_assume!(!feasible_points.is_empty());
+
+        let (prob, _, mut lp, mut clk) = build_problem_and_lp(|pb| {
+            let x0 = pb
+                .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+                .unwrap();
+            let x1 = pb
+                .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+                .unwrap();
+            let x2 = pb
+                .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+                .unwrap();
+            pb.add_row(row::Row::at_most(
+                vec![(x0, a0), (x1, a1), (x2, a2)],
+                rhs,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+            let obj = pb.objective(vec![(x0, -c0), (x1, -c1), (x2, -c2)]).unwrap();
+            pb.level(level::Level::new(
+                obj,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+            vec![x0, x1, x2]
+        });
+
+        let mut cut_pool = pool::CutPool::new();
+        let mut cut_sched = scheduler::CutScheduler::new(16);
+        let stores = structure::Structure::new();
+        let outcome = round::CutRound::new()
+            .run(
+                &mut lp,
+                &mut cut_pool,
+                &mut cut_sched,
+                &mut clk,
+                round::RoundRequest::new(
+                    level::Id::new(0),
+                    prob.validity(),
+                    &stores,
+                    settings::CutSettings::new(),
+                ),
+            )
+            .unwrap();
+
+        prop_assert_eq!(outcome.stop, round::RoundStop::Completed);
+        for &rref in &outcome.applied_refs {
+            if let Some(pref) = rref.pool()
+                && let Some(rec) = cut_pool.get(pref)
+            {
+                check_cut_on_points(rec.cut(), &feasible_points);
+                prop_assert!(cut_pool.proof(rref).is_some());
+            }
+        }
+    }
+}

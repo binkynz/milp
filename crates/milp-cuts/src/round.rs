@@ -1,0 +1,482 @@
+//! Cutting-plane round execution (`CutRound`), per-family statistics (`CutStats`), and LP
+//! application/aging integration.
+//!
+//! Coordinates all nine exact separator families against [`lp_node::NodeLp`], [`pool::CutPool`],
+//! [`scheduler::CutScheduler`], and [`clock::WorkClock`] with cooperative [`AtomicBool`]
+//! cancellation and zero `milp_simplex` exposure.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use milp_core::clock;
+use milp_core::model::level as model_level;
+use milp_core::row_origin;
+use milp_core::space::validity;
+use milp_lp::node as lp_node;
+use milp_lp::structure;
+
+use crate::{cut, exact, pool, scheduler, separate, settings};
+
+/// Cumulative cutting-plane counters across a separation round or node loop.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CutStats {
+    /// Candidate cuts generated per [`cut::SeparatorSlot`].
+    pub generated: [u64; cut::SEPARATOR_COUNT],
+    /// Cuts accepted and appended to the LP per [`cut::SeparatorSlot`].
+    pub applied: [u64; cut::SEPARATOR_COUNT],
+    /// Separation work units spent per [`cut::SeparatorSlot`].
+    pub work_by_slot: [u64; cut::SEPARATOR_COUNT],
+    /// Number of rounds executed.
+    pub rounds: u64,
+    /// Number of parked/deactivated slack cuts.
+    pub deactivated: u64,
+}
+
+impl CutStats {
+    /// Creates zeroed [`CutStats`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            generated: [0; cut::SEPARATOR_COUNT],
+            applied: [0; cut::SEPARATOR_COUNT],
+            work_by_slot: [0; cut::SEPARATOR_COUNT],
+            rounds: 0,
+            deactivated: 0,
+        }
+    }
+
+    /// Returns total generated cuts across all nine separator families.
+    #[must_use]
+    pub fn total_generated(&self) -> u64 {
+        self.generated
+            .iter()
+            .copied()
+            .fold(0_u64, u64::saturating_add)
+    }
+
+    /// Returns total applied cuts across all nine separator families.
+    #[must_use]
+    pub fn total_applied(&self) -> u64 {
+        self.applied
+            .iter()
+            .copied()
+            .fold(0_u64, u64::saturating_add)
+    }
+
+    /// Returns generated count for `slot`.
+    #[must_use]
+    pub fn generated_of(&self, slot: cut::SeparatorSlot) -> u64 {
+        self.generated.get(slot.index()).copied().unwrap_or(0)
+    }
+
+    /// Returns applied count for `slot`.
+    #[must_use]
+    pub fn applied_of(&self, slot: cut::SeparatorSlot) -> u64 {
+        self.applied.get(slot.index()).copied().unwrap_or(0)
+    }
+
+    /// Saturatingly merges `other` into `self`.
+    #[must_use]
+    pub fn merged(mut self, other: &Self) -> Self {
+        for i in 0..cut::SEPARATOR_COUNT {
+            if let (Some(dst), Some(&src)) = (self.generated.get_mut(i), other.generated.get(i)) {
+                *dst = dst.saturating_add(src);
+            }
+            if let (Some(dst), Some(&src)) = (self.applied.get_mut(i), other.applied.get(i)) {
+                *dst = dst.saturating_add(src);
+            }
+            if let (Some(dst), Some(&src)) =
+                (self.work_by_slot.get_mut(i), other.work_by_slot.get(i))
+            {
+                *dst = dst.saturating_add(src);
+            }
+        }
+        self.rounds = self.rounds.saturating_add(other.rounds);
+        self.deactivated = self.deactivated.saturating_add(other.deactivated);
+
+        self
+    }
+}
+
+/// Termination reason for a single [`CutRound::run`] execution.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RoundStop {
+    /// Round completed all eligible families and committed selected cuts.
+    #[default]
+    Completed,
+    /// Cooperative cancellation flag halted the round early.
+    Cancelled,
+    /// No active LP relaxation iterate was available on `NodeLp`.
+    NoIterate,
+}
+
+/// Request parameters for executing one cutting-plane separation round via [`CutRound::run`].
+#[non_exhaustive]
+pub struct RoundRequest<'a> {
+    /// Current lexicographic objective level.
+    pub level: model_level::Id,
+    /// Validity scope of the active node's bounds (for example `problem.validity()` or `Validity::below(node)`).
+    pub validity: validity::Validity,
+    /// Precomputed structural knowledge store.
+    pub structure: &'a structure::Structure,
+    /// Cut separation, selection, and purging configuration.
+    pub settings: settings::CutSettings,
+    /// Optional cooperative cancellation flag polled across separators and CGLP subproblems.
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+impl<'a> RoundRequest<'a> {
+    /// Creates a [`RoundRequest`] with default [`settings::CutSettings`] and no cancellation flag.
+    #[must_use]
+    pub fn new(
+        level: model_level::Id,
+        validity: validity::Validity,
+        structure: &'a structure::Structure,
+        settings: settings::CutSettings,
+    ) -> Self {
+        Self {
+            level,
+            validity,
+            structure,
+            settings,
+            cancel: None,
+        }
+    }
+
+    /// Attaches a cooperative cancellation token.
+    #[must_use]
+    pub const fn with_cancel(mut self, cancel: Option<&'a AtomicBool>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+}
+
+/// Result of one cutting-plane separation round returned by [`CutRound::run`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoundOutcome {
+    /// Per-family generated, applied, and work statistics for this round.
+    pub stats: CutStats,
+    /// References of cuts appended to `NodeLp` in this round.
+    pub applied_refs: Vec<row_origin::RowRef>,
+    /// Selection summary from `CutPool`.
+    pub pool_selection: pool::PoolSelection,
+    /// Termination status (`Completed`, `Cancelled`, or `NoIterate`).
+    pub stop: RoundStop,
+}
+
+/// Stateless/reusable cutting-plane round driver operating over persistent [`pool::CutPool`] and
+/// [`scheduler::CutScheduler`] instances.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CutRound;
+
+impl CutRound {
+    /// Creates a [`CutRound`] driver.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Executes one full cutting-plane separation, selection, and LP-append round on `lp`.
+    ///
+    /// Updates `pool`, `scheduler`, and `clock` deterministically.
+    pub fn run(
+        &self,
+        lp: &mut lp_node::NodeLp,
+        pool: &mut pool::CutPool,
+        scheduler: &mut scheduler::CutScheduler,
+        clock: &mut clock::WorkClock,
+        request: RoundRequest<'_>,
+    ) -> Result<RoundOutcome, cut::CutError> {
+        if request
+            .cancel
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return Ok(RoundOutcome {
+                stats: CutStats::new(),
+                applied_refs: Vec::new(),
+                pool_selection: pool::PoolSelection::default(),
+                stop: RoundStop::Cancelled,
+            });
+        }
+
+        let Some(point) = lp.iterate().map(|it| it.col_values()) else {
+            return Ok(RoundOutcome {
+                stats: CutStats::new(),
+                applied_refs: Vec::new(),
+                pool_selection: pool::PoolSelection::default(),
+                stop: RoundStop::NoIterate,
+            });
+        };
+
+        let problem_arc = std::sync::Arc::clone(lp.problem());
+        let problem = problem_arc.as_ref();
+        let col_sides = exact::read_col_bound_sides(lp);
+        let row_sides = exact::read_row_bound_sides(lp);
+        let lineage = lp.lineage().clone();
+        let lineage_opt = lineage.node().map(|_| &lineage);
+
+        let bases = separate::collect_base_inequalities(problem, &row_sides, request.validity);
+        let allocation = scheduler.allocate(request.settings.families);
+        let density = scheduler.density_control();
+
+        let mut stats = CutStats::new();
+        stats.rounds = 1;
+        let mut candidates = Vec::new();
+        let mut slot_work = [0_u64; cut::SEPARATOR_COUNT];
+        let mut slot_generated = [0_u32; cut::SEPARATOR_COUNT];
+        let mut slot_eff_milli = [0_u64; cut::SEPARATOR_COUNT];
+        let mut round_work_spent = 0_u64;
+
+        for slot in cut::SeparatorSlot::ALL {
+            if request
+                .cancel
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                clock.record(clock::CounterFamily::Cut, round_work_spent);
+                return Ok(RoundOutcome {
+                    stats,
+                    applied_refs: Vec::new(),
+                    pool_selection: pool::PoolSelection::default(),
+                    stop: RoundStop::Cancelled,
+                });
+            }
+            if !request.settings.families.runs(slot) {
+                continue;
+            }
+            let fam_budget = allocation.family_budget(slot);
+            if fam_budget == 0 {
+                continue;
+            }
+            let remaining_round = allocation.round_budget().saturating_sub(round_work_spent);
+            if remaining_round == 0 {
+                break;
+            }
+            let budget = fam_budget.min(remaining_round);
+            let env = separate::SeparationEnv {
+                problem,
+                col_sides: &col_sides,
+                row_sides: &row_sides,
+                point: &point,
+                validity: request.validity,
+                level: request.level,
+                lineage: lineage_opt,
+                structure: request.structure,
+                settings: request.settings,
+                budget,
+                cancel: request.cancel,
+            };
+            let res = separate::run_separator(slot, lp, &env, &bases);
+            round_work_spent = round_work_spent.saturating_add(res.work_spent);
+
+            let idx = slot.index();
+            if let Some(cell) = slot_work.get_mut(idx) {
+                *cell = res.work_spent;
+            }
+            if let Some(cell) = stats.work_by_slot.get_mut(idx) {
+                *cell = res.work_spent;
+            }
+            let gen_u32 = u32::try_from(res.cuts.len()).unwrap_or(u32::MAX);
+            if let Some(cell) = slot_generated.get_mut(idx) {
+                *cell = gen_u32;
+            }
+            if let Some(cell) = stats.generated.get_mut(idx) {
+                *cell = u64::from(gen_u32);
+            }
+            let eff_sum_milli: u64 = res
+                .cuts
+                .iter()
+                .map(|c| {
+                    let e = c.efficacy(&point);
+                    if e.is_finite() && e > 0.0 {
+                        (e * 1_000.0).round().clamp(0.0, 1_000_000.0) as u64
+                    } else {
+                        0
+                    }
+                })
+                .fold(0_u64, u64::saturating_add);
+            if let Some(cell) = slot_eff_milli.get_mut(idx) {
+                *cell = eff_sum_milli;
+            }
+
+            candidates.extend(res.cuts);
+            if res.status == separate::SeparationStatus::Cancelled {
+                clock.record(clock::CounterFamily::Cut, round_work_spent);
+                return Ok(RoundOutcome {
+                    stats,
+                    applied_refs: Vec::new(),
+                    pool_selection: pool::PoolSelection::default(),
+                    stop: RoundStop::Cancelled,
+                });
+            }
+        }
+
+        clock.record(clock::CounterFamily::Cut, round_work_spent);
+
+        let base_cap = request.settings.selection.round_cap.as_usize();
+        let scaled_cap = if base_cap == 0 {
+            0
+        } else {
+            let num = u64::from(density.round_cap_scale().numerator());
+            let den = u64::from(density.round_cap_scale().denominator().get());
+            let scaled = u128::from(u64::try_from(base_cap).unwrap_or(u64::MAX))
+                .saturating_mul(u128::from(num))
+                / u128::from(den);
+            usize::try_from(scaled).unwrap_or(usize::MAX).max(1)
+        };
+        let min_eff = request
+            .settings
+            .selection
+            .min_efficacy
+            .approximate()
+            .max(density.min_efficacy());
+
+        let mut sel_req = pool::SelectionRequest::new(
+            problem,
+            &col_sides,
+            request.level,
+            lineage_opt,
+            &point,
+            candidates,
+        )
+        .with_config(request.settings)
+        .with_round_index(scheduler.epoch_stats().rounds_completed);
+        sel_req.min_efficacy_override = Some(min_eff);
+        sel_req.round_cap_override = Some(scaled_cap);
+        sel_req.max_cosine_scale = density.max_cosine_scale();
+
+        let pool_selection = pool.select_and_commit(sel_req);
+        let mut applied_refs = Vec::with_capacity(pool_selection.selected.len());
+        let mut slot_applied = [0_u32; cut::SEPARATOR_COUNT];
+
+        for (rref, cut) in &pool_selection.selected {
+            let append_res = lp.append_cut(cut.terms(), cut.upper(), cut.validity(), *rref)?;
+            pool.settle_append(*rref, append_res, pool::StickyMode::Freeable);
+            if matches!(append_res, lp_node::CutAppended::Applied(_)) {
+                applied_refs.push(*rref);
+                let idx = cut.separator().index();
+                if let Some(cell) = slot_applied.get_mut(idx) {
+                    *cell = cell.saturating_add(1);
+                }
+                if let Some(cell) = stats.applied.get_mut(idx) {
+                    *cell = cell.saturating_add(1);
+                }
+            }
+        }
+
+        for slot in cut::SeparatorSlot::ALL {
+            let idx = slot.index();
+            let w = slot_work.get(idx).copied().unwrap_or(0);
+            let g = slot_generated.get(idx).copied().unwrap_or(0);
+            let a = slot_applied.get(idx).copied().unwrap_or(0);
+            let e = slot_eff_milli.get(idx).copied().unwrap_or(0);
+            if w > 0 || g > 0 || a > 0 {
+                scheduler
+                    .observe_separation(scheduler::SeparationObservation::new(slot, w, g, a, e));
+            }
+        }
+
+        Ok(RoundOutcome {
+            stats,
+            applied_refs,
+            pool_selection,
+            stop: RoundStop::Completed,
+        })
+    }
+
+    /// Completes a round after LP re-solve, aging/deactivating slack pool cuts and updating
+    /// `scheduler` with dual progress.
+    pub fn settle_post_resolve(
+        &self,
+        lp: &mut lp_node::NodeLp,
+        pool: &mut pool::CutPool,
+        scheduler: &mut scheduler::CutScheduler,
+        fresh_refs: &[row_origin::RowRef],
+        purge: settings::PurgeConfig,
+        summary: scheduler::RoundOutcomeSummary,
+    ) -> Result<usize, cut::CutError> {
+        let fresh_pool: Vec<row_origin::PoolRef> =
+            fresh_refs.iter().filter_map(|r| r.pool()).collect();
+        let deactivated = pool.age_and_deactivate(lp, &fresh_pool, purge)?;
+        scheduler.finish_round(summary);
+
+        Ok(deactivated.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::clock;
+    use milp_core::model::{builder, column, level, row};
+    use milp_lp::{node, solver, structure};
+
+    use crate::{pool, round, scheduler, settings};
+
+    #[test]
+    fn round_separates_fractional_knapsack_cut() {
+        let mut pb = builder::Builder::new();
+        let x = pb
+            .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let y = pb
+            .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+            .unwrap();
+        pb.add_row(row::Row::at_most(
+            vec![(x, 2), (y, 2)],
+            3,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        let obj = pb.objective(vec![(x, -3), (y, -2)]).unwrap();
+        pb.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let problem = Arc::new(pb.build());
+        let root_level = level::Id::new(0);
+
+        let mut lp = node::NodeLp::new(Arc::clone(&problem), solver::LpOptions::default()).unwrap();
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let lp_out = lp
+            .solve_with_cancel(node::NodeSolveRequest::default(), &mut clk, None)
+            .unwrap();
+
+        let mut cut_pool = pool::CutPool::new();
+        let mut cut_scheduler =
+            scheduler::CutScheduler::new(16).with_node_entered(scheduler::ContextMode::Root);
+        let stores = structure::Structure::new();
+        let driver = round::CutRound::new();
+
+        let outcome = driver
+            .run(
+                &mut lp,
+                &mut cut_pool,
+                &mut cut_scheduler,
+                &mut clk,
+                round::RoundRequest::new(
+                    root_level,
+                    problem.validity(),
+                    &stores,
+                    settings::CutSettings::standard(),
+                ),
+            )
+            .unwrap();
+
+        assert!(
+            !outcome.applied_refs.is_empty(),
+            "lp_out={lp_out:?}, stats={:?}, stop={:?}, sel={:?}",
+            outcome.stats,
+            outcome.stop,
+            outcome.pool_selection
+        );
+    }
+}

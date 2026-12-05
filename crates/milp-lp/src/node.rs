@@ -15,6 +15,7 @@
 pub mod cuts;
 mod manage;
 mod solve;
+pub mod view;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -27,7 +28,7 @@ use milp_core::model::{
     value as model_value,
 };
 use milp_core::space::{node as space_node, validity};
-use milp_core::{domain, invariant as core_invariant, row_origin};
+use milp_core::{clock, domain, invariant as core_invariant, row_origin};
 use milp_exact::number;
 use milp_simplex::{
     bound as simplex_bound, column as simplex_column, engine as simplex_engine, row as simplex_row,
@@ -191,7 +192,10 @@ pub struct NodeLp {
     pub(crate) cuts: cuts::CutTable,
     pub(crate) vub_holds: cuts::VubHoldTable,
     pub(crate) lineage: space_node::Lineage,
+    pub(crate) engine_to_problem_col: BTreeMap<simplex_column::Id, model_col::Id>,
     pub(crate) engine_to_problem_row: BTreeMap<simplex_row::Id, model_row::Id>,
+    pub(crate) built_col_bounds: Vec<simplex_column::Bounds>,
+    pub(crate) built_row_bounds: BTreeMap<simplex_row::Id, simplex_column::Bounds>,
     pub(crate) pivots_offset: u64,
 }
 
@@ -338,6 +342,130 @@ impl NodeLp {
             &self.lineage,
         )
     }
+
+    /// Queries active column bounds paired with exact vs steering [`view::SideAuthority`].
+    #[must_use]
+    pub fn col_bound_sides(&self, col: model_col::Id) -> Option<view::BoundSides> {
+        let bounds = self.col_bounds(col)?;
+        let model_col_def = self.problem.columns().get(col)?;
+        let built = self.built_col_bounds.get(col.slot())?;
+        let lower = if !model_col_def.lower().is_free() || bounds.lower() != built.lower() {
+            view::SideAuthority::Exact
+        } else {
+            view::SideAuthority::Steering
+        };
+        let upper = if !model_col_def.upper().is_free() || bounds.upper() != built.upper() {
+            view::SideAuthority::Exact
+        } else {
+            view::SideAuthority::Steering
+        };
+
+        Some(view::BoundSides::new(bounds, lower, upper))
+    }
+
+    /// Queries active or held problem row bounds paired with exact vs steering
+    /// [`view::SideAuthority`].
+    #[must_use]
+    pub fn row_bound_sides(&self, row: model_row::Id) -> Option<view::BoundSides> {
+        let model_row_def = self.problem.rows().get(row)?;
+        let (prob_lo, prob_hi) = model_row_def.bounds();
+        if let Some(eng_row) = self.ids.row(row) {
+            let bounds = self.row_bounds(row)?;
+            let built = self.built_row_bounds.get(&eng_row);
+            let lower = if prob_lo.is_some() || built.is_some_and(|b| bounds.lower() != b.lower()) {
+                view::SideAuthority::Exact
+            } else {
+                view::SideAuthority::Steering
+            };
+            let upper = if prob_hi.is_some() || built.is_some_and(|b| bounds.upper() != b.upper()) {
+                view::SideAuthority::Exact
+            } else {
+                view::SideAuthority::Steering
+            };
+
+            return Some(view::BoundSides::new(bounds, lower, upper));
+        }
+
+        let held = self.vub_holds.held_row(row)?;
+        let lower = if prob_lo.is_some() {
+            view::SideAuthority::Exact
+        } else {
+            view::SideAuthority::Steering
+        };
+        let upper = if prob_hi.is_some() {
+            view::SideAuthority::Exact
+        } else {
+            view::SideAuthority::Steering
+        };
+
+        Some(view::BoundSides::new(held.interval, lower, upper))
+    }
+
+    /// Returns a read-only view of the most recent optimal or budget-stopped LP iterate, if
+    /// unchanged since the solve.
+    #[must_use]
+    pub fn iterate(&self) -> Option<view::NodeIterate<'_>> {
+        let iterate = self.engine.iterate()?;
+
+        Some(view::NodeIterate::new(iterate, &self.ids, &self.cuts))
+    }
+
+    /// Returns a read-only view of the optimal simplex basis and `B^{-1}` tableau rows, if the
+    /// last solve ended optimal and no state mutation occurred since.
+    #[must_use]
+    pub fn tableau(&mut self) -> Option<view::NodeTableau<'_>> {
+        let tableau = self.engine.tableau()?;
+
+        Some(view::NodeTableau::new(
+            tableau,
+            &self.ids,
+            &self.cuts,
+            &self.engine_to_problem_col,
+            &self.engine_to_problem_row,
+        ))
+    }
+
+    /// Opens [`view::NodeTableau`], runs `f`, and charges all BTRAN/pricing work to `clock`.
+    pub fn with_tableau<R>(
+        &mut self,
+        clock: &mut clock::WorkClock,
+        f: impl FnOnce(&mut view::NodeTableau<'_>) -> R,
+    ) -> Option<R> {
+        let before = self.engine.counters();
+        let result = {
+            let mut tab = self.tableau()?;
+            f(&mut tab)
+        };
+        let after = self.engine.counters();
+        solver::record_counters(clock, before, after);
+
+        Some(result)
+    }
+
+    /// Returns snapshots of all currently active appended cuts in canonical reference order.
+    #[must_use]
+    pub fn active_cuts_list(&self) -> Vec<cuts::ActiveCut> {
+        self.cuts.active_cuts()
+    }
+
+    /// Returns snapshot metadata for active cut `row_ref`, or `None` if absent or deactivated.
+    #[must_use]
+    pub fn active_cut(&self, row_ref: row_origin::RowRef) -> Option<cuts::ActiveCut> {
+        self.cuts.active_cut(row_ref)
+    }
+
+    /// Returns `Some(true)` if `row_ref` is registered and deactivated, `Some(false)` if active, or
+    /// `None` if unknown.
+    #[must_use]
+    pub fn is_cut_deactivated(&self, row_ref: row_origin::RowRef) -> Option<bool> {
+        self.cuts.get(row_ref).map(|rec| rec.deactivated)
+    }
+
+    /// Returns the validity scope stored for appended cut `row_ref`, if registered.
+    #[must_use]
+    pub fn cut_validity(&self, row_ref: row_origin::RowRef) -> Option<validity::Validity> {
+        self.cuts.get(row_ref).map(|rec| rec.validity)
+    }
 }
 
 #[cfg(test)]
@@ -438,5 +566,36 @@ mod tests {
             node::CutAppended::Applied(_)
         ));
         assert_eq!(nlp.active_cuts(level::Id::new(0)), 1);
+        assert_eq!(nlp.active_cuts_list().len(), 1);
+        assert_eq!(nlp.is_cut_deactivated(cut_ref), Some(false));
+
+        let re_solved = nlp
+            .solve_with_cancel(node::NodeSolveRequest::default(), &mut clk, None)
+            .unwrap();
+        assert!(matches!(re_solved, node::NodeOutcome::Optimal { .. }));
+
+        let iterate = nlp.iterate().unwrap();
+        assert_eq!(iterate.col_values().len(), 2);
+        assert!(iterate.cut_status(cut_ref).is_some());
+
+        let col_sides = nlp.col_bound_sides(x).unwrap();
+        assert!(col_sides.is_fully_exact());
+        let row_sides = nlp.row_bound_sides(row::Id::new(0)).unwrap();
+        assert_eq!(row_sides.exact_lower(), Some(4));
+        assert_eq!(row_sides.exact_upper(), None);
+
+        let before_work = clk.spent_raw();
+        let header_len = nlp
+            .with_tableau(&mut clk, |tab| {
+                let hdr = tab.header();
+                let mut inv = Vec::new();
+                for entry in &hdr {
+                    tab.inverse_row(entry.position, &mut inv).unwrap();
+                }
+                hdr.len()
+            })
+            .unwrap();
+        assert_eq!(header_len, 2);
+        assert!(clk.spent_raw() >= before_work);
     }
 }

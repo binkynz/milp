@@ -8,6 +8,14 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
+- `feat(cuts)`: added the published `milp-cuts` crate with zero `milp-simplex` types in its public
+  API, implementing nine exact cutting-plane separators (`Knapsack`, `Mir`, `Clique` with
+  odd-cycles over `milp_lp::structure::Structure`, `ZeroHalf`, `Flow`, `StrongCg`, `Gomory`,
+  `Implied`, and cooperative-cancellation `Cglp` via `Engine::solve_with_cancel`), exact
+  `i64`/`i128` validation and eviction-safe `CutProof` derivation archives, a `Validity`-scoped
+  persistent `CutPool`, a persistent cross-node `CutScheduler` with canonical
+  `WorkerCutSnapshot` synchronization, and simplex-free `milp_lp::node::NodeLp` opaque iterate,
+  tableau, bound-authority, and active-cut read views.
 - `feat(presolve)`: added the standalone `milp-presolve` crate with zero `milp-simplex`
   dependency, implementing exact `i128`/rational MILP reductions (activity tightening, implied
   integers, GCD scaling, binary coefficient tightening, parallel rows, equality/singleton

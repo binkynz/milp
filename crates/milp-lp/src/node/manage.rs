@@ -43,10 +43,26 @@ impl node::NodeLp {
         let settings = solve::build_node_settings(options, num_rows);
         let engine = simplex_engine::Engine::new(Arc::new(built), settings);
 
+        let mut engine_to_problem_col = BTreeMap::new();
+        let mut built_col_bounds = Vec::with_capacity(problem.columns().len());
+        for (id, _) in problem.columns().iter() {
+            if let Some(eng_col) = engine_ids.column(id) {
+                engine_to_problem_col.insert(eng_col, id);
+                let bounds = engine
+                    .bounds(simplex_bound::Target::Column(eng_col))
+                    .unwrap_or(simplex_column::Bounds::ZERO);
+                built_col_bounds.push(bounds);
+            }
+        }
+
         let mut engine_to_problem_row = BTreeMap::new();
+        let mut built_row_bounds = BTreeMap::new();
         for (id, _) in problem.rows().iter() {
             if let Some(eng_row) = engine_ids.row(id) {
                 engine_to_problem_row.insert(eng_row, id);
+                if let Some(bounds) = engine.bounds(simplex_bound::Target::Row(eng_row)) {
+                    built_row_bounds.insert(eng_row, bounds);
+                }
             }
         }
 
@@ -74,7 +90,10 @@ impl node::NodeLp {
             cuts: cuts::CutTable::default(),
             vub_holds,
             lineage: space_node::Lineage::default(),
+            engine_to_problem_col,
             engine_to_problem_row,
+            built_col_bounds,
+            built_row_bounds,
             pivots_offset: 0,
         })
     }
@@ -104,7 +123,8 @@ impl node::NodeLp {
             .append_row(simplex_terms, simplex_row::Range::AtMost(upper))
         {
             Ok(id) => {
-                let engine_row = self.cuts.insert(row_ref, id, validity);
+                let stored_terms: Arc<[(model_col::Id, i64)]> = Arc::from(terms);
+                let engine_row = self.cuts.insert(row_ref, id, stored_terms, upper, validity);
                 self.loaded_basis = None;
                 Ok(node::CutAppended::Applied(engine_row))
             }

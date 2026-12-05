@@ -2,6 +2,7 @@
 //! [`crate::node::NodeLp`].
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use milp_core::model::{column as model_col, level as model_level, row as model_row};
 use milp_core::{domain, row_origin, space::validity};
@@ -42,10 +43,44 @@ pub enum NodeRowOrigin {
     Unmapped,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Snapshot metadata of an active appended cutting plane in [`crate::node::NodeLp`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveCut {
+    /// Cut pool or local cut identifier.
+    pub row_ref: row_origin::RowRef,
+    /// Canonical `(column, coefficient)` terms of `sum(terms) <= upper`.
+    pub terms: Vec<(model_col::Id, i64)>,
+    /// Integer right-hand side `upper`.
+    pub upper: i64,
+    /// Level and subtree validity scope attached to the cut.
+    pub validity: validity::Validity,
+}
+
+impl ActiveCut {
+    /// Creates an [`ActiveCut`] record.
+    #[must_use]
+    pub fn new(
+        row_ref: row_origin::RowRef,
+        terms: Vec<(model_col::Id, i64)>,
+        upper: i64,
+        validity: validity::Validity,
+    ) -> Self {
+        Self {
+            row_ref,
+            terms,
+            upper,
+            validity,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CutRecord {
     pub(crate) row_ref: row_origin::RowRef,
     pub(crate) engine_row: EngineRow,
+    pub(crate) terms: Arc<[(model_col::Id, i64)]>,
+    pub(crate) upper: i64,
     pub(crate) validity: validity::Validity,
     pub(crate) deactivated: bool,
 }
@@ -72,12 +107,16 @@ impl CutTable {
         &mut self,
         row_ref: row_origin::RowRef,
         id: simplex_row::Id,
+        terms: Arc<[(model_col::Id, i64)]>,
+        upper: i64,
         validity: validity::Validity,
     ) -> EngineRow {
         let engine_row = EngineRow::new(self.generation, id);
         let record = CutRecord {
             row_ref,
             engine_row,
+            terms,
+            upper,
             validity,
             deactivated: false,
         };
@@ -85,6 +124,33 @@ impl CutTable {
         self.by_engine.insert(id, row_ref);
 
         engine_row
+    }
+
+    pub(crate) fn active_cuts(&self) -> Vec<ActiveCut> {
+        self.by_ref
+            .values()
+            .filter(|rec| !rec.deactivated)
+            .map(|rec| ActiveCut {
+                row_ref: rec.row_ref,
+                terms: rec.terms.to_vec(),
+                upper: rec.upper,
+                validity: rec.validity,
+            })
+            .collect()
+    }
+
+    pub(crate) fn active_cut(&self, row_ref: row_origin::RowRef) -> Option<ActiveCut> {
+        let rec = self.by_ref.get(&row_ref)?;
+        if rec.deactivated {
+            return None;
+        }
+
+        Some(ActiveCut {
+            row_ref: rec.row_ref,
+            terms: rec.terms.to_vec(),
+            upper: rec.upper,
+            validity: rec.validity,
+        })
     }
 
     pub(crate) fn get(&self, row_ref: row_origin::RowRef) -> Option<&CutRecord> {

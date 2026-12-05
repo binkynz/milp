@@ -697,6 +697,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "milp-cuts"
+version = "0.1.0-dev"
+dependencies = [
+ "milp-core",
+ "milp-exact",
+ "milp-lp",
+ "milp-simplex",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
+ "proptest",
+ "thiserror",
+]
+
+[[package]]
 name = "milp-exact"
 version = "0.1.0-dev"
 dependencies = [
