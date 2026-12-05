@@ -11,6 +11,7 @@
 //! - Michael Perregaard, Egon Balas (2001). Generating cuts from multiple-term disjunctions.
 //!   In IPCO 2001, Lecture Notes in Computer Science 2081, Springer, pp. 348-360.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -64,7 +65,7 @@ impl SplitTrace {
         &self,
         formulation: &formulation::Formulation,
     ) -> Option<derivation::Split> {
-        let rows = gomory::RowMap::from_rows(formulation.rows());
+        let rows = gomory::RowMap::from_formulation(formulation, BTreeMap::new());
         let build_arm = |trace: &ArmTrace| -> Option<Vec<(derivation::Premised, i128)>> {
             let mut weights = Vec::new();
             if trace.assumed > 0 {
@@ -198,7 +199,7 @@ impl SplitTrace {
         if self.validity != boxes.validity() {
             return false;
         }
-        let rows = gomory::RowMap::from_rows(formulation.rows());
+        let rows = gomory::RowMap::from_formulation(formulation, BTreeMap::new());
         let arms_admitted = self.arms.iter().all(|arm| {
             arm.columns.iter().all(|&(col, side, val, weight)| {
                 weight > 0 && column_side_holds(boxes, col, side, val)
@@ -1099,6 +1100,59 @@ impl<'a> Cglp<'a> {
                 arm1_row_bounds.push(((r.id, r.side), r.bound_val));
             }
         }
+        let cancel_opposing =
+            |rows: &mut Vec<(row::Id, bound::Side, Option<cut::RowRef>, i128)>,
+             bounds: &mut Vec<((row::Id, bound::Side), i64)>| {
+                let mut by_id: BTreeMap<
+                    row::Id,
+                    (
+                        Option<(Option<cut::RowRef>, i128, i64)>,
+                        Option<(Option<cut::RowRef>, i128, i64)>,
+                    ),
+                > = BTreeMap::new();
+                for (&(id, side, cut_ref, weight), &(_, bound_val)) in
+                    rows.iter().zip(bounds.iter())
+                {
+                    let slot = by_id.entry(id).or_insert((None, None));
+                    match side {
+                        bound::Side::Upper => slot.0 = Some((cut_ref, weight, bound_val)),
+                        bound::Side::Lower => slot.1 = Some((cut_ref, weight, bound_val)),
+                    }
+                }
+                rows.clear();
+                bounds.clear();
+                for (id, (upper, lower)) in by_id {
+                    match (upper, lower) {
+                        (Some((up_ref, w_up, b_up)), Some((lo_ref, w_lo, b_lo)))
+                            if b_up == b_lo =>
+                        {
+                            match w_up.cmp(&w_lo) {
+                                Ordering::Greater => {
+                                    rows.push((id, bound::Side::Upper, up_ref, w_up - w_lo));
+                                    bounds.push(((id, bound::Side::Upper), b_up));
+                                }
+                                Ordering::Less => {
+                                    rows.push((id, bound::Side::Lower, lo_ref, w_lo - w_up));
+                                    bounds.push(((id, bound::Side::Lower), b_lo));
+                                }
+                                Ordering::Equal => {}
+                            }
+                        }
+                        (up, lo) => {
+                            if let Some((up_ref, w_up, b_up)) = up {
+                                rows.push((id, bound::Side::Upper, up_ref, w_up));
+                                bounds.push(((id, bound::Side::Upper), b_up));
+                            }
+                            if let Some((lo_ref, w_lo, b_lo)) = lo {
+                                rows.push((id, bound::Side::Lower, lo_ref, w_lo));
+                                bounds.push(((id, bound::Side::Lower), b_lo));
+                            }
+                        }
+                    }
+                }
+            };
+        cancel_opposing(&mut arm0_rows, &mut arm0_row_bounds);
+        cancel_opposing(&mut arm1_rows, &mut arm1_row_bounds);
         *raw0.entry(binary).or_insert(0) = raw0
             .get(&binary)
             .copied()
@@ -1203,7 +1257,9 @@ impl<'a> Cglp<'a> {
                     }
                     continue;
                 }
-                let gap = (a1 - a0).abs();
+                let Some(gap) = a1.checked_sub(a0).and_then(i128::checked_abs) else {
+                    continue;
+                };
                 if let Some(lo) = bounds.lower {
                     let coeff = a0.min(a1);
                     if let Some(delta_rhs) = gap.checked_mul(i128::from(lo)) {
@@ -1401,14 +1457,12 @@ impl<'a> Cglp<'a> {
         });
 
         #[cfg(any(test, feature = "testing"))]
-        if !trace.replay_matches(formulation, self.boxes, &cut) {
-            return None;
-        }
-        #[cfg(any(test, feature = "testing"))]
         {
-            let split = trace.stated(formulation)?;
-            debug_assert!(arm_holds_split(&split, 0, formulation, self.boxes) != Some(false));
-            debug_assert!(arm_holds_split(&split, 1, formulation, self.boxes) != Some(false));
+            debug_assert!(trace.replay_matches(formulation, self.boxes, &cut));
+            if let Some(split) = trace.stated(formulation) {
+                debug_assert!(arm_holds_split(&split, 0, formulation, self.boxes) != Some(false));
+                debug_assert!(arm_holds_split(&split, 1, formulation, self.boxes) != Some(false));
+            }
         }
 
         Some(cut.proven(pool::Proof::Split(trace)))

@@ -781,7 +781,8 @@ pub mod run {
                 return Ok(spent);
             };
             let mut value = value;
-            let (mut ran_out, mut lowered, mut last_outcome) = (None, false, None);
+            let (mut ran_out, mut lowered, mut last_outcome) =
+                (None, ChildProgress::Unimproved, None);
             let mode = match shadow {
                 true => RunMode::Shadow,
                 false => RunMode::Active,
@@ -819,16 +820,16 @@ pub mod run {
                     (mode, cap, took),
                     (&mut spent, &mut kept, &mut value),
                 )?;
-                if !improved {
+                if improved == ChildProgress::Unimproved {
                     break;
                 }
-                lowered = true;
+                lowered = ChildProgress::Improved;
             }
             if carried == neighbourhood::Reference::Level {
-                self.cursor.ran_out = ran_out.filter(|_| !lowered);
+                self.cursor.ran_out = ran_out.filter(|_| lowered == ChildProgress::Unimproved);
             }
 
-            if !lowered
+            if lowered == ChildProgress::Unimproved
                 && !shadow
                 && milp_core::space::shared::Shared::open(state)
                 && !net.fired()
@@ -861,7 +862,7 @@ pub mod run {
                         )?;
                     }
                 }
-                if !lowered
+                if lowered == ChildProgress::Unimproved
                     && settings.proximity == propagate::Switch::On
                     && beyond.less(spent).get() > 0
                     && let Some(target_linear) = proximity_target(&mip, state, level.id(), value)
@@ -892,15 +893,15 @@ pub mod run {
                         )?;
                     }
                 }
-                if !lowered
+                if lowered == ChildProgress::Unimproved
                     && settings.local_branching == propagate::Switch::On
                     && beyond.less(spent).get() > 0
                 {
                     let binaries = heur_neighbourhood::LocalBranching::binaries(&mip);
-                    let k = usize::try_from(settings.radius)
+                    let k = usize::try_from(settings.radius.get())
                         .unwrap_or(20)
                         .min(binaries / 4)
-                        .max(4);
+                        .max(usize::try_from(neighbourhood::Radius::MIN).unwrap_or(4));
                     let lb_cap = cap
                         .min(work::Units::new(self.run.grain().get().saturating_mul(16)))
                         .min(beyond.less(spent));
@@ -925,10 +926,10 @@ pub mod run {
                             (mode, lb_cap, took),
                             (&mut spent, &mut kept, &mut value),
                         )?;
-                        if !lowered
+                        if lowered == ChildProgress::Unimproved
                             && outcome == "none"
                             && let Some(wide_k) = k.checked_mul(2).filter(|wide| *wide < binaries)
-                            && beyond.less(spent) >= self.run.grain()
+                            && beyond.less(spent).get() > 0
                         {
                             let wide_cap = cap
                                 .min(work::Units::new(self.run.grain().get().saturating_mul(16)))
@@ -1105,6 +1106,12 @@ pub mod run {
         pub(crate) mode: RunMode,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ChildProgress {
+        Unimproved,
+        Improved,
+    }
+
     impl<'p, A: lowered::Lowered> neighbourhood::Neighbourhood<'p, A> {
         fn finish_child<K>(
             &self,
@@ -1117,7 +1124,7 @@ pub mod run {
                 &mut point::Point,
                 &mut milp_core::model::value::Value,
             ),
-        ) -> Result<bool, invariant::Error>
+        ) -> Result<ChildProgress, invariant::Error>
         where
             K: state::Domain<Method = method::Kind, Witness = A::Witness>,
         {
@@ -1150,7 +1157,7 @@ pub mod run {
                 );
             }
             let Some(found) = searched.into_found().filter(|found| found.worth < *value) else {
-                return Ok(false);
+                return Ok(ChildProgress::Unimproved);
             };
             (*kept, *value) = (found.solution.point().clone(), found.worth);
             if !shadow {
@@ -1165,7 +1172,7 @@ pub mod run {
                 });
             }
 
-            Ok(true)
+            Ok(ChildProgress::Improved)
         }
     }
 
@@ -1503,6 +1510,37 @@ impl Stall {
     }
 }
 
+/// Checked Hamming-ball radius `k >= Radius::MIN` for local branching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Radius(u32);
+
+impl Radius {
+    /// Minimum admissible local-branching radius (`4`).
+    pub const MIN: u32 = 4;
+
+    /// Default local-branching radius (`20`).
+    pub const DEFAULT: Radius = Radius(20);
+
+    /// Constructs a validated local-branching radius, returning `None` when `value < Radius::MIN`.
+    pub const fn new(value: u32) -> Option<Radius> {
+        match value >= Radius::MIN {
+            true => Some(Radius(value)),
+            false => None,
+        }
+    }
+
+    /// Returns the validated integer radius.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl Default for Radius {
+    fn default() -> Radius {
+        Radius::DEFAULT
+    }
+}
+
 /// Configuration for the post-member [`Neighbourhood`] search pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Settings {
@@ -1535,7 +1573,7 @@ pub struct Settings {
     /// Run a proximity-search feasibility child MIP when RINS fails to improve on tight gaps.
     pub proximity: crate::tree::propagate::Switch,
     /// Hamming-ball radius `k` used for local branching.
-    pub radius: u32,
+    pub radius: Radius,
 }
 
 impl Default for Settings {
@@ -1555,7 +1593,7 @@ impl Default for Settings {
             soft_rins: crate::tree::propagate::Switch::Off,
             local_branching: crate::tree::propagate::Switch::Off,
             proximity: crate::tree::propagate::Switch::Off,
-            radius: 20,
+            radius: Radius::DEFAULT,
         }
     }
 }

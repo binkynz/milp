@@ -1077,6 +1077,10 @@ impl Basis {
         )
     }
 
+    pub(crate) fn clear_shortlist(&mut self) {
+        self.pricing.clear_shortlist();
+    }
+
     pub(crate) fn leaving(
         &mut self,
         state: &state::State,

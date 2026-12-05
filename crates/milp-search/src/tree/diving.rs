@@ -899,6 +899,37 @@ pub(crate) mod lp_jump {
     const JUMP_SAMPLE: u32 = 25;
     const WEIGHT_CAP: u64 = 1 << 20;
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum VariableMix {
+        PureInteger,
+        Mixed,
+    }
+
+    impl VariableMix {
+        fn of(problem: &problem::MipProblem) -> VariableMix {
+            match problem
+                .columns()
+                .iter()
+                .any(|(_, c)| c.integrality() == column::Integrality::Continuous)
+            {
+                true => VariableMix::Mixed,
+                false => VariableMix::PureInteger,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum JumpOutcome {
+        Unimproved,
+        Improved,
+    }
+
+    struct JumpShot {
+        spent: work::Units,
+        read: u64,
+        outcome: JumpOutcome,
+    }
+
     impl<'d, 'c, S, A> super::Dive<'d, 'c, S, A>
     where
         S: shared::Shared<Witness = A::Witness>,
@@ -920,15 +951,12 @@ pub(crate) mod lp_jump {
             if nonzeros == 0 || nonzeros > MAX_NONZEROS {
                 return work::Units::new(0);
             }
-            let has_continuous = problem
-                .columns()
-                .iter()
-                .any(|(_, c)| c.integrality() == column::Integrality::Continuous);
+            let mix = VariableMix::of(problem);
             let (bounds, lp_values) = self.read_rapid_state(vertex);
             let mut total_work = work::Units::new(0);
             // On mixed-integer problems, first try jumping over pure-integer rows only so continuous
             // equalities cannot block integer feasibility, then submit for exact continuous completion.
-            if has_continuous
+            if mix == VariableMix::Mixed
                 && ncols <= 10_000
                 && let Some(pure_rows) =
                     first::rows::Rows::with_bounds_pure_integer(problem, &bounds)
@@ -1028,7 +1056,7 @@ pub(crate) mod lp_jump {
                     false => 8_000_usize,
                 };
                 let submit_ok = broken == 0
-                    || (has_continuous
+                    || (mix == VariableMix::Mixed
                         && ncols <= mixed_cap
                         && attempt == 0
                         && broken <= (row_count / 2).max(4));
@@ -1064,16 +1092,13 @@ pub(crate) mod lp_jump {
             if nonzeros == 0 || nonzeros > MAX_NONZEROS {
                 return work::Units::new(0);
             }
-            let has_continuous = problem
-                .columns()
-                .iter()
-                .any(|(_, c)| c.integrality() == column::Integrality::Continuous);
-            if !has_continuous && ncols < 500 {
+            let mix = VariableMix::of(problem);
+            if mix == VariableMix::PureInteger && ncols < 500 {
                 return work::Units::new(0);
             }
             let scaled_polish =
                 self.context.settings().diving.scaled_polish == propagate::Switch::On;
-            if has_continuous
+            if mix == VariableMix::Mixed
                 && match scaled_polish {
                     true => {
                         !matches!(node_index, 0 | 48)
@@ -1099,21 +1124,20 @@ pub(crate) mod lp_jump {
             }
             let obj_offset = listed_level.offset();
             let Some((mut cur_linear, mut inc_seed)) =
-                self.current_incumbent_linear(&obj_terms, obj_offset, has_continuous)
+                self.current_incumbent_linear(&obj_terms, obj_offset, mix)
             else {
                 return work::Units::new(0);
             };
             let (bounds, lp_values) = self.read_rapid_state(vertex);
             let lp_seed = threshold_seed(&bounds, &lp_values, 0.5);
-            if has_continuous {
+            if mix == VariableMix::Mixed {
                 merge_continuous(problem, &lp_seed, &mut inc_seed);
             }
             let bnd_linear = node_bound
                 .known()
-                .and_then(|val| {
-                    if has_continuous {
-                        Some(val.floor().saturating_sub(obj_offset))
-                    } else {
+                .and_then(|val| match mix {
+                    VariableMix::Mixed => Some(val.floor().saturating_sub(obj_offset)),
+                    VariableMix::PureInteger => {
                         val.integral().map(|b| b.saturating_sub(obj_offset))
                     }
                 })
@@ -1141,7 +1165,7 @@ pub(crate) mod lp_jump {
                 let scale = cur_linear.saturating_abs().max(b.saturating_abs()).max(1);
                 gap.saturating_mul(20) <= scale
             };
-            if has_continuous && !bnd_linear.is_some_and(close_enough) {
+            if mix == VariableMix::Mixed && !bnd_linear.is_some_and(close_enough) {
                 return work::Units::new(0);
             }
             // At mid-tree nodes (`node_index > 0`), only run polish jump when the integer gap is very
@@ -1166,29 +1190,29 @@ pub(crate) mod lp_jump {
                 let cap = (budget_entries / 2)
                     .max(init_est.saturating_add(128_000))
                     .min(budget_entries);
-                let (work_spent, read, improved) = self.jump_with_target(
+                let shot = self.jump_with_target(
                     &bounds,
                     &lp_seed,
                     (&obj_terms, bnd),
-                    (cap, pass_idx, has_continuous),
+                    (cap, pass_idx, mix),
                 );
-                total_work = total_work.add(work_spent);
-                budget_entries = budget_entries.saturating_sub(read);
+                total_work = total_work.add(shot.spent);
+                budget_entries = budget_entries.saturating_sub(shot.read);
                 pass_idx = pass_idx.saturating_add(1);
                 if !self.shared.open() {
                     return total_work;
                 }
-                if improved
+                if shot.outcome == JumpOutcome::Improved
                     && let Some((new_lin, mut new_vec)) =
-                        self.current_incumbent_linear(&obj_terms, obj_offset, has_continuous)
+                        self.current_incumbent_linear(&obj_terms, obj_offset, mix)
                 {
-                    if has_continuous {
+                    if mix == VariableMix::Mixed {
                         merge_continuous(self.lp.formulation().problem(), &lp_seed, &mut new_vec);
                     }
                     cur_linear = new_lin;
                     inc_seed = new_vec;
                 } else if scaled_polish
-                    && !improved
+                    && shot.outcome == JumpOutcome::Unimproved
                     && self.shared.open()
                     && budget_entries >= init_est.saturating_add(64_000)
                 {
@@ -1198,23 +1222,20 @@ pub(crate) mod lp_jump {
                         let mid_cap = (budget_entries / 2)
                             .max(init_est.saturating_add(128_000))
                             .min(budget_entries);
-                        let (mw, mr, mimp) = self.jump_with_target(
+                        let mid_shot = self.jump_with_target(
                             &bounds,
                             &lp_seed,
                             (&obj_terms, mid_target),
-                            (mid_cap, pass_idx, has_continuous),
+                            (mid_cap, pass_idx, mix),
                         );
-                        total_work = total_work.add(mw);
-                        budget_entries = budget_entries.saturating_sub(mr);
+                        total_work = total_work.add(mid_shot.spent);
+                        budget_entries = budget_entries.saturating_sub(mid_shot.read);
                         pass_idx = pass_idx.saturating_add(1);
-                        if mimp
-                            && let Some((new_lin, mut new_vec)) = self.current_incumbent_linear(
-                                &obj_terms,
-                                obj_offset,
-                                has_continuous,
-                            )
+                        if mid_shot.outcome == JumpOutcome::Improved
+                            && let Some((new_lin, mut new_vec)) =
+                                self.current_incumbent_linear(&obj_terms, obj_offset, mix)
                         {
-                            if has_continuous {
+                            if mix == VariableMix::Mixed {
                                 merge_continuous(
                                     self.lp.formulation().problem(),
                                     &lp_seed,
@@ -1245,37 +1266,34 @@ pub(crate) mod lp_jump {
                 let cap = (budget_entries / 2)
                     .max(init_est.saturating_add(128_000))
                     .min(budget_entries);
-                let (work_spent, read, improved) = self.jump_with_target(
+                let shot = self.jump_with_target(
                     &bounds,
                     &inc_seed,
                     (&obj_terms, target),
-                    (cap, pass_idx, has_continuous),
+                    (cap, pass_idx, mix),
                 );
-                total_work = total_work.add(work_spent);
-                budget_entries = budget_entries.saturating_sub(read);
+                total_work = total_work.add(shot.spent);
+                budget_entries = budget_entries.saturating_sub(shot.read);
                 pass_idx = pass_idx.saturating_add(1);
-                if !improved {
+                if shot.outcome == JumpOutcome::Unimproved {
                     // If an aggressive step failed on a scaled objective, retry once with step = 1.
                     if step > 1 && budget_entries >= init_est.saturating_add(64_000) {
                         let cap2 = budget_entries;
-                        let (w2, r2, imp2) = self.jump_with_target(
+                        let retry = self.jump_with_target(
                             &bounds,
                             &inc_seed,
                             (&obj_terms, cur_linear.saturating_sub(1)),
-                            (cap2, pass_idx, has_continuous),
+                            (cap2, pass_idx, mix),
                         );
-                        total_work = total_work.add(w2);
-                        budget_entries = budget_entries.saturating_sub(r2);
+                        total_work = total_work.add(retry.spent);
+                        budget_entries = budget_entries.saturating_sub(retry.read);
                         pass_idx = pass_idx.saturating_add(1);
-                        if imp2
-                            && let Some((new_lin, mut new_vec)) = self.current_incumbent_linear(
-                                &obj_terms,
-                                obj_offset,
-                                has_continuous,
-                            )
+                        if retry.outcome == JumpOutcome::Improved
+                            && let Some((new_lin, mut new_vec)) =
+                                self.current_incumbent_linear(&obj_terms, obj_offset, mix)
                             && new_lin < cur_linear
                         {
-                            if has_continuous {
+                            if mix == VariableMix::Mixed {
                                 merge_continuous(
                                     self.lp.formulation().problem(),
                                     &lp_seed,
@@ -1290,10 +1308,10 @@ pub(crate) mod lp_jump {
                     break;
                 }
                 if let Some((new_lin, mut new_vec)) =
-                    self.current_incumbent_linear(&obj_terms, obj_offset, has_continuous)
+                    self.current_incumbent_linear(&obj_terms, obj_offset, mix)
                     && new_lin < cur_linear
                 {
-                    if has_continuous {
+                    if mix == VariableMix::Mixed {
                         merge_continuous(self.lp.formulation().problem(), &lp_seed, &mut new_vec);
                     }
                     cur_linear = new_lin;
@@ -1310,17 +1328,17 @@ pub(crate) mod lp_jump {
             &self,
             obj_terms: &[(column::Id, i64)],
             obj_offset: i128,
-            has_continuous: bool,
+            mix: VariableMix,
         ) -> Option<(i128, Vec<i64>)> {
             let inc = self.shared.incumbent()?;
             let inward = space::Space::exact_inward(self.context.domain(), inc.point().clone())?;
-            let lin = if has_continuous {
-                inc.rank()
+            let lin = match mix {
+                VariableMix::Mixed => inc
+                    .rank()
                     .value()
                     .and_then(|v| v.ceil().checked_sub(obj_offset))
-                    .or_else(|| linear_objective(obj_terms, &inward))?
-            } else {
-                linear_objective(obj_terms, &inward)?
+                    .or_else(|| linear_objective(obj_terms, &inward))?,
+                VariableMix::PureInteger => linear_objective(obj_terms, &inward)?,
             };
             Some((lin, inward.values().to_vec()))
         }
@@ -1330,8 +1348,8 @@ pub(crate) mod lp_jump {
             bounds: &[(i64, i64)],
             initial: &[i64],
             (obj_terms, target_rhs): (&[(column::Id, i64)], i128),
-            (cap, pass_idx, has_continuous): (u64, u64, bool),
-        ) -> (work::Units, u64, bool) {
+            (cap, pass_idx, mix): (u64, u64, VariableMix),
+        ) -> JumpShot {
             let problem = self.lp.formulation().problem();
             let limit_row = first::Limit::new(obj_terms.to_vec(), target_rhs);
             let rows = Arc::new(first::rows::Rows::with_bounds(
@@ -1363,17 +1381,24 @@ pub(crate) mod lp_jump {
                 self.shared.count(tally::Tally::polished(read));
             }
             if let Some(found) = point
-                && (broken == 0 || (has_continuous && broken <= 8))
+                && (broken == 0 || (mix == VariableMix::Mixed && broken <= 8))
             {
                 let (offered, _, sub_work) = self.submit(found, lazy::Source::Heuristic);
-                return (
-                    polish_work.add(sub_work),
+                return JumpShot {
+                    spent: polish_work.add(sub_work),
                     read,
-                    offered == shared::Offered::Improved,
-                );
+                    outcome: match offered == shared::Offered::Improved {
+                        true => JumpOutcome::Improved,
+                        false => JumpOutcome::Unimproved,
+                    },
+                };
             }
 
-            (polish_work, read, false)
+            JumpShot {
+                spent: polish_work,
+                read,
+                outcome: JumpOutcome::Unimproved,
+            }
         }
     }
 

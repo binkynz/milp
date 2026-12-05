@@ -2666,6 +2666,10 @@ mod selection {
             self.tally.drain_into(diagnostics);
         }
 
+        pub(crate) fn clear_shortlist(&mut self) {
+            self.shortlist.clear();
+        }
+
         // The listed row with the largest δ²/w, ties to the smaller basic variable. A
         // non-finite violation makes the choice depend on the order rows are looked at, so the list
         // then defers to a scan in position order. The heap gives the same row while every listed
@@ -2775,15 +2779,18 @@ mod selection {
                     }
                     let weight = rows.weight(position)?;
                     let score = Choice::score(infeasibility, weight);
-                    if score > floor
-                        && let Some(flag) = self.shortlist.in_entries.get_mut(position)
-                        && !*flag
-                    {
-                        *flag = true;
-                        kept.push(position);
-                    }
-                    if !excluded(position) {
-                        best = Choice::better(best, position, var, (infeasibility, weight));
+                    if score > floor {
+                        let mut fresh = true;
+                        if let Some(flag) = self.shortlist.in_entries.get_mut(position) {
+                            fresh = !*flag;
+                            if fresh {
+                                *flag = true;
+                                kept.push(position);
+                            }
+                        }
+                        if fresh && !excluded(position) {
+                            best = Choice::better(best, position, var, (infeasibility, weight));
+                        }
                     }
                 }
             }
@@ -2847,6 +2854,9 @@ mod selection {
                 if infeasibility == 0.0 {
                     return Ok(false);
                 }
+                if excluded(position) {
+                    return Ok(true);
+                }
                 if infeasibility.is_nan() {
                     ordered = Order::Positions;
                 }
@@ -2889,26 +2899,6 @@ mod selection {
                         } else {
                             dropped_floor = f64::INFINITY;
                         }
-                        if !excluded(position) {
-                            best = Choice::better(best, position, var, (infeasibility, weight));
-                            if let Some(top) = best {
-                                best_threshold = if top.score.is_finite() && top.score >= 1.0e-290 {
-                                    top.score * (1.0 - 1e-12)
-                                } else {
-                                    0.0
-                                };
-                            }
-                        }
-                    }
-                    return Ok(true);
-                }
-
-                if !excluded(position) {
-                    // Guard the threshold check against subnormal scores or products where `1 - 1e-12`
-                    // or `best_threshold * weight` can round back onto or above a tying candidate.
-                    let bound = best_threshold * weight;
-                    let below = best.is_some() && bound >= f64::MIN_POSITIVE && sq < bound;
-                    if !below {
                         best = Choice::better(best, position, var, (infeasibility, weight));
                         if let Some(top) = best {
                             best_threshold = if top.score.is_finite() && top.score >= 1.0e-290 {
@@ -2917,6 +2907,22 @@ mod selection {
                                 0.0
                             };
                         }
+                    }
+                    return Ok(true);
+                }
+
+                // Guard the threshold check against subnormal scores or products where `1 - 1e-12`
+                // or `best_threshold * weight` can round back onto or above a tying candidate.
+                let bound = best_threshold * weight;
+                let below = best.is_some() && bound >= f64::MIN_POSITIVE && sq < bound;
+                if !below {
+                    best = Choice::better(best, position, var, (infeasibility, weight));
+                    if let Some(top) = best {
+                        best_threshold = if top.score.is_finite() && top.score >= 1.0e-290 {
+                            top.score * (1.0 - 1e-12)
+                        } else {
+                            0.0
+                        };
                     }
                 }
                 Ok(true)
@@ -4819,6 +4825,10 @@ impl Pricing {
             var,
             infeasibility,
         }))
+    }
+
+    pub(crate) fn clear_shortlist(&mut self) {
+        self.selection.clear_shortlist();
     }
 
     pub(crate) fn choose(

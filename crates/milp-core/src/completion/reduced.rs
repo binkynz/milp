@@ -8,7 +8,7 @@ use num_rational::BigRational;
 use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_simplex::engine::settings;
-use milp_simplex::{basis, column, engine, outcome, row, solution, solve};
+use milp_simplex::{basis, column, counter, engine, outcome, row, solution, solve};
 
 use crate::completion;
 use crate::control::job;
@@ -388,6 +388,14 @@ impl Reduced {
     }
 }
 
+// Outcome of reading an LP completion solve: either resolved or failed exact verification so a
+// tighter-tolerance retry may run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExactRead {
+    Done,
+    Retry,
+}
+
 // The engine's run over a completion's reduced LP: one call under the solve's whole pivot cap,
 // or, with a pace that meters, chunks of the pivots a grain holds whose budgets add up to that
 // cap, the engine going on from where each stopped.
@@ -418,13 +426,47 @@ impl Solving {
             scaling: settings::Scaling::Equilibrated,
             ..settings::DualRules::default()
         };
-        let mut engine = engine::Engine::new(
-            Arc::new(model),
-            settings::Settings {
-                dual: rules,
-                ..settings::Settings::default()
-            },
+        let model = Arc::new(model);
+        let primary = settings::Settings {
+            dual: rules,
+            ..settings::Settings::default()
+        };
+        let (verdict, mut counters, outcome) = Solving::run_with(
+            &model,
+            primary,
+            (&columns, &rows),
+            reduced,
+            (costs, priced, limit),
+            pace,
         );
+        if outcome == ExactRead::Retry && (!pace.active() || pace.did() == job::Verdict::Go) {
+            let mut strict = primary;
+            strict.tolerances.feasibility.primal = 1e-12;
+            strict.tolerances.feasibility.dual = 1e-12;
+            let (retry_verdict, retry_counters, _) = Solving::run_with(
+                &model,
+                strict,
+                (&columns, &rows),
+                reduced,
+                (costs, priced, limit),
+                pace,
+            );
+            counters.pivots = counters.pivots.saturating_add(retry_counters.pivots);
+            return completion::Completed::new(retry_verdict, counters);
+        }
+
+        completion::Completed::new(verdict, counters)
+    }
+
+    fn run_with(
+        model: &Arc<milp_simplex::model::Model>,
+        engine_settings: settings::Settings,
+        (columns, rows): (&[column::Id], &[row::Id]),
+        reduced: &Reduced,
+        (costs, priced, limit): (&[i64], bool, u64),
+        pace: &mut job::Pace,
+    ) -> (completion::Verdict, counter::Counters, ExactRead) {
+        let mut engine = engine::Engine::new(Arc::clone(model), engine_settings);
         let mut chunks = completion::Chunks::of(columns.len(), rows.len());
         let mut chunk = match pace.active() {
             true => Solving::FLOOR,
@@ -452,8 +494,9 @@ impl Solving {
             // so a stopped solve judges nothing.
             let read = match solved {
                 Ok(outcome::Outcome::Infeasible(_)) => Err(completion::Verdict::Refuted),
-                Ok(outcome::Outcome::Optimal(view)) => Solving::statuses(&view, (&columns, &rows))
-                    .ok_or(completion::Verdict::Undecided),
+                Ok(outcome::Outcome::Optimal(view)) => {
+                    Solving::statuses(&view, (columns, rows)).ok_or(completion::Verdict::Undecided)
+                }
                 Ok(outcome::Outcome::Cutoff(_) | outcome::Outcome::Unsolved(_)) | Err(_) => {
                     Err(completion::Verdict::Undecided)
                 }
@@ -475,15 +518,19 @@ impl Solving {
                 .unwrap_or(u32::MAX)
                 .max(Solving::FLOOR);
         };
-        let verdict = match verdict {
+        match verdict {
             Ok(statuses) => {
-                completion::Completion::read(&statuses, reduced, (costs, priced), limit)
-                    .unwrap_or(completion::Verdict::Undecided)
+                match completion::Completion::read(&statuses, reduced, (costs, priced), limit) {
+                    Some(verdict) => (verdict, engine.counters(), ExactRead::Done),
+                    None => (
+                        completion::Verdict::Undecided,
+                        engine.counters(),
+                        ExactRead::Retry,
+                    ),
+                }
             }
-            Err(verdict) => verdict,
-        };
-
-        completion::Completed::new(verdict, engine.counters())
+            Err(verdict) => (verdict, engine.counters(), ExactRead::Done),
+        }
     }
 
     // The basis at the engine's optimum, each column's and row's status; none where one cannot

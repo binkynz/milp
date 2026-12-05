@@ -8,6 +8,23 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
+- `feat(simplex,testkit)`: added exact equality doubleton elimination (`presolve::Stats::doubletons`),
+  Dixon $p$-adic basis reconstruction fallback in `milp::lp`, and lossless published MPS row
+  splitting and slack/surplus normalization in `PublishedMps::read`.
+- `feat(presolve)`: added generalized unit-span `[l, l + 1]` probing and clique/implication
+  extraction, sparse VUB/VLB `ImpliedBound` and knapsack star-clique extraction, small-integer
+  probing and boundary shaving, single- and multi-clique row subsumption
+  (`Record::{CliqueRowRemoved, CliqueSideDropped}`), and `Stage` slack-side lock skipping with
+  `Replay` and `Chain` verification.
+- `feat(cut)`: added localized lift-and-project disjunctive split cuts (`cut::cglp`,
+  `SplitTrace`, `Proof::Split`) with Balas-Ceria-Cornuejols modular split strengthening and VIPR
+  `Split` derivation support, root Gomory work budgeting (`GridProgress`, `ResolveSource`), and
+  semi-bounded column handling in `exact` and `zerohalf` separation.
+- `feat(search)`: added depth `<= 4` reduced-cost bound propagation, scaled incumbent polish and
+  cutoff-jump intermediate retries, two-node `early_rins`, soft-RINS (`Neighbourhood::soft_of`),
+  `LocalBranching` (`neighbourhood::Radius`), and `Proximity` child neighbourhoods, plus public
+  settings and controls (`HybridMode`, `NodeCutGate`, `RootCutProgress`, `StartSet`,
+  `ShiftPropagate::run_with_set`).
 - `feat(simplex,exact)`: added exact `i128` LP presolve (`milp_simplex::presolve`) with
   generalized implied-free column singletons, dual variable fixing, steering-safe row bound
   retention, and primal postsolve reconstruction (`PostsolveStack::restore_dyadic`),
@@ -23,9 +40,15 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   conflict-driven reliability branching, and bounded root restarts (`Restarts::Bounded`).
 - `fix(search)`: stopped first-level portfolio execution as soon as a level closes as tied
   (`Closure::Tied`), preserving strict prefix determinism under larger work budgets.
+- `fix(completion)`: added a `1e-12` strict-tolerance retry in continuous completion when an
+  equilibrated optimal basis fails exact row/bound verification due to scaled feasibility slack.
 
 ### Changed
 
+- `perf(simplex)`: added LU base-threshold promotion after repeated solve errors on large bases,
+  `Upper` column/row compaction across solve routes, `O(1)` submatrix drop unlinking, paired
+  `Lower` links, deferred CHUZR shortlist pricing (`Ranking::top`), and wide-matrix dense pricing
+  and dynamic ratio probe tuning.
 - `perf(simplex,lp)`: raised `Coefficient::LIMIT` (and `PublishedMps::COEFFICIENT`) from `2^40` to
   `2^46`; wired exact LP presolve, `BigInt` primal postsolve verification, `1e-12` basis polishing,
   and `>10k`-row `Trigger::Amortised` refactorisation into `direct_lp` and the benchmark runner;

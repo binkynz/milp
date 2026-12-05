@@ -4093,8 +4093,8 @@ mod probe {
     // optional free sides.
     fn draw_probe_instance(seed: u64) -> instance::Instance {
         let mut rng = rng::Rng::new(seed, 0x000B_70BE);
-        let n_bin = rng.range(1, 2) as usize;
-        let n_other = rng.range(2, 3) as usize;
+        let n_bin = usize::try_from(rng.range(1, 2)).unwrap_or(1);
+        let n_other = usize::try_from(rng.range(2, 3)).unwrap_or(2);
         let n = n_bin + n_other;
         let freed = seed.is_multiple_of(7);
         let mut built = builder::Builder::new();
@@ -4105,7 +4105,7 @@ mod probe {
         for slot in 0..n {
             if slot < n_bin {
                 let lo = match seed.is_multiple_of(5) {
-                    true => rng.range(0, 4) as i64 - 2,
+                    true => i64::try_from(rng.range(0, 4)).unwrap() - 2,
                     false => 0_i64,
                 };
                 let hi = lo + 1;
@@ -4123,10 +4123,10 @@ mod probe {
                     0 => column::Integrality::Continuous,
                     _ => column::Integrality::Integer,
                 };
-                let lo = rng.range(0, 2) as i64 - 1;
+                let lo = i64::try_from(rng.range(0, 2)).unwrap() - 1;
                 let width = match seed.is_multiple_of(6) && kind == column::Integrality::Integer {
-                    true => rng.range(5, 8) as i64,
-                    false => rng.range(2, 4) as i64,
+                    true => i64::try_from(rng.range(5, 8)).unwrap(),
+                    false => i64::try_from(rng.range(2, 4)).unwrap(),
                 };
                 let hi = lo + width;
                 let open = match freed {

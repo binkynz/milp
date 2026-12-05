@@ -914,34 +914,30 @@ impl Working {
         let Some(col) = self.cols.get_mut(col_idx as usize) else {
             return SingletonOutcome::Kept;
         };
+        let mut updated = *col;
         if let Some(lo) = cand_lo {
-            if col.steering.lower {
-                col.steering.lower = false;
-                col.lower = lo;
+            if updated.steering.lower {
+                updated.steering.lower = false;
+                updated.lower = lo;
             } else {
-                col.lower = col.lower.max(lo);
+                updated.lower = updated.lower.max(lo);
             }
         }
         if let Some(hi) = cand_hi {
-            if col.steering.upper {
-                col.steering.upper = false;
-                col.upper = hi;
+            if updated.steering.upper {
+                updated.steering.upper = false;
+                updated.upper = hi;
             } else {
-                col.upper = col.upper.min(hi);
+                updated.upper = updated.upper.min(hi);
             }
         }
-        if !col.steering.lower && !col.steering.upper && col.lower > col.upper {
+        if !updated.steering.lower && !updated.steering.upper && updated.lower > updated.upper {
             return SingletonOutcome::Infeasible;
         }
-        if col.steering.lower && col.upper < col.lower {
-            col.lower = col
-                .upper
-                .saturating_sub(1 << 20)
-                .max(-column::Bounds::LIMIT);
+        if !keep_steered_strict(&mut updated) {
+            return SingletonOutcome::Kept;
         }
-        if col.steering.upper && col.lower > col.upper {
-            col.upper = col.lower.saturating_add(1 << 20).min(column::Bounds::LIMIT);
-        }
+        *col = updated;
 
         let fixed_val = (!col.steering.lower && !col.steering.upper && col.lower == col.upper)
             .then_some(col.lower);
@@ -1968,20 +1964,34 @@ fn transfer_doubleton_bounds(
             }
         }
     }
-    if col_k.steering.lower && col_k.upper < col_k.lower {
-        col_k.lower = col_k
-            .upper
-            .saturating_sub(1 << 20)
-            .max(-column::Bounds::LIMIT);
+    if !col_k.steering.lower && !col_k.steering.upper && col_k.lower > col_k.upper {
+        col_k.cost = new_k_cost;
+        return Some(col_k);
     }
-    if col_k.steering.upper && col_k.lower > col_k.upper {
-        col_k.upper = col_k
-            .lower
-            .saturating_add(1 << 20)
-            .min(column::Bounds::LIMIT);
+    if !keep_steered_strict(&mut col_k) {
+        return None;
     }
     col_k.cost = new_k_cost;
     Some(col_k)
+}
+
+fn keep_steered_strict(col: &mut ColState) -> bool {
+    if col.steering.lower && col.upper <= col.lower {
+        col.lower = col
+            .upper
+            .saturating_sub(1 << 20)
+            .max(-column::Bounds::LIMIT);
+        if col.lower >= col.upper {
+            return false;
+        }
+    }
+    if col.steering.upper && col.lower >= col.upper {
+        col.upper = col.lower.saturating_add(1 << 20).min(column::Bounds::LIMIT);
+        if col.lower >= col.upper {
+            return false;
+        }
+    }
+    true
 }
 
 fn gcd_u64(mut a: u64, mut b: u64) -> u64 {

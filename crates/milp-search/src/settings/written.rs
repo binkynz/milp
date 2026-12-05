@@ -2160,7 +2160,7 @@ pub mod neighbourhood {
                 soft_rins: toggle::Toggle::of_propagate(settings.soft_rins),
                 local_branching: toggle::Toggle::of_propagate(settings.local_branching),
                 proximity: toggle::Toggle::of_propagate(settings.proximity),
-                radius: settings.radius,
+                radius: settings.radius.get(),
             };
 
             match settings.switch {
@@ -2198,7 +2198,9 @@ pub mod neighbourhood {
                 soft_rins: run.soft_rins.propagate(),
                 local_branching: run.local_branching.propagate(),
                 proximity: run.proximity.propagate(),
-                radius: run.radius,
+                radius: neighbourhood::Radius::new(run.radius).ok_or(written::Error::Setting {
+                    name: "neighbourhood.radius",
+                })?,
             })
         }
     }

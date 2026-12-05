@@ -193,7 +193,7 @@ fn the_calibrated_settings_are_the_measured_ones() {
             soft_rins: milp_search::tree::propagate::Switch::On,
             local_branching: milp_search::tree::propagate::Switch::On,
             proximity: milp_search::tree::propagate::Switch::On,
-            radius: 20,
+            radius: milp_search::member::neighbourhood::Radius::DEFAULT,
             ..milp_search::member::neighbourhood::Settings::default()
         }
     );

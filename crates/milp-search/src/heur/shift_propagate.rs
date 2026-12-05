@@ -60,13 +60,25 @@ mod state {
         locks
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RowIntegrality {
+        PureInteger,
+        Mixed,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RowViolation {
+        Satisfied,
+        Violated,
+    }
+
     #[derive(Clone, Copy, Debug)]
     struct RowInfo {
         lower: Option<i128>,
         upper: Option<i128>,
         activity: i128,
-        pure_integer: bool,
-        violated: bool,
+        integrality: RowIntegrality,
+        state: RowViolation,
     }
 
     impl RowInfo {
@@ -171,7 +183,7 @@ mod state {
                         (Some(i128::from(b.lower())), Some(i128::from(b.upper())))
                     }
                 };
-                let mut pure_integer = true;
+                let mut integrality = RowIntegrality::PureInteger;
                 let mut act = 0_i128;
                 for (col, coeff) in listed.terms() {
                     if problem
@@ -179,7 +191,7 @@ mod state {
                         .get(*col)
                         .is_none_or(|c| c.integrality() != column::Integrality::Integer)
                     {
-                        pure_integer = false;
+                        integrality = RowIntegrality::Mixed;
                     }
                     let val = values.get(col.slot()).copied().unwrap_or(0);
                     act = act.saturating_add(i128::from(*coeff).saturating_mul(val));
@@ -188,11 +200,11 @@ mod state {
                     lower,
                     upper,
                     activity: act,
-                    pure_integer,
-                    violated: false,
+                    integrality,
+                    state: RowViolation::Satisfied,
                 };
-                info.violated = info.violation(act) > 0;
-                if info.violated {
+                if info.violation(act) > 0 {
+                    info.state = RowViolation::Violated;
                     for (col, _) in listed.terms() {
                         if let Some(cnt) = col_violated.get_mut(col.slot()) {
                             *cnt = cnt.saturating_add(1);
@@ -217,7 +229,10 @@ mod state {
         }
 
         pub(super) fn violated_rows(&self) -> usize {
-            self.rows.iter().filter(|row| row.violated).count()
+            self.rows
+                .iter()
+                .filter(|row| row.state == RowViolation::Violated)
+                .count()
         }
 
         pub(super) fn select(
@@ -308,7 +323,7 @@ mod state {
                 let Some(row) = self.rows.get(row_slot) else {
                     continue;
                 };
-                if !row.violated {
+                if row.state != RowViolation::Violated {
                     continue;
                 }
                 let a = i128::from(coeff);
@@ -421,12 +436,15 @@ mod state {
                 let Some(row_info) = self.rows.get_mut(row_slot) else {
                     continue;
                 };
-                let was = row_info.violated;
+                let was = row_info.state;
                 row_info.activity = row_info
                     .activity
                     .saturating_add(i128::from(coeff).saturating_mul(delta));
-                let now = row_info.violation(row_info.activity) > 0;
-                row_info.violated = now;
+                let now = match row_info.violation(row_info.activity) > 0 {
+                    true => RowViolation::Violated,
+                    false => RowViolation::Satisfied,
+                };
+                row_info.state = now;
                 if was != now
                     && let Ok(row_u32) = u32::try_from(row_slot)
                     && let Some(listed) = problem.rows().get(row::Id::new(row_u32))
@@ -434,8 +452,8 @@ mod state {
                     for (col, _) in listed.terms() {
                         if let Some(cnt) = self.col_violated.get_mut(col.slot()) {
                             *cnt = match now {
-                                true => cnt.saturating_add(1),
-                                false => cnt.saturating_sub(1),
+                                RowViolation::Violated => cnt.saturating_add(1),
+                                RowViolation::Satisfied => cnt.saturating_sub(1),
                             };
                         }
                     }
@@ -454,7 +472,10 @@ mod state {
                     return None;
                 }
             }
-            if self.rows.iter().any(|row| row.pure_integer && row.violated) {
+            if self.rows.iter().any(|row| {
+                row.integrality == RowIntegrality::PureInteger
+                    && row.state == RowViolation::Violated
+            }) {
                 return None;
             }
             let mut out = Vec::with_capacity(problem.columns().len());

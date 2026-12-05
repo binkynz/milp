@@ -160,6 +160,7 @@ mod validate {
                 listed,
                 record::Record::RowScaled { .. }
                     | record::Record::SideDropped { .. }
+                    | record::Record::CliqueSideDropped { .. }
                     | record::Record::CoefficientTightened { .. }
                     | record::Record::CliqueCoefficientTightened { .. }
                     | record::Record::ProbedCoefficientTightened { .. }

@@ -68,7 +68,9 @@ impl Protected {
                 keep_column(column.slot());
             }
             for row in lowered.into_iter().chain(listed.row()) {
-                if let Some(guard) = rows.get_mut(row.slot()) {
+                if let Some(guard) = rows.get_mut(row.slot())
+                    && *guard == guard::Guard::Open
+                {
                     *guard = guard::Guard::Kept;
                 }
             }

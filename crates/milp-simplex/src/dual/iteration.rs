@@ -178,10 +178,14 @@ impl<'d> Iteration<'d> {
             workspace.row().count() + workspace.rho().count(),
         );
         self.step.budget.charge(Work::PIVOT);
+        let was_blocked = self.step.recovery.blocked();
         let visit = self
             .step
             .recovery
             .pivoted(position, pivot.entering(), state.partition());
+        if was_blocked {
+            self.basis.clear_shortlist();
+        }
         counters.pivoted();
         if visit == recovery::Visit::Repeated {
             counters.cycled();

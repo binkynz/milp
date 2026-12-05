@@ -520,7 +520,7 @@ fn the_neighbourhoods_form_rebuilds_each_of_its_values() {
             soft_rins: milp_search::tree::propagate::Switch::Off,
             local_branching: milp_search::tree::propagate::Switch::Off,
             proximity: milp_search::tree::propagate::Switch::Off,
-            radius: 20,
+            radius: neighbourhood::Radius::DEFAULT,
         }
     );
     let spent = edited_base(
@@ -568,7 +568,7 @@ fn the_neighbourhoods_form_rebuilds_each_of_its_values() {
             soft_rins: milp_search::tree::propagate::Switch::On,
             local_branching: milp_search::tree::propagate::Switch::On,
             proximity: milp_search::tree::propagate::Switch::On,
-            radius: 20,
+            radius: neighbourhood::Radius::DEFAULT,
             ..neighbourhood::Settings::default()
         }
     );

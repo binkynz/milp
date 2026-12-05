@@ -608,7 +608,9 @@ mod probe {
             let by_column = self.by_column.get_or_insert_with(|| {
                 let mut buckets = vec![Vec::new(); num_columns];
                 for (row_slot, listed) in (0_u32..).zip(rows) {
-                    if listed.liveness != liveness::Liveness::Live {
+                    if listed.liveness != liveness::Liveness::Live
+                        || listed.guard == guard::Guard::Aside
+                    {
                         continue;
                     }
                     for &(col_slot, coeff) in &listed.terms {
@@ -1070,7 +1072,10 @@ mod probe {
             let listed = self
                 .rows
                 .get(usize::try_from(slot).ok()?)
-                .filter(|listed| listed.liveness == liveness::Liveness::Live)?;
+                .filter(|listed| {
+                    listed.liveness == liveness::Liveness::Live
+                        && listed.guard != guard::Guard::Aside
+                })?;
 
             Some(working_probe::RowRef {
                 terms: &listed.terms,

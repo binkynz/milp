@@ -44,6 +44,37 @@ pub(crate) mod cutoff {
     const CUTOFF_PASSES: usize = 12;
     const CUTOFF_ID: u32 = 16;
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum VariableMix {
+        PureInteger,
+        Mixed,
+    }
+
+    impl VariableMix {
+        pub(super) fn of(problem: &problem::MipProblem) -> VariableMix {
+            match problem
+                .columns()
+                .iter()
+                .any(|(_, c)| c.integrality() == column::Integrality::Continuous)
+            {
+                true => VariableMix::Mixed,
+                false => VariableMix::PureInteger,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ShotOutcome {
+        Unimproved,
+        Improved,
+    }
+
+    struct ShotResult {
+        spent: work::Units,
+        read: u64,
+        outcome: ShotOutcome,
+    }
+
     #[derive(Clone, Copy)]
     struct ShotCap {
         planned: u64,
@@ -123,17 +154,14 @@ pub(crate) mod cutoff {
             if ncols == 0 || ncols > CUTOFF_MAX_COLS {
                 return Ok(work::Units::new(0));
             }
-            let has_continuous = mip
-                .columns()
-                .iter()
-                .any(|(_, c)| c.integrality() == column::Integrality::Continuous);
-            if has_continuous && ncols > CUTOFF_MIXED_MAX_COLS {
+            let mix = VariableMix::of(mip);
+            if mix == VariableMix::Mixed && ncols > CUTOFF_MIXED_MAX_COLS {
                 return Ok(work::Units::new(0));
             }
             let nonzeros = problem_nonzeros(mip);
             if nonzeros == 0
                 || nonzeros > CUTOFF_MAX_NONZEROS
-                || (has_continuous && nonzeros > CUTOFF_MIXED_MAX_NONZEROS)
+                || (mix == VariableMix::Mixed && nonzeros > CUTOFF_MIXED_MAX_NONZEROS)
             {
                 return Ok(work::Units::new(0));
             }
@@ -151,16 +179,15 @@ pub(crate) mod cutoff {
             }
             let obj_offset = listed_level.offset();
             let Some((mut cur_linear, mut inc_seed)) =
-                current_incumbent_linear(state, acceptor, &obj_terms, obj_offset, has_continuous)
+                current_incumbent_linear(state, acceptor, &obj_terms, obj_offset, mix)
             else {
                 return Ok(work::Units::new(0));
             };
             let bnd_linear = match milp_core::space::shared::Shared::bound(state) {
                 Some(proof::Proven::Bound(val)) => {
-                    let raw = if has_continuous {
-                        val.floor()
-                    } else {
-                        val.ceil()
+                    let raw = match mix {
+                        VariableMix::Mixed => val.floor(),
+                        VariableMix::PureInteger => val.ceil(),
                     };
                     Some(raw.saturating_sub(obj_offset))
                 }
@@ -169,7 +196,7 @@ pub(crate) mod cutoff {
             if bnd_linear.is_some_and(|b| cur_linear <= b) {
                 return Ok(work::Units::new(0));
             }
-            if has_continuous {
+            if mix == VariableMix::Mixed {
                 let Some(bnd) = bnd_linear else {
                     return Ok(work::Units::new(0));
                 };
@@ -196,7 +223,9 @@ pub(crate) mod cutoff {
                 return Ok(spent);
             }
             let bounds: Vec<(i64, i64)> = base_rows.boxes().to_vec();
-            if has_continuous && let Some(steer) = steer {
+            if mix == VariableMix::Mixed
+                && let Some(steer) = steer
+            {
                 merge_continuous_steer(mip, &bounds, steer.point(), &mut inc_seed);
             }
             let init_est = nonzeros
@@ -221,30 +250,27 @@ pub(crate) mod cutoff {
                 && cur_linear.saturating_sub(bnd) <= 20
             {
                 let cap = budget.cap(3, min_shot);
-                let (shot_work, read, improved) = self.jump_target(
+                let shot = self.jump_target(
                     state,
-                    (&problem, mip, acceptor, has_continuous),
+                    (&problem, mip, acceptor, mix),
                     (&bounds, &inc_seed),
                     (&obj_terms, bnd),
                     (cap, budget.pass),
                 );
-                spent = spent.add(shot_work);
-                if budget.record(cap, read)
+                spent = spent.add(shot.spent);
+                if budget.record(cap, shot.read)
                     || !milp_core::space::shared::Shared::open(state)
                     || self.stopped(state)
                 {
                     return Ok(spent);
                 }
-                if improved
-                    && let Some((new_lin, mut new_vec)) = current_incumbent_linear(
-                        state,
-                        acceptor,
-                        &obj_terms,
-                        obj_offset,
-                        has_continuous,
-                    )
+                if shot.outcome == ShotOutcome::Improved
+                    && let Some((new_lin, mut new_vec)) =
+                        current_incumbent_linear(state, acceptor, &obj_terms, obj_offset, mix)
                 {
-                    if has_continuous && let Some(steer) = steer {
+                    if mix == VariableMix::Mixed
+                        && let Some(steer) = steer
+                    {
                         merge_continuous_steer(mip, &bounds, steer.point(), &mut new_vec);
                     }
                     (cur_linear, inc_seed) = (new_lin, new_vec);
@@ -255,62 +281,56 @@ pub(crate) mod cutoff {
                 {
                     let lp_seed = steer_seed(&bounds, steer.point(), 0.5);
                     let cap2 = budget.cap(3, min_shot);
-                    let (w2, r2, imp2) = self.jump_target(
+                    let shot2 = self.jump_target(
                         state,
-                        (&problem, mip, acceptor, has_continuous),
+                        (&problem, mip, acceptor, mix),
                         (&bounds, &lp_seed),
                         (&obj_terms, bnd),
                         (cap2, budget.pass),
                     );
-                    spent = spent.add(w2);
-                    if budget.record(cap2, r2)
+                    spent = spent.add(shot2.spent);
+                    if budget.record(cap2, shot2.read)
                         || !milp_core::space::shared::Shared::open(state)
                         || self.stopped(state)
                     {
                         return Ok(spent);
                     }
-                    if imp2
-                        && let Some((new_lin, mut new_vec)) = current_incumbent_linear(
-                            state,
-                            acceptor,
-                            &obj_terms,
-                            obj_offset,
-                            has_continuous,
-                        )
+                    if shot2.outcome == ShotOutcome::Improved
+                        && let Some((new_lin, mut new_vec)) =
+                            current_incumbent_linear(state, acceptor, &obj_terms, obj_offset, mix)
                     {
-                        if has_continuous {
+                        if mix == VariableMix::Mixed {
                             merge_continuous_steer(mip, &bounds, steer.point(), &mut new_vec);
                         }
                         (cur_linear, inc_seed) = (new_lin, new_vec);
-                    } else if !imp2 && cur_linear > bnd && budget.planned >= min_shot {
+                    } else if shot2.outcome == ShotOutcome::Unimproved
+                        && cur_linear > bnd
+                        && budget.planned >= min_shot
+                    {
                         let mid_target =
                             cur_linear.saturating_sub((cur_linear.saturating_sub(bnd) / 2).max(1));
                         if mid_target > bnd {
                             let cap_mid = budget.cap(3, min_shot);
-                            let (wm, rm, imp_mid) = self.jump_target(
+                            let mid_shot = self.jump_target(
                                 state,
-                                (&problem, mip, acceptor, has_continuous),
+                                (&problem, mip, acceptor, mix),
                                 (&bounds, &lp_seed),
                                 (&obj_terms, mid_target),
                                 (cap_mid, budget.pass),
                             );
-                            spent = spent.add(wm);
-                            if budget.record(cap_mid, rm)
+                            spent = spent.add(mid_shot.spent);
+                            if budget.record(cap_mid, mid_shot.read)
                                 || !milp_core::space::shared::Shared::open(state)
                                 || self.stopped(state)
                             {
                                 return Ok(spent);
                             }
-                            if imp_mid
+                            if mid_shot.outcome == ShotOutcome::Improved
                                 && let Some((new_lin, mut new_vec)) = current_incumbent_linear(
-                                    state,
-                                    acceptor,
-                                    &obj_terms,
-                                    obj_offset,
-                                    has_continuous,
+                                    state, acceptor, &obj_terms, obj_offset, mix,
                                 )
                             {
-                                if has_continuous {
+                                if mix == VariableMix::Mixed {
                                     merge_continuous_steer(
                                         mip,
                                         &bounds,
@@ -340,32 +360,34 @@ pub(crate) mod cutoff {
                 let step = (gap / 10).max(1);
                 let target = cur_linear.saturating_sub(step);
                 let cap = budget.cap(2, min_shot);
-                let (shot_work, read, improved) = self.jump_target(
+                let shot = self.jump_target(
                     state,
-                    (&problem, mip, acceptor, has_continuous),
+                    (&problem, mip, acceptor, mix),
                     (&bounds, &inc_seed),
                     (&obj_terms, target),
                     (cap, budget.pass),
                 );
-                spent = spent.add(shot_work);
-                if budget.record(cap, read) {
+                spent = spent.add(shot.spent);
+                if budget.record(cap, shot.read) {
                     break;
                 }
-                if !improved {
+                if shot.outcome == ShotOutcome::Unimproved {
                     if step > 1
                         && budget.planned >= init_est.saturating_add(64_000)
                         && !self.stopped(state)
                     {
                         let fallback = budget.full();
-                        let (w2, r2, imp2) = self.jump_target(
+                        let retry = self.jump_target(
                             state,
-                            (&problem, mip, acceptor, has_continuous),
+                            (&problem, mip, acceptor, mix),
                             (&bounds, &inc_seed),
                             (&obj_terms, cur_linear.saturating_sub(1)),
                             (fallback, budget.pass),
                         );
-                        spent = spent.add(w2);
-                        if budget.record(fallback, r2) || !imp2 {
+                        spent = spent.add(retry.spent);
+                        if budget.record(fallback, retry.read)
+                            || retry.outcome == ShotOutcome::Unimproved
+                        {
                             break;
                         }
                     } else if gap <= 20
@@ -381,19 +403,17 @@ pub(crate) mod cutoff {
                         break;
                     }
                 }
-                let Some((new_lin, mut new_vec)) = current_incumbent_linear(
-                    state,
-                    acceptor,
-                    &obj_terms,
-                    obj_offset,
-                    has_continuous,
-                ) else {
+                let Some((new_lin, mut new_vec)) =
+                    current_incumbent_linear(state, acceptor, &obj_terms, obj_offset, mix)
+                else {
                     break;
                 };
                 if new_lin >= cur_linear {
                     break;
                 }
-                if has_continuous && let Some(steer) = steer {
+                if mix == VariableMix::Mixed
+                    && let Some(steer) = steer
+                {
                     merge_continuous_steer(mip, &bounds, steer.point(), &mut new_vec);
                 }
                 cur_linear = new_lin;
@@ -407,16 +427,16 @@ pub(crate) mod cutoff {
         fn jump_target<A, D>(
             &self,
             state: &mut state::MipState<kept::Kept<D>>,
-            (problem, mip, acceptor, has_continuous): (
+            (problem, mip, acceptor, mix): (
                 &problem::MipProblem,
                 &problem::MipProblem,
                 &A,
-                bool,
+                VariableMix,
             ),
             (bounds, seed): (&[(i64, i64)], &[i64]),
             (obj_terms, target): (&[(column::Id, i64)], i128),
             (cap, pass_idx): (ShotCap, u64),
-        ) -> (work::Units, u64, bool)
+        ) -> ShotResult
         where
             A: lowered::Lowered,
             D: ledger::Hook<Witness = A::Witness>,
@@ -424,7 +444,7 @@ pub(crate) mod cutoff {
             let extra = [crate::heur::first::Limit::new(obj_terms.to_vec(), target)];
             let rows = Arc::new(table::Rows::with_bounds(problem, bounds, &extra));
             let sample = if problem.columns().len() > 4_000
-                || (has_continuous && problem.columns().len() > 2_000)
+                || (mix == VariableMix::Mixed && problem.columns().len() > 2_000)
             {
                 CUTOFF_LARGE_SAMPLE
             } else {
@@ -476,15 +496,14 @@ pub(crate) mod cutoff {
                 state.domain_mut(),
                 record::Span::Action(took.elapsed()),
             );
-            let mut improved = false;
+            let mut outcome = ShotOutcome::Unimproved;
             if let Some(point) = found
-                && (broken == 0 || (has_continuous && broken <= CUTOFF_MIXED_MAX_BROKEN))
+                && (broken == 0 || (mix == VariableMix::Mixed && broken <= CUTOFF_MIXED_MAX_BROKEN))
             {
                 let before = state.value();
-                let candidate = if has_continuous || broken > 0 {
-                    candidate::Candidate::Integral(point)
-                } else {
-                    candidate::Candidate::Complete(point)
+                let candidate = match mix == VariableMix::Mixed || broken > 0 {
+                    true => candidate::Candidate::Integral(point),
+                    false => candidate::Candidate::Complete(point),
                 };
                 let eval_work = submit_candidate(
                     state,
@@ -495,14 +514,18 @@ pub(crate) mod cutoff {
                     method::Kind::Improvement,
                 );
                 spent = spent.add(eval_work);
-                improved = match (before, state.value()) {
-                    (Some(prev), Some(now)) => now < prev,
-                    (None, Some(_)) => true,
-                    _ => false,
+                outcome = match (before, state.value()) {
+                    (Some(prev), Some(now)) if now < prev => ShotOutcome::Improved,
+                    (None, Some(_)) => ShotOutcome::Improved,
+                    _ => ShotOutcome::Unimproved,
                 };
             }
 
-            (spent, read, improved)
+            ShotResult {
+                spent,
+                read,
+                outcome,
+            }
         }
 
         fn stopped<D: ledger::Hook>(&self, state: &state::MipState<kept::Kept<D>>) -> bool {
@@ -669,7 +692,7 @@ pub(crate) mod cutoff {
         acceptor: &A,
         obj_terms: &[(column::Id, i64)],
         obj_offset: i128,
-        has_continuous: bool,
+        mix: VariableMix,
     ) -> Option<(i128, Vec<i64>)>
     where
         A: lowered::Lowered,
@@ -678,8 +701,8 @@ pub(crate) mod cutoff {
         let inward = state
             .incumbent()
             .and_then(|inc| space::Space::exact_inward(acceptor, inc.solution().point().clone()))?;
-        let linear = if has_continuous {
-            state
+        let linear = match mix {
+            VariableMix::Mixed => state
                 .value()
                 .and_then(|v| v.ceil().checked_sub(obj_offset))
                 .or_else(|| {
@@ -687,12 +710,13 @@ pub(crate) mod cutoff {
                         let val = inward.value(col)?;
                         acc.checked_add(i128::from(coeff).checked_mul(i128::from(val))?)
                     })
+                })?,
+            VariableMix::PureInteger => {
+                obj_terms.iter().try_fold(0_i128, |acc, &(col, coeff)| {
+                    let val = inward.value(col)?;
+                    acc.checked_add(i128::from(coeff).checked_mul(i128::from(val))?)
                 })?
-        } else {
-            obj_terms.iter().try_fold(0_i128, |acc, &(col, coeff)| {
-                let val = inward.value(col)?;
-                acc.checked_add(i128::from(coeff).checked_mul(i128::from(val))?)
-            })?
+            }
         };
         let seed = inward.values().to_vec();
 
@@ -729,7 +753,7 @@ use std::time::Instant;
 
 use milp_core::control::{self, job, net, tally, work};
 use milp_core::invariant;
-use milp_core::model::{column, level, problem};
+use milp_core::model::{level, problem};
 use milp_core::space::shared::Shared as _;
 use milp_core::space::{hold, record};
 
@@ -921,16 +945,13 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
             return Ok(spent);
         }
 
-        let has_continuous = problem
-            .columns()
-            .iter()
-            .any(|(_, c)| c.integrality() == column::Integrality::Continuous);
+        let mix = cutoff::VariableMix::of(&problem);
         let rows = Arc::new(table::Rows::new(&problem, &caps, &[]));
         let nonzeros = rows.nonzeros().max(1);
         // On huge mixed-integer models, continuous completion LP solves dominate wall time;
         // restrict full-model rescue jump on mixed models to moderate column counts.
-        let allow_full_jump =
-            !has_continuous || problem.columns().len() <= Rescue::<A>::JUMP_MIXED_MAX_COLS;
+        let allow_full_jump = mix == cutoff::VariableMix::PureInteger
+            || problem.columns().len() <= Rescue::<A>::JUMP_MIXED_MAX_COLS;
         let mut truncated = false;
         if allow_full_jump && !rows.emptied() {
             let room_entries = cutoff::entries_for(room.less(spent), self.config.weights);
@@ -992,7 +1013,7 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
                     record::Span::Action(took.elapsed()),
                 );
                 if let Some(point) = found
-                    && (broken == 0 || has_continuous)
+                    && (broken == 0 || mix == cutoff::VariableMix::Mixed)
                 {
                     let candidate = match broken {
                         0 => candidate::Candidate::Complete(point),
@@ -1023,7 +1044,7 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
 
         // On mixed-integer problems with an available LP steering point, try jumping over the
         // pure-integer rows from the LP rounding before submitting for exact continuous completion.
-        if has_continuous
+        if mix == cutoff::VariableMix::Mixed
             && problem.columns().len() <= Rescue::<A>::PURE_MAX_COLS
             && nonzeros <= Rescue::<A>::PURE_MAX_NONZEROS
             && let Some(steer) = steer
@@ -1036,7 +1057,7 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
                 room.less(spent),
             );
             spent = spent.add(pure_spent);
-        } else if !has_continuous
+        } else if mix == cutoff::VariableMix::PureInteger
             && !rows.emptied()
             && problem.columns().len() <= Rescue::<A>::PURE_MAX_COLS
             && nonzeros <= Rescue::<A>::PURE_MAX_NONZEROS

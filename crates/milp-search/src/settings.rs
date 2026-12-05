@@ -459,7 +459,7 @@ impl Default for Settings {
                     soft_rins: crate::tree::propagate::Switch::On,
                     local_branching: crate::tree::propagate::Switch::On,
                     proximity: crate::tree::propagate::Switch::On,
-                    radius: 20,
+                    radius: neighbourhood::Radius::DEFAULT,
                     ..neighbourhood::Settings::default()
                 },
             },
