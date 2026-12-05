@@ -3159,11 +3159,11 @@ pub(crate) fn postsolve_and_verify_presolved(
         }
     }
 
-    let scaled_i64 = |v: i64| -> BigInt {
+    let scaled_i64 = |v: i64, den: &BigInt| -> BigInt {
         if v == 0 {
             BigInt::zero()
         } else {
-            BigInt::from(v) * &common_den
+            BigInt::from(v) * den
         }
     };
 
@@ -3172,7 +3172,7 @@ pub(crate) fn postsolve_and_verify_presolved(
             simplex_presolve::Reduction::FixedVar { col, value }
             | simplex_presolve::Reduction::ParallelFixed { col, value, .. } => {
                 let col_slot = usize::try_from(col.get()).ok()?;
-                *primals.get_mut(col_slot)? = scaled_i64(*value);
+                *primals.get_mut(col_slot)? = scaled_i64(*value, &common_den);
             }
             simplex_presolve::Reduction::SubstitutedCol {
                 col,
@@ -3180,7 +3180,7 @@ pub(crate) fn postsolve_and_verify_presolved(
                 rhs,
                 terms,
             } => {
-                let mut acc = scaled_i64(*rhs);
+                let mut acc = scaled_i64(*rhs, &common_den);
                 for &(other, a) in terms {
                     let other_slot = usize::try_from(other.get()).ok()?;
                     let x_other = primals.get(other_slot)?;
@@ -3200,23 +3200,53 @@ pub(crate) fn postsolve_and_verify_presolved(
                 let partner_slot = usize::try_from(partner.get()).ok()?;
                 let col_slot = usize::try_from(col.get()).ok()?;
                 let sum_val = primals.get(partner_slot)?.clone();
-                let col_lo = scaled_i64(col_bounds.lower());
-                let part_hi = scaled_i64(partner_bounds.upper());
+                let col_lo = scaled_i64(col_bounds.lower(), &common_den);
+                let part_hi = scaled_i64(partner_bounds.upper(), &common_den);
                 let cand = &sum_val - &col_lo;
                 let x_partner = if cand <= part_hi { cand } else { part_hi };
                 let x_col = &sum_val - &x_partner;
                 *primals.get_mut(partner_slot)? = x_partner;
                 *primals.get_mut(col_slot)? = x_col;
             }
+            simplex_presolve::Reduction::ParallelScaledMerged {
+                col,
+                partner,
+                partner_bounds,
+                col_bounds,
+                scale,
+            } => {
+                let partner_slot = usize::try_from(partner.get()).ok()?;
+                let col_slot = usize::try_from(col.get()).ok()?;
+                let sum_val = primals.get(partner_slot)?.clone();
+                let k_big = BigInt::from(scale.get());
+                let col_lo = scaled_i64(col_bounds.lower(), &common_den) * &k_big;
+                let part_hi = scaled_i64(partner_bounds.upper(), &common_den);
+                let cand = &sum_val - &col_lo;
+                let x_partner = if cand <= part_hi { cand } else { part_hi };
+                let rem = &sum_val - &x_partner;
+                if (&rem % &k_big).is_zero() {
+                    *primals.get_mut(partner_slot)? = x_partner;
+                    *primals.get_mut(col_slot)? = rem / &k_big;
+                } else {
+                    for p in &mut primals {
+                        if !p.is_zero() {
+                            *p *= &k_big;
+                        }
+                    }
+                    common_den *= &k_big;
+                    *primals.get_mut(partner_slot)? = x_partner * &k_big;
+                    *primals.get_mut(col_slot)? = rem;
+                }
+            }
             _ => return None,
         }
     }
 
     for (col, val) in orig_cols.iter().zip(&primals) {
-        if !col.free_lower && *val < scaled_i64(col.lower) {
+        if !col.free_lower && *val < scaled_i64(col.lower, &common_den) {
             return None;
         }
-        if !col.free_upper && *val > scaled_i64(col.upper) {
+        if !col.free_upper && *val > scaled_i64(col.upper, &common_den) {
             return None;
         }
     }
@@ -3229,11 +3259,12 @@ pub(crate) fn postsolve_and_verify_presolved(
             }
         }
         let ok = match row.range {
-            simplex_row::Range::Equal(v) => act == scaled_i64(v),
-            simplex_row::Range::AtLeast(v) => act >= scaled_i64(v),
-            simplex_row::Range::AtMost(v) => act <= scaled_i64(v),
+            simplex_row::Range::Equal(v) => act == scaled_i64(v, &common_den),
+            simplex_row::Range::AtLeast(v) => act >= scaled_i64(v, &common_den),
+            simplex_row::Range::AtMost(v) => act <= scaled_i64(v, &common_den),
             simplex_row::Range::Between(b) => {
-                act >= scaled_i64(b.lower()) && act <= scaled_i64(b.upper())
+                act >= scaled_i64(b.lower(), &common_den)
+                    && act <= scaled_i64(b.upper(), &common_den)
             }
         };
         if !ok {
@@ -3241,7 +3272,7 @@ pub(crate) fn postsolve_and_verify_presolved(
         }
     }
 
-    let mut obj_num = scaled_i64(0);
+    let mut obj_num = scaled_i64(0, &common_den);
     if offset_min != 0 {
         obj_num = BigInt::from(offset_min) * &common_den;
     }

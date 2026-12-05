@@ -268,6 +268,11 @@ pub(crate) const LU_PIVOT_ABSOLUTE: f64 = 1e-10;
 
 pub(crate) const MARKOWITZ_SEARCH: u32 = 4;
 
+// Dense trailing-block switch thresholds for LU factorization.
+pub(crate) const DENSE_BUMP_MAX_ROWS: u32 = 128;
+
+pub(crate) const DENSE_BUMP_MIN_ROWS: u32 = 16;
+
 // Rows of at least this many entries are priced through their nonbasic entries alone.
 pub(crate) const PRICE_DENSE_ROW: usize = 32;
 
@@ -323,15 +328,19 @@ pub(crate) const DEVEX_ABOVE: u32 = 100;
 
 pub(crate) const DEVEX_BELOW: u32 = 50;
 
-// Minimum average (τ + α_q) density (in percent of basis rows) over a window and minimum
-// average nonzeros per row and per structural column required before adaptive Devex switches
-// away from steepest edge, keeping sparse/network models in exact steepest edge where τ is
-// cheap and DSE directions dominate.
+// Minimum average (τ + α_q) density and minimum average τ density (both in percent of basis
+// rows) over a window required before adaptive Devex switches away from steepest edge, keeping
+// hypersparse and network models in exact steepest edge where τ is cheap.
 pub(crate) const DEVEX_EDGE_DENSITY: u32 = 10;
 
 pub(crate) const DEVEX_MIN_ROW_NNZ: u64 = 20;
 
 pub(crate) const DEVEX_MIN_COL_NNZ: u64 = 10;
+
+// Initial and maximum DSE cooldown pivot windows after a Devex stall recall.
+pub(crate) const DEVEX_COOLDOWN_PIVOTS: u32 = 512;
+
+pub(crate) const DEVEX_COOLDOWN_MAX: u32 = 8_192;
 
 pub(crate) const DEVEX_RESET: f64 = 16.0;
 
@@ -384,14 +393,13 @@ pub(crate) const UPDATE_LIMIT_MIN: u32 = 10;
 // Under the amortised trigger a basis of m rows allows m / UPDATE_LIMIT_ROWS updates,
 // no fewer than UPDATE_LIMIT and no more than UPDATE_LIMIT_MAX: the update count the halving
 // ladder starts from after a singular refactorisation.
-pub(crate) const UPDATE_LIMIT_ROWS: u32 = 4;
+pub(crate) const UPDATE_LIMIT_ROWS: u32 = 24;
 
-pub(crate) const UPDATE_LIMIT_MAX: u32 = 1000;
+pub(crate) const UPDATE_LIMIT_MAX: u32 = 400;
 
 // What the amortised trigger counts a factorisation as, in multiples of what it built and its
 // pivot searches read: the rebuild after it recomputes the iterate and checks it, and the factor's
-// growth overstates what a hypersparse solve reads. At 1 the trigger rebuilt the factor every 37
-// updates on LPs of 100 to 250 rows, against the limit's 100, and lost work there.
+// growth overstates what a hypersparse solve reads.
 pub(crate) const AMORTISED_COST: u64 = 8;
 
 // How many recent bases the cycle guard remembers.

@@ -21,6 +21,7 @@ pub(crate) struct Submatrix {
     rows: arena::Arena<index::Row, (index::Position, f64, u32)>,
     // (row, slot in the row)
     columns: arena::Arena<index::Position, (index::Row, u32)>,
+    nonzeros: u64,
 }
 
 // Each position's largest active magnitude, which the threshold test compares a pivot against.
@@ -65,12 +66,18 @@ impl Submatrix {
         Submatrix {
             rows: arena::Arena::new(),
             columns: arena::Arena::new(),
+            nonzeros: 0,
         }
     }
 
     pub(crate) fn reset(&mut self, size: u32) {
         self.rows.reset(size);
         self.columns.reset(size);
+        self.nonzeros = 0;
+    }
+
+    pub(crate) fn nonzeros(&self) -> u64 {
+        self.nonzeros
     }
 
     pub(crate) fn insert(
@@ -86,7 +93,9 @@ impl Submatrix {
         let in_column = self.columns.length(position).ok_or(missing)?;
 
         self.rows.push(row, (position, value, in_column))?;
-        self.columns.push(position, (row, in_row))
+        self.columns.push(position, (row, in_row))?;
+        self.nonzeros = self.nonzeros.saturating_add(1);
+        Ok(())
     }
 
     pub(crate) fn row(&self, row: index::Row) -> Option<&[(index::Position, f64, u32)]> {
@@ -141,16 +150,19 @@ impl Submatrix {
         self.at(position, entry)
     }
 
-    // Whether every entry of every line points at its twin, which points back.
+    // Whether every entry of every line points at its twin, which points back, and the tracked
+    // nonzero count matches the sum of row lengths.
     #[cfg(test)]
     pub(crate) fn linked(&self, size: u32) -> bool {
-        (0..size).all(|line| {
+        let mut counted = 0_u64;
+        let links_ok = (0..size).all(|line| {
             let (row, position) = (
                 index::Row::from_slot(line),
                 index::Position::from_slot(line),
             );
 
             self.row(row).is_some_and(|entries| {
+                counted = counted.saturating_add(entries.len() as u64);
                 (0_u32..).zip(entries).all(|(slot, &(position, _, twin))| {
                     self.column(position)
                         .and_then(|pattern| pattern.get(twin as usize))
@@ -163,7 +175,8 @@ impl Submatrix {
                         .is_some_and(|&(back, _, at)| (back, at) == (position, slot))
                 })
             })
-        })
+        });
+        links_ok && counted == self.nonzeros
     }
 
     // The largest magnitude in the position, and how many entries finding it read.
@@ -216,6 +229,7 @@ impl Submatrix {
             return Err(missing);
         }
         let (_, value, in_column) = self.rows.remove_at(row, slot)?;
+        self.nonzeros = self.nonzeros.saturating_sub(1);
 
         if let Some(&(moved, _, twin)) = self.row(row).and_then(|line| line.get(slot as usize)) {
             let (_, back) = self
@@ -267,6 +281,8 @@ impl Submatrix {
         row: index::Row,
         position: index::Position,
     ) -> Result<(), invariant::Error> {
+        let dropped = u64::from(self.rows.length(row).unwrap_or(0));
+        self.nonzeros = self.nonzeros.saturating_sub(dropped);
         self.rows.clear(row)?;
         self.columns.clear(position)
     }

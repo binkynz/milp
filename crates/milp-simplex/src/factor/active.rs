@@ -192,6 +192,10 @@ impl Active {
         self.live.remaining()
     }
 
+    pub(crate) fn nonzeros(&self) -> u64 {
+        self.matrix.nonzeros()
+    }
+
     pub(crate) fn advance_smallest(&mut self, next: u32) {
         self.counts.advance_smallest(next);
     }
@@ -302,6 +306,17 @@ impl Active {
 
     pub(crate) fn acceptable(value: f64, max: f64, threshold: f64) -> bool {
         value.abs() >= tolerance::LU_PIVOT_ABSOLUTE && value.abs() >= threshold * max
+    }
+
+    // Retires an eliminated row/position pair without touching the sparse submatrix buffers
+    // during dense trailing-block elimination.
+    pub(crate) fn retire_line(
+        &mut self,
+        row: index::Row,
+        position: index::Position,
+    ) -> Result<(), invariant::Error> {
+        self.live.retire(row, position)?;
+        self.counts.retire(row, position)
     }
 
     // Returns the rows looked at to bring parked rows back.

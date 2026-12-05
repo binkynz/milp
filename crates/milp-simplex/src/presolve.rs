@@ -13,6 +13,7 @@
 //!   Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
 
 use std::cmp::Ordering;
+use std::num::NonZeroU64;
 
 use crate::index::Key as _;
 use crate::model::builder;
@@ -283,6 +284,44 @@ impl PostsolveStack {
                         .get_mut(col_slot)
                         .ok_or(PostsolveError::InvalidIndex)? = x_col;
                 }
+                Reduction::ParallelScaledMerged {
+                    col,
+                    partner,
+                    partner_bounds,
+                    col_bounds,
+                    scale,
+                } => {
+                    let partner_slot =
+                        usize::try_from(partner.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+                    let col_slot =
+                        usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+                    let sum_val = *primals
+                        .get(partner_slot)
+                        .ok_or(PostsolveError::InvalidIndex)?;
+                    let col_lo = exact::Value::from_i128(i128::from(col_bounds.lower()))
+                        .checked_mul_i128(i128::from(scale.get()))
+                        .ok_or(PostsolveError::ArithmeticOverflow)?;
+                    let part_hi = exact::Value::from_i128(i128::from(partner_bounds.upper()));
+                    let cand = sum_val
+                        .checked_sub(col_lo)
+                        .ok_or(PostsolveError::ArithmeticOverflow)?;
+                    let x_partner = match cand.compare(&part_hi) {
+                        Some(Ordering::Less | Ordering::Equal) => cand,
+                        Some(Ordering::Greater) => part_hi,
+                        None => return Err(PostsolveError::ArithmeticOverflow),
+                    };
+                    let rem = sum_val
+                        .checked_sub(x_partner)
+                        .ok_or(PostsolveError::ArithmeticOverflow)?;
+                    let x_col = div_exact_u64(rem, scale.get())
+                        .ok_or(PostsolveError::ArithmeticOverflow)?;
+                    *primals
+                        .get_mut(partner_slot)
+                        .ok_or(PostsolveError::InvalidIndex)? = x_partner;
+                    *primals
+                        .get_mut(col_slot)
+                        .ok_or(PostsolveError::InvalidIndex)? = x_col;
+                }
             }
         }
 
@@ -329,6 +368,17 @@ impl UnitSign {
     }
 }
 
+/// Relationship between two parallel columns (`Exact` when identical, `Scaled(k)` when
+/// `col = k * partner`).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParallelKind {
+    /// Identical constraint column (`col = partner`).
+    Exact,
+    /// Positive integer-scaled constraint column (`col = scale * partner`).
+    Scaled(NonZeroU64),
+}
+
 /// Individual exact variable elimination recorded for postsolve reconstruction.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -370,6 +420,20 @@ pub enum Reduction {
         partner_bounds: column::Bounds,
         /// Merged column's bounds before merge.
         col_bounds: column::Bounds,
+    },
+    /// Two rationally aligned finite parallel columns (`col = scale * partner`) merged into
+    /// `partner`.
+    ParallelScaledMerged {
+        /// Original merged-away column handle.
+        col: column::Id,
+        /// Original surviving partner column handle.
+        partner: column::Id,
+        /// Partner's bounds before merge.
+        partner_bounds: column::Bounds,
+        /// Merged column's bounds before merge.
+        col_bounds: column::Bounds,
+        /// Positive integer column multiplier (`A_col = scale * A_partner`).
+        scale: NonZeroU64,
     },
 }
 
@@ -1312,7 +1376,7 @@ impl Working {
                 other_rows.push(r2_u32);
             }
         }
-        if !other_rows.is_empty() && a_k.abs() != 1 {
+        if !other_rows.is_empty() && (a_k.abs() != 1 || self.live_row_degree(k_u32) > 4) {
             return SingletonOutcome::Kept;
         }
 
@@ -1634,7 +1698,7 @@ impl Working {
     }
 
     fn reduce_parallel_cols(&mut self) {
-        let mut signatures: Vec<Vec<(u32, i64)>> = vec![Vec::new(); self.cols.len()];
+        let mut raw_sigs: Vec<Vec<(u32, i64)>> = vec![Vec::new(); self.cols.len()];
         for (r_idx, row) in self.rows.iter().enumerate() {
             if !row.alive {
                 continue;
@@ -1643,30 +1707,55 @@ impl Working {
                 continue;
             };
             for &(c, coeff) in &row.entries {
-                if self.cols.get(c as usize).is_some_and(|col| col.alive)
-                    && let Some(sig) = signatures.get_mut(c as usize)
+                if coeff != 0
+                    && self.cols.get(c as usize).is_some_and(|col| col.alive)
+                    && let Some(sig) = raw_sigs.get_mut(c as usize)
                 {
                     sig.push((r_u32, coeff));
                 }
             }
         }
 
-        let mut candidates: Vec<(Vec<(u32, i64)>, u32)> = signatures
+        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+        struct NormalizedSig {
+            terms: Vec<(u32, i64)>,
+            sign: i8,
+        }
+
+        let mut candidates: Vec<(NormalizedSig, u64, u32)> = raw_sigs
             .into_iter()
             .enumerate()
             .filter_map(|(c_idx, sig)| {
-                if sig.is_empty() {
+                let first = sig.first()?.1;
+                let g = sig.iter().fold(0_u64, |acc, &(_, v)| {
+                    exact::integer::gcd_u64(acc, v.unsigned_abs())
+                });
+                if g == 0 {
                     return None;
                 }
+                let sign: i64 = if first < 0 { -1 } else { 1 };
+                let g_i128 = i128::from(g);
+                let mut terms = Vec::with_capacity(sig.len());
+                for (r, v) in sig {
+                    let norm = (i128::from(v) / g_i128).checked_mul(i128::from(sign))?;
+                    terms.push((r, i64::try_from(norm).ok()?));
+                }
                 let c_u32 = u32::try_from(c_idx).ok()?;
-                Some((sig, c_u32))
+                Some((
+                    NormalizedSig {
+                        terms,
+                        sign: if sign < 0 { -1 } else { 1 },
+                    },
+                    g,
+                    c_u32,
+                ))
             })
             .collect();
         if candidates.len() < 2 {
             return;
         }
         let cols = &self.cols;
-        candidates.sort_unstable_by(|(sig_a, col_a), (sig_b, col_b)| {
+        candidates.sort_unstable_by(|(sig_a, g_a, col_a), (sig_b, g_b, col_b)| {
             sig_a.cmp(sig_b).then_with(|| {
                 let a = cols.get(*col_a as usize);
                 let b = cols.get(*col_b as usize);
@@ -1679,6 +1768,7 @@ impl Working {
                 };
                 rank(a)
                     .cmp(&rank(b))
+                    .then_with(|| g_a.cmp(g_b))
                     .then_with(|| {
                         let ca = a.map_or(0, |s| s.cost);
                         let cb = b.map_or(0, |s| s.cost);
@@ -1691,10 +1781,10 @@ impl Working {
         let mut start = 0_usize;
         while start < candidates.len() {
             let mut end = start + 1;
-            let Some((head_sig, partner)) = candidates.get(start) else {
+            let Some((head_sig, partner_gcd, partner)) = candidates.get(start) else {
                 break;
             };
-            while let Some((next_sig, _)) = candidates.get(end) {
+            while let Some((next_sig, _, _)) = candidates.get(end) {
                 if next_sig != head_sig {
                     break;
                 }
@@ -1702,18 +1792,30 @@ impl Working {
             }
             if end - start > 1 {
                 let partner = *partner;
+                let partner_gcd = *partner_gcd;
                 for idx in (start + 1)..end {
-                    let Some((_, col)) = candidates.get(idx) else {
+                    let Some((_, col_gcd, col)) = candidates.get(idx) else {
                         continue;
                     };
-                    self.try_parallel_pair(partner, *col);
+                    if *col_gcd % partner_gcd != 0 {
+                        continue;
+                    }
+                    let Some(scale) = NonZeroU64::new(*col_gcd / partner_gcd) else {
+                        continue;
+                    };
+                    let kind = if scale.get() == 1 {
+                        ParallelKind::Exact
+                    } else {
+                        ParallelKind::Scaled(scale)
+                    };
+                    self.try_parallel_pair(partner, *col, kind);
                 }
             }
             start = end;
         }
     }
 
-    fn try_parallel_pair(&mut self, partner: u32, col: u32) {
+    fn try_parallel_pair(&mut self, partner: u32, col: u32, kind: ParallelKind) {
         let Some(p_state) = self.cols.get(partner as usize).copied() else {
             return;
         };
@@ -1723,19 +1825,28 @@ impl Working {
         if !p_state.alive || !c_state.alive {
             return;
         }
-        if p_state.steering.upper && !c_state.steering.lower && p_state.cost <= c_state.cost {
+        let scale = match kind {
+            ParallelKind::Exact => 1_i128,
+            ParallelKind::Scaled(s) => i128::from(s.get()),
+        };
+        let Some(scaled_p_cost) = p_state.cost.checked_mul(scale) else {
+            return;
+        };
+        if p_state.steering.upper && !c_state.steering.lower && scaled_p_cost <= c_state.cost {
             let _ = self.try_fix_var(col, c_state.lower, Some(partner));
             return;
         }
-        if p_state.steering.lower && !c_state.steering.upper && p_state.cost >= c_state.cost {
+        if p_state.steering.lower && !c_state.steering.upper && scaled_p_cost >= c_state.cost {
             let _ = self.try_fix_var(col, c_state.upper, Some(partner));
             return;
         }
         if !p_state.steering.any()
             && !c_state.steering.any()
-            && p_state.cost == c_state.cost
-            && let Some(new_lo) = i128::from(p_state.lower).checked_add(i128::from(c_state.lower))
-            && let Some(new_hi) = i128::from(p_state.upper).checked_add(i128::from(c_state.upper))
+            && scaled_p_cost == c_state.cost
+            && let Some(scaled_c_lo) = i128::from(c_state.lower).checked_mul(scale)
+            && let Some(scaled_c_hi) = i128::from(c_state.upper).checked_mul(scale)
+            && let Some(new_lo) = i128::from(p_state.lower).checked_add(scaled_c_lo)
+            && let Some(new_hi) = i128::from(p_state.upper).checked_add(scaled_c_hi)
             && column::Bounds::admits(new_lo)
             && column::Bounds::admits(new_hi)
             && let (Ok(lo), Ok(hi)) = (i64::try_from(new_lo), i64::try_from(new_hi))
@@ -1761,12 +1872,25 @@ impl Working {
                 c_mut.alive = false;
                 c_mut.cost = 0;
             }
-            self.steps.push(Reduction::ParallelMerged {
-                col: column::Id::new(col),
-                partner: column::Id::new(partner),
-                partner_bounds,
-                col_bounds,
-            });
+            match kind {
+                ParallelKind::Exact => {
+                    self.steps.push(Reduction::ParallelMerged {
+                        col: column::Id::new(col),
+                        partner: column::Id::new(partner),
+                        partner_bounds,
+                        col_bounds,
+                    });
+                }
+                ParallelKind::Scaled(scale) => {
+                    self.steps.push(Reduction::ParallelScaledMerged {
+                        col: column::Id::new(col),
+                        partner: column::Id::new(partner),
+                        partner_bounds,
+                        col_bounds,
+                        scale,
+                    });
+                }
+            }
             self.stats.parallel_cols = self.stats.parallel_cols.saturating_add(1);
         }
     }
@@ -1883,6 +2007,18 @@ enum SingletonOutcome {
     Eliminated,
     Kept,
     Infeasible,
+}
+
+fn div_exact_u64(val: exact::Value, divisor: u64) -> Option<exact::Value> {
+    let abs_num = exact::wide::Wide::from_limbs(val.magnitude());
+    let num = match val.sign() {
+        Ordering::Less => abs_num.checked_neg()?,
+        Ordering::Equal => return Some(exact::Value::ZERO),
+        Ordering::Greater => abs_num,
+    };
+    let den =
+        exact::wide::Wide::from_limbs(val.denominator()).checked_mul_i128(i128::from(divisor))?;
+    exact::Value::fraction(num, u32::from(val.exponent()), den)
 }
 
 fn transfer_doubleton_bounds(
@@ -2463,5 +2599,69 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(restored_obj, vo.safe().unwrap().unwrap().value());
+    }
+
+    #[test]
+    fn scaled_parallel_columns_merge_and_restore_dyadic_exactly() {
+        let mut b = builder::Builder::new();
+        let x = b.column(bounds(0, 1)).unwrap();
+        let y = b.column(bounds(0, 4)).unwrap();
+        let w = b.column(bounds(0, 5)).unwrap();
+        // A_y = 3 * A_x and c_y = 3 * c_x; w prevents dual-fixing of the merged variable.
+        b.row(terms([(x, 2), (y, 6), (w, 1)]), row::Range::AtLeast(8))
+            .unwrap();
+        b.row(terms([(x, -1), (y, -3), (w, 1)]), row::Range::AtMost(-1))
+            .unwrap();
+        let (b, _) = b.objective(terms([(x, 2), (y, 6), (w, 1)])).unwrap();
+        let orig = Arc::new(b.build());
+
+        let super::Outcome::Presolved(presolved) = super::presolve(&orig) else {
+            panic!("expected presolved");
+        };
+        assert!(presolved.stats().parallel_cols >= 1);
+        assert!(presolved.stack().steps().iter().any(|step| {
+            matches!(
+                step,
+                super::Reduction::ParallelScaledMerged { scale, .. } if scale.get() == 3
+            )
+        }));
+
+        // Restore a reduced value z = 2 (x_partner = 1, rem = 1 => x_col = 1/3) via restore_dyadic.
+        let restored = presolved
+            .stack()
+            .restore_dyadic(&[exact::Value::from_i128(2), exact::Value::from_i128(4)])
+            .unwrap();
+        let x_val = *restored.first().unwrap();
+        let y_val = *restored.get(1).unwrap();
+        let combined = x_val
+            .checked_add(y_val.checked_mul_i128(3).unwrap())
+            .unwrap();
+        assert_eq!(combined, exact::Value::from_i128(2));
+        assert_eq!(x_val, exact::Value::from_i128(1));
+    }
+
+    #[test]
+    fn degree_two_equality_doubleton_skips_high_degree_partner() {
+        let mut b = builder::Builder::new();
+        let e = b.column(bounds(0, 10)).unwrap();
+        let k = b.column(bounds(0, 10)).unwrap();
+        let s: Vec<_> = (0..5).map(|_| b.column(bounds(0, 10)).unwrap()).collect();
+        b.row(terms([(e, 1), (k, -1)]), row::Range::Equal(1))
+            .unwrap();
+        b.row(
+            terms([(e, 1), (*s.first().unwrap(), 1)]),
+            row::Range::AtLeast(2),
+        )
+        .unwrap();
+        for &si in &s {
+            b.row(terms([(k, 1), (si, 1)]), row::Range::AtLeast(3))
+                .unwrap();
+        }
+        let (b, _) = b.objective(terms([(e, 1), (k, 1)])).unwrap();
+        let orig = Arc::new(b.build());
+
+        let mut working = super::Working::from_model(&orig);
+        let outcome = working.try_substitute_doubleton(0, 1, (0, 1), (1, -1), 2);
+        assert_eq!(outcome, super::SingletonOutcome::Kept);
     }
 }

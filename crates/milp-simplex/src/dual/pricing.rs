@@ -61,12 +61,16 @@ pub(crate) mod account {
             if self.guard.standing() == Standing::Barred {
                 return None;
             }
+            let was_cooling = self.guard.standing() != Standing::Active;
             if let Some(switch) = self.guard.pivoted(mode, (solved, gain), rows, tolerances) {
                 *self = Account {
                     guard: self.guard,
                     ..Account::new(self.devex, self.matrix)
                 };
                 return Some(switch);
+            }
+            if was_cooling {
+                return None;
             }
 
             self.pivots = self.pivots.saturating_add(1);
@@ -117,7 +121,7 @@ pub(crate) mod account {
     }
 
     // The nonzeros of what pivots' own solves returned: τ, ρ_r, α_q, the pivot row, and the rest
-    // beside τ (ρ_r, α_q, the flips' column and the pivot row), summed over pivots.
+    // beside τ and the pivot row (ρ_r, α_q, and the flips' column), summed over pivots.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) struct Solved {
         tau: u64,
@@ -167,8 +171,18 @@ pub(crate) mod account {
 
         // τ and the update loop above `percent` percent of the rest.
         fn dear(self, percent: u32) -> bool {
-            let edge = u128::from(self.tau) + u128::from(self.column);
+            let edge = u128::from(self.tau).saturating_add(u128::from(self.column));
             edge.saturating_mul(100) > u128::from(percent).saturating_mul(u128::from(self.rest))
+        }
+
+        // τ alone above `percent` percent of the other solved columns (excluding pivot row NNZ).
+        #[cfg_attr(
+            not(test),
+            expect(dead_code, reason = "kept for accounting parity tests")
+        )]
+        fn tau_dear(self, percent: u32) -> bool {
+            let denom = u128::from(self.rest.saturating_sub(self.row));
+            u128::from(self.tau).saturating_mul(100) > u128::from(percent).saturating_mul(denom)
         }
 
         // Average (τ + α_q) nonzeros per pivot at least `percent` percent of `rows`, keeping
@@ -256,6 +270,7 @@ pub(crate) mod account {
         stalled: u64,
         stretch: Solved,
         pivots: u64,
+        cooldown: u32,
         standing: Standing,
     }
 
@@ -268,7 +283,8 @@ pub(crate) mod account {
             self.standing = Standing::Barred;
         }
 
-        // One applied pivot with its dual objective gain; `rows` weights would be weighed again.
+        // One applied pivot with its dual objective gain; `rows` weights would be weighed again
+        // when `rows <= tolerances.dse_recompute_rows`.
         fn pivoted(
             &mut self,
             mode: pricing::Mode,
@@ -280,11 +296,19 @@ pub(crate) mod account {
                 self.gained += gain;
             }
             if mode == pricing::Mode::Dse {
+                let standing = match self.standing {
+                    Standing::Cooling { remaining } if remaining > 1 => Standing::Cooling {
+                        remaining: remaining - 1,
+                    },
+                    Standing::Cooling { .. } | Standing::Active => Standing::Active,
+                    Standing::Barred => Standing::Barred,
+                };
                 *self = Guard {
                     steepest: self.steepest.saturating_add(1),
                     gained: self.gained,
                     best: self.gained,
-                    standing: self.standing,
+                    cooldown: self.cooldown,
+                    standing,
                     ..Guard::default()
                 };
                 return None;
@@ -311,10 +335,24 @@ pub(crate) mod account {
             }
 
             self.stalled = 0;
-            if !self.stretch.reweighs(rows, self.pivots) {
-                return None;
+            if rows <= tolerances.dse_recompute_rows {
+                if !self.stretch.reweighs(rows, self.pivots) {
+                    return None;
+                }
+                self.standing = Standing::Barred;
+                return Some(Switch::Recalled);
             }
-            self.standing = Standing::Barred;
+            let next_cooldown = if self.cooldown == 0 {
+                tolerance::DEVEX_COOLDOWN_PIVOTS
+            } else {
+                self.cooldown
+                    .saturating_mul(2)
+                    .min(tolerance::DEVEX_COOLDOWN_MAX)
+            };
+            self.cooldown = next_cooldown;
+            self.standing = Standing::Cooling {
+                remaining: next_cooldown,
+            };
             Some(Switch::Recalled)
         }
     }
@@ -347,7 +385,10 @@ pub(crate) mod account {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     enum Standing {
         #[default]
-        Open,
+        Active,
+        Cooling {
+            remaining: u32,
+        },
         Barred,
     }
 
@@ -477,8 +518,8 @@ pub(crate) mod account {
             let tolerances = tolerances();
             let windows = tolerances.devex_windows;
             let floor = usize::try_from(tolerances.devex_row_floor).unwrap();
-            let long = account::Solved::of(100, 50, 100, (0, floor));
-            assert!(!long.dear(tolerances.devex_above));
+            let long = account::Solved::of(50, 50, 100, (0, floor));
+            assert!(!long.tau_dear(tolerances.devex_above));
 
             let mut plain = account::Account::default();
             assert_eq!(feed(&mut plain, pricing::Mode::Dse, long, windows), None);
@@ -542,7 +583,8 @@ pub(crate) mod account {
         }
 
         // The stall's limit is the larger of the set count and the set multiple of the steepest-edge
-        // pivots so far.
+        // pivots so far; on small bases (`rows <= dse_recompute_rows`) a stall bars Devex, while
+        // larger bases enter bounded cooldown.
         #[test]
         fn a_stall_longer_than_the_limit_recalls_steepest_edge() {
             let tolerances = tolerances();
@@ -596,8 +638,9 @@ pub(crate) mod account {
             );
         }
 
-        // Weighing a million rows at ρ_r's ten entries each costs more than a stretch whose pivots
-        // returned two hundred and ten entries each, so the guard keeps Devex weights and waits.
+        // Weighing rows afresh on small bases (`rows <= dse_recompute_rows`) waits when the
+        // estimated BTRAN cost exceeds the stall's own work; large bases skip reweighing and
+        // enter cooldown immediately.
         #[test]
         fn a_reweigh_dearer_than_the_stall_is_not_made() {
             let tolerances = tolerances();
@@ -607,13 +650,30 @@ pub(crate) mod account {
                 feed_guard(
                     &mut guard,
                     pricing::Mode::Devex,
-                    (cheap(), 0.0),
-                    1_000_000,
+                    (account::Solved::of(0, 100, 10, (10, 0)), 0.0),
+                    tolerances.dse_recompute_rows,
                     4 * limit
                 ),
                 None
             );
-            assert_eq!(guard.standing(), account::Standing::Open);
+            assert_eq!(guard.standing(), account::Standing::Active);
+
+            assert_eq!(
+                feed_guard(
+                    &mut guard,
+                    pricing::Mode::Devex,
+                    (cheap(), 0.0),
+                    tolerances.dse_recompute_rows + 1,
+                    limit
+                ),
+                Some(limit)
+            );
+            assert_eq!(
+                guard.standing(),
+                account::Standing::Cooling {
+                    remaining: tolerance::DEVEX_COOLDOWN_PIVOTS
+                }
+            );
         }
 
         // A non-finite gain adds nothing to the objective's rise.
@@ -634,19 +694,75 @@ pub(crate) mod account {
             );
         }
 
-        // Once recalled, the account switches to Devex weights no more, however dear τ gets.
+        // A stalled account cools down for DEVEX_COOLDOWN_PIVOTS DSE pivots (doubling on repeat)
+        // before switching back to Devex, while `bar` keeps steepest edge permanently.
         #[test]
-        fn a_recalled_account_stays_with_steepest_edge() {
+        fn a_stalled_account_cools_down_and_a_barred_account_stays_in_steepest_edge() {
             let tolerances = tolerances();
             let mut account = account::Account::default();
+            let dear = account::Solved::of(400, 50, 100, (100, 0));
+            assert_eq!(
+                feed(
+                    &mut account,
+                    pricing::Mode::Dse,
+                    dear,
+                    tolerances.devex_windows
+                ),
+                Some((
+                    tolerances.devex_windows * tolerances.devex_window,
+                    account::Switch::Devex
+                ))
+            );
+
             let limit = u64::from(tolerances.devex_stall_pivots);
-            // α_q long against the rest, so the account's own windows keep Devex weights.
-            let column = account::Solved::of(0, 10, 1_000, (100, 0));
-            let recalled = (1..=limit)
-                .find_map(|_| account.pivoted(pricing::Mode::Devex, (column, 0.0), 10, tolerances));
+            let steady = account::Solved::of(0, 50, 100, (100, 0));
+            let recalled = (1..=limit).find_map(|_| {
+                account.pivoted(
+                    pricing::Mode::Devex,
+                    (steady, 0.0),
+                    tolerances.dse_recompute_rows + 1,
+                    tolerances,
+                )
+            });
             assert_eq!(recalled, Some(account::Switch::Recalled));
 
-            let dear = account::Solved::of(400, 50, 100, (100, 0));
+            for step in 1..tolerance::DEVEX_COOLDOWN_PIVOTS {
+                assert_eq!(
+                    account.pivoted(
+                        pricing::Mode::Dse,
+                        (dear, 1.0),
+                        tolerances.dse_recompute_rows + 1,
+                        tolerances
+                    ),
+                    None,
+                    "step {step}"
+                );
+            }
+            // The final cooldown pivot returns to Active; windows after it may switch back to Devex.
+            assert_eq!(
+                account.pivoted(
+                    pricing::Mode::Dse,
+                    (dear, 1.0),
+                    tolerances.dse_recompute_rows + 1,
+                    tolerances
+                ),
+                None
+            );
+            assert_eq!(
+                feed(
+                    &mut account,
+                    pricing::Mode::Dse,
+                    dear,
+                    tolerances.devex_windows
+                ),
+                Some((
+                    tolerances.devex_windows * tolerances.devex_window,
+                    account::Switch::Devex
+                ))
+            );
+
+            // Once explicitly barred, the account switches to Devex no more.
+            account.bar();
             let pivots = 4 * tolerances.devex_windows * tolerances.devex_window;
             assert!((0..pivots).all(|_| {
                 account
@@ -678,7 +794,6 @@ pub(crate) mod account {
 
             let tolerances = tolerances();
             let windows = tolerances.devex_windows;
-            // Sparse matrix stays in DSE even when τ dominates rest.
             let mut sparse =
                 account::Account::new(settings::Devex::Account, account::MatrixDensity::Sparse);
             let dear = account::Solved::of(400, 50, 100, (100, 0));
@@ -687,7 +802,6 @@ pub(crate) mod account {
                 None
             );
 
-            // Dense matrix with hypersparse solves (< 10% of rows) stays in DSE.
             let mut dense =
                 account::Account::new(settings::Devex::Account, account::MatrixDensity::Dense);
             let hypersparse = account::Solved::of(200, 20, 50, (50, 0));
@@ -701,6 +815,20 @@ pub(crate) mod account {
                 }
             }
             assert_eq!(switched, None);
+
+            let dense_solve = account::Solved::of(3_000, 100, 500, (100, 0));
+            let mut switched = None;
+            for _ in 0..(2 * windows * tolerances.devex_window) {
+                if let Some(switch) =
+                    dense.pivoted(pricing::Mode::Dse, (dense_solve, 1.0e6), 10_000, tolerances)
+                {
+                    switched = Some(switch);
+                    break;
+                }
+            }
+            assert_eq!(switched, Some(account::Switch::Devex));
+            let dense_long_row = account::Solved::of(3_000, 100, 500, (100, 10_000));
+            assert!(dense_long_row.tau_dear(tolerances.devex_above));
         }
 
         // Stall patience is capped at DEVEX_STALL_CAP_MULTIPLE * devex_stall_pivots so long steepest-edge
@@ -717,10 +845,21 @@ pub(crate) mod account {
             let cap =
                 u64::from(tolerances.devex_stall_pivots) * tolerance::DEVEX_STALL_CAP_MULTIPLE;
             assert_eq!(
-                feed_guard(&mut guard, pricing::Mode::Devex, (cheap(), 0.0), 10, cap),
+                feed_guard(
+                    &mut guard,
+                    pricing::Mode::Devex,
+                    (cheap(), 0.0),
+                    tolerances.dse_recompute_rows + 1,
+                    cap
+                ),
                 Some(cap)
             );
-            assert_eq!(guard.standing(), account::Standing::Barred);
+            assert_eq!(
+                guard.standing(),
+                account::Standing::Cooling {
+                    remaining: tolerance::DEVEX_COOLDOWN_PIVOTS
+                }
+            );
         }
     }
 }
@@ -3602,6 +3741,13 @@ pub(crate) mod weight {
             self.pending = Pending::Reweigh;
         }
 
+        // Returns to steepest edge after a Devex stall on large bases without scheduling
+        // mid-solve exact reweighing.
+        pub(crate) fn cool(&mut self) {
+            self.tally.recalled();
+            self.switch(pricing::Mode::Dse);
+        }
+
         // Schedules exact steepest-edge reweighing when weights are already in DSE mode with
         // reference provenance (after a work-account switch back from Devex), without recording
         // another mode switch.
@@ -4670,7 +4816,13 @@ impl Pricing {
         {
             Some(account::Switch::Devex) => self.weights.switch(Mode::Devex),
             Some(account::Switch::Steepest) => self.weights.switch(Mode::Dse),
-            Some(account::Switch::Recalled) => self.weights.recall(),
+            Some(account::Switch::Recalled) => {
+                if rows <= tolerances.dse_recompute_rows {
+                    self.weights.recall();
+                } else {
+                    self.weights.cool();
+                }
+            }
             None => {}
         }
         self.rewritten();

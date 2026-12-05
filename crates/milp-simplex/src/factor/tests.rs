@@ -172,16 +172,16 @@ mod refactor {
                 .clamp(tolerance::UPDATE_LIMIT, tolerance::UPDATE_LIMIT_MAX);
             assert_eq!(settings::Trigger::Amortised.limit(rows), scaled, "{rows}");
         }
-        assert_eq!(settings::Trigger::Amortised.limit(1_000), 250);
+        assert_eq!(settings::Trigger::Amortised.limit(6_000), 250);
 
         let mut policy = policy::Policy::new(settings::Trigger::Amortised, 100);
         assert_eq!(policy.limit(), tolerance::UPDATE_LIMIT);
-        policy.begin(2_000);
-        assert_eq!(policy.limit(), 500);
+        policy.begin(7_200);
+        assert_eq!(policy.limit(), 300);
         policy.halve();
-        assert_eq!(policy.limit(), 250);
-        policy.begin(2_000);
-        assert_eq!(policy.limit(), 500);
+        assert_eq!(policy.limit(), 150);
+        policy.begin(7_200);
+        assert_eq!(policy.limit(), 300);
     }
 
     // A dense block, so that an update grows the factor and the amortised account moves.
@@ -1512,6 +1512,67 @@ fn row_etas_sparse_index_matches_dense_sweep_past_512() {
             .unwrap();
         assert_eq!(bits(btran_indexed.values()), bits(btran_dense.values()));
     }
+}
+
+#[test]
+fn dense_trailing_block_lu_solves_and_repairs_singular() {
+    let n = 20_u32;
+    let dense_cols: Vec<Vec<(index::Row, f64)>> = (0..n)
+        .map(|c| {
+            (0..n)
+                .map(|r| {
+                    let diag = if r == c { 25.0 } else { 0.0 };
+                    let off = 1.0 + f64::from((r * 7 + c * 3) % 5) * 0.25;
+                    (index::Row::from_slot(r), diag + off)
+                })
+                .collect()
+        })
+        .collect();
+    let problem = Problem {
+        name: "dense20".to_owned(),
+        rows: n,
+        structurals: n,
+        matrix: sparse::Lines::from_lines(dense_cols),
+        largest: 30.0,
+    };
+    let mut factor = problem.factor();
+    let mut basic: index::Vec<index::Position, index::Var> =
+        (0..n).map(|c| problem.var(c)).collect();
+    assert_eq!(
+        factor.factorise(&mut basic, &problem.matrix).unwrap(),
+        Factorised::Complete
+    );
+    problem.assert_nonsingular(&mut factor, &basic, &mut Rng(11));
+
+    let singular_cols: Vec<Vec<(index::Row, f64)>> = (0..n)
+        .map(|c| {
+            (0..n)
+                .map(|r| {
+                    let c_eff = if c == n - 1 { 0 } else { c };
+                    let diag = if r == c_eff { 25.0 } else { 0.0 };
+                    let off = 1.0 + f64::from((r * 7 + c_eff * 3) % 5) * 0.25;
+                    (index::Row::from_slot(r), diag + off)
+                })
+                .collect()
+        })
+        .collect();
+    let sing = Problem {
+        name: "dense20_sing".to_owned(),
+        rows: n,
+        structurals: n,
+        matrix: sparse::Lines::from_lines(singular_cols),
+        largest: 30.0,
+    };
+    let mut sing_factor = sing.factor();
+    let mut sing_basic: index::Vec<index::Position, index::Var> =
+        (0..n).map(|c| sing.var(c)).collect();
+    assert!(matches!(
+        sing_factor
+            .factorise(&mut sing_basic, &sing.matrix)
+            .unwrap(),
+        Factorised::Repaired { .. }
+    ));
+    sing.assert_nonsingular(&mut sing_factor, &sing_basic, &mut Rng(12));
 }
 
 fn bits(values: &[f64]) -> Vec<u64> {

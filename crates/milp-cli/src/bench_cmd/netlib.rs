@@ -814,11 +814,13 @@ fn postsolve_and_verify(
         }
     }
 
-    let scaled_i64 = |v: i64| -> BigInt {
+    let mut common_den = common_den.clone();
+    let mut obj_scale = BigInt::one();
+    let scaled_i64 = |v: i64, den: &BigInt| -> BigInt {
         if v == 0 {
             BigInt::zero()
         } else {
-            BigInt::from(v) * common_den
+            BigInt::from(v) * den
         }
     };
 
@@ -827,7 +829,7 @@ fn postsolve_and_verify(
             presolve::Reduction::FixedVar { col, value }
             | presolve::Reduction::ParallelFixed { col, value, .. } => {
                 let slot = usize::try_from(col.get()).ok()?;
-                *primals.get_mut(slot)? = scaled_i64(*value);
+                *primals.get_mut(slot)? = scaled_i64(*value, &common_den);
             }
             presolve::Reduction::SubstitutedCol {
                 col,
@@ -835,7 +837,7 @@ fn postsolve_and_verify(
                 rhs,
                 terms,
             } => {
-                let mut acc = scaled_i64(*rhs);
+                let mut acc = scaled_i64(*rhs, &common_den);
                 for &(other, a) in terms {
                     let other_slot = usize::try_from(other.get()).ok()?;
                     let x_other = primals.get(other_slot)?;
@@ -855,23 +857,54 @@ fn postsolve_and_verify(
                 let partner_slot = usize::try_from(partner.get()).ok()?;
                 let col_slot = usize::try_from(col.get()).ok()?;
                 let sum_val = primals.get(partner_slot)?.clone();
-                let col_lo = scaled_i64(col_bounds.lower());
-                let part_hi = scaled_i64(partner_bounds.upper());
+                let col_lo = scaled_i64(col_bounds.lower(), &common_den);
+                let part_hi = scaled_i64(partner_bounds.upper(), &common_den);
                 let cand = &sum_val - &col_lo;
                 let x_partner = if cand <= part_hi { cand } else { part_hi };
                 let x_col = &sum_val - &x_partner;
                 *primals.get_mut(partner_slot)? = x_partner;
                 *primals.get_mut(col_slot)? = x_col;
             }
+            presolve::Reduction::ParallelScaledMerged {
+                col,
+                partner,
+                partner_bounds,
+                col_bounds,
+                scale,
+            } => {
+                let partner_slot = usize::try_from(partner.get()).ok()?;
+                let col_slot = usize::try_from(col.get()).ok()?;
+                let sum_val = primals.get(partner_slot)?.clone();
+                let k_big = BigInt::from(scale.get());
+                let col_lo = scaled_i64(col_bounds.lower(), &common_den) * &k_big;
+                let part_hi = scaled_i64(partner_bounds.upper(), &common_den);
+                let cand = &sum_val - &col_lo;
+                let x_partner = if cand <= part_hi { cand } else { part_hi };
+                let rem = &sum_val - &x_partner;
+                if (&rem % &k_big).is_zero() {
+                    *primals.get_mut(partner_slot)? = x_partner;
+                    *primals.get_mut(col_slot)? = rem / &k_big;
+                } else {
+                    for p in &mut primals {
+                        if !p.is_zero() {
+                            *p *= &k_big;
+                        }
+                    }
+                    common_den *= &k_big;
+                    obj_scale *= &k_big;
+                    *primals.get_mut(partner_slot)? = x_partner * &k_big;
+                    *primals.get_mut(col_slot)? = rem;
+                }
+            }
             _ => return None,
         }
     }
 
     for ((col, &(free_lo, free_hi)), val) in orig.columns.iter().zip(free).zip(&primals) {
-        if !free_lo && *val < scaled_i64(col.lower) {
+        if !free_lo && *val < scaled_i64(col.lower, &common_den) {
             return None;
         }
-        if !free_hi && *val > scaled_i64(col.upper) {
+        if !free_hi && *val > scaled_i64(col.upper, &common_den) {
             return None;
         }
     }
@@ -886,11 +919,11 @@ fn postsolve_and_verify(
             }
         }
         let ok = match r.range {
-            instance::Range::Equal(v) => act == scaled_i64(v),
-            instance::Range::AtLeast(v) => act >= scaled_i64(v),
-            instance::Range::AtMost(v) => act <= scaled_i64(v),
+            instance::Range::Equal(v) => act == scaled_i64(v, &common_den),
+            instance::Range::AtLeast(v) => act >= scaled_i64(v, &common_den),
+            instance::Range::AtMost(v) => act <= scaled_i64(v, &common_den),
             instance::Range::Between { lower, upper } => {
-                act >= scaled_i64(lower) && act <= scaled_i64(upper)
+                act >= scaled_i64(lower, &common_den) && act <= scaled_i64(upper, &common_den)
             }
         };
         if !ok {
@@ -909,13 +942,13 @@ fn postsolve_and_verify(
             }
         }
     }
-    let expected = red_obj_num * BigInt::from(stack.objective_gcd())
-        + BigInt::from(stack.objective_offset()) * common_den;
+    let expected = red_obj_num * obj_scale * BigInt::from(stack.objective_gcd())
+        + BigInt::from(stack.objective_offset()) * &common_den;
     if orig_obj_num != expected {
         return None;
     }
 
-    Some(BigRational::new(orig_obj_num, common_den.clone()))
+    Some(BigRational::new(orig_obj_num, common_den))
 }
 
 fn finish_exact_row(ctx: &PresolvedNetlibCtx<'_>, orig_obj: &BigRational, pivots: u64) -> BenchRow {
