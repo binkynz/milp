@@ -33,5 +33,10 @@ thiserror.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 
+[[example]]
+name = "vipr_verify"
+path = "examples/vipr_verify.rs"
+required-features = ["vipr"]
+
 [lints]
 workspace = true

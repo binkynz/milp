@@ -8,6 +8,10 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
+- `feat(format)`: added exact rational `.sol`, `.sol.gz`, and `.json` solution codec (`sol`)
+  backed by `milp_exact::number::Rational` and a runnable `vipr_verify` example, and removed dead
+  `expected` and `reference` modules.
+
 - `feat(core)`: added backend-free domain bounds/ranges (`domain`), lightweight row origin
   identifiers (`row_origin`), worker-local deterministic `WorkClock` / `ClockView` / `ClockFrame`
   stacks and `GlobalClock` (`clock`), bounded `ThreadPool` epoch execution (`exec`), unscaled

@@ -1,12 +1,13 @@
-// Build a small LP as plain `Instance` data, write it as MPS text, read it back, and read an
-// expected-result file of the kind the committed test data carries.
+// Build a small MILP as plain `Instance` data, round-trip it through MPS text, and
+// round-trip an exact rational `SolutionRecord` through both `.sol` and `.json` formats.
+use std::collections::BTreeMap;
 use std::error::Error;
 
-use milp_exact::decimal;
-use milp_format::{expected, instance, mps};
+use milp_exact::number;
+use milp_format::{instance, mps, sol};
 
 fn main() -> Result<(), Box<dyn Error>> {
-    // min 3x + 2y subject to x + y ≥ 4 and x - y in [-2, 2], with x and y integers in [0, 10]
+    // min 3x + 2y subject to x + y >= 4 and x - y in [-2, 2], with x and y integers in [0, 10]
     let mut lp = instance::Instance::new("tiny");
     let x = lp.column("x", 0, 10, instance::Kind::Integer);
     let y = lp.column("y", 0, 10, instance::Kind::Integer);
@@ -34,13 +35,25 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     println!("same instance: {}", read.instance()? == lp);
 
-    let expected = expected::Expected::parse("status optimal\nobjective 9\n")?;
-    let objective = expected.objective.as_ref().ok_or("no objective")?;
-    println!("expected: {:?} at {objective}", expected.status);
-    println!("as an integer: {:?}", objective.to_i64());
-    println!(
-        "a decimal sum: {}",
-        "0.1".parse::<decimal::Decimal>()?.add(&"0.2".parse()?)?
-    );
+    let mut values = BTreeMap::new();
+    values.insert(String::from("x"), number::Rational::from(1));
+    values.insert(String::from("y"), number::Rational::from(3));
+    values.insert(String::from("slack"), "3/2".parse::<number::Rational>()?);
+    let record = sol::SolutionRecord {
+        status: Some(String::from("optimal")),
+        objective: Some(number::Rational::from(9)),
+        values,
+    };
+
+    let sol_text = sol::write_sol(&record);
+    let sol_roundtrip = sol::parse_sol(&sol_text)?;
+    println!("sol round-trip matches: {}", sol_roundtrip == record);
+    print!("{sol_text}");
+
+    let json_text = sol::write_json(&record);
+    let json_roundtrip = sol::parse_json(&json_text)?;
+    println!("json round-trip matches: {}", json_roundtrip == record);
+    print!("{json_text}");
+
     Ok(())
 }
