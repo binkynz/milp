@@ -58,6 +58,18 @@ pub enum Record {
         /// Surviving clique witness row subsuming `row`.
         by: row::Id,
     },
+    /// Row removed because clique-partitioned activity bounds already satisfy its range.
+    CliqueRowRemoved {
+        /// Removed row identifier.
+        row: row::Id,
+    },
+    /// Redundant single side dropped from a between-range row using clique-partitioned bounds.
+    CliqueSideDropped {
+        /// Row whose redundant side was dropped.
+        row: row::Id,
+        /// Redundant side dropped from the row.
+        side: Side,
+    },
     /// Row divided by the GCD of its live coefficients with integer sides rounded when all-integer.
     RowScaled {
         /// Scaled row identifier.

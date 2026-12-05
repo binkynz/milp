@@ -9,13 +9,15 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
+use milp_simplex::column as engine_column;
+
 use crate::control::{job, tally};
 use crate::model::{column, row};
 use crate::presolve::protected::guard;
 use crate::presolve::working::probe as working_probe;
 use crate::presolve::working::row::{self as working_row, liveness, open, span};
 use crate::presolve::working::strengthen;
-use crate::presolve::{outcome, record, transaction, working};
+use crate::presolve::{implied, outcome, record, transaction, working};
 
 // Hard deterministic problem-size gates keeping clique construction and partitioning bounded on
 // large or dense instances.
@@ -35,6 +37,11 @@ const MAX_TOTAL_REACH_VISITS: usize = 32_768;
 const MAX_SUBSUME_WORK: u64 = 50_000;
 const MAX_SCC_PROBES: usize = 128;
 const MAX_PARTITION_CANDIDATES: usize = 64;
+const MAX_STAR_CLIQUES_PER_ROW: usize = 4;
+const MAX_KNAPSACK_STAR_EDGES_PER_ROW: usize = 64;
+const MAX_VUB_ROW_TERMS: usize = 16;
+const MAX_VUB_UNIT_SPANS_PER_ROW: usize = 4;
+const MAX_MULTI_CLIQUE_SUBSUME_ROWS: usize = 512;
 
 // Polarity of a binary literal (`Negated` = `x == 0`, `Positive` = `x == 1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -50,20 +57,43 @@ impl Polarity {
             false => Polarity::Negated,
         }
     }
+}
 
-    pub(crate) fn from_value(value: i64) -> Option<Polarity> {
-        match value {
-            0 => Some(Polarity::Negated),
-            1 => Some(Polarity::Positive),
-            _ => None,
-        }
+// Polarity of any unit-span integer column `[l, l + 1]` at `value` (`Negated` = `l`, `Positive` = `l + 1`).
+pub(crate) fn unit_polarity(
+    columns: working_row::ColumnView<'_>,
+    slot: u32,
+    value: i64,
+) -> Option<Polarity> {
+    let idx = usize::try_from(slot).ok()?;
+    if !strengthen::RowMath::is_unit_span_integer(idx, columns.boxes, columns.opens, columns.kinds)
+    {
+        return None;
     }
+    let listed = columns.boxes.get(idx)?;
+    if value == listed.lower() {
+        Some(Polarity::Negated)
+    } else if value == listed.upper() {
+        Some(Polarity::Positive)
+    } else {
+        None
+    }
+}
 
-    pub(crate) fn value(self) -> i64 {
-        match self {
-            Polarity::Negated => 0,
-            Polarity::Positive => 1,
-        }
+// Concrete integer value (`l` or `l + 1`) corresponding to a unit-span literal.
+pub(crate) fn unit_literal_value(
+    columns: working_row::ColumnView<'_>,
+    lit: Literal,
+) -> Option<i64> {
+    let idx = usize::try_from(lit.column()).ok()?;
+    if !strengthen::RowMath::is_unit_span_integer(idx, columns.boxes, columns.opens, columns.kinds)
+    {
+        return None;
+    }
+    let listed = columns.boxes.get(idx)?;
+    match lit.polarity() {
+        Polarity::Negated => Some(listed.lower()),
+        Polarity::Positive => Some(listed.upper()),
     }
 }
 
@@ -287,7 +317,7 @@ impl CliqueTable {
         self.cliques.get(idx)
     }
 
-    // Extract canonical binary cliques (`AtMostOne` or `ExactlyOne`) from a single row.
+    // Extract canonical unit-span cliques (`AtMostOne` or `ExactlyOne`) from a single row.
     pub(crate) fn cliques_of_row(
         row_slot: u32,
         slice: RowSlice<'_>,
@@ -309,19 +339,22 @@ impl CliqueTable {
             return Vec::new();
         }
         let row_id = row::Id::new(row_slot);
-        let upper_clique = folded
+        let upper_cliques = folded
             .upper
-            .and_then(|u| extract_side_clique(&folded.live, u, SideSense::Upper, columns));
-        let lower_clique = folded
+            .map(|u| extract_side_clique(&folded.live, u, SideSense::Upper, columns))
+            .unwrap_or_default();
+        let lower_cliques = folded
             .lower
-            .and_then(|l| extract_side_clique(&folded.live, l, SideSense::Lower, columns));
+            .map(|l| extract_side_clique(&folded.live, l, SideSense::Lower, columns))
+            .unwrap_or_default();
 
-        if let Some(ref up) = upper_clique
+        if upper_cliques.len() == 1
+            && let Some(up) = upper_cliques.first()
             && up.domain == RowDomain::PureBinary
             && let WeightKind::Uniform(w) = up.weights
             && w > 0
             && let Some(lo) = folded.lower
-            && let Some(lo_shifted) = lo.checked_add(up.neg_bin_sum)
+            && let Some(lo_shifted) = lo.checked_sub(up.inactive_sum)
             && lo_shifted > 0
             && u128::try_from(lo_shifted).ok().is_some_and(|v| v <= w)
         {
@@ -332,12 +365,14 @@ impl CliqueTable {
             }];
         }
 
-        if let Some(ref lo) = lower_clique
+        if lower_cliques.len() == 1
+            && let Some(lo) = lower_cliques.first()
             && lo.domain == RowDomain::PureBinary
             && let WeightKind::Uniform(w) = lo.weights
             && w > 0
             && let Some(hi) = folded.upper
-            && let Some(hi_shifted) = lo.neg_bin_sum.checked_sub(hi)
+            && let Some(hi_neg) = hi.checked_neg()
+            && let Some(hi_shifted) = hi_neg.checked_sub(lo.inactive_sum)
             && hi_shifted > 0
             && u128::try_from(hi_shifted).ok().is_some_and(|v| v <= w)
         {
@@ -348,52 +383,61 @@ impl CliqueTable {
             }];
         }
 
-        match (upper_clique, lower_clique) {
-            (Some(up), Some(lo)) => {
-                let mut out = vec![Clique {
+        let mut out: Vec<Clique> = Vec::new();
+        for side in upper_cliques.into_iter().chain(lower_cliques) {
+            if !out
+                .iter()
+                .any(|existing| existing.literals == side.literals)
+            {
+                out.push(Clique {
                     row: row_id,
                     kind: CliqueKind::AtMostOne,
-                    literals: up.literals,
-                }];
-                if lo.literals != out.first().map_or(&[][..], |c| &c.literals) {
-                    out.push(Clique {
-                        row: row_id,
-                        kind: CliqueKind::AtMostOne,
-                        literals: lo.literals,
-                    });
-                }
-                out
+                    literals: side.literals,
+                });
             }
-            (Some(up), None) => vec![Clique {
-                row: row_id,
-                kind: CliqueKind::AtMostOne,
-                literals: up.literals,
-            }],
-            (None, Some(lo)) => vec![Clique {
-                row: row_id,
-                kind: CliqueKind::AtMostOne,
-                literals: lo.literals,
-            }],
-            (None, None) => Vec::new(),
         }
+
+        out
     }
 
-    // Whether `target` is a pure-binary at-most-one row whose literals are all contained in a
-    // clique extracted from `witness`.
+    // Whether `target` is subsumed by a clique extracted from `witness` (either as a pure
+    // unit-span at-most-one subset or via single-clique activity bounds).
     pub(crate) fn row_subsumed_by(
         target: RowSlice<'_>,
         witness: RowSlice<'_>,
         columns: working_row::ColumnView<'_>,
     ) -> bool {
-        let Some(target_lits) = pure_at_most_one_literals(target, columns) else {
-            return false;
-        };
         let witness_cliques = CliqueTable::cliques_of_row(0, witness, columns);
+        if witness_cliques.is_empty() {
+            return false;
+        }
+        if let Some(target_lits) = pure_at_most_one_literals(target, columns) {
+            return witness_cliques.iter().any(|clique| {
+                target_lits.len() <= clique.literals.len()
+                    && target_lits
+                        .iter()
+                        .all(|lit| clique.literals.binary_search(lit).is_ok())
+            });
+        }
+        if target.terms.len() > MAX_ROW_TERMS
+            || (target.lower.is_none() && target.upper.is_none())
+            || has_duplicate_slots(target.terms)
+        {
+            return false;
+        }
+
         witness_cliques.iter().any(|clique| {
-            target_lits.len() <= clique.literals.len()
-                && target_lits
-                    .iter()
-                    .all(|lit| clique.literals.binary_search(lit).is_ok())
+            let Some((c_least, c_most)) =
+                evaluate_with_single_clique(target.terms, columns, None, clique)
+            else {
+                return false;
+            };
+            target
+                .lower
+                .is_none_or(|lo| c_least.is_some_and(|l| l >= lo))
+                && target
+                    .upper
+                    .is_none_or(|hi| c_most.is_some_and(|u| u <= hi))
         })
     }
 
@@ -412,7 +456,7 @@ impl CliqueTable {
         let mut best_least: Option<i128> = None;
         let mut best_most: Option<i128> = None;
         for clique in &witness_cliques {
-            let (least, most) = evaluate_with_single_clique(terms, columns, pinned, clique)?;
+            let (least, most) = evaluate_with_single_clique(terms, columns, Some(pinned), clique)?;
             if let Some(lo) = least {
                 best_least = Some(best_least.map_or(lo, |prev| prev.max(lo)));
             }
@@ -432,6 +476,28 @@ impl CliqueTable {
         columns: working_row::ColumnView<'_>,
         pinned: Option<(u32, i64)>,
     ) -> CliqueBounds {
+        self.row_clique_bounds_filtered(terms, columns, pinned, |_| true)
+    }
+
+    // Compute clique-partitioned activity bounds `(least, most)` over `terms`, excluding cliques
+    // backed by `exclude_row`.
+    pub(crate) fn row_clique_bounds_excluding(
+        &self,
+        terms: &[(u32, i64)],
+        columns: working_row::ColumnView<'_>,
+        pinned: Option<(u32, i64)>,
+        exclude_row: u32,
+    ) -> CliqueBounds {
+        self.row_clique_bounds_filtered(terms, columns, pinned, |row_slot| row_slot != exclude_row)
+    }
+
+    pub(crate) fn row_clique_bounds_filtered(
+        &self,
+        terms: &[(u32, i64)],
+        columns: working_row::ColumnView<'_>,
+        pinned: Option<(u32, i64)>,
+        allow_clique: impl Fn(u32) -> bool,
+    ) -> CliqueBounds {
         if self.cliques.is_empty() || terms.len() > MAX_ROW_TERMS {
             return CliqueBounds::Bounded {
                 least: None,
@@ -440,17 +506,31 @@ impl CliqueTable {
                 most_witness: CliqueWitness::None,
             };
         }
-        let (base, forced) = match build_pinned_base(self, terms, columns, pinned) {
+        let (base, forced) = match build_pinned_base(self, terms, columns, pinned, &allow_clique) {
             PinnedBaseOutcome::Base(base, forced) => (base, forced),
             PinnedBaseOutcome::Infeasible => return CliqueBounds::Infeasible,
             PinnedBaseOutcome::Unknown => return CliqueBounds::Unknown,
         };
         let (most, most_witness) = match base.open_most {
-            0 => partition_side(self, &base, &forced, SideSense::Upper),
+            0 => partition_side(
+                self,
+                &base,
+                columns,
+                &forced,
+                SideSense::Upper,
+                &allow_clique,
+            ),
             _ => (None, CliqueWitness::None),
         };
         let (least, least_witness) = match base.open_least {
-            0 => partition_side(self, &base, &forced, SideSense::Lower),
+            0 => partition_side(
+                self,
+                &base,
+                columns,
+                &forced,
+                SideSense::Lower,
+                &allow_clique,
+            ),
             _ => (None, CliqueWitness::None),
         };
 
@@ -483,7 +563,7 @@ pub(crate) struct ImpliedBound {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SccAnalysis {
     pub(crate) conflict_col: Option<u32>,
-    pub(crate) forced: Vec<(u32, i64)>,
+    pub(crate) forced: Vec<(u32, Polarity)>,
     pub(crate) equivalences: Vec<(u32, u32, record::Relation)>,
 }
 
@@ -526,12 +606,22 @@ impl ImplicationGraph {
     }
 
     pub(crate) fn add_implication(&mut self, from: Literal, to: Literal, witness: Witness) {
-        if from == to || self.edge_count >= MAX_GRAPH_EDGES {
+        self.add_implication_with_limits(from, to, witness, Limits::Enforced);
+    }
+
+    pub(crate) fn add_implication_with_limits(
+        &mut self,
+        from: Literal,
+        to: Literal,
+        witness: Witness,
+        limits: Limits,
+    ) {
+        if from == to || (limits == Limits::Enforced && self.edge_count >= MAX_GRAPH_EDGES) {
             return;
         }
         if let Some(idx) = from.index()
             && let Some(list) = self.edges.get_mut(idx)
-            && list.len() < MAX_BUCKET_LEN
+            && (limits == Limits::Replay || list.len() < MAX_BUCKET_LEN)
         {
             list.push((to, witness));
             self.edge_count = self.edge_count.saturating_add(1);
@@ -539,10 +629,10 @@ impl ImplicationGraph {
         let contra_from = to.negated();
         let contra_to = from.negated();
         if contra_from != contra_to
-            && self.edge_count < MAX_GRAPH_EDGES
+            && (limits == Limits::Replay || self.edge_count < MAX_GRAPH_EDGES)
             && let Some(idx) = contra_from.index()
             && let Some(list) = self.edges.get_mut(idx)
-            && list.len() < MAX_BUCKET_LEN
+            && (limits == Limits::Replay || list.len() < MAX_BUCKET_LEN)
         {
             list.push((contra_to, witness));
             self.edge_count = self.edge_count.saturating_add(1);
@@ -557,12 +647,24 @@ impl ImplicationGraph {
         value: i64,
         witness: Witness,
     ) {
+        self.add_implied_bound_with_limits(lit, column, side, value, witness, Limits::Enforced);
+    }
+
+    pub(crate) fn add_implied_bound_with_limits(
+        &mut self,
+        lit: Literal,
+        column: u32,
+        side: record::Side,
+        value: i64,
+        witness: Witness,
+        limits: Limits,
+    ) {
         if column == lit.column() {
             return;
         }
         if let Some(idx) = lit.index()
             && let Some(list) = self.implied_bounds.get_mut(idx)
-            && list.len() < MAX_BUCKET_LEN
+            && (limits == Limits::Replay || list.len() < MAX_BUCKET_LEN)
         {
             list.push(ImpliedBound {
                 column,
@@ -579,21 +681,34 @@ impl ImplicationGraph {
         cliques: &CliqueTable,
         columns: working_row::ColumnView<'_>,
     ) -> u64 {
+        self.populate_from_rows_with_limits(rows, cliques, columns, Limits::Enforced)
+    }
+
+    pub(crate) fn populate_from_rows_with_limits<'a>(
+        &mut self,
+        rows: impl Iterator<Item = (u32, RowSlice<'a>)>,
+        cliques: &CliqueTable,
+        columns: working_row::ColumnView<'_>,
+        limits: Limits,
+    ) -> u64 {
         if self.edges.is_empty() {
             return 0;
         }
         let mut scanned = 0_u64;
         for (row_slot, slice) in rows {
-            if self.edge_count >= MAX_GRAPH_EDGES || scanned >= MAX_IMPL_WORK {
+            if limits == Limits::Enforced
+                && (self.edge_count >= MAX_GRAPH_EDGES || scanned >= MAX_IMPL_WORK)
+            {
                 break;
             }
             scanned = scanned.saturating_add(u64::try_from(slice.terms.len()).unwrap_or(u64::MAX));
             if slice.terms.len() <= MAX_ROW_TERMS {
-                self.extract_two_var_row(row_slot, slice, columns);
+                self.extract_two_var_row(row_slot, slice, columns, limits);
+                self.extract_vub_and_star_row(row_slot, slice, columns, limits);
             }
         }
         for clique in cliques.cliques() {
-            if self.edge_count >= MAX_GRAPH_EDGES {
+            if limits == Limits::Enforced && self.edge_count >= MAX_GRAPH_EDGES {
                 break;
             }
             if clique.literals.len() > CliqueTable::MAX_GRAPH_CLIQUE {
@@ -602,14 +717,14 @@ impl ImplicationGraph {
             let witness = Witness::Row(clique.row);
             for (i, &lit_i) in clique.literals.iter().enumerate() {
                 for &lit_j in clique.literals.iter().skip(i.saturating_add(1)) {
-                    self.add_implication(lit_i, lit_j.negated(), witness);
+                    self.add_implication_with_limits(lit_i, lit_j.negated(), witness, limits);
                 }
             }
             if clique.kind == CliqueKind::ExactlyOne
                 && clique.literals.len() == 2
                 && let (Some(&l0), Some(&l1)) = (clique.literals.first(), clique.literals.get(1))
             {
-                self.add_implication(l0.negated(), l1, witness);
+                self.add_implication_with_limits(l0.negated(), l1, witness, limits);
             }
         }
         self.normalize();
@@ -642,9 +757,9 @@ impl ImplicationGraph {
         if self.edges.is_empty() || previous.edges.is_empty() {
             return;
         }
-        let live_binary = |col: u32| -> bool {
+        let live_unit_span = |col: u32| -> bool {
             usize::try_from(col).ok().is_some_and(|slot| {
-                !is_substituted(slot) && working_probe::ProbeMath::is_binary(columns, slot)
+                !is_substituted(slot) && working_probe::ProbeMath::is_unit_span(columns, slot)
             })
         };
         for (raw_idx, list) in previous.edges.iter().enumerate() {
@@ -654,14 +769,14 @@ impl ImplicationGraph {
             let Some(from) = u32::try_from(raw_idx).ok().and_then(Literal::from_raw) else {
                 continue;
             };
-            if !live_binary(from.column()) {
+            if !live_unit_span(from.column()) {
                 continue;
             }
             for &(to, witness) in list {
                 let Witness::Probed(probe) = witness else {
                     continue;
                 };
-                if live_binary(probe.get()) && live_binary(to.column()) {
+                if live_unit_span(probe.get()) && live_unit_span(to.column()) {
                     self.add_implication(from, to, witness);
                 }
             }
@@ -670,7 +785,7 @@ impl ImplicationGraph {
             let Some(lit) = u32::try_from(raw_idx).ok().and_then(Literal::from_raw) else {
                 continue;
             };
-            if !live_binary(lit.column()) {
+            if !live_unit_span(lit.column()) {
                 continue;
             }
             for &bound in list {
@@ -680,7 +795,7 @@ impl ImplicationGraph {
                 let ok_target = usize::try_from(bound.column)
                     .ok()
                     .is_some_and(|slot| !is_substituted(slot) && slot < columns.boxes.len());
-                if live_binary(probe.get()) && ok_target {
+                if live_unit_span(probe.get()) && ok_target {
                     self.add_implied_bound(
                         lit,
                         bound.column,
@@ -838,8 +953,8 @@ impl ImplicationGraph {
                         equivalences: Vec::new(),
                     };
                 }
-                (true, false) => forced.push((col_u32, 1)),
-                (false, true) => forced.push((col_u32, 0)),
+                (true, false) => forced.push((col_u32, Polarity::Positive)),
+                (false, true) => forced.push((col_u32, Polarity::Negated)),
                 (false, false) => {}
             }
         }
@@ -958,6 +1073,7 @@ impl ImplicationGraph {
         row_slot: u32,
         slice: RowSlice<'_>,
         columns: working_row::ColumnView<'_>,
+        limits: Limits,
     ) {
         let Some(folded) = strengthen::RowMath::fold(
             slice.terms,
@@ -980,38 +1096,282 @@ impl ImplicationGraph {
         let (Ok(idx0), Ok(idx1)) = (usize::try_from(c0), usize::try_from(c1)) else {
             return;
         };
-        if !strengthen::RowMath::is_binary(idx0, columns.boxes, columns.opens, columns.kinds)
-            || !strengthen::RowMath::is_binary(idx1, columns.boxes, columns.opens, columns.kinds)
-        {
+        if !strengthen::RowMath::is_unit_span_integer(
+            idx0,
+            columns.boxes,
+            columns.opens,
+            columns.kinds,
+        ) || !strengthen::RowMath::is_unit_span_integer(
+            idx1,
+            columns.boxes,
+            columns.opens,
+            columns.kinds,
+        ) {
             return;
         }
+        let (Some(b0), Some(b1)) = (columns.boxes.get(idx0), columns.boxes.get(idx1)) else {
+            return;
+        };
         let feasible = |v0: i128, v1: i128| -> bool {
-            let act = i128::from(a0) * v0 + i128::from(a1) * v1;
+            let Some(act) = i128::from(a0).checked_mul(v0).and_then(|lhs| {
+                i128::from(a1)
+                    .checked_mul(v1)
+                    .and_then(|rhs| lhs.checked_add(rhs))
+            }) else {
+                return false;
+            };
             folded.lower.is_none_or(|lo| act >= lo) && folded.upper.is_none_or(|hi| act <= hi)
         };
         let witness = Witness::Row(row::Id::new(row_slot));
-        for v0 in 0_i128..=1 {
-            let ok0 = feasible(v0, 0);
-            let ok1 = feasible(v0, 1);
-            let Some(from_pol) = Polarity::from_value(i64::try_from(v0).unwrap_or(0)) else {
+        for v0 in [b0.lower(), b0.upper()] {
+            let ok0 = feasible(i128::from(v0), i128::from(b1.lower()));
+            let ok1 = feasible(i128::from(v0), i128::from(b1.upper()));
+            let Some(from_pol) = unit_polarity(columns, c0, v0) else {
                 continue;
             };
             let Some(from) = Literal::new(c0, from_pol) else {
                 continue;
             };
             match (ok0, ok1) {
-                (false, false) => self.add_implication(from, from.negated(), witness),
+                (false, false) => {
+                    self.add_implication_with_limits(from, from.negated(), witness, limits);
+                }
                 (false, true) => {
                     if let Some(to) = Literal::new(c1, Polarity::Positive) {
-                        self.add_implication(from, to, witness);
+                        self.add_implication_with_limits(from, to, witness, limits);
                     }
                 }
                 (true, false) => {
                     if let Some(to) = Literal::new(c1, Polarity::Negated) {
-                        self.add_implication(from, to, witness);
+                        self.add_implication_with_limits(from, to, witness, limits);
                     }
                 }
                 (true, true) => {}
+            }
+        }
+    }
+
+    fn extract_vub_and_star_row(
+        &mut self,
+        row_slot: u32,
+        slice: RowSlice<'_>,
+        columns: working_row::ColumnView<'_>,
+        limits: Limits,
+    ) {
+        let Some(folded) = strengthen::RowMath::fold(
+            slice.terms,
+            slice.lower,
+            slice.upper,
+            columns.boxes,
+            columns.opens,
+        ) else {
+            return;
+        };
+        if folded.live.len() < 2 || has_duplicate_slots(&folded.live) {
+            return;
+        }
+        let witness = Witness::Row(row::Id::new(row_slot));
+
+        // Case A: sparse mixed/multi-term VUB/VLB and 2-literal implications.
+        if folded.live.len() <= MAX_VUB_ROW_TERMS {
+            let unit_spans = folded
+                .live
+                .iter()
+                .filter(|&&(slot, _)| {
+                    usize::try_from(slot).ok().is_some_and(|idx| {
+                        strengthen::RowMath::is_unit_span_integer(
+                            idx,
+                            columns.boxes,
+                            columns.opens,
+                            columns.kinds,
+                        )
+                    })
+                })
+                .count();
+            if (1..=MAX_VUB_UNIT_SPANS_PER_ROW).contains(&unit_spans)
+                && !(folded.live.len() == 2 && unit_spans == 2)
+            {
+                let bound_limit = i128::from(engine_column::Bounds::LIMIT).unsigned_abs();
+                for &(b_col, _) in &folded.live {
+                    let Ok(b_idx) = usize::try_from(b_col) else {
+                        continue;
+                    };
+                    if !strengthen::RowMath::is_unit_span_integer(
+                        b_idx,
+                        columns.boxes,
+                        columns.opens,
+                        columns.kinds,
+                    ) {
+                        continue;
+                    }
+                    let Some(&b_bounds) = columns.boxes.get(b_idx) else {
+                        continue;
+                    };
+                    for (val_b, pol_b) in [
+                        (b_bounds.lower(), Polarity::Negated),
+                        (b_bounds.upper(), Polarity::Positive),
+                    ] {
+                        let Some(from_lit) = Literal::new(b_col, pol_b) else {
+                            continue;
+                        };
+                        let Ok(fixed_b) = engine_column::Bounds::new(val_b, val_b) else {
+                            continue;
+                        };
+                        let Some(res_span) = span::Span::over_with(&folded.live, |col_slot| {
+                            if col_slot == b_col {
+                                return Some((fixed_b, open::Open::NONE));
+                            }
+                            let idx = usize::try_from(col_slot).ok()?;
+                            let listed = *columns.boxes.get(idx)?;
+                            Some((listed, open::Open::at(columns.opens, idx)))
+                        }) else {
+                            continue;
+                        };
+                        if res_span.misses(folded.lower, folded.upper) {
+                            self.add_implication_with_limits(
+                                from_lit,
+                                from_lit.negated(),
+                                witness,
+                                limits,
+                            );
+                            continue;
+                        }
+                        for &(y_col, a_y) in &folded.live {
+                            if y_col == b_col || a_y == 0 {
+                                continue;
+                            }
+                            let Ok(y_idx) = usize::try_from(y_col) else {
+                                continue;
+                            };
+                            let (Some(&y_bounds), Some(&y_kind)) =
+                                (columns.boxes.get(y_idx), columns.kinds.get(y_idx))
+                            else {
+                                continue;
+                            };
+                            let y_open = open::Open::at(columns.opens, y_idx);
+                            let derived = implied::Implied::of(
+                                &res_span,
+                                (folded.lower, folded.upper),
+                                a_y,
+                                (y_bounds, y_open),
+                                y_kind,
+                            );
+                            let mut tight_lo: Option<i128> =
+                                (!y_open.lower).then(|| i128::from(y_bounds.lower()));
+                            let mut tight_hi: Option<i128> =
+                                (!y_open.upper).then(|| i128::from(y_bounds.upper()));
+                            for (side, val) in derived.into_iter().flatten() {
+                                match side {
+                                    record::Side::Lower => {
+                                        tight_lo = Some(tight_lo.map_or(val, |p| p.max(val)));
+                                    }
+                                    record::Side::Upper => {
+                                        tight_hi = Some(tight_hi.map_or(val, |p| p.min(val)));
+                                    }
+                                }
+                            }
+                            if let (Some(lo), Some(hi)) = (tight_lo, tight_hi)
+                                && lo > hi
+                            {
+                                self.add_implication_with_limits(
+                                    from_lit,
+                                    from_lit.negated(),
+                                    witness,
+                                    limits,
+                                );
+                                break;
+                            }
+                            if strengthen::RowMath::is_unit_span_integer(
+                                y_idx,
+                                columns.boxes,
+                                columns.opens,
+                                columns.kinds,
+                            ) {
+                                if let (Some(lo), Some(hi)) = (tight_lo, tight_hi)
+                                    && lo == hi
+                                    && let Ok(v_y) = i64::try_from(lo)
+                                    && let Some(to_pol) = unit_polarity(columns, y_col, v_y)
+                                    && let Some(to_lit) = Literal::new(y_col, to_pol)
+                                {
+                                    self.add_implication_with_limits(
+                                        from_lit, to_lit, witness, limits,
+                                    );
+                                }
+                                continue;
+                            }
+                            for (side, val) in derived.into_iter().flatten() {
+                                let tighter = match side {
+                                    record::Side::Lower => {
+                                        y_open.lower || val > i128::from(y_bounds.lower())
+                                    }
+                                    record::Side::Upper => {
+                                        y_open.upper || val < i128::from(y_bounds.upper())
+                                    }
+                                };
+                                if tighter
+                                    && val.unsigned_abs() <= bound_limit
+                                    && let Ok(val_i64) = i64::try_from(val)
+                                {
+                                    self.add_implied_bound_with_limits(
+                                        from_lit, y_col, side, val_i64, witness, limits,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Case B: varied-weight knapsack star edges for items beyond the primary prefix cutoff.
+        if folded.live.len() <= MAX_ROW_TERMS {
+            for (sense, side_opt) in [
+                (SideSense::Upper, folded.upper),
+                (SideSense::Lower, folded.lower),
+            ] {
+                let Some(side_val) = side_opt else {
+                    continue;
+                };
+                let Some((bin_weights, cap_u128, cutoff)) =
+                    sorted_varied_knapsack(&folded.live, side_val, sense, columns)
+                else {
+                    continue;
+                };
+                let Some(&(_, w_0)) = bin_weights.first() else {
+                    continue;
+                };
+                let mut m = cutoff;
+                let mut row_edges = 0_usize;
+                for &(lit_k, w_k) in bin_weights.iter().skip(cutoff.saturating_add(1)) {
+                    if row_edges >= MAX_KNAPSACK_STAR_EDGES_PER_ROW
+                        || (limits == Limits::Enforced && self.edge_count >= MAX_GRAPH_EDGES)
+                    {
+                        break;
+                    }
+                    if w_0.saturating_add(w_k) <= cap_u128 {
+                        break;
+                    }
+                    while m > 0
+                        && bin_weights
+                            .get(m)
+                            .is_none_or(|&(_, w_m)| w_m.saturating_add(w_k) <= cap_u128)
+                    {
+                        m = m.saturating_sub(1);
+                    }
+                    if !bin_weights
+                        .get(m)
+                        .is_some_and(|&(_, w_m)| w_m.saturating_add(w_k) > cap_u128)
+                    {
+                        continue;
+                    }
+                    for &(lit_i, _) in bin_weights.iter().take(m.saturating_add(1)) {
+                        if row_edges >= MAX_KNAPSACK_STAR_EDGES_PER_ROW {
+                            break;
+                        }
+                        self.add_implication_with_limits(lit_k, lit_i.negated(), witness, limits);
+                        row_edges = row_edges.saturating_add(1);
+                    }
+                }
             }
         }
     }
@@ -1030,34 +1390,58 @@ impl CliquePass {
         pace: &mut job::Pace,
     ) -> Result<Option<Vec<u32>>, outcome::Contradiction> {
         let mut changed_cols = Vec::new();
+        if CliquePass::remove_subsumed(working, cliques, limit, pace)?.is_none() {
+            return Ok(None);
+        }
+
+        // 2. Harvest 2-SAT SCC forced fixings and binary equivalences/complements.
+        if !implications.is_empty() {
+            let scc = CliquePass::harvest_scc(working, (cliques, implications), limit, pace)?;
+            let Some(scc_cols) = scc else {
+                return Ok(None);
+            };
+            changed_cols.extend(scc_cols);
+        }
+        changed_cols.sort_unstable();
+        changed_cols.dedup();
+
+        Ok(Some(changed_cols))
+    }
+
+    pub(crate) fn remove_subsumed(
+        working: &mut working::Working,
+        cliques: &CliqueTable,
+        limit: u64,
+        pace: &mut job::Pace,
+    ) -> Result<Option<()>, outcome::Contradiction> {
+        if cliques.cliques().is_empty() {
+            return Ok(Some(()));
+        }
         let mut subsumed_txs = Vec::new();
         let mut removed_rows = vec![RowMark::Keep; working.rows().len()];
+        let mut subsume_work = 0_u64;
 
-        // 1. Remove `Guard::Open` pure-binary at-most-one rows superseded by a surviving clique
-        // row over the same literal set (preferring `ExactlyOne` or earlier row index; keeping
-        // strictly smaller packing rows preserves tight sparse structure for heuristics and cuts).
-        if !cliques.cliques().is_empty() {
-            let mut subsume_work = 0_u64;
-            for (row_slot, listed) in (0_u32..).zip(working.rows()) {
-                if working.entries() >= limit || subsume_work >= MAX_SUBSUME_WORK {
-                    break;
-                }
-                if listed.liveness() != liveness::Liveness::Live
-                    || listed.guard() != guard::Guard::Open
-                    || listed.terms().len() > MAX_ROW_TERMS
-                {
-                    continue;
-                }
-                subsume_work = subsume_work.saturating_add(listed.entries());
-                let slice = RowSlice {
-                    terms: listed.terms(),
-                    lower: listed.lower(),
-                    upper: listed.upper(),
-                };
-                let Some(target_lits) = pure_at_most_one_literals(slice, working.column_view())
-                else {
-                    continue;
-                };
+        // 1. Remove `Guard::Open` pure unit-span at-most-one rows superseded by a surviving clique
+        // row over the same literal set, and general `Guard::Open` rows subsumed by one clique
+        // witness row.
+        for (row_slot, listed) in (0_u32..).zip(working.rows()) {
+            if working.entries() >= limit || subsume_work >= MAX_SUBSUME_WORK {
+                break;
+            }
+            if listed.liveness() != liveness::Liveness::Live
+                || listed.guard() != guard::Guard::Open
+                || listed.terms().len() > MAX_ROW_TERMS
+            {
+                continue;
+            }
+            subsume_work = subsume_work.saturating_add(listed.entries());
+            let slice = RowSlice {
+                terms: listed.terms(),
+                lower: listed.lower(),
+                upper: listed.upper(),
+            };
+            let col_view = working.column_view();
+            if let Some(target_lits) = pure_at_most_one_literals(slice, col_view) {
                 if target_lits.len() > MAX_CLIQUE_LEN {
                     continue;
                 }
@@ -1076,10 +1460,9 @@ impl CliquePass {
                     let Some(witness) = cliques.get(c_idx) else {
                         continue;
                     };
-                    if witness.row.get() == row_slot {
-                        continue;
-                    }
-                    if removed_rows.get(witness.row.slot()) == Some(&RowMark::Subsumed) {
+                    if witness.row.get() == row_slot
+                        || removed_rows.get(witness.row.slot()) == Some(&RowMark::Subsumed)
+                    {
                         continue;
                     }
                     let strictly_stronger = witness.literals.len() == target_lits.len()
@@ -1100,11 +1483,9 @@ impl CliquePass {
                     }
                 }
                 if let Some(by) = best_witness {
-                    // Never subsume an `ExactlyOne` row with an `AtMostOne` witness.
-                    let is_eq_one =
-                        CliqueTable::cliques_of_row(row_slot, slice, working.column_view())
-                            .iter()
-                            .any(|c| c.kind == CliqueKind::ExactlyOne);
+                    let is_eq_one = CliqueTable::cliques_of_row(row_slot, slice, col_view)
+                        .iter()
+                        .any(|c| c.kind == CliqueKind::ExactlyOne);
                     if is_eq_one {
                         continue;
                     }
@@ -1124,6 +1505,112 @@ impl CliquePass {
                         0,
                     ));
                 }
+                continue;
+            }
+
+            if (listed.lower().is_none() && listed.upper().is_none())
+                || has_duplicate_slots(listed.terms())
+            {
+                continue;
+            }
+            let mut candidate_cliques: Vec<usize> = Vec::new();
+            let mut unit_cols_in_cliques = 0_usize;
+            for &(col_slot, a) in listed.terms() {
+                if a == 0 {
+                    continue;
+                }
+                let Ok(col_idx) = usize::try_from(col_slot) else {
+                    continue;
+                };
+                if !strengthen::RowMath::is_unit_span_integer(
+                    col_idx,
+                    col_view.boxes,
+                    col_view.opens,
+                    col_view.kinds,
+                ) || !cliques.has_column(col_slot)
+                {
+                    continue;
+                }
+                unit_cols_in_cliques = unit_cols_in_cliques.saturating_add(1);
+                for pol in [Polarity::Negated, Polarity::Positive] {
+                    if let Some(lit) = Literal::new(col_slot, pol) {
+                        let bucket = cliques.by_literal(lit);
+                        if !bucket.is_empty() && bucket.len() <= MAX_BUCKET_LEN {
+                            candidate_cliques.extend_from_slice(bucket);
+                        }
+                    }
+                }
+            }
+            if unit_cols_in_cliques < 2 || candidate_cliques.is_empty() {
+                continue;
+            }
+            candidate_cliques.sort_unstable();
+            let mut ranked_cliques: Vec<(usize, usize)> = Vec::new();
+            let mut idx = 0_usize;
+            while let Some(&c_idx) = candidate_cliques.get(idx) {
+                let mut count = 1_usize;
+                while candidate_cliques.get(idx.saturating_add(count)) == Some(&c_idx) {
+                    count = count.saturating_add(1);
+                }
+                idx = idx.saturating_add(count);
+                let is_exact = cliques
+                    .get(c_idx)
+                    .is_some_and(|c| c.kind == CliqueKind::ExactlyOne);
+                if count >= 2 || is_exact {
+                    ranked_cliques.push((c_idx, count));
+                }
+            }
+            ranked_cliques.sort_unstable_by_key(|&(c_idx, count)| (Reverse(count), c_idx));
+            let mut best_witness: Option<row::Id> = None;
+            for &(c_idx, _) in ranked_cliques.iter().take(16) {
+                if subsume_work >= MAX_SUBSUME_WORK {
+                    break;
+                }
+                let Some(witness) = cliques.get(c_idx) else {
+                    continue;
+                };
+                if witness.row.get() == row_slot
+                    || removed_rows.get(witness.row.slot()) == Some(&RowMark::Subsumed)
+                {
+                    continue;
+                }
+                let Some(w_row) = working.rows().get(witness.row.slot()).filter(|r| {
+                    r.liveness() == liveness::Liveness::Live && r.guard() != guard::Guard::Aside
+                }) else {
+                    continue;
+                };
+                let w_slice = RowSlice {
+                    terms: w_row.terms(),
+                    lower: w_row.lower(),
+                    upper: w_row.upper(),
+                };
+                subsume_work =
+                    subsume_work.saturating_add(listed.entries().saturating_add(w_row.entries()));
+                if !CliqueTable::row_subsumed_by(slice, w_slice, col_view) {
+                    continue;
+                }
+                let ok_tie = witness.row.get() < row_slot
+                    || !CliqueTable::row_subsumed_by(w_slice, slice, col_view);
+                if ok_tie && best_witness.is_none_or(|prev| witness.row.get() < prev.get()) {
+                    best_witness = Some(witness.row);
+                }
+            }
+            if let Some(by) = best_witness {
+                if let Some(mark) = usize::try_from(row_slot)
+                    .ok()
+                    .and_then(|i| removed_rows.get_mut(i))
+                {
+                    *mark = RowMark::Subsumed;
+                }
+                let row_id = row::Id::new(row_slot);
+                subsumed_txs.push(transaction::Transaction::new(
+                    vec![
+                        transaction::Condition::Live(row_id),
+                        transaction::Condition::Live(by),
+                    ],
+                    vec![transaction::Change::CliqueSubsumedRemove { row: row_id, by }],
+                    0,
+                ));
             }
         }
         if !subsumed_txs.is_empty() {
@@ -1137,23 +1624,126 @@ impl CliquePass {
             }
         }
 
-        // 2. Harvest 2-SAT SCC forced fixings and binary equivalences/complements.
-        if !implications.is_empty() {
-            let scc = CliquePass::harvest_scc(working, implications, limit, pace)?;
-            let Some(scc_cols) = scc else {
-                return Ok(None);
-            };
-            changed_cols.extend(scc_cols);
+        // 1b. Multi-clique row subsumption and ranged-row slack-side dropping when the clique
+        // table is complete.
+        if cliques.truncation() == Truncation::Complete
+            && working.entries() < limit
+            && subsume_work < MAX_SUBSUME_WORK
+        {
+            let mut multi_checked = 0_usize;
+            let mut step1b_changes = Vec::new();
+            let col_view = working.column_view();
+            for (row_slot, listed) in (0_u32..).zip(working.rows()) {
+                if working.entries() >= limit
+                    || subsume_work >= MAX_SUBSUME_WORK
+                    || multi_checked >= MAX_MULTI_CLIQUE_SUBSUME_ROWS
+                {
+                    break;
+                }
+                let row_idx = usize::try_from(row_slot).unwrap_or(usize::MAX);
+                if removed_rows.get(row_idx) != Some(&RowMark::Keep)
+                    || listed.liveness() != liveness::Liveness::Live
+                    || listed.guard() != guard::Guard::Open
+                    || listed.terms().len() > MAX_ROW_TERMS
+                {
+                    continue;
+                }
+                let clique_terms = listed
+                    .terms()
+                    .iter()
+                    .filter(|&&(col, a)| {
+                        a != 0
+                            && usize::try_from(col).ok().is_some_and(|i| {
+                                strengthen::RowMath::is_unit_span_integer(
+                                    i,
+                                    col_view.boxes,
+                                    col_view.opens,
+                                    col_view.kinds,
+                                )
+                            })
+                            && cliques.has_column(col)
+                    })
+                    .count();
+                if clique_terms < 2 {
+                    continue;
+                }
+                multi_checked = multi_checked.saturating_add(1);
+                subsume_work = subsume_work.saturating_add(listed.entries());
+                let bounds = cliques.row_clique_bounds_filtered(
+                    listed.terms(),
+                    col_view,
+                    None,
+                    |witness_row| {
+                        witness_row != row_slot
+                            && usize::try_from(witness_row)
+                                .ok()
+                                .and_then(|i| removed_rows.get(i))
+                                == Some(&RowMark::Keep)
+                    },
+                );
+                let CliqueBounds::Bounded {
+                    least,
+                    most,
+                    least_witness,
+                    most_witness,
+                } = bounds
+                else {
+                    continue;
+                };
+                let lo_ok = listed
+                    .lower()
+                    .is_none_or(|lo| least.is_some_and(|l| l >= lo));
+                let hi_ok = listed
+                    .upper()
+                    .is_none_or(|hi| most.is_some_and(|u| u <= hi));
+                let row_id = row::Id::new(row_slot);
+                if lo_ok
+                    && hi_ok
+                    && (least_witness != CliqueWitness::None || most_witness != CliqueWitness::None)
+                {
+                    if let Some(mark) = removed_rows.get_mut(row_idx) {
+                        *mark = RowMark::Subsumed;
+                    }
+                    step1b_changes.push(transaction::Change::CliqueRowRemove { row: row_id });
+                } else if let (Some(lo), Some(hi)) = (listed.lower(), listed.upper())
+                    && lo < hi
+                {
+                    if lo_ok && least_witness != CliqueWitness::None {
+                        if let Some(mark) = removed_rows.get_mut(row_idx) {
+                            *mark = RowMark::Subsumed;
+                        }
+                        step1b_changes.push(transaction::Change::CliqueDropSide {
+                            row: row_id,
+                            side: record::Side::Lower,
+                        });
+                    } else if hi_ok && most_witness != CliqueWitness::None {
+                        if let Some(mark) = removed_rows.get_mut(row_idx) {
+                            *mark = RowMark::Subsumed;
+                        }
+                        step1b_changes.push(transaction::Change::CliqueDropSide {
+                            row: row_id,
+                            side: record::Side::Upper,
+                        });
+                    }
+                }
+            }
+            if !step1b_changes.is_empty() {
+                let before = working.entries();
+                let tx = transaction::Transaction::new(Vec::new(), step1b_changes, 0);
+                let _ = working.apply(&tx)?;
+                let spent = working.entries().saturating_sub(before);
+                if pace.step(tally::Tally::read(spent), spent.max(1)) != job::Verdict::Go {
+                    return Ok(None);
+                }
+            }
         }
-        changed_cols.sort_unstable();
-        changed_cols.dedup();
 
-        Ok(Some(changed_cols))
+        Ok(Some(()))
     }
 
     pub(crate) fn harvest_scc(
         working: &mut working::Working,
-        implications: &ImplicationGraph,
+        (cliques, implications): (&CliqueTable, &ImplicationGraph),
         limit: u64,
         pace: &mut job::Pace,
     ) -> Result<Option<Vec<u32>>, outcome::Contradiction> {
@@ -1186,18 +1776,26 @@ impl CliquePass {
         let analysis = implications.analyze(can_sub);
         let mut changed = Vec::new();
         let mut probe_count = 0_usize;
+        let branch_cliques = (!cliques.cliques().is_empty()).then_some(cliques);
+        let branch_impls = (!implications.is_empty()).then_some(implications);
         if let Some(conflict_col) = analysis.conflict_col {
             if working.entries() < limit
                 && let Ok(col_idx) = usize::try_from(conflict_col)
-                && working_probe::ProbeMath::is_binary(working.column_view(), col_idx)
+                && working_probe::ProbeMath::is_unit_span(working.column_view(), col_idx)
+                && let Some(&bounds) = working.boxes().get(col_idx)
             {
-                for try_val in [0_i64, 1_i64] {
-                    let branch = working_probe::ProbeMath::propagate(
+                for (try_val, keep_val) in [
+                    (bounds.lower(), bounds.upper()),
+                    (bounds.upper(), bounds.lower()),
+                ] {
+                    let branch = working_probe::ProbeMath::propagate_with_implications(
                         &working_probe::WorkingMatrix::new(working),
                         working.column_view(),
                         conflict_col,
                         try_val,
                         working_probe::Limits::Enforced,
+                        branch_cliques,
+                        branch_impls,
                     );
                     let spent = branch.entries();
                     working.charge(spent);
@@ -1209,7 +1807,7 @@ impl CliquePass {
                             Vec::new(),
                             vec![transaction::Change::ProbeFix {
                                 column: column::Id::new(conflict_col),
-                                value: 1 - try_val,
+                                value: keep_val,
                             }],
                             0,
                         );
@@ -1221,7 +1819,7 @@ impl CliquePass {
             return Ok(Some(changed));
         }
 
-        for (col_u32, value) in analysis.forced {
+        for (col_u32, pol) in analysis.forced {
             if working.entries() >= limit || probe_count >= MAX_SCC_PROBES {
                 break;
             }
@@ -1229,18 +1827,29 @@ impl CliquePass {
                 continue;
             };
             if working.is_substituted(idx)
-                || !working_probe::ProbeMath::is_binary(working.column_view(), idx)
+                || !working_probe::ProbeMath::is_unit_span(working.column_view(), idx)
             {
                 continue;
             }
+            let Some(lit) = Literal::new(col_u32, pol) else {
+                continue;
+            };
+            let col_view = working.column_view();
+            let (Some(value), Some(refuted)) = (
+                unit_literal_value(col_view, lit),
+                unit_literal_value(col_view, lit.negated()),
+            ) else {
+                continue;
+            };
             probe_count = probe_count.saturating_add(1);
-            let refuted = 1 - value;
-            let branch = working_probe::ProbeMath::propagate(
+            let branch = working_probe::ProbeMath::propagate_with_implications(
                 &working_probe::WorkingMatrix::new(working),
-                working.column_view(),
+                col_view,
                 col_u32,
                 refuted,
                 working_probe::Limits::Enforced,
+                branch_cliques,
+                branch_impls,
             );
             let spent = branch.entries();
             working.charge(spent);
@@ -1260,8 +1869,8 @@ impl CliquePass {
             }
         }
 
-        // Verify each SCC target once with `ProbeMath::propagate(target = 0/1)` so every emitted
-        // `ProbedSubstituted` record replays cleanly under `Replay::check`.
+        // Verify each SCC target once with `ProbeMath::propagate_with_implications(target = 0/1)`
+        // so every emitted `ProbedSubstituted` record replays cleanly under `Replay::check`.
         let mut verified_targets: BTreeMap<
             u32,
             (working_probe::BranchOutcome, working_probe::BranchOutcome),
@@ -1289,24 +1898,28 @@ impl CliquePass {
                     continue;
                 }
                 probe_count = probe_count.saturating_add(1);
-                let b0 = working_probe::ProbeMath::propagate(
+                let b0 = working_probe::ProbeMath::propagate_with_implications(
                     &working_probe::WorkingMatrix::new(working),
                     working.column_view(),
                     target_u32,
                     0,
                     working_probe::Limits::Enforced,
+                    branch_cliques,
+                    branch_impls,
                 );
                 let e0 = b0.entries();
                 working.charge(e0);
                 if pace.step(tally::Tally::read(e0), e0.max(1)) != job::Verdict::Go {
                     return Ok(None);
                 }
-                let b1 = working_probe::ProbeMath::propagate(
+                let b1 = working_probe::ProbeMath::propagate_with_implications(
                     &working_probe::WorkingMatrix::new(working),
                     working.column_view(),
                     target_u32,
                     1,
                     working_probe::Limits::Enforced,
+                    branch_cliques,
+                    branch_impls,
                 );
                 let e1 = b1.entries();
                 working.charge(e1);
@@ -1445,7 +2058,7 @@ struct ExtractedSide {
     literals: Vec<Literal>,
     domain: RowDomain,
     weights: WeightKind,
-    neg_bin_sum: i128,
+    inactive_sum: i128,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1525,19 +2138,26 @@ fn has_duplicate_slots(live: &[(u32, i64)]) -> bool {
         .any(|pair| matches!(pair, [a, b] if a == b))
 }
 
-fn extract_side_clique(
+struct PreparedKnapsack {
+    bin_weights: Vec<(Literal, u128)>,
+    domain: RowDomain,
+    inactive_sum: i128,
+    cap_u128: u128,
+}
+
+fn prepare_side_knapsack(
     live: &[(u32, i64)],
     side: i128,
     sense: SideSense,
     columns: working_row::ColumnView<'_>,
-) -> Option<ExtractedSide> {
+) -> Option<PreparedKnapsack> {
     let rhs = match sense {
         SideSense::Upper => side,
         SideSense::Lower => side.checked_neg()?,
     };
     let mut bin_weights: Vec<(Literal, u128)> = Vec::new();
     let mut non_bin_min = 0_i128;
-    let mut neg_bin_sum = 0_i128;
+    let mut inactive_sum = 0_i128;
     let mut domain = RowDomain::PureBinary;
 
     for &(slot, raw_a) in live {
@@ -1548,13 +2168,21 @@ fn extract_side_clique(
         let idx = usize::try_from(slot).ok()?;
         let listed = *columns.boxes.get(idx)?;
         let free = open::Open::at(columns.opens, idx);
-        if strengthen::RowMath::is_binary(idx, columns.boxes, columns.opens, columns.kinds) {
+        if strengthen::RowMath::is_unit_span_integer(
+            idx,
+            columns.boxes,
+            columns.opens,
+            columns.kinds,
+        ) {
             let pol = Polarity::from_coeff(i128::from(a));
             let lit = Literal::new(slot, pol)?;
             let w = i128::from(a).unsigned_abs();
-            if a < 0 {
-                neg_bin_sum = neg_bin_sum.checked_add(i128::try_from(w).ok()?)?;
-            }
+            let inactive_val = match a > 0 {
+                true => listed.lower(),
+                false => listed.upper(),
+            };
+            inactive_sum =
+                inactive_sum.checked_add(i128::from(a).checked_mul(i128::from(inactive_val))?)?;
             bin_weights.push((lit, w));
         } else {
             domain = RowDomain::Mixed;
@@ -1565,34 +2193,39 @@ fn extract_side_clique(
     if bin_weights.len() < 2 {
         return None;
     }
-    let cap = rhs.checked_sub(non_bin_min)?.checked_add(neg_bin_sum)?;
+    let cap = rhs.checked_sub(non_bin_min)?.checked_sub(inactive_sum)?;
     if cap < 0 {
         return None;
     }
     let cap_u128 = u128::try_from(cap).ok()?;
 
-    let first_w = bin_weights.first()?.1;
-    let uniform = bin_weights.iter().all(|&(_, w)| w == first_w);
-    if uniform {
-        if first_w > 0 && cap_u128 / first_w == 1 {
-            let mut literals: Vec<Literal> = bin_weights.into_iter().map(|(lit, _)| lit).collect();
-            literals.sort_unstable();
-            return Some(ExtractedSide {
-                literals,
-                domain,
-                weights: WeightKind::Uniform(first_w),
-                neg_bin_sum,
-            });
-        }
+    Some(PreparedKnapsack {
+        bin_weights,
+        domain,
+        inactive_sum,
+        cap_u128,
+    })
+}
+
+fn sorted_varied_knapsack(
+    live: &[(u32, i64)],
+    side: i128,
+    sense: SideSense,
+    columns: working_row::ColumnView<'_>,
+) -> Option<(Vec<(Literal, u128)>, u128, usize)> {
+    let mut prepared = prepare_side_knapsack(live, side, sense, columns)?;
+    let first_w = prepared.bin_weights.first()?.1;
+    if prepared.bin_weights.iter().all(|&(_, w)| w == first_w) {
         return None;
     }
-
-    bin_weights.sort_unstable_by_key(|&(lit, w)| (Reverse(w), lit));
+    prepared
+        .bin_weights
+        .sort_unstable_by_key(|&(lit, w)| (Reverse(w), lit));
     let mut cutoff = 0_usize;
-    for idx in 1..bin_weights.len() {
-        let prev = bin_weights.get(idx.saturating_sub(1))?.1;
-        let curr = bin_weights.get(idx)?.1;
-        if prev.saturating_add(curr) > cap_u128 {
+    for idx in 1..prepared.bin_weights.len() {
+        let prev = prepared.bin_weights.get(idx.saturating_sub(1))?.1;
+        let curr = prepared.bin_weights.get(idx)?.1;
+        if prev.saturating_add(curr) > prepared.cap_u128 {
             cutoff = idx;
         } else {
             break;
@@ -1601,19 +2234,117 @@ fn extract_side_clique(
     if cutoff == 0 {
         return None;
     }
-    let mut literals: Vec<Literal> = bin_weights
-        .into_iter()
-        .take(cutoff.saturating_add(1))
-        .map(|(lit, _)| lit)
-        .collect();
-    literals.sort_unstable();
 
-    Some(ExtractedSide {
-        literals,
-        domain,
+    Some((prepared.bin_weights, prepared.cap_u128, cutoff))
+}
+
+fn extract_side_clique(
+    live: &[(u32, i64)],
+    side: i128,
+    sense: SideSense,
+    columns: working_row::ColumnView<'_>,
+) -> Vec<ExtractedSide> {
+    let Some(mut prepared) = prepare_side_knapsack(live, side, sense, columns) else {
+        return Vec::new();
+    };
+    let Some(first_w) = prepared.bin_weights.first().map(|&(_, w)| w) else {
+        return Vec::new();
+    };
+    let uniform = prepared.bin_weights.iter().all(|&(_, w)| w == first_w);
+    if uniform {
+        if first_w > 0 && prepared.cap_u128 / first_w == 1 {
+            let mut literals: Vec<Literal> = prepared
+                .bin_weights
+                .into_iter()
+                .map(|(lit, _)| lit)
+                .collect();
+            literals.sort_unstable();
+            return vec![ExtractedSide {
+                literals,
+                domain: prepared.domain,
+                weights: WeightKind::Uniform(first_w),
+                inactive_sum: prepared.inactive_sum,
+            }];
+        }
+        return Vec::new();
+    }
+
+    prepared
+        .bin_weights
+        .sort_unstable_by_key(|&(lit, w)| (Reverse(w), lit));
+    let mut cutoff = 0_usize;
+    for idx in 1..prepared.bin_weights.len() {
+        let (Some(&(_, prev)), Some(&(_, curr))) = (
+            prepared.bin_weights.get(idx.saturating_sub(1)),
+            prepared.bin_weights.get(idx),
+        ) else {
+            return Vec::new();
+        };
+        if prev.saturating_add(curr) > prepared.cap_u128 {
+            cutoff = idx;
+        } else {
+            break;
+        }
+    }
+    if cutoff == 0 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut primary: Vec<Literal> = prepared
+        .bin_weights
+        .iter()
+        .take(cutoff.saturating_add(1))
+        .map(|&(lit, _)| lit)
+        .collect();
+    primary.sort_unstable();
+    out.push(ExtractedSide {
+        literals: primary,
+        domain: prepared.domain,
         weights: WeightKind::Varied,
-        neg_bin_sum,
-    })
+        inactive_sum: prepared.inactive_sum,
+    });
+
+    let Some(&(_, w_0)) = prepared.bin_weights.first() else {
+        return out;
+    };
+    let mut m = cutoff;
+    for &(lit_k, w_k) in prepared.bin_weights.iter().skip(cutoff.saturating_add(1)) {
+        if out.len() > MAX_STAR_CLIQUES_PER_ROW || w_0.saturating_add(w_k) <= prepared.cap_u128 {
+            break;
+        }
+        while m > 0
+            && prepared
+                .bin_weights
+                .get(m)
+                .is_none_or(|&(_, w_m)| w_m.saturating_add(w_k) <= prepared.cap_u128)
+        {
+            m = m.saturating_sub(1);
+        }
+        if !prepared
+            .bin_weights
+            .get(m)
+            .is_some_and(|&(_, w_m)| w_m.saturating_add(w_k) > prepared.cap_u128)
+        {
+            continue;
+        }
+        let mut star: Vec<Literal> = prepared
+            .bin_weights
+            .iter()
+            .take(m.saturating_add(1))
+            .map(|&(lit, _)| lit)
+            .collect();
+        star.push(lit_k);
+        star.sort_unstable();
+        out.push(ExtractedSide {
+            literals: star,
+            domain: prepared.domain,
+            weights: WeightKind::Varied,
+            inactive_sum: prepared.inactive_sum,
+        });
+    }
+
+    out
 }
 
 fn pure_at_most_one_literals(
@@ -1653,27 +2384,36 @@ fn pure_at_most_one_literals(
         SideSense::Lower => side.checked_neg()?,
     };
     let mut lits = Vec::with_capacity(folded.live.len());
-    let mut neg_sum = 0_i128;
+    let mut inactive_sum = 0_i128;
     let mut max_w = 0_u128;
     let mut weights = Vec::with_capacity(folded.live.len());
     for &(slot, raw_a) in &folded.live {
         let idx = usize::try_from(slot).ok()?;
-        if !strengthen::RowMath::is_binary(idx, columns.boxes, columns.opens, columns.kinds) {
+        if !strengthen::RowMath::is_unit_span_integer(
+            idx,
+            columns.boxes,
+            columns.opens,
+            columns.kinds,
+        ) {
             return None;
         }
+        let listed = *columns.boxes.get(idx)?;
         let a = match sense {
             SideSense::Upper => raw_a,
             SideSense::Lower => raw_a.checked_neg()?,
         };
         let w = i128::from(a).unsigned_abs();
-        if a < 0 {
-            neg_sum = neg_sum.checked_add(i128::try_from(w).ok()?)?;
-        }
+        let inactive_val = match a > 0 {
+            true => listed.lower(),
+            false => listed.upper(),
+        };
+        inactive_sum =
+            inactive_sum.checked_add(i128::from(a).checked_mul(i128::from(inactive_val))?)?;
         max_w = max_w.max(w);
         weights.push(w);
         lits.push(Literal::new(slot, Polarity::from_coeff(i128::from(a)))?);
     }
-    let cap = rhs.checked_add(neg_sum)?;
+    let cap = rhs.checked_sub(inactive_sum)?;
     if cap < 0 {
         return None;
     }
@@ -1714,12 +2454,12 @@ enum ExactMode {
 fn evaluate_with_single_clique(
     terms: &[(u32, i64)],
     columns: working_row::ColumnView<'_>,
-    pinned: (u32, i64),
+    pinned: Option<(u32, i64)>,
     clique: &Clique,
 ) -> Option<(Option<i128>, Option<i128>)> {
-    let (pin_col, pin_val) = pinned;
-    let pin_pol = Polarity::from_value(pin_val);
-    let pin_lit = pin_pol.and_then(|pol| Literal::new(pin_col, pol));
+    let pin_lit = pinned.and_then(|(pin_col, pin_val)| {
+        unit_polarity(columns, pin_col, pin_val).and_then(|pol| Literal::new(pin_col, pol))
+    });
     let pin_effect = match pin_lit.is_some_and(|lit| clique.literals.binary_search(&lit).is_ok()) {
         true => PinEffect::ForcesZeros,
         false => PinEffect::Free,
@@ -1750,7 +2490,9 @@ fn evaluate_with_single_clique(
         let idx = usize::try_from(slot).ok()?;
         let listed = *columns.boxes.get(idx)?;
         let free = open::Open::at(columns.opens, idx);
-        if slot == pin_col {
+        if let Some((pin_col, pin_val)) = pinned
+            && slot == pin_col
+        {
             let term = i128::from(a).checked_mul(i128::from(pin_val))?;
             base_least = base_least.checked_add(term)?;
             base_most = base_most.checked_add(term)?;
@@ -1762,12 +2504,16 @@ fn evaluate_with_single_clique(
             base_most = base_most.checked_add(term)?;
             continue;
         }
-        if strengthen::RowMath::is_binary(idx, columns.boxes, columns.opens, columns.kinds)
-            && let Some(matched) = find_col_in_clique(clique, slot)
+        if strengthen::RowMath::is_unit_span_integer(
+            idx,
+            columns.boxes,
+            columns.opens,
+            columns.kinds,
+        ) && let Some(matched) = find_col_in_clique(clique, slot)
         {
             match pin_effect {
                 PinEffect::ForcesZeros => {
-                    let forced_val = 1 - matched.polarity().value();
+                    let forced_val = unit_literal_value(columns, matched.negated())?;
                     let term = i128::from(a).checked_mul(i128::from(forced_val))?;
                     base_least = base_least.checked_add(term)?;
                     base_most = base_most.checked_add(term)?;
@@ -1808,8 +2554,10 @@ fn evaluate_with_single_clique(
         let mut max_gain: Option<i128> = None;
         let mut min_gain: Option<i128> = None;
         for &(_, a, lit) in &clique_terms {
-            let val0 = i128::from(a) * i128::from(1 - lit.polarity().value());
-            let val1 = i128::from(a) * i128::from(lit.polarity().value());
+            let inactive_v = unit_literal_value(columns, lit.negated())?;
+            let active_v = unit_literal_value(columns, lit)?;
+            let val0 = i128::from(a).checked_mul(i128::from(inactive_v))?;
+            let val1 = i128::from(a).checked_mul(i128::from(active_v))?;
             let gain = val1.checked_sub(val0)?;
             zero_sum = zero_sum.checked_add(val0)?;
             max_gain = Some(max_gain.map_or(gain, |prev| prev.max(gain)));
@@ -1863,34 +2611,34 @@ fn build_pinned_base(
     terms: &[(u32, i64)],
     columns: working_row::ColumnView<'_>,
     pinned: Option<(u32, i64)>,
+    allow_clique: &impl Fn(u32) -> bool,
 ) -> PinnedBaseOutcome {
     let mut forced: BTreeMap<u32, i64> = BTreeMap::new();
     if let Some((pin_col, pin_val)) = pinned {
         forced.insert(pin_col, pin_val);
-        if let Some(pol) = Polarity::from_value(pin_val)
+        if let Some(pol) = unit_polarity(columns, pin_col, pin_val)
             && let Some(pin_lit) = Literal::new(pin_col, pol)
         {
-            let Ok(pin_idx) = usize::try_from(pin_col) else {
-                return PinnedBaseOutcome::Unknown;
-            };
-            if strengthen::RowMath::is_binary(pin_idx, columns.boxes, columns.opens, columns.kinds)
-            {
-                for &c_idx in table.by_literal(pin_lit) {
-                    let Some(clique) = table.get(c_idx) else {
+            for &c_idx in table.by_literal(pin_lit) {
+                let Some(clique) = table.get(c_idx) else {
+                    continue;
+                };
+                if !allow_clique(clique.row.get()) {
+                    continue;
+                }
+                for &other in &clique.literals {
+                    if other == pin_lit {
+                        continue;
+                    }
+                    let Some(val) = unit_literal_value(columns, other.negated()) else {
                         continue;
                     };
-                    for &other in &clique.literals {
-                        if other == pin_lit {
-                            continue;
-                        }
-                        let val = 1 - other.polarity().value();
-                        if let Some(&prev) = forced.get(&other.column())
-                            && prev != val
-                        {
-                            return PinnedBaseOutcome::Infeasible;
-                        }
-                        forced.insert(other.column(), val);
+                    if let Some(&prev) = forced.get(&other.column())
+                        && prev != val
+                    {
+                        return PinnedBaseOutcome::Infeasible;
                     }
+                    forced.insert(other.column(), val);
                 }
             }
         }
@@ -1938,7 +2686,12 @@ fn build_pinned_base(
             base_most = n_hi;
             continue;
         }
-        if strengthen::RowMath::is_binary(idx, columns.boxes, columns.opens, columns.kinds) {
+        if strengthen::RowMath::is_unit_span_integer(
+            idx,
+            columns.boxes,
+            columns.opens,
+            columns.kinds,
+        ) {
             bin_terms.push((slot, a));
         }
         let (t_min, t_max) = span::Span::reach(a, listed, free);
@@ -2005,8 +2758,10 @@ struct PartitionCandidate {
 fn partition_side(
     table: &CliqueTable,
     base: &PinnedBase,
+    columns: working_row::ColumnView<'_>,
     forced: &BTreeMap<u32, i64>,
     sense: SideSense,
+    allow_clique: &impl Fn(u32) -> bool,
 ) -> (Option<i128>, CliqueWitness) {
     let mut acc = match sense {
         SideSense::Upper => base.base_most,
@@ -2043,19 +2798,20 @@ fn partition_side(
         if let Some(lit) = Literal::new(slot, pol) {
             let gain = coeff_sum.abs();
             for &c_idx in table.by_literal(lit) {
-                overlap_by_clique
-                    .entry(c_idx)
-                    .or_default()
-                    .push((b_idx, gain));
+                if table.get(c_idx).is_some_and(|c| allow_clique(c.row.get())) {
+                    overlap_by_clique
+                        .entry(c_idx)
+                        .or_default()
+                        .push((b_idx, gain));
+                }
             }
         }
         for all_pol in [Polarity::Negated, Polarity::Positive] {
             if let Some(lit) = Literal::new(slot, all_pol) {
                 for &c_idx in table.by_literal(lit) {
-                    if table
-                        .get(c_idx)
-                        .is_some_and(|c| c.kind == CliqueKind::ExactlyOne)
-                    {
+                    if table.get(c_idx).is_some_and(|c| {
+                        c.kind == CliqueKind::ExactlyOne && allow_clique(c.row.get())
+                    }) {
                         exact_candidates.push(c_idx);
                     }
                 }
@@ -2087,8 +2843,15 @@ fn partition_side(
         if clique.kind == CliqueKind::ExactlyOne {
             let mut validity = ExactValidity::Valid;
             for lit in &clique.literals {
+                let (Some(active_val), Some(inactive_val)) = (
+                    unit_literal_value(columns, *lit),
+                    unit_literal_value(columns, lit.negated()),
+                ) else {
+                    validity = ExactValidity::Invalid;
+                    break;
+                };
                 if let Some(&fval) = forced.get(&lit.column()) {
-                    if fval == lit.polarity().value() {
+                    if fval == active_val {
                         validity = ExactValidity::Invalid;
                         break;
                     }
@@ -2099,8 +2862,8 @@ fn partition_side(
                     break;
                 };
                 let coeff = bin_cols.get(b_idx).map_or(0, |&(_, c)| c);
-                let val0 = coeff * i128::from(1 - lit.polarity().value());
-                let val1 = coeff * i128::from(lit.polarity().value());
+                let val0 = coeff.saturating_mul(i128::from(inactive_val));
+                let val1 = coeff.saturating_mul(i128::from(active_val));
                 let penalty = match sense {
                     SideSense::Upper => val0.max(val1).saturating_sub(val1),
                     SideSense::Lower => val1.saturating_sub(val0.min(val1)),

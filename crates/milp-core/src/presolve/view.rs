@@ -135,6 +135,8 @@ pub(crate) mod bearing {
         pub(crate) rising: Option<i128>,
         pub(crate) falling: Option<i128>,
         pub(crate) force: Force,
+        pub(crate) upper_force: Force,
+        pub(crate) lower_force: Force,
         pub(crate) pair: Option<(u32, u32)>,
         pub(crate) constant: i128,
     }
@@ -201,6 +203,21 @@ pub(crate) mod bearing {
                 (None, _) => None,
             };
 
+            let upper_force = match (lowered, upper, span) {
+                (false, None, _) => Force::Slack,
+                (false, Some(upper), Some(span)) if span.open().1 == 0 && span.most() <= upper => {
+                    Force::Slack
+                }
+                _ => Force::Binding,
+            };
+            let lower_force = match (lower, span) {
+                (None, _) => Force::Slack,
+                (Some(lower), Some(span)) if span.open().0 == 0 && span.least() >= lower => {
+                    Force::Slack
+                }
+                _ => Force::Binding,
+            };
+
             Bearing {
                 rising,
                 falling,
@@ -208,6 +225,8 @@ pub(crate) mod bearing {
                     true => Force::Slack,
                     false => Force::Binding,
                 },
+                upper_force,
+                lower_force,
                 pair,
                 constant,
             }
@@ -453,17 +472,33 @@ pub(crate) mod ranked {
                 };
                 // Only a live `Guard::Open` row already satisfied by every point of the boxes adds no
                 // lock; `Guard::Kept` (level/hold rows) and `Guard::Aside` (indicator rows) always lock.
-                if listed.guard() == guard::Guard::Open
-                    && self
-                        .bearing_of(row_slot)
-                        .is_some_and(|found| found.force == bearing::Force::Slack)
-                {
+                let found = (listed.guard() == guard::Guard::Open)
+                    .then(|| self.bearing_of(row_slot))
+                    .flatten();
+                if found.is_some_and(|found| found.force == bearing::Force::Slack) {
                     continue;
                 }
                 // A `Guard::Kept` row may have its upper side lowered by a later hold, so it always
                 // blocks its activity from rising regardless of its initial upper side.
-                let rising = listed.guard() == guard::Guard::Kept || listed.upper().is_some();
-                let falling = listed.lower().is_some();
+                let rising = match listed.guard() {
+                    guard::Guard::Kept => true,
+                    guard::Guard::Open => {
+                        listed.upper().is_some()
+                            && found
+                                .is_none_or(|found| found.upper_force == bearing::Force::Binding)
+                    }
+                    guard::Guard::Aside | guard::Guard::Ranked => listed.upper().is_some(),
+                };
+                let falling = match listed.guard() {
+                    guard::Guard::Open => {
+                        listed.lower().is_some()
+                            && found
+                                .is_none_or(|found| found.lower_force == bearing::Force::Binding)
+                    }
+                    guard::Guard::Kept | guard::Guard::Aside | guard::Guard::Ranked => {
+                        listed.lower().is_some()
+                    }
+                };
                 if a > 0 {
                     up = up.saturating_add(u32::from(rising));
                     down = down.saturating_add(u32::from(falling));

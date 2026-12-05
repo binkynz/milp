@@ -361,11 +361,18 @@ impl Presolve {
                         probe::ProbeResult::Stopped => {
                             return Presolve::stopped(working.entries());
                         }
-                        probe::ProbeResult::Done(probed_narrowed) => {
+                        probe::ProbeResult::Done {
+                            narrowed: probed_narrowed,
+                            learned_cols,
+                        } => {
                             let probed_rewritten = working.take_rewritten();
                             if !probed_narrowed.is_empty() {
                                 let probed_rows = working.rows_of(&probed_narrowed);
                                 next_queue = Presolve::merge_queues(&next_queue, &probed_rows);
+                            }
+                            if !learned_cols.is_empty() {
+                                let learned_rows = working.rows_of(&learned_cols);
+                                next_queue = Presolve::merge_queues(&next_queue, &learned_rows);
                             }
                             if !probed_rewritten.is_empty() {
                                 next_queue = Presolve::merge_queues(&next_queue, &probed_rewritten);
@@ -444,7 +451,9 @@ impl Presolve {
         records.iter().any(|listed| match listed {
             record::Record::RowRemoved { .. }
             | record::Record::CliqueSubsumedRemoved { .. }
+            | record::Record::CliqueRowRemoved { .. }
             | record::Record::SideDropped { .. }
+            | record::Record::CliqueSideDropped { .. }
             | record::Record::RowScaled { .. }
             | record::Record::CoefficientTightened { .. }
             | record::Record::CliqueCoefficientTightened { .. }
@@ -773,10 +782,11 @@ impl Presolve {
         for listed in records {
             match listed {
                 record::Record::RowScaled { .. } => counts.scaled = counts.scaled.saturating_add(1),
-                record::Record::SideDropped { .. } => {
+                record::Record::SideDropped { .. } | record::Record::CliqueSideDropped { .. } => {
                     counts.sides_dropped = counts.sides_dropped.saturating_add(1)
                 }
-                record::Record::CliqueSubsumedRemoved { .. } => {
+                record::Record::CliqueSubsumedRemoved { .. }
+                | record::Record::CliqueRowRemoved { .. } => {
                     counts.clique_removed = counts.clique_removed.saturating_add(1)
                 }
                 record::Record::CoefficientTightened { .. }

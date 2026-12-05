@@ -137,6 +137,34 @@ mod chain {
                             *flag = false;
                         }
                     }
+                    record::Record::CliqueRowRemoved { row }
+                    | record::Record::CliqueSideDropped { row, .. } => {
+                        let graph = ComponentGraph {
+                            row_cols: &row_cols,
+                            ever_in_col: &ever_in_col,
+                            row_live: &row_live,
+                        };
+                        let state = DepState {
+                            at: &at,
+                            int_at: &int_at,
+                            row_at: &row_at,
+                        };
+                        let mut d = reads_row(row.get(), None, &row_cols, &at, &int_at, &row_at);
+                        if let Some(seeds) = row_cols.get(row.slot()) {
+                            for &seed in seeds {
+                                d.extend(reads_probe_component(seed, None, &graph, &state));
+                            }
+                        }
+                        if let Some(slot) = deps.get_mut(position) {
+                            *slot = d;
+                        }
+                        row_at.insert(row.get(), position);
+                        if matches!(listed, record::Record::CliqueRowRemoved { .. })
+                            && let Some(flag) = row_live.get_mut(row.slot())
+                        {
+                            *flag = false;
+                        }
+                    }
                     record::Record::RowScaled { row, .. }
                     | record::Record::SideDropped { row, .. }
                     | record::Record::CoefficientTightened { row, .. } => {
@@ -580,9 +608,7 @@ mod probe {
             let by_column = self.by_column.get_or_insert_with(|| {
                 let mut buckets = vec![Vec::new(); num_columns];
                 for (row_slot, listed) in (0_u32..).zip(rows) {
-                    if listed.liveness != liveness::Liveness::Live
-                        || listed.guard != guard::Guard::Open
-                    {
+                    if listed.liveness != liveness::Liveness::Live {
                         continue;
                     }
                     for &(col_slot, coeff) in &listed.terms {
@@ -605,19 +631,24 @@ mod probe {
         }
     }
 
-    // Lazily extracted clique table for replay verification; invalidated whenever rows or column
-    // bounds change.
+    // Lazily extracted clique table and row-derived implication graph for replay verification;
+    // invalidated whenever rows or column bounds change.
     pub(super) struct CliqueCache {
         table: Option<clique::CliqueTable>,
+        implications: Option<clique::ImplicationGraph>,
     }
 
     impl CliqueCache {
         pub(super) fn new() -> CliqueCache {
-            CliqueCache { table: None }
+            CliqueCache {
+                table: None,
+                implications: None,
+            }
         }
 
         pub(super) fn invalidate(&mut self) {
             self.table = None;
+            self.implications = None;
         }
 
         pub(super) fn table(
@@ -646,10 +677,61 @@ mod probe {
                 extracted
             })
         }
+
+        pub(super) fn table_and_implications(
+            &mut self,
+            rows: &[ReplayRow],
+            columns: working_row::ColumnView<'_>,
+        ) -> (&clique::CliqueTable, &clique::ImplicationGraph) {
+            let table = self.table.get_or_insert_with(|| {
+                let (extracted, _) = clique::CliqueTable::extract_with_limits(
+                    columns.boxes.len(),
+                    (0_u32..).zip(rows).filter_map(|(slot, listed)| {
+                        (listed.liveness == liveness::Liveness::Live
+                            && listed.guard != guard::Guard::Aside)
+                            .then_some((
+                                slot,
+                                clique::RowSlice {
+                                    terms: &listed.terms,
+                                    lower: listed.lower,
+                                    upper: listed.upper,
+                                },
+                            ))
+                    }),
+                    columns,
+                    clique::Limits::Replay,
+                );
+                extracted
+            });
+            let implications = self.implications.get_or_insert_with(|| {
+                let mut graph = clique::ImplicationGraph::new(columns.boxes.len());
+                graph.populate_from_rows_with_limits(
+                    (0_u32..).zip(rows).filter_map(|(slot, listed)| {
+                        (listed.liveness == liveness::Liveness::Live
+                            && listed.guard != guard::Guard::Aside)
+                            .then_some((
+                                slot,
+                                clique::RowSlice {
+                                    terms: &listed.terms,
+                                    lower: listed.lower,
+                                    upper: listed.upper,
+                                },
+                            ))
+                    }),
+                    table,
+                    columns,
+                    clique::Limits::Replay,
+                );
+                graph
+            });
+
+            (table, implications)
+        }
     }
 
-    // Verify a `Record::ProbedTightened` step independently by propagating both `probe = 0` and
-    // `probe = 1` under `Limits::Replay`, then applying the narrowed finite bound on success.
+    // Verify a `Record::ProbedTightened` step independently by propagating all surviving probe
+    // branches (or boundary shave when `column == probe`) under `Limits::Replay`, then applying
+    // the narrowed finite bound on success.
     pub(super) fn verify_probed_tightened(
         rows: &[ReplayRow],
         (incidence, clique_cache): (&mut IncidenceCache, &mut CliqueCache),
@@ -664,7 +746,7 @@ mod probe {
             value,
             probe,
         } = tightening;
-        if column == probe || value.unsigned_abs() > engine_column::Bounds::LIMIT.unsigned_abs() {
+        if value.unsigned_abs() > engine_column::Bounds::LIMIT.unsigned_abs() {
             return false;
         }
         let col_view = working_row::ColumnView {
@@ -672,9 +754,6 @@ mod probe {
             opens,
             kinds,
         };
-        if !working_probe::ProbeMath::is_binary(col_view, probe.slot()) {
-            return false;
-        }
         let Some(&current) = boxes.get(column.slot()) else {
             return false;
         };
@@ -693,32 +772,77 @@ mod probe {
             return false;
         };
         let matrix = incidence.matrix(rows, boxes.len());
-        let cliques = clique_cache.table(rows, col_view);
+        let (cliques, implications) = clique_cache.table_and_implications(rows, col_view);
         let branch_cliques = (!cliques.cliques().is_empty()).then_some(cliques);
-        let branch_0 = working_probe::ProbeMath::propagate_with_cliques(
-            &matrix,
-            col_view,
-            probe.get(),
-            0,
-            working_probe::Limits::Replay,
-            branch_cliques,
-        );
-        if !working_probe::ProbeMath::branch_implies(&branch_0, col_view, column.get(), side, value)
-        {
-            return false;
+        let branch_impls = (!implications.is_empty()).then_some(implications);
+
+        if column == probe {
+            if kinds.get(column.slot()) != Some(&column::Integrality::Integer)
+                || free.any()
+                || current.lower() >= current.upper()
+            {
+                return false;
+            }
+            let refuted_val = match side {
+                record::Side::Lower if current.lower().checked_add(1) == Some(value) => {
+                    current.lower()
+                }
+                record::Side::Upper if current.upper().checked_sub(1) == Some(value) => {
+                    current.upper()
+                }
+                _ => return false,
+            };
+            let outcome = working_probe::ProbeMath::propagate_with_implications(
+                &matrix,
+                col_view,
+                column.get(),
+                refuted_val,
+                working_probe::Limits::Replay,
+                branch_cliques,
+                branch_impls,
+            );
+            if !matches!(outcome, working_probe::BranchOutcome::Infeasible { .. }) {
+                return false;
+            }
+        } else {
+            if kinds.get(probe.slot()) != Some(&column::Integrality::Integer)
+                || open::Open::at(opens, probe.slot()).any()
+            {
+                return false;
+            }
+            let Some(&probe_bounds) = boxes.get(probe.slot()) else {
+                return false;
+            };
+            let Some(probe_span) =
+                i128::from(probe_bounds.upper()).checked_sub(i128::from(probe_bounds.lower()))
+            else {
+                return false;
+            };
+            if probe_span <= 0 || probe_span > working_probe::MAX_INT_PROBE_SPAN {
+                return false;
+            }
+            for branch_val in probe_bounds.lower()..=probe_bounds.upper() {
+                let outcome = working_probe::ProbeMath::propagate_with_implications(
+                    &matrix,
+                    col_view,
+                    probe.get(),
+                    branch_val,
+                    working_probe::Limits::Replay,
+                    branch_cliques,
+                    branch_impls,
+                );
+                if !working_probe::ProbeMath::branch_implies(
+                    &outcome,
+                    col_view,
+                    column.get(),
+                    side,
+                    value,
+                ) {
+                    return false;
+                }
+            }
         }
-        let branch_1 = working_probe::ProbeMath::propagate_with_cliques(
-            &matrix,
-            col_view,
-            probe.get(),
-            1,
-            working_probe::Limits::Replay,
-            branch_cliques,
-        );
-        if !working_probe::ProbeMath::branch_implies(&branch_1, col_view, column.get(), side, value)
-        {
-            return false;
-        }
+
         if let Some(slot) = boxes.get_mut(column.slot()) {
             *slot = narrowed;
         }
@@ -733,8 +857,9 @@ mod probe {
         true
     }
 
-    // Verify a `Record::Fixed { fixing: Fixing::Probed, .. }` step independently by refuting the
-    // opposite binary branch under `Limits::Replay`, then fixing the column on success.
+    // Verify a `Record::Fixed { fixing: Fixing::Probed, .. }` step independently by refuting all
+    // other integer values in `[lower, upper]` under `Limits::Replay`, then fixing the column on
+    // success.
     pub(super) fn verify_probed_fix(
         rows: &[ReplayRow],
         (incidence, clique_cache): (&mut IncidenceCache, &mut CliqueCache),
@@ -744,7 +869,23 @@ mod probe {
         column: column::Id,
         value: i64,
     ) -> bool {
-        if value != 0 && value != 1 {
+        if kinds.get(column.slot()) != Some(&column::Integrality::Integer)
+            || open::Open::at(opens, column.slot()).any()
+        {
+            return false;
+        }
+        let Some(&current) = boxes.get(column.slot()) else {
+            return false;
+        };
+        let Some(span) = i128::from(current.upper()).checked_sub(i128::from(current.lower()))
+        else {
+            return false;
+        };
+        if span <= 0
+            || span > working_probe::MAX_INT_PROBE_SPAN
+            || value < current.lower()
+            || value > current.upper()
+        {
             return false;
         }
         let col_view = working_row::ColumnView {
@@ -752,26 +893,29 @@ mod probe {
             opens,
             kinds,
         };
-        if !working_probe::ProbeMath::is_binary(col_view, column.slot()) {
-            return false;
-        }
         let Ok(fixed) = engine_column::Bounds::new(value, value) else {
             return false;
         };
         let matrix = incidence.matrix(rows, boxes.len());
-        let cliques = clique_cache.table(rows, col_view);
+        let (cliques, implications) = clique_cache.table_and_implications(rows, col_view);
         let branch_cliques = (!cliques.cliques().is_empty()).then_some(cliques);
-        let refuted = 1 - value;
-        let outcome = working_probe::ProbeMath::propagate_with_cliques(
-            &matrix,
-            col_view,
-            column.get(),
-            refuted,
-            working_probe::Limits::Replay,
-            branch_cliques,
-        );
-        if !matches!(outcome, working_probe::BranchOutcome::Infeasible { .. }) {
-            return false;
+        let branch_impls = (!implications.is_empty()).then_some(implications);
+        for branch_val in current.lower()..=current.upper() {
+            if branch_val == value {
+                continue;
+            }
+            let outcome = working_probe::ProbeMath::propagate_with_implications(
+                &matrix,
+                col_view,
+                column.get(),
+                branch_val,
+                working_probe::Limits::Replay,
+                branch_cliques,
+                branch_impls,
+            );
+            if !matches!(outcome, working_probe::BranchOutcome::Infeasible { .. }) {
+                return false;
+            }
         }
         if let Some(slot) = boxes.get_mut(column.slot()) {
             *slot = fixed;
@@ -812,24 +956,27 @@ mod probe {
         }
         let (b0, b1) = {
             let matrix = incidence.matrix(rows, boxes.len());
-            let cliques = clique_cache.table(rows, col_view);
+            let (cliques, implications) = clique_cache.table_and_implications(rows, col_view);
             let branch_cliques = (!cliques.cliques().is_empty()).then_some(cliques);
+            let branch_impls = (!implications.is_empty()).then_some(implications);
             (
-                working_probe::ProbeMath::propagate_with_cliques(
+                working_probe::ProbeMath::propagate_with_implications(
                     &matrix,
                     col_view,
                     target.get(),
                     0,
                     working_probe::Limits::Replay,
                     branch_cliques,
+                    branch_impls,
                 ),
-                working_probe::ProbeMath::propagate_with_cliques(
+                working_probe::ProbeMath::propagate_with_implications(
                     &matrix,
                     col_view,
                     target.get(),
                     1,
                     working_probe::Limits::Replay,
                     branch_cliques,
+                    branch_impls,
                 ),
             )
         };
@@ -923,10 +1070,7 @@ mod probe {
             let listed = self
                 .rows
                 .get(usize::try_from(slot).ok()?)
-                .filter(|listed| {
-                    listed.liveness == liveness::Liveness::Live
-                        && listed.guard == guard::Guard::Open
-                })?;
+                .filter(|listed| listed.liveness == liveness::Liveness::Live)?;
 
             Some(working_probe::RowRef {
                 terms: &listed.terms,
@@ -1225,6 +1369,78 @@ impl Replay {
                     clique_cache.invalidate();
                 }
                 subsumed
+            }
+            record::Record::CliqueRowRemoved { row } => {
+                let Some(target) = rows
+                    .get(row.slot())
+                    .filter(|listed| listed.liveness == liveness::Liveness::Live)
+                else {
+                    return false;
+                };
+                let col_view = working_row::ColumnView {
+                    boxes,
+                    opens,
+                    kinds,
+                };
+                let table = clique_cache.table(rows, col_view);
+                let bounds =
+                    table.row_clique_bounds_excluding(&target.terms, col_view, None, row.get());
+                let valid = match bounds {
+                    clique::CliqueBounds::Infeasible => true,
+                    clique::CliqueBounds::Bounded { least, most, .. } => {
+                        target.lower.is_none_or(|lo| least.is_some_and(|l| l >= lo))
+                            && target.upper.is_none_or(|hi| most.is_some_and(|u| u <= hi))
+                    }
+                    clique::CliqueBounds::Unknown => false,
+                };
+                if valid && let Some(target) = rows.get_mut(row.slot()) {
+                    target.liveness = liveness::Liveness::Removed;
+                    incidence.invalidate();
+                    clique_cache.invalidate();
+                }
+                valid
+            }
+            record::Record::CliqueSideDropped { row, side } => {
+                let Some(target) = rows
+                    .get(row.slot())
+                    .filter(|listed| listed.liveness == liveness::Liveness::Live)
+                else {
+                    return false;
+                };
+                let (Some(lo), Some(hi)) = (target.lower, target.upper) else {
+                    return false;
+                };
+                if lo >= hi {
+                    return false;
+                }
+                let col_view = working_row::ColumnView {
+                    boxes,
+                    opens,
+                    kinds,
+                };
+                let table = clique_cache.table(rows, col_view);
+                let bounds =
+                    table.row_clique_bounds_excluding(&target.terms, col_view, None, row.get());
+                let valid = match bounds {
+                    clique::CliqueBounds::Infeasible => true,
+                    clique::CliqueBounds::Bounded { least, most, .. } => match side {
+                        record::Side::Lower => least.is_some_and(|l| l >= lo),
+                        record::Side::Upper => most.is_some_and(|u| u <= hi),
+                    },
+                    clique::CliqueBounds::Unknown => false,
+                };
+                if !valid {
+                    return false;
+                }
+                if let Some(target) = rows.get_mut(row.slot()) {
+                    match side {
+                        record::Side::Lower => target.lower = None,
+                        record::Side::Upper => target.upper = None,
+                    }
+                }
+                incidence.invalidate();
+                clique_cache.invalidate();
+                true
             }
             record::Record::SideDropped { row, side } => {
                 let Some(target) = rows

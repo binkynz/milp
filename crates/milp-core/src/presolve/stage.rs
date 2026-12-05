@@ -14,7 +14,8 @@ use crate::presolve::pass::{activity, clean, dominated, dual_fix, parallel};
 use crate::presolve::protected::guard;
 use crate::presolve::working::row::{liveness, open, span};
 use crate::presolve::{
-    self, emit, outcome, postsolve, protected, record, screen, settings, transaction, view, working,
+    self, clique, emit, outcome, postsolve, protected, record, screen, settings, transaction, view,
+    working,
 };
 use crate::space::{acceptor, hold};
 
@@ -35,6 +36,8 @@ pub struct Stage {
 
 impl Stage {
     const DUAL_FIX_ROUNDS: u32 = 8;
+    const MAX_STAGE_ACTIVITY_ROUNDS: u32 = 4;
+    const MAX_POST_DUAL_ACTIVITY_ROUNDS: u32 = 2;
 
     /// Creates a column-reduction stage with `settings` and lock-based dual fixing disabled.
     pub fn new(settings: settings::Columns) -> Stage {
@@ -144,40 +147,122 @@ impl Stage {
             return none;
         };
         if !problem.boxed() || self.dual_fix == settings::DualFix::On {
-            let all_rows: Vec<u32> = (0_u32..).take(problem.rows().len()).collect();
-            let before = working.entries();
-            let found = clean::Clean::run(&view::Primal::new(&working), &all_rows);
-            if presolve::Presolve::apply(&mut working, &found).is_err() {
-                return Stage::unchanged(&working, (screened, scans, hashed));
-            }
-            let delta = working.entries().saturating_sub(before);
-            if pace.step(tally::Tally::read(delta), delta.max(1)) != job::Verdict::Go {
-                return outcome::Outcome::Stopped(outcome::Counts {
-                    entries: working.entries(),
-                    scans,
-                    screened,
-                    hashed,
-                    ..outcome::Counts::default()
-                });
-            }
-            let before = working.entries();
-            let found = activity::Activity::run(&view::Primal::new(&working), &all_rows);
-            if presolve::Presolve::apply(&mut working, &found).is_err() {
-                return Stage::unchanged(&working, (screened, scans, hashed));
-            }
-            let delta = working.entries().saturating_sub(before);
-            if pace.step(tally::Tally::read(delta), delta.max(1)) != job::Verdict::Go {
-                return outcome::Outcome::Stopped(outcome::Counts {
-                    entries: working.entries(),
-                    scans,
-                    screened,
-                    hashed,
-                    ..outcome::Counts::default()
-                });
+            let mut dirty_rows: Vec<u32> = (0_u32..).take(problem.rows().len()).collect();
+            for _ in 0..Stage::MAX_STAGE_ACTIVITY_ROUNDS {
+                if dirty_rows.is_empty() {
+                    break;
+                }
+                let before = working.entries();
+                let found = clean::Clean::run(&view::Primal::new(&working), &dirty_rows);
+                if presolve::Presolve::apply(&mut working, &found).is_err() {
+                    return Stage::unchanged(&working, (screened, scans, hashed));
+                }
+                let delta = working.entries().saturating_sub(before);
+                if pace.step(tally::Tally::read(delta), delta.max(1)) != job::Verdict::Go {
+                    return outcome::Outcome::Stopped(outcome::Counts {
+                        entries: working.entries(),
+                        scans,
+                        screened,
+                        hashed,
+                        ..outcome::Counts::default()
+                    });
+                }
+                let clean_rows = working.take_rewritten();
+                let before = working.entries();
+                let found = activity::Activity::run(&view::Primal::new(&working), &dirty_rows);
+                let Ok(narrowed) = presolve::Presolve::apply(&mut working, &found) else {
+                    return Stage::unchanged(&working, (screened, scans, hashed));
+                };
+                let delta = working.entries().saturating_sub(before);
+                if pace.step(tally::Tally::read(delta), delta.max(1)) != job::Verdict::Go {
+                    return outcome::Outcome::Stopped(outcome::Counts {
+                        entries: working.entries(),
+                        scans,
+                        screened,
+                        hashed,
+                        ..outcome::Counts::default()
+                    });
+                }
+                if clean_rows.is_empty() && narrowed.is_empty() {
+                    break;
+                }
+                let mut next_rows = working.rows_of(&narrowed);
+                next_rows.extend_from_slice(&clean_rows);
+                next_rows.sort_unstable();
+                next_rows.dedup();
+                dirty_rows = next_rows;
             }
         }
         let mut dual_rounds = 0_u32;
         if self.dual_fix == settings::DualFix::On {
+            let num_cols = working.boxes().len();
+            let (live_rows, live_nonzeros) = working
+                .rows()
+                .iter()
+                .filter(|listed| {
+                    listed.liveness() == liveness::Liveness::Live
+                        && listed.guard() != guard::Guard::Aside
+                })
+                .fold((0_usize, 0_u64), |(rows, nz), listed| {
+                    (rows.saturating_add(1), nz.saturating_add(listed.entries()))
+                });
+            if num_cols <= clique::MAX_PROBLEM_COLS
+                && live_rows <= clique::MAX_PROBLEM_ROWS
+                && live_nonzeros <= clique::MAX_PROBLEM_NONZEROS
+            {
+                let (cliques, clique_scan) = clique::CliqueTable::extract(
+                    num_cols,
+                    (0_u32..).zip(working.rows()).filter_map(|(slot, listed)| {
+                        (listed.liveness() == liveness::Liveness::Live
+                            && listed.guard() != guard::Guard::Aside)
+                            .then_some((
+                                slot,
+                                clique::RowSlice {
+                                    terms: listed.terms(),
+                                    lower: listed.lower(),
+                                    upper: listed.upper(),
+                                },
+                            ))
+                    }),
+                    working.column_view(),
+                );
+                working.charge(clique_scan);
+                if pace.step(tally::Tally::read(clique_scan), clique_scan.max(1))
+                    != job::Verdict::Go
+                {
+                    return outcome::Outcome::Stopped(outcome::Counts {
+                        entries: working.entries(),
+                        scans,
+                        screened,
+                        hashed,
+                        ..outcome::Counts::default()
+                    });
+                }
+                if !cliques.cliques().is_empty() {
+                    let clique_limit = working.entries().saturating_add(limit);
+                    match clique::CliquePass::remove_subsumed(
+                        &mut working,
+                        &cliques,
+                        clique_limit,
+                        pace,
+                    ) {
+                        Ok(Some(())) => {
+                            let _ = working.take_rewritten();
+                        }
+                        Ok(None) => {
+                            return outcome::Outcome::Stopped(outcome::Counts {
+                                entries: working.entries(),
+                                scans,
+                                screened,
+                                hashed,
+                                ..outcome::Counts::default()
+                            });
+                        }
+                        Err(_) => return Stage::unchanged(&working, (screened, scans, hashed)),
+                    }
+                }
+            }
+
             let dual_limit = limit.max(u64::try_from(working.boxes().len()).unwrap_or(u64::MAX));
             for _ in 0..Stage::DUAL_FIX_ROUNDS {
                 if room.is_some_and(|room| scans >= room) {
@@ -243,19 +328,37 @@ impl Stage {
                     });
                 }
                 if !redundant.is_empty() {
-                    let remove: Vec<transaction::Transaction> = redundant
-                        .into_iter()
-                        .map(|listed| {
-                            transaction::Transaction::new(
-                                Vec::new(),
-                                vec![transaction::Change::Remove(listed)],
-                                0,
-                            )
-                        })
-                        .collect();
-                    if presolve::Presolve::apply(&mut working, &remove).is_err() {
+                    if presolve::Presolve::apply(&mut working, &redundant).is_err() {
                         return Stage::unchanged(&working, (screened, scans, hashed));
                     }
+                    let _ = working.take_rewritten();
+                }
+                let mut act_dirty = working.rows_of(&fixed);
+                for _ in 0..Stage::MAX_POST_DUAL_ACTIVITY_ROUNDS {
+                    if act_dirty.is_empty() {
+                        break;
+                    }
+                    let before = working.entries();
+                    let act_found =
+                        activity::Activity::run(&view::Primal::new(&working), &act_dirty);
+                    let Ok(act_narrowed) = presolve::Presolve::apply(&mut working, &act_found)
+                    else {
+                        return Stage::unchanged(&working, (screened, scans, hashed));
+                    };
+                    let delta = working.entries().saturating_sub(before);
+                    if pace.step(tally::Tally::read(delta), delta.max(1)) != job::Verdict::Go {
+                        return outcome::Outcome::Stopped(outcome::Counts {
+                            entries: working.entries(),
+                            scans,
+                            screened,
+                            hashed,
+                            ..outcome::Counts::default()
+                        });
+                    }
+                    if act_narrowed.is_empty() {
+                        break;
+                    }
+                    act_dirty = working.rows_of(&act_narrowed);
                 }
             }
         }
@@ -391,6 +494,8 @@ impl Stage {
                 | record::Record::RowRemoved { .. }
                 | record::Record::SideDropped { .. }
                 | record::Record::CliqueSubsumedRemoved { .. }
+                | record::Record::CliqueRowRemoved { .. }
+                | record::Record::CliqueSideDropped { .. }
                 | record::Record::RowScaled { .. }
                 | record::Record::CoefficientTightened { .. }
                 | record::Record::CliqueCoefficientTightened { .. }
@@ -434,12 +539,13 @@ impl Stage {
     }
 
     // Live `Guard::Open` rows touching `fixed` whose exact activity span over the current boxes
-    // stays within both sides of the row, so removing them drops their locks for the next round.
+    // stays within both sides (or one slack side of a strict `Between` row), so removing/dropping
+    // them clears spurious locks for the next round.
     fn redundant(
         working: &working::Working,
         fixed: &[u32],
         pace: &mut job::Pace,
-    ) -> (Vec<row::Id>, u64, bool) {
+    ) -> (Vec<transaction::Transaction>, u64, bool) {
         let boxes = working.boxes();
         let opens = working.opens();
         let mut found = Vec::new();
@@ -460,10 +566,37 @@ impl Stage {
             if pace.step(tally::Tally::read(entries), entries.max(1)) != job::Verdict::Go {
                 return (Vec::new(), read, true);
             }
-            if let Some(span) = span::Span::over(listed.terms(), boxes, opens)
-                && span.within(listed.lower(), listed.upper())
-            {
-                found.push(row::Id::new(slot));
+            if let Some(span) = span::Span::over(listed.terms(), boxes, opens) {
+                let row_id = row::Id::new(slot);
+                if span.within(listed.lower(), listed.upper()) {
+                    found.push(transaction::Transaction::new(
+                        Vec::new(),
+                        vec![transaction::Change::Remove(row_id)],
+                        0,
+                    ));
+                } else if let (Some(lo), Some(hi)) = (listed.lower(), listed.upper())
+                    && lo < hi
+                {
+                    if span.open().0 == 0 && span.least() >= lo {
+                        found.push(transaction::Transaction::new(
+                            Vec::new(),
+                            vec![transaction::Change::DropSide {
+                                row: row_id,
+                                side: record::Side::Lower,
+                            }],
+                            0,
+                        ));
+                    } else if span.open().1 == 0 && span.most() <= hi {
+                        found.push(transaction::Transaction::new(
+                            Vec::new(),
+                            vec![transaction::Change::DropSide {
+                                row: row_id,
+                                side: record::Side::Upper,
+                            }],
+                            0,
+                        ));
+                    }
+                }
             }
         }
 

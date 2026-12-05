@@ -432,6 +432,7 @@ pub(crate) mod probe {
     use crate::model::column;
     use crate::presolve::protected::guard;
     use crate::presolve::working::row::{self as working_row, liveness, open, span};
+    use crate::presolve::working::strengthen;
     use crate::presolve::{clique, implied, record, working};
 
     // Maximum number of dirty-row propagation passes per speculative branch in presolve.
@@ -456,6 +457,13 @@ pub(crate) mod probe {
     // Maximum live non-`Aside` incident degree for a binary column to be considered as a probe
     // candidate, strictly below `MAX_BRANCH_ENTRIES` so one dense binary cannot starve smaller ones.
     pub(crate) const MAX_CANDIDATE_DEGREE: usize = 2_048;
+
+    // Maximum integer bound span `u - l` for multi-branch integer probing and boundary shaving.
+    pub(crate) const MAX_INT_PROBE_SPAN: i128 = 4;
+    pub(crate) const MAX_SHAVE_PROBE_SPAN: i128 = 64;
+    pub(crate) const MAX_INT_PROBE_CANDIDATES: usize = 128;
+    pub(crate) const MAX_INT_BRANCH_ENTRIES: u64 = 4_096;
+    pub(crate) const MAX_SHAVES_PER_BOUND: u32 = 2;
 
     // Lower and upper bounds on the base probing entry budget derived from problem nonzeros.
     const MIN_PROBE_ENTRY_BUDGET: u64 = 4_096;
@@ -608,30 +616,22 @@ pub(crate) mod probe {
                     .is_some_and(|listed| listed.lower() == 0 && listed.upper() == 1)
         }
 
+        // Returns whether column `slot` is an unfixed unit-span integer column `[l, l + 1]` with
+        // both sides finite.
+        pub(crate) fn is_unit_span(columns: working_row::ColumnView<'_>, slot: usize) -> bool {
+            strengthen::RowMath::is_unit_span_integer(
+                slot,
+                columns.boxes,
+                columns.opens,
+                columns.kinds,
+            )
+        }
+
         // Deterministic base probing entry budget derived strictly from problem nonzeros.
         pub(crate) fn entry_budget(nonzeros: u64) -> u64 {
             nonzeros
                 .saturating_mul(8)
                 .clamp(MIN_PROBE_ENTRY_BUDGET, MAX_PROBE_ENTRY_BUDGET)
-        }
-
-        // Speculatively fixes binary column `probe_slot` to `branch_value` (`0` or `1`) in a sparse
-        // `BTreeMap` overlay and propagates exact `i128` activity bounds over live incident rows.
-        pub(crate) fn propagate(
-            matrix: &impl ProbeMatrix,
-            columns: working_row::ColumnView<'_>,
-            probe_slot: u32,
-            branch_value: i64,
-            limits: Limits,
-        ) -> BranchOutcome {
-            ProbeMath::propagate_with_cliques(
-                matrix,
-                columns,
-                probe_slot,
-                branch_value,
-                limits,
-                None,
-            )
         }
 
         // Speculative branch propagation optionally accelerated by 1-step clique propagation.
@@ -643,14 +643,51 @@ pub(crate) mod probe {
             limits: Limits,
             cliques: Option<&clique::CliqueTable>,
         ) -> BranchOutcome {
+            ProbeMath::propagate_with_implications(
+                matrix,
+                columns,
+                probe_slot,
+                branch_value,
+                limits,
+                cliques,
+                None,
+            )
+        }
+
+        // Speculative branch propagation accelerated by 1-step clique propagation and row-derived
+        // implications (`Witness::Row` only, never `Witness::Probed`).
+        pub(crate) fn propagate_with_implications(
+            matrix: &impl ProbeMatrix,
+            columns: working_row::ColumnView<'_>,
+            probe_slot: u32,
+            branch_value: i64,
+            limits: Limits,
+            cliques: Option<&clique::CliqueTable>,
+            implications: Option<&clique::ImplicationGraph>,
+        ) -> BranchOutcome {
             let Ok(probe_idx) = usize::try_from(probe_slot) else {
                 return BranchOutcome::Open {
                     overlay: BTreeMap::new(),
                     entries: 0,
                 };
             };
-            if (branch_value != 0 && branch_value != 1) || !ProbeMath::is_binary(columns, probe_idx)
-            {
+            if columns.kinds.get(probe_idx) != Some(&column::Integrality::Integer) {
+                return BranchOutcome::Open {
+                    overlay: BTreeMap::new(),
+                    entries: 0,
+                };
+            }
+            let Some(&listed) = columns.boxes.get(probe_idx) else {
+                return BranchOutcome::Open {
+                    overlay: BTreeMap::new(),
+                    entries: 0,
+                };
+            };
+            let probe_open = open::Open::at(columns.opens, probe_idx);
+            let valid_branch = (probe_open.lower || branch_value >= listed.lower())
+                && (probe_open.upper || branch_value <= listed.upper())
+                && (probe_open.any() || listed.lower() < listed.upper());
+            if !valid_branch {
                 return BranchOutcome::Open {
                     overlay: BTreeMap::new(),
                     entries: 0,
@@ -663,11 +700,16 @@ pub(crate) mod probe {
                 };
             };
 
+            let is_unit = ProbeMath::is_unit_span(columns, probe_idx);
             let (max_passes, max_tightenings, max_entries) = match limits {
                 Limits::Enforced => (
                     MAX_BRANCH_PASSES,
                     MAX_BRANCH_TIGHTENINGS,
-                    MAX_BRANCH_ENTRIES,
+                    if is_unit {
+                        MAX_BRANCH_ENTRIES
+                    } else {
+                        MAX_INT_BRANCH_ENTRIES
+                    },
                 ),
                 Limits::Replay => (REPLAY_MAX_BRANCH_PASSES, usize::MAX, u64::MAX),
             };
@@ -683,21 +725,19 @@ pub(crate) mod probe {
             let mut entries = 0_u64;
             let mut tightenings = 0_usize;
             let mut seed_cols = vec![probe_slot];
-            if let Some(table) = cliques
-                && let Some(pol) = clique::Polarity::from_value(branch_value)
+            if is_unit
+                && let Some(pol) = clique::unit_polarity(columns, probe_slot, branch_value)
                 && let Some(lit) = clique::Literal::new(probe_slot, pol)
-            {
-                match ProbeMath::propagate_clique(
-                    table,
+                && let Err(spent) = ProbeMath::propagate_literal_bfs(
+                    (cliques, implications),
                     columns,
                     &mut overlay,
                     lit,
                     (&mut entries, &mut tightenings, &mut seed_cols),
                     (max_entries, max_tightenings),
-                ) {
-                    Ok(()) => {}
-                    Err(spent) => return BranchOutcome::Infeasible { entries: spent },
-                }
+                )
+            {
+                return BranchOutcome::Infeasible { entries: spent };
             }
             seed_cols.sort_unstable();
             seed_cols.dedup();
@@ -882,26 +922,22 @@ pub(crate) mod probe {
                         }
                         if changed {
                             next_cols.push(col_slot);
-                            if let Some(table) = cliques
-                                && cur.bounds.lower() == cur.bounds.upper()
+                            if cur.bounds.lower() == cur.bounds.upper()
                                 && !cur.open.any()
-                                && ProbeMath::is_binary(columns, col_idx)
-                                && let Some(pol) = clique::Polarity::from_value(cur.bounds.lower())
+                                && ProbeMath::is_unit_span(columns, col_idx)
+                                && let Some(pol) =
+                                    clique::unit_polarity(columns, col_slot, cur.bounds.lower())
                                 && let Some(lit) = clique::Literal::new(col_slot, pol)
-                            {
-                                match ProbeMath::propagate_clique(
-                                    table,
+                                && let Err(spent) = ProbeMath::propagate_literal_bfs(
+                                    (cliques, implications),
                                     columns,
                                     &mut overlay,
                                     lit,
                                     (&mut entries, &mut tightenings, &mut next_cols),
                                     (max_entries, max_tightenings),
-                                ) {
-                                    Ok(()) => {}
-                                    Err(spent) => {
-                                        return BranchOutcome::Infeasible { entries: spent };
-                                    }
-                                }
+                                )
+                            {
+                                return BranchOutcome::Infeasible { entries: spent };
                             }
                         }
                         if tightenings >= max_tightenings {
@@ -942,12 +978,60 @@ pub(crate) mod probe {
             BranchOutcome::Open { overlay, entries }
         }
 
+        fn propagate_literal_bfs(
+            (cliques, implications): (
+                Option<&clique::CliqueTable>,
+                Option<&clique::ImplicationGraph>,
+            ),
+            columns: working_row::ColumnView<'_>,
+            overlay: &mut BTreeMap<u32, BranchBound>,
+            start_lit: clique::Literal,
+            (entries, tightenings, next_cols): (&mut u64, &mut usize, &mut Vec<u32>),
+            (max_entries, max_tightenings): (u64, usize),
+        ) -> Result<(), u64> {
+            let mut queue = vec![start_lit];
+            let mut cursor = 0_usize;
+            while let Some(&lit) = queue.get(cursor) {
+                cursor = cursor.saturating_add(1);
+                if *entries >= max_entries || *tightenings >= max_tightenings {
+                    break;
+                }
+                if let Some(table) = cliques {
+                    ProbeMath::propagate_clique(
+                        table,
+                        columns,
+                        overlay,
+                        lit,
+                        (entries, tightenings, next_cols, &mut queue),
+                        (max_entries, max_tightenings),
+                    )?;
+                }
+                if let Some(graph) = implications {
+                    ProbeMath::propagate_row_implications(
+                        graph,
+                        columns,
+                        overlay,
+                        lit,
+                        (entries, tightenings, next_cols, &mut queue),
+                        (max_entries, max_tightenings),
+                    )?;
+                }
+            }
+
+            Ok(())
+        }
+
         fn propagate_clique(
             table: &clique::CliqueTable,
             columns: working_row::ColumnView<'_>,
             overlay: &mut BTreeMap<u32, BranchBound>,
             lit: clique::Literal,
-            (entries, tightenings, next_cols): (&mut u64, &mut usize, &mut Vec<u32>),
+            (entries, tightenings, next_cols, lit_queue): (
+                &mut u64,
+                &mut usize,
+                &mut Vec<u32>,
+                &mut Vec<clique::Literal>,
+            ),
             (max_entries, max_tightenings): (u64, usize),
         ) -> Result<(), u64> {
             for &c_idx in table.by_literal(lit) {
@@ -972,7 +1056,10 @@ pub(crate) mod probe {
                     let Some(cur) = ProbeMath::lookup(overlay, columns, partner_col) else {
                         continue;
                     };
-                    let forced_val = 1 - partner.polarity().value();
+                    let Some(forced_val) = clique::unit_literal_value(columns, partner.negated())
+                    else {
+                        continue;
+                    };
                     if !cur.open.lower && forced_val < cur.bounds.lower()
                         || !cur.open.upper && forced_val > cur.bounds.upper()
                     {
@@ -996,6 +1083,141 @@ pub(crate) mod probe {
                     );
                     *tightenings = tightenings.saturating_add(1);
                     next_cols.push(partner_col);
+                    if let Some(pol) = clique::unit_polarity(columns, partner_col, forced_val)
+                        && let Some(next_lit) = clique::Literal::new(partner_col, pol)
+                    {
+                        lit_queue.push(next_lit);
+                    }
+                }
+            }
+
+            Ok(())
+        }
+
+        fn propagate_row_implications(
+            graph: &clique::ImplicationGraph,
+            columns: working_row::ColumnView<'_>,
+            overlay: &mut BTreeMap<u32, BranchBound>,
+            lit: clique::Literal,
+            (entries, tightenings, next_cols, lit_queue): (
+                &mut u64,
+                &mut usize,
+                &mut Vec<u32>,
+                &mut Vec<clique::Literal>,
+            ),
+            (max_entries, max_tightenings): (u64, usize),
+        ) -> Result<(), u64> {
+            for &(to_lit, witness) in graph.edges_of(lit) {
+                if *entries >= max_entries || *tightenings >= max_tightenings {
+                    break;
+                }
+                if !matches!(witness, clique::Witness::Row(_)) {
+                    continue;
+                }
+                *entries = entries.saturating_add(1);
+                let to_col = to_lit.column();
+                let Some(forced_val) = clique::unit_literal_value(columns, to_lit) else {
+                    continue;
+                };
+                let Some(cur) = ProbeMath::lookup(overlay, columns, to_col) else {
+                    continue;
+                };
+                if !cur.open.lower && forced_val < cur.bounds.lower()
+                    || !cur.open.upper && forced_val > cur.bounds.upper()
+                {
+                    return Err(*entries);
+                }
+                if cur.bounds.lower() == forced_val
+                    && cur.bounds.upper() == forced_val
+                    && !cur.open.any()
+                {
+                    continue;
+                }
+                let Ok(fixed) = engine_column::Bounds::new(forced_val, forced_val) else {
+                    return Err(*entries);
+                };
+                overlay.insert(
+                    to_col,
+                    BranchBound {
+                        bounds: fixed,
+                        open: open::Open::NONE,
+                    },
+                );
+                *tightenings = tightenings.saturating_add(1);
+                next_cols.push(to_col);
+                if let Some(pol) = clique::unit_polarity(columns, to_col, forced_val)
+                    && let Some(next_lit) = clique::Literal::new(to_col, pol)
+                {
+                    lit_queue.push(next_lit);
+                }
+            }
+
+            for ib in graph.bounds_of(lit) {
+                if *entries >= max_entries || *tightenings >= max_tightenings {
+                    break;
+                }
+                if !matches!(ib.witness, clique::Witness::Row(_)) {
+                    continue;
+                }
+                *entries = entries.saturating_add(1);
+                let Some(cur) = ProbeMath::lookup(overlay, columns, ib.column) else {
+                    continue;
+                };
+                match ib.side {
+                    record::Side::Upper if !cur.open.lower && ib.value < cur.bounds.lower() => {
+                        return Err(*entries);
+                    }
+                    record::Side::Lower if !cur.open.upper && ib.value > cur.bounds.upper() => {
+                        return Err(*entries);
+                    }
+                    _ => {}
+                }
+                let next = match ib.side {
+                    record::Side::Upper if cur.open.upper || ib.value < cur.bounds.upper() => {
+                        Some((
+                            cur.bounds.lower(),
+                            ib.value,
+                            open::Open {
+                                upper: false,
+                                ..cur.open
+                            },
+                        ))
+                    }
+                    record::Side::Lower if cur.open.lower || ib.value > cur.bounds.lower() => {
+                        Some((
+                            ib.value,
+                            cur.bounds.upper(),
+                            open::Open {
+                                lower: false,
+                                ..cur.open
+                            },
+                        ))
+                    }
+                    record::Side::Upper | record::Side::Lower => None,
+                };
+                let Some((next_lo, next_hi, next_open)) = next else {
+                    continue;
+                };
+                let Ok(next_bounds) = engine_column::Bounds::new(next_lo, next_hi) else {
+                    return Err(*entries);
+                };
+                overlay.insert(
+                    ib.column,
+                    BranchBound {
+                        bounds: next_bounds,
+                        open: next_open,
+                    },
+                );
+                *tightenings = tightenings.saturating_add(1);
+                next_cols.push(ib.column);
+                if next_lo == next_hi
+                    && !next_open.any()
+                    && let Ok(col_idx) = usize::try_from(ib.column)
+                    && ProbeMath::is_unit_span(columns, col_idx)
+                    && let Some(pol) = clique::unit_polarity(columns, ib.column, next_lo)
+                    && let Some(next_lit) = clique::Literal::new(ib.column, pol)
+                {
+                    lit_queue.push(next_lit);
                 }
             }
 
@@ -1054,9 +1276,12 @@ pub(crate) mod probe {
             let Ok(probe_idx) = usize::try_from(probe) else {
                 return (ProbedRowBound::Unknown, 0);
             };
-            if !ProbeMath::is_binary(columns, probe_idx) {
+            if !ProbeMath::is_unit_span(columns, probe_idx) {
                 return (ProbedRowBound::Unknown, 0);
             }
+            let Some(&p_bounds) = columns.boxes.get(probe_idx) else {
+                return (ProbedRowBound::Unknown, 0);
+            };
             let Ok(pinned_bounds) = engine_column::Bounds::new(slack_val, slack_val) else {
                 return (ProbedRowBound::Unknown, 0);
             };
@@ -1101,13 +1326,17 @@ pub(crate) mod probe {
 
             let mut total_entries = 0_u64;
             let mut combined: Option<i128> = None;
+            let single = [slack_val];
+            let pair = [p_bounds.lower(), p_bounds.upper()];
             let branches: &[i64] = match probe == column {
-                true => match slack_val {
-                    0 => &[0],
-                    1 => &[1],
-                    _ => return (ProbedRowBound::Unknown, 0),
-                },
-                false => &[0, 1],
+                true => {
+                    if slack_val == p_bounds.lower() || slack_val == p_bounds.upper() {
+                        &single
+                    } else {
+                        return (ProbedRowBound::Unknown, 0);
+                    }
+                }
+                false => &pair,
             };
             for &branch_val in branches {
                 let outcome = ProbeMath::propagate_with_cliques(
@@ -2039,6 +2268,7 @@ pub(crate) mod reshape {
 
         use crate::model::column;
         use crate::presolve::working;
+        use crate::presolve::working::probe;
         use crate::presolve::working::row::open;
         use crate::presolve::{outcome, record};
 
@@ -2107,8 +2337,8 @@ pub(crate) mod reshape {
                 Ok(true)
             }
 
-            // Narrow one column's bound from a verified two-sided binary probe, adopting a free side
-            // when the bound is within `Bounds::LIMIT`.
+            // Narrow one column's bound from a verified multi-branch probe (or boundary shave when
+            // `column == probe`), adopting a free side when the bound is within `Bounds::LIMIT`.
             pub(crate) fn probe_tighten(
                 self,
                 column: column::Id,
@@ -2116,10 +2346,31 @@ pub(crate) mod reshape {
                 value: i64,
                 probe: column::Id,
             ) -> bool {
-                if column == probe || self.working.is_substituted(column.slot()) {
+                if self.working.is_substituted(column.slot()) {
                     return false;
                 }
                 let free = open::Open::at(&self.working.columns.opens, column.slot());
+                if column == probe {
+                    if free.any()
+                        || self.working.columns.integrality.get(column.slot())
+                            != Some(&column::Integrality::Integer)
+                    {
+                        return false;
+                    }
+                    let Some(listed) = self.working.columns.boxes.get(column.slot()) else {
+                        return false;
+                    };
+                    if listed.lower() >= listed.upper() {
+                        return false;
+                    }
+                    let valid_shave = match side {
+                        record::Side::Lower => listed.lower().checked_add(1) == Some(value),
+                        record::Side::Upper => listed.upper().checked_sub(1) == Some(value),
+                    };
+                    if !valid_shave {
+                        return false;
+                    }
+                }
                 if free.any() && value.unsigned_abs() > engine_column::Bounds::LIMIT.unsigned_abs()
                 {
                     return false;
@@ -2164,10 +2415,10 @@ pub(crate) mod reshape {
                 true
             }
 
-            // Fix a binary column to `value` (`0` or `1`) after proving the opposite value infeasible.
+            // Fix a bounded integer column (`0 < upper - lower <= MAX_INT_PROBE_SPAN`) to `value`
+            // after proving all other values in `[lower, upper]` infeasible.
             pub(crate) fn probe_fix(self, column: column::Id, value: i64) -> bool {
-                if (value != 0 && value != 1)
-                    || self.working.is_substituted(column.slot())
+                if self.working.is_substituted(column.slot())
                     || self.working.columns.integrality.get(column.slot())
                         != Some(&column::Integrality::Integer)
                     || open::Open::at(&self.working.columns.opens, column.slot()).any()
@@ -2180,7 +2431,15 @@ pub(crate) mod reshape {
                 let Some(listed) = self.working.columns.boxes.get_mut(column.slot()) else {
                     return false;
                 };
-                if listed.lower() != 0 || listed.upper() != 1 {
+                let Some(span) = i128::from(listed.upper()).checked_sub(i128::from(listed.lower()))
+                else {
+                    return false;
+                };
+                if span <= 0
+                    || span > probe::MAX_INT_PROBE_SPAN
+                    || value < listed.lower()
+                    || value > listed.upper()
+                {
                     return false;
                 }
                 *listed = fixed;
@@ -2386,6 +2645,108 @@ pub(crate) mod rewrite {
                 .journal
                 .records
                 .push(record::Record::CliqueSubsumedRemoved { row, by });
+        }
+
+        // Remove a live `Guard::Open` row proven redundant by clique-partitioned bounds over other
+        // live rows.
+        pub(crate) fn clique_row_remove_with(
+            &mut self,
+            row: row::Id,
+            table: &clique::CliqueTable,
+            excluded: &[u32],
+        ) -> bool {
+            let Some(listed) = self.working.matrix.rows.get(row.slot()).filter(|listed| {
+                listed.liveness() == liveness::Liveness::Live
+                    && listed.guard() == guard::Guard::Open
+            }) else {
+                return false;
+            };
+            let read = listed.entries();
+            let col_view = self.working.column_view();
+            let bounds =
+                table.row_clique_bounds_filtered(listed.terms(), col_view, None, |witness_row| {
+                    witness_row != row.get() && !excluded.contains(&witness_row)
+                });
+            let valid = match bounds {
+                clique::CliqueBounds::Infeasible => true,
+                clique::CliqueBounds::Bounded { least, most, .. } => {
+                    listed
+                        .lower()
+                        .is_none_or(|lo| least.is_some_and(|l| l >= lo))
+                        && listed
+                            .upper()
+                            .is_none_or(|hi| most.is_some_and(|u| u <= hi))
+                }
+                clique::CliqueBounds::Unknown => false,
+            };
+            self.working.charge(read);
+            if !valid {
+                return false;
+            }
+            if let Some(listed) = self.working.matrix.rows.get_mut(row.slot()) {
+                listed.remove();
+            }
+            self.working
+                .journal
+                .records
+                .push(record::Record::CliqueRowRemoved { row });
+
+            true
+        }
+
+        // Drop a redundant side on a live `Guard::Open` strict `Between` row (`lower < upper`)
+        // using clique-partitioned bounds over other live rows.
+        pub(crate) fn clique_drop_side_with(
+            &mut self,
+            row: row::Id,
+            side: record::Side,
+            table: &clique::CliqueTable,
+            excluded: &[u32],
+        ) -> bool {
+            let Some(listed) = self.working.matrix.rows.get(row.slot()).filter(|listed| {
+                listed.liveness() == liveness::Liveness::Live
+                    && listed.guard() == guard::Guard::Open
+            }) else {
+                return false;
+            };
+            let (Some(lo), Some(hi)) = (listed.lower(), listed.upper()) else {
+                return false;
+            };
+            if lo >= hi {
+                return false;
+            }
+            let read = listed.entries();
+            let col_view = self.working.column_view();
+            let bounds =
+                table.row_clique_bounds_filtered(listed.terms(), col_view, None, |witness_row| {
+                    witness_row != row.get() && !excluded.contains(&witness_row)
+                });
+            let valid = match bounds {
+                clique::CliqueBounds::Infeasible => true,
+                clique::CliqueBounds::Bounded { least, most, .. } => match side {
+                    record::Side::Lower => least.is_some_and(|l| l >= lo),
+                    record::Side::Upper => most.is_some_and(|u| u <= hi),
+                },
+                clique::CliqueBounds::Unknown => false,
+            };
+            self.working.charge(read);
+            if !valid {
+                return false;
+            }
+            if let Some(listed) = self.working.matrix.rows.get_mut(row.slot()) {
+                let (next_lo, next_hi) = match side {
+                    record::Side::Lower => (None, Some(hi)),
+                    record::Side::Upper => (Some(lo), None),
+                };
+                listed.rewrite_sides(listed.terms().to_vec(), next_lo, next_hi);
+            }
+            self.working.journal.rewritten.push(row.get());
+            self.working
+                .journal
+                .records
+                .push(record::Record::CliqueSideDropped { row, side });
+
+            true
         }
 
         // Tighten a single binary coefficient using a clique witness row (or full clique
@@ -3671,20 +4032,6 @@ pub(crate) mod strengthen {
                 true => quotient.checked_add(1),
                 false => Some(quotient),
             }
-        }
-
-        // Whether column `slot` is an unfixed binary integer column on `[0, 1]`.
-        pub(crate) fn is_binary(
-            slot: usize,
-            boxes: &[column::Bounds],
-            opens: &[open::Open],
-            kinds: &[core_column::Integrality],
-        ) -> bool {
-            kinds.get(slot) == Some(&core_column::Integrality::Integer)
-                && !open::Open::at(opens, slot).any()
-                && boxes
-                    .get(slot)
-                    .is_some_and(|listed| listed.lower() == 0 && listed.upper() == 1)
         }
 
         // Whether column `slot` is an unfixed unit-span integer column `[l, l + 1]`.
@@ -5285,6 +5632,7 @@ use milp_simplex::{column as engine_column, row as engine_row};
 
 use crate::control::{job, tally};
 use crate::model::{column, problem};
+use crate::presolve::clique;
 use crate::presolve::postsolve::map::substitution;
 use crate::presolve::protected::guard;
 #[cfg(test)]
@@ -5659,6 +6007,8 @@ impl Working {
                 | record::Record::RowRemoved { .. }
                 | record::Record::SideDropped { .. }
                 | record::Record::CliqueSubsumedRemoved { .. }
+                | record::Record::CliqueRowRemoved { .. }
+                | record::Record::CliqueSideDropped { .. }
                 | record::Record::RowScaled { .. }
                 | record::Record::CoefficientTightened { .. }
                 | record::Record::CliqueCoefficientTightened { .. }
@@ -5703,8 +6053,12 @@ impl Working {
         let mut narrowed = Vec::new();
         let changes = transaction.changes();
         let mut idx = 0_usize;
+        let mut batch_cliques: Option<clique::CliqueTable> = None;
+        let mut batch_excluded: Vec<u32> = Vec::new();
         while let Some(listed) = changes.get(idx) {
             if let transaction::Change::TightenCoefficient { row, .. } = *listed {
+                batch_cliques = None;
+                batch_excluded.clear();
                 let mut end = idx;
                 let mut batch = Vec::new();
                 while let Some(&transaction::Change::TightenCoefficient {
@@ -5726,6 +6080,14 @@ impl Working {
                 rewrite::Rewrite::new(self).tighten_coefficients(row, &batch);
                 idx = end;
                 continue;
+            }
+            if !matches!(
+                *listed,
+                transaction::Change::CliqueRowRemove { .. }
+                    | transaction::Change::CliqueDropSide { .. }
+            ) {
+                batch_cliques = None;
+                batch_excluded.clear();
             }
             idx += 1;
             self.journal.entries = self.journal.entries.saturating_add(1);
@@ -5772,6 +6134,69 @@ impl Working {
                 }
                 transaction::Change::CliqueSubsumedRemove { row, by } => {
                     rewrite::Rewrite::new(self).clique_subsumed_remove(row, by);
+                }
+                transaction::Change::CliqueRowRemove { row } => {
+                    if batch_cliques.is_none() {
+                        let (extracted, scan) = clique::CliqueTable::extract(
+                            self.columns.boxes.len(),
+                            (0_u32..).zip(&self.matrix.rows).filter_map(|(s, r)| {
+                                (r.liveness() == liveness::Liveness::Live
+                                    && r.guard() != guard::Guard::Aside)
+                                    .then_some((
+                                        s,
+                                        clique::RowSlice {
+                                            terms: r.terms(),
+                                            lower: r.lower(),
+                                            upper: r.upper(),
+                                        },
+                                    ))
+                            }),
+                            self.column_view(),
+                        );
+                        self.charge(scan);
+                        batch_cliques = Some(extracted);
+                    }
+                    if let Some(table) = batch_cliques.as_ref()
+                        && rewrite::Rewrite::new(self).clique_row_remove_with(
+                            row,
+                            table,
+                            &batch_excluded,
+                        )
+                    {
+                        batch_excluded.push(row.get());
+                    }
+                }
+                transaction::Change::CliqueDropSide { row, side } => {
+                    if batch_cliques.is_none() {
+                        let (extracted, scan) = clique::CliqueTable::extract(
+                            self.columns.boxes.len(),
+                            (0_u32..).zip(&self.matrix.rows).filter_map(|(s, r)| {
+                                (r.liveness() == liveness::Liveness::Live
+                                    && r.guard() != guard::Guard::Aside)
+                                    .then_some((
+                                        s,
+                                        clique::RowSlice {
+                                            terms: r.terms(),
+                                            lower: r.lower(),
+                                            upper: r.upper(),
+                                        },
+                                    ))
+                            }),
+                            self.column_view(),
+                        );
+                        self.charge(scan);
+                        batch_cliques = Some(extracted);
+                    }
+                    if let Some(table) = batch_cliques.as_ref()
+                        && rewrite::Rewrite::new(self).clique_drop_side_with(
+                            row,
+                            side,
+                            table,
+                            &batch_excluded,
+                        )
+                    {
+                        batch_excluded.push(row.get());
+                    }
                 }
                 transaction::Change::ScaleRow { row, divisor } => {
                     rewrite::Rewrite::new(self).scale(row, divisor)?;

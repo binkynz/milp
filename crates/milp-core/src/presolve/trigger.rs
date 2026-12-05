@@ -16,7 +16,7 @@ use crate::presolve::{protected, working};
 // fixed column in a row or an objective, an unprotected column in no row that nothing ranks, or
 // (when row strengthening is enabled) an open row with integer GCD > 1, a tightenable binary
 // coefficient, a parallel open row pair, an implied-integer or implied-free equality candidate,
-// or an unfixed binary column appearing in at least two distinct non-`Aside` rows. A row that
+// or an unfixed unit-span or tight bounded integer column appearing in at least two distinct non-`Aside` rows. A row that
 // only narrows boxes is no candidate: a problem with nothing to remove or strengthen is left
 // exactly as it is. It may find a candidate the passes then leave as it is, never miss a
 // reduction the first round would make. A problem with a free side always goes to the passes,
@@ -52,7 +52,7 @@ impl Trigger {
                 && !open::Open::at(&opens, slot).any()
         };
         let mut seen = vec![false; boxes.len()];
-        let mut binary_first_row: Vec<Option<u32>> = match strengthen_mode {
+        let mut probe_first_row: Vec<Option<u32>> = match strengthen_mode {
             settings::Strengthen::On => vec![None; boxes.len()],
             settings::Strengthen::Off => Vec::new(),
         };
@@ -93,10 +93,22 @@ impl Trigger {
                         continue;
                     }
                     let slot = column.slot();
-                    if !strengthen::RowMath::is_binary(slot, &boxes, &opens, &kinds) {
+                    let is_probe_eligible =
+                        strengthen::RowMath::is_unit_span_integer(slot, &boxes, &opens, &kinds)
+                            || (kinds.get(slot) == Some(&column::Integrality::Integer)
+                                && !open::Open::at(&opens, slot).any()
+                                && boxes.get(slot).is_some_and(|bounds| {
+                                    i128::from(bounds.upper())
+                                        .checked_sub(i128::from(bounds.lower()))
+                                        .is_some_and(|width| {
+                                            width > 0
+                                                && width <= working::probe::MAX_SHAVE_PROBE_SPAN
+                                        })
+                                }));
+                    if !is_probe_eligible {
                         continue;
                     }
-                    if let Some(first) = binary_first_row.get_mut(slot) {
+                    if let Some(first) = probe_first_row.get_mut(slot) {
                         match *first {
                             None => *first = Some(id.get()),
                             Some(prev) if prev != id.get() => {

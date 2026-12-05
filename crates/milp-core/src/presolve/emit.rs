@@ -376,6 +376,8 @@ impl Emit {
                 | record::Record::RowRemoved { .. }
                 | record::Record::SideDropped { .. }
                 | record::Record::CliqueSubsumedRemoved { .. }
+                | record::Record::CliqueRowRemoved { .. }
+                | record::Record::CliqueSideDropped { .. }
                 | record::Record::RowScaled { .. }
                 | record::Record::CoefficientTightened { .. }
                 | record::Record::CliqueCoefficientTightened { .. }
@@ -541,6 +543,8 @@ impl Emit {
                 | record::Record::RowRemoved { .. }
                 | record::Record::SideDropped { .. }
                 | record::Record::CliqueSubsumedRemoved { .. }
+                | record::Record::CliqueRowRemoved { .. }
+                | record::Record::CliqueSideDropped { .. }
                 | record::Record::RowScaled { .. }
                 | record::Record::CoefficientTightened { .. }
                 | record::Record::CliqueCoefficientTightened { .. }

@@ -3884,6 +3884,8 @@ mod mapping {
                             record::Record::Merged { .. }
                             | record::Record::Joined { .. }
                             | record::Record::CliqueSubsumedRemoved { .. }
+                            | record::Record::CliqueRowRemoved { .. }
+                            | record::Record::CliqueSideDropped { .. }
                             | record::Record::CliqueCoefficientTightened { .. }
                             | record::Record::ProbedCoefficientTightened { .. }
                             | record::Record::ProbedTightened { .. }
@@ -4102,13 +4104,18 @@ mod probe {
 
         for slot in 0..n {
             if slot < n_bin {
+                let lo = match seed.is_multiple_of(5) {
+                    true => rng.range(0, 4) as i64 - 2,
+                    false => 0_i64,
+                };
+                let hi = lo + 1;
                 built
                     .column(
-                        engine_column::Bounds::new(0, 1).unwrap(),
+                        engine_column::Bounds::new(lo, hi).unwrap(),
                         column::Integrality::Integer,
                     )
                     .unwrap();
-                boxes.push((0_i64, 1_i64));
+                boxes.push((lo, hi));
                 kinds.push(column::Integrality::Integer);
                 free.push((false, false));
             } else {
@@ -4117,7 +4124,10 @@ mod probe {
                     _ => column::Integrality::Integer,
                 };
                 let lo = rng.range(0, 2) as i64 - 1;
-                let width = rng.range(2, 4) as i64;
+                let width = match seed.is_multiple_of(6) && kind == column::Integrality::Integer {
+                    true => rng.range(5, 8) as i64,
+                    false => rng.range(2, 4) as i64,
+                };
                 let hi = lo + width;
                 let open = match freed {
                     true => (rng.range(0, 2) == 0, rng.range(0, 2) == 0),
@@ -5770,7 +5780,10 @@ mod probe_cases {
         let (delta_without, res_without) = run_probe_delta(false);
         assert_eq!(delta_with, delta_without);
         assert_eq!(res_with, res_without);
-        assert!(matches!(res_with, probe_pass::ProbeResult::Done(ref cols) if !cols.is_empty()));
+        assert!(matches!(
+            res_with,
+            probe_pass::ProbeResult::Done { narrowed: ref cols, .. } if !cols.is_empty()
+        ));
     }
 
     // Replay's cached incidence matrix invalidates cleanly after row mutations (`RowRemoved`,
@@ -6247,6 +6260,8 @@ mod round_trip {
                             record::Record::Merged { .. }
                             | record::Record::Joined { .. }
                             | record::Record::CliqueSubsumedRemoved { .. }
+                            | record::Record::CliqueRowRemoved { .. }
+                            | record::Record::CliqueSideDropped { .. }
                             | record::Record::CliqueCoefficientTightened { .. }
                             | record::Record::ProbedCoefficientTightened { .. }
                             | record::Record::ProbedTightened { .. }
@@ -8958,8 +8973,11 @@ mod substitute {
             substituted_hits > 1_000,
             "substituted_hits={substituted_hits}"
         );
+        // Unit-span SCC/implication probing and small-integer probing fix or
+        // tighten variables earlier on ~90 of these small instances before
+        // chained substitution triggers.
         assert!(
-            chained_sub_runs > 300,
+            chained_sub_runs > 180,
             "chained_sub_runs={chained_sub_runs}"
         );
         assert!(
@@ -11506,5 +11524,673 @@ mod upgrade_suite {
         // 3. Bucket lookup is capped at `MAX_BUCKET_LEN` for O(1) deterministic queries.
         let lit = clique::Literal::new(0, clique::Polarity::Positive).unwrap();
         assert!(capped.by_literal(lit).len() <= 128);
+    }
+
+    #[test]
+    fn shifted_unit_span_cliques_implications_probing_and_replay_tamper() {
+        // Construct a problem with ONLY shifted unit-span integers `x0 in [2, 3]`,
+        // `x1 in [-5, -4]` and continuous `y in [0, 4]` (no `[0, 1]` columns).
+        let mut built = builder::Builder::new();
+        let x0 = built
+            .column(
+                engine_column::Bounds::new(2, 3).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let x1 = built
+            .column(
+                engine_column::Bounds::new(-5, -4).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let y = built
+            .column(
+                engine_column::Bounds::new(0, 4).unwrap(),
+                column::Integrality::Continuous,
+            )
+            .unwrap();
+        // (x0 - 2) + (x1 - (-5)) <= 1 => x0 + x1 <= -2 (ExactlyOne with x0 + x1 >= -2).
+        built
+            .row(
+                vec![(x0, 1), (x1, 1)],
+                engine_row::Range::Equal(-2),
+                row::Origin::Model(row::Tag::new(0)),
+            )
+            .unwrap();
+        // (x0 = 2) => (x1 <= -5), which together with x0 + x1 == -2 forces x0 = 3, x1 = -5?
+        // Actually: x0 - x1 <= 7 forbids (x0=3, x1=-5 -> 8), forcing (x0=2, x1=-4).
+        // Add y coupling: y - 2*x0 <= -2 (so x0=2 => y <= 2) and y >= 3 (infeasible!).
+        built
+            .row(
+                vec![(x0, 1), (x1, -1)],
+                engine_row::Range::AtMost(7),
+                row::Origin::Model(row::Tag::new(1)),
+            )
+            .unwrap();
+        built
+            .row(
+                vec![(x0, -2), (y, 1)],
+                engine_row::Range::AtMost(-2),
+                row::Origin::Model(row::Tag::new(2)),
+            )
+            .unwrap();
+        built
+            .row(
+                vec![(y, 1)],
+                engine_row::Range::AtLeast(3),
+                row::Origin::Model(row::Tag::new(3)),
+            )
+            .unwrap();
+        let prob = built.build();
+
+        // Direct unit-span clique extraction & 2-var implication check.
+        let boxes = vec![
+            engine_column::Bounds::new(2, 3).unwrap(),
+            engine_column::Bounds::new(-5, -4).unwrap(),
+            engine_column::Bounds::new(0, 4).unwrap(),
+        ];
+        let opens = vec![
+            working::row::open::Open {
+                lower: false,
+                upper: false,
+            };
+            3
+        ];
+        let kinds = vec![
+            column::Integrality::Integer,
+            column::Integrality::Integer,
+            column::Integrality::Continuous,
+        ];
+        let view = working::row::ColumnView {
+            boxes: &boxes,
+            opens: &opens,
+            kinds: &kinds,
+        };
+        let r0 = [(0_u32, 1_i64), (1_u32, 1_i64)];
+        let r1 = [(0_u32, 1_i64), (1_u32, -1_i64)];
+        let slice0 = clique::RowSlice {
+            terms: &r0,
+            lower: Some(-2),
+            upper: Some(-2),
+        };
+        let slice1 = clique::RowSlice {
+            terms: &r1,
+            lower: None,
+            upper: Some(7),
+        };
+        let (table, _) =
+            clique::CliqueTable::extract(3, [(0_u32, slice0), (1_u32, slice1)].into_iter(), view);
+        assert!(
+            table
+                .cliques()
+                .iter()
+                .any(|c| c.kind == clique::CliqueKind::ExactlyOne)
+        );
+        let mut graph = clique::ImplicationGraph::new(3);
+        graph.populate_from_rows([(0_u32, slice0), (1_u32, slice1)].into_iter(), &table, view);
+        let lit_x0_lo = clique::Literal::new(0, clique::Polarity::Negated).unwrap();
+        let lit_x1_hi = clique::Literal::new(1, clique::Polarity::Positive).unwrap();
+        assert!(
+            graph
+                .edges_of(lit_x0_lo)
+                .iter()
+                .any(|&(to, _)| to == lit_x1_hi),
+            "x0=2 must imply x1=-4 on shifted unit spans"
+        );
+
+        // Full strengthened presolve must detect infeasibility, never emit ProbedSubstituted on
+        // shifted non-[0, 1] integers, and pass replay while rejecting tampered probing records.
+        let s = settings::Settings {
+            mode: settings::Mode::On(settings::Caps::new(32, 24, 0)),
+            strengthen: settings::Strengthen::On,
+        };
+        let out = presolve::Presolve::new(s).run(&prob, &holds::Holds::default());
+        let outcome::Outcome::Infeasible(found) = out else {
+            panic!("expected infeasibility on shifted unit-span system, got {out:?}");
+        };
+        assert!(
+            !found
+                .records()
+                .iter()
+                .any(|r| matches!(r, record::Record::ProbedSubstituted { .. })),
+            "shifted unit-span columns must never emit binary ProbedSubstituted"
+        );
+        let proof = found.contradiction();
+        assert!(replay::Replay::check(&prob, found.records(), proof));
+        assert!(replay::Replay::check(&prob, found.chain(), proof));
+
+        // Ensure Trigger::read does not short-circuit when only shifted unit-span columns exist.
+        let mut built_live = builder::Builder::new();
+        let sx0 = built_live
+            .column(
+                engine_column::Bounds::new(2, 3).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let sx1 = built_live
+            .column(
+                engine_column::Bounds::new(-5, -4).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        built_live
+            .row(
+                vec![(sx0, 1), (sx1, 1)],
+                engine_row::Range::AtMost(-2),
+                row::Origin::Model(row::Tag::new(0)),
+            )
+            .unwrap();
+        built_live
+            .row(
+                vec![(sx0, 1), (sx1, -1)],
+                engine_row::Range::AtMost(7),
+                row::Origin::Model(row::Tag::new(1)),
+            )
+            .unwrap();
+        let live_prob = built_live.build();
+        let live_out = presolve::Presolve::new(s).run(&live_prob, &holds::Holds::default());
+        if let outcome::Outcome::Reduced(red) = &live_out {
+            assert!(
+                red.postsolve().records().iter().any(|r| matches!(
+                    r,
+                    record::Record::Fixed { .. } | record::Record::Tightened { .. }
+                )),
+                "shifted unit-span implications should reduce live problem"
+            );
+        } else if let outcome::Outcome::Unchanged(_) = live_out {
+            panic!("Trigger::read short-circuited shifted unit-span problem");
+        }
+    }
+
+    #[test]
+    fn small_range_and_large_range_integer_probing_with_replay_tamper() {
+        // Case A: small-range integer x in [0, 3] where x = 0 and x = 3 are both infeasible,
+        // shaving x to [1, 2], and across surviving branches x in {1, 2}, y in [0, 5] is tightened.
+        let mut built = builder::Builder::new();
+        let x = built
+            .column(
+                engine_column::Bounds::new(0, 3).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let y = built
+            .column(
+                engine_column::Bounds::new(0, 5).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let z = built
+            .column(
+                engine_column::Bounds::new(0, 5).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let dummy_row = built
+            .row(
+                vec![(x, 2), (z, 1)],
+                engine_row::Range::AtLeast(3),
+                row::Origin::Model(row::Tag::new(0)),
+            )
+            .unwrap();
+        built
+            .row(
+                vec![(x, 1), (z, 1)],
+                engine_row::Range::AtMost(3),
+                row::Origin::Model(row::Tag::new(1)),
+            )
+            .unwrap();
+        built
+            .row(
+                vec![(y, 1), (z, 1)],
+                engine_row::Range::between(3, 5).unwrap(),
+                row::Origin::Model(row::Tag::new(2)),
+            )
+            .unwrap();
+        built
+            .row(
+                vec![(x, 3), (y, 1)],
+                engine_row::Range::AtMost(11),
+                row::Origin::Model(row::Tag::new(3)),
+            )
+            .unwrap();
+        built
+            .row(
+                vec![(x, 1), (y, 1)],
+                engine_row::Range::AtLeast(3),
+                row::Origin::Model(row::Tag::new(4)),
+            )
+            .unwrap();
+        let prob = built.build();
+
+        let s = settings::Settings {
+            mode: settings::Mode::On(settings::Caps::new(32, 24, 0)),
+            strengthen: settings::Strengthen::On,
+        };
+        let out = presolve::Presolve::new(s).run(&prob, &holds::Holds::default());
+        let outcome::Outcome::Reduced(red) = out else {
+            panic!("expected Reduced outcome for small-range probing, got {out:?}");
+        };
+        assert!(
+            red.postsolve().records().iter().any(|r| matches!(
+                r,
+                record::Record::ProbedTightened {
+                    column,
+                    probe,
+                    side: record::Side::Lower,
+                    value: 1
+                } | record::Record::ProbedTightened {
+                    column,
+                    probe,
+                    side: record::Side::Upper,
+                    value: 2
+                } if *column == x && *probe == x
+            )),
+            "expected self-shave on x in [0, 3], got records: {:?}",
+            red.postsolve().records()
+        );
+        // Replay verification on boundary shave tamper (skipping lo + 1 to lo + 2).
+        let chain_with_bogus_skip = vec![record::Record::ProbedTightened {
+            column: x,
+            side: record::Side::Lower,
+            value: 2,
+            probe: x,
+        }];
+        assert!(
+            !replay::Replay::check(
+                &prob,
+                &chain_with_bogus_skip,
+                outcome::Contradiction::Row(dummy_row),
+            ),
+            "replay must reject skipping an unrefuted boundary value (0 -> 2 without proving 0 and 1)"
+        );
+
+        // Case B: large-range integer w in [0, 20] boundary shaving with Replay verification.
+        let mut built_inf = builder::Builder::new();
+        let ix = built_inf
+            .column(
+                engine_column::Bounds::new(0, 3).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let iz = built_inf
+            .column(
+                engine_column::Bounds::new(0, 5).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let iw = built_inf
+            .column(
+                engine_column::Bounds::new(0, 20).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        built_inf
+            .row(
+                vec![(iw, 1), (iz, 2)],
+                engine_row::Range::AtLeast(4),
+                row::Origin::Model(row::Tag::new(0)),
+            )
+            .unwrap();
+        built_inf
+            .row(
+                vec![(iw, 1), (iz, -2)],
+                engine_row::Range::AtLeast(0),
+                row::Origin::Model(row::Tag::new(1)),
+            )
+            .unwrap();
+        built_inf
+            .row(
+                vec![(ix, 1), (iw, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(2)),
+            )
+            .unwrap();
+        let inf_prob = built_inf.build();
+        let inf_out = presolve::Presolve::new(s).run(&inf_prob, &holds::Holds::default());
+        let outcome::Outcome::Infeasible(found) = inf_out else {
+            panic!("expected infeasibility after shaving large-range iw >= 2, got {inf_out:?}");
+        };
+        assert!(replay::Replay::check(
+            &inf_prob,
+            found.records(),
+            found.contradiction()
+        ));
+        assert!(replay::Replay::check(
+            &inf_prob,
+            found.chain(),
+            found.contradiction()
+        ));
+    }
+
+    #[test]
+    fn vub_implied_bound_and_knapsack_star_clique_propagation() {
+        let boxes = vec![
+            engine_column::Bounds::new(0, 1).unwrap(),
+            engine_column::Bounds::new(0, 1).unwrap(),
+            engine_column::Bounds::new(0, 1).unwrap(),
+            engine_column::Bounds::new(0, 1).unwrap(),
+            engine_column::Bounds::new(0, 15).unwrap(),
+        ];
+        let opens = vec![
+            working::row::open::Open {
+                lower: false,
+                upper: false,
+            };
+            5
+        ];
+        let kinds = vec![
+            column::Integrality::Integer,
+            column::Integrality::Integer,
+            column::Integrality::Integer,
+            column::Integrality::Integer,
+            column::Integrality::Continuous,
+        ];
+        let view = working::row::ColumnView {
+            boxes: &boxes,
+            opens: &opens,
+            kinds: &kinds,
+        };
+        // Knapsack star row: 10*x0 + 9*x1 + 4*x2 + 4*x3 <= 12.
+        let r0 = [(0_u32, 10_i64), (1, 9), (2, 4), (3, 4)];
+        // VUB row: y - 10*x2 <= 0 => x2 = 0 implies y <= 0.
+        let r1 = [(2_u32, -10_i64), (4, 1)];
+        let slice0 = clique::RowSlice {
+            terms: &r0,
+            lower: None,
+            upper: Some(12),
+        };
+        let slice1 = clique::RowSlice {
+            terms: &r1,
+            lower: None,
+            upper: Some(0),
+        };
+        let (table, _) =
+            clique::CliqueTable::extract(5, [(0_u32, slice0), (1_u32, slice1)].into_iter(), view);
+        let mut graph = clique::ImplicationGraph::new(5);
+        graph.populate_from_rows([(0_u32, slice0), (1_u32, slice1)].into_iter(), &table, view);
+
+        let lit_x0_one = clique::Literal::new(0, clique::Polarity::Positive).unwrap();
+        let lit_x2_zero = clique::Literal::new(2, clique::Polarity::Negated).unwrap();
+        let lit_x3_zero = clique::Literal::new(3, clique::Polarity::Negated).unwrap();
+        assert!(
+            graph
+                .edges_of(lit_x0_one)
+                .iter()
+                .any(|&(to, _)| to == lit_x2_zero)
+                && graph
+                    .edges_of(lit_x0_one)
+                    .iter()
+                    .any(|&(to, _)| to == lit_x3_zero),
+            "knapsack star edges from x0=1 to x2=0 and x3=0 must be extracted"
+        );
+        assert!(
+            graph
+                .bounds_of(lit_x2_zero)
+                .iter()
+                .any(|b| b.column == 4 && b.side == record::Side::Upper && b.value == 0),
+            "VUB ImpliedBound y <= 0 when x2=0 must be populated"
+        );
+
+        struct EmptyMatrix;
+        impl working_probe::ProbeMatrix for EmptyMatrix {
+            fn row(&self, _row_slot: u32) -> Option<working_probe::RowRef<'_>> {
+                None
+            }
+            fn for_each_incident_row(
+                &self,
+                _col_slot: u32,
+                _visitor: impl FnMut(u32) -> std::ops::ControlFlow<()>,
+            ) {
+            }
+        }
+        let branch = working_probe::ProbeMath::propagate_with_implications(
+            &EmptyMatrix,
+            view,
+            0,
+            1,
+            working_probe::Limits::Enforced,
+            Some(&table),
+            Some(&graph),
+        );
+        let working_probe::BranchOutcome::Open { overlay, .. } = branch else {
+            panic!("expected Open branch for x0 = 1");
+        };
+        assert_eq!(overlay.get(&2).map(|b| b.bounds.upper()), Some(0));
+        assert_eq!(overlay.get(&4).map(|b| b.bounds.upper()), Some(0));
+    }
+
+    #[test]
+    fn multi_clique_subsumption_and_side_drop_with_replay_tamper() {
+        let mut built = builder::Builder::new();
+        let x1 = bin_col(&mut built);
+        let x2 = bin_col(&mut built);
+        let x3 = bin_col(&mut built);
+        let x4 = bin_col(&mut built);
+        let y = built
+            .column(
+                engine_column::Bounds::new(0, 4).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        built
+            .row(
+                vec![(x1, 1), (x2, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(0)),
+            )
+            .unwrap();
+        built
+            .row(
+                vec![(x3, 1), (x4, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(1)),
+            )
+            .unwrap();
+        let multi_sub = built
+            .row(
+                vec![(x1, 1), (x2, 1), (x3, 1), (x4, 1)],
+                engine_row::Range::AtMost(2),
+                row::Origin::Model(row::Tag::new(2)),
+            )
+            .unwrap();
+        // Raw max = 5 + 6 + 4 = 15 > 11, while 5 + 6 + 0 = 11 <= 11 means this row does not
+        // extract {x1, x2} itself; witness x1 + x2 <= 1 tightens max to 6 + 4 = 10 <= 11.
+        let side_drop_row = built
+            .row(
+                vec![(x1, 5), (x2, 6), (y, 1)],
+                engine_row::Range::between(1, 11).unwrap(),
+                row::Origin::Model(row::Tag::new(3)),
+            )
+            .unwrap();
+        let prob = built.build();
+
+        let s = settings::Settings {
+            mode: settings::Mode::On(settings::Caps::new(32, 24, 0)),
+            strengthen: settings::Strengthen::On,
+        };
+        let out = presolve::Presolve::new(s).run(&prob, &holds::Holds::default());
+        let outcome::Outcome::Reduced(red) = out else {
+            panic!("expected Reduced outcome for multi-clique test, got {out:?}");
+        };
+        assert!(
+            red.postsolve().records().iter().any(|r| matches!(
+                r,
+                record::Record::CliqueRowRemoved { row } if *row == multi_sub
+            )),
+            "expected CliqueRowRemoved for multi-clique row {multi_sub:?}, records: {:?}",
+            red.postsolve().records()
+        );
+        assert!(
+            red.postsolve().records().iter().any(|r| matches!(
+                r,
+                record::Record::CliqueSideDropped { row, side: record::Side::Upper } if *row == side_drop_row
+            )),
+            "expected CliqueSideDropped(Upper) for {side_drop_row:?}, records: {:?}",
+            red.postsolve().records()
+        );
+
+        // Replay must accept valid CliqueRowRemoved / CliqueSideDropped preceding an infeasible
+        // conclusion, and reject forged CliqueRowRemoved on a non-subsumed row.
+        let mut built_single_inf = builder::Builder::new();
+        let ix1 = bin_col(&mut built_single_inf);
+        let ix2 = bin_col(&mut built_single_inf);
+        let ix3 = bin_col(&mut built_single_inf);
+        let ix4 = bin_col(&mut built_single_inf);
+        let ix5 = bin_col(&mut built_single_inf);
+        let rc1 = built_single_inf
+            .row(
+                vec![(ix1, 1), (ix2, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(0)),
+            )
+            .unwrap();
+        built_single_inf
+            .row(
+                vec![(ix3, 1), (ix4, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(1)),
+            )
+            .unwrap();
+        let ir_multi = built_single_inf
+            .row(
+                vec![(ix1, 1), (ix2, 1), (ix3, 1), (ix4, 1)],
+                engine_row::Range::AtMost(2),
+                row::Origin::Model(row::Tag::new(2)),
+            )
+            .unwrap();
+        let ir_not_subsumed = built_single_inf
+            .row(
+                vec![(ix1, 1), (ix3, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(3)),
+            )
+            .unwrap();
+        let ir_force = built_single_inf
+            .row(
+                vec![(ix1, 2), (ix5, 1)],
+                engine_row::Range::AtLeast(3),
+                row::Origin::Model(row::Tag::new(4)),
+            )
+            .unwrap();
+        let ir_boom = built_single_inf
+            .row(
+                vec![(ix1, 1), (ix5, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(5)),
+            )
+            .unwrap();
+        let sp = built_single_inf.build();
+        let proof = outcome::Contradiction::Row(ir_boom);
+        let valid_steps = [
+            record::Record::CliqueRowRemoved { row: ir_multi },
+            record::Record::Tightened {
+                column: ix1,
+                side: record::Side::Lower,
+                value: 1,
+                row: ir_force,
+            },
+            record::Record::Tightened {
+                column: ix5,
+                side: record::Side::Lower,
+                value: 1,
+                row: ir_force,
+            },
+        ];
+        let step1 = *valid_steps.get(1).unwrap();
+        let step2 = *valid_steps.get(2).unwrap();
+        assert!(replay::Replay::check(&sp, &valid_steps, proof));
+        assert!(
+            !replay::Replay::check(
+                &sp,
+                &[
+                    record::Record::CliqueRowRemoved {
+                        row: ir_not_subsumed,
+                    },
+                    step1,
+                    step2,
+                ],
+                proof,
+            ),
+            "replay must reject forged CliqueRowRemoved for non-subsumed row {ir_not_subsumed:?}"
+        );
+        assert!(
+            !replay::Replay::check(
+                &sp,
+                &[
+                    record::Record::CliqueSideDropped {
+                        row: rc1,
+                        side: record::Side::Upper,
+                    },
+                    step1,
+                    step2,
+                ],
+                proof,
+            ),
+            "replay must reject forged CliqueSideDropped on active side"
+        );
+    }
+
+    #[test]
+    fn stage_skips_slack_side_locks_and_drops_redundant_sides() {
+        // Ranged row `-4 <= x - 2*y + 3*z <= 1` (`x, y, z in [0, 1]`, min obj `+x + y + z`):
+        // Raw min activity is `-2 >= -4`, so Lower is slack while Upper (`max = 4 > 1`) is
+        // active. Skipping slack sides avoids a phantom down-lock on `x`, letting DualFix fix
+        // `x = 0`, while Stage drops the redundant Lower side and keeps `r0` live.
+        let mut built = builder::Builder::new();
+        let x = bin_col(&mut built);
+        let y = bin_col(&mut built);
+        let z = bin_col(&mut built);
+        let o0 = built.objective(vec![(x, 1), (y, 1), (z, 1)]).unwrap();
+        built
+            .level(level::Level::new(
+                o0,
+                0,
+                Some(1),
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+        let r0 = built
+            .row(
+                vec![(x, 1), (y, -2), (z, 3)],
+                engine_row::Range::between(-4, 1).unwrap(),
+                row::Origin::Model(row::Tag::new(0)),
+            )
+            .unwrap();
+        built
+            .row(
+                vec![(y, 1), (z, -1)],
+                engine_row::Range::AtMost(0),
+                row::Origin::Model(row::Tag::new(1)),
+            )
+            .unwrap();
+        let prob = built.build();
+
+        let st = stage::Stage::new(settings::Columns::on()).dual_fix(settings::DualFix::On);
+        let out = st.run(&prob, &holds::Holds::default(), acceptor::Acceptance::Every);
+        let outcome::Outcome::Reduced(red) = out else {
+            panic!("expected Stage to reduce slack-side ranged row, got {out:?}");
+        };
+        assert!(
+            red.postsolve().records().iter().any(|r| matches!(
+                r,
+                record::Record::Fixed {
+                    column,
+                    value: 0,
+                    fixing: record::Fixing::Dual,
+                } if *column == x
+            )),
+            "expected DualFix on x = 0 after skipping slack lower side, records: {:?}",
+            red.postsolve().records()
+        );
+        assert!(
+            red.postsolve().records().iter().any(|r| matches!(
+                r,
+                record::Record::SideDropped { row, side: record::Side::Lower } if *row == r0
+            )),
+            "expected redundant SideDropped(Lower) on {r0:?}, records: {:?}",
+            red.postsolve().records()
+        );
     }
 }

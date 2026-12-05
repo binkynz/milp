@@ -74,6 +74,13 @@ pub(crate) enum Change {
         row: row::Id,
         by: row::Id,
     },
+    CliqueRowRemove {
+        row: row::Id,
+    },
+    CliqueDropSide {
+        row: row::Id,
+        side: record::Side,
+    },
     ScaleRow {
         row: row::Id,
         divisor: u64,

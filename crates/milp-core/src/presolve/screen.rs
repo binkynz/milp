@@ -217,7 +217,7 @@ use crate::presolve::protected::guard;
 use crate::presolve::screen::table::{costs, read, tuples};
 use crate::presolve::view::bearing;
 use crate::presolve::working::row::{open, span};
-use crate::presolve::{protected, settings, working};
+use crate::presolve::{clique, protected, settings, working};
 
 // What the passes would see at the stage's start, read straight from the problem with no copy of
 // its rows: each row's bearing, and for each column the key the dominated pass compares within
@@ -287,10 +287,39 @@ impl Screen {
         let mut bearings: Vec<bearing::Bearing> = Vec::with_capacity(height);
         let check_clean_activity = !problem.boxed() || dual_fix == settings::DualFix::On;
         let mut clean_activity_maybe = false;
+        let mut live_rows = 0_usize;
+        let mut live_nonzeros = 0_u64;
+        let mut unit_span_rows = 0_usize;
         for (row, (id, listed)) in problem.rows().iter().enumerate() {
             let terms = rows.of(row);
             let (lower, upper) = working::Working::sides(listed.range());
             let held = protected.row(id.slot());
+            if held != guard::Guard::Aside {
+                live_rows = live_rows.saturating_add(1);
+                live_nonzeros =
+                    live_nonzeros.saturating_add(u64::try_from(terms.len()).unwrap_or(u64::MAX));
+                if dual_fix == settings::DualFix::On && unit_span_rows < 2 {
+                    let mut unit_cols = 0_usize;
+                    for &(col, a) in terms {
+                        if a == 0 {
+                            continue;
+                        }
+                        if let Ok(slot) = usize::try_from(col)
+                            && integer.get(slot) == Some(&true)
+                            && !open::Open::at(&opens, slot).any()
+                            && boxes
+                                .get(slot)
+                                .is_some_and(|b| b.upper().checked_sub(b.lower()) == Some(1))
+                        {
+                            unit_cols = unit_cols.saturating_add(1);
+                            if unit_cols >= 2 {
+                                unit_span_rows = unit_span_rows.saturating_add(1);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             bearings.push(bearing::Bearing::of(
                 terms,
                 (lower, upper),
@@ -592,6 +621,15 @@ impl Screen {
             }
         }
 
+        if dual_fix == settings::DualFix::On
+            && unit_span_rows >= 2
+            && width <= clique::MAX_PROBLEM_COLS
+            && live_rows <= clique::MAX_PROBLEM_ROWS
+            && live_nonzeros <= clique::MAX_PROBLEM_NONZEROS
+        {
+            return (Verdict::Maybe, read, compared, hashed);
+        }
+
         (Verdict::Nothing, read, compared, hashed)
     }
 
@@ -624,8 +662,19 @@ impl Screen {
             if guard == guard::Guard::Open && bearing.force == bearing::Force::Slack {
                 continue;
             }
-            let rising = guard == guard::Guard::Kept || upper.is_some();
-            let falling = lower.is_some();
+            let rising = match guard {
+                guard::Guard::Kept => true,
+                guard::Guard::Open => {
+                    upper.is_some() && bearing.upper_force == bearing::Force::Binding
+                }
+                guard::Guard::Aside | guard::Guard::Ranked => upper.is_some(),
+            };
+            let falling = match guard {
+                guard::Guard::Open => {
+                    lower.is_some() && bearing.lower_force == bearing::Force::Binding
+                }
+                guard::Guard::Kept | guard::Guard::Aside | guard::Guard::Ranked => lower.is_some(),
+            };
             if a > 0 {
                 up = up.saturating_add(u32::from(rising));
                 down = down.saturating_add(u32::from(falling));
