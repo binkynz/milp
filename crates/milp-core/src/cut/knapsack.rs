@@ -45,19 +45,27 @@ impl<'a> Cover<'a> {
         Cover { map, boxes, point }
     }
 
-    pub(crate) fn separate(&self, bases: &[exact::Derivation]) -> separation::Separated {
-        let touched = bases.iter().map(|base| base.len() as u64 * 4).sum();
-        let cuts = bases
-            .iter()
-            .filter_map(|base| {
-                self.cover(&binary::Binary::new(
-                    base.terms(),
-                    base.upper(),
-                    self.map,
-                    self.boxes,
-                )?)
-            })
-            .collect();
+    pub(crate) fn separate_budgeted(
+        &self,
+        bases: &[exact::Derivation],
+        entry_budget: u64,
+    ) -> separation::Separated {
+        let mut touched = 0_u64;
+        let mut cuts = Vec::new();
+        for base in bases {
+            if !cuts.is_empty() && touched >= entry_budget {
+                break;
+            }
+            touched = touched.saturating_add((base.len() as u64).saturating_mul(4));
+            if let Some(cut) = binary::Binary::new(base.terms(), base.upper(), self.map, self.boxes)
+                .and_then(|knapsack| self.cover(&knapsack))
+            {
+                cuts.push(cut);
+            }
+            if touched >= entry_budget {
+                break;
+            }
+        }
 
         separation::Separated::new(cuts, touched)
     }

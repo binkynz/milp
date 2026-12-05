@@ -81,7 +81,7 @@ impl PassKind {
                 min_floor: 4_096,
                 nnz_multiplier: 2,
                 hard_multiplier: 6,
-                min_samples: 2,
+                min_samples: 256,
                 min_yield_milli: 1,
             },
         }
@@ -170,8 +170,10 @@ fn effective_nonzeros(nonzeros: u64) -> u64 {
 /// Deterministic complexity-metered budget and marginal-yield gate for a presolve pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct YieldController {
+    #[cfg(test)]
     pass: PassKind,
     spec: EffortSpec,
+    #[cfg(test)]
     nonzeros: u64,
     base_budget: u64,
     hard_budget: u64,
@@ -195,9 +197,13 @@ impl YieldController {
             .max(scaled.saturating_mul(spec.nnz_multiplier));
         let hard_budget = base_budget.max(scaled.saturating_mul(spec.hard_multiplier));
 
+        #[cfg(not(test))]
+        let _ = pass;
         YieldController {
+            #[cfg(test)]
             pass,
             spec,
+            #[cfg(test)]
             nonzeros: nnz,
             base_budget,
             hard_budget,

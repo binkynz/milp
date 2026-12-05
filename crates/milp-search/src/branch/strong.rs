@@ -56,14 +56,14 @@ impl<'s> Strong<'s> {
                 conflict_columns: Vec::new(),
                 work: work::Units::new(0),
                 analysed: 0,
-                stale: false,
+                hot_hold: HotHold::Valid,
             },
         }
     }
 
     // Whether a probe solved over a fallback slack basis invalidated the node's hot-start hold.
-    pub(crate) fn stale(&self) -> bool {
-        self.collector.stale
+    pub(crate) fn hot_hold(&self) -> HotHold {
+        self.collector.hot_hold
     }
 
     // The work the probes so far took.
@@ -232,7 +232,7 @@ impl branch::Prober for Strong<'_> {
             // `anchor.mark()` are already restored by `undo`; mark stale so this node finishes its
             // remaining scan by pseudocost estimates instead of abandoning the subtree.
             Err(hot::Error::Stale) => {
-                self.collector.stale = true;
+                self.collector.hot_hold = HotHold::Stale;
             }
             Err(error) => {
                 return Err(invariant::Error::engine(at, &error));
@@ -305,13 +305,19 @@ struct ProbeHooks<'s> {
     closing: Option<&'s mut closing::Closing>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HotHold {
+    Valid,
+    Stale,
+}
+
 struct ProbeCollector {
     start: lp::Reading,
     probes: Vec<ProbeRecord>,
     conflict_columns: Vec<column::Id>,
     work: work::Units,
     analysed: u64,
-    stale: bool,
+    hot_hold: HotHold,
 }
 
 #[derive(Clone, Copy, Debug)]

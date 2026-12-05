@@ -438,6 +438,13 @@ pub(crate) enum CglpGate {
     Once,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GomoryIsolation {
+    #[default]
+    Apart,
+    Charged,
+}
+
 pub(crate) struct Run<'a> {
     pub(crate) families: families::Families,
     pub(crate) settings: gomory::settings::Settings,
@@ -451,6 +458,8 @@ pub(crate) struct Run<'a> {
     pub(crate) weights: work::Weights,
     pub(crate) cglp: CglpGate,
     pub(crate) allocation: scheduler::RoundAllocation,
+    pub(crate) gomory_isolation: GomoryIsolation,
+    pub(crate) cglp_allowance: work::Units,
 }
 
 #[derive(Clone, Debug)]
@@ -780,22 +789,34 @@ impl Separation {
             let slot = scheduler::Slot::from_family(family);
             let remaining_ticks = run
                 .allocation
-                .round_budget_ticks()
-                .saturating_sub(run.weights.separation(touched).get());
-            let budget_ticks = run.allocation.family_budget(slot).min(remaining_ticks);
-            if budget_ticks == 0 {
+                .round_budget()
+                .less(run.weights.separation(touched))
+                .get();
+            let is_apart_gomory =
+                family == cut::Family::Gomory && run.gomory_isolation == GomoryIsolation::Apart;
+            let budget_ticks = if is_apart_gomory {
+                run.grain.units().get()
+            } else {
+                run.allocation
+                    .family_budget(slot)
+                    .get()
+                    .min(remaining_ticks)
+            };
+            if budget_ticks == 0 && !is_apart_gomory {
                 continue;
             }
             if !found.is_empty() && run.weights.separation(touched) >= grain {
                 return (found, Some(family), cglp_outcome);
             }
-            let entry_budget =
-                scheduler::RoundAllocation::ticks_to_entries(budget_ticks, run.weights);
+            let entry_budget = scheduler::RoundAllocation::ticks_to_entries(
+                work::Units::new(budget_ticks),
+                run.weights,
+            );
             let map = lp.formulation().map();
             let mut cglp_extra: Option<Separated> = None;
             let separated = match family {
                 cut::Family::Knapsack => knapsack::Cover::new(map, run.boxes, run.point)
-                    .separate(&self.ceilings)
+                    .separate_budgeted(&self.ceilings, entry_budget)
                     .with_slot(slot),
                 cut::Family::Mir => {
                     let mode = match !run.families.runs(cut::Family::StrongCg) {
@@ -819,9 +840,9 @@ impl Separation {
                     let separator = flow::Flow::new(map, run.boxes, vubs, run.point);
                     match &self.flows {
                         FlowBases::Indexed(indices) => {
-                            separator.separate_indexed(&self.bases, indices)
+                            separator.separate_indexed_budgeted(&self.bases, indices, entry_budget)
                         }
-                        FlowBases::Owned(owned) => separator.separate(owned),
+                        FlowBases::Owned(owned) => separator.separate_budgeted(owned, entry_budget),
                     }
                     .with_slot(slot)
                 }
@@ -836,30 +857,40 @@ impl Separation {
                         run.point,
                         self.implied,
                     )
-                    .separate(),
+                    .separate_budgeted(entry_budget),
                     None => Separated::new(Vec::new(), 0),
                 }
                 .with_slot(slot),
                 cut::Family::Gomory => {
-                    let room = grain
-                        .less(run.weights.separation(touched))
-                        .min(work::Units::new(budget_ticks));
+                    let grain_room = grain.less(run.weights.separation(touched));
+                    let room = match run.gomory_isolation {
+                        GomoryIsolation::Apart => grain_room,
+                        GomoryIsolation::Charged => grain_room.min(work::Units::new(budget_ticks)),
+                    };
                     match gomory::Gomory::new(run.tableau, run.point, run.settings, run.weights)
                         .step(lp, pass, room)
                     {
                         gomory::Stepped::Done(separated) => {
                             if run.cglp == CglpGate::Once {
-                                let used_now = run
-                                    .weights
-                                    .separation(touched.saturating_add(separated.touched()))
-                                    .add(separated.charged())
-                                    .get();
-                                let cglp_remaining =
-                                    run.allocation.round_budget_ticks().saturating_sub(used_now);
-                                let cglp_budget = run
-                                    .allocation
-                                    .family_budget(scheduler::Slot::Cglp)
-                                    .min(cglp_remaining);
+                                let cglp_budget = match run.gomory_isolation {
+                                    GomoryIsolation::Apart => run.cglp_allowance.get(),
+                                    GomoryIsolation::Charged => {
+                                        let used_now = run
+                                            .weights
+                                            .separation(touched.saturating_add(separated.touched()))
+                                            .add(separated.charged())
+                                            .get();
+                                        let cglp_remaining = run
+                                            .allocation
+                                            .round_budget()
+                                            .get()
+                                            .saturating_sub(used_now);
+                                        run.allocation
+                                            .family_budget(scheduler::Slot::Cglp)
+                                            .get()
+                                            .min(cglp_remaining)
+                                    }
+                                };
                                 if cglp_budget > 0 {
                                     let cglp_out =
                                         cglp::Cglp::new(run.tableau, run.point, run.weights)
@@ -1297,6 +1328,8 @@ mod tests {
                     weights: work::Weights::default(),
                     cglp: separation::CglpGate::Off,
                     allocation: crate::cut::scheduler::RoundAllocation::unlimited(),
+                    gomory_isolation: separation::GomoryIsolation::Apart,
+                    cglp_allowance: work::Units::new(u64::MAX),
                 },
                 &mut lp,
                 &mut None,
@@ -1540,6 +1573,8 @@ mod tests {
                     weights: work::Weights::default(),
                     cglp: separation::CglpGate::Off,
                     allocation: crate::cut::scheduler::RoundAllocation::unlimited(),
+                    gomory_isolation: separation::GomoryIsolation::Apart,
+                    cglp_allowance: work::Units::new(u64::MAX),
                 },
                 &mut lp,
                 &mut None,

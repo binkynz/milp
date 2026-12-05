@@ -3272,17 +3272,25 @@ pub(crate) mod rewrite {
                             }),
                         col_view,
                     );
-                    let bound = match table.row_clique_bounds(
-                        &terms,
-                        col_view,
-                        Some((column.get(), slack_val)),
-                    ) {
-                        clique::CliqueBounds::Bounded { least, most, .. } => match (lower, upper) {
-                            (None, Some(_)) => most,
-                            (Some(_), None) => least,
-                            _ => None,
-                        },
-                        clique::CliqueBounds::Infeasible | clique::CliqueBounds::Unknown => None,
+                    let bound = if table.truncation() == clique::Truncation::Complete {
+                        match table.row_clique_bounds(
+                            &terms,
+                            col_view,
+                            Some((column.get(), slack_val)),
+                        ) {
+                            clique::CliqueBounds::Bounded { least, most, .. } => {
+                                match (lower, upper) {
+                                    (None, Some(_)) => most,
+                                    (Some(_), None) => least,
+                                    _ => None,
+                                }
+                            }
+                            clique::CliqueBounds::Infeasible | clique::CliqueBounds::Unknown => {
+                                None
+                            }
+                        }
+                    } else {
+                        None
                     };
                     (bound, extract_read)
                 }

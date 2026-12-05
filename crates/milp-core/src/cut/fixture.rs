@@ -437,6 +437,8 @@ impl Proposed {
                 weights: work::Weights::default(),
                 cglp: separation::CglpGate::Off,
                 allocation: super::scheduler::RoundAllocation::unlimited(),
+                gomory_isolation: separation::GomoryIsolation::Apart,
+                cglp_allowance: work::Units::new(u64::MAX),
             },
             &mut lp,
             &mut None,

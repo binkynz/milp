@@ -1855,7 +1855,8 @@ impl CliquePass {
         let mut rows_buf: Vec<(u32, Vec<(u32, i64)>, Option<i128>, Option<i128>)> = Vec::new();
         let mut budget_ticks = 0_u64;
         for &(len, slot) in &ordered {
-            if budget_ticks >= 32_768 && rows_buf.len() >= 16 {
+            let row_ticks = u64::try_from(len).unwrap_or(u64::MAX).max(1);
+            if row_ticks > 32_768 || budget_ticks.saturating_add(row_ticks) > 32_768 {
                 break;
             }
             let Some(listed) = problem.rows().get(row::Id::new(slot)) else {
@@ -1864,8 +1865,7 @@ impl CliquePass {
             let terms: Vec<(u32, i64)> =
                 listed.terms().iter().map(|&(c, a)| (c.get(), a)).collect();
             let (lower, upper) = working::Working::sides(listed.range());
-            budget_ticks =
-                budget_ticks.saturating_add(u64::try_from(len).unwrap_or(u64::MAX).max(1));
+            budget_ticks = budget_ticks.saturating_add(row_ticks);
             rows_buf.push((slot, terms, lower, upper));
         }
 
@@ -1903,13 +1903,29 @@ impl CliquePass {
         if cliques.cliques().is_empty() {
             return false;
         }
+        let mut check_ctrl = budget::YieldController::with_spec(
+            budget::PassKind::CliqueExtract,
+            budget_ticks.min(16_384),
+            budget::EffortSpec {
+                min_floor: 2_048,
+                nnz_multiplier: 1,
+                hard_multiplier: 1,
+                min_samples: 64,
+                min_yield_milli: 1,
+            },
+        );
         for &(row_slot, slice) in &row_items {
+            if !check_ctrl.status().allows_more() {
+                break;
+            }
             let Ok(idx) = usize::try_from(row_slot) else {
                 continue;
             };
             if protected.row(idx) != guard::Guard::Open {
                 continue;
             }
+            let row_work = u64::try_from(slice.terms.len()).unwrap_or(u64::MAX).max(1);
+            check_ctrl.record_item(row_work);
             if let Some(target_lits) = pure_at_most_one_literals(slice, col_view) {
                 let Some(&rarest_lit) = target_lits
                     .iter()
@@ -1922,12 +1938,19 @@ impl CliquePass {
                     continue;
                 }
                 for &c_idx in bucket {
+                    if !check_ctrl.status().allows_more() {
+                        break;
+                    }
                     let Some(witness) = cliques.get(c_idx) else {
                         continue;
                     };
+                    check_ctrl
+                        .charge_work(u64::try_from(target_lits.len()).unwrap_or(u64::MAX).max(1));
                     if witness.row.get() != row_slot
                         && witness.literals.len() >= target_lits.len()
-                        && target_lits.iter().all(|lit| witness.literals.contains(lit))
+                        && target_lits
+                            .iter()
+                            .all(|lit| witness.literals.binary_search(lit).is_ok())
                     {
                         return true;
                     }
@@ -3624,21 +3647,46 @@ fn evaluate_with_single_clique(
         false => PinNegPresence::Absent,
     };
 
+    let mut prev_slot: Option<u32> = None;
+    let mut all_sorted = true;
+    for &(slot, a) in terms {
+        if a == 0 {
+            continue;
+        }
+        if let Some(prev) = prev_slot {
+            if slot == prev {
+                return None;
+            }
+            if slot < prev {
+                all_sorted = false;
+            }
+        }
+        prev_slot = Some(slot);
+    }
+    if !all_sorted {
+        let mut seen_cols: Vec<u32> = terms
+            .iter()
+            .filter_map(|&(slot, a)| (a != 0).then_some(slot))
+            .collect();
+        seen_cols.sort_unstable();
+        if seen_cols
+            .windows(2)
+            .any(|pair| matches!(pair, [a, b] if a == b))
+        {
+            return None;
+        }
+    }
+
     let mut base_least = 0_i128;
     let mut base_most = 0_i128;
     let mut open_least = 0_u32;
     let mut open_most = 0_u32;
     let mut clique_terms: Vec<(u32, i64, Literal)> = Vec::new();
-    let mut seen_cols: Vec<u32> = Vec::new();
 
     for &(slot, a) in terms {
         if a == 0 {
             continue;
         }
-        if seen_cols.contains(&slot) {
-            return None;
-        }
-        seen_cols.push(slot);
         if excluded == Some(slot) {
             continue;
         }

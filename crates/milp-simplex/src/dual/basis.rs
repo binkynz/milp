@@ -426,16 +426,17 @@ mod verification {
         ) -> Result<iteration::Work, invariant::Error> {
             let coverage = self.pricing.load(None);
             let refactored = self.refactor(state, scaling, counters, None)?;
-            let has_structurals = state.partition().has_structurals(scaling.structurals());
-            if coverage == pricing::Coverage::None && !has_structurals {
+            let structurals = match state.partition().has_structurals(scaling.structurals()) {
+                true => pricing::StructuralPresence::Present,
+                false => pricing::StructuralPresence::Absent,
+            };
+            if coverage == pricing::Coverage::None
+                && structurals == pricing::StructuralPresence::Absent
+            {
                 self.pricing.mark_exact();
             }
             let reweighed = self.pricing.reweigh(
-                coverage.stale(
-                    scaling.rows(),
-                    self.inverse.factor_nonzeros(),
-                    has_structurals,
-                ),
+                coverage.stale(scaling.rows(), self.inverse.factor_nonzeros(), structurals),
                 self.inverse,
                 self.workspace,
                 self.tolerances.pricing.dse_weight_floor,
@@ -456,17 +457,18 @@ mod verification {
         ) -> Result<iteration::Work, invariant::Error> {
             let coverage = self.pricing.load(carried);
             let refactored = self.refactor(state, scaling, counters, Some(policy::Reason::Load))?;
-            let has_structurals = state.partition().has_structurals(scaling.structurals());
-            if coverage == pricing::Coverage::None && !has_structurals {
+            let structurals = match state.partition().has_structurals(scaling.structurals()) {
+                true => pricing::StructuralPresence::Present,
+                false => pricing::StructuralPresence::Absent,
+            };
+            if coverage == pricing::Coverage::None
+                && structurals == pricing::StructuralPresence::Absent
+            {
                 self.pricing.mark_exact();
             }
 
             let reweighed = self.pricing.reweigh(
-                coverage.stale(
-                    scaling.rows(),
-                    self.inverse.factor_nonzeros(),
-                    has_structurals,
-                ),
+                coverage.stale(scaling.rows(), self.inverse.factor_nonzeros(), structurals),
                 self.inverse,
                 self.workspace,
                 self.tolerances.pricing.dse_weight_floor,

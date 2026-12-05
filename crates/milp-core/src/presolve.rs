@@ -223,20 +223,16 @@ impl Presolve {
                     if !clique_narrowed.is_empty() || !clique_rows.is_empty() {
                         prev_clique_changed = true;
                         prev_implications = Some(implications);
-                        if !clique_rows.is_empty() {
-                            let Some(ctx) = Presolve::build_clique_context(
-                                &mut working,
-                                prev_implications.as_ref(),
-                                &mut before,
-                                pace,
-                            ) else {
-                                return Presolve::stopped(working.entries());
-                            };
-                            cliques = ctx.0;
-                            implications = ctx.1;
-                        } else {
-                            implications = prev_implications.take().unwrap_or_default();
-                        }
+                        let Some(ctx) = Presolve::build_clique_context(
+                            &mut working,
+                            prev_implications.as_ref(),
+                            &mut before,
+                            pace,
+                        ) else {
+                            return Presolve::stopped(working.entries());
+                        };
+                        cliques = ctx.0;
+                        implications = ctx.1;
                     } else {
                         prev_clique_changed = false;
                     }

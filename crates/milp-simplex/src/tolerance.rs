@@ -19,7 +19,7 @@ pub struct Tolerances {
     pub pivoting: Pivoting,
     /// Residual, solve-error, drift, and cleanup acceptance limits.
     pub acceptance: Acceptance,
-    /// Steepest-edge, CHUZR heap, and adaptive Devex pricing thresholds.
+    /// Steepest-edge and adaptive Devex pricing thresholds.
     pub pricing: Pricing,
     /// Cost-perturbation spread, seed, and stall thresholds.
     pub perturbation: Perturbation,

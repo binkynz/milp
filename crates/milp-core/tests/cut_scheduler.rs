@@ -5,8 +5,6 @@
 
 use std::sync::Arc;
 
-use milp_simplex::{column as engine_column, outcome, row as engine_row, solve};
-
 use milp_core::certificate::proof;
 use milp_core::control::{job, net, tally, work};
 use milp_core::cut::gomory::settings as gomory_settings;
@@ -19,12 +17,25 @@ use milp_core::lp::structure::classified;
 use milp_core::lp::{self, boxes, chunk, formulation, pivots, vertex};
 use milp_core::model::{builder, column, level, row, value};
 use milp_core::space::{change, fixing, hold, record, shared, solution, validity};
+use milp_simplex::{column as engine_column, outcome, row as engine_row, solve};
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug)]
 struct TestBoard {
     events: Vec<record::Event>,
     raised: Vec<i128>,
     counters: record::Counters,
+    job: job::Job,
+}
+
+impl TestBoard {
+    fn new(budget_limit: u64) -> TestBoard {
+        TestBoard {
+            events: Vec::new(),
+            raised: Vec::new(),
+            counters: record::Counters::default(),
+            job: job::Job::new(work::Limit::At(work::Units::new(budget_limit)), None),
+        }
+    }
 }
 
 impl record::Recorder for TestBoard {
@@ -76,6 +87,10 @@ impl shared::Shared for TestBoard {
 
     fn level(&self) -> level::View {
         level::View::new(level::Id::new(0), level::Position::Last)
+    }
+
+    fn job(&self) -> Option<&job::Job> {
+        Some(&self.job)
     }
 
     fn fixings(&self) -> fixing::View<'_> {
@@ -248,12 +263,12 @@ fn run_prefix_trace(budget_limit: u64) -> (Vec<TraceStep>, Option<i128>, u64) {
 
     let source = base::ClassBases::new();
     let mut classified = classified::Classified::default();
-    let job = job::Job::new(work::Limit::At(work::Units::new(budget_limit)), None);
+    let mut board = TestBoard::new(budget_limit);
     let mut prep = preparation::Preparation::new(level::Id::new(0), boxes.clone(), point, bound);
 
     let mut round = loop {
-        if job.limit().reached(job.clock()) {
-            return (Vec::new(), None, job.clock().get());
+        if board.job.limit().reached(board.job.clock()) {
+            return (Vec::new(), None, board.job.clock().get());
         }
         let adv = prep.advance(preparation::Advance {
             lp: &lp,
@@ -263,9 +278,9 @@ fn run_prefix_trace(budget_limit: u64) -> (Vec<TraceStep>, Option<i128>, u64) {
             rooted: work::Units::new(0),
             classified: &mut classified,
             pacing: grain,
-            job: Some(&job),
+            job: Some(&board.job),
         });
-        job.count(adv.tally);
+        board.job.count(adv.tally);
         match adv.prepared {
             preparation::Prepared::Going(next) => prep = *next,
             preparation::Prepared::Ready(round) => break *round,
@@ -275,12 +290,11 @@ fn run_prefix_trace(budget_limit: u64) -> (Vec<TraceStep>, Option<i128>, u64) {
     let mut pool = pool::CutPool::new();
     pool.begin(level::Id::new(0), &boxes);
     let mut chunk = chunk::Chunk::new(&lp, weights);
-    let mut board = TestBoard::default();
     let mut trace = Vec::new();
     let mut final_bound = None;
 
     for _ in 0..1_000 {
-        if job.limit().reached(job.clock()) {
+        if board.job.limit().reached(board.job.clock()) {
             break;
         }
         let before_events = board.events.len();
@@ -289,7 +303,7 @@ fn run_prefix_trace(budget_limit: u64) -> (Vec<TraceStep>, Option<i128>, u64) {
                 &mut lp, &mut pool, &objective, &mut chunk, &mut board, context,
             )
             .unwrap();
-        job.count(tally::Tally::opened(taken.work()));
+        board.job.count(tally::Tally::opened(taken.work()));
 
         let mut step_cuts = milp_core::cut::Cuts::default();
         for ev in board.events.get(before_events..).unwrap_or_default() {
@@ -307,7 +321,7 @@ fn run_prefix_trace(budget_limit: u64) -> (Vec<TraceStep>, Option<i128>, u64) {
         }
     }
 
-    (trace, final_bound, job.clock().get())
+    (trace, final_bound, board.job.clock().get())
 }
 
 #[test]
@@ -336,26 +350,26 @@ fn strict_prefix_determinism_w_vs_8w_cut_loop() {
 #[test]
 fn family_scheduler_integration_cooldown_and_density_lifecycle() {
     let active = families::Families::of(families::Mode::On).with(milp_core::cut::Family::Gomory);
-    let mut sched = FamilyScheduler::new(ContextMode::Root, 32_768);
+    let mut sched = FamilyScheduler::new(ContextMode::Root, work::Units::new(32_768));
 
     for r in 0..4 {
         let alloc = sched.allocate(active, CglpMode::Active);
-        assert!(alloc.round_budget_ticks() > 0);
+        assert!(alloc.round_budget().get() > 0);
         if r < 2 {
-            assert!(alloc.family_budget(Slot::Mir) > 0);
-            assert!(alloc.family_budget(Slot::Cglp) > 0);
+            assert!(alloc.family_budget(Slot::Mir).get() > 0);
+            assert!(alloc.family_budget(Slot::Cglp).get() > 0);
         }
-        sched.observe_separation(Slot::Mir, 8_192, 4);
-        sched.observe_separation(Slot::Cglp, 8_192, 0);
-        sched.finish_round(32_768, 2.0, 100.0, GridStep::None);
+        sched.observe_separation(Slot::Mir, work::Units::new(8_192), 4);
+        sched.observe_separation(Slot::Cglp, work::Units::new(8_192), 0);
+        sched.finish_round(work::Units::new(32_768), 2.0, 100.0, GridStep::None);
     }
 
     assert!(matches!(
-        sched.telemetry(Slot::Cglp).state,
+        sched.telemetry(Slot::Cglp).state(),
         FamilyState::Cooldown { .. }
     ));
-    assert_eq!(sched.telemetry(Slot::Mir).state, FamilyState::Active);
+    assert_eq!(sched.telemetry(Slot::Mir).state(), FamilyState::Active);
 
     sched.reset();
-    assert_eq!(sched.telemetry(Slot::Cglp).state, FamilyState::Active);
+    assert_eq!(sched.telemetry(Slot::Cglp).state(), FamilyState::Active);
 }

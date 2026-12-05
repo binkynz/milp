@@ -350,64 +350,63 @@ impl Stage {
                     act_dirty = working.rows_of(&act_narrowed);
                 }
             }
-
-            if mode != StageMode::ContractCheckOnly {
-                let scope = working.column_scope();
-                let (cliques, clique_scan) = clique::CliqueTable::extract_scoped_auxiliary(
-                    scope,
-                    (0_u32..).zip(working.rows()).filter_map(|(slot, listed)| {
-                        (listed.liveness() == liveness::Liveness::Live
-                            && listed.guard() != guard::Guard::Aside)
-                            .then_some((
-                                slot,
-                                clique::RowSlice {
-                                    terms: listed.terms(),
-                                    lower: listed.lower(),
-                                    upper: listed.upper(),
-                                },
-                            ))
-                    }),
-                    working.column_view(),
-                );
-                working.charge(clique_scan);
-                if pace.step(tally::Tally::read(clique_scan), clique_scan.max(1))
-                    != job::Verdict::Go
-                {
-                    return outcome::Outcome::Stopped(outcome::Counts {
-                        entries: working.entries(),
-                        scans,
-                        screened,
-                        hashed,
-                        ..outcome::Counts::default()
-                    });
-                }
-                if !cliques.cliques().is_empty() {
-                    let clique_limit = working.entries().saturating_add(limit);
-                    match clique::CliquePass::remove_subsumed_auxiliary(
-                        &mut working,
-                        &cliques,
-                        clique_limit,
-                        pace,
-                    ) {
-                        Ok(Some(())) => {
-                            let _ = working.take_rewritten();
-                        }
-                        Ok(None) => {
-                            return outcome::Outcome::Stopped(outcome::Counts {
-                                entries: working.entries(),
-                                scans,
-                                screened,
-                                hashed,
-                                ..outcome::Counts::default()
-                            });
-                        }
-                        Err(_) => return Stage::unchanged(&working, (screened, scans, hashed)),
+        }
+        if mode != StageMode::ContractCheckOnly && self.dual_fix == settings::DualFix::On {
+            let scope = working.column_scope();
+            let (cliques, clique_scan) = clique::CliqueTable::extract_scoped_auxiliary(
+                scope,
+                (0_u32..).zip(working.rows()).filter_map(|(slot, listed)| {
+                    (listed.liveness() == liveness::Liveness::Live
+                        && listed.guard() != guard::Guard::Aside)
+                        .then_some((
+                            slot,
+                            clique::RowSlice {
+                                terms: listed.terms(),
+                                lower: listed.lower(),
+                                upper: listed.upper(),
+                            },
+                        ))
+                }),
+                working.column_view(),
+            );
+            working.charge(clique_scan);
+            if pace.step(tally::Tally::read(clique_scan), clique_scan.max(1)) != job::Verdict::Go {
+                return outcome::Outcome::Stopped(outcome::Counts {
+                    entries: working.entries(),
+                    scans,
+                    screened,
+                    hashed,
+                    ..outcome::Counts::default()
+                });
+            }
+            if !cliques.cliques().is_empty() {
+                let clique_limit = working.entries().saturating_add(limit);
+                match clique::CliquePass::remove_subsumed_auxiliary(
+                    &mut working,
+                    &cliques,
+                    clique_limit,
+                    pace,
+                ) {
+                    Ok(Some(())) => {
+                        let _ = working.take_rewritten();
                     }
-                }
-                if mode == StageMode::CliqueCheckOnly && working.records().is_empty() {
-                    return Stage::unchanged(&working, (screened, scans, hashed));
+                    Ok(None) => {
+                        return outcome::Outcome::Stopped(outcome::Counts {
+                            entries: working.entries(),
+                            scans,
+                            screened,
+                            hashed,
+                            ..outcome::Counts::default()
+                        });
+                    }
+                    Err(_) => return Stage::unchanged(&working, (screened, scans, hashed)),
                 }
             }
+            if mode == StageMode::CliqueCheckOnly && working.records().is_empty() {
+                return Stage::unchanged(&working, (screened, scans, hashed));
+            }
+        }
+        if self.dual_fix == settings::DualFix::On || mode == StageMode::ContractCheckOnly {
             match Stage::contract_for_columns(&mut working, limit, pace) {
                 ContractOutcome::Done => {}
                 ContractOutcome::Stopped => {
@@ -684,17 +683,21 @@ impl Stage {
         let contract_limit = working.entries().saturating_add(limit);
         let nonzeros = working.live_nonzeros();
         let aux_nonzeros = (nonzeros / 32).min(16_384);
-        let aux_spec = budget::EffortSpec {
+        let aux_loop_spec = budget::EffortSpec {
             min_floor: 2_048,
             nnz_multiplier: 1,
             hard_multiplier: 1,
             min_samples: 4,
             min_yield_milli: 2,
         };
+        let aux_pass_spec = budget::EffortSpec {
+            min_samples: 128,
+            ..aux_loop_spec
+        };
         let mut ctrl = budget::YieldController::with_spec(
             budget::PassKind::ColumnStage,
             aux_nonzeros,
-            aux_spec,
+            aux_loop_spec,
         );
         let mut dirty_rows: Vec<u32> = (0_u32..).take(working.rows().len()).collect();
         let mut run_parallel_rows = true;
@@ -712,7 +715,7 @@ impl Stage {
                 let (found, scanned, status) = parallel_row::ParallelRow::run_within_spec(
                     &view::Primal::new(working),
                     aux_nonzeros,
-                    aux_spec,
+                    aux_pass_spec,
                     pace,
                 );
                 working.charge(scanned);
@@ -753,7 +756,7 @@ impl Stage {
                 working,
                 &sub_queue,
                 contract_limit,
-                (aux_nonzeros, aux_spec),
+                (aux_nonzeros, aux_pass_spec),
                 pace,
             ) != job::Verdict::Go
             {

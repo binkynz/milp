@@ -215,7 +215,7 @@ pub(crate) mod choosing {
                 .filter(|job| job.limit() != work::Limit::Off && job.scope() == job::Scope::Main);
             let mut stopped = false;
             let scanned = loop {
-                if strong.stale()
+                if strong.hot_hold() == strong::HotHold::Stale
                     || node_cap.is_some_and(|cap| prior_spent.add(strong.work()) >= cap)
                 {
                     break reliability
@@ -229,7 +229,7 @@ pub(crate) mod choosing {
                     Some(&mut strong),
                 ) {
                     Ok(branch::Scanned::Continuing)
-                        if strong.stale()
+                        if strong.hot_hold() == strong::HotHold::Stale
                             || node_cap
                                 .is_some_and(|cap| prior_spent.add(strong.work()) >= cap) =>
                     {

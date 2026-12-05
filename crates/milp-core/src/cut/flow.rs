@@ -420,10 +420,17 @@ impl<'a> Flow<'a> {
         }
     }
 
-    pub(crate) fn separate(&self, bases: &[exact::Derivation]) -> separation::Separated {
+    pub(crate) fn separate_budgeted(
+        &self,
+        bases: &[exact::Derivation],
+        entry_budget: u64,
+    ) -> separation::Separated {
         let mut touched = 0_u64;
         let mut cuts = Vec::new();
         for base in bases {
+            if touched >= entry_budget {
+                break;
+            }
             touched = touched.saturating_add(base.len() as u64);
             if let Some(cut) = self.separate_base(base) {
                 touched = touched.saturating_add((base.len() as u64).saturating_mul(4));
@@ -434,14 +441,18 @@ impl<'a> Flow<'a> {
         separation::Separated::new(cuts, touched)
     }
 
-    pub(crate) fn separate_indexed(
+    pub(crate) fn separate_indexed_budgeted(
         &self,
         bases: &[exact::Derivation],
         indices: &[usize],
+        entry_budget: u64,
     ) -> separation::Separated {
         let mut touched = 0_u64;
         let mut cuts = Vec::new();
         for &idx in indices {
+            if touched >= entry_budget {
+                break;
+            }
             let Some(base) = bases.get(idx) else {
                 continue;
             };

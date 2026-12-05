@@ -486,8 +486,8 @@ pub mod standing {
 
     /// Tracks the cutting-plane loop's current optimum, bound progress, round count, and stall state.
     ///
-    /// Ends the loop once the round cap is reached, consecutive stalled rounds reach the limit, the
-    /// stepped grid-progress cap is exceeded, or the dual bound closes the level against an incumbent.
+    /// Ends the loop once consecutive stalled rounds reach the limit, the stepped grid-progress
+    /// cap is exceeded, or the dual bound closes the level against an incumbent.
     #[derive(Clone, Debug, PartialEq)]
     pub struct Standing {
         first: bound::Safe,
@@ -1036,7 +1036,7 @@ pub(crate) mod batch {
     use crate::cut::gomory::settings as gomory_settings;
     use crate::cut::pool::{purging, row};
     use crate::cut::settings::purge;
-    use crate::cut::{local, pool, round, scheduler, settings, stating};
+    use crate::cut::{local, pool, round, scheduler, separation, settings, stating};
     use crate::lp::{self, boxes, objective};
     use crate::space::{record, shared, validity};
     use crate::{cut, invariant};
@@ -1325,7 +1325,10 @@ pub(crate) mod batch {
                 settings.append,
             )?;
             for ((at, freeable, slot), answer) in frees.into_iter().zip(answers) {
-                if matches!(answer, lp::Appended::Applied(_)) {
+                if matches!(answer, lp::Appended::Applied(_))
+                    && !(self.tableau.isolation == separation::GomoryIsolation::Apart
+                        && matches!(slot, scheduler::Slot::Gomory | scheduler::Slot::Cglp))
+                {
                     self.cursor.scheduler.record_accepted(slot, 1);
                 }
                 match (at, local.as_deref_mut()) {
@@ -2596,11 +2599,33 @@ mod stepping {
                 true => separation::CglpGate::Once,
                 false => separation::CglpGate::Off,
             };
-            let cglp_mode = match cglp {
-                separation::CglpGate::Once => scheduler::CglpMode::Active,
-                separation::CglpGate::Off => scheduler::CglpMode::Off,
+            let apart = context.gomory().limit.apart(context.gomory().progress);
+            let set_aside = context.gomory().aside.sets_aside(apart);
+            let gomory_isolation = match set_aside {
+                true => separation::GomoryIsolation::Apart,
+                false => separation::GomoryIsolation::Charged,
             };
-            let allocation = self.cursor.scheduler.allocate(families, cglp_mode);
+            self.tableau.isolation = gomory_isolation;
+            let alloc_families = match set_aside {
+                true => families.without(cut::Family::Gomory),
+                false => families,
+            };
+            let alloc_cglp = match (cglp, set_aside) {
+                (separation::CglpGate::Once, false) => scheduler::CglpMode::Active,
+                _ => scheduler::CglpMode::Off,
+            };
+            let base_allocation = *self
+                .cursor
+                .allocation
+                .get_or_insert_with(|| self.cursor.scheduler.allocate(alloc_families, alloc_cglp));
+            let allocation = base_allocation.remaining(
+                self.cursor.scheduler.round_cut_ticks(),
+                self.cursor.scheduler.round_slot_ticks(),
+            );
+            let cglp_allowance = self
+                .cursor
+                .scheduler
+                .gomory_allowance(self.spec.lp_rooted, 1, 2);
             let (more, after, cglp_outcome) = self.spec.separation.run_tracked(
                 separation::Run {
                     families,
@@ -2615,6 +2640,8 @@ mod stepping {
                     weights: context.weights(),
                     cglp,
                     allocation,
+                    gomory_isolation,
+                    cglp_allowance,
                 },
                 lp,
                 &mut self.tableau.pass,
@@ -2624,9 +2651,14 @@ mod stepping {
                     let ticks = context
                         .weights()
                         .separation(separated.touched())
-                        .add(separated.charged())
-                        .get();
-                    self.cursor.scheduler.observe_separation(slot, ticks, 0);
+                        .add(separated.charged());
+                    if separated.source() == separation::Source::Tableau {
+                        if !set_aside {
+                            self.tableau.pending_tableau_ticks.push((slot, ticks));
+                        }
+                    } else {
+                        self.cursor.scheduler.observe_separation(slot, ticks, 0);
+                    }
                 }
             }
             if cglp_outcome == separation::CglpOutcome::Ran {
@@ -2640,6 +2672,7 @@ mod stepping {
                 self.cursor.stage = round::Stage::Separating { found, next };
                 return Ok((round::Advanced::Continuing, taken));
             }
+            self.cursor.allocation = None;
 
             let candidates: Vec<cut::Cut> = found
                 .into_iter()
@@ -2726,7 +2759,13 @@ mod stepping {
             for pooled in &pooled {
                 pooled.show(self.output.ledger.appended());
             }
-            self.cursor.stage = match (standard, self.tableau.check.hold(held, standard)) {
+            let hold_trial = self.tableau.check.hold(held, standard);
+            if !hold_trial {
+                for (slot, ticks) in self.tableau.pending_tableau_ticks.drain(..) {
+                    self.cursor.scheduler.observe_separation(slot, ticks, 0);
+                }
+            }
+            self.cursor.stage = match (standard, hold_trial) {
                 (trial::Standard::Appended, _) => {
                     self.count(shared);
                     round::Stage::Resolving { pivots: 0 }
@@ -2741,9 +2780,12 @@ mod stepping {
                     round::Stage::fresh()
                 }
                 (trial::Standard::Empty, false) => {
-                    self.cursor
-                        .scheduler
-                        .finish_round(0, 0.0, 1.0, scheduler::GridStep::None);
+                    self.cursor.scheduler.finish_round(
+                        work::Units::new(0),
+                        0.0,
+                        1.0,
+                        scheduler::GridStep::None,
+                    );
                     let settings = context.settings();
                     return Ok((
                         self.end(lp, pool, objective, shared, batch::Ending::Empty, settings)?,
@@ -2845,7 +2887,7 @@ mod stepping {
                         _ => scheduler::GridStep::None,
                     };
                     self.cursor.scheduler.finish_round(
-                        spent.work().get(),
+                        spent.work(),
                         dual_delta,
                         reference,
                         grid_stepped,
@@ -2976,6 +3018,9 @@ mod stepping {
                         standard,
                         work,
                     } => {
+                        for (slot, ticks) in self.tableau.pending_tableau_ticks.drain(..) {
+                            self.cursor.scheduler.observe_separation(slot, ticks, 0);
+                        }
                         self.tableau.gomory_work = self.tableau.gomory_work.add(work);
                         let mut taken = cuts.iter().peekable();
                         let purge = context.settings().purge;
@@ -3027,6 +3072,7 @@ mod stepping {
                         (round::Advanced::Continuing, work)
                     }
                     trial::Checked::Rejected { standard, work } => {
+                        self.tableau.pending_tableau_ticks.clear();
                         self.tableau.gomory_work = self.tableau.gomory_work.add(work);
                         match standard {
                             trial::Standard::Appended => (round::Advanced::Continuing, work),
@@ -3582,7 +3628,7 @@ impl Round {
     pub fn with_lp_rooted(mut self, lp_rooted: work::Units) -> Round {
         self.spec.lp_rooted = lp_rooted;
         self.cursor.scheduler =
-            scheduler::FamilyScheduler::new(scheduler::ContextMode::Root, lp_rooted.get());
+            scheduler::FamilyScheduler::new(scheduler::ContextMode::Root, lp_rooted);
         self
     }
 
@@ -3653,7 +3699,7 @@ impl Round {
         let ledger = ledger::Ledger::new(lp);
 
         let standing = standing::Standing::new(point, bound);
-        let scheduler = scheduler::FamilyScheduler::new(scheduler::ContextMode::Root, rooted.get());
+        let scheduler = scheduler::FamilyScheduler::new(scheduler::ContextMode::Root, rooted);
 
         Round {
             spec: RoundSpec {
@@ -3673,12 +3719,15 @@ impl Round {
                 gomory_work: work::Units::new(0),
                 gomory_grid: GridProgress::Unstepped,
                 resolve_source: ResolveSource::Standard,
+                isolation: separation::GomoryIsolation::Apart,
+                pending_tableau_ticks: Vec::new(),
                 pass: None,
                 check: trial::Check::default(),
             },
             cursor: RoundCursor {
                 standing,
                 scheduler,
+                allocation: None,
                 stage: Stage::fresh(),
                 reading,
                 spent: work::Units::new(0),
@@ -3716,7 +3765,7 @@ impl Round {
         );
         round.cursor.standing = round.cursor.standing.clone().stalling(stalls);
         round.cursor.scheduler =
-            scheduler::FamilyScheduler::new(scheduler::ContextMode::TreeNode, 0);
+            scheduler::FamilyScheduler::new(scheduler::ContextMode::TreeNode, work::Units::new(0));
         round.spec.place = batch::Place::Node;
         round.tableau.tableau = tableau;
         round
@@ -3959,6 +4008,8 @@ struct TableauState {
     gomory_work: work::Units,
     gomory_grid: GridProgress,
     resolve_source: ResolveSource,
+    isolation: separation::GomoryIsolation,
+    pending_tableau_ticks: Vec<(scheduler::Slot, work::Units)>,
     pass: Option<gomory::pass::Pass>,
     check: trial::Check,
 }
@@ -3967,6 +4018,7 @@ struct TableauState {
 struct RoundCursor {
     standing: standing::Standing,
     scheduler: scheduler::FamilyScheduler,
+    allocation: Option<scheduler::RoundAllocation>,
     stage: Stage,
     reading: gate::Reading,
     spent: work::Units,

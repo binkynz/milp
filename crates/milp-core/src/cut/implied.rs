@@ -42,7 +42,7 @@ impl<'a> Implied<'a> {
         }
     }
 
-    pub(crate) fn separate(&self) -> separation::Separated {
+    pub(crate) fn separate_budgeted(&self, entry_budget: u64) -> separation::Separated {
         let mut touched = self.bounds.tightenings().len() as u64;
         let mut candidates = 0_usize;
         let mut found: Vec<cut::Cut> = self
@@ -52,6 +52,9 @@ impl<'a> Implied<'a> {
             .filter_map(|change| self.unit(*change))
             .collect();
         for (column, side, records) in self.bounds.sides() {
+            if touched >= entry_budget {
+                break;
+            }
             touched = touched.saturating_add(records.len() as u64);
             let (Some(held), Some(here)) =
                 (self.root.column_sides(column), self.node.column(column))
@@ -227,6 +230,8 @@ mod tests {
                 weights: work::Weights::default(),
                 cglp: separation::CglpGate::Off,
                 allocation: crate::cut::scheduler::RoundAllocation::unlimited(),
+                gomory_isolation: separation::GomoryIsolation::Apart,
+                cglp_allowance: work::Units::new(u64::MAX),
             },
             &mut lp,
             &mut None,

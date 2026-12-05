@@ -33,6 +33,12 @@ pub(crate) mod coefficient {
     // clique-partitioned bounds, and probing implications.
     pub(crate) struct Coefficient;
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum SlackSign {
+        ZeroOrNegative,
+        Positive,
+    }
+
     struct CoeffRowCandidate {
         slot: u32,
         sense: record::Side,
@@ -43,7 +49,7 @@ pub(crate) mod coefficient {
         upper: Option<i128>,
         candidates: Vec<(u128, u32, usize)>,
         max_global_delta: u128,
-        positive_slack: u8,
+        positive_slack: SlackSign,
         max_abs_a: u128,
         row_len: usize,
     }
@@ -125,7 +131,6 @@ pub(crate) mod coefficient {
                 if relevant_open != 0 {
                     continue;
                 }
-                scan_ctrl.record_yield(budget::ReductionYield::Coefficient, 1);
                 let Some(fixed_sum) =
                     strengthen::RowMath::fixed_sum(listed.terms(), view.boxes(), view.opens())
                 else {
@@ -162,6 +167,7 @@ pub(crate) mod coefficient {
                 {
                     continue;
                 }
+                scan_ctrl.record_yield(budget::ReductionYield::Coefficient, 1);
                 candidates.sort_unstable_by_key(|&(abs_a, col_slot, _)| (Reverse(abs_a), col_slot));
 
                 let mut max_global_delta = 0_u128;
@@ -187,10 +193,16 @@ pub(crate) mod coefficient {
                 }
                 let positive_slack = match sense {
                     record::Side::Upper => {
-                        u8::from(listed.upper().is_some_and(|u| row_span.most() > u))
+                        match listed.upper().is_some_and(|u| row_span.most() > u) {
+                            true => SlackSign::Positive,
+                            false => SlackSign::ZeroOrNegative,
+                        }
                     }
                     record::Side::Lower => {
-                        u8::from(listed.lower().is_some_and(|l| row_span.least() < l))
+                        match listed.lower().is_some_and(|l| row_span.least() < l) {
+                            true => SlackSign::Positive,
+                            false => SlackSign::ZeroOrNegative,
+                        }
                     }
                 };
                 row_queue.push(CoeffRowCandidate {
@@ -2857,6 +2869,8 @@ pub(crate) mod substitute {
     //! - Erling D. Andersen, Knud D. Andersen (1995). Presolving in linear programming. Mathematical Programming 71(2):221-245.
     //! - T. Achterberg, R. E. Bixby, Z. Gu, E. Rothberg, D. Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
 
+    use std::cmp::Ordering;
+
     use crate::control::{job, tally};
     use crate::model::{column, row};
     use crate::presolve::protected::guard;
@@ -3039,7 +3053,7 @@ pub(crate) mod substitute {
                     (read, folded)
                 };
                 working.charge(read);
-                ctrl.record_item(read.max(1));
+                ctrl.charge_work(read.max(1));
                 let status = pace.step(tally::Tally::read(read), read.max(1));
                 if status != job::Verdict::Go {
                     return status;
@@ -3050,6 +3064,7 @@ pub(crate) mod substitute {
                 if live.len() < 2 || (policy == DegreePolicy::UnitEq2Only && live.len() != 2) {
                     continue;
                 }
+                ctrl.record_item(0);
                 let long_row = live.len() > substitute::MAX_LIVE_LEN;
                 let live_all_int = live.iter().all(|&(slot, _)| {
                     usize::try_from(slot)
@@ -3575,25 +3590,50 @@ pub(crate) mod substitute {
                         let row_write = rewritten.as_ref().map_or(0, |rw| {
                             let mut w = read
                                 .saturating_add(u64::try_from(rw.terms.len()).unwrap_or(u64::MAX));
-                            for &(t_col, _) in other.terms() {
-                                if !rw.terms.iter().any(|&(c, _)| c == t_col)
-                                    && let Ok(t_idx) = usize::try_from(t_col)
-                                    && let Some(t_inc) = working.by_column().get(t_idx)
-                                {
-                                    w = w.saturating_add(
-                                        u64::try_from(t_inc.len()).unwrap_or(u64::MAX),
-                                    );
+                            let mut other_cols: Vec<u32> =
+                                other.terms().iter().map(|&(c, _)| c).collect();
+                            let mut rw_cols: Vec<u32> = rw.terms.iter().map(|&(c, _)| c).collect();
+                            if !other_cols.is_sorted() {
+                                other_cols.sort_unstable();
+                            }
+                            if !rw_cols.is_sorted() {
+                                rw_cols.sort_unstable();
+                            }
+                            let inc_weight = |t_col: u32| -> u64 {
+                                usize::try_from(t_col)
+                                    .ok()
+                                    .and_then(|t_idx| working.by_column().get(t_idx))
+                                    .map_or(0, |t_inc| {
+                                        u64::try_from(t_inc.len()).unwrap_or(u64::MAX)
+                                    })
+                            };
+                            let (mut i, mut j) = (0_usize, 0_usize);
+                            while i < other_cols.len() && j < rw_cols.len() {
+                                match (other_cols.get(i), rw_cols.get(j)) {
+                                    (Some(&oc), Some(&rc)) => match oc.cmp(&rc) {
+                                        Ordering::Less => {
+                                            w = w.saturating_add(inc_weight(oc));
+                                            i = i.saturating_add(1);
+                                        }
+                                        Ordering::Greater => {
+                                            w = w.saturating_add(inc_weight(rc));
+                                            j = j.saturating_add(1);
+                                        }
+                                        Ordering::Equal => {
+                                            i = i.saturating_add(1);
+                                            j = j.saturating_add(1);
+                                        }
+                                    },
+                                    _ => break,
                                 }
                             }
-                            for &(t_col, _) in &rw.terms {
-                                if !other.terms().iter().any(|&(c, _)| c == t_col)
-                                    && let Ok(t_idx) = usize::try_from(t_col)
-                                    && let Some(t_inc) = working.by_column().get(t_idx)
-                                {
-                                    w = w.saturating_add(
-                                        u64::try_from(t_inc.len()).unwrap_or(u64::MAX),
-                                    );
-                                }
+                            while let Some(&oc) = other_cols.get(i) {
+                                w = w.saturating_add(inc_weight(oc));
+                                i = i.saturating_add(1);
+                            }
+                            while let Some(&rc) = rw_cols.get(j) {
+                                w = w.saturating_add(inc_weight(rc));
+                                j = j.saturating_add(1);
                             }
                             w
                         });
@@ -3601,8 +3641,11 @@ pub(crate) mod substitute {
                     }) else {
                         continue;
                     };
+                    let rw_work = rewritten
+                        .as_ref()
+                        .map_or(0, |rw| u64::try_from(rw.terms.len()).unwrap_or(u64::MAX));
                     working.charge(read);
-                    ctrl.charge_work(read);
+                    ctrl.charge_work(read.saturating_add(rw_work));
                     let status = pace.step(tally::Tally::read(read), read.max(1));
                     if status != job::Verdict::Go {
                         return Err(status);

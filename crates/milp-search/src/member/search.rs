@@ -17,7 +17,7 @@ use milp_core::space::method as core_method;
 use milp_core::space::{point, record, start};
 
 use crate::heur::{allowance, ledger as heur_ledger};
-use crate::member::neighbourhood::run;
+use crate::member::neighbourhood::{child, run};
 use crate::member::{self, beside};
 use crate::node::pending;
 use crate::portfolio::method;
@@ -290,7 +290,13 @@ impl<'p, A: lowered::Lowered> Tree<'p, A> {
         let capped = cap.min(max_rens);
         self.cursor.rens = RensState::Done;
         Ok(self
-            .advance_rens_within(state, level, reference, capped)?
+            .advance_rens_within(
+                state,
+                level,
+                reference,
+                capped,
+                child::ChildStop::FirstIncumbent,
+            )?
             .unwrap_or_else(|| work::Units::new(0)))
     }
 
@@ -312,7 +318,7 @@ impl<'p, A: lowered::Lowered> Tree<'p, A> {
             .unwrap_or_else(|| self.run.settings().cap(self.cursor.core, self.run.grain()))
             .min(self.config.allowance.most)
             .min(max_rens);
-        self.advance_rens_within(state, level, &reference, cap)
+        self.advance_rens_within(state, level, &reference, cap, child::ChildStop::Best)
     }
 
     fn advance_rens_within<K>(
@@ -321,6 +327,7 @@ impl<'p, A: lowered::Lowered> Tree<'p, A> {
         level: level::Id,
         reference: &point::Relaxed,
         cap: work::Units,
+        stop: child::ChildStop,
     ) -> Result<Option<work::Units>, invariant::Error>
     where
         K: state::Domain<Method = method::Kind, Witness = A::Witness>,
@@ -344,6 +351,7 @@ impl<'p, A: lowered::Lowered> Tree<'p, A> {
                 acceptor: &formed_tree.acceptor,
                 reference,
                 cap,
+                stop,
                 mode: run::RunMode::Active,
             },
         )?;

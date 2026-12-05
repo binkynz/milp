@@ -283,13 +283,14 @@ where
         if opening.level() != shared.level().id() || !opening.root_cuts_settled() {
             return None;
         }
-        let (lp, _, _, _) = ready.parts();
+        let (lp, _, _, domain) = ready.parts();
         let (vertex, relaxed) = opening.sprint_seed(lp)?;
+        let outward = space::Space::point_outward(domain, relaxed);
         let mut controller =
             effort::EffortController::from_mode(self.spec.constants.settings().effort);
         controller.record_root_lp(opening.root_lp_ticks());
 
-        Some((controller.root_sprint_budget(), vertex, relaxed))
+        Some((controller.root_sprint_budget(), vertex, outward))
     }
 
     /// Executes one primal-sprint step (`FirstPoint`, `FastDive`, or `ShortJump`) bounded by
@@ -495,13 +496,19 @@ pub(crate) enum SprintStage {
     ShortJump,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CycleWrap {
+    Same,
+    Wrapped,
+}
+
 impl SprintStage {
-    fn next(self) -> (SprintStage, bool) {
+    fn next(self) -> (SprintStage, CycleWrap) {
         match self {
-            SprintStage::FirstPoint => (SprintStage::FastDive, false),
-            SprintStage::FastDive => (SprintStage::RootRens, false),
-            SprintStage::RootRens => (SprintStage::ShortJump, false),
-            SprintStage::ShortJump => (SprintStage::FirstPoint, true),
+            SprintStage::FirstPoint => (SprintStage::FastDive, CycleWrap::Same),
+            SprintStage::FastDive => (SprintStage::RootRens, CycleWrap::Same),
+            SprintStage::RootRens => (SprintStage::ShortJump, CycleWrap::Same),
+            SprintStage::ShortJump => (SprintStage::FirstPoint, CycleWrap::Wrapped),
         }
     }
 }
@@ -586,11 +593,14 @@ where
         else {
             return Ok(None);
         };
-        let halted = shared.job().is_some_and(|j| {
-            j.at(milp_core::control::Point::Heuristic) != milp_core::control::job::Verdict::Go
-        });
-        if shared.incumbent().is_some() || !shared.open() || cursor.spent >= cursor.budget || halted
+        if let Some(milp_core::control::job::Verdict::Stop(cause)) = shared
+            .job()
+            .map(|j| j.at(milp_core::control::Point::Heuristic))
         {
+            self.carry.sprint = RootSprint::Done { level: level_id };
+            return Ok(Some(Acted::Stopped(cause)));
+        }
+        if shared.incumbent().is_some() || !shared.open() || cursor.spent >= cursor.budget {
             self.carry.sprint = RootSprint::Done { level: level_id };
             return Ok(None);
         }
@@ -639,7 +649,7 @@ where
             stage_spent = stage_spent.add(step_spent);
             let (next_stage, wrapped) = cursor.stage.next();
             cursor.stage = next_stage;
-            if wrapped {
+            if wrapped == CycleWrap::Wrapped {
                 cursor.cycle = cursor.cycle.saturating_add(1);
             }
             if stage_spent.get() > 0 || shared.incumbent().is_some() {

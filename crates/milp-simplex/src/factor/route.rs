@@ -78,19 +78,67 @@ impl FillDensity {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Channel {
+    arm: crossover::Crossover<RouteArm>,
+    fill: FillDensity,
+}
+
+impl Channel {
+    fn new(spec: crossover::Spec, arm: RouteArm, fill: FillDensity) -> Channel {
+        Channel {
+            arm: crossover::Crossover::new(spec, arm),
+            fill,
+        }
+    }
+
+    fn route(self, hypersparsity: settings::Hypersparsity) -> Route {
+        if hypersparsity == settings::Hypersparsity::Off {
+            return Route::Sweep(self.fill.mode());
+        }
+        match self.arm.active() {
+            RouteArm::Reach => Route::Reach,
+            RouteArm::Walk => Route::Walk,
+            RouteArm::Sweep => Route::Sweep(self.fill.mode()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Channels {
+    ftran: Channel,
+    btran: Channel,
+    recompute_ftran: Channel,
+    recompute_btran: Channel,
+}
+
+impl Channels {
+    fn of(&self, purpose: Purpose) -> &Channel {
+        match purpose {
+            Purpose::Entering | Purpose::Edge | Purpose::Moved => &self.ftran,
+            Purpose::Unit | Purpose::Tableau | Purpose::Sample => &self.btran,
+            Purpose::Primal => &self.recompute_ftran,
+            Purpose::Dual => &self.recompute_btran,
+        }
+    }
+
+    fn steering_mut(&mut self, purpose: Purpose) -> Option<&mut Channel> {
+        match purpose {
+            Purpose::Entering | Purpose::Edge | Purpose::Moved => Some(&mut self.ftran),
+            Purpose::Unit => Some(&mut self.btran),
+            Purpose::Primal => Some(&mut self.recompute_ftran),
+            Purpose::Dual => Some(&mut self.recompute_btran),
+            Purpose::Tableau | Purpose::Sample => None,
+        }
+    }
+}
+
 /// FTRAN and BTRAN empirical route controllers separated by solve kind (pivot vs. from-scratch).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Density {
     rows: u32,
     hypersparsity: settings::Hypersparsity,
-    ftran: crossover::Crossover<RouteArm>,
-    btran: crossover::Crossover<RouteArm>,
-    recompute_ftran: crossover::Crossover<RouteArm>,
-    recompute_btran: crossover::Crossover<RouteArm>,
-    ftran_fill: FillDensity,
-    btran_fill: FillDensity,
-    recompute_ftran_fill: FillDensity,
-    recompute_btran_fill: FillDensity,
+    channels: Channels,
     seeded: Seeded,
     #[cfg(test)]
     forced: Option<ForcedRoute>,
@@ -116,14 +164,20 @@ impl Density {
         Density {
             rows,
             hypersparsity,
-            ftran: crossover::Crossover::new(PIVOT_ROUTE_SPEC, RouteArm::Walk),
-            btran: crossover::Crossover::new(PIVOT_ROUTE_SPEC, RouteArm::Walk),
-            recompute_ftran: crossover::Crossover::new(RECOMPUTE_ROUTE_SPEC, RouteArm::Sweep),
-            recompute_btran: crossover::Crossover::new(RECOMPUTE_ROUTE_SPEC, RouteArm::Sweep),
-            ftran_fill: FillDensity::Sparse,
-            btran_fill: FillDensity::Sparse,
-            recompute_ftran_fill: FillDensity::Dense,
-            recompute_btran_fill: FillDensity::Dense,
+            channels: Channels {
+                ftran: Channel::new(PIVOT_ROUTE_SPEC, RouteArm::Walk, FillDensity::Sparse),
+                btran: Channel::new(PIVOT_ROUTE_SPEC, RouteArm::Walk, FillDensity::Sparse),
+                recompute_ftran: Channel::new(
+                    RECOMPUTE_ROUTE_SPEC,
+                    RouteArm::Sweep,
+                    FillDensity::Dense,
+                ),
+                recompute_btran: Channel::new(
+                    RECOMPUTE_ROUTE_SPEC,
+                    RouteArm::Sweep,
+                    FillDensity::Dense,
+                ),
+            },
             seeded: Seeded::Initial,
             #[cfg(test)]
             forced: None,
@@ -135,14 +189,7 @@ impl Density {
     }
 
     pub(crate) fn carry(&mut self, old: &Density) {
-        self.ftran = old.ftran;
-        self.btran = old.btran;
-        self.recompute_ftran = old.recompute_ftran;
-        self.recompute_btran = old.recompute_btran;
-        self.ftran_fill = old.ftran_fill;
-        self.btran_fill = old.btran_fill;
-        self.recompute_ftran_fill = old.recompute_ftran_fill;
-        self.recompute_btran_fill = old.recompute_btran_fill;
+        self.channels = old.channels;
         self.seeded = old.seeded;
     }
 
@@ -156,18 +203,18 @@ impl Density {
         let rows_u128 = u128::from(rows);
         let rows_sq = rows_u128.saturating_mul(rows_u128);
         if nnz.saturating_mul(4) >= rows_sq {
-            self.ftran.reseed(RouteArm::Sweep);
-            self.btran.reseed(RouteArm::Sweep);
-            self.recompute_ftran.reseed(RouteArm::Sweep);
-            self.recompute_btran.reseed(RouteArm::Sweep);
+            self.channels.ftran.arm.reseed(RouteArm::Sweep);
+            self.channels.btran.arm.reseed(RouteArm::Sweep);
+            self.channels.recompute_ftran.arm.reseed(RouteArm::Sweep);
+            self.channels.recompute_btran.arm.reseed(RouteArm::Sweep);
         } else {
-            self.ftran.reseed(RouteArm::Walk);
-            self.btran.reseed(RouteArm::Walk);
+            self.channels.ftran.arm.reseed(RouteArm::Walk);
+            self.channels.btran.arm.reseed(RouteArm::Walk);
             if nnz < rows_u128.saturating_mul(8) {
-                self.recompute_ftran.reseed(RouteArm::Walk);
-                self.recompute_btran.reseed(RouteArm::Walk);
-                self.recompute_ftran_fill = FillDensity::Sparse;
-                self.recompute_btran_fill = FillDensity::Sparse;
+                self.channels.recompute_ftran.arm.reseed(RouteArm::Walk);
+                self.channels.recompute_btran.arm.reseed(RouteArm::Walk);
+                self.channels.recompute_ftran.fill = FillDensity::Sparse;
+                self.channels.recompute_btran.fill = FillDensity::Sparse;
             }
         }
     }
@@ -185,24 +232,7 @@ impl Density {
             };
         }
 
-        let (arm, fill) = match purpose {
-            Purpose::Entering | Purpose::Edge | Purpose::Moved => {
-                (self.ftran.active(), self.ftran_fill)
-            }
-            Purpose::Unit | Purpose::Tableau | Purpose::Sample => {
-                (self.btran.active(), self.btran_fill)
-            }
-            Purpose::Primal => (self.recompute_ftran.active(), self.recompute_ftran_fill),
-            Purpose::Dual => (self.recompute_btran.active(), self.recompute_btran_fill),
-        };
-        if self.hypersparsity == settings::Hypersparsity::Off {
-            return Route::Sweep(fill.mode());
-        }
-        match arm {
-            RouteArm::Reach => Route::Reach,
-            RouteArm::Walk => Route::Walk,
-            RouteArm::Sweep => Route::Sweep(scattered::Mode::Dense),
-        }
+        self.channels.of(purpose).route(self.hypersparsity)
     }
 
     pub(crate) fn solved(
@@ -210,9 +240,9 @@ impl Density {
         purpose: Purpose,
         count: usize,
         touched: u64,
-        exact_input: bool,
+        input_index: scattered::Index,
     ) {
-        self.solved_on(purpose, count, touched, self.rows, exact_input);
+        self.solved_on(purpose, count, touched, self.rows, input_index);
     }
 
     pub(crate) fn solved_on(
@@ -221,27 +251,21 @@ impl Density {
         count: usize,
         touched: u64,
         rows: u32,
-        exact_input: bool,
+        input_index: scattered::Index,
     ) {
         if !purpose.steers() {
             return;
         }
         let fill = FillDensity::from_count(count, rows);
-        let (ctrl, fill_slot) = match purpose {
-            Purpose::Entering | Purpose::Edge | Purpose::Moved => {
-                (&mut self.ftran, &mut self.ftran_fill)
-            }
-            Purpose::Unit => (&mut self.btran, &mut self.btran_fill),
-            Purpose::Primal => (&mut self.recompute_ftran, &mut self.recompute_ftran_fill),
-            Purpose::Dual => (&mut self.recompute_btran, &mut self.recompute_btran_fill),
-            Purpose::Tableau | Purpose::Sample => return,
+        let Some(channel) = self.channels.steering_mut(purpose) else {
+            return;
         };
-        *fill_slot = fill;
+        channel.fill = fill;
         if self.hypersparsity == settings::Hypersparsity::Off {
             return;
         }
-        let executed = match ctrl.active() {
-            RouteArm::Walk if !exact_input => RouteArm::Sweep,
+        let executed = match channel.arm.active() {
+            RouteArm::Walk if input_index == scattered::Index::Lost => RouteArm::Sweep,
             active => active,
         };
         // Link-chasing (`Walk`) and reach DFS (`Reach`) carry ~2x and ~3x per-entry
@@ -255,15 +279,15 @@ impl Density {
             work: scaled_work,
             steps: 1,
         };
-        let next = ctrl.observe_arm(executed, obs);
+        let next = channel.arm.observe_arm(executed, obs);
         let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
         let rows_u64 = u64::from(rows.max(1));
         match next {
             RouteArm::Reach if count_u64.saturating_mul(64) >= rows_u64 => {
-                ctrl.defer_probe();
+                channel.arm.defer_probe();
             }
             RouteArm::Sweep if count_u64.saturating_mul(8) < rows_u64 => {
-                ctrl.defer_probe();
+                channel.arm.defer_probe();
             }
             _ => {}
         }
@@ -378,7 +402,7 @@ mod tests {
                 Route::Walk => 40,
                 Route::Reach => 10,
             };
-            density.solved(Purpose::Unit, 10, btran_work, true);
+            density.solved(Purpose::Unit, 10, btran_work, scattered::Index::Exact);
         }
         assert_eq!(density.route(Purpose::Unit), Route::Reach);
         assert_eq!(density.route(Purpose::Entering), Route::Walk);
@@ -390,7 +414,12 @@ mod tests {
                 Route::Sweep(_) => 8_000,
                 Route::Walk | Route::Reach => 12_000,
             };
-            density.solved(Purpose::Entering, 6_000, ftran_work, true);
+            density.solved(
+                Purpose::Entering,
+                6_000,
+                ftran_work,
+                scattered::Index::Exact,
+            );
         }
         assert_eq!(
             density.route(Purpose::Entering),
@@ -401,7 +430,7 @@ mod tests {
         // `count * 64 >= rows` defers switching away from `Walk` to `Reach`.
         let mut deferred = Density::new(rows, settings::Hypersparsity::On);
         for _ in 0..160 {
-            deferred.solved(Purpose::Unit, 500, 500, true);
+            deferred.solved(Purpose::Unit, 500, 500, scattered::Index::Exact);
         }
         assert_ne!(deferred.route(Purpose::Unit), Route::Reach);
 

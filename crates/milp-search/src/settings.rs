@@ -257,7 +257,8 @@ impl Default for Settings {
     /// work cap (`Multiple { multiple: 2, floor: 65_536 }`), and root-loop reduced-cost fixing
     /// (`pool.root_fixing = RootFixing::On`), dual-proof and trail conflict-clause learning,
     /// clique and implication propagation, cross-level held-row propagation, post-reduced-cost-fixing
-    /// node propagation (`search.propagation.rc_propagate = Switch::On`), strong-branching thrift,
+    /// node propagation (`search.propagation.rc_propagate = Switch::On`), adaptive strong-branching
+    /// and heuristic effort control (`effort = EffortMode::Adaptive`, `level.root_sprint = Switch::On`),
     /// equilibrated LP matrix scaling, step-based perturbation stall raises (`Raise::Steps`),
     /// account-switched dual Devex pricing (`Devex::Account` at default `dual_rows = 16_384`,
     /// `devex_rows = None`), early diversified child rounding dives (`early = 8`, `until = 64`,

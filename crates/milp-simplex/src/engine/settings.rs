@@ -154,8 +154,8 @@ pub enum Devex {
     Off,
     /// Use Devex reference weights throughout (skipping the steepest-edge update FTRAN).
     Always,
-    /// Adaptively switch between steepest edge and Devex based on pivot-work accounting and
-    /// dense-solve gating, recalling steepest edge if Devex stalls or strict recovery runs.
+    /// Adaptively switch between steepest edge and Devex based on pivot-work accounting,
+    /// recalling steepest edge if Devex stalls or strict recovery runs.
     #[default]
     Account,
     /// Like [`Devex::Account`], also switching to Devex while pivot rows remain dense.

@@ -42,6 +42,7 @@ pub(crate) struct Observed {
     touched: counter::Touched,
     tally: Tally,
     policy: policy::Policy,
+    last_touched: u64,
 }
 
 // The factor's own diagnostic work since it was last taken: what factorising built, the entries
@@ -150,7 +151,7 @@ impl Factor {
             .scratch
             .rows()
             .load_for_mode(rhs, route.mode())?;
-        let exact_input = self.workspace.scratch.rows().tracking() == scattered::Index::Exact;
+        let input_index = self.workspace.scratch.rows().tracking();
         let mut touched = self.factors.lower.ftran(
             self.workspace.scratch.rows(),
             route,
@@ -184,9 +185,11 @@ impl Factor {
         self.workspace.scratch.rows().clear();
         self.schedule
             .density
-            .solved(purpose, result.count(), touched, exact_input);
-        self.solved(purpose, result.count());
-        self.stats.last_touched = touched;
+            .solved(purpose, result.count(), touched, input_index);
+        self.solved(purpose);
+        if purpose.steers() {
+            self.stats.last_touched = touched;
+        }
         self.stats.touched.ftran = self.stats.touched.ftran.saturating_add(touched);
         self.stats.touched.by_purpose.charge(purpose, touched);
         Ok(())
@@ -206,8 +209,8 @@ impl Factor {
             .scratch
             .positions()
             .load_for_mode(rhs, route.mode())?;
-        let exact_input = self.workspace.scratch.positions().tracking() == scattered::Index::Exact;
-        let walked = route == route::Route::Walk && exact_input;
+        let input_index = self.workspace.scratch.positions().tracking();
+        let walked = route == route::Route::Walk && input_index == scattered::Index::Exact;
         result.clear();
         let mut touched = self.factors.upper.btran(
             self.workspace.scratch.positions(),
@@ -238,9 +241,11 @@ impl Factor {
 
         self.schedule
             .density
-            .solved_on(purpose, result.count(), touched, rows, exact_input);
-        self.solved(purpose, result.count());
-        self.stats.last_touched = touched;
+            .solved_on(purpose, result.count(), touched, rows, input_index);
+        self.solved(purpose);
+        if purpose.steers() {
+            self.stats.last_touched = touched;
+        }
         if purpose == route::Purpose::Sample {
             self.stats.tally.sampled(touched);
         } else {
@@ -330,6 +335,7 @@ impl Factor {
             touched: self.stats.touched,
             tally: self.stats.tally,
             policy: self.schedule.policy,
+            last_touched: self.stats.last_touched,
         }
     }
 
@@ -339,6 +345,7 @@ impl Factor {
         self.stats.touched = observed.touched;
         self.stats.tally = observed.tally;
         self.schedule.policy = observed.policy;
+        self.stats.last_touched = observed.last_touched;
     }
 
     pub(crate) fn update(
@@ -456,7 +463,7 @@ impl Factor {
     }
 
     // The size `restart` measures the factor by, now: U with its diagonal and the row etas.
-    fn solved(&mut self, purpose: route::Purpose, _count: usize) {
+    fn solved(&mut self, purpose: route::Purpose) {
         if purpose.steers() {
             let nonzeros = (self.workspace.elimination.rows() as usize)
                 .saturating_add(self.factors.upper.nonzeros())

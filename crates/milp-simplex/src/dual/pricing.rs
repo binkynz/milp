@@ -61,7 +61,7 @@ pub(crate) mod account {
     }
 
     /// Adaptive DSE/Devex account transitioning only at refactorisation boundaries.
-    #[derive(Clone, Copy, Debug, PartialEq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct Account {
         devex: settings::Devex,
         standing: Standing,
@@ -103,35 +103,37 @@ pub(crate) mod account {
             &mut self,
             touched: u64,
             rho_nnz: u64,
-            drifted: bool,
-            repick: bool,
+            drift: pricing::weight::WeightDrift,
+            refresh: pricing::weight::Refresh,
         ) {
-            self.pivot.btran_rho = self.pivot.btran_rho.saturating_add(touched);
-            self.pivot.rest_nnz = self.pivot.rest_nnz.saturating_add(rho_nnz);
-            self.drift.btran_rho_work = self.drift.btran_rho_work.saturating_add(touched);
-            self.drift.btran_rho_count = self.drift.btran_rho_count.saturating_add(1);
-            if repick {
+            self.pivot.solves.btran_rho = self.pivot.solves.btran_rho.saturating_add(touched);
+            self.pivot.counts.rest = self.pivot.counts.rest.saturating_add(rho_nnz);
+            self.drift.solves.btran_rho_work =
+                self.drift.solves.btran_rho_work.saturating_add(touched);
+            self.drift.solves.btran_rho_count = self.drift.solves.btran_rho_count.saturating_add(1);
+            if refresh == pricing::weight::Refresh::Repick {
                 let extra = touched
-                    .saturating_add(self.pivot.chuzr_scan)
+                    .saturating_add(self.pivot.scans.chuzr)
                     .saturating_add(self.drift.mean_ftran());
                 self.drift.wasted_work = self.drift.wasted_work.saturating_add(extra);
-            } else if drifted {
+            } else if drift == pricing::weight::WeightDrift::Drifted {
                 self.drift.wasted_work = self.drift.wasted_work.saturating_add(touched);
             }
         }
 
         pub(crate) fn record_chuzr(&mut self, chuzr_work: u64) {
-            self.pivot.chuzr_scan = self.pivot.chuzr_scan.saturating_add(chuzr_work);
+            self.pivot.scans.chuzr = self.pivot.scans.chuzr.saturating_add(chuzr_work);
         }
 
         pub(crate) fn record_price(&mut self, price_work: u64, row_nnz: u64, reset_work: u64) {
-            self.pivot.price_scan = self.pivot.price_scan.saturating_add(price_work);
-            self.pivot.rest_nnz = self.pivot.rest_nnz.saturating_add(row_nnz);
-            self.pivot.reset_work = self.pivot.reset_work.saturating_add(reset_work);
+            self.pivot.scans.price = self.pivot.scans.price.saturating_add(price_work);
+            self.pivot.counts.row = self.pivot.counts.row.saturating_add(row_nnz);
+            self.pivot.counts.rest = self.pivot.counts.rest.saturating_add(row_nnz);
+            self.pivot.scans.reset = self.pivot.scans.reset.saturating_add(reset_work);
         }
 
         pub(crate) fn record_entering(&mut self, ftran_work: u64) {
-            self.pivot.ftran_work = self.pivot.ftran_work.saturating_add(ftran_work);
+            self.pivot.solves.ftran = self.pivot.solves.ftran.saturating_add(ftran_work);
         }
 
         pub(crate) fn record_update_columns(
@@ -141,38 +143,41 @@ pub(crate) mod account {
             flips_work: u64,
             flips_nnz: u64,
         ) {
-            self.pivot.tau_work = self.pivot.tau_work.saturating_add(tau_work);
-            self.pivot.tau_nnz = self.pivot.tau_nnz.saturating_add(tau_nnz);
-            self.pivot.ftran_work = self.pivot.ftran_work.saturating_add(flips_work);
-            self.pivot.rest_nnz = self.pivot.rest_nnz.saturating_add(flips_nnz);
+            self.pivot.solves.tau = self.pivot.solves.tau.saturating_add(tau_work);
+            self.pivot.counts.tau = self.pivot.counts.tau.saturating_add(tau_nnz);
+            self.pivot.solves.ftran = self.pivot.solves.ftran.saturating_add(flips_work);
+            self.pivot.counts.rest = self.pivot.counts.rest.saturating_add(flips_nnz);
         }
 
         pub(crate) fn pivoted(&mut self, alpha_count: usize, gain: f64) {
             let scratch = std::mem::take(&mut self.pivot);
             let alpha_u64 = u64::try_from(alpha_count).unwrap_or(u64::MAX);
             let pivot_work = scratch
+                .solves
                 .btran_rho
-                .saturating_add(scratch.ftran_work)
-                .saturating_add(scratch.price_scan)
-                .saturating_add(scratch.chuzr_scan)
-                .saturating_add(scratch.tau_work)
+                .saturating_add(scratch.solves.ftran)
+                .saturating_add(scratch.scans.price)
+                .saturating_add(scratch.scans.chuzr)
+                .saturating_add(scratch.solves.tau)
                 .saturating_add(alpha_u64)
-                .saturating_add(scratch.reset_work);
+                .saturating_add(scratch.scans.reset);
 
             self.interval.pivots = self.interval.pivots.saturating_add(1);
             self.interval.work = self.interval.work.saturating_add(pivot_work);
-            self.interval.tau_work = self.interval.tau_work.saturating_add(scratch.tau_work);
-            self.interval.tau_nnz = self.interval.tau_nnz.saturating_add(scratch.tau_nnz);
-            self.interval.rest_nnz = self.interval.rest_nnz.saturating_add(scratch.rest_nnz);
+            self.interval.tau_work = self.interval.tau_work.saturating_add(scratch.solves.tau);
+            self.interval.tau_nnz = self.interval.tau_nnz.saturating_add(scratch.counts.tau);
+            self.interval.row_nnz = self.interval.row_nnz.saturating_add(scratch.counts.row);
+            self.interval.rest_nnz = self.interval.rest_nnz.saturating_add(scratch.counts.rest);
             self.interval.alpha_nnz = self.interval.alpha_nnz.saturating_add(alpha_u64);
-            self.drift.ftran_work = self.drift.ftran_work.saturating_add(scratch.ftran_work);
-            self.drift.ftran_count = self.drift.ftran_count.saturating_add(1);
+            self.drift.solves.ftran_work = self
+                .drift
+                .solves
+                .ftran_work
+                .saturating_add(scratch.solves.ftran);
+            self.drift.solves.ftran_count = self.drift.solves.ftran_count.saturating_add(1);
 
-            if gain.is_finite() {
-                self.drift.gained += gain;
-                if gain > tolerance::DUAL_FEASIBILITY {
-                    self.interval.non_degenerate = self.interval.non_degenerate.saturating_add(1);
-                }
+            if gain.is_finite() && gain > tolerance::DUAL_FEASIBILITY {
+                self.interval.non_degenerate = self.interval.non_degenerate.saturating_add(1);
             }
         }
 
@@ -201,43 +206,64 @@ pub(crate) mod account {
             }
 
             let row_budget = u64::from(interval.pivots).saturating_mul(u64::from(rows));
-            self.drift.cum_alpha_nnz = self
+            self.drift.density.cum_alpha_nnz = self
                 .drift
+                .density
                 .cum_alpha_nnz
                 .saturating_add(u128::from(interval.alpha_nnz));
-            self.drift.cum_row_budget = self
+            self.drift.density.cum_row_budget = self
                 .drift
+                .density
                 .cum_row_budget
                 .saturating_add(u128::from(row_budget));
             let qualifies = interval.pivots >= 32
                 && interval.tau_nnz > interval.rest_nnz
                 && interval.alpha_nnz.saturating_mul(4) >= row_budget
-                && self.drift.cum_alpha_nnz.saturating_mul(4) >= self.drift.cum_row_budget
+                && self.drift.density.cum_alpha_nnz.saturating_mul(4)
+                    >= self.drift.density.cum_row_budget
                 && interval
                     .tau_nnz
                     .saturating_add(interval.alpha_nnz)
                     .saturating_mul(2)
                     >= row_budget
                 && interval.tau_work >= row_budget.saturating_mul(4);
+            let rows_crowded = self.devex == settings::Devex::Rows
+                && interval.pivots >= 32
+                && interval.row_nnz
+                    > interval
+                        .tau_nnz
+                        .saturating_add(interval.alpha_nnz)
+                        .saturating_mul(4)
+                && interval.row_nnz >= row_budget.saturating_mul(2);
             if mode == pricing::Mode::Dse && qualifies {
-                self.drift.tau_streak = self.drift.tau_streak.saturating_add(1);
+                self.drift.streaks.tau = self.drift.streaks.tau.saturating_add(1);
             } else if mode == pricing::Mode::Dse {
-                self.drift.tau_streak = 0;
+                self.drift.streaks.tau = 0;
+            }
+            if rows_crowded {
+                self.drift.streaks.row = self.drift.streaks.row.saturating_add(1);
+            } else {
+                self.drift.streaks.row = 0;
             }
 
             if mode == pricing::Mode::Devex {
                 if interval.non_degenerate == 0 && interval.pivots >= 64 {
-                    self.drift.stall_intervals = self.drift.stall_intervals.saturating_add(1);
-                    if self.drift.stall_intervals >= 3 {
+                    self.drift.streaks.stall = self.drift.streaks.stall.saturating_add(1);
+                    if self.drift.streaks.stall >= 3 {
                         self.bar();
                         self.drift.reset_interval();
                         return Some(BoundarySwitch::Dse);
                     }
                 } else {
-                    self.drift.stall_intervals = 0;
+                    self.drift.streaks.stall = 0;
                 }
             } else {
-                self.drift.stall_intervals = 0;
+                self.drift.streaks.stall = 0;
+            }
+
+            if mode == pricing::Mode::Dse && self.drift.streaks.row >= 3 {
+                self.drift.reset_interval();
+                return Some(BoundarySwitch::Devex);
             }
 
             let executed = match mode {
@@ -252,16 +278,18 @@ pub(crate) mod account {
             match (executed, next) {
                 (PricingArm::Dse, PricingArm::Devex) => {
                     // Entering Devex forfeits exact steepest-edge weights; only probe Devex after
-                    // >= 3 consecutive intervals where `tau` is denser than all other solves and
-                    // `(tau + alpha_q)` averages >= 10% of basis rows (keeping hypersparse solves
-                    // in exact DSE and ignoring single-interval spikes).
+                    // >= 3 consecutive intervals where `tau` is denser than all other solves,
+                    // `alpha_q` averages >= 25% of basis rows (both interval and cumulative),
+                    // `(tau + alpha_q)` averages >= 50% of basis rows, and `tau` work reaches
+                    // `>= 4 * rows * pivots` (keeping hypersparse solves in exact DSE and ignoring
+                    // single-interval spikes).
                     if matches!(
                         self.crossover.phase(),
                         crossover::Phase::Probe {
                             candidate: PricingArm::Devex,
                             ..
                         }
-                    ) && (self.drift.tau_streak < 3 || !qualifies)
+                    ) && (self.drift.streaks.tau < 3 || !qualifies)
                     {
                         self.crossover.defer_probe();
                         return None;
@@ -270,6 +298,10 @@ pub(crate) mod account {
                     Some(BoundarySwitch::Devex)
                 }
                 (PricingArm::Devex, PricingArm::Dse) => {
+                    if rows_crowded {
+                        self.crossover.defer_probe();
+                        return None;
+                    }
                     self.drift.reset_interval();
                     Some(BoundarySwitch::Dse)
                 }
@@ -289,15 +321,31 @@ pub(crate) mod account {
     }
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    struct PivotScratch {
+    struct SolveWork {
         btran_rho: u64,
-        chuzr_scan: u64,
-        price_scan: u64,
-        reset_work: u64,
-        tau_work: u64,
-        tau_nnz: u64,
-        rest_nnz: u64,
-        ftran_work: u64,
+        tau: u64,
+        ftran: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct ScanWork {
+        chuzr: u64,
+        price: u64,
+        reset: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct PivotCounts {
+        tau: u64,
+        row: u64,
+        rest: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct PivotScratch {
+        solves: SolveWork,
+        scans: ScanWork,
+        counts: PivotCounts,
     }
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -307,31 +355,47 @@ pub(crate) mod account {
         non_degenerate: u32,
         tau_work: u64,
         tau_nnz: u64,
+        row_nnz: u64,
         rest_nnz: u64,
         alpha_nnz: u64,
     }
 
-    #[derive(Clone, Copy, Debug, Default, PartialEq)]
-    struct DriftTracker {
-        wasted_work: u64,
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct SolveTotals {
         ftran_work: u64,
         ftran_count: u64,
         btran_rho_work: u64,
         btran_rho_count: u64,
-        stall_intervals: u32,
-        tau_streak: u32,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct ModeStreaks {
+        stall: u32,
+        tau: u32,
+        row: u32,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct DensityTotals {
         cum_alpha_nnz: u128,
         cum_row_budget: u128,
-        gained: f64,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct DriftTracker {
+        wasted_work: u64,
+        solves: SolveTotals,
+        streaks: ModeStreaks,
+        density: DensityTotals,
     }
 
     impl DriftTracker {
         fn mean_btran(&self) -> u64 {
-            (self.btran_rho_work / self.btran_rho_count.max(1)).max(1)
+            (self.solves.btran_rho_work / self.solves.btran_rho_count.max(1)).max(1)
         }
 
         fn mean_ftran(&self) -> u64 {
-            (self.ftran_work / self.ftran_count.max(1)).max(1)
+            (self.solves.ftran_work / self.solves.ftran_count.max(1)).max(1)
         }
 
         fn reweigh_cost(&self, rows: u32) -> u64 {
@@ -344,10 +408,11 @@ pub(crate) mod account {
 
         fn reset_interval(&mut self) {
             self.wasted_work = 0;
-            self.ftran_work = 0;
-            self.ftran_count = 0;
-            self.stall_intervals = 0;
-            self.tau_streak = 0;
+            self.solves.ftran_work = 0;
+            self.solves.ftran_count = 0;
+            self.streaks.stall = 0;
+            self.streaks.tau = 0;
+            self.streaks.row = 0;
         }
     }
 
@@ -374,7 +439,16 @@ pub(crate) mod account {
         ) -> Option<account::BoundarySwitch> {
             for p in 0..pivots {
                 acc.record_chuzr(10);
-                acc.record_btran_rho(btran_work, 10, false, p < repicks);
+                acc.record_btran_rho(
+                    btran_work,
+                    10,
+                    weight::WeightDrift::Close,
+                    if p < repicks {
+                        weight::Refresh::Repick
+                    } else {
+                        weight::Refresh::Keep
+                    },
+                );
                 acc.record_price(price_scan, 10, 0);
                 acc.record_entering(ftran_work);
                 acc.record_update_columns(
@@ -486,7 +560,7 @@ pub(crate) mod account {
             for _ in 0..10 {
                 for _ in 0..50 {
                     acc.record_chuzr(10);
-                    acc.record_btran_rho(50, 10, false, false);
+                    acc.record_btran_rho(50, 10, weight::WeightDrift::Close, weight::Refresh::Keep);
                     acc.record_price(100, 10, 0);
                     acc.record_entering(100);
                     acc.record_update_columns(2_000, 90, 0, 0);
@@ -571,6 +645,40 @@ pub(crate) mod account {
                 }
             }
             assert!(triggered);
+        }
+
+        #[test]
+        fn rows_account_switches_to_devex_while_pivot_rows_stay_dense() {
+            let mut plain = account::Account::new(settings::Devex::Account);
+            let mut rows_acc = account::Account::new(settings::Devex::Rows);
+            let rows = 50_u32;
+
+            for _ in 0..3 {
+                for _ in 0..32 {
+                    for acc in [&mut plain, &mut rows_acc] {
+                        acc.record_chuzr(10);
+                        acc.record_btran_rho(
+                            10,
+                            5,
+                            weight::WeightDrift::Close,
+                            weight::Refresh::Keep,
+                        );
+                        acc.record_price(150, 150, 0);
+                        acc.record_entering(10);
+                        acc.record_update_columns(10, 5, 0, 0);
+                        acc.pivoted(5, 1.0);
+                    }
+                }
+                assert_ne!(
+                    plain.refactor_boundary(pricing::Mode::Dse, weight::Provenance::Exact, rows),
+                    Some(account::BoundarySwitch::Devex)
+                );
+                let sw =
+                    rows_acc.refactor_boundary(pricing::Mode::Dse, weight::Provenance::Exact, rows);
+                if rows_acc.drift.streaks.row == 0 {
+                    assert_eq!(sw, Some(account::BoundarySwitch::Devex));
+                }
+            }
         }
     }
 }
@@ -4593,15 +4701,14 @@ impl Pricing {
         tolerances: tolerance::Pricing,
     ) -> Result<weight::Refresh, invariant::Error> {
         let (refresh, drift) = self.weights.refresh(position, rho, tolerances)?;
-        let drifted = drift == weight::WeightDrift::Drifted
-            && self.weights.provenance() != weight::Provenance::Exact;
+        let drift = if self.weights.provenance() == weight::Provenance::Exact {
+            weight::WeightDrift::Close
+        } else {
+            drift
+        };
         let rho_nnz = u64::try_from(rho.count()).unwrap_or(u64::MAX);
-        self.account.record_btran_rho(
-            btran_touched,
-            rho_nnz,
-            drifted,
-            refresh == weight::Refresh::Repick,
-        );
+        self.account
+            .record_btran_rho(btran_touched, rho_nnz, drift, refresh);
         self.selection.mark(position)?;
         Ok(refresh)
     }
@@ -4783,6 +4890,13 @@ pub(crate) enum Mode {
     Devex,
 }
 
+// Whether a basis holds any structural variables (vs. pure slacks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StructuralPresence {
+    Absent,
+    Present,
+}
+
 // How many basis positions a snapshot's weights covered when loaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Coverage {
@@ -4800,11 +4914,12 @@ impl Coverage {
         self,
         rows: u32,
         factor_nonzeros: usize,
-        has_structurals: bool,
+        structurals: StructuralPresence,
     ) -> Range<u32> {
         match self {
             Coverage::None
-                if has_structurals && factor_nonzeros <= tolerance::REWEIGH_FACTOR_NNZ_BUDGET =>
+                if structurals == StructuralPresence::Present
+                    && factor_nonzeros <= tolerance::REWEIGH_FACTOR_NNZ_BUDGET =>
             {
                 0..rows
             }

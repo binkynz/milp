@@ -481,10 +481,11 @@ pub(crate) mod counters {
         }
 
         pub(crate) fn with_density(&self, density: scheduler::DensityControl) -> Limit {
+            let scale_ratio = density.round_cap_scale();
             let scale = |count: usize| -> usize {
                 let scaled = u128::from(count as u64)
-                    .saturating_mul(u128::from(density.round_cap_scale_milli()))
-                    / 1_000;
+                    .saturating_mul(u128::from(scale_ratio.numerator()))
+                    / u128::from(scale_ratio.denominator().get());
 
                 usize::try_from(scaled).unwrap_or(usize::MAX).max(8)
             };

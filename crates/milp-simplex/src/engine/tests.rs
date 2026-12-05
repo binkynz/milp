@@ -4857,20 +4857,30 @@ mod weights {
         let limit = tolerance::REWEIGH_FACTOR_NNZ_BUDGET;
         let rows = 500_u32;
 
-        assert_eq!(pricing::Coverage::None.stale(rows, limit, true), 0..rows);
         assert_eq!(
-            pricing::Coverage::None.stale(rows, limit, false),
+            pricing::Coverage::None.stale(rows, limit, pricing::StructuralPresence::Present),
+            0..rows
+        );
+        assert_eq!(
+            pricing::Coverage::None.stale(rows, limit, pricing::StructuralPresence::Absent),
             rows..rows
         );
         assert_eq!(
-            pricing::Coverage::None.stale(rows, limit + 1, true),
+            pricing::Coverage::None.stale(rows, limit + 1, pricing::StructuralPresence::Present),
             rows..rows
         );
         assert_eq!(
-            pricing::Coverage::Prefix(3).stale(rows, limit + 1, true),
+            pricing::Coverage::Prefix(3).stale(
+                rows,
+                limit + 1,
+                pricing::StructuralPresence::Present
+            ),
             3..rows
         );
-        assert_eq!(pricing::Coverage::All.stale(rows, limit, true), rows..rows);
+        assert_eq!(
+            pricing::Coverage::All.stale(rows, limit, pricing::StructuralPresence::Present),
+            rows..rows
+        );
     }
 
     // Banded chain whose LU factor exceeds `REWEIGH_FACTOR_NNZ_BUDGET`: a load without weights keeps

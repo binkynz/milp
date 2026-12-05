@@ -42,6 +42,14 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   (`Closure::Tied`), preserving strict prefix determinism under larger work budgets.
 - `fix(completion)`: added a `1e-12` strict-tolerance retry in continuous completion when an
   equilibrated optimal basis fails exact row/bound verification due to scaled feasibility slack.
+- `feat(cut)`: added `milp_core::cut::scheduler` (`FamilyScheduler`, `RoundAllocation`,
+  `DensityControl`, `FamilyTelemetry`, `Slot`, `ContextMode`, `CglpMode`, `GridStep`,
+  `FamilyState`) for online per-family bandit budgeting, exponential cooldowns, rolling LP-tick
+  pool density control, and marginal dual-gain-per-tick round termination.
+- `feat(search)`: added work-driven adaptive effort control (`milp_search::effort`,
+  `tree::settings::Settings::effort`, `tree::settings::Level::root_sprint`,
+  `settings::written::search_modes::{Effort, EffortSpec}`) and a post-root-cut early primal sprint
+  (`FirstPoint`, `FastDive`, `RootRens`, `ShortJump`).
 
 - `feat(presolve)`: added `BTreeMap`-backed incremental `WorkingObjective` patching and `ObjHit`
   substitution pivot ordering, sparse-first clique/implication extraction lifted to 100,000 rows
@@ -93,6 +101,27 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   `Family::StrongCg` is enabled.
 
 ### Changed
+
+- `perf(simplex,milp)!`: replaced dimension-threshold cliffs with prefix-deterministic work-driven
+  `Crossover` controllers across FTRAN/BTRAN solve routing, refactor-boundary DSE/Devex pricing,
+  CHUZR scan/heap selection, LU rebuild scheduling, solve-error hysteresis, active-block density,
+  `Crash::Auto` triangularity, and `O(nnz)` LP presolve yield gating; removed 12 obsolete
+  threshold fields (`dse_recompute_rows`, `heap_rows`, `devex_window`, `devex_windows`,
+  `devex_above`, `devex_below`, `devex_row_above`, `devex_row_floor`, `devex_row_rows`,
+  `devex_stall`, `devex_stall_pivots`, `devex_stall_multiple`) from
+  `milp_simplex::tolerance::Pricing`.
+- `perf(presolve)`: replaced problem-wide row, column, and nonzero lockouts with deterministic
+  `YieldController` complexity budgeting and priority ordering across clique extraction,
+  implication graphs, bound tightening, subsumption removal, coefficient strengthening, probing,
+  parallel-row merging, and equality substitution while preserving `Replay` parity.
+- `perf(cut)!`: replaced generator size and round-count cliffs across CGLP, C-MIR, Strong-CG,
+  Zero-Half, Clique, Gomory, and `Round` with `FamilyScheduler`-paced continuous work budgets and
+  rolling LP-pressure pool density filtering (removing `Standing::ROUNDS` and `Ending::Rounds`).
+- `feat(search)!`: updated `Settings::default()` to `EffortMode::Adaptive`,
+  `level.root_sprint = Switch::On`, `thrift = Thrift::Off`, and
+  `node_probe_cap = NodeProbeCap::Off`; replaced node-modulo and size-cliff heuristic schedules
+  with LP-tick cooldowns, exponential backoff, and progress resets; and guarded strong-branching
+  probe floors and stale hot-start recovery.
 
 - `perf(simplex,lp)`: added sparse `Etas` row/pivot linking, dense/hole-compacted `Upper` order
   sweeps across solve routes, lazy `Ranking` shortlist bitsets and `max_dirty` pricing, dynamic

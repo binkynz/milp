@@ -217,6 +217,7 @@ pub(crate) mod child {
             );
             let mut spent = work::Units::new(0);
             let mut advanced = false;
+            let mut job_stopped = false;
             let done = loop {
                 if started.spent().add(spent) >= budget
                     || milp_core::space::shared::Shared::counters(&state).nodes()
@@ -236,6 +237,12 @@ pub(crate) mod child {
                 ) {
                     Ok(method::Progress::Working { spent: slice, .. }) => {
                         spent = spent.add(slice);
+                        if !milp_core::space::shared::Shared::open(&state)
+                            || (self.spec.stop == ChildStop::FirstIncumbent
+                                && state.incumbent().is_some())
+                        {
+                            break true;
+                        }
                         if job::Job::after(
                             self.limits.job.as_ref(),
                             since,
@@ -244,6 +251,7 @@ pub(crate) mod child {
                         )
                         .is_some()
                         {
+                            job_stopped = true;
                             break false;
                         }
                     }
@@ -254,6 +262,14 @@ pub(crate) mod child {
                     }
                     Ok(method::Progress::Stopped { spent: slice, .. }) => {
                         spent = spent.add(slice);
+                        if self
+                            .limits
+                            .job
+                            .as_ref()
+                            .is_some_and(|j| j.stopped().is_some())
+                        {
+                            job_stopped = true;
+                        }
                         break false;
                     }
                     Err(error) => {
@@ -276,11 +292,15 @@ pub(crate) mod child {
                 .set(milp_core::space::shared::Shared::counters(&state).nodes());
             self.outcome.counted.set(state.domain().tally());
 
-            let better = state
-                .value()
-                .filter(|value| cutoff.is_none_or(|cutoff| *value < cutoff))
-                .and_then(|_| state.incumbent())
-                .map(|kept| kept.solution().point().clone());
+            let better = if job_stopped && self.spec.stop == ChildStop::Best {
+                None
+            } else {
+                state
+                    .value()
+                    .filter(|value| cutoff.is_none_or(|cutoff| *value < cutoff))
+                    .and_then(|_| state.incumbent())
+                    .map(|kept| kept.solution().point().clone())
+            };
             match (better, done) {
                 (Some(point), _) => method::SubSolveOutcome::Found(point),
                 (None, true) => method::SubSolveOutcome::Infeasible,
@@ -573,7 +593,7 @@ pub mod run {
                     acceptor: request.acceptor,
                     child_mip,
                     cutoff: None,
-                    stop: child::ChildStop::Best,
+                    stop: request.stop,
                     integers,
                     fixed,
                     cap: request.cap,
@@ -1049,6 +1069,7 @@ pub mod run {
                     acceptor: &acceptor,
                     reference: steer.point(),
                     cap: effective_cap,
+                    stop: child::ChildStop::Best,
                     mode: RunMode::Active,
                 },
             )?;
@@ -1109,6 +1130,7 @@ pub mod run {
         pub(crate) acceptor: &'a A,
         pub(crate) reference: &'a point::Relaxed,
         pub(crate) cap: work::Units,
+        pub(crate) stop: child::ChildStop,
         pub(crate) mode: RunMode,
     }
 
