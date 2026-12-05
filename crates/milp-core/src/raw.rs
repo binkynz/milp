@@ -449,7 +449,7 @@ pub enum RawError {
 
 #[cfg(test)]
 mod tests {
-    use milp_exact::decimal::Decimal;
+    use milp_exact::decimal;
 
     use crate::raw::{
         RawBounds, RawColumn, RawError, RawModel, RawObjective, RawRow, RawSense, RawVarKind,
@@ -457,7 +457,13 @@ mod tests {
 
     #[test]
     fn raw_model_validates_bounds_ranges_and_terms() {
-        assert!(RawBounds::checked(Some(Decimal::integer(2)), Some(Decimal::integer(1))).is_err());
+        assert!(
+            RawBounds::checked(
+                Some(decimal::Decimal::integer(2)),
+                Some(decimal::Decimal::integer(1))
+            )
+            .is_err()
+        );
         assert!(RawRow::new("empty", Vec::new(), None, None).is_err());
 
         let cols = vec![
@@ -466,19 +472,29 @@ mod tests {
         ];
         let rows = vec![RawRow::at_most(
             "r0",
-            vec![(0, Decimal::integer(2)), (1, Decimal::integer(3))],
-            Decimal::integer(5),
+            vec![
+                (0, decimal::Decimal::integer(2)),
+                (1, decimal::Decimal::integer(3)),
+            ],
+            decimal::Decimal::integer(5),
         )];
         let objs = vec![RawObjective::maximize(
             "obj",
-            vec![(0, Decimal::integer(1)), (1, Decimal::integer(2))],
+            vec![
+                (0, decimal::Decimal::integer(1)),
+                (1, decimal::Decimal::integer(2)),
+            ],
         )];
 
         let model = RawModel::new("test", cols.clone(), rows, objs.clone()).unwrap();
         assert_eq!(model.columns.len(), 2);
         assert_eq!(model.objectives.first().unwrap().sense, RawSense::Maximize);
 
-        let bad_col = RawRow::equal("bad", vec![(2, Decimal::integer(1))], Decimal::integer(0));
+        let bad_col = RawRow::equal(
+            "bad",
+            vec![(2, decimal::Decimal::integer(1))],
+            decimal::Decimal::integer(0),
+        );
         assert!(matches!(
             RawModel::new("bad", cols.clone(), vec![bad_col], objs.clone()),
             Err(RawError::ColumnOutOfRange { column: 2, .. })
@@ -486,8 +502,11 @@ mod tests {
 
         let dup = RawRow::equal(
             "dup",
-            vec![(0, Decimal::integer(1)), (0, Decimal::integer(2))],
-            Decimal::integer(1),
+            vec![
+                (0, decimal::Decimal::integer(1)),
+                (0, decimal::Decimal::integer(2)),
+            ],
+            decimal::Decimal::integer(1),
         );
         assert!(matches!(
             RawModel::new("dup", cols, vec![dup], objs),

@@ -41,6 +41,7 @@ pub struct Rational {
 
 /// Errors returned when constructing or parsing a [`Rational`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NumericError {
     /// A fraction was constructed or parsed with a zero denominator.
     ZeroDenominator,
@@ -794,23 +795,12 @@ fn limbs_to_u128(limbs: [u64; 6]) -> Option<u128> {
 }
 
 fn limbs_to_biguint(limbs: [u64; 6]) -> BigUint {
-    let [l0, l1, l2, l3, l4, l5] = limbs;
-    let words = [
-        l0 as u32,
-        (l0 >> 32) as u32,
-        l1 as u32,
-        (l1 >> 32) as u32,
-        l2 as u32,
-        (l2 >> 32) as u32,
-        l3 as u32,
-        (l3 >> 32) as u32,
-        l4 as u32,
-        (l4 >> 32) as u32,
-        l5 as u32,
-        (l5 >> 32) as u32,
-    ];
+    let mut bytes = [0_u8; 48];
+    for (chunk, limb) in bytes.chunks_exact_mut(8).zip(limbs) {
+        chunk.copy_from_slice(&limb.to_le_bytes());
+    }
 
-    BigUint::from_slice(&words)
+    BigUint::from_bytes_le(&bytes)
 }
 
 fn big_rational_to_f64(value: &BigRational) -> f64 {
@@ -850,14 +840,14 @@ fn big_rational_to_f64(value: &BigRational) -> f64 {
 
     let mut exp_diff = i64::try_from(shift_n).unwrap_or(0) - i64::try_from(shift_d).unwrap_or(0);
     while exp_diff > 0 {
-        let step = exp_diff.min(512) as u64;
-        scaled *= f64::from_bits((1023 + step) << 52);
-        exp_diff -= step as i64;
+        let step = u32::try_from(exp_diff.min(512)).unwrap_or(512);
+        scaled *= f64::from_bits((1023 + u64::from(step)) << 52);
+        exp_diff -= i64::from(step);
     }
     while exp_diff < 0 {
-        let step = (-exp_diff).min(512) as u64;
-        scaled *= f64::from_bits((1023 - step) << 52);
-        exp_diff += step as i64;
+        let step = u32::try_from((-exp_diff).min(512)).unwrap_or(512);
+        scaled *= f64::from_bits((1023 - u64::from(step)) << 52);
+        exp_diff += i64::from(step);
     }
 
     if negative { -scaled } else { scaled }

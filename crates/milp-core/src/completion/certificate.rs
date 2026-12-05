@@ -11,6 +11,8 @@ use num_rational::BigRational;
 use num_traits::{One as _, Signed as _, Zero as _};
 
 use milp_exact::linear;
+#[cfg(test)]
+use milp_exact::rational;
 use milp_simplex::basis;
 
 use crate::completion::reduced;
@@ -100,15 +102,10 @@ impl<'r> Certificate<'r> {
     // Every line's dual and every nonbasic column's reduced cost of the sign its status allows.
     #[cfg(test)]
     fn signed(&self, duals: &BTreeMap<usize, BigRational>) -> bool {
-        let common_den = milp_exact::rational::Rational::common_denom(duals.values());
+        let common_den = rational::Rational::common_denom(duals.values());
         let dual_nums: BTreeMap<usize, BigInt> = duals
             .iter()
-            .map(|(&at, dual)| {
-                (
-                    at,
-                    milp_exact::rational::Rational::scale_to(dual, &common_den),
-                )
-            })
+            .map(|(&at, dual)| (at, rational::Rational::scale_to(dual, &common_den)))
             .collect();
 
         self.signed_scaled(&dual_nums, &common_den)

@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-METADIR_BASE="${TMPDIR:-/tmp}/agy-solver/tlc-work"
+METADIR_BASE="${TMPDIR:-/tmp}/milp/tlc-work"
 mkdir -p "$METADIR_BASE"
 
 run_tlc() {

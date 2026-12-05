@@ -360,7 +360,10 @@ impl ThreadPool {
         };
 
         // Run WorkerId(0) inline unless already cancelled or poisoned.
-        let main_aborted = cancel.is_some_and(clock::CancelToken::is_cancelled);
+        let main_aborted = cancel.is_some_and(clock::CancelToken::is_cancelled) || {
+            let state = lock_unpoisoned(&self.inner.shared.state);
+            state.solves.get(&solve).is_some_and(|queue| queue.poisoned)
+        };
         if !main_aborted {
             let main_res = catch_unwind(AssertUnwindSafe(|| task_arc(clock::WorkerId::MAIN)));
             match main_res {

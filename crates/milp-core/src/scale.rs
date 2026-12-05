@@ -1920,8 +1920,7 @@ mod tests {
 
     use proptest::prelude::*;
 
-    use milp_exact::decimal::Decimal;
-    use milp_exact::number::Rational;
+    use milp_exact::{decimal, number};
 
     use crate::domain;
     use crate::raw::{RawBounds, RawColumn, RawModel, RawObjective, RawRow, RawSense, RawVarKind};
@@ -1929,7 +1928,7 @@ mod tests {
         ColumnRole, CompatPolicy, ExactScaler, ScaleError, ScalePolicy, SnapDigits,
     };
 
-    fn dec(s: &str) -> Decimal {
+    fn dec(s: &str) -> decimal::Decimal {
         s.parse().unwrap()
     }
 
@@ -1962,13 +1961,19 @@ mod tests {
         assert_eq!(spec.columns.first().unwrap().bounds.upper(), 10);
         assert_eq!(
             spec.rescale.column_scales().first().unwrap(),
-            &Rational::from(4)
+            &number::Rational::from(4)
         );
 
         // Verify original point x = 1.5, y = 1 round-trips through Rescale.
-        let orig_x = vec![Rational::new(3, 2).unwrap(), Rational::one()];
+        let orig_x = vec![
+            number::Rational::new(3, 2).unwrap(),
+            number::Rational::one(),
+        ];
         let scaled_x = spec.rescale.scale_primal(&orig_x).unwrap();
-        assert_eq!(scaled_x, vec![Rational::from(6), Rational::one()]);
+        assert_eq!(
+            scaled_x,
+            vec![number::Rational::from(6), number::Rational::one()]
+        );
         assert_eq!(spec.rescale.unscale_primal(&scaled_x).unwrap(), orig_x);
 
         // Objective value at x = 1.5, y = 1: 3.5*1.5 + 7*1 + 1.25 = 5.25 + 7 + 1.25 = 13.5 = 27/2.
@@ -1978,10 +1983,10 @@ mod tests {
             .unwrap()
             .terms
             .iter()
-            .map(|(c, coeff)| scaled_x.get(*c).unwrap() * Rational::from(coeff.get()))
-            .fold(Rational::zero(), |acc, t| acc + t);
+            .map(|(c, coeff)| scaled_x.get(*c).unwrap() * number::Rational::from(coeff.get()))
+            .fold(number::Rational::zero(), |acc, t| acc + t);
         let recovered = spec.rescale.unscale_objective(0, &scaled_obj_val).unwrap();
-        assert_eq!(recovered, Rational::new(27, 2).unwrap());
+        assert_eq!(recovered, number::Rational::new(27, 2).unwrap());
         assert_eq!(
             spec.rescale.scale_objective(0, &recovered).unwrap(),
             scaled_obj_val
@@ -2072,13 +2077,16 @@ mod tests {
         let ray = spec
             .rescale
             .unscale_ray(&[
-                Rational::from(2),
-                Rational::zero(),
-                Rational::zero(),
-                Rational::from(5),
+                number::Rational::from(2),
+                number::Rational::zero(),
+                number::Rational::zero(),
+                number::Rational::from(5),
             ])
             .unwrap();
-        assert_eq!(ray, vec![Rational::from(2), Rational::zero()]);
+        assert_eq!(
+            ray,
+            vec![number::Rational::from(2), number::Rational::zero()]
+        );
     }
 
     #[test]
@@ -2116,18 +2124,18 @@ mod tests {
         // Verify solution x1 = 1, x2 = 2 satisfies scaled rows via Rescale::scale_primal.
         let scaled_pt = spec
             .rescale
-            .scale_primal(&[Rational::one(), Rational::from(2)])
+            .scale_primal(&[number::Rational::one(), number::Rational::from(2)])
             .unwrap();
         let r1 = spec.rows.first().unwrap();
-        let act: Rational = r1
+        let act: number::Rational = r1
             .terms
             .iter()
-            .map(|(c, coeff)| scaled_pt.get(*c).unwrap() * Rational::from(coeff.get()))
-            .fold(Rational::zero(), |a, b| a + b);
+            .map(|(c, coeff)| scaled_pt.get(*c).unwrap() * number::Rational::from(coeff.get()))
+            .fold(number::Rational::zero(), |a, b| a + b);
         let (Some(lo), Some(hi)) = r1.range.bounds() else {
             panic!("expected equal row");
         };
-        assert_eq!(act, Rational::from(lo));
+        assert_eq!(act, number::Rational::from(lo));
         assert_eq!(lo, hi);
     }
 
@@ -2201,18 +2209,18 @@ mod tests {
         ) {
             prop_assume!(a0 != 0 || a1 != 0);
             let scale_pow = 10_i64.pow(denom);
-            let dec_frac = |v: i64| Decimal::integer(v).shifted(-i32::try_from(denom).unwrap()).unwrap();
+            let dec_frac = |v: i64| decimal::Decimal::integer(v).shifted(-i32::try_from(denom).unwrap()).unwrap();
             let lo0 = dec_frac(0);
             let hi0 = dec_frac(20 * scale_pow + 3);
             let cols = vec![
                 RawColumn::new("x0", RawVarKind::Continuous, RawBounds::new(Some(lo0), Some(hi0))),
-                RawColumn::new("x1", RawVarKind::Integer, RawBounds::new(Some(Decimal::integer(0)), Some(Decimal::integer(10)))),
+                RawColumn::new("x1", RawVarKind::Integer, RawBounds::new(Some(decimal::Decimal::integer(0)), Some(decimal::Decimal::integer(10)))),
             ];
             let rhs_num = a0 * x0_num + a1 * x1_num * scale_pow;
             let rows = vec![RawRow::equal(
                 "eq",
                 vec![(0, dec_frac(a0)), (1, dec_frac(a1))],
-                Decimal::integer(rhs_num).shifted(-i32::try_from(denom * 2).unwrap()).unwrap(),
+                decimal::Decimal::integer(rhs_num).shifted(-i32::try_from(denom * 2).unwrap()).unwrap(),
             )];
             let sense = if sense_max { RawSense::Maximize } else { RawSense::Minimize };
             let objs = vec![RawObjective::new(
@@ -2224,24 +2232,24 @@ mod tests {
             let model = RawModel::new("prop", cols, rows, objs).unwrap();
             let spec = ExactScaler::exact().scale(&model, None).unwrap();
 
-            let x0 = Rational::new(i128::from(x0_num), i128::from(scale_pow)).unwrap();
-            let x1 = Rational::from(x1_num);
+            let x0 = number::Rational::new(i128::from(x0_num), i128::from(scale_pow)).unwrap();
+            let x1 = number::Rational::from(x1_num);
             let orig = vec![x0.clone(), x1.clone()];
             let scaled = spec.rescale.scale_primal(&orig).unwrap();
             prop_assert_eq!(spec.rescale.unscale_primal(&scaled).unwrap(), orig);
 
-            let scaled_obj: Rational = spec
+            let scaled_obj: number::Rational = spec
                 .objectives
                 .first()
                 .unwrap()
                 .terms
                 .iter()
-                .map(|(col, coeff)| scaled.get(*col).unwrap() * Rational::from(coeff.get()))
-                .fold(Rational::zero(), |acc, t| acc + t);
+                .map(|(col, coeff)| scaled.get(*col).unwrap() * number::Rational::from(coeff.get()))
+                .fold(number::Rational::zero(), |acc, t| acc + t);
             let unscaled_obj = spec.rescale.unscale_objective(0, &scaled_obj).unwrap();
-            let direct_obj = Rational::from_decimal(&dec_frac(c0)) * &x0
-                + Rational::from_decimal(&dec_frac(c1)) * &x1
-                + Rational::from_decimal(&dec_frac(17));
+            let direct_obj = number::Rational::from_decimal(&dec_frac(c0)) * &x0
+                + number::Rational::from_decimal(&dec_frac(c1)) * &x1
+                + number::Rational::from_decimal(&dec_frac(17));
             prop_assert_eq!(unscaled_obj, direct_obj);
         }
     }

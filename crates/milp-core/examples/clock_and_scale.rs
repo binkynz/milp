@@ -5,9 +5,8 @@
 use std::error::Error;
 use std::sync::{Arc, Mutex};
 
-use milp_exact::{decimal, number};
-
 use milp_core::{check, clock, exec, raw, scale};
+use milp_exact::{decimal, number};
 
 fn main() -> Result<(), Box<dyn Error>> {
     // 1. Worker-local deterministic work clock, nested ClockFrame, and GlobalClock merge.
@@ -92,7 +91,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let obj_values = check::check_raw(&model, &candidate, check::CheckMode::Integral)?;
     let scaled_point = scaled.rescale.scale_primal(&candidate)?;
     let unscaled_point = scaled.rescale.unscale_primal(&scaled_point)?;
-    assert_eq!(candidate, unscaled_point);
+    if candidate != unscaled_point {
+        return Err(format!(
+            "round-trip point mismatch: expected {candidate:?}, got {unscaled_point:?}"
+        )
+        .into());
+    }
     println!("Verified raw objective values: {obj_values:?}");
 
     Ok(())

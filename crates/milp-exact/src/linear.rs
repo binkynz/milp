@@ -27,6 +27,7 @@ use crate::{dixon, rational};
 
 /// Deterministic work limit for sparse Markowitz elimination fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Limit {
     /// Unlimited elimination after attempting p-adic Dixon lifting.
     Unlimited,
@@ -36,6 +37,7 @@ pub enum Limit {
 
 /// Solution returned by the exact sparse linear solver paired with fallback work spent.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SolveResult<T> {
     /// Exact solution vector or map.
     pub solution: T,
