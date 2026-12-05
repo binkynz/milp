@@ -6,8 +6,7 @@
 //!
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 
-use crate::dual::pivot;
-use crate::dual::pricing::ranking;
+use crate::dual::{pivot, pricing_ranking as ranking};
 use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::{index, invariant};
@@ -325,7 +324,9 @@ enum Freshness {
 #[cfg(test)]
 mod tests {
     use crate::dual::pivot;
-    use crate::dual::pricing::{candidate, ranking, selection};
+    use crate::dual::{
+        pricing_candidate as candidate, pricing_ranking as ranking, pricing_selection as selection,
+    };
     use crate::hash;
     use crate::index::{self, Key as _};
 

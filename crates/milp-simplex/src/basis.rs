@@ -2,7 +2,7 @@
 //!
 //! Store 2-bit basis statuses with optional DSE weights, dropping reference weights and taking given weights as unweighed, so a reload never trusts inexact weights.
 
-use crate::dual::pricing::{self, weight};
+use crate::dual::{pricing, pricing_weight as weight};
 use crate::state::partition;
 use crate::{column, index, invariant, model, row, tolerance};
 

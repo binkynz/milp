@@ -6,7 +6,7 @@ mod fallback {
     use std::sync::Arc;
 
     use crate::dual::pivot;
-    use crate::dual::pricing::{self, weight};
+    use crate::dual::{pricing, pricing_weight as weight};
     use crate::state::partition;
     use crate::{invariant, state};
 
@@ -96,7 +96,7 @@ mod fallback {
 
         use super::Fallback;
         use crate::dual::pivot;
-        use crate::dual::pricing::{self, weight};
+        use crate::dual::{pricing, pricing_weight as weight};
         use crate::index::{self, Key as _};
         use crate::state::partition;
 
@@ -161,8 +161,8 @@ mod pivoting {
     //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 
     use super::fallback;
-    use crate::dual::pricing::{self, weight};
     use crate::dual::{inverse, iteration, pivot, trust, workspace};
+    use crate::dual::{pricing, pricing_weight as weight};
     use crate::factor::policy;
     use crate::{index, invariant, scale, state, tolerance};
 
@@ -1017,8 +1017,9 @@ mod verification {
 
 use std::sync::atomic::AtomicBool;
 
-use crate::dual::pricing;
-use crate::dual::{inverse, iteration, pivot, recompute, trace, trust, workspace};
+use crate::dual::{
+    inverse, iteration, pivot, pricing, pricing_weight, recompute, trace, trust, workspace,
+};
 use crate::engine::settings;
 use crate::factor::policy;
 use crate::state::{domain, primal};
@@ -1218,7 +1219,7 @@ impl Basis {
         counters: &mut counter::Counters,
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<iteration::Work>, invariant::Error> {
-        if self.pricing.weights().provenance() == pricing::weight::Provenance::Unweighed {
+        if self.pricing.weights().provenance() == pricing_weight::Provenance::Unweighed {
             self.trust.distrust();
             self.verification()
                 .start_unweighed(state, scaling, counters, cancel)

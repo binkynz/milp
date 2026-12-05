@@ -306,7 +306,11 @@ impl Breakpoints {
         self.arranged.extend(
             self.keys
                 .iter()
-                .filter_map(|&key| range.get(key as u32 as usize))
+                .filter_map(|&key| {
+                    usize::try_from(key & u128::from(u32::MAX))
+                        .ok()
+                        .and_then(|slot| range.get(slot))
+                })
                 .copied(),
         );
         if let Some(range) = self.candidates.get_mut(start..end) {
@@ -438,7 +442,7 @@ mod tests {
 
     use proptest::prelude::*;
 
-    use crate::dual::ratio::breakpoint;
+    use crate::dual::ratio_breakpoint as breakpoint;
     use crate::dual::{ratio, recovery};
     use crate::index::{self, Key as _};
     use crate::model::builder;

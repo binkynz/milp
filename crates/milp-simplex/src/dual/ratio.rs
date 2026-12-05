@@ -8,14 +8,10 @@
 //! - Robert Fourer (1994). Notes on the dual simplex method. Unpublished draft report, Northwestern University, March 1994.
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 
-mod breakpoint;
-mod collect;
-mod dense;
-
 use std::ops::Range;
 
 use crate::counter;
-use crate::dual::{pivot, recovery};
+use crate::dual::{pivot, ratio_breakpoint as breakpoint, recovery};
 use crate::sparse::scattered;
 use crate::{index, invariant, scale, state, tolerance};
 
@@ -688,8 +684,8 @@ impl Tally {
 mod tests {
     use proptest::prelude::*;
 
-    use crate::dual::ratio::{self, breakpoint};
     use crate::dual::recovery;
+    use crate::dual::{ratio, ratio_breakpoint as breakpoint};
     use crate::index::{self, Key as _};
     use crate::model::builder;
     use crate::model::builder::fixture::{between, bounds, terms};

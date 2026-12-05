@@ -201,8 +201,7 @@ mod tally {
 use std::ops::Range;
 
 use crate::counter;
-use crate::dual::pricing::{self, devex};
-use crate::dual::{inverse, iteration, workspace};
+use crate::dual::{inverse, iteration, pricing, pricing_devex as devex, workspace};
 use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::state::partition;
@@ -718,7 +717,7 @@ enum Keys {
 mod tests {
     mod update {
         use crate::counter;
-        use crate::dual::pricing::{self, weight};
+        use crate::dual::{pricing, pricing_weight as weight};
         use crate::index::{self, Key as _};
         use crate::sparse::scattered;
         use crate::tolerance;
@@ -1066,7 +1065,7 @@ mod tests {
     }
 
     use crate::counter;
-    use crate::dual::pricing::{self, weight};
+    use crate::dual::{pricing, pricing_weight as weight};
     use crate::index::{self, Key as _};
     use crate::sparse::scattered;
     use crate::{basis, tolerance};

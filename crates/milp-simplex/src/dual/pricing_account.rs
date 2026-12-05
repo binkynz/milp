@@ -6,7 +6,7 @@
 //! weight recomputation from the drift-vs-FTRAN cost ratio.
 
 use crate::crossover;
-use crate::dual::pricing;
+use crate::dual::{pricing, pricing_weight};
 use crate::engine::settings;
 use crate::tolerance;
 
@@ -105,6 +105,11 @@ impl Account {
     }
 
     pub(crate) fn restore(&mut self, snapshot: &Snapshot) {
+        if !matches!(self.devex, settings::Devex::Account | settings::Devex::Rows)
+            || self.is_barred()
+        {
+            return;
+        }
         self.crossover = snapshot.crossover;
     }
 
@@ -112,19 +117,19 @@ impl Account {
         &mut self,
         touched: u64,
         rho_nnz: u64,
-        drift: pricing::weight::WeightDrift,
-        refresh: pricing::weight::Refresh,
+        drift: pricing_weight::WeightDrift,
+        refresh: pricing_weight::Refresh,
     ) {
         self.pivot.solves.btran_rho = self.pivot.solves.btran_rho.saturating_add(touched);
         self.pivot.counts.rest = self.pivot.counts.rest.saturating_add(rho_nnz);
         self.drift.solves.btran_rho_work = self.drift.solves.btran_rho_work.saturating_add(touched);
         self.drift.solves.btran_rho_count = self.drift.solves.btran_rho_count.saturating_add(1);
-        if refresh == pricing::weight::Refresh::Repick {
+        if refresh == pricing_weight::Refresh::Repick {
             let extra = touched
                 .saturating_add(self.pivot.scans.chuzr)
                 .saturating_add(self.drift.mean_ftran());
             self.drift.wasted_work = self.drift.wasted_work.saturating_add(extra);
-        } else if drift == pricing::weight::WeightDrift::Drifted {
+        } else if drift == pricing_weight::WeightDrift::Drifted {
             self.drift.wasted_work = self.drift.wasted_work.saturating_add(touched);
         }
     }
@@ -192,7 +197,7 @@ impl Account {
     pub(crate) fn refactor_boundary(
         &mut self,
         mode: pricing::Mode,
-        provenance: pricing::weight::Provenance,
+        provenance: pricing_weight::Provenance,
         rows: u32,
     ) -> Option<BoundarySwitch> {
         let interval = std::mem::take(&mut self.interval);
@@ -204,7 +209,7 @@ impl Account {
             || self.standing == Standing::Barred
         {
             if mode == pricing::Mode::Dse
-                && provenance != pricing::weight::Provenance::Exact
+                && provenance != pricing_weight::Provenance::Exact
                 && self.drift.should_reweigh(rows)
             {
                 self.drift.wasted_work = 0;
@@ -314,7 +319,7 @@ impl Account {
                 Some(BoundarySwitch::Dse)
             }
             (PricingArm::Dse, PricingArm::Dse) => {
-                if provenance != pricing::weight::Provenance::Exact
+                if provenance != pricing_weight::Provenance::Exact
                     && self.drift.should_reweigh(rows)
                 {
                     self.drift.wasted_work = 0;
@@ -433,7 +438,7 @@ enum Standing {
 
 #[cfg(test)]
 mod tests {
-    use crate::dual::pricing::{self, account, weight};
+    use crate::dual::{pricing, pricing_account as account, pricing_weight as weight};
     use crate::engine::settings;
 
     fn feed_interval(

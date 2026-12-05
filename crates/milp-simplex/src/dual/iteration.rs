@@ -10,8 +10,9 @@
 
 use std::sync::atomic::AtomicBool;
 
-use crate::dual::pricing::weight;
-use crate::dual::{basis, inverse, perturbation, pivot, ratio, recovery, trace, unscaled};
+use crate::dual::{
+    basis, inverse, perturbation, pivot, pricing_weight as weight, ratio, recovery, trace, unscaled,
+};
 use crate::factor::policy;
 use crate::state::domain;
 use crate::{counter, index, invariant, outcome, scale, solve, state, tolerance};

@@ -512,8 +512,8 @@ mod perturbing {
     }
 }
 mod remedies {
-    use crate::dual::pricing::{self, weight};
     use crate::dual::{self, iteration};
+    use crate::dual::{pricing, pricing_weight as weight};
     use crate::engine::settings;
     use crate::index::{self, Key as _};
     use crate::model::builder;

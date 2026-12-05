@@ -621,27 +621,26 @@ mod tests {
     use proptest::prelude::*;
 
     use milp_exact::integer::{self, Integer};
-    use milp_exact::vast::Vast;
-    use milp_exact::wide::Wide;
+    use milp_exact::{vast, wide};
 
     use super::Kernel;
     use super::screen::{Hadamard, Residue};
     use crate::bound::effort::{Effort, Refusal};
     use crate::counter;
 
-    type Fraction = integer::Fraction<Wide>;
-    type VastFraction = integer::Fraction<Vast>;
+    type Fraction = integer::Fraction<wide::Wide>;
+    type VastFraction = integer::Fraction<vast::Vast>;
 
     type System = Vec<(Vec<(u32, i64)>, Fraction)>;
 
     fn widen_fraction<I: Integer>(value: integer::Fraction<I>) -> VastFraction {
         let num = value.numerator().narrow().map_or_else(
-            || Vast::from_i128(value.numerator().to_i128().unwrap()),
-            Vast::from_wide,
+            || vast::Vast::from_i128(value.numerator().to_i128().unwrap()),
+            vast::Vast::from_wide,
         );
         let den = value.denominator().narrow().map_or_else(
-            || Vast::from_i128(value.denominator().to_i128().unwrap()),
-            Vast::from_wide,
+            || vast::Vast::from_i128(value.denominator().to_i128().unwrap()),
+            vast::Vast::from_wide,
         );
         VastFraction::new(num, den).unwrap()
     }
@@ -703,8 +702,8 @@ mod tests {
                     .filter(|&(_, value)| value != 0)
                     .collect();
                 let rhs = Fraction::new(
-                    Wide::from_i128(i128::from(numerator)),
-                    Wide::from_i128(i128::from(denominator)),
+                    wide::Wide::from_i128(i128::from(numerator)),
+                    wide::Wide::from_i128(i128::from(denominator)),
                 )
                 .unwrap();
                 (terms, rhs)
@@ -742,8 +741,8 @@ mod tests {
             .collect()
     }
 
-    fn power(bits: u32) -> Wide {
-        Wide::ONE.checked_shl(bits).unwrap()
+    fn power(bits: u32) -> wide::Wide {
+        wide::Wide::ONE.checked_shl(bits).unwrap()
     }
 
     // Arbitrary-width unsigned integer stored as little-endian u64 limbs for Hadamard product bounds.
@@ -823,15 +822,15 @@ mod tests {
         sum.get(..len).unwrap().to_vec()
     }
 
-    fn matrix(rows: &[&[i128]]) -> Vec<Wide> {
+    fn matrix(rows: &[&[i128]]) -> Vec<wide::Wide> {
         rows.iter()
-            .flat_map(|row| row.iter().map(|&value| Wide::from_i128(value)))
+            .flat_map(|row| row.iter().map(|&value| wide::Wide::from_i128(value)))
             .collect()
     }
 
     #[test]
     fn a_square_system_is_solved_and_a_contradiction_refused() {
-        let one = |value: i128| Fraction::integer(Wide::from_i128(value));
+        let one = |value: i128| Fraction::integer(wide::Wide::from_i128(value));
         let solved = Kernel::solve(
             &[
                 (vec![(0, 2), (1, 1)], one(3)),
@@ -862,7 +861,7 @@ mod tests {
     // names its cause.
     #[test]
     fn a_refused_kernel_keeps_the_work_it_did() {
-        let one = |value: i128| Fraction::integer(Wide::from_i128(value));
+        let one = |value: i128| Fraction::integer(wide::Wide::from_i128(value));
         let contradiction = [
             (vec![(0, 1), (1, 1)], one(1)),
             (vec![(0, 2), (1, 2)], one(3)),
@@ -893,7 +892,7 @@ mod tests {
 
     #[test]
     fn a_system_past_the_allowance_is_refused_and_one_within_it_is_charged() {
-        let one = |value: i128| Fraction::integer(Wide::from_i128(value));
+        let one = |value: i128| Fraction::integer(wide::Wide::from_i128(value));
         let system = [
             (vec![(0, 2), (1, 1)], one(3)),
             (vec![(0, 1), (1, 3)], one(4)),
@@ -917,13 +916,13 @@ mod tests {
     #[test]
     fn a_dense_kernel_past_384_bits_is_solved_only_by_the_correction_only_type() {
         let narrow = Kernel::solve(
-            &dense::<Wide>(10),
+            &dense::<wide::Wide>(10),
             10,
             (&mut { Kernel::LARGEST }, &mut Effort::default()),
         );
         assert_eq!(narrow, None);
 
-        let system = dense::<Vast>(10);
+        let system = dense::<vast::Vast>(10);
         let solution = Kernel::solve(
             &system,
             10,
@@ -949,7 +948,7 @@ mod tests {
 
     #[test]
     fn a_kernel_hadamard_puts_past_3584_bits_is_refused_before_its_work_but_charged() {
-        let system = dense::<Vast>(56);
+        let system = dense::<vast::Vast>(56);
         let mut allowance = Kernel::LARGEST;
         let mut effort = Effort::default();
         assert_eq!(
@@ -964,7 +963,7 @@ mod tests {
     // allowance left: refused before anything is read, for its size.
     #[test]
     fn a_kernel_past_the_size_cap_is_refused_for_its_size() {
-        let system = dense::<Wide>(205);
+        let system = dense::<wide::Wide>(205);
         let mut effort = Effort::default();
         assert_eq!(
             Kernel::solve(&system, 205, (&mut { u64::MAX }, &mut effort)),
@@ -979,27 +978,27 @@ mod tests {
         // Rows of squared norm 2^381 and 2^380 + 2^191 + 1 both fit 2H + 3 ≤ 384.
         let exact = [power(190), power(190)];
         assert!(Hadamard::admits(&exact, 2));
-        let odd = [power(190).checked_add(Wide::ONE).unwrap()];
+        let odd = [power(190).checked_add(wide::Wide::ONE).unwrap()];
         assert!(Hadamard::admits(&odd, 1));
 
         // One more in the second entry puts the row past 2^381, and the columns are further still.
-        let over = [power(190), power(190).checked_add(Wide::ONE).unwrap()];
+        let over = [power(190), power(190).checked_add(wide::Wide::ONE).unwrap()];
         assert!(!Hadamard::admits(&over, 2));
     }
 
     #[test]
     fn the_smaller_side_decides_and_zero_lines_add_nothing() {
         // Two rows of norm² 2^200 each give 2^400 on the rows; the one nonzero column gives 2^201.
-        let tall = [power(100), Wide::ZERO, power(100), Wide::ZERO];
+        let tall = [power(100), wide::Wide::ZERO, power(100), wide::Wide::ZERO];
         assert!(Hadamard::admits(&tall, 2));
         // A square past the type refuses its side only.
         assert!(!Hadamard::admits(&[power(200)], 1));
-        assert!(!Hadamard::admits(&[Wide::ONE], 0));
+        assert!(!Hadamard::admits(&[wide::Wide::ONE], 0));
     }
 
     #[test]
     fn the_correction_only_type_admits_kernels_no_narrow_one_could() {
-        let wide = Vast::from_wide(power(300));
+        let wide = vast::Vast::from_wide(power(300));
         assert!(Hadamard::admits(&[wide; 4], 2));
         assert!(!Hadamard::admits(&[power(300); 4], 2));
     }
@@ -1033,7 +1032,7 @@ mod tests {
 
     #[test]
     fn residues_of_wide_values_reduce_their_whole_value() {
-        let large = Vast::from_i128(1 << 100)
+        let large = vast::Vast::from_i128(1 << 100)
             .checked_mul_i128(1 << 100)
             .unwrap();
         // 2^200 modulo 2^61 − 1 is 2^(200 mod 61) = 2^17.
@@ -1042,7 +1041,7 @@ mod tests {
             large.checked_neg().unwrap().residue((1 << 61) - 1),
             (1 << 61) - 1 - (1 << 17)
         );
-        assert_eq!(Wide::from_i128(-5).residue(7), 2);
+        assert_eq!(wide::Wide::from_i128(-5).residue(7), 2);
     }
 
     proptest! {
@@ -1058,7 +1057,7 @@ mod tests {
                     let mut row = vec![VastFraction::ZERO; width];
                     for &(column, value) in terms {
                         *row.get_mut(column as usize).unwrap() =
-                            VastFraction::integer(Vast::from_i128(i128::from(value)));
+                            VastFraction::integer(vast::Vast::from_i128(i128::from(value)));
                     }
                     row
                 })
@@ -1095,7 +1094,7 @@ mod tests {
             entries in prop::collection::vec(any::<i64>(), 1..40),
             width in 1_usize..6,
         ) {
-            let matrix: Vec<Vast> = entries.iter().map(|&entry| Vast::from_i128(i128::from(entry))).collect();
+            let matrix: Vec<vast::Vast> = entries.iter().map(|&entry| vast::Vast::from_i128(i128::from(entry))).collect();
             let mut exact = BigLimbs::one();
             let mut bound = Hadamard::ONE;
             for (line, values) in matrix.chunks(width).zip(entries.chunks(width)) {
@@ -1134,8 +1133,9 @@ mod tests {
     #[test]
     fn forward_bareiss_back_substitution_handles_wide_underdetermined_and_rank_deficient_systems() {
         // 4 equations in 10 unknowns with negative pivots and a dependent row (row 3 = row 0 - 2*row 1).
-        let frac =
-            |n: i128, d: i128| Fraction::new(Wide::from_i128(n), Wide::from_i128(d)).unwrap();
+        let frac = |n: i128, d: i128| {
+            Fraction::new(wide::Wide::from_i128(n), wide::Wide::from_i128(d)).unwrap()
+        };
         let system: System = vec![
             (vec![(0, -3), (2, 5), (5, 7), (9, -2)], frac(11, 6)),
             (vec![(0, 6), (2, -4), (4, 3), (7, 1)], frac(-5, 4)),

@@ -14,10 +14,16 @@
 
 use std::cmp::Ordering;
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use crate::index::Key as _;
 use crate::model::builder;
 use crate::{coefficient, column, exact, index, model, objective, row, term};
+
+#[inline]
+fn cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed))
+}
 
 /// Result of running exact LP presolve on a [`model::Model`].
 #[non_exhaustive]
@@ -27,6 +33,8 @@ pub enum Outcome {
     Presolved(Box<Presolved>),
     /// Exact `i128` infeasibility proven during presolve.
     Infeasible,
+    /// Cooperative cancellation was requested via `cancel`.
+    Cancelled,
 }
 
 /// Reduced column metadata emitted alongside [`Presolved::model`].
@@ -445,13 +453,27 @@ pub enum Reduction {
 /// objective structure is preserved. If any builder limit prevents constructing the reduced model,
 /// presolve fails closed by returning `model` unchanged.
 pub fn presolve(model: &model::Model) -> Outcome {
+    presolve_with_cancel(model, None)
+}
+
+/// Runs exact `i128` LP presolve over `model` while cooperatively polling `cancel`.
+///
+/// Multi-objective models (`model.objectives() != 1`) are returned unchanged so lexicographic
+/// objective structure is preserved. When `cancel` is observed as `true` (relaxed ordering),
+/// stops promptly with [`Outcome::Cancelled`].
+pub fn presolve_with_cancel(model: &model::Model, cancel: Option<&AtomicBool>) -> Outcome {
+    if cancelled(cancel) {
+        return Outcome::Cancelled;
+    }
     if model.objectives() != 1 || model.columns() == 0 || model.rows() == 0 {
         return Outcome::Presolved(Box::new(unchanged(model)));
     }
 
     let mut working = Working::from_model(model);
-    if working.run() == WorkingStatus::Infeasible {
-        return Outcome::Infeasible;
+    match working.run(cancel) {
+        WorkingStatus::Infeasible => return Outcome::Infeasible,
+        WorkingStatus::Cancelled => return Outcome::Cancelled,
+        WorkingStatus::Ready => {}
     }
     if !working.stats.reduced() {
         return Outcome::Presolved(Box::new(unchanged(model)));
@@ -485,6 +507,7 @@ fn unchanged(model: &model::Model) -> Presolved {
 enum WorkingStatus {
     Ready,
     Infeasible,
+    Cancelled,
 }
 
 #[derive(Clone, Copy)]
@@ -590,24 +613,42 @@ impl Working {
         }
     }
 
-    fn run(&mut self) -> WorkingStatus {
+    fn run(&mut self, cancel: Option<&AtomicBool>) -> WorkingStatus {
         self.reduce_row_gcds();
+        if cancelled(cancel) {
+            return WorkingStatus::Cancelled;
+        }
 
         for _round in 0..4 {
             let before = self.stats;
             if self.fix_initially_fixed_vars() == WorkingStatus::Infeasible {
                 return WorkingStatus::Infeasible;
             }
+            if cancelled(cancel) {
+                return WorkingStatus::Cancelled;
+            }
             if self.process_rows() == WorkingStatus::Infeasible {
                 return WorkingStatus::Infeasible;
             }
+            if cancelled(cancel) {
+                return WorkingStatus::Cancelled;
+            }
             self.eliminate_free_col_singletons();
+            if cancelled(cancel) {
+                return WorkingStatus::Cancelled;
+            }
             if self.eliminate_equality_doubletons() == WorkingStatus::Infeasible {
                 return WorkingStatus::Infeasible;
+            }
+            if cancelled(cancel) {
+                return WorkingStatus::Cancelled;
             }
             self.eliminate_empty_cols();
             self.dual_fix_cols();
             self.reduce_parallel_cols();
+            if cancelled(cancel) {
+                return WorkingStatus::Cancelled;
+            }
             if self.stats == before {
                 break;
             }
@@ -2473,6 +2514,7 @@ mod tests {
                         _ => {}
                     }
                 }
+                Outcome::Cancelled => unreachable!("uncancelled presolve never cancels"),
             }
         }
     }

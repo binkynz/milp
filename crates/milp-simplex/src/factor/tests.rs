@@ -239,6 +239,8 @@ mod refactor {
     }
 }
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::engine::settings;
 use crate::factor::{Factor, Factorised, policy, route};
 use crate::index::{self, Key as _};
@@ -1577,8 +1579,6 @@ fn dense_trailing_block_lu_solves_and_repairs_singular() {
 
 #[test]
 fn cancelled_factorise_leaves_basic_intact_and_recovers_on_retry() {
-    use std::sync::atomic::AtomicBool;
-
     let n = 80_u32;
     let cols: Vec<Vec<(index::Row, f64)>> = (0..n)
         .map(|c| {
@@ -1614,7 +1614,7 @@ fn cancelled_factorise_leaves_basic_intact_and_recovers_on_retry() {
     assert_eq!(basic, original);
 
     // Clearing the flag lets factorise run cleanly and repair the singular basis.
-    flag.store(false, std::sync::atomic::Ordering::Relaxed);
+    flag.store(false, Ordering::Relaxed);
     assert!(matches!(
         factor
             .factorise_with_cancel(&mut basic, &problem.matrix, Some(&flag))
@@ -1622,6 +1622,101 @@ fn cancelled_factorise_leaves_basic_intact_and_recovers_on_retry() {
         Factorised::Repaired { .. }
     ));
     problem.assert_nonsingular(&mut factor, &basic, &mut Rng(99));
+}
+
+#[test]
+fn mid_elimination_cancellation_polls_past_step_zero_and_clears_factors() {
+    let n = 160_u32;
+    let cols: Vec<Vec<(index::Row, f64)>> = (0..n)
+        .map(|c| vec![(index::Row::from_slot(c), 2.0)])
+        .collect();
+    let problem = Problem {
+        name: "mid_elim".to_owned(),
+        rows: n,
+        structurals: n,
+        matrix: sparse::Lines::from_lines(cols),
+        largest: 2.0,
+    };
+    let mut factor = problem.factor();
+    let original: index::Vec<index::Position, index::Var> =
+        (0..n).map(|c| problem.var(c)).collect();
+    let mut basic = original.clone();
+    let flag = AtomicBool::new(false);
+
+    // Allow initial polls and step 0 of column_singletons, then trip at step 64 mid-elimination.
+    factor.trip_cancel_after(2);
+    assert_eq!(
+        factor
+            .factorise_with_cancel(&mut basic, &problem.matrix, Some(&flag))
+            .unwrap(),
+        Factorised::Cancelled
+    );
+    assert!(flag.load(Ordering::Relaxed));
+    assert_eq!(basic, original);
+    assert_eq!(factor.upper_nonzeros(), 0);
+    assert_eq!(factor.lower_nonzeros(), 0);
+
+    flag.store(false, Ordering::Relaxed);
+    assert_eq!(
+        factor
+            .factorise_with_cancel(&mut basic, &problem.matrix, Some(&flag))
+            .unwrap(),
+        Factorised::Complete
+    );
+    problem.assert_nonsingular(&mut factor, &basic, &mut Rng(101));
+}
+
+#[test]
+fn cancelled_repair_loop_rolls_back_non_empty_replacements_and_clears_factors() {
+    let n = 80_u32;
+    let cols: Vec<Vec<(index::Row, f64)>> = (0..n)
+        .map(|c| {
+            (0..n)
+                .map(|r| {
+                    let c_eff = if c == n - 1 { 0 } else { c };
+                    let diag = if r == c_eff { 100.0 } else { 0.0 };
+                    let off = if (r + c_eff) % 7 == 0 { 0.5 } else { 0.0 };
+                    (index::Row::from_slot(r), diag + off)
+                })
+                .collect()
+        })
+        .collect();
+    let problem = Problem {
+        name: "rollback_sing".to_owned(),
+        rows: n,
+        structurals: n,
+        matrix: sparse::Lines::from_lines(cols),
+        largest: 101.0,
+    };
+    let mut factor = problem.factor();
+    let original: index::Vec<index::Position, index::Var> =
+        (0..n).map(|c| problem.var(c)).collect();
+    let mut basic = original.clone();
+    let flag = AtomicBool::new(false);
+
+    // Attempt 0 runs 1 top-level poll + kernel/dense polls and finishes Stuck, then `repair`
+    // pushes a replacement into `replacements`; Attempt 1 hits cancellation with non-empty
+    // replacements and must roll `basic` back to `original` and clear both U and L.
+    factor.trip_cancel_after(4);
+    assert_eq!(
+        factor
+            .factorise_with_cancel(&mut basic, &problem.matrix, Some(&flag))
+            .unwrap(),
+        Factorised::Cancelled
+    );
+    assert!(flag.load(Ordering::Relaxed));
+    assert_eq!(basic, original);
+    assert_eq!(factor.upper_nonzeros(), 0);
+    assert_eq!(factor.lower_nonzeros(), 0);
+
+    flag.store(false, Ordering::Relaxed);
+    assert!(matches!(
+        factor
+            .factorise_with_cancel(&mut basic, &problem.matrix, Some(&flag))
+            .unwrap(),
+        Factorised::Repaired { .. }
+    ));
+    problem.assert_nonsingular(&mut factor, &basic, &mut Rng(103));
 }
 
 fn bits(values: &[f64]) -> Vec<u64> {

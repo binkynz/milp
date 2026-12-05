@@ -2962,7 +2962,7 @@ mod rebuilt {
     use std::sync::Arc;
 
     use crate::dual::iteration;
-    use crate::dual::pricing::weight;
+    use crate::dual::pricing_weight as weight;
     use crate::engine::tests::request;
     use crate::engine::{self, rebuilt, settings};
     use crate::index::Key as _;
@@ -3324,7 +3324,7 @@ mod repaired {
     use std::sync::Arc;
 
     use crate::dual::iteration;
-    use crate::dual::pricing::weight;
+    use crate::dual::pricing_weight as weight;
     use crate::engine::tests::rebuilt::{INSTANCES, basic_rows, committed, owed, solved, stopped};
     use crate::engine::tests::request;
     use crate::engine::{self, rebuilt, settings};
@@ -4782,7 +4782,7 @@ mod weights {
     use std::sync::Arc;
 
     use crate::basis::Weights;
-    use crate::dual::pricing::{self, weight};
+    use crate::dual::{pricing, pricing_weight as weight};
     use crate::engine::tests::request;
     use crate::engine::{self, settings};
     use crate::model::builder;
@@ -5654,12 +5654,98 @@ mod cancel {
         assert_eq!(engine.dual().inverse().status(), inverse::Status::Factored);
         assert_eq!(recovered, expected_value);
     }
+
+    #[test]
+    fn mid_solve_cancellation_in_dual_iterate_and_crashed_zero_pivot_cancel_recover() {
+        let (model, expected_value) = catalogue::Catalogue::committed()
+            .into_iter()
+            .find_map(|inst| {
+                let model = Arc::new(fixture::model(&inst));
+                let mut reference =
+                    engine::Engine::new(Arc::clone(&model), settings::Settings::default());
+                let val = match reference.solve(full_request()).unwrap() {
+                    outcome::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
+                    _ => return None,
+                };
+                (reference.counters().pivots >= 80).then_some((model, val))
+            })
+            .expect("catalogue contains an instance requiring >= 80 dual pivots");
+
+        // 1. Mid-solve cancellation inside `Dual::iterate` via `Engine::solve_with_cancel`.
+        let mut engine = engine::Engine::new(Arc::clone(&model), settings::Settings::default());
+        let flag = AtomicBool::new(false);
+        // Step 0 passes; step 64 polls and trips `flag` mid-solve after real dual pivots ran.
+        engine.dual_mut().trip_cancel_after_polls(1);
+        let outcome = engine
+            .solve_with_cancel(full_request(), Some(&flag))
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            outcome::Outcome::Unsolved(outcome::Unsolved {
+                cause: outcome::Cause::Cancelled,
+                bound: None,
+            })
+        ));
+        assert!(flag.load(Ordering::Relaxed));
+        assert!(engine.counters().pivots >= 64);
+        assert_eq!(engine.dual().optimum(), dual::Optimum::Lost);
+        assert_eq!(engine.continuation(), run::Continuation::Fresh);
+
+        flag.store(false, Ordering::Relaxed);
+        let recovered = match engine.solve(full_request()).unwrap() {
+            outcome::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
+            other => panic!("expected optimal after mid-solve cancel, got {other:?}"),
+        };
+        assert_eq!(recovered, expected_value);
+
+        // 2. Cancelling a `StartBasis::Crashed` engine at 0 pivots preserves the one-time
+        // pre-pivot fallback to slack for the next uncancelled `solve()`.
+        let crashed_settings = settings::Settings {
+            dual: settings::DualRules {
+                crash: settings::Crash::Triangular,
+                ..settings::DualRules::default()
+            },
+            ..settings::Settings::default()
+        };
+        let mut crashed = engine::Engine::new(Arc::clone(&model), crashed_settings);
+        crashed.dual_mut().mark_crashed();
+        flag.store(true, Ordering::Relaxed);
+        let pre = crashed
+            .solve_with_cancel(full_request(), Some(&flag))
+            .unwrap();
+        assert!(matches!(
+            pre,
+            outcome::Outcome::Unsolved(outcome::Unsolved {
+                cause: outcome::Cause::Cancelled,
+                bound: None,
+            })
+        ));
+        assert_eq!(
+            crashed.dual().start_basis(),
+            dual::session::StartBasis::Crashed
+        );
+
+        // Clear cancel and inject a singular refactorisation fault on the crashed start: the
+        // preserved `StartBasis::Crashed` triggers the one-time fallback to slack and converges.
+        flag.store(false, Ordering::Relaxed);
+        crashed
+            .dual_mut()
+            .basis_mut()
+            .inverse_mut()
+            .fault_mut()
+            .singular = inverse::fault::Singular { after: 0, count: 1 };
+        let recovered_crashed = match crashed.solve(full_request()).unwrap() {
+            outcome::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
+            other => panic!("expected slack fallback optimal, got {other:?}"),
+        };
+        assert_eq!(recovered_crashed, expected_value);
+    }
 }
 
 mod crossover_snapshot {
     use std::sync::Arc;
 
-    use crate::dual::pricing;
+    use crate::dual::{pricing, pricing_account as account};
     use crate::engine::{self, settings};
     use crate::model::builder::fixture;
     use crate::model::builder::fixture::generator::catalogue;
@@ -5695,12 +5781,11 @@ mod crossover_snapshot {
         let after_partial = engine.crossover_snapshot();
         assert_ne!(after_partial, fresh_snapshot);
 
-        // Restoring onto a fresh engine transfers all crossover arms, phases, and EWMA statistics.
+        // Restoring onto a fresh engine transfers all crossover arms, phases, and EWMA statistics,
+        // and the target converges cleanly under subsequent solves.
         let mut target = engine::Engine::new(Arc::clone(&model), adaptive);
         target.restore_crossover(&after_partial);
         assert_eq!(target.crossover_snapshot(), after_partial);
-
-        // Solving further alters crossover state; restoring returns it identically.
         let full = solve::Request {
             budget: solve::Budget {
                 pivots: solve::Pivots::new(10_000),
@@ -5708,6 +5793,12 @@ mod crossover_snapshot {
             cutoff: None,
             bound: solve::Bound::Each,
         };
+        assert!(matches!(
+            target.solve(full).unwrap(),
+            outcome::Outcome::Optimal(_)
+        ));
+
+        // Solving further alters crossover state; restoring returns it identically.
         assert!(matches!(
             engine.solve(full).unwrap(),
             outcome::Outcome::Optimal(_)
@@ -5718,17 +5809,58 @@ mod crossover_snapshot {
         engine.restore_crossover(&after_partial);
         assert_eq!(engine.crossover_snapshot(), after_partial);
 
-        // Switching `PricingArm` via snapshot syncs adaptive pricing mode on a fresh engine.
-        let mut devex_engine = engine::Engine::new(Arc::clone(&model), adaptive);
-        devex_engine
-            .dual
-            .basis_mut()
-            .pricing_mut()
-            .switch(pricing::Mode::Devex);
-        // Trigger boundary observations so Account crossover moves onto Devex if needed, or verify
-        // restoring a fresh DSE snapshot back onto `devex_engine` keeps snapshot equality cleanly.
-        devex_engine.restore_crossover(&fresh_snapshot);
-        assert_eq!(devex_engine.crossover_snapshot(), fresh_snapshot);
-        assert_eq!(devex_engine.dual().pricing().mode(), pricing::Mode::Dse);
+        // Switching `(PricingArm::Devex, Mode::Dse)` and `(PricingArm::Dse, Mode::Devex)` both
+        // sync pricing mode and solve cleanly.
+        let mut devex_source = engine::Engine::new(Arc::clone(&model), adaptive);
+        // Drive an artificial Devex-arm snapshot via `Pricing::switch` + account observation, or
+        // capture a `Devex::Always` snapshot (whose active arm is `PricingArm::Devex`).
+        let always_devex = settings::Settings {
+            dual: settings::DualRules {
+                devex: settings::Devex::Always,
+                ..adaptive.dual
+            },
+            ..adaptive
+        };
+        let devex_snap = engine::Engine::new(Arc::clone(&model), always_devex).crossover_snapshot();
+        assert_eq!(devex_source.dual().pricing().mode(), pricing::Mode::Dse);
+        devex_source.restore_crossover(&devex_snap);
+        assert_eq!(devex_source.dual().pricing().mode(), pricing::Mode::Devex);
+        assert!(matches!(
+            devex_source.solve(full).unwrap(),
+            outcome::Outcome::Optimal(_)
+        ));
+
+        devex_source.restore_crossover(&fresh_snapshot);
+        assert_eq!(devex_source.crossover_snapshot(), fresh_snapshot);
+        assert_eq!(devex_source.dual().pricing().mode(), pricing::Mode::Dse);
+        assert!(matches!(
+            devex_source.solve(full).unwrap(),
+            outcome::Outcome::Optimal(_)
+        ));
+
+        // Non-adaptive settings (`Devex::Off`, `Devex::Always`, `Chuzr::Ranked`,
+        // `Hypersparsity::Off`) and barred accounts ignore mismatched crossover overwrites.
+        let non_adaptive = settings::Settings {
+            hypersparsity: settings::Hypersparsity::Off,
+            dual: settings::DualRules {
+                devex: settings::Devex::Off,
+                chuzr: settings::Chuzr::Ranked,
+                ..settings::DualRules::default()
+            },
+            ..settings::Settings::default()
+        };
+        let mut fixed = engine::Engine::new(Arc::clone(&model), non_adaptive);
+        let fixed_before = fixed.crossover_snapshot();
+        fixed.restore_crossover(&devex_snap);
+        assert_eq!(fixed.crossover_snapshot(), fixed_before);
+        assert_eq!(fixed.dual().pricing().mode(), pricing::Mode::Dse);
+
+        let mut barred = engine::Engine::new(Arc::clone(&model), adaptive);
+        barred.dual_mut().basis_mut().recall_devex();
+        let barred_before = barred.crossover_snapshot();
+        barred.restore_crossover(&devex_snap);
+        assert_eq!(barred.crossover_snapshot(), barred_before);
+        assert_eq!(barred.dual().pricing().mode(), pricing::Mode::Dse);
+        let _ = account::PricingArm::Dse;
     }
 }

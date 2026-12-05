@@ -79,10 +79,21 @@ impl engine::Engine {
             }));
         }
 
-        let (start_basis, before_pivots) =
-            (self.dual.take_start_basis(), self.stats.counters.pivots);
+        let (start_basis, before_pivots) = (self.dual.start_basis(), self.stats.counters.pivots);
         let fresh = self.history.continuation == run::Continuation::Fresh;
         let mut ended = self.run_once(request, cancel);
+
+        let cancelled_pre_pivot = self.stats.counters.pivots == before_pivots
+            && matches!(
+                ended,
+                Ok(run::Ended::Unsolved(outcome::Unsolved {
+                    cause: outcome::Cause::Cancelled,
+                    ..
+                }))
+            );
+        if !cancelled_pre_pivot {
+            self.dual.clear_start_basis();
+        }
 
         // A crashed starting basis that fails LU factorization/residual before any pivot falls back
         // once to the all-logical slack basis while preserving caller boxes and active objective.

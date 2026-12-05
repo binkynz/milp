@@ -320,7 +320,7 @@ mod tests {
 
     use crate::{
         column,
-        dual::pricing::weight,
+        dual::pricing_weight as weight,
         engine::{self, settings},
         index,
         model::builder,

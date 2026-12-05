@@ -12,17 +12,13 @@
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable
 //!   implementation. Dissertation, Universität Paderborn.
 
-pub(crate) mod account;
-mod candidate;
-mod devex;
-mod ranking;
-mod selection;
-pub(crate) mod weight;
-
 use std::ops::Range;
 
 use crate::counter;
-use crate::dual::{inverse, iteration, pivot, workspace};
+use crate::dual::{
+    inverse, iteration, pivot, pricing_account as account, pricing_selection as selection,
+    pricing_weight as weight, workspace,
+};
 use crate::engine::settings;
 use crate::sparse::scattered;
 use crate::state::{domain, partition};

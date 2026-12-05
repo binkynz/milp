@@ -494,7 +494,7 @@ mod tests {
     use std::cmp::Ordering;
 
     use crate::dual::pivot;
-    use crate::dual::pricing::ranking;
+    use crate::dual::pricing_ranking as ranking;
     use crate::hash;
     use crate::index::{self, Key as _};
 

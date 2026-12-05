@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use crate::dual::pricing::weight;
+use crate::dual::pricing_weight as weight;
 use crate::dual::{inverse, workspace};
 use crate::index::Key as _;
 use crate::state::partition;

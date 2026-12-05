@@ -14,7 +14,16 @@ pub(crate) mod iteration;
 mod perturbation;
 mod pivot;
 pub(crate) mod pricing;
+pub(crate) mod pricing_account;
+mod pricing_candidate;
+mod pricing_devex;
+mod pricing_ranking;
+mod pricing_selection;
+pub(crate) mod pricing_weight;
 mod ratio;
+mod ratio_breakpoint;
+mod ratio_collect;
+mod ratio_dense;
 mod recompute;
 mod recovery;
 pub(crate) mod retry;
@@ -35,6 +44,34 @@ fn cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+struct PivotTrip(Option<u32>);
+
+#[cfg(test)]
+impl PartialEq for PivotTrip {
+    fn eq(&self, _: &PivotTrip) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+impl PivotTrip {
+    fn poll(&mut self, cancel: Option<&AtomicBool>) -> bool {
+        if let Some(ref mut remaining) = self.0 {
+            if *remaining == 0 {
+                if let Some(flag) = cancel {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                self.0 = None;
+            } else {
+                *remaining -= 1;
+            }
+        }
+        cancelled(cancel)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StartOutcome {
     Started,
@@ -49,6 +86,8 @@ pub(crate) struct Dual {
     step: iteration::StepState,
     session: session::Session,
     telemetry: iteration::Telemetry,
+    #[cfg(test)]
+    pivot_trip: PivotTrip,
 }
 
 impl Dual {
@@ -88,6 +127,8 @@ impl Dual {
                 unscaled: unscaled::Unscaled::default(),
                 retried: counter::Retried::default(),
             },
+            #[cfg(test)]
+            pivot_trip: PivotTrip::default(),
         }
     }
 
@@ -119,8 +160,17 @@ impl Dual {
         self.session.start_basis = session::StartBasis::Crashed;
     }
 
-    pub(crate) fn take_start_basis(&mut self) -> session::StartBasis {
-        std::mem::take(&mut self.session.start_basis)
+    pub(crate) fn start_basis(&self) -> session::StartBasis {
+        self.session.start_basis
+    }
+
+    pub(crate) fn clear_start_basis(&mut self) {
+        self.session.start_basis = session::StartBasis::Slack;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trip_cancel_after_polls(&mut self, polls: u32) {
+        self.pivot_trip = PivotTrip(Some(polls));
     }
 
     // An engine rebuilt on fewer rows from `old`, before its basis is loaded: the factor's
@@ -436,7 +486,19 @@ impl Dual {
 
         let mut step_count = 0_u32;
         loop {
-            if (step_count & 63) == 0 && cancelled(cancel) {
+            let tripped = if (step_count & 63) == 0 {
+                #[cfg(test)]
+                {
+                    self.pivot_trip.poll(cancel)
+                }
+                #[cfg(not(test))]
+                {
+                    cancelled(cancel)
+                }
+            } else {
+                false
+            };
+            if tripped {
                 return Ok(iteration::Exit::Cancelled);
             }
             step_count = step_count.wrapping_add(1);

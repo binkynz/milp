@@ -5,7 +5,7 @@
 //! - Robert Fourer (1994). Notes on the dual simplex method. Unpublished draft report, Northwestern University, March 1994.
 //! - István Maros (2003). A generalized dual phase-2 simplex algorithm. European Journal of Operational Research 149(1):1-16.
 
-use crate::dual::ratio::{self, breakpoint, collect};
+use crate::dual::{ratio, ratio_breakpoint as breakpoint, ratio_collect as collect};
 use crate::index::Key as _;
 use crate::sparse::{bitmap, scattered};
 use crate::state::domain;
@@ -197,9 +197,7 @@ impl breakpoint::Breakpoints {
                 let unfixed = if !has_fixed {
                     0xff_u8
                 } else {
-                    let w_idx = usize::try_from(base >> 6).unwrap_or(usize::MAX);
-                    let word = fixed_words.get(w_idx).copied().unwrap_or(0);
-                    !((word >> (base & 63)) as u8)
+                    unfixed_mask(fixed_words, base)
                 };
                 let active = kept & unfixed;
                 if active != 0 {
@@ -278,9 +276,7 @@ impl breakpoint::Breakpoints {
                 let unfixed = if !has_fixed {
                     0xff_u8
                 } else {
-                    let w_idx = usize::try_from(base >> 6).unwrap_or(usize::MAX);
-                    let word = fixed_words.get(w_idx).copied().unwrap_or(0);
-                    !((word >> (base & 63)) as u8)
+                    unfixed_mask(fixed_words, base)
                 };
                 self.scan_dense_general_chunk::<BOUNDED, DIR_POS>(
                     base,
@@ -630,4 +626,12 @@ impl breakpoint::Breakpoints {
         }
         Ok(())
     }
+}
+
+#[inline]
+fn unfixed_mask(fixed_words: &[u64], base: u32) -> u8 {
+    let w_idx = usize::try_from(base >> 6).unwrap_or(usize::MAX);
+    let word = fixed_words.get(w_idx).copied().unwrap_or(0);
+    let byte = u8::try_from((word >> (base & 63)) & 0xff).unwrap_or(0);
+    !byte
 }

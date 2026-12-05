@@ -152,6 +152,8 @@ impl Factor {
         for _ in 0..=self.workspace.elimination.rows() {
             if cancelled(cancel) {
                 Factor::rollback(basic, &replacements)?;
+                self.factors.upper.reset(0);
+                self.factors.lower.clear()?;
                 return Ok(Factorised::Cancelled);
             }
             match self.attempt(basic, matrix, cancel)? {
@@ -165,6 +167,7 @@ impl Factor {
                 elimination::Completion::Cancelled => {
                     Factor::rollback(basic, &replacements)?;
                     self.factors.upper.reset(0);
+                    self.factors.lower.clear()?;
                     return Ok(Factorised::Cancelled);
                 }
                 elimination::Completion::Stuck => {}
@@ -474,6 +477,21 @@ impl Factor {
     #[cfg(test)]
     pub(crate) fn corrupt(&mut self, times: f64) -> Result<(), invariant::Error> {
         self.factors.upper.corrupt(times)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn upper_nonzeros(&self) -> usize {
+        self.factors.upper.nonzeros()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lower_nonzeros(&self) -> usize {
+        self.factors.lower.nonzeros()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trip_cancel_after(&mut self, polls: u32) {
+        self.workspace.elimination.trip_cancel_after(polls);
     }
 
     fn attempt(

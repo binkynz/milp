@@ -7,7 +7,7 @@
 //! - Robert Fourer (1994). Notes on the dual simplex method. Unpublished draft report, Northwestern University, March 1994.
 //! - István Maros (2003). A generalized dual phase-2 simplex algorithm. European Journal of Operational Research 149(1):1-16.
 
-use crate::dual::ratio::{self, breakpoint};
+use crate::dual::{ratio, ratio_breakpoint as breakpoint};
 use crate::index::Key as _;
 use crate::sparse::{bitmap, scattered};
 use crate::state::domain;

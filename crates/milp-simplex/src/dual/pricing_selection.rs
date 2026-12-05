@@ -81,6 +81,9 @@ pub(super) mod regime {
         }
 
         pub(super) fn restore(&mut self, snapshot: &Snapshot) {
+            if self.chuzr != settings::Chuzr::Gauged {
+                return;
+            }
             self.crossover = snapshot.crossover;
         }
 
@@ -109,7 +112,9 @@ use std::cmp::Ordering;
 
 use crate::counter;
 use crate::dual::pivot;
-use crate::dual::pricing::{candidate, ranking, weight};
+use crate::dual::{
+    pricing_candidate as candidate, pricing_ranking as ranking, pricing_weight as weight,
+};
 use crate::engine::settings;
 use crate::index::Key as _;
 use crate::sparse::scattered;
@@ -183,7 +188,8 @@ impl Shortlist {
     }
 
     fn is_active(&self, listed: u64) -> bool {
-        let max_dirty = Shortlist::MIN_MAX_DIRTY.max((listed as usize) / 2);
+        let max_dirty =
+            Shortlist::MIN_MAX_DIRTY.max(usize::try_from(listed / 2).unwrap_or(usize::MAX));
         self.floor.is_some()
             && self.entries.len() <= Shortlist::MAX_ENTRIES
             && self.dirty.len() <= max_dirty
@@ -866,8 +872,7 @@ impl Tally {
 
 #[cfg(test)]
 mod tests {
-    use crate::dual::pivot;
-    use crate::dual::pricing::selection;
+    use crate::dual::{pivot, pricing_selection as selection};
     use crate::index::{self, Key as _};
 
     fn chosen(candidates: &[(u32, f64)]) -> selection::Choice {

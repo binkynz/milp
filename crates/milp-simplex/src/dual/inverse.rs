@@ -224,6 +224,11 @@ impl Inverse {
         self.factor.force_amortised();
     }
 
+    #[cfg(test)]
+    pub(crate) fn fault_mut(&mut self) -> &mut fault::Fault {
+        &mut self.fault
+    }
+
     pub(crate) fn status(&self) -> Status {
         self.status
     }

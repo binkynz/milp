@@ -203,6 +203,9 @@ impl Density {
 
     /// Restores the empirical route crossover arms, fill densities, and initial seeding state.
     pub(crate) fn restore(&mut self, snapshot: &Snapshot) {
+        if self.hypersparsity == settings::Hypersparsity::Off {
+            return;
+        }
         self.channels = snapshot.channels;
         self.seeded = snapshot.seeded;
     }

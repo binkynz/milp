@@ -20,6 +20,54 @@ fn cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
+struct Cancel<'a> {
+    flag: Option<&'a AtomicBool>,
+    #[cfg(test)]
+    trip: &'a mut CancelTrip,
+}
+
+impl Cancel<'_> {
+    #[inline]
+    fn poll(&mut self) -> bool {
+        #[cfg(test)]
+        {
+            self.trip.poll(self.flag)
+        }
+        #[cfg(not(test))]
+        {
+            cancelled(self.flag)
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+struct CancelTrip(Option<u32>);
+
+#[cfg(test)]
+impl PartialEq for CancelTrip {
+    fn eq(&self, _: &CancelTrip) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+impl CancelTrip {
+    fn poll(&mut self, cancel: Option<&AtomicBool>) -> bool {
+        if let Some(ref mut remaining) = self.0 {
+            if *remaining == 0 {
+                if let Some(flag) = cancel {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                self.0 = None;
+            } else {
+                *remaining -= 1;
+            }
+        }
+        cancelled(cancel)
+    }
+}
+
 // The machinery that turns a basic list into L and U: the shape it factorises, the active
 // submatrix, the singleton passes, the Markowitz kernel and their shared marks.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +79,8 @@ pub(crate) struct Elimination {
     kernel: Kernel,
     workspace: submatrix::Workspace,
     placement: index::Vec<index::Row, Placement>,
+    #[cfg(test)]
+    trip: CancelTrip,
 }
 
 // How a factorisation attempt ended: every row pivoted, the kernel ran out of acceptable pivots
@@ -63,7 +113,14 @@ impl Elimination {
             kernel: Kernel::default(),
             workspace,
             placement: index::Vec::new(),
+            #[cfg(test)]
+            trip: CancelTrip::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trip_cancel_after(&mut self, polls: u32) {
+        self.trip = CancelTrip(Some(polls));
     }
 
     pub(crate) fn rows(&self) -> u32 {
@@ -104,6 +161,11 @@ impl Elimination {
         (upper, lower): (&mut upper::Upper, &mut eta::Etas),
         cancel: Option<&AtomicBool>,
     ) -> Result<Completion, invariant::Error> {
+        #[cfg(test)]
+        if self.trip.poll(cancel) {
+            return Ok(Completion::Cancelled);
+        }
+        #[cfg(not(test))]
         if cancelled(cancel) {
             return Ok(Completion::Cancelled);
         }
@@ -153,13 +215,18 @@ impl Elimination {
         }
         self.active.sort()?;
 
+        let mut cancel = Cancel {
+            flag: cancel,
+            #[cfg(test)]
+            trip: &mut self.trip,
+        };
         if self.prepass.run(
             basic,
             threshold,
             &mut self.active,
             (upper, lower),
             &mut self.workspace,
-            cancel,
+            &mut cancel,
         )? == Completion::Cancelled
         {
             return Ok(Completion::Cancelled);
@@ -169,7 +236,7 @@ impl Elimination {
             &mut self.active,
             (upper, lower),
             &mut self.workspace,
-            cancel,
+            &mut cancel,
         )
     }
 
@@ -235,7 +302,7 @@ impl Prepass {
         active: &mut active::Active,
         (upper, lower): (&mut upper::Upper, &mut eta::Etas),
         workspace: &mut submatrix::Workspace,
-        cancel: Option<&AtomicBool>,
+        cancel: &mut Cancel<'_>,
     ) -> Result<Completion, invariant::Error> {
         if self.column_singletons(basic, active, (upper, lower), workspace, cancel)?
             == Completion::Cancelled
@@ -251,7 +318,7 @@ impl Prepass {
         active: &mut active::Active,
         (upper, lower): (&mut upper::Upper, &mut eta::Etas),
         workspace: &mut submatrix::Workspace,
-        cancel: Option<&AtomicBool>,
+        cancel: &mut Cancel<'_>,
     ) -> Result<Completion, invariant::Error> {
         let missing = invariant::Error {
             at: "prepass::column_singletons",
@@ -270,7 +337,7 @@ impl Prepass {
         let mut steps = 0_u32;
         while let Some(&(_, position)) = self.columns.get(head) {
             head += 1;
-            if (steps & 63) == 0 && cancelled(cancel) {
+            if (steps & 63) == 0 && cancel.poll() {
                 return Ok(Completion::Cancelled);
             }
             steps = steps.wrapping_add(1);
@@ -303,7 +370,7 @@ impl Prepass {
         active: &mut active::Active,
         (upper, lower): (&mut upper::Upper, &mut eta::Etas),
         workspace: &mut submatrix::Workspace,
-        cancel: Option<&AtomicBool>,
+        cancel: &mut Cancel<'_>,
     ) -> Result<Completion, invariant::Error> {
         self.rows.clear();
         self.rows.extend(
@@ -316,7 +383,7 @@ impl Prepass {
         let mut steps = 0_u32;
         while let Some(&row) = self.rows.get(head) {
             head += 1;
-            if (steps & 63) == 0 && cancelled(cancel) {
+            if (steps & 63) == 0 && cancel.poll() {
                 return Ok(Completion::Cancelled);
             }
             steps = steps.wrapping_add(1);
@@ -395,11 +462,11 @@ impl Kernel {
         active: &mut active::Active,
         (upper, lower): (&mut upper::Upper, &mut eta::Etas),
         workspace: &mut submatrix::Workspace,
-        cancel: Option<&AtomicBool>,
+        cancel: &mut Cancel<'_>,
     ) -> Result<Completion, invariant::Error> {
         let mut steps = 0_u32;
         while active.remaining() > 0 {
-            if (steps & 63) == 0 && cancelled(cancel) {
+            if (steps & 63) == 0 && cancel.poll() {
                 return Ok(Completion::Cancelled);
             }
             steps = steps.wrapping_add(1);
@@ -571,7 +638,7 @@ impl DenseBump {
         active: &mut active::Active,
         upper: &mut upper::Upper,
         lower: &mut eta::Etas,
-        cancel: Option<&AtomicBool>,
+        cancel: &mut Cancel<'_>,
     ) -> Result<(Completion, u64), invariant::Error> {
         let missing = invariant::Error {
             at: "dense_bump::run",
@@ -614,7 +681,7 @@ impl DenseBump {
 
         let mut scanned = 0_u64;
         for step in 0..k {
-            if (step & 63) == 0 && cancelled(cancel) {
+            if (step & 63) == 0 && cancel.poll() {
                 return Ok((Completion::Cancelled, scanned));
             }
             let (found, step_scanned) = self.find_pivot(step, k, threshold, missing)?;

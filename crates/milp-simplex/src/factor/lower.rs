@@ -55,6 +55,14 @@ impl Lower {
         filled
     }
 
+    pub(crate) fn clear(&mut self) -> Result<(), invariant::Error> {
+        self.etas.clear();
+        self.rows = 0;
+        self.links.build(&self.etas, 0)?;
+        self.reach.reset(0);
+        Ok(())
+    }
+
     // The search starts afresh, as after `rebuild`.
     pub(crate) fn rewind(&mut self) {
         self.reach.rewind();

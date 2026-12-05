@@ -8,7 +8,7 @@
 //! - István Maros (2003). Computational Techniques of the Simplex Method. International Series in Operations Research & Management Science 61. Kluwer, Boston.
 //! - John J. Forrest, Donald Goldfarb (1992). Steepest-edge simplex algorithms for linear programming. Mathematical Programming 57(1-3):341-374.
 
-use crate::dual::pricing::{self, weight};
+use crate::dual::{pricing, pricing_weight as weight};
 use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::state::partition;
@@ -365,7 +365,7 @@ enum State {
 
 #[cfg(test)]
 mod tests {
-    use crate::dual::pricing::devex;
+    use crate::dual::pricing_devex as devex;
     use crate::index::{self, Key as _};
     use crate::sparse::scattered;
     use crate::state::partition;

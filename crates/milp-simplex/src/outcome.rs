@@ -33,6 +33,7 @@ pub struct Unsolved {
 }
 
 /// Reason a solve ended as [`Outcome::Unsolved`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
     /// The requested pivot budget was exhausted; calling [`crate::engine::Engine::solve`] again
