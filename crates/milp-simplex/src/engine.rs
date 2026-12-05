@@ -19,7 +19,8 @@ use crate::bound::proof;
 use crate::cut;
 use crate::hot;
 use crate::{
-    basis, certificate, counter, dual, identity, invariant, model, row, scale, state, trail,
+    basis, certificate, counter, crossover, dual, identity, invariant, model, row, scale, state,
+    trail,
 };
 
 /// Bounded-variable dual simplex LP engine holding active boxes, basis, factorization, undo trail,
@@ -97,6 +98,21 @@ impl Engine {
         diagnostics.absorb(&self.proofs.proof.tallied());
         diagnostics.path = self.stats.diagnostics.path;
         diagnostics
+    }
+
+    /// Captures an opaque [`crossover::EngineSnapshot`] of the engine's adaptive crossover
+    /// selectors (solve traversal routes, pricing mode, and CHUZR regime).
+    pub fn crossover_snapshot(&self) -> crossover::EngineSnapshot {
+        self.dual.crossover_snapshot()
+    }
+
+    /// Restores the engine's adaptive crossover selectors from `snapshot`.
+    ///
+    /// Preserves the target engine's model, dimensions, settings, basis, and bounds while
+    /// transferring the saved arms, phases, hold backoffs, and EWMA statistics across lexicographic
+    /// levels or rebuilds.
+    pub fn restore_crossover(&mut self, snapshot: &crossover::EngineSnapshot) {
+        self.dual.restore_crossover(snapshot);
     }
 
     pub(crate) fn state(&self) -> &state::State {

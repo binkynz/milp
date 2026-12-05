@@ -960,6 +960,7 @@ mod carried {
                 &mut engine.state,
                 engine.spec.problem.scaling(),
                 &mut engine.stats.counters,
+                None,
             )
             .unwrap();
 
@@ -3690,6 +3691,7 @@ mod restoration {
                 &mut engine.state,
                 engine.spec.problem.scaling(),
                 &mut engine.stats.counters,
+                None,
             )
             .unwrap();
         engine.tally();
@@ -4546,6 +4548,7 @@ mod warm_bounds {
                     &mut engine.state,
                     engine.spec.problem.scaling(),
                     &mut engine.stats.counters,
+                    None,
                 )
                 .unwrap();
             engine.tally();
@@ -5476,5 +5479,256 @@ mod whole {
                 );
             }
         }
+    }
+}
+
+mod cancel {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::dual::{self, inverse};
+    use crate::engine::{self, run, settings};
+    use crate::factor;
+    use crate::model::builder::fixture;
+    use crate::model::builder::fixture::generator::catalogue;
+    use crate::{basis, outcome, solve};
+
+    fn full_request() -> solve::Request {
+        solve::Request {
+            budget: solve::Budget {
+                pivots: solve::Pivots::new(10_000),
+            },
+            cutoff: None,
+            bound: solve::Bound::Each,
+        }
+    }
+
+    #[test]
+    fn pre_cancelled_solve_leaves_basis_intact_and_recovers_exact_optimum() {
+        let instance = catalogue::Catalogue::committed()
+            .into_iter()
+            .find(|inst| inst.rows.len() >= 20)
+            .unwrap();
+        let model = Arc::new(fixture::model(&instance));
+
+        let mut reference = engine::Engine::new(Arc::clone(&model), settings::Settings::default());
+        let expected_value = match reference.solve(full_request()).unwrap() {
+            outcome::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
+            other => panic!("expected optimal reference, got {other:?}"),
+        };
+
+        // 1. Pre-cancelled on a fresh unfactored engine.
+        let mut engine = engine::Engine::new(Arc::clone(&model), settings::Settings::default());
+        let initial_basis = engine.basis(basis::Weights::Drop);
+        let flag = AtomicBool::new(true);
+        let outcome = engine
+            .solve_with_cancel(full_request(), Some(&flag))
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            outcome::Outcome::Unsolved(outcome::Unsolved {
+                cause: outcome::Cause::Cancelled,
+                bound: None,
+            })
+        ));
+        assert_eq!(engine.dual().optimum(), dual::Optimum::Lost);
+        assert_eq!(engine.continuation(), run::Continuation::Fresh);
+        assert_eq!(engine.basis(basis::Weights::Drop), initial_basis);
+        assert!(engine.tableau().is_none());
+        assert!(engine.iterate().is_none());
+        assert_eq!(engine.bound().unwrap(), None);
+
+        flag.store(false, Ordering::Relaxed);
+        let recovered = match engine.solve(full_request()).unwrap() {
+            outcome::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
+            other => panic!("expected optimal after clearing cancel, got {other:?}"),
+        };
+        assert_eq!(recovered, expected_value);
+
+        // 2. Pre-cancelled after a budget stop resets continuation and optimum cleanly.
+        let budget_req = solve::Request {
+            budget: solve::Budget {
+                pivots: solve::Pivots::new(5),
+            },
+            cutoff: None,
+            bound: solve::Bound::Each,
+        };
+        let mut chunked = engine::Engine::new(Arc::clone(&model), settings::Settings::default());
+        let stopped = chunked.solve(budget_req).unwrap();
+        assert!(matches!(
+            stopped,
+            outcome::Outcome::Unsolved(outcome::Unsolved {
+                cause: outcome::Cause::Budget,
+                ..
+            })
+        ));
+        let stopped_basis = chunked.basis(basis::Weights::Drop);
+        flag.store(true, Ordering::Relaxed);
+        let cancelled = chunked
+            .solve_with_cancel(full_request(), Some(&flag))
+            .unwrap();
+        assert!(matches!(
+            cancelled,
+            outcome::Outcome::Unsolved(outcome::Unsolved {
+                cause: outcome::Cause::Cancelled,
+                bound: None,
+            })
+        ));
+        assert_eq!(chunked.dual().optimum(), dual::Optimum::Lost);
+        assert_eq!(chunked.continuation(), run::Continuation::Fresh);
+        assert_eq!(chunked.basis(basis::Weights::Drop), stopped_basis);
+
+        flag.store(false, Ordering::Relaxed);
+        let recovered_chunked = match chunked.solve(full_request()).unwrap() {
+            outcome::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
+            other => panic!("expected optimal after chunked cancel, got {other:?}"),
+        };
+        assert_eq!(recovered_chunked, expected_value);
+    }
+
+    #[test]
+    fn mid_factorisation_cancellation_invalidates_lu_and_recovers_on_next_solve() {
+        let instance = catalogue::Catalogue::committed()
+            .into_iter()
+            .find(|inst| inst.rows.len() >= 20)
+            .unwrap();
+        let model = Arc::new(fixture::model(&instance));
+
+        let mut reference = engine::Engine::new(Arc::clone(&model), settings::Settings::default());
+        let expected_value = match reference.solve(full_request()).unwrap() {
+            outcome::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
+            other => panic!("expected optimal reference, got {other:?}"),
+        };
+
+        let mut engine = engine::Engine::new(Arc::clone(&model), settings::Settings::default());
+        let partial = solve::Request {
+            budget: solve::Budget {
+                pivots: solve::Pivots::new(8),
+            },
+            cutoff: None,
+            bound: solve::Bound::Asked,
+        };
+        let _ = engine.solve(partial).unwrap();
+        assert_eq!(engine.dual().inverse().status(), inverse::Status::Factored);
+
+        // Simulate cancellation occurring inside refactorisation after pivots already moved the
+        // basis away from slack, followed by `solve_with_cancel`'s state-reset contract.
+        let flag = AtomicBool::new(true);
+        let scaling = engine.spec.problem.scaling().clone();
+        let factorised = engine
+            .dual
+            .basis_mut()
+            .inverse_mut()
+            .refactor(&mut engine.state, &scaling, Some(&flag))
+            .unwrap();
+        assert_eq!(factorised, factor::Factorised::Cancelled);
+        assert_eq!(
+            engine.dual().inverse().status(),
+            inverse::Status::Unfactored
+        );
+        engine.history.continuation = run::Continuation::Fresh;
+        engine.dual.conclude(dual::Optimum::Lost);
+
+        // Also verify `Dual::start` directly honours cancellation during initial factorization.
+        let started = engine
+            .dual
+            .start(
+                &mut engine.state,
+                &scaling,
+                &mut engine.stats.counters,
+                Some(&flag),
+            )
+            .unwrap();
+        assert_eq!(started, dual::StartOutcome::Cancelled);
+        assert_eq!(
+            engine.dual().inverse().status(),
+            inverse::Status::Unfactored
+        );
+
+        // Subsequent solve must detect Status::Unfactored, refactorize from state.basic(), and
+        // converge to the exact optimum.
+        let recovered = match engine.solve(full_request()).unwrap() {
+            outcome::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
+            other => panic!("expected optimal after LU invalidation, got {other:?}"),
+        };
+        assert_eq!(engine.dual().inverse().status(), inverse::Status::Factored);
+        assert_eq!(recovered, expected_value);
+    }
+}
+
+mod crossover_snapshot {
+    use std::sync::Arc;
+
+    use crate::dual::pricing;
+    use crate::engine::{self, settings};
+    use crate::model::builder::fixture;
+    use crate::model::builder::fixture::generator::catalogue;
+    use crate::{outcome, solve};
+
+    #[test]
+    fn snapshot_and_restore_preserve_crossover_arms_and_statistics() {
+        let instance = catalogue::Catalogue::committed()
+            .into_iter()
+            .find(|inst| inst.rows.len() >= 50)
+            .unwrap();
+        let model = Arc::new(fixture::model(&instance));
+        let adaptive = settings::Settings {
+            dual: settings::DualRules {
+                devex: settings::Devex::Account,
+                chuzr: settings::Chuzr::Gauged,
+                ..settings::DualRules::default()
+            },
+            ..settings::Settings::default()
+        };
+
+        let mut engine = engine::Engine::new(Arc::clone(&model), adaptive);
+        let fresh_snapshot = engine.crossover_snapshot();
+
+        let partial = solve::Request {
+            budget: solve::Budget {
+                pivots: solve::Pivots::new(25),
+            },
+            cutoff: None,
+            bound: solve::Bound::Asked,
+        };
+        let _ = engine.solve(partial).unwrap();
+        let after_partial = engine.crossover_snapshot();
+        assert_ne!(after_partial, fresh_snapshot);
+
+        // Restoring onto a fresh engine transfers all crossover arms, phases, and EWMA statistics.
+        let mut target = engine::Engine::new(Arc::clone(&model), adaptive);
+        target.restore_crossover(&after_partial);
+        assert_eq!(target.crossover_snapshot(), after_partial);
+
+        // Solving further alters crossover state; restoring returns it identically.
+        let full = solve::Request {
+            budget: solve::Budget {
+                pivots: solve::Pivots::new(10_000),
+            },
+            cutoff: None,
+            bound: solve::Bound::Each,
+        };
+        assert!(matches!(
+            engine.solve(full).unwrap(),
+            outcome::Outcome::Optimal(_)
+        ));
+        let after_full = engine.crossover_snapshot();
+        assert_ne!(after_full, after_partial);
+
+        engine.restore_crossover(&after_partial);
+        assert_eq!(engine.crossover_snapshot(), after_partial);
+
+        // Switching `PricingArm` via snapshot syncs adaptive pricing mode on a fresh engine.
+        let mut devex_engine = engine::Engine::new(Arc::clone(&model), adaptive);
+        devex_engine
+            .dual
+            .basis_mut()
+            .pricing_mut()
+            .switch(pricing::Mode::Devex);
+        // Trigger boundary observations so Account crossover moves onto Devex if needed, or verify
+        // restoring a fresh DSE snapshot back onto `devex_engine` keeps snapshot equality cleanly.
+        devex_engine.restore_crossover(&fresh_snapshot);
+        assert_eq!(devex_engine.crossover_snapshot(), fresh_snapshot);
+        assert_eq!(devex_engine.dual().pricing().mode(), pricing::Mode::Dse);
     }
 }

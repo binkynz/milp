@@ -459,19 +459,19 @@ struct RowPair {
 
 #[cfg(test)]
 mod tests {
+    use std::cmp::Ordering;
     use std::sync::Arc;
 
-    use num_bigint::BigInt;
-    use num_rational::BigRational;
-    use num_traits::Zero as _;
+    use milp_exact::integer::{self, Integer as _};
+    use milp_exact::vast;
 
     use crate::bound::{correction, effort, shift};
     use crate::engine::{self, settings};
-    use crate::exact::integer::Integer as _;
-    use crate::exact::vast;
     use crate::model::builder;
     use crate::model::builder::fixture::{between, terms};
     use crate::{column, exact, index, model, state};
+
+    type Fraction = integer::Fraction<vast::Vast>;
 
     // min x₀ + 2x₁ over x₀ + x₁ ∈ [1, 3], x₀ ∈ [0, 100] free above and x₁ ∈ [0, 5]: R₀ = 1 − y must
     // not be negative, R₁ = 2 − y is free.
@@ -538,48 +538,87 @@ mod tests {
         )
     }
 
-    fn rational(value: &exact::Value) -> BigRational {
-        let limbs = |limbs: [u64; 6]| {
-            let bytes: Vec<u8> = limbs.iter().flat_map(|limb| limb.to_le_bytes()).collect();
-            BigInt::from_bytes_le(num_bigint::Sign::Plus, &bytes)
-        };
-        let magnitude = BigRational::new(
-            limbs(value.magnitude()),
-            limbs(value.denominator()) << usize::from(value.exponent()),
-        );
-        match value.sign() {
-            std::cmp::Ordering::Less => -magnitude,
-            _ => magnitude,
+    fn vast_from_limbs(limbs: [u64; 6]) -> vast::Vast {
+        let mut acc = vast::Vast::ZERO;
+        for &limb in limbs.iter().rev() {
+            acc = acc
+                .checked_shl(64)
+                .unwrap()
+                .checked_add(&vast::Vast::from_i128(i128::from(limb)))
+                .unwrap();
         }
+        acc
     }
 
-    // The bound of (1 − λ) y′ + λ y* with the least λ in [0, 1] keeping R₀ ≥ 0, evaluated in big
-    // rationals over the same boxes.
-    fn evaluated(y: &BigRational, star: &BigRational) -> BigRational {
-        let one = BigRational::from_integer(BigInt::from(1));
-        let reduced = |y: &BigRational| &one - y;
+    fn rational(value: &exact::Value) -> Fraction {
+        let num = vast_from_limbs(value.magnitude());
+        let num = match value.sign() {
+            Ordering::Less => num.checked_neg().unwrap(),
+            Ordering::Equal | Ordering::Greater => num,
+        };
+        let den = vast_from_limbs(value.denominator())
+            .checked_shl(u32::from(value.exponent()))
+            .unwrap();
+        Fraction::new(num, den).unwrap()
+    }
+
+    fn frac(numerator: i128, denominator: i128) -> Fraction {
+        Fraction::new(
+            vast::Vast::from_i128(numerator),
+            vast::Vast::from_i128(denominator),
+        )
+        .unwrap()
+    }
+
+    fn mul_frac(a: Fraction, b: Fraction) -> Fraction {
+        Fraction::new(
+            a.numerator().checked_mul(&b.numerator()).unwrap(),
+            a.denominator().checked_mul(&b.denominator()).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn div_frac(a: Fraction, b: Fraction) -> Fraction {
+        Fraction::new(
+            a.numerator().checked_mul(&b.denominator()).unwrap(),
+            a.denominator().checked_mul(&b.numerator()).unwrap(),
+        )
+        .unwrap()
+    }
+
+    // The bound of (1 − λ) y′ + λ y* with the least λ in [0, 1] keeping R₀ ≥ 0, evaluated in exact
+    // fractions over the same boxes.
+    fn evaluated(y: Fraction, star: Fraction) -> Fraction {
+        let one = frac(1, 1);
+        let reduced = |v: Fraction| one.checked_sub(v).unwrap();
         let (a, b) = (reduced(y), reduced(star));
-        let lambda = if a < BigRational::zero() {
-            -a.clone() / (b - a)
+        let lambda = if a.numerator().signum() == Ordering::Less {
+            let neg_a = Fraction::ZERO.checked_sub(a).unwrap();
+            div_frac(neg_a, b.checked_sub(a).unwrap())
         } else {
-            BigRational::zero()
+            Fraction::ZERO
         };
-        let shifted = (&one - &lambda) * y + &lambda * star;
-        let row = if shifted > BigRational::zero() {
-            shifted.clone()
+        let shifted = mul_frac(one.checked_sub(lambda).unwrap(), y)
+            .checked_add(mul_frac(lambda, star))
+            .unwrap();
+        let row = if shifted.numerator().signum() == Ordering::Greater {
+            shifted
         } else {
-            &shifted * BigInt::from(3)
+            shifted.scaled(3).unwrap()
         };
-        let column = |r: BigRational, upper: i64| {
-            if r < BigRational::zero() {
-                r * BigInt::from(upper)
+        let column = |r: Fraction, upper: i64| {
+            if r.numerator().signum() == Ordering::Less {
+                r.scaled(upper).unwrap()
             } else {
-                BigRational::zero()
+                Fraction::ZERO
             }
         };
-        let first = reduced(&shifted);
-        let second = BigRational::from_integer(BigInt::from(2)) - &shifted;
-        row + column(first, 100) + column(second, 5)
+        let first = reduced(shifted);
+        let second = frac(2, 1).checked_sub(shifted).unwrap();
+        row.checked_add(column(first, 100))
+            .unwrap()
+            .checked_add(column(second, 5))
+            .unwrap()
     }
 
     // y* = 1/2 keeps R₀* = 1/2 strictly positive: verified, exactly the rounded dual.
@@ -631,10 +670,7 @@ mod tests {
         )
         .unwrap()
         .0;
-        let expected = evaluated(
-            &BigRational::new(BigInt::from(5), BigInt::from(2)),
-            &BigRational::new(BigInt::from(1), BigInt::from(3)),
-        );
+        let expected = evaluated(frac(5, 2), frac(1, 3));
         assert_eq!(rational(&value), expected);
         assert!(effort.operations() > 0);
     }
@@ -657,10 +693,7 @@ mod tests {
         )
         .unwrap()
         .0;
-        let expected = evaluated(
-            &BigRational::new(BigInt::from(1), BigInt::from(2)),
-            &BigRational::zero(),
-        );
+        let expected = evaluated(frac(1, 2), Fraction::ZERO);
         assert_eq!(rational(&value), expected);
     }
 
@@ -703,12 +736,12 @@ mod tests {
         )
         .unwrap();
         let correction = kept.correction().unwrap();
-        let listed: Vec<BigRational> = correction
+        let listed: Vec<Fraction> = correction
             .multipliers()
             .iter()
             .map(|(_, multiplier)| rational(multiplier))
             .collect();
-        assert_eq!(listed, vec![BigRational::from_integer(BigInt::from(1))]);
+        assert_eq!(listed, vec![frac(1, 1)]);
         assert_eq!(correction.moved(), 1);
         let total = kept
             .combination()

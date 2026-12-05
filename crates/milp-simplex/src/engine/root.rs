@@ -489,7 +489,14 @@ impl Ending {
                 cause: outcome::Cause::Numerical(_),
                 ..
             })) => Ending::Numerical,
-            Ok(outcome::Outcome::Cutoff(_)) | Err(_) => Ending::Failed,
+            Ok(
+                outcome::Outcome::Cutoff(_)
+                | outcome::Outcome::Unsolved(outcome::Unsolved {
+                    cause: outcome::Cause::Cancelled,
+                    ..
+                }),
+            )
+            | Err(_) => Ending::Failed,
         }
     }
 

@@ -1,5 +1,7 @@
 //! Expose solving, read-only optimal tableau and iterate views, and proof-binding confirmation on the engine, because callers inspect optima and verify certificates only while the engine's state matches the binding.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::bound::proof;
 use crate::engine::{self, run};
 use crate::{certificate, dual, iterate, outcome, solution, solve, state, tableau};
@@ -51,10 +53,36 @@ impl engine::Engine {
     /// violation, after which only [`Engine::renew`](engine::Engine::renew) restores a sound
     /// iterate.
     pub fn solve(&mut self, request: solve::Request) -> Result<outcome::Outcome<'_>, solve::Error> {
+        self.solve_with_cancel(request, None)
+    }
+
+    /// Solves the active LP under `request` while cooperatively polling `cancel`.
+    ///
+    /// When `cancel` is observed as `true` (with relaxed ordering) before or during factorization
+    /// or pivoting, the solve stops promptly with [`outcome::Outcome::Unsolved`] carrying
+    /// [`outcome::Cause::Cancelled`] and `bound: None`. Any partial LU factorization is marked
+    /// unfactored and continuation is reset to fresh so a subsequent uncancelled
+    /// [`Engine::solve`](engine::Engine::solve) refactorizes from the current basis and converges
+    /// cleanly.
+    pub fn solve_with_cancel(
+        &mut self,
+        request: solve::Request,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<outcome::Outcome<'_>, solve::Error> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            self.history.continuation = run::Continuation::Fresh;
+            self.dual.conclude(dual::Optimum::Lost);
+            self.proofs.proof.unbind();
+            return Ok(outcome::Outcome::Unsolved(outcome::Unsolved {
+                cause: outcome::Cause::Cancelled,
+                bound: None,
+            }));
+        }
+
         let (start_basis, before_pivots) =
             (self.dual.take_start_basis(), self.stats.counters.pivots);
         let fresh = self.history.continuation == run::Continuation::Fresh;
-        let mut ended = self.run_once(request);
+        let mut ended = self.run_once(request, cancel);
 
         // A crashed starting basis that fails LU factorization/residual before any pivot falls back
         // once to the all-logical slack basis while preserving caller boxes and active objective.
@@ -83,7 +111,7 @@ impl engine::Engine {
             self.proofs.proof = proof::Proof::new(model.rows(), model.columns());
             self.history.hot.forget();
             self.history.continuation = run::Continuation::Fresh;
-            ended = self.run_once(request);
+            ended = self.run_once(request, cancel);
         }
 
         self.history.continuation = ended
@@ -95,6 +123,10 @@ impl engine::Engine {
                 cause: outcome::Cause::Budget,
                 ..
             })) => dual::Optimum::Stopped,
+            Ok(run::Ended::Unsolved(outcome::Unsolved {
+                cause: outcome::Cause::Cancelled,
+                ..
+            })) => dual::Optimum::Lost,
             Ok(run::Ended::Unsolved(_)) => dual::Optimum::Troubled,
             _ => dual::Optimum::Lost,
         });
@@ -109,7 +141,11 @@ impl engine::Engine {
         })
     }
 
-    fn run_once(&mut self, request: solve::Request) -> Result<run::Ended, solve::Error> {
+    fn run_once(
+        &mut self,
+        request: solve::Request,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<run::Ended, solve::Error> {
         let run = run::Run::new(
             &self.spec.problem,
             &mut self.state,
@@ -119,7 +155,7 @@ impl engine::Engine {
             certificate::Binding::new(self.history.trail.mark(), self.history.version),
         );
 
-        run.solve(request, self.history.continuation)
+        run.solve(request, self.history.continuation, cancel)
     }
 
     /// Borrows a read-only [`tableau::Tableau`] over the last verified optimum's basis and factor,

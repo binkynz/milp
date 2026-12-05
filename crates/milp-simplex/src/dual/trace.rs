@@ -465,7 +465,7 @@ mod tests {
                 settings::Settings::default().dual.refactor,
             ),
         );
-        inverse.refactor(&mut state, scaling).unwrap();
+        inverse.refactor(&mut state, scaling, None).unwrap();
         let mut recompute = recompute::Recompute::new(scaling.rows());
         let tolerances = tolerance::Tolerances::default();
         recompute

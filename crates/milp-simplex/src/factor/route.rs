@@ -193,6 +193,20 @@ impl Density {
         self.seeded = old.seeded;
     }
 
+    /// Captures the empirical route crossover arms, fill densities, and initial seeding state.
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            channels: self.channels,
+            seeded: self.seeded,
+        }
+    }
+
+    /// Restores the empirical route crossover arms, fill densities, and initial seeding state.
+    pub(crate) fn restore(&mut self, snapshot: &Snapshot) {
+        self.channels = snapshot.channels;
+        self.seeded = snapshot.seeded;
+    }
+
     /// Seeds step-0 arms from the initial factor fill density before any solves run.
     pub(crate) fn seed_from_factor(&mut self, factor_nonzeros: usize, rows: u32) {
         if self.seeded == Seeded::ByFactor || rows == 0 {
@@ -316,6 +330,13 @@ pub(crate) enum Route {
     Sweep(scattered::Mode),
     Walk,
     Reach,
+}
+
+/// Opaque snapshot of the FTRAN and BTRAN empirical route crossover controllers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    channels: Channels,
+    seeded: Seeded,
 }
 
 impl Route {

@@ -38,6 +38,10 @@ pub enum Cause {
     /// The requested pivot budget was exhausted; calling [`crate::engine::Engine::solve`] again
     /// with no intervening state mutations continues from where the solve stopped.
     Budget,
+    /// Cooperative cancellation was requested via the caller-supplied flag passed to
+    /// [`crate::engine::Engine::solve_with_cancel`]; calling [`crate::engine::Engine::solve`]
+    /// afterwards starts fresh from the engine's current basis without corrupting state.
+    Cancelled,
     /// Numerical difficulty prevented certifying an optimum or infeasibility certificate.
     Numerical(Trouble),
 }

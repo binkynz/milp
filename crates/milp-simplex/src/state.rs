@@ -369,8 +369,9 @@ impl State {
         &mut self,
         factor: &mut factor::Factor,
         matrix: &sparse::Lines<index::Row, f64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<factor::Factorised, invariant::Error> {
-        let factorised = self.partition.factorise(factor, matrix)?;
+        let factorised = self.partition.factorise(factor, matrix, cancel)?;
 
         if let factor::Factorised::Repaired { replacements } = &factorised {
             self.moved.lose();

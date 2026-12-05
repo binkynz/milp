@@ -40,7 +40,7 @@
 //! | [`certificate`] | Exact [`certificate::Farkas`] infeasibility proofs, [`certificate::Binding`], and confirmation errors |
 //! | [`exact`] | 384-bit rational [`exact::Value`] with exact rounding (`ceil`, `floor`, `exceeds`, `steps_within`) |
 //! | [`basis`], [`hot`], [`trail`], [`cut`] | 2-bit [`basis::Snapshot`], single-slot [`hot::Hold`], undo [`trail::Mark`], and cut batch accounting |
-//! | [`tolerance`], [`counter`], [`invariant`] | Scaled-space [`tolerance::Tolerances`], deterministic [`counter::Counters`] & [`counter::Diagnostics`], and [`invariant::Error`] |
+//! | [`tolerance`], [`counter`], [`crossover`], [`invariant`] | Scaled-space [`tolerance::Tolerances`], deterministic [`counter::Counters`] & [`counter::Diagnostics`], opaque [`crossover::EngineSnapshot`], and [`invariant::Error`] |
 //!
 //! # Quick Start
 //!
@@ -106,6 +106,7 @@ pub mod certificate;
 pub mod coefficient;
 pub mod column;
 pub mod counter;
+pub mod crossover;
 pub mod cut;
 pub mod engine;
 pub mod exact;
@@ -126,7 +127,6 @@ pub mod term;
 pub mod tolerance;
 pub mod trail;
 
-pub(crate) mod crossover;
 pub(crate) mod dual;
 pub(crate) mod factor;
 pub(crate) mod hash;

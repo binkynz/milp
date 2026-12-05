@@ -8,6 +8,8 @@
 //! - István Maros (2003). Computational Techniques of the Simplex Method. International Series in Operations Research & Management Science 61. Kluwer, Boston.
 //! - John J. Forrest, Donald Goldfarb (1992). Steepest-edge simplex algorithms for linear programming. Mathematical Programming 57(1-3):341-374.
 
+use std::sync::atomic::AtomicBool;
+
 use crate::dual::pricing::weight;
 use crate::dual::{basis, inverse, perturbation, pivot, ratio, recovery, trace, unscaled};
 use crate::factor::policy;
@@ -68,6 +70,7 @@ impl<'d> Iteration<'d> {
         counters: &mut counter::Counters,
         leaving: pivot::Leaving,
         attempt: recovery::Attempt,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Option<Exit>, invariant::Error> {
         let leaving = self.btran_with_repick(state, leaving, attempt)?;
         if !leaving.infeasibility.is_finite() {
@@ -100,7 +103,7 @@ impl<'d> Iteration<'d> {
         match choice {
             ratio::Choice::Enter { var, alpha, step } => {
                 let pivot = pivot::Pivot::new(leaving, var, step, alpha);
-                self.enter(state, scaling, counters, pivot)
+                self.enter(state, scaling, counters, pivot, cancel)
             }
             ratio::Choice::Ray => {
                 counters.found_ray();
@@ -110,7 +113,7 @@ impl<'d> Iteration<'d> {
                 self.step.recovery.block(position);
                 Ok(None)
             }
-            ratio::Choice::Hidden => self.hidden(state, scaling, counters, position),
+            ratio::Choice::Hidden => self.hidden(state, scaling, counters, position, cancel),
         }
     }
 
@@ -156,6 +159,7 @@ impl<'d> Iteration<'d> {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         pivot: pivot::Pivot,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Option<Exit>, invariant::Error> {
         let position = pivot.position();
         let alpha = self
@@ -165,7 +169,7 @@ impl<'d> Iteration<'d> {
         let tolerances = self.basis.tolerances();
         let drift = match self.basis.inverse().agreement(pivot.priced(), alpha) {
             tolerance::Agreement::Reject => {
-                return self.reject(state, scaling, counters, position, pivot.entering());
+                return self.reject(state, scaling, counters, position, pivot.entering(), cancel);
             }
             tolerance::Agreement::Agree => None,
             tolerance::Agreement::Drifting => Some(policy::Reason::PivotMismatch),
@@ -199,11 +203,16 @@ impl<'d> Iteration<'d> {
 
         let reason = reason.or(drift);
         if let Some(reason) = reason {
-            let verified =
-                self.basis
-                    .rebuild(state, scaling, counters, &mut self.step.budget, reason)?;
-            if let Some(trouble) = self.step.recovery.rebuilt(verified, state.partition()) {
-                return Ok(Some(Exit::Trouble(trouble)));
+            let verified = self.basis.rebuild(
+                state,
+                scaling,
+                counters,
+                &mut self.step.budget,
+                reason,
+                cancel,
+            )?;
+            if let Some(exit) = self.step.recovery.rebuilt(verified, state.partition()) {
+                return Ok(Some(exit));
             }
         }
         self.basis
@@ -240,6 +249,7 @@ impl<'d> Iteration<'d> {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         position: index::Position,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Option<Exit>, invariant::Error> {
         if !self.basis.inverse().stale() {
             self.step.recovery.block(position);
@@ -247,14 +257,15 @@ impl<'d> Iteration<'d> {
         }
 
         let reason = policy::Reason::HiddenSlope;
-        let verified =
-            self.basis
-                .rebuild(state, scaling, counters, &mut self.step.budget, reason)?;
-        Ok(self
-            .step
-            .recovery
-            .rebuilt(verified, state.partition())
-            .map(Exit::Trouble))
+        let verified = self.basis.rebuild(
+            state,
+            scaling,
+            counters,
+            &mut self.step.budget,
+            reason,
+            cancel,
+        )?;
+        Ok(self.step.recovery.rebuilt(verified, state.partition()))
     }
 
     // The pair is made tabu so the deterministic replay after the refactorisation cannot choose
@@ -266,6 +277,7 @@ impl<'d> Iteration<'d> {
         counters: &mut counter::Counters,
         position: index::Position,
         entering: index::Var,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Option<Exit>, invariant::Error> {
         let reason = policy::Reason::PivotMismatch;
         counters.rejected();
@@ -278,14 +290,15 @@ impl<'d> Iteration<'d> {
             return Ok(Some(Exit::Trouble(outcome::Trouble::PivotInstability)));
         }
 
-        let verified =
-            self.basis
-                .rebuild(state, scaling, counters, &mut self.step.budget, reason)?;
-        Ok(self
-            .step
-            .recovery
-            .rebuilt(verified, state.partition())
-            .map(Exit::Trouble))
+        let verified = self.basis.rebuild(
+            state,
+            scaling,
+            counters,
+            &mut self.step.budget,
+            reason,
+            cancel,
+        )?;
+        Ok(self.step.recovery.rebuilt(verified, state.partition()))
     }
 }
 
@@ -516,5 +529,6 @@ pub(crate) enum Exit {
     },
     Cutoff,
     Budget,
+    Cancelled,
     Trouble(outcome::Trouble),
 }

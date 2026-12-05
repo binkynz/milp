@@ -173,7 +173,8 @@ mod cycle {
         }
         let mut counters = counter::Counters::default();
         dual.begin(solve::Pivots::new(1_000), None);
-        dual.start(&mut state, &scaling, &mut counters).unwrap();
+        dual.start(&mut state, &scaling, &mut counters, None)
+            .unwrap();
         let position = index::Position::from_slot(0);
         let mut caught = Caught {
             cycles: 0,
@@ -236,7 +237,7 @@ mod cycle {
             let refactorisations = counters.rebuilds.update_limit + counters.rebuilds.amortised;
             let exit = dual
                 .iteration()
-                .enter(&mut state, &scaling, &mut counters, pivot)
+                .enter(&mut state, &scaling, &mut counters, pivot, None)
                 .unwrap();
             assert_eq!(exit, None);
             if counters.cycles > 0 && caught.refactorisations_before.is_none() {
@@ -251,7 +252,8 @@ mod cycle {
         caught.pivots = counters.pivots;
         caught.amortised = counters.rebuilds.amortised;
         assert_eq!(
-            dual.iterate(&mut state, &scaling, &mut counters).unwrap(),
+            dual.iterate(&mut state, &scaling, &mut counters, None)
+                .unwrap(),
             iteration::Exit::Optimal
         );
         if entering == Entering::Ring {
@@ -564,7 +566,8 @@ mod remedies {
         let mut dual = dual::Dual::new(&scaling, settings);
         let mut counters = counter::Counters::default();
         dual.begin(solve::Pivots::new(1_000), None);
-        dual.start(&mut state, &scaling, &mut counters).unwrap();
+        dual.start(&mut state, &scaling, &mut counters, None)
+            .unwrap();
 
         let weights = dual.basis.pricing_mut();
         weights.switch(pricing::Mode::Devex);
@@ -604,7 +607,8 @@ mod remedies {
         let mut dual = dual::Dual::new(&scaling, settings);
         let mut counters = counter::Counters::default();
         dual.begin(solve::Pivots::new(1_000), None);
-        dual.start(&mut state, &scaling, &mut counters).unwrap();
+        dual.start(&mut state, &scaling, &mut counters, None)
+            .unwrap();
 
         let weights = dual.basis.pricing_mut();
         weights.switch(pricing::Mode::Devex);
@@ -656,7 +660,8 @@ mod remedies {
         let mut counters = counter::Counters::default();
 
         dual.begin(solve::Pivots::new(1_000), None);
-        dual.start(&mut state, &scaling, &mut counters).unwrap();
+        dual.start(&mut state, &scaling, &mut counters, None)
+            .unwrap();
 
         // Place x0 at its steering upper bound with zero reduced cost (opposing basic x1).
         let v0 = index::Var::from_slot(0);
@@ -702,7 +707,7 @@ mod remedies {
             .unwrap();
         state.set_reduced(v0, 0.0).unwrap();
         dual.basis
-            .refactor(&mut state, &scaling, &mut counters, None)
+            .refactor(&mut state, &scaling, &mut counters, None, None)
             .unwrap();
         state.lose_moved();
         dual.basis.primal(&mut state, &scaling).unwrap();
@@ -715,7 +720,7 @@ mod remedies {
 
         // First failure switches Loose -> Strict without retreating.
         assert_eq!(
-            dual.unconfirmed(&model, &mut state, &scaling, &mut counters)
+            dual.unconfirmed(&model, &mut state, &scaling, &mut counters, None)
                 .unwrap(),
             None
         );
@@ -726,7 +731,7 @@ mod remedies {
 
         // Second failure retreats v0 off its steering upper bound to Lower and recomputes x_B.
         assert_eq!(
-            dual.unconfirmed(&model, &mut state, &scaling, &mut counters)
+            dual.unconfirmed(&model, &mut state, &scaling, &mut counters, None)
                 .unwrap(),
             None
         );
@@ -743,9 +748,9 @@ mod remedies {
 
         // Third failure stops with Numerical(Vertex).
         assert_eq!(
-            dual.unconfirmed(&model, &mut state, &scaling, &mut counters)
+            dual.unconfirmed(&model, &mut state, &scaling, &mut counters, None)
                 .unwrap(),
-            Some(outcome::Trouble::Vertex)
+            Some(outcome::Cause::Numerical(outcome::Trouble::Vertex))
         );
 
         // If the bound was narrowed away from the built steering bound, it is not retreated.
@@ -761,18 +766,20 @@ mod remedies {
         narrowed.set_reduced(v0, 0.0).unwrap();
         let mut dual2 = dual::Dual::new(&scaling, settings::Settings::default());
         dual2.begin(solve::Pivots::new(1_000), None);
-        dual2.start(&mut narrowed, &scaling, &mut counters).unwrap();
+        dual2
+            .start(&mut narrowed, &scaling, &mut counters, None)
+            .unwrap();
         assert_eq!(
             dual2
-                .unconfirmed(&model, &mut narrowed, &scaling, &mut counters)
+                .unconfirmed(&model, &mut narrowed, &scaling, &mut counters, None)
                 .unwrap(),
             None
         );
         assert_eq!(
             dual2
-                .unconfirmed(&model, &mut narrowed, &scaling, &mut counters)
+                .unconfirmed(&model, &mut narrowed, &scaling, &mut counters, None)
                 .unwrap(),
-            Some(outcome::Trouble::Vertex)
+            Some(outcome::Cause::Numerical(outcome::Trouble::Vertex))
         );
     }
 
@@ -808,7 +815,8 @@ mod remedies {
         let mut dual = dual::Dual::new(&scaling, settings);
         let mut counters = counter::Counters::default();
         dual.begin(solve::Pivots::new(1_000), None);
-        dual.start(&mut state, &scaling, &mut counters).unwrap();
+        dual.start(&mut state, &scaling, &mut counters, None)
+            .unwrap();
 
         dual.basis.pricing_mut().switch(pricing::Mode::Devex);
         dual.basis
@@ -818,7 +826,7 @@ mod remedies {
         assert_eq!(dual.basis.pricing().mode(), pricing::Mode::Devex);
 
         assert_eq!(
-            dual.unconfirmed(&model, &mut state, &scaling, &mut counters)
+            dual.unconfirmed(&model, &mut state, &scaling, &mut counters, None)
                 .unwrap(),
             None
         );
@@ -853,7 +861,9 @@ mod remedies {
         let mut state2 = state::State::slack(&model, &scaling);
         let mut dual2 = dual::Dual::new(&scaling, settings);
         dual2.begin(solve::Pivots::new(1_000), None);
-        dual2.start(&mut state2, &scaling, &mut counters).unwrap();
+        dual2
+            .start(&mut state2, &scaling, &mut counters, None)
+            .unwrap();
         dual2.basis.pricing_mut().switch(pricing::Mode::Devex);
         dual2
             .basis
@@ -870,7 +880,7 @@ mod remedies {
 
         assert_eq!(
             dual2
-                .unconfirmed(&model, &mut state2, &scaling, &mut counters)
+                .unconfirmed(&model, &mut state2, &scaling, &mut counters, None)
                 .unwrap(),
             None
         );
@@ -924,7 +934,8 @@ mod remedies {
         let mut dual = dual::Dual::new(&scaling, settings);
         let mut counters = counter::Counters::default();
         dual.begin(solve::Pivots::new(1_000), None);
-        dual.start(&mut state, &scaling, &mut counters).unwrap();
+        dual.start(&mut state, &scaling, &mut counters, None)
+            .unwrap();
 
         // Row 0 has tiny drifted weight 0.001 (score 1/0.001 = 1000) while row 3 has exact weight 1.0
         // (score 16/1 = 16). Exact ||rho_0||^2 = 1.0 > 4 * 0.001, so refresh demotes row 0 and
@@ -951,6 +962,7 @@ mod remedies {
                 &mut counters,
                 initial,
                 crate::dual::recovery::Attempt::First,
+                None,
             )
             .unwrap();
         // Row 0 was refreshed to exact weight 1.0 and stayed unpivoted (still logical); row 3 pivoted.
@@ -981,7 +993,9 @@ mod remedies {
         let mut state2 = state::State::slack(&model, &scaling);
         let mut dual2 = dual::Dual::new(&scaling, settings);
         dual2.begin(solve::Pivots::new(1_000), None);
-        dual2.start(&mut state2, &scaling, &mut counters).unwrap();
+        dual2
+            .start(&mut state2, &scaling, &mut counters, None)
+            .unwrap();
         // Scores: row 0 (1/0.0001 = 10000), row 1 (4/0.001 = 4000), row 2 (9/0.01 = 900), row 3 (16/1 = 16).
         // Initial: row 0 -> repick 1: row 1 -> repick 2: row 2 (stops at cap = 2, pivots row 2!).
         dual2
@@ -1003,6 +1017,7 @@ mod remedies {
                 &mut counters,
                 initial2,
                 crate::dual::recovery::Attempt::First,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -1025,7 +1040,9 @@ mod remedies {
         let mut state3 = state::State::slack(&model, &scaling);
         let mut dual3 = dual::Dual::new(&scaling, settings);
         dual3.begin(solve::Pivots::new(1_000), None);
-        dual3.start(&mut state3, &scaling, &mut counters).unwrap();
+        dual3
+            .start(&mut state3, &scaling, &mut counters, None)
+            .unwrap();
         dual3
             .basis
             .pricing_mut()
@@ -1044,6 +1061,7 @@ mod remedies {
                 &mut counters,
                 initial3,
                 crate::dual::recovery::Attempt::Retry,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -1089,12 +1107,20 @@ mod retried {
         let mut dual = dual::Dual::new(&scaling, settings);
         let mut counters = crate::counter::Counters::default();
         dual.begin(crate::solve::Pivots::new(1_000), None);
-        dual.start(&mut state, &scaling, &mut counters).unwrap();
+        dual.start(&mut state, &scaling, &mut counters, None)
+            .unwrap();
         dual.step.progress.rebase(-3.0);
 
         let exponent = state.costs().exponent();
-        dual.retry(&mut state, &scaling, &mut counters, exponent - 2, None)
-            .unwrap();
+        dual.retry(
+            &mut state,
+            &scaling,
+            &mut counters,
+            exponent - 2,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(state.costs().exponent(), exponent - 2);
         assert!(!dual.step.progress.stalled(-11.5, 1));
         assert!(dual.step.progress.stalled(-11.5, 1));
@@ -1775,7 +1801,7 @@ fn started(
     let mut counters = counter::Counters::default();
 
     dual.begin(crate::solve::Pivots::new(1_000), None);
-    dual.start(state, scaling, &mut counters).unwrap();
+    dual.start(state, scaling, &mut counters, None).unwrap();
     (dual, counters)
 }
 
@@ -1804,7 +1830,7 @@ fn a_pivot_whose_priced_sign_disagrees_with_the_fresh_column_is_rejected_and_mad
     let pivot = pivot::Pivot::new(below_lower(), entering, 1.0, 1.0);
     let exit = dual
         .iteration()
-        .enter(&mut state, &scaling, &mut counters, pivot)
+        .enter(&mut state, &scaling, &mut counters, pivot, None)
         .unwrap();
 
     assert_eq!(exit, None);
@@ -1836,7 +1862,7 @@ fn a_pivot_that_agrees_only_loosely_is_taken_and_refactorised_after() {
 
     let pivot = pivot::Pivot::new(below_lower(), entering, 1.0, -(1.0 + 1e-8));
     dual.iteration()
-        .enter(&mut state, &scaling, &mut counters, pivot)
+        .enter(&mut state, &scaling, &mut counters, pivot, None)
         .unwrap();
 
     assert_eq!(counters.rejected_pivots, 0);
@@ -1872,6 +1898,7 @@ fn a_row_whose_only_entering_choice_is_tabu_waits_instead_of_stepping_past_it() 
             &mut counters,
             leaving,
             recovery::Attempt::First,
+            None,
         )
         .unwrap();
 
@@ -1880,7 +1907,9 @@ fn a_row_whose_only_entering_choice_is_tabu_waits_instead_of_stepping_past_it() 
     assert_eq!(counters.pivots, 0);
     assert_eq!(state.price().reduced(entering).unwrap(), 1.0);
 
-    let exit = dual.iterate(&mut state, &scaling, &mut counters).unwrap();
+    let exit = dual
+        .iterate(&mut state, &scaling, &mut counters, None)
+        .unwrap();
 
     assert_eq!(exit, iteration::Exit::Optimal);
     assert_eq!(counters.pivots, 1);

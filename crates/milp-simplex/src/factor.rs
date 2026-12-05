@@ -19,10 +19,17 @@ mod scratch;
 mod submatrix;
 mod upper;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::counter;
 use crate::engine::settings;
 use crate::sparse::scattered;
 use crate::{index, invariant, sparse};
+
+#[inline]
+fn cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
 
 // B = L·U with Forrest-Tomlin row etas R carried between factorisations, and the work its
 // solves and factorisations have done since the last time it was taken.
@@ -62,6 +69,7 @@ pub(crate) enum Factorised {
     Repaired {
         replacements: Vec<(index::Position, index::Var)>,
     },
+    Cancelled,
 }
 
 impl Factor {
@@ -107,26 +115,59 @@ impl Factor {
         self.schedule.density.carry(&old.schedule.density);
     }
 
+    pub(crate) fn route_snapshot(&self) -> route::Snapshot {
+        self.schedule.density.snapshot()
+    }
+
+    pub(crate) fn restore_route(&mut self, snapshot: &route::Snapshot) {
+        self.schedule.density.restore(snapshot);
+    }
+
+    #[cfg(test)]
     pub(crate) fn factorise(
         &mut self,
         basic: &mut index::Vec<index::Position, index::Var>,
         matrix: &sparse::Lines<index::Row, f64>,
+    ) -> Result<Factorised, invariant::Error> {
+        self.factorise_with_cancel(basic, matrix, None)
+    }
+
+    pub(crate) fn factorise_with_cancel(
+        &mut self,
+        basic: &mut index::Vec<index::Position, index::Var>,
+        matrix: &sparse::Lines<index::Row, f64>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Factorised, invariant::Error> {
         if !self.workspace.elimination.fits(basic, matrix) {
             return Err(invariant::Error {
                 at: "factor::factorise",
             });
         }
+        if cancelled(cancel) {
+            return Ok(Factorised::Cancelled);
+        }
 
         self.schedule.policy.rebuilding();
         let mut replacements = Vec::new();
         for _ in 0..=self.workspace.elimination.rows() {
-            if self.attempt(basic, matrix)? == elimination::Completion::Complete {
-                return Ok(if replacements.is_empty() {
-                    Factorised::Complete
-                } else {
-                    Factorised::Repaired { replacements }
-                });
+            if cancelled(cancel) {
+                Factor::rollback(basic, &replacements)?;
+                return Ok(Factorised::Cancelled);
+            }
+            match self.attempt(basic, matrix, cancel)? {
+                elimination::Completion::Complete => {
+                    return Ok(if replacements.is_empty() {
+                        Factorised::Complete
+                    } else {
+                        Factorised::Repaired { replacements }
+                    });
+                }
+                elimination::Completion::Cancelled => {
+                    Factor::rollback(basic, &replacements)?;
+                    self.factors.upper.reset(0);
+                    return Ok(Factorised::Cancelled);
+                }
+                elimination::Completion::Stuck => {}
             }
 
             self.workspace
@@ -137,6 +178,19 @@ impl Factor {
         Err(invariant::Error {
             at: "factor::factorise repeated repair",
         })
+    }
+
+    fn rollback(
+        basic: &mut index::Vec<index::Position, index::Var>,
+        replacements: &[(index::Position, index::Var)],
+    ) -> Result<(), invariant::Error> {
+        let missing = invariant::Error {
+            at: "factor::rollback",
+        };
+        for &(position, displaced) in replacements.iter().rev() {
+            *basic.get_mut(position).ok_or(missing)? = displaced;
+        }
+        Ok(())
     }
 
     pub(crate) fn ftran(
@@ -426,6 +480,7 @@ impl Factor {
         &mut self,
         basic: &index::Vec<index::Position, index::Var>,
         matrix: &sparse::Lines<index::Row, f64>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<elimination::Completion, invariant::Error> {
         self.factors.update.clear();
         self.workspace.scratch.discard_spike();
@@ -433,11 +488,18 @@ impl Factor {
         let (elimination, upper) = (&mut self.workspace.elimination, &mut self.factors.upper);
         let threshold = self.schedule.policy.threshold();
         let completion = self.factors.lower.rebuild(elimination.rows(), |etas| {
-            elimination.run(basic, matrix, threshold, upper, etas)
+            let completion = elimination.run(basic, matrix, threshold, (upper, etas), cancel)?;
+            if completion == elimination::Completion::Cancelled {
+                etas.clear();
+            }
+            Ok(completion)
         })?;
         let scanned = self.workspace.elimination.take_scanned();
         self.stats.touched.kernel = self.stats.touched.kernel.saturating_add(scanned);
         let eliminated = self.workspace.elimination.take_eliminated();
+        if completion == elimination::Completion::Cancelled {
+            return Ok(elimination::Completion::Cancelled);
+        }
 
         let rows = self.workspace.elimination.rows() as usize;
         let built = u64::try_from(

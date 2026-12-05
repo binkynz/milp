@@ -63,7 +63,7 @@ impl Trust {
         self.standing = match verified {
             basis::Verified::Trusted(_) => Standing::Verified(Drift::NONE),
             basis::Verified::Carried => self.standing,
-            basis::Verified::Trouble(_) => Standing::Unverified,
+            basis::Verified::Trouble(_) | basis::Verified::Cancelled => Standing::Unverified,
         };
     }
 }

@@ -1575,6 +1575,55 @@ fn dense_trailing_block_lu_solves_and_repairs_singular() {
     sing.assert_nonsingular(&mut sing_factor, &sing_basic, &mut Rng(12));
 }
 
+#[test]
+fn cancelled_factorise_leaves_basic_intact_and_recovers_on_retry() {
+    use std::sync::atomic::AtomicBool;
+
+    let n = 80_u32;
+    let cols: Vec<Vec<(index::Row, f64)>> = (0..n)
+        .map(|c| {
+            (0..n)
+                .map(|r| {
+                    let c_eff = if c == n - 1 { 0 } else { c };
+                    let diag = if r == c_eff { 100.0 } else { 0.0 };
+                    let off = if (r + c_eff) % 7 == 0 { 0.5 } else { 0.0 };
+                    (index::Row::from_slot(r), diag + off)
+                })
+                .collect()
+        })
+        .collect();
+    let problem = Problem {
+        name: "cancel_sing".to_owned(),
+        rows: n,
+        structurals: n,
+        matrix: sparse::Lines::from_lines(cols),
+        largest: 101.0,
+    };
+    let mut factor = problem.factor();
+    let original: index::Vec<index::Position, index::Var> =
+        (0..n).map(|c| problem.var(c)).collect();
+    let mut basic = original.clone();
+    let flag = AtomicBool::new(true);
+
+    assert_eq!(
+        factor
+            .factorise_with_cancel(&mut basic, &problem.matrix, Some(&flag))
+            .unwrap(),
+        Factorised::Cancelled
+    );
+    assert_eq!(basic, original);
+
+    // Clearing the flag lets factorise run cleanly and repair the singular basis.
+    flag.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(matches!(
+        factor
+            .factorise_with_cancel(&mut basic, &problem.matrix, Some(&flag))
+            .unwrap(),
+        Factorised::Repaired { .. }
+    ));
+    problem.assert_nonsingular(&mut factor, &basic, &mut Rng(99));
+}
+
 fn bits(values: &[f64]) -> Vec<u64> {
     values.iter().map(|value| value.to_bits()).collect()
 }

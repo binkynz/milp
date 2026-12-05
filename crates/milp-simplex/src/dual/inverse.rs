@@ -118,6 +118,8 @@ pub(crate) mod fault {
     }
 }
 
+use std::sync::atomic::AtomicBool;
+
 use crate::counter;
 #[cfg(test)]
 use crate::dual::recompute;
@@ -178,6 +180,14 @@ impl Inverse {
         self.distrust = old.distrust;
     }
 
+    pub(crate) fn route_snapshot(&self) -> route::Snapshot {
+        self.factor.route_snapshot()
+    }
+
+    pub(crate) fn restore_route(&mut self, snapshot: &route::Snapshot) {
+        self.factor.restore_route(snapshot);
+    }
+
     pub(crate) fn resume(&mut self, held: &Inverse) {
         self.factor.resume(&held.factor);
         self.status = held.status;
@@ -222,23 +232,32 @@ impl Inverse {
         &mut self,
         state: &mut state::State,
         scaling: &scale::Scaling,
+        cancel: Option<&AtomicBool>,
     ) -> Result<factor::Factorised, invariant::Error> {
         #[cfg(test)]
         if let Some(matrix) = self.fault.matrix(state, scaling.by_column()) {
-            let factorised = state.factorise(&mut self.factor, &matrix)?;
-            self.status = Status::Factored;
+            let factorised = state.factorise(&mut self.factor, &matrix, cancel)?;
             self.tested = Tested::Untested;
+            self.status = match factorised {
+                factor::Factorised::Complete | factor::Factorised::Repaired { .. } => {
+                    Status::Factored
+                }
+                factor::Factorised::Cancelled => Status::Unfactored,
+            };
             return Ok(factorised);
         }
 
-        let factorised = state.factorise(&mut self.factor, scaling.by_column())?;
+        let factorised = state.factorise(&mut self.factor, scaling.by_column(), cancel)?;
 
         #[cfg(test)]
         {
             self.fault.corruption = fault::Corruption::Clean;
         }
-        self.status = Status::Factored;
         self.tested = Tested::Untested;
+        self.status = match factorised {
+            factor::Factorised::Complete | factor::Factorised::Repaired { .. } => Status::Factored,
+            factor::Factorised::Cancelled => Status::Unfactored,
+        };
         Ok(factorised)
     }
 

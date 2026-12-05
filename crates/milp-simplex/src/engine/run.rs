@@ -1,5 +1,7 @@
 //! Turn every dual exit into an exact proof, a retry, or an unsolved stop with at most an exact bound, and continue a budget-cut solve only on an untouched engine, so float results are never reported as proven and chunked solves follow the one-call path.
 
+use std::sync::atomic::AtomicBool;
+
 use crate::bound::{self, proof, vertex};
 use crate::dual::{iteration, retry, unscaled};
 use crate::{certificate, counter, dual, outcome, solve, state};
@@ -71,6 +73,7 @@ impl<'e> Run<'e> {
         mut self,
         request: solve::Request,
         continuation: Continuation,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Ended, solve::Error> {
         let problem = self.problem;
         let (model, scaling) = (problem.model(), problem.scaling());
@@ -89,18 +92,31 @@ impl<'e> Run<'e> {
             Continuation::Fresh => {
                 let cutoff = retry::Retry::scaled_cutoff(self.state, request.cutoff);
                 self.dual.begin(request.budget.pivots, cutoff);
-                self.dual.start(self.state, scaling, self.counters)?;
+                if self
+                    .dual
+                    .start(self.state, scaling, self.counters, cancel)?
+                    == dual::StartOutcome::Cancelled
+                {
+                    self.dual.leave(self.state, self.counters, None);
+                    self.proof.unbind();
+                    return Ok(Ended::Unsolved(outcome::Unsolved {
+                        cause: outcome::Cause::Cancelled,
+                        bound: None,
+                    }));
+                }
             }
         }
 
         // Every return leaves the active objective at the model's exponent, before the proof
         // reads the iterate.
         let cause = loop {
-            let exit = self.dual.iterate(self.state, scaling, self.counters)?;
-            let step = self.step(exit, request.cutoff)?;
+            let exit = self
+                .dual
+                .iterate(self.state, scaling, self.counters, cancel)?;
+            let step = self.step(exit, request.cutoff, cancel)?;
             let ending = match &step {
                 Step::Continue => continue,
-                Step::Stop(outcome::Cause::Budget) => None,
+                Step::Stop(outcome::Cause::Budget | outcome::Cause::Cancelled) => None,
                 Step::Stop(outcome::Cause::Numerical(trouble)) => Some(match trouble {
                     outcome::Trouble::Dual => counter::Ending::Exhausted,
                     outcome::Trouble::Vertex => counter::Ending::Vertex,
@@ -122,6 +138,11 @@ impl<'e> Run<'e> {
                 Step::Cutoff(bound) => return Ok(Ended::Cutoff(bound)),
             }
         };
+
+        if cause == outcome::Cause::Cancelled {
+            self.proof.unbind();
+            return Ok(Ended::Unsolved(outcome::Unsolved { cause, bound: None }));
+        }
 
         // A bound left to the caller's asking leaves no multipliers behind either, so none from an
         // earlier solve are handed out as this one's. The optimum a retry rejected may have
@@ -148,7 +169,12 @@ impl<'e> Run<'e> {
 
     // A candidate ray proves infeasibility only once certified exactly, and a cutoff only once
     // the exact bound exceeds it; the working objective only says when to look.
-    fn step(&mut self, exit: iteration::Exit, cutoff: Option<i64>) -> Result<Step, solve::Error> {
+    fn step(
+        &mut self,
+        exit: iteration::Exit,
+        cutoff: Option<i64>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Step, solve::Error> {
         let (model, scaling) = (self.problem.model(), self.problem.scaling());
 
         Ok(match exit {
@@ -180,14 +206,19 @@ impl<'e> Run<'e> {
                                 self.dual
                                     .hold(value.map(|value| retry::Held::new(value, self.binding)));
                             }
-                            self.dual.retry(
+                            match self.dual.retry(
                                 self.state,
                                 scaling,
                                 self.counters,
                                 exponent,
                                 cutoff,
-                            )?;
-                            Step::Continue
+                                cancel,
+                            )? {
+                                dual::StartOutcome::Started => Step::Continue,
+                                dual::StartOutcome::Cancelled => {
+                                    Step::Stop(outcome::Cause::Cancelled)
+                                }
+                            }
                         }
                         // Stopped here rather than in the dual simplex, so distrusted here.
                         unscaled::Ruling::Exhausted => {
@@ -197,13 +228,12 @@ impl<'e> Run<'e> {
                     },
                     vertex::Fit::Outside => self
                         .dual
-                        .unconfirmed(model, self.state, scaling, self.counters)?
-                        .map_or(Step::Continue, |trouble| {
-                            Step::Stop(outcome::Cause::Numerical(trouble))
-                        }),
+                        .unconfirmed(model, self.state, scaling, self.counters, cancel)?
+                        .map_or(Step::Continue, Step::Stop),
                 }
             }
             iteration::Exit::Budget => Step::Stop(outcome::Cause::Budget),
+            iteration::Exit::Cancelled => Step::Stop(outcome::Cause::Cancelled),
             iteration::Exit::Trouble(trouble) => Step::Stop(outcome::Cause::Numerical(trouble)),
             iteration::Exit::Cutoff => {
                 let Some(cutoff) = cutoff else {
@@ -236,12 +266,10 @@ impl<'e> Run<'e> {
                 }
 
                 // A failed certificate sends the row back through the recovery ladder.
-                let trouble =
+                let stop =
                     self.dual
-                        .uncertified(position, self.state, scaling, self.counters)?;
-                trouble.map_or(Step::Continue, |trouble| {
-                    Step::Stop(outcome::Cause::Numerical(trouble))
-                })
+                        .uncertified(position, self.state, scaling, self.counters, cancel)?;
+                stop.map_or(Step::Continue, Step::Stop)
             }
         })
     }

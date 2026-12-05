@@ -362,6 +362,8 @@ mod verification {
     //! - Uwe H. Suhl, Leena M. Suhl (1990). Computing sparse LU factorizations for large-scale linear programming bases. ORSA Journal on Computing 2(4):325-335.
     //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 
+    use std::sync::atomic::AtomicBool;
+
     use super::fallback;
     use crate::dual::{basis, inverse, iteration, pivot, pricing, recompute, trust, workspace};
     use crate::factor::{self, policy, route};
@@ -408,12 +410,17 @@ mod verification {
             scaling: &scale::Scaling,
             counters: &mut counter::Counters,
             reason: Option<policy::Reason>,
-        ) -> Result<iteration::Work, invariant::Error> {
+            cancel: Option<&AtomicBool>,
+        ) -> Result<Option<iteration::Work>, invariant::Error> {
             self.pricing.invalidate();
             self.inverse.settle();
 
-            self.factorise(state, scaling, counters, reason)?;
-            Ok(iteration::Work::refactor(scaling.rows()))
+            if self.factorise(state, scaling, counters, reason, cancel)?
+                == factor::Factorised::Cancelled
+            {
+                return Ok(None);
+            }
+            Ok(Some(iteration::Work::refactor(scaling.rows())))
         }
 
         // Factorise an unweighed starting (e.g. crashed) basis and weigh every row when factor
@@ -423,9 +430,12 @@ mod verification {
             state: &mut state::State,
             scaling: &scale::Scaling,
             counters: &mut counter::Counters,
-        ) -> Result<iteration::Work, invariant::Error> {
+            cancel: Option<&AtomicBool>,
+        ) -> Result<Option<iteration::Work>, invariant::Error> {
             let coverage = self.pricing.load(None);
-            let refactored = self.refactor(state, scaling, counters, None)?;
+            let Some(refactored) = self.refactor(state, scaling, counters, None, cancel)? else {
+                return Ok(None);
+            };
             let structurals = match state.partition().has_structurals(scaling.structurals()) {
                 true => pricing::StructuralPresence::Present,
                 false => pricing::StructuralPresence::Absent,
@@ -442,7 +452,7 @@ mod verification {
                 self.tolerances.pricing.dse_weight_floor,
             )?;
 
-            Ok(refactored.plus(reweighed))
+            Ok(Some(refactored.plus(reweighed)))
         }
 
         // A basis loaded from a snapshot: refactored, with the snapshot's weights where it carries
@@ -456,7 +466,13 @@ mod verification {
             carried: Option<&crate::basis::Carried>,
         ) -> Result<iteration::Work, invariant::Error> {
             let coverage = self.pricing.load(carried);
-            let refactored = self.refactor(state, scaling, counters, Some(policy::Reason::Load))?;
+            let Some(refactored) =
+                self.refactor(state, scaling, counters, Some(policy::Reason::Load), None)?
+            else {
+                return Err(invariant::Error {
+                    at: "verification::load",
+                });
+            };
             let structurals = match state.partition().has_structurals(scaling.structurals()) {
                 true => pricing::StructuralPresence::Present,
                 false => pricing::StructuralPresence::Absent,
@@ -495,7 +511,13 @@ mod verification {
             counters: &mut counter::Counters,
             position: index::Position,
         ) -> Result<iteration::Work, invariant::Error> {
-            let refactored = self.refactor(state, scaling, counters, Some(policy::Reason::Cut))?;
+            let Some(refactored) =
+                self.refactor(state, scaling, counters, Some(policy::Reason::Cut), None)?
+            else {
+                return Err(invariant::Error {
+                    at: "verification::cut",
+                });
+            };
             let slot = u32::try_from(position.slot()).map_err(|_| invariant::Error {
                 at: "verification::cut",
             })?;
@@ -519,7 +541,13 @@ mod verification {
             first: index::Position,
             count: u32,
         ) -> Result<iteration::Work, invariant::Error> {
-            let refactored = self.refactor(state, scaling, counters, Some(policy::Reason::Cut))?;
+            let Some(refactored) =
+                self.refactor(state, scaling, counters, Some(policy::Reason::Cut), None)?
+            else {
+                return Err(invariant::Error {
+                    at: "verification::cuts",
+                });
+            };
             let slot = u32::try_from(first.slot()).map_err(|_| invariant::Error {
                 at: "verification::cuts",
             })?;
@@ -558,6 +586,7 @@ mod verification {
             counters: &mut counter::Counters,
             budget: &mut iteration::Budget,
             reason: policy::Reason,
+            cancel: Option<&AtomicBool>,
         ) -> Result<basis::Verified, invariant::Error> {
             let verified = self.run(
                 Attempt::first(reason, self.check),
@@ -565,6 +594,7 @@ mod verification {
                 scaling,
                 counters,
                 budget,
+                cancel,
             )?;
             if verified != basis::Verified::Carried {
                 self.pricing.invalidate();
@@ -581,6 +611,7 @@ mod verification {
             counters: &mut counter::Counters,
             budget: &mut iteration::Budget,
             reason: policy::Reason,
+            cancel: Option<&AtomicBool>,
         ) -> Result<basis::Verified, invariant::Error> {
             self.run(
                 Attempt::CurrentDual(reason),
@@ -588,6 +619,7 @@ mod verification {
                 scaling,
                 counters,
                 budget,
+                cancel,
             )
         }
 
@@ -600,8 +632,12 @@ mod verification {
             scaling: &scale::Scaling,
             counters: &mut counter::Counters,
             reason: Option<policy::Reason>,
+            cancel: Option<&AtomicBool>,
         ) -> Result<factor::Factorised, invariant::Error> {
-            let factorised = self.inverse.refactor(state, scaling)?;
+            let factorised = self.inverse.refactor(state, scaling, cancel)?;
+            if factorised == factor::Factorised::Cancelled {
+                return Ok(factor::Factorised::Cancelled);
+            }
             counters.rebuilds.refactored(reason);
             if reason != Some(policy::Reason::Cut) {
                 self.pricing.refactor_boundary();
@@ -626,6 +662,7 @@ mod verification {
             scaling: &scale::Scaling,
             counters: &mut counter::Counters,
             budget: &mut iteration::Budget,
+            cancel: Option<&AtomicBool>,
         ) -> Result<basis::Verified, invariant::Error> {
             let mut moved = basis::Moved::Kept;
             self.inverse.settle();
@@ -633,18 +670,21 @@ mod verification {
             loop {
                 if let Some(reason) = attempt.refactors() {
                     budget.charge(iteration::Work::refactor(scaling.rows()));
-                    let factorised = self.factorise(state, scaling, counters, Some(reason))?;
+                    let factorised =
+                        self.factorise(state, scaling, counters, Some(reason), cancel)?;
                     let singular = match factorised {
                         factor::Factorised::Repaired { .. } => {
                             attempt = attempt.repaired();
-                            Some(self.singular(state, scaling, counters, budget)?)
+                            Some(self.singular(state, scaling, counters, budget, cancel)?)
                         }
                         factor::Factorised::Complete => None,
+                        factor::Factorised::Cancelled => return Ok(basis::Verified::Cancelled),
                     };
                     moved = moved.then(match singular {
                         Some(Singular::Exhausted) => {
                             return Ok(basis::Verified::Trouble(outcome::Trouble::Singular));
                         }
+                        Some(Singular::Cancelled) => return Ok(basis::Verified::Cancelled),
                         Some(Singular::Backtracked(change)) => basis::Moved::Backtracked(change),
                         Some(Singular::Repaired) => basis::Moved::Repaired,
                         None => basis::Moved::Refactored,
@@ -734,6 +774,7 @@ mod verification {
             scaling: &scale::Scaling,
             counters: &mut counter::Counters,
             budget: &mut iteration::Budget,
+            cancel: Option<&AtomicBool>,
         ) -> Result<Singular, invariant::Error> {
             if self.inverse.halve_limit() == policy::Limit::Minimum {
                 return Ok(Singular::Exhausted);
@@ -744,7 +785,16 @@ mod verification {
 
             saved.restore(state, self.pricing)?;
             budget.charge(iteration::Work::refactor(scaling.rows()));
-            self.factorise(state, scaling, counters, Some(policy::Reason::Backtrack))?;
+            if self.factorise(
+                state,
+                scaling,
+                counters,
+                Some(policy::Reason::Backtrack),
+                cancel,
+            )? == factor::Factorised::Cancelled
+            {
+                return Ok(Singular::Cancelled);
+            }
             Ok(Singular::Backtracked(change))
         }
     }
@@ -852,6 +902,8 @@ mod verification {
         Repaired,
         // The update limit was already at its floor: singular again and again.
         Exhausted,
+        // Cooperative cancellation interrupted the backtrack factorisation.
+        Cancelled,
     }
 
     // A batch's rows appended as `Verification::cut` on each row in turn would leave the basis.
@@ -898,8 +950,13 @@ mod verification {
             // The first append repairs as this factorisation does, and every later one factorises
             // the repaired basis cleanly, as the second factorisation here does.
             let scanned = verification.inverse.scanned();
-            let factorised =
-                verification.factorise(state, scaling, counters, Some(policy::Reason::Cut))?;
+            let factorised = verification.factorise(
+                state,
+                scaling,
+                counters,
+                Some(policy::Reason::Cut),
+                None,
+            )?;
             // The model of the first row, and one past the last's.
             let (one, all) = (before as usize + 1, before as usize + count as usize + 1);
             let (scanned, later, saved) = match factorised {
@@ -912,10 +969,17 @@ mod verification {
                     // the first append's repair and the appends in between refill over their models.
                     state.refilled_over(one..all - 1);
                     let scanned = verification.inverse.scanned();
-                    verification.factorise(state, scaling, counters, Some(policy::Reason::Cut))?;
+                    verification.factorise(
+                        state,
+                        scaling,
+                        counters,
+                        Some(policy::Reason::Cut),
+                        None,
+                    )?;
                     (scanned, count - 2, true)
                 }
                 factor::Factorised::Repaired { .. } => (scanned, 0, false),
+                factor::Factorised::Cancelled => return Err(missing),
             };
             let each = verification.inverse.scanned().saturating_sub(scanned);
             verification
@@ -950,6 +1014,8 @@ mod verification {
         }
     }
 }
+
+use std::sync::atomic::AtomicBool;
 
 use crate::dual::pricing;
 use crate::dual::{inverse, iteration, pivot, recompute, trace, trust, workspace};
@@ -1007,6 +1073,18 @@ impl Basis {
     // An engine rebuilt on fewer rows keeps the old one's factor schedule and pivoting ladder.
     pub(crate) fn carry(&mut self, old: &Basis) {
         self.inverse.carry(&old.inverse);
+    }
+
+    pub(crate) fn crossover_snapshot(&self) -> crate::crossover::EngineSnapshot {
+        crate::crossover::EngineSnapshot::new(
+            self.inverse.route_snapshot(),
+            self.pricing.crossover_snapshot(),
+        )
+    }
+
+    pub(crate) fn restore_crossover(&mut self, snapshot: &crate::crossover::EngineSnapshot) {
+        self.inverse.restore_route(snapshot.route());
+        self.pricing.restore_crossover(snapshot.pricing());
     }
 
     #[cfg(test)]
@@ -1125,11 +1203,12 @@ impl Basis {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         reason: Option<policy::Reason>,
-    ) -> Result<iteration::Work, invariant::Error> {
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<iteration::Work>, invariant::Error> {
         self.trust.distrust();
 
         self.verification()
-            .refactor(state, scaling, counters, reason)
+            .refactor(state, scaling, counters, reason, cancel)
     }
 
     pub(crate) fn refactor_start(
@@ -1137,13 +1216,14 @@ impl Basis {
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
-    ) -> Result<iteration::Work, invariant::Error> {
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<iteration::Work>, invariant::Error> {
         if self.pricing.weights().provenance() == pricing::weight::Provenance::Unweighed {
             self.trust.distrust();
             self.verification()
-                .start_unweighed(state, scaling, counters)
+                .start_unweighed(state, scaling, counters, cancel)
         } else {
-            self.refactor(state, scaling, counters, None)
+            self.refactor(state, scaling, counters, None, cancel)
         }
     }
 
@@ -1321,10 +1401,11 @@ impl Basis {
         counters: &mut counter::Counters,
         budget: &mut iteration::Budget,
         reason: policy::Reason,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Verified, invariant::Error> {
         counters.rebuilds.rebuilt(reason);
 
-        self.verify(state, scaling, counters, budget, reason)
+        self.verify(state, scaling, counters, budget, reason, cancel)
     }
 
     pub(crate) fn verify(
@@ -1334,10 +1415,11 @@ impl Basis {
         counters: &mut counter::Counters,
         budget: &mut iteration::Budget,
         reason: policy::Reason,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Verified, invariant::Error> {
         let verified = self
             .verification()
-            .verify(state, scaling, counters, budget, reason)?;
+            .verify(state, scaling, counters, budget, reason, cancel)?;
 
         self.trust.verified(verified);
         Ok(verified)
@@ -1352,10 +1434,11 @@ impl Basis {
         counters: &mut counter::Counters,
         budget: &mut iteration::Budget,
         reason: policy::Reason,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Verified, invariant::Error> {
         let verified = self
             .verification()
-            .verify_duals(state, scaling, counters, budget, reason)?;
+            .verify_duals(state, scaling, counters, budget, reason, cancel)?;
 
         self.trust.verified(verified);
         Ok(verified)
@@ -1421,6 +1504,7 @@ pub(crate) enum Verified {
     Trusted(Moved),
     Carried,
     Trouble(outcome::Trouble),
+    Cancelled,
 }
 
 // How a rebuild changed the basis other than by a pivot.

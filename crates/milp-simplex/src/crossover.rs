@@ -15,6 +15,41 @@
 use std::cmp::Ordering;
 use std::fmt;
 
+use crate::dual::pricing;
+use crate::factor::route;
+
+/// Opaque snapshot of an [`Engine`](crate::engine::Engine)'s empirical crossover selectors.
+///
+/// Captures the active arm, phase, hold backoff, and EWMA work statistics across all internal
+/// crossover controllers (factor solve traversal routes, DSE/Devex pricing mode, and CHUZR
+/// selection regime). Captured via
+/// [`Engine::crossover_snapshot`](crate::engine::Engine::crossover_snapshot) and restored via
+/// [`Engine::restore_crossover`](crate::engine::Engine::restore_crossover) to preserve learned
+/// selector state across lexicographic objective levels or engine rebuilds.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngineSnapshot {
+    route: route::Snapshot,
+    pricing: pricing::CrossoverSnapshot,
+}
+
+impl EngineSnapshot {
+    pub(crate) fn new(
+        route: route::Snapshot,
+        pricing: pricing::CrossoverSnapshot,
+    ) -> EngineSnapshot {
+        EngineSnapshot { route, pricing }
+    }
+
+    pub(crate) fn route(&self) -> &route::Snapshot {
+        &self.route
+    }
+
+    pub(crate) fn pricing(&self) -> &pricing::CrossoverSnapshot {
+        &self.pricing
+    }
+}
+
 /// Maximum number of candidate arms supported by a [`Crossover`] instance.
 pub(crate) const MAX_ARMS: usize = 4;
 

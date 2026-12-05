@@ -24,9 +24,22 @@ pub(crate) mod trust;
 pub(crate) mod unscaled;
 pub(crate) mod workspace;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::engine::settings;
 use crate::sparse::scattered;
 use crate::{counter, cut, index, invariant, outcome, scale, solve, state};
+
+#[inline]
+fn cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartOutcome {
+    Started,
+    Cancelled,
+}
 
 // The bounded dual simplex of one solve, from its dual feasible start to a verified optimum, a
 // candidate ray, or a reason to stop.
@@ -119,6 +132,14 @@ impl Dual {
         self.session.debt.owe(owed.settle());
     }
 
+    pub(crate) fn crossover_snapshot(&self) -> crate::crossover::EngineSnapshot {
+        self.basis.crossover_snapshot()
+    }
+
+    pub(crate) fn restore_crossover(&mut self, snapshot: &crate::crossover::EngineSnapshot) {
+        self.basis.restore_crossover(snapshot);
+    }
+
     // Whether everything `resume` copies is equal.
     #[cfg(test)]
     pub(crate) fn resumes_as(&self, other: &Dual) -> bool {
@@ -195,10 +216,19 @@ impl Dual {
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
-    ) -> Result<(), invariant::Error> {
+        cancel: Option<&AtomicBool>,
+    ) -> Result<StartOutcome, invariant::Error> {
+        if cancelled(cancel) {
+            return Ok(StartOutcome::Cancelled);
+        }
         let tolerances = self.basis.tolerances();
         if self.basis.inverse().status() == inverse::Status::Unfactored {
-            let work = self.basis.refactor_start(state, scaling, counters)?;
+            let Some(work) = self
+                .basis
+                .refactor_start(state, scaling, counters, cancel)?
+            else {
+                return Ok(StartOutcome::Cancelled);
+            };
             self.step.budget.charge(work);
         }
         self.step.recovery.begin(state.partition());
@@ -255,7 +285,7 @@ impl Dual {
                 self.basis.audit(state, scaling)?;
             }
         }
-        Ok(())
+        Ok(StartOutcome::Started)
     }
 
     // A snapshot's basis, on the factor it needs; the work is owed to the next solve.
@@ -368,15 +398,19 @@ impl Dual {
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
+        cancel: Option<&AtomicBool>,
     ) -> Result<iteration::Exit, invariant::Error> {
         let before = counters.pivots;
-        let exit = self.pivots(state, scaling, counters, before)?;
+        let exit = self.pivots(state, scaling, counters, before, cancel)?;
         self.session.retry = self
             .session
             .retry
             .pivoted(counters.pivots.saturating_sub(before));
 
-        if let iteration::Exit::Trouble(_) = exit {
+        if matches!(
+            exit,
+            iteration::Exit::Trouble(_) | iteration::Exit::Cancelled
+        ) {
             self.basis.distrust();
         }
         Ok(exit)
@@ -393,13 +427,20 @@ impl Dual {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         before: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<iteration::Exit, invariant::Error> {
         let allowance = self
             .session
             .strictness
             .allowance(self.basis.tolerances().feasibility.primal);
 
+        let mut step_count = 0_u32;
         loop {
+            if (step_count & 63) == 0 && cancelled(cancel) {
+                return Ok(iteration::Exit::Cancelled);
+            }
+            step_count = step_count.wrapping_add(1);
+
             if self.step.budget.exhausted() {
                 return Ok(iteration::Exit::Budget);
             }
@@ -422,10 +463,9 @@ impl Dual {
                 let verdict = self.session.acceptance.accept(
                     &mut self.basis,
                     &mut self.step,
-                    state,
-                    scaling,
-                    counters,
+                    (state, scaling, counters),
                     allowance,
+                    cancel,
                 )?;
                 if let Some(exit) = verdict.exit() {
                     return Ok(exit);
@@ -440,7 +480,7 @@ impl Dual {
 
             let exit = self
                 .iteration()
-                .run(state, scaling, counters, leaving, attempt)?;
+                .run(state, scaling, counters, leaving, attempt, cancel)?;
             if let Some(exit) = exit {
                 return Ok(exit);
             }

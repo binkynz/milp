@@ -6,6 +6,8 @@
 //!
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 
+use std::sync::atomic::AtomicBool;
+
 use crate::dual::{basis, iteration, perturbation, ratio, recompute, trust};
 use crate::factor::policy;
 use crate::state::domain;
@@ -62,10 +64,9 @@ impl Acceptance {
         &mut self,
         basis: &mut basis::Basis,
         step: &mut iteration::StepState,
-        state: &mut state::State,
-        scaling: &scale::Scaling,
-        counters: &mut counter::Counters,
+        (state, scaling, counters): (&mut state::State, &scale::Scaling, &mut counter::Counters),
         allowance: domain::Allowance,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Verdict, invariant::Error> {
         if basis.trust().accept() == trust::Accept::Carry {
             if basis.test_factor(state, scaling)? == recompute::Residual::Within {
@@ -82,9 +83,9 @@ impl Acceptance {
         }
         let reason = policy::Reason::PossiblyOptimal;
 
-        let verified = basis.rebuild(state, scaling, counters, &mut step.budget, reason)?;
-        if let Some(trouble) = step.recovery.rebuilt(verified, state.partition()) {
-            return Ok(Verdict::Trouble(trouble));
+        let verified = basis.rebuild(state, scaling, counters, &mut step.budget, reason, cancel)?;
+        if let Some(exit) = step.recovery.rebuilt(verified, state.partition()) {
+            return Ok(Verdict::from_exit(exit));
         }
         if !basis.feasible(state, allowance)? {
             return Ok(Verdict::Continue);
@@ -96,9 +97,10 @@ impl Acceptance {
 
         state.restore_costs();
         step.perturbation.stop();
-        let verified = basis.verify_duals(state, scaling, counters, &mut step.budget, reason)?;
-        if let Some(trouble) = step.recovery.rebuilt(verified, state.partition()) {
-            return Ok(Verdict::Trouble(trouble));
+        let verified =
+            basis.verify_duals(state, scaling, counters, &mut step.budget, reason, cancel)?;
+        if let Some(exit) = step.recovery.rebuilt(verified, state.partition()) {
+            return Ok(Verdict::from_exit(exit));
         }
         if basis.feasible(state, allowance)? {
             self.branch = Branch::Altered;
@@ -194,15 +196,28 @@ pub(crate) enum Branch {
 pub(crate) enum Verdict {
     Optimal,
     Continue,
+    Cancelled,
     Trouble(outcome::Trouble),
 }
 
 impl Verdict {
+    fn from_exit(exit: iteration::Exit) -> Verdict {
+        match exit {
+            iteration::Exit::Cancelled => Verdict::Cancelled,
+            iteration::Exit::Trouble(trouble) => Verdict::Trouble(trouble),
+            iteration::Exit::Optimal => Verdict::Optimal,
+            iteration::Exit::Ray { .. } | iteration::Exit::Cutoff | iteration::Exit::Budget => {
+                Verdict::Continue
+            }
+        }
+    }
+
     // None when the iterations go on.
     pub(crate) fn exit(self) -> Option<iteration::Exit> {
         match self {
             Verdict::Optimal => Some(iteration::Exit::Optimal),
             Verdict::Continue => None,
+            Verdict::Cancelled => Some(iteration::Exit::Cancelled),
             Verdict::Trouble(trouble) => Some(iteration::Exit::Trouble(trouble)),
         }
     }

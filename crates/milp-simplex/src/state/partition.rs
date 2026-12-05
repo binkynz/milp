@@ -276,8 +276,9 @@ impl Partition {
         &mut self,
         factor: &mut factor::Factor,
         matrix: &sparse::Lines<index::Row, f64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<factor::Factorised, invariant::Error> {
-        factor.factorise(&mut self.basic, matrix)
+        factor.factorise_with_cancel(&mut self.basic, matrix, cancel)
     }
 
     pub(crate) fn displace(

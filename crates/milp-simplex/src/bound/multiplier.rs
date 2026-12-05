@@ -219,9 +219,10 @@ impl Multipliers {
 
 #[cfg(test)]
 mod tests {
-    use num_bigint::{BigInt, BigUint, Sign};
-    use num_rational::BigRational;
-    use num_traits::Zero as _;
+    use std::cmp::Ordering;
+
+    use milp_exact::integer::{self, Integer as _};
+    use milp_exact::vast;
 
     use crate::bound::{evaluation, multiplier};
     use crate::coefficient::Coefficient;
@@ -231,62 +232,100 @@ mod tests {
     use crate::model::{self, builder};
     use crate::{exact, scale, state, tolerance};
 
+    type Fraction = integer::Fraction<vast::Vast>;
+
     const COEFFICIENT: i64 = Coefficient::LIMIT;
     const BOUND: i64 = Bounds::LIMIT;
 
-    fn rational(value: &exact::Value) -> BigRational {
-        let limbs = |limbs: [u64; 6]| {
-            let bytes: Vec<u8> = limbs.iter().flat_map(|limb| limb.to_le_bytes()).collect();
-            BigUint::from_bytes_le(&bytes)
-        };
-        let sign = match value.sign() {
-            std::cmp::Ordering::Less => Sign::Minus,
-            std::cmp::Ordering::Equal => Sign::NoSign,
-            std::cmp::Ordering::Greater => Sign::Plus,
-        };
-
-        BigRational::new(
-            BigInt::from_biguint(sign, limbs(value.magnitude())),
-            BigInt::from(2).pow(u32::from(value.exponent()))
-                * BigInt::from_biguint(Sign::Plus, limbs(value.denominator())),
-        )
+    fn vast_from_limbs(limbs: [u64; 6]) -> vast::Vast {
+        let mut acc = vast::Vast::ZERO;
+        for &limb in limbs.iter().rev() {
+            acc = acc
+                .checked_shl(64)
+                .unwrap()
+                .checked_add(&vast::Vast::from_i128(i128::from(limb)))
+                .unwrap();
+        }
+        acc
     }
 
-    fn integer(value: i64) -> BigRational {
-        BigRational::from_integer(BigInt::from(value))
+    fn rational(value: &exact::Value) -> Fraction {
+        let num = vast_from_limbs(value.magnitude());
+        let num = match value.sign() {
+            Ordering::Less => num.checked_neg().unwrap(),
+            Ordering::Equal | Ordering::Greater => num,
+        };
+        let den = vast_from_limbs(value.denominator())
+            .checked_shl(u32::from(value.exponent()))
+            .unwrap();
+        Fraction::new(num, den).unwrap()
     }
 
-    // Σ_i min(y_i L_i, y_i U_i) + Σ_j min(r_j l_j, r_j u_j) with r = c − Aᵀy, in rationals, from the
-    // listed multipliers in model units.
+    fn integer(value: i64) -> Fraction {
+        Fraction::integer(vast::Vast::from_i128(i128::from(value)))
+    }
+
+    // Σ_i min(y_i L_i, y_i U_i) + Σ_j min(r_j l_j, r_j u_j) with r = c − Aᵀy, in exact fractions,
+    // from the listed multipliers in model units.
     fn reference(
         model: &model::Model,
         boxes: &index::Vec<index::Var, Bounds>,
         multipliers: &multiplier::Multipliers,
         costs: &[i64],
-    ) -> BigRational {
-        let mut y = vec![BigRational::zero(); model.rows() as usize];
+    ) -> Fraction {
+        let mut y = vec![Fraction::ZERO; model.rows() as usize];
         for (row, multiplier) in multipliers.listed() {
-            *y.get_mut(row.get() as usize).unwrap() = integer(multiplier.numerator())
-                / BigRational::from_integer(BigInt::from(2).pow(multiplier.exponent() as u32));
+            let num = vast::Vast::from_i128(i128::from(multiplier.numerator()));
+            let exp = i32::from(multiplier.exponent());
+            *y.get_mut(row.get() as usize).unwrap() = if exp >= 0 {
+                let den = vast::Vast::ONE
+                    .checked_shl(u32::try_from(exp).unwrap())
+                    .unwrap();
+                Fraction::new(num, den).unwrap()
+            } else {
+                let scaled = num.checked_shl(u32::try_from(-exp).unwrap()).unwrap();
+                Fraction::integer(scaled)
+            };
         }
-        let lower_of = |value: &BigRational, bounds: Bounds| {
-            (value * integer(bounds.lower())).min(value * integer(bounds.upper()))
+        let lower_of = |value: Fraction, bounds: Bounds| {
+            let at_lower = value.scaled(bounds.lower()).unwrap();
+            let at_upper = value.scaled(bounds.upper()).unwrap();
+            let lhs = at_lower
+                .numerator()
+                .checked_mul(&at_upper.denominator())
+                .unwrap();
+            let rhs = at_upper
+                .numerator()
+                .checked_mul(&at_lower.denominator())
+                .unwrap();
+            if lhs <= rhs { at_lower } else { at_upper }
         };
 
-        let mut total = BigRational::zero();
-        for (row, value) in y.iter().enumerate() {
-            let logical = index::Var::from_slot(model.columns() + row as u32);
-            total += lower_of(value, *boxes.get(logical).unwrap());
+        let mut total = Fraction::ZERO;
+        for (row, &value) in y.iter().enumerate() {
+            let logical = index::Var::from_slot(model.columns() + u32::try_from(row).unwrap());
+            total = total
+                .checked_add(lower_of(value, *boxes.get(logical).unwrap()))
+                .unwrap();
         }
         for (column, &cost) in costs.iter().enumerate() {
             let mut reduced = integer(cost);
-            for (row, value) in model.by_column().line(column as u32).unwrap() {
-                reduced -= integer(value) * y.get(row.slot()).unwrap();
+            for (row, value) in model
+                .by_column()
+                .line(u32::try_from(column).unwrap())
+                .unwrap()
+            {
+                let term = y.get(row.slot()).unwrap().scaled(value).unwrap();
+                reduced = reduced.checked_sub(term).unwrap();
             }
-            total += lower_of(
-                &reduced,
-                *boxes.get(index::Var::from_slot(column as u32)).unwrap(),
-            );
+            total = total
+                .checked_add(lower_of(
+                    reduced,
+                    *boxes
+                        .get(index::Var::from_slot(u32::try_from(column).unwrap()))
+                        .unwrap(),
+                ))
+                .unwrap();
         }
         total
     }

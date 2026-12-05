@@ -747,11 +747,102 @@ impl Rows {
 
 #[cfg(test)]
 pub(crate) mod fixture {
+    pub(crate) mod instance {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Kind {
+            Continuous,
+            Integer,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct Term {
+            pub column: u32,
+            pub value: i64,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Range {
+            Equal(i64),
+            AtLeast(i64),
+            AtMost(i64),
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct Column {
+            pub lower: i64,
+            pub upper: i64,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct Row {
+            pub terms: Vec<Term>,
+            pub range: Range,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct Objective {
+            pub terms: Vec<Term>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct Instance {
+            pub name: String,
+            pub columns: Vec<Column>,
+            pub rows: Vec<Row>,
+            pub objectives: Vec<Objective>,
+        }
+
+        impl Instance {
+            pub fn new(name: impl Into<String>) -> Instance {
+                Instance {
+                    name: name.into(),
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    objectives: Vec::new(),
+                }
+            }
+
+            pub fn column(
+                &mut self,
+                _name: impl Into<String>,
+                lower: i64,
+                upper: i64,
+                _kind: Kind,
+            ) -> u32 {
+                let id = u32::try_from(self.columns.len()).unwrap_or(u32::MAX);
+                self.columns.push(Column { lower, upper });
+                id
+            }
+
+            pub fn row(
+                &mut self,
+                _name: impl Into<String>,
+                terms: impl IntoIterator<Item = Term>,
+                range: Range,
+            ) {
+                self.rows.push(Row {
+                    terms: terms.into_iter().collect(),
+                    range,
+                });
+            }
+
+            pub fn objective(
+                &mut self,
+                _name: impl Into<String>,
+                terms: impl IntoIterator<Item = Term>,
+            ) {
+                self.objectives.push(Objective {
+                    terms: terms.into_iter().collect(),
+                });
+            }
+        }
+    }
+
     pub(crate) mod generator {
         //! Deterministic LP instance generators used by internal engine and factorization unit tests.
 
         pub(crate) mod catalogue {
-            use milp_format::instance;
+            use crate::model::builder::fixture::instance;
 
             use crate::model::builder::fixture::generator::{
                 chain, infeasible, job, partition, scenario, share, stress,
@@ -826,7 +917,7 @@ pub(crate) mod fixture {
             use rand::{Rng as _, SeedableRng as _};
             use rand_chacha::ChaCha8Rng;
 
-            use milp_format::instance;
+            use crate::model::builder::fixture::instance;
 
             #[derive(Clone, Copy, Debug, PartialEq, Eq)]
             pub struct Chain {
@@ -1006,7 +1097,7 @@ pub(crate) mod fixture {
             }
         }
         pub(crate) mod infeasible {
-            use milp_format::instance;
+            use crate::model::builder::fixture::instance;
 
             use crate::model::builder::fixture::generator::share;
 
@@ -1113,7 +1204,7 @@ pub(crate) mod fixture {
             }
         }
         pub(crate) mod job {
-            use milp_format::instance;
+            use crate::model::builder::fixture::instance;
 
             #[derive(Clone, Copy, Debug, PartialEq, Eq)]
             pub struct Job {
@@ -1229,7 +1320,7 @@ pub(crate) mod fixture {
             use rand::{Rng as _, SeedableRng as _};
             use rand_chacha::ChaCha8Rng;
 
-            use milp_format::instance;
+            use crate::model::builder::fixture::instance;
 
             #[derive(Clone, Copy, Debug, PartialEq, Eq)]
             pub struct Partition {
@@ -1316,7 +1407,7 @@ pub(crate) mod fixture {
             }
         }
         pub(crate) mod scenario {
-            use milp_format::instance;
+            use crate::model::builder::fixture::instance;
 
             #[derive(Clone, Copy, Debug, PartialEq, Eq)]
             pub struct Scenario {
@@ -1389,7 +1480,7 @@ pub(crate) mod fixture {
             use rand::{Rng as _, SeedableRng as _};
             use rand_chacha::ChaCha8Rng;
 
-            use milp_format::instance;
+            use crate::model::builder::fixture::instance;
 
             #[derive(Clone, Copy, Debug, PartialEq, Eq)]
             pub struct Share {
@@ -1667,7 +1758,7 @@ pub(crate) mod fixture {
             use rand::{Rng as _, SeedableRng as _};
             use rand_chacha::ChaCha8Rng;
 
-            use milp_format::instance;
+            use crate::model::builder::fixture::instance;
 
             #[derive(Clone, Copy, Debug, PartialEq, Eq)]
             pub struct Stress {
@@ -1771,8 +1862,6 @@ pub(crate) mod fixture {
         }
     }
 
-    use milp_format::instance;
-
     use crate::model::builder;
     use crate::{column, model, row, term};
 
@@ -1808,7 +1897,6 @@ pub(crate) mod fixture {
                 instance::Range::Equal(value) => row::Range::Equal(value),
                 instance::Range::AtLeast(value) => row::Range::AtLeast(value),
                 instance::Range::AtMost(value) => row::Range::AtMost(value),
-                instance::Range::Between { lower, upper } => between(lower, upper),
             };
             builder.row(line(&row.terms), range).unwrap();
         }

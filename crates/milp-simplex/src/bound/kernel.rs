@@ -618,61 +618,72 @@ impl Kernel {
 
 #[cfg(test)]
 mod tests {
-    use std::cmp::Ordering;
-
-    use num_bigint::{BigInt, BigUint, Sign};
-    use num_rational::BigRational;
-    use num_traits::Zero as _;
     use proptest::prelude::*;
+
+    use milp_exact::integer::{self, Integer};
+    use milp_exact::vast::Vast;
+    use milp_exact::wide::Wide;
 
     use super::Kernel;
     use super::screen::{Hadamard, Residue};
     use crate::bound::effort::{Effort, Refusal};
     use crate::counter;
-    use crate::exact::integer::{self, Integer};
-    use crate::exact::vast::Vast;
-    use crate::exact::wide::Wide;
 
     type Fraction = integer::Fraction<Wide>;
+    type VastFraction = integer::Fraction<Vast>;
 
     type System = Vec<(Vec<(u32, i64)>, Fraction)>;
 
-    fn big(value: Wide) -> BigInt {
-        let bytes: Vec<u8> = value
-            .magnitude()
-            .iter()
-            .flat_map(|limb| limb.to_le_bytes())
-            .collect();
-        let sign = match value.signum() {
-            Ordering::Less => Sign::Minus,
-            Ordering::Equal => Sign::NoSign,
-            Ordering::Greater => Sign::Plus,
-        };
-        BigInt::from_biguint(sign, BigUint::from_bytes_le(&bytes))
+    fn widen_fraction<I: Integer>(value: integer::Fraction<I>) -> VastFraction {
+        let num = value.numerator().narrow().map_or_else(
+            || Vast::from_i128(value.numerator().to_i128().unwrap()),
+            Vast::from_wide,
+        );
+        let den = value.denominator().narrow().map_or_else(
+            || Vast::from_i128(value.denominator().to_i128().unwrap()),
+            Vast::from_wide,
+        );
+        VastFraction::new(num, den).unwrap()
     }
 
-    fn rational(value: Fraction) -> BigRational {
-        BigRational::new(big(value.numerator()), big(value.denominator()))
+    fn vast_fraction(value: VastFraction) -> VastFraction {
+        value
     }
 
-    // The rank of the rows, in rationals.
-    fn rank(mut rows: Vec<Vec<BigRational>>) -> usize {
+    fn mul_vast(a: VastFraction, b: VastFraction) -> VastFraction {
+        VastFraction::new(
+            a.numerator().checked_mul(&b.numerator()).unwrap(),
+            a.denominator().checked_mul(&b.denominator()).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn div_vast(a: VastFraction, b: VastFraction) -> VastFraction {
+        VastFraction::new(
+            a.numerator().checked_mul(&b.denominator()).unwrap(),
+            a.denominator().checked_mul(&b.numerator()).unwrap(),
+        )
+        .unwrap()
+    }
+
+    // The rank of the rows, in exact fractions.
+    fn rank(mut rows: Vec<Vec<VastFraction>>) -> usize {
         let width = rows.first().map_or(0, Vec::len);
         let mut rank = 0;
         for column in 0..width {
-            let entry = |rows: &[Vec<BigRational>], row: usize| -> BigRational {
-                rows.get(row).unwrap().get(column).unwrap().clone()
+            let entry = |rows: &[Vec<VastFraction>], row: usize| -> VastFraction {
+                *rows.get(row).unwrap().get(column).unwrap()
             };
             let Some(pivot) = (rank..rows.len()).find(|&row| !entry(&rows, row).is_zero()) else {
                 continue;
             };
             rows.swap(rank, pivot);
             let lead = rows.get(rank).unwrap().clone();
-            let head = lead.get(column).unwrap().clone();
+            let head = *lead.get(column).unwrap();
             for row in rows.iter_mut().skip(rank + 1) {
-                let factor = row.get(column).unwrap() / &head;
-                for (entry, above) in row.iter_mut().zip(&lead) {
-                    *entry -= &factor * above;
+                let factor = div_vast(*row.get(column).unwrap(), head);
+                for (entry, &above) in row.iter_mut().zip(&lead) {
+                    *entry = entry.checked_sub(mul_vast(factor, above)).unwrap();
                 }
             }
             rank += 1;
@@ -699,24 +710,6 @@ mod tests {
                 (terms, rhs)
             });
         prop::collection::vec(row, 1..6)
-    }
-
-    // |value| in base 2^64 with its sign, through the trait alone.
-    fn big_of<I: Integer>(value: I) -> BigInt {
-        let negative = value.is_negative();
-        let mut rest = if negative {
-            value.checked_neg().unwrap()
-        } else {
-            value
-        };
-        let mut digits = Vec::new();
-        while rest != I::ZERO {
-            let digit = u64::try_from(rest.low(64).to_i128().unwrap()).unwrap();
-            digits.extend([digit as u32, (digit >> 32) as u32]);
-            rest = rest.floor_shr(64);
-        }
-        let magnitude = BigInt::from_biguint(Sign::Plus, BigUint::new(digits));
-        if negative { -magnitude } else { magnitude }
     }
 
     // A dense n × n system of coefficients of 34 to 35 bits, from a fixed sequence, and
@@ -753,13 +746,81 @@ mod tests {
         Wide::ONE.checked_shl(bits).unwrap()
     }
 
-    // The least k with value ≤ 2^k.
-    fn ceiling_log(value: &BigInt) -> u64 {
-        if *value <= BigInt::from(1_u32) {
-            0
-        } else {
-            (value - 1_u32).bits()
+    // Arbitrary-width unsigned integer stored as little-endian u64 limbs for Hadamard product bounds.
+    struct BigLimbs(Vec<u64>);
+
+    impl BigLimbs {
+        fn one() -> BigLimbs {
+            BigLimbs(vec![1])
         }
+
+        fn mul_u64_limbs(&mut self, rhs: &[u64]) {
+            let mut out = vec![0_u64; self.0.len() + rhs.len()];
+            for (i, &a) in self.0.iter().enumerate() {
+                let mut carry = 0_u128;
+                for (j, &b) in rhs.iter().enumerate() {
+                    let slot = out.get_mut(i + j).unwrap();
+                    let prod = u128::from(a) * u128::from(b) + u128::from(*slot) + carry;
+                    *slot = prod as u64;
+                    carry = prod >> 64;
+                }
+                if carry != 0 {
+                    let tail = out.get_mut(i + rhs.len()).unwrap();
+                    *tail = tail.wrapping_add(carry as u64);
+                }
+            }
+            while out.last() == Some(&0) {
+                out.pop();
+            }
+            self.0 = out;
+        }
+
+        // The least k with value <= 2^k.
+        fn ceiling_log(&self) -> u64 {
+            if self.0.is_empty() || self.0 == [1] {
+                return 0;
+            }
+            let mut sub = self.0.clone();
+            for limb in &mut sub {
+                if *limb > 0 {
+                    *limb -= 1;
+                    break;
+                }
+                *limb = u64::MAX;
+            }
+            while sub.last() == Some(&0) {
+                sub.pop();
+            }
+            if let Some(&top) = sub.last() {
+                u64::try_from(sub.len() - 1).unwrap() * 64 + u64::from(64 - top.leading_zeros())
+            } else {
+                0
+            }
+        }
+    }
+
+    fn row_square_limbs(values: &[i64]) -> Vec<u64> {
+        let mut s0 = 0_u64;
+        let mut s1 = 0_u64;
+        let mut s2 = 0_u64;
+        for &entry in values {
+            let mag = u128::from(entry.unsigned_abs());
+            let sq = mag * mag;
+            let lo = sq as u64;
+            let hi = (sq >> 64) as u64;
+            let (next0, c0) = s0.overflowing_add(lo);
+            s0 = next0;
+            let (next1, c1) = s1.overflowing_add(hi);
+            let (next1, c2) = next1.overflowing_add(u64::from(c0));
+            s1 = next1;
+            s2 = s2.saturating_add(u64::from(c1 || c2));
+        }
+        let sum = [s0, s1, s2];
+        let mut len = 3;
+        while len > 0 && sum.get(len - 1) == Some(&0) {
+            len -= 1;
+        }
+        sum.get(..len).unwrap().to_vec()
     }
 
     fn matrix(rows: &[&[i128]]) -> Vec<Wide> {
@@ -870,18 +931,12 @@ mod tests {
         )
         .unwrap();
         for (terms, rhs) in &system {
-            let value: BigRational = terms
-                .iter()
-                .map(|&(column, a)| {
-                    let x = solution.get(column as usize).unwrap();
-                    BigRational::from_integer(a.into())
-                        * BigRational::new(big_of(x.numerator()), big_of(x.denominator()))
-                })
-                .sum();
-            assert_eq!(
-                value,
-                BigRational::new(big_of(rhs.numerator()), big_of(rhs.denominator()))
-            );
+            let mut value = VastFraction::ZERO;
+            for &(column, a) in terms {
+                let x = vast_fraction(*solution.get(column as usize).unwrap());
+                value = value.checked_add(x.scaled(a).unwrap()).unwrap();
+            }
+            assert_eq!(value, vast_fraction(*rhs));
         }
         // The solution's denominator, a 10 × 10 determinant, is past 384 bits' reach for a product.
         let largest = solution
@@ -997,22 +1052,23 @@ mod tests {
             columns in Just(6_u32),
         ) {
             let width = columns as usize;
-            let dense: Vec<Vec<BigRational>> = system
+            let dense: Vec<Vec<VastFraction>> = system
                 .iter()
                 .map(|(terms, _)| {
-                    let mut row = vec![BigRational::zero(); width];
+                    let mut row = vec![VastFraction::ZERO; width];
                     for &(column, value) in terms {
-                        *row.get_mut(column as usize).unwrap() = BigRational::from_integer(value.into());
+                        *row.get_mut(column as usize).unwrap() =
+                            VastFraction::integer(Vast::from_i128(i128::from(value)));
                     }
                     row
                 })
                 .collect();
-            let augmented: Vec<Vec<BigRational>> = dense
+            let augmented: Vec<Vec<VastFraction>> = dense
                 .iter()
                 .zip(&system)
                 .map(|(row, (_, rhs))| {
                     let mut row = row.clone();
-                    row.push(rational(*rhs));
+                    row.push(widen_fraction(*rhs));
                     row
                 })
                 .collect();
@@ -1021,12 +1077,13 @@ mod tests {
                 Some(solution) => {
                     prop_assert_eq!(solution.len(), width);
                     for (row, (_, rhs)) in dense.iter().zip(&system) {
-                        let value: BigRational = row
-                            .iter()
-                            .zip(&solution)
-                            .map(|(a, &x)| a * rational(x))
-                            .sum();
-                        prop_assert_eq!(value, rational(*rhs));
+                        let mut value = VastFraction::ZERO;
+                        for (&a, &x) in row.iter().zip(&solution) {
+                            value = value
+                                .checked_add(mul_vast(a, widen_fraction(x)))
+                                .unwrap();
+                        }
+                        prop_assert_eq!(value, widen_fraction(*rhs));
                     }
                 }
                 None => prop_assert!(rank(augmented) > rank(dense)),
@@ -1039,19 +1096,16 @@ mod tests {
             width in 1_usize..6,
         ) {
             let matrix: Vec<Vast> = entries.iter().map(|&entry| Vast::from_i128(i128::from(entry))).collect();
-            let mut exact = BigInt::from(1_u32);
+            let mut exact = BigLimbs::one();
             let mut bound = Hadamard::ONE;
             for (line, values) in matrix.chunks(width).zip(entries.chunks(width)) {
-                let square: BigInt = values
-                    .iter()
-                    .map(|&entry| BigInt::from(entry) * BigInt::from(entry))
-                    .sum();
-                if square > BigInt::from(0_u32) {
-                    exact *= square;
+                let square = row_square_limbs(values);
+                if !square.is_empty() {
+                    exact.mul_u64_limbs(&square);
                 }
                 bound = bound.times(Hadamard::square(line.iter()).unwrap()).unwrap();
             }
-            let floor = ceiling_log(&exact);
+            let floor = exact.ceiling_log();
             let rows = u64::try_from(matrix.len().div_ceil(width)).unwrap();
             prop_assert!(u64::from(bound.bits()) >= floor);
             prop_assert!(u64::from(bound.bits()) <= floor + rows);
@@ -1100,14 +1154,12 @@ mod tests {
         .expect("consistent wide rank-deficient system must solve");
         assert_eq!(sol.len(), 10);
         for (terms, rhs) in &system {
-            let lhs: BigRational = terms
-                .iter()
-                .map(|&(col, coeff)| {
-                    BigRational::from_integer(coeff.into())
-                        * rational(*sol.get(col as usize).unwrap())
-                })
-                .sum();
-            assert_eq!(lhs, rational(*rhs));
+            let mut lhs = VastFraction::ZERO;
+            for &(col, coeff) in terms {
+                let x = widen_fraction(*sol.get(col as usize).unwrap());
+                lhs = lhs.checked_add(x.scaled(coeff).unwrap()).unwrap();
+            }
+            assert_eq!(lhs, widen_fraction(*rhs));
         }
 
         // Perturbing the dependent row's RHS turns the wide system into a contradiction.

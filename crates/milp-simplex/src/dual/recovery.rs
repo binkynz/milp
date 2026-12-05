@@ -1,6 +1,6 @@
 //! Anti-cycling by a basis-fingerprint window plus tabu pairs, because a deterministic engine would otherwise repeat a cycle exactly.
 
-use crate::dual::{basis, pivot};
+use crate::dual::{basis, iteration, pivot};
 use crate::engine::settings;
 use crate::state::{domain, partition};
 use crate::{index, invariant, outcome, state, tolerance};
@@ -40,9 +40,10 @@ impl Recovery {
         &mut self,
         verified: basis::Verified,
         partition: &partition::Partition,
-    ) -> Option<outcome::Trouble> {
+    ) -> Option<iteration::Exit> {
         let moved = match verified {
-            basis::Verified::Trouble(trouble) => return Some(trouble),
+            basis::Verified::Trouble(trouble) => return Some(iteration::Exit::Trouble(trouble)),
+            basis::Verified::Cancelled => return Some(iteration::Exit::Cancelled),
             basis::Verified::Trusted(moved) => moved,
             basis::Verified::Carried => basis::Moved::Refactored,
         };

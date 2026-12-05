@@ -9,9 +9,16 @@
 //! - Zahari Zlatev (1980). On some pivotal strategies in Gaussian elimination by sparse technique. SIAM Journal on Numerical Analysis 17(1):18-30.
 //! - Uwe H. Suhl, Leena M. Suhl (1990). Computing sparse LU factorizations for large-scale linear programming bases. ORSA Journal on Computing 2(4):325-335.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::factor::{active, eta, submatrix, upper};
 use crate::index::Key as _;
 use crate::{index, invariant, sparse, tolerance};
+
+#[inline]
+fn cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
 
 // The machinery that turns a basic list into L and U: the shape it factorises, the active
 // submatrix, the singleton passes, the Markowitz kernel and their shared marks.
@@ -26,12 +33,13 @@ pub(crate) struct Elimination {
     placement: index::Vec<index::Row, Placement>,
 }
 
-// How a factorisation attempt ended: every row pivoted, or the kernel ran out of acceptable
-// pivots and the rows left need repair.
+// How a factorisation attempt ended: every row pivoted, the kernel ran out of acceptable pivots
+// and the rows left need repair, or cooperative cancellation triggered mid-elimination.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Completion {
     Complete,
     Stuck,
+    Cancelled,
 }
 
 // Whether elimination is currently running on the sparse submatrix or a dense trailing block.
@@ -93,9 +101,12 @@ impl Elimination {
         basic: &index::Vec<index::Position, index::Var>,
         matrix: &sparse::Lines<index::Row, f64>,
         threshold: f64,
-        upper: &mut upper::Upper,
-        lower: &mut eta::Etas,
+        (upper, lower): (&mut upper::Upper, &mut eta::Etas),
+        cancel: Option<&AtomicBool>,
     ) -> Result<Completion, invariant::Error> {
+        if cancelled(cancel) {
+            return Ok(Completion::Cancelled);
+        }
         let missing = invariant::Error {
             at: "elimination::run",
         };
@@ -142,20 +153,23 @@ impl Elimination {
         }
         self.active.sort()?;
 
-        self.prepass.run(
+        if self.prepass.run(
             basic,
             threshold,
             &mut self.active,
-            upper,
-            lower,
+            (upper, lower),
             &mut self.workspace,
-        )?;
+            cancel,
+        )? == Completion::Cancelled
+        {
+            return Ok(Completion::Cancelled);
+        }
         self.kernel.run(
             threshold,
             &mut self.active,
-            upper,
-            lower,
+            (upper, lower),
             &mut self.workspace,
+            cancel,
         )
     }
 
@@ -219,22 +233,26 @@ impl Prepass {
         basic: &index::Vec<index::Position, index::Var>,
         threshold: f64,
         active: &mut active::Active,
-        upper: &mut upper::Upper,
-        lower: &mut eta::Etas,
+        (upper, lower): (&mut upper::Upper, &mut eta::Etas),
         workspace: &mut submatrix::Workspace,
-    ) -> Result<(), invariant::Error> {
-        self.column_singletons(basic, active, upper, lower, workspace)?;
-        self.row_singletons(threshold, active, upper, lower, workspace)
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Completion, invariant::Error> {
+        if self.column_singletons(basic, active, (upper, lower), workspace, cancel)?
+            == Completion::Cancelled
+        {
+            return Ok(Completion::Cancelled);
+        }
+        self.row_singletons(threshold, active, (upper, lower), workspace, cancel)
     }
 
     fn column_singletons(
         &mut self,
         basic: &index::Vec<index::Position, index::Var>,
         active: &mut active::Active,
-        upper: &mut upper::Upper,
-        lower: &mut eta::Etas,
+        (upper, lower): (&mut upper::Upper, &mut eta::Etas),
         workspace: &mut submatrix::Workspace,
-    ) -> Result<(), invariant::Error> {
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Completion, invariant::Error> {
         let missing = invariant::Error {
             at: "prepass::column_singletons",
         };
@@ -249,8 +267,13 @@ impl Prepass {
         self.columns.sort_unstable();
 
         let mut head = 0;
+        let mut steps = 0_u32;
         while let Some(&(_, position)) = self.columns.get(head) {
             head += 1;
+            if (steps & 63) == 0 && cancelled(cancel) {
+                return Ok(Completion::Cancelled);
+            }
+            steps = steps.wrapping_add(1);
 
             let Some(&[(row, _)]) = active.column(position) else {
                 continue;
@@ -271,17 +294,17 @@ impl Prepass {
                 }
             }
         }
-        Ok(())
+        Ok(Completion::Complete)
     }
 
     fn row_singletons(
         &mut self,
         threshold: f64,
         active: &mut active::Active,
-        upper: &mut upper::Upper,
-        lower: &mut eta::Etas,
+        (upper, lower): (&mut upper::Upper, &mut eta::Etas),
         workspace: &mut submatrix::Workspace,
-    ) -> Result<(), invariant::Error> {
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Completion, invariant::Error> {
         self.rows.clear();
         self.rows.extend(
             active
@@ -290,8 +313,13 @@ impl Prepass {
         );
 
         let mut head = 0;
+        let mut steps = 0_u32;
         while let Some(&row) = self.rows.get(head) {
             head += 1;
+            if (steps & 63) == 0 && cancelled(cancel) {
+                return Ok(Completion::Cancelled);
+            }
+            steps = steps.wrapping_add(1);
 
             let Some(&[(position, value, _)]) = active.row(row) else {
                 continue;
@@ -309,7 +337,7 @@ impl Prepass {
                 }
             }
         }
-        Ok(())
+        Ok(Completion::Complete)
     }
 }
 
@@ -365,13 +393,20 @@ impl Kernel {
         &mut self,
         threshold: f64,
         active: &mut active::Active,
-        upper: &mut upper::Upper,
-        lower: &mut eta::Etas,
+        (upper, lower): (&mut upper::Upper, &mut eta::Etas),
         workspace: &mut submatrix::Workspace,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Completion, invariant::Error> {
+        let mut steps = 0_u32;
         while active.remaining() > 0 {
+            if (steps & 63) == 0 && cancelled(cancel) {
+                return Ok(Completion::Cancelled);
+            }
+            steps = steps.wrapping_add(1);
+
             if Kernel::stage(threshold, active) == EliminationStage::Dense {
-                let (completion, scanned) = self.dense.run(threshold, active, upper, lower)?;
+                let (completion, scanned) =
+                    self.dense.run(threshold, active, upper, lower, cancel)?;
                 self.scanned = self.scanned.saturating_add(scanned);
                 return Ok(completion);
             }
@@ -536,6 +571,7 @@ impl DenseBump {
         active: &mut active::Active,
         upper: &mut upper::Upper,
         lower: &mut eta::Etas,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(Completion, u64), invariant::Error> {
         let missing = invariant::Error {
             at: "dense_bump::run",
@@ -578,6 +614,9 @@ impl DenseBump {
 
         let mut scanned = 0_u64;
         for step in 0..k {
+            if (step & 63) == 0 && cancelled(cancel) {
+                return Ok((Completion::Cancelled, scanned));
+            }
             let (found, step_scanned) = self.find_pivot(step, k, threshold, missing)?;
             scanned = scanned.saturating_add(step_scanned);
             let Some((best_r, best_c)) = found else {

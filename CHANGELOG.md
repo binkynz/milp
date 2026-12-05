@@ -8,6 +8,10 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
+- `feat(simplex)`: added cooperative cancellation (`Engine::solve_with_cancel`,
+  `outcome::Cause::Cancelled`) with sound LU invalidation on mid-factorisation cancellation, and
+  exposed `crossover::EngineSnapshot` (`Engine::crossover_snapshot`, `Engine::restore_crossover`)
+  for preserving adaptive selector state across lexicographic levels.
 - `feat(format)`: added exact rational `.sol`, `.sol.gz`, and `.json` solution codec (`sol`)
   backed by `milp_exact::number::Rational` and a runnable `vipr_verify` example, and removed dead
   `expected` and `reference` modules.
