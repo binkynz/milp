@@ -146,7 +146,8 @@ fn run(
             },
             beyond,
         )
-        .unwrap();
+        .unwrap()
+        .spent();
 
     (
         Ran {
@@ -415,7 +416,8 @@ fn a_level_a_later_one_follows_is_passed_over() {
                 },
                 work::Units::new(u64::MAX),
             )
-            .unwrap();
+            .unwrap()
+            .spent();
         assert_eq!(spent, work::Units::new(0), "seed {seed}");
         assert_eq!(state.value(), value, "seed {seed}");
         passed += 1;

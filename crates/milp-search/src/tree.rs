@@ -1321,6 +1321,9 @@ mod storage {
             value: Option<value::Value>,
             max_gap: ratio::Ratio,
         ) -> bool {
+            let Some(value) = value else {
+                return true;
+            };
             let floor = self
                 .least()
                 .into_iter()
@@ -1328,7 +1331,7 @@ mod storage {
                 .chain([current])
                 .min()
                 .and_then(bound::Bound::known);
-            let (Some(value), Some(floor)) = (value, floor) else {
+            let Some(floor) = floor else {
                 return false;
             };
             let v = value.approximate();
@@ -2167,7 +2170,7 @@ impl Tree {
         let crate::tree::settings::Restarts::Bounded {
             max_restarts,
             cooldown_nodes,
-            min_activity,
+            min_activity: _,
         } = input.policy
         else {
             return Ok(false);
@@ -2182,14 +2185,8 @@ impl Tree {
         }
         let new_fixings =
             u64::try_from(fixings.len().saturating_sub(self.spec.root.fixed())).unwrap_or(u64::MAX);
-        // Only restart once an incumbent is held if newly learned global fixings tightened the
-        // root domain; while searching for a first incumbent, also allow activity-based restarts.
-        let activity = pseudocosts
-            .updates_since_restart()
-            .saturating_add(new_fixings);
-        let triggers = new_fixings > 0
-            || (input.incumbent == IncumbentState::Absent && activity >= min_activity);
-        if !triggers {
+        // Only restart when newly learned global fixings strictly tighten the root domain.
+        if new_fixings == 0 {
             return Ok(false);
         }
         let Some(next_restarts) = self.cuts.restarts.checked_add(1) else {
@@ -2285,17 +2282,10 @@ impl Tree {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum IncumbentState {
-    Absent,
-    Present,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RestartInput {
     pub(crate) policy: crate::tree::settings::Restarts,
     pub(crate) processed: u64,
-    pub(crate) incumbent: IncumbentState,
 }
 
 pub mod approach {

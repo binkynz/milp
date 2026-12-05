@@ -337,8 +337,8 @@ pub mod run {
     use milp_core::space::{self, point, record};
 
     use crate::heur::{candidate, evaluator, neighbourhood as heur_neighbourhood};
-    use crate::member;
     use crate::member::neighbourhood::{self, child, searched};
+    use crate::member::{self, polish};
     use crate::portfolio::method;
     use crate::state;
     use crate::tree::{constants, lowered, propagate};
@@ -711,7 +711,7 @@ pub mod run {
             steer: Option<&member::Steer>,
             opening: neighbourhood::Opening,
             beyond: work::Units,
-        ) -> Result<work::Units, invariant::Error> {
+        ) -> Result<polish::PassOutcome, invariant::Error> {
             let shadow = self.shadow();
             let net = match shadow {
                 true => neighbourhood::Neighbourhood::<A>::aside(self.config.net),
@@ -729,7 +729,7 @@ pub mod run {
             };
             let steer = steer.cloned().or_else(|| self.cursor.carried.clone());
             let (Some(value), Some(steer)) = (state.value(), steer) else {
-                return Ok(work::Units::new(0));
+                return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
             };
             let level = milp_core::space::shared::Shared::level(state);
             let placed = match self.run.settings().levels {
@@ -741,27 +741,29 @@ pub mod run {
                 neighbourhood::Start::Any => true,
             };
             if !placed || !starts || !milp_core::space::shared::Shared::open(state) || net.fired() {
-                return Ok(work::Units::new(0));
+                return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
             }
             let left = self.left(state);
-            if left == 0 || beyond.get() == 0 {
-                return Ok(work::Units::new(0));
+            if left == 0 {
+                return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
+            }
+            if beyond.get() == 0 {
+                return Ok(polish::PassOutcome::ExhaustedPast(work::Units::new(0)));
             }
             let cap = self.run.settings().cap(opening.spent, self.run.grain());
-            let reach = cap.min(beyond);
             if carried == neighbourhood::Reference::Earlier
-                && self.run.settings().spent.leaves(self.cursor.ran_out, reach)
+                && self.run.settings().spent.leaves(self.cursor.ran_out, cap)
             {
                 searched::Searched::<A::Witness>::skipped("spent", 0, 0).record(
                     level.id(),
                     shadow,
                     value,
-                    reach,
+                    cap,
                 );
-                return Ok(work::Units::new(0));
+                return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
             }
             let Some((mip, acceptor, read)) = self.run.form()? else {
-                return Ok(work::Units::new(0));
+                return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
             };
             let mut spent = match shadow {
                 true => work::Units::new(0),
@@ -778,7 +780,7 @@ pub mod run {
                 .incumbent()
                 .map(|incumbent| incumbent.solution().point().clone())
             else {
-                return Ok(spent);
+                return Ok(polish::PassOutcome::Completed(spent));
             };
             let mut value = value;
             let (mut ran_out, mut lowered, mut last_outcome) =
@@ -794,10 +796,11 @@ pub mod run {
                 {
                     break;
                 }
-                let cap = cap.min(beyond.less(spent));
-                if cap.get() == 0 {
-                    break;
+                let remaining = beyond.less(spent);
+                if remaining.get() == 0 {
+                    return Ok(polish::PassOutcome::ExhaustedPast(spent));
                 }
+                let effective_cap = cap.min(remaining);
                 self.cursor.calls = self.cursor.calls.saturating_add(1);
                 let took = Instant::now();
                 let searched = self.run.search(
@@ -807,19 +810,26 @@ pub mod run {
                         acceptor: &acceptor,
                         reference: steer.point(),
                         kept: &kept,
-                        cap,
+                        cap: effective_cap,
                         mode,
                     },
                 )?;
                 last_outcome = Some(searched.outcome());
-                ran_out = (searched.outcome() == "open" && searched.spent() >= cap).then_some(cap);
+                let truncated = effective_cap < cap && searched.spent() >= effective_cap;
+                ran_out = (effective_cap == cap
+                    && searched.outcome() == "open"
+                    && searched.spent() >= effective_cap)
+                    .then_some(cap);
                 let improved = self.finish_child(
                     state,
                     searched,
                     level.id(),
-                    (mode, cap, took),
+                    (mode, effective_cap, took),
                     (&mut spent, &mut kept, &mut value),
                 )?;
+                if truncated {
+                    return Ok(polish::PassOutcome::ExhaustedPast(spent));
+                }
                 if improved == ChildProgress::Unimproved {
                     break;
                 }
@@ -833,79 +843,93 @@ pub mod run {
                 && !shadow
                 && milp_core::space::shared::Shared::open(state)
                 && !net.fired()
-                && beyond.less(spent).get() > 0
             {
                 let settings = self.run.settings();
                 if settings.soft_rins == propagate::Switch::On && last_outcome == Some("floor") {
-                    let soft_cap = work::Units::new(cap.get() / 2)
-                        .max(self.run.grain())
-                        .min(beyond.less(spent));
-                    if soft_cap.get() > 0 {
-                        let took = Instant::now();
-                        let searched = self.run.search_soft(
-                            state,
-                            SearchRequest {
-                                mip: &mip,
-                                acceptor: &acceptor,
-                                reference: steer.point(),
-                                kept: &kept,
-                                cap: soft_cap,
-                                mode,
-                            },
-                        )?;
-                        lowered = self.finish_child(
-                            state,
-                            searched,
-                            level.id(),
-                            (mode, soft_cap, took),
-                            (&mut spent, &mut kept, &mut value),
-                        )?;
+                    let remaining = beyond.less(spent);
+                    if remaining.get() == 0 {
+                        return Ok(polish::PassOutcome::ExhaustedPast(spent));
+                    }
+                    let planned_soft = work::Units::new(cap.get() / 2).max(self.run.grain());
+                    let effective_soft = planned_soft.min(remaining);
+                    let took = Instant::now();
+                    let searched = self.run.search_soft(
+                        state,
+                        SearchRequest {
+                            mip: &mip,
+                            acceptor: &acceptor,
+                            reference: steer.point(),
+                            kept: &kept,
+                            cap: effective_soft,
+                            mode,
+                        },
+                    )?;
+                    let truncated =
+                        effective_soft < planned_soft && searched.spent() >= effective_soft;
+                    lowered = self.finish_child(
+                        state,
+                        searched,
+                        level.id(),
+                        (mode, effective_soft, took),
+                        (&mut spent, &mut kept, &mut value),
+                    )?;
+                    if truncated {
+                        return Ok(polish::PassOutcome::ExhaustedPast(spent));
                     }
                 }
                 if lowered == ChildProgress::Unimproved
                     && settings.proximity == propagate::Switch::On
-                    && beyond.less(spent).get() > 0
                     && let Some(target_linear) = proximity_target(&mip, state, level.id(), value)
                 {
-                    let prox_cap = cap
-                        .min(work::Units::new(self.run.grain().get().saturating_mul(16)))
-                        .min(beyond.less(spent));
-                    if prox_cap.get() > 0 {
-                        let took = Instant::now();
-                        let searched = self.run.search_proximity(
-                            state,
-                            ProximityRequest {
-                                mip: &mip,
-                                acceptor: &acceptor,
-                                kept: &kept,
-                                level: level.id(),
-                                target_linear,
-                                cap: prox_cap,
-                                mode,
-                            },
-                        )?;
-                        lowered = self.finish_child(
-                            state,
-                            searched,
-                            level.id(),
-                            (mode, prox_cap, took),
-                            (&mut spent, &mut kept, &mut value),
-                        )?;
+                    let remaining = beyond.less(spent);
+                    if remaining.get() == 0 {
+                        return Ok(polish::PassOutcome::ExhaustedPast(spent));
+                    }
+                    let planned_prox =
+                        cap.min(work::Units::new(self.run.grain().get().saturating_mul(16)));
+                    let effective_prox = planned_prox.min(remaining);
+                    let took = Instant::now();
+                    let searched = self.run.search_proximity(
+                        state,
+                        ProximityRequest {
+                            mip: &mip,
+                            acceptor: &acceptor,
+                            kept: &kept,
+                            level: level.id(),
+                            target_linear,
+                            cap: effective_prox,
+                            mode,
+                        },
+                    )?;
+                    let truncated =
+                        effective_prox < planned_prox && searched.spent() >= effective_prox;
+                    lowered = self.finish_child(
+                        state,
+                        searched,
+                        level.id(),
+                        (mode, effective_prox, took),
+                        (&mut spent, &mut kept, &mut value),
+                    )?;
+                    if truncated {
+                        return Ok(polish::PassOutcome::ExhaustedPast(spent));
                     }
                 }
                 if lowered == ChildProgress::Unimproved
                     && settings.local_branching == propagate::Switch::On
-                    && beyond.less(spent).get() > 0
                 {
                     let binaries = heur_neighbourhood::LocalBranching::binaries(&mip);
                     let k = usize::try_from(settings.radius.get())
                         .unwrap_or(20)
                         .min(binaries / 4)
                         .max(usize::try_from(neighbourhood::Radius::MIN).unwrap_or(4));
-                    let lb_cap = cap
-                        .min(work::Units::new(self.run.grain().get().saturating_mul(16)))
-                        .min(beyond.less(spent));
-                    if binaries > k && lb_cap.get() > 0 {
+                    let planned_lb =
+                        cap.min(work::Units::new(self.run.grain().get().saturating_mul(16)));
+                    if binaries > k && planned_lb.get() > 0 {
+                        let remaining = beyond.less(spent);
+                        if remaining.get() == 0 {
+                            return Ok(polish::PassOutcome::ExhaustedPast(spent));
+                        }
+                        let effective_lb = planned_lb.min(remaining);
                         let took = Instant::now();
                         let searched = self.run.search_local_branching(
                             state,
@@ -914,53 +938,62 @@ pub mod run {
                                 acceptor: &acceptor,
                                 kept: &kept,
                                 k,
-                                cap: lb_cap,
+                                cap: effective_lb,
                                 mode,
                             },
                         )?;
                         let outcome = searched.outcome();
+                        let truncated =
+                            effective_lb < planned_lb && searched.spent() >= effective_lb;
                         lowered = self.finish_child(
                             state,
                             searched,
                             level.id(),
-                            (mode, lb_cap, took),
+                            (mode, effective_lb, took),
                             (&mut spent, &mut kept, &mut value),
                         )?;
+                        if truncated {
+                            return Ok(polish::PassOutcome::ExhaustedPast(spent));
+                        }
                         if lowered == ChildProgress::Unimproved
                             && outcome == "none"
                             && let Some(wide_k) = k.checked_mul(2).filter(|wide| *wide < binaries)
-                            && beyond.less(spent).get() > 0
                         {
-                            let wide_cap = cap
-                                .min(work::Units::new(self.run.grain().get().saturating_mul(16)))
-                                .min(beyond.less(spent));
-                            if wide_cap.get() > 0 {
-                                let took = Instant::now();
-                                let searched = self.run.search_local_branching(
-                                    state,
-                                    LocalBranchingRequest {
-                                        mip: &mip,
-                                        acceptor: &acceptor,
-                                        kept: &kept,
-                                        k: wide_k,
-                                        cap: wide_cap,
-                                        mode,
-                                    },
-                                )?;
-                                let _ = self.finish_child(
-                                    state,
-                                    searched,
-                                    level.id(),
-                                    (mode, wide_cap, took),
-                                    (&mut spent, &mut kept, &mut value),
-                                )?;
+                            let remaining = beyond.less(spent);
+                            if remaining.get() == 0 {
+                                return Ok(polish::PassOutcome::ExhaustedPast(spent));
+                            }
+                            let effective_wide = planned_lb.min(remaining);
+                            let took = Instant::now();
+                            let searched = self.run.search_local_branching(
+                                state,
+                                LocalBranchingRequest {
+                                    mip: &mip,
+                                    acceptor: &acceptor,
+                                    kept: &kept,
+                                    k: wide_k,
+                                    cap: effective_wide,
+                                    mode,
+                                },
+                            )?;
+                            let truncated =
+                                effective_wide < planned_lb && searched.spent() >= effective_wide;
+                            let _ = self.finish_child(
+                                state,
+                                searched,
+                                level.id(),
+                                (mode, effective_wide, took),
+                                (&mut spent, &mut kept, &mut value),
+                            )?;
+                            if truncated {
+                                return Ok(polish::PassOutcome::ExhaustedPast(spent));
                             }
                         }
                     }
                 }
             }
 
-            Ok(spent)
+            Ok(polish::PassOutcome::Completed(spent))
         }
 
         fn rescue_rens(
@@ -968,15 +1001,14 @@ pub mod run {
             state: &mut state::MipState<K>,
             steer: Option<&member::Steer>,
             beyond: work::Units,
-        ) -> Result<work::Units, invariant::Error> {
+        ) -> Result<polish::PassOutcome, invariant::Error> {
             if self.shadow()
                 || state.value().is_some()
                 || !milp_core::space::shared::Shared::open(state)
                 || self.config.net.fired()
-                || beyond.get() == 0
                 || self.run.settings().grains == 0
             {
-                return Ok(work::Units::new(0));
+                return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
             }
             let level = milp_core::space::shared::Shared::level(state);
             let placed = match self.run.settings().levels {
@@ -984,13 +1016,16 @@ pub mod run {
                 neighbourhood::Levels::Last => level.position() == level::Position::Last,
             };
             let Some(steer) = steer.filter(|_| placed) else {
-                return Ok(work::Units::new(0));
+                return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
             };
             if self.left(state) == 0 {
-                return Ok(work::Units::new(0));
+                return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
+            }
+            if beyond.get() == 0 {
+                return Ok(polish::PassOutcome::ExhaustedPast(work::Units::new(0)));
             }
             let Some((mip, acceptor, read)) = self.run.form()? else {
-                return Ok(work::Units::new(0));
+                return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
             };
             self.cursor.calls = self.cursor.calls.saturating_add(1);
             let formed = self.config.weights.read(read);
@@ -1000,14 +1035,15 @@ pub mod run {
                 formed,
             );
             if mip.columns().len() > 25_000 {
-                return Ok(spent);
+                return Ok(polish::PassOutcome::Completed(spent));
+            }
+            let remaining = beyond.less(spent);
+            if remaining.get() == 0 {
+                return Ok(polish::PassOutcome::ExhaustedPast(spent));
             }
             let grains = self.run.settings().grains.saturating_mul(4);
-            let cap = work::Units::new(self.run.grain().get().saturating_mul(grains))
-                .min(beyond.less(spent));
-            if cap.get() == 0 {
-                return Ok(spent);
-            }
+            let planned_cap = work::Units::new(self.run.grain().get().saturating_mul(grains));
+            let effective_cap = planned_cap.min(remaining);
             let took = Instant::now();
             let searched = self.run.search_rens(
                 state,
@@ -1015,7 +1051,7 @@ pub mod run {
                     mip: &mip,
                     acceptor: &acceptor,
                     reference: steer.point(),
-                    cap,
+                    cap: effective_cap,
                     mode: RunMode::Active,
                 },
             )?;
@@ -1026,6 +1062,7 @@ pub mod run {
                 state.domain_mut(),
                 record::Span::Action(took.elapsed()),
             );
+            let truncated = effective_cap < planned_cap && searched.spent() >= effective_cap;
             spent = spent.add(
                 self.charge(
                     state,
@@ -1048,7 +1085,10 @@ pub mod run {
                 });
             }
 
-            Ok(spent)
+            Ok(match truncated {
+                true => polish::PassOutcome::ExhaustedPast(spent),
+                false => polish::PassOutcome::Completed(spent),
+            })
         }
     }
 
@@ -1373,7 +1413,7 @@ use milp_core::invariant;
 use milp_core::model::{level, ratio, value};
 use milp_core::space::{change, hold, record};
 
-use crate::member;
+use crate::member::{self, polish};
 use crate::state;
 use crate::tree::{constants, lowered};
 
@@ -1388,14 +1428,14 @@ pub struct Opening {
 
 /// Object-safe seam invoked by a case after polish passes to run neighbourhood search.
 pub trait Polish<K: state::Domain> {
-    /// Runs neighbourhood search on `state`, returning deterministic work charged.
+    /// Runs neighbourhood search on `state`, returning deterministic work charged and truncation status.
     fn polish(
         &mut self,
         state: &mut state::MipState<K>,
         steer: Option<&member::Steer>,
         opening: Opening,
         beyond: work::Units,
-    ) -> Result<work::Units, invariant::Error>;
+    ) -> Result<polish::PassOutcome, invariant::Error>;
 
     /// Runs root LP RENS construction on unheld open levels when earlier rescue leaves no incumbent.
     fn rescue_rens(
@@ -1403,10 +1443,10 @@ pub trait Polish<K: state::Domain> {
         state: &mut state::MipState<K>,
         steer: Option<&member::Steer>,
         beyond: work::Units,
-    ) -> Result<work::Units, invariant::Error> {
+    ) -> Result<polish::PassOutcome, invariant::Error> {
         let _ = (state, steer, beyond);
 
-        Ok(work::Units::new(0))
+        Ok(polish::PassOutcome::Completed(work::Units::new(0)))
     }
 }
 

@@ -29,6 +29,7 @@ pub(crate) mod offer {
         state: &'s mut state::MipState<kept::Kept<D>>,
         target: Target<'a, A>,
         grain: work::Units,
+        cap: Option<(work::Units, work::Units)>,
         progress: Progress,
     }
 
@@ -46,8 +47,18 @@ pub(crate) mod offer {
                 state,
                 target,
                 grain,
+                cap: None,
                 progress: Progress::default(),
             }
+        }
+
+        pub(crate) fn with_cap(
+            mut self,
+            began: work::Units,
+            cap: work::Units,
+        ) -> Offer<'s, 'a, A, D> {
+            self.cap = Some((began, cap));
+            self
         }
 
         pub(crate) fn state(&self) -> &state::MipState<kept::Kept<D>> {
@@ -189,6 +200,11 @@ pub(crate) mod offer {
         }
 
         fn flow(&self) -> manager::Flow {
+            if let Some((began, cap)) = self.cap
+                && self.state.spent().less(began) >= cap
+            {
+                return manager::Flow::Stop;
+            }
             match self
                 .state
                 .job()
@@ -653,6 +669,7 @@ use milp_core::invariant;
 use milp_core::lp::domain;
 use milp_core::lp::structure::slots;
 use milp_core::model::{level, problem, ratio, value};
+use milp_core::presolve::postsolve;
 use milp_core::space::shared::Shared as _;
 use milp_core::space::{self, acceptor, hold};
 
@@ -876,6 +893,10 @@ where
         }
     }
 
+    const PRE_LP_MIN_ROWS: usize = 8_192;
+    const PRE_LP_MIN_COLS: usize = 16_384;
+    const PRE_LP_CAP: u64 = 1 << 20;
+
     fn reason(
         _methods: &[Box<dyn member::Member<kept::Kept<D>> + '_>],
         _run: &run::Run,
@@ -894,6 +915,45 @@ where
             .is_some_and(|job| job.at(control::Point::Heuristic) != job::Verdict::Go)
     }
 
+    pub(crate) fn run_pre_lp(
+        &mut self,
+        state: &mut state::MipState<kept::Kept<D>>,
+        left: work::Units,
+    ) -> Result<bool, invariant::Error> {
+        let key = StageKey {
+            level: state.level().id(),
+            holds: state.held().len(),
+        };
+        if !self.config.settings.on()
+            || FirstPoint::<A, D>::halted(state)
+            || state.incumbent().is_some()
+            || state.reading().closed() == state::Closure::Closed
+            || self.history.reached == Some(key)
+            || self.history.pre_lp == Some(key)
+        {
+            return Ok(false);
+        }
+        let Some((original, held, stage)) = (self.builders.original)()? else {
+            return Ok(false);
+        };
+        if original.rows().len() < FirstPoint::<A, D>::PRE_LP_MIN_ROWS
+            && original.columns().len() < FirstPoint::<A, D>::PRE_LP_MIN_COLS
+        {
+            return Ok(false);
+        }
+        self.history.pre_lp = Some(key);
+        let budget = work::Units::new(FirstPoint::<A, D>::PRE_LP_CAP);
+        self.stages_with(
+            state,
+            left,
+            (original, held, stage),
+            StageScope::PreLp { budget },
+        )?;
+        self.history.given = state.value().map(|value| GivenValue { key, value });
+
+        Ok(true)
+    }
+
     fn stages(
         &mut self,
         state: &mut state::MipState<kept::Kept<D>>,
@@ -902,9 +962,26 @@ where
         if FirstPoint::<A, D>::halted(state) {
             return Ok(());
         }
-        let Some((original, held, stage)) = (self.builders.original)()? else {
+        let Some(loaded) = (self.builders.original)()? else {
             return Ok(());
         };
+        self.stages_with(state, left, loaded, StageScope::Full)
+    }
+
+    fn stages_with(
+        &mut self,
+        state: &mut state::MipState<kept::Kept<D>>,
+        left: work::Units,
+        (original, held, stage): (
+            Arc<problem::MipProblem>,
+            member::Held<'p>,
+            Arc<postsolve::Postsolve>,
+        ),
+        scope: StageScope,
+    ) -> Result<(), invariant::Error> {
+        if FirstPoint::<A, D>::halted(state) {
+            return Ok(());
+        }
         let Some((mip, acceptor, read)) = (self.builders.build)()? else {
             return Ok(());
         };
@@ -973,8 +1050,22 @@ where
             .map(|_| boxed.add(self.config.grain))
             .chain([self.config.weights.polish(swept).add(self.config.grain)])
             .collect();
+        let effective_settings = match scope {
+            StageScope::Full => self.config.settings,
+            StageScope::PreLp { budget } => Settings {
+                child: polish::Switch::Off,
+                jump_ceiling: self.config.settings.jump_ceiling.min(budget),
+                ..self.config.settings
+            },
+        };
+        if let StageScope::PreLp { budget } = scope {
+            let stage_cap = work::Units::new(budget.get() / 4).max(self.config.grain);
+            for cap in &mut caps {
+                *cap = (*cap).min(stage_cap);
+            }
+        }
         let propagating =
-            spawn::Propagating::new(self.config.settings, self.config.weights, self.config.grain);
+            spawn::Propagating::new(effective_settings, self.config.weights, self.config.grain);
         if let Some((capped, lowering)) = propagating.capped(state, &mip, &acceptor)? {
             state.charge(lowering);
             if lowering.get() > 0 {
@@ -984,7 +1075,22 @@ where
             if FirstPoint::<A, D>::halted(state) {
                 return Ok(());
             }
-            let (more, capped_caps) = propagating.stages(&capped, state.held().len(), state.job());
+            let (more, mut capped_caps) =
+                propagating.stages(&capped, state.held().len(), state.job());
+            if let StageScope::PreLp { budget } = scope {
+                let stage_cap = work::Units::new(budget.get() / 4).max(self.config.grain);
+                let jump_cap = work::Units::new(budget.get() / 2).max(self.config.grain);
+                for (idx, cap) in capped_caps.iter_mut().enumerate() {
+                    let limit = if idx.saturating_add(1) == more.len()
+                        && effective_settings.jump == polish::Switch::On
+                    {
+                        jump_cap
+                    } else {
+                        stage_cap
+                    };
+                    *cap = (*cap).min(limit);
+                }
+            }
             heuristics.extend(more);
             caps.extend(capped_caps);
         }
@@ -999,7 +1105,7 @@ where
         );
         let slots = slots::Slots::new(None, None, None, None, None);
         let stages_began = state.spent();
-        let offer = RefCell::new(offer::Offer::new(
+        let offer = offer::Offer::new(
             state,
             offer::Target {
                 mip: &mip,
@@ -1007,7 +1113,11 @@ where
                 stage: &stage,
             },
             self.config.grain,
-        ));
+        );
+        let offer = RefCell::new(match scope {
+            StageScope::Full => offer,
+            StageScope::PreLp { budget } => offer.with_cap(stages_began, budget),
+        });
         {
             let completion = offer::Completion::new(&offer, &mut *self.children);
             let view = heur::View::new(&original, &domain, None, None, None, &slots, &completion);
@@ -1094,7 +1204,11 @@ where
             .domain_mut()
             .ledger_mut()
             .heuristic(|kept| kept.opened(reason));
-        if !self.config.settings.on() || !bare || reason == Some(ledger::Reason::Infeasible) {
+        if self.history.pre_lp == Some(key)
+            || !self.config.settings.on()
+            || !bare
+            || reason == Some(ledger::Reason::Infeasible)
+        {
             return Ok(());
         }
         self.stages(state, left)?;
@@ -1128,8 +1242,15 @@ struct GivenValue {
     value: value::Value,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StageScope {
+    Full,
+    PreLp { budget: work::Units },
+}
+
 #[derive(Default)]
 struct StageHistory {
+    pre_lp: Option<StageKey>,
     reached: Option<StageKey>,
     given: Option<GivenValue>,
 }

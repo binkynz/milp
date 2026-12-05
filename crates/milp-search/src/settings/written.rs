@@ -4566,6 +4566,12 @@ pub mod search {
             skip_serializing_if = "toggle::Toggle::is_off"
         )]
         pub rapid: toggle::Toggle,
+        /// Start set and matrix-size bounds for LP-free shift-and-propagate (`rapid`).
+        #[serde(
+            default = "search_modes::RapidStarts::standard",
+            skip_serializing_if = "search_modes::RapidStarts::is_standard"
+        )]
+        pub rapid_starts: search_modes::RapidStarts,
         /// LP-seeded and objective-targeted feasibility jump at root and periodic no-incumbent nodes.
         #[serde(
             default = "toggle::Toggle::off",
@@ -4781,6 +4787,7 @@ pub mod search {
                         budget: dive_budget,
                         grains: dive_grains,
                         rapid,
+                        rapid_starts,
                         lp_jump,
                         scaled_polish,
                         extended_no_inc,
@@ -4839,6 +4846,7 @@ pub mod search {
                 dive_budget: dive_budget.get(),
                 dive_grains: search_modes::Scale::of(dive_grains),
                 rapid: toggle::Toggle::of_propagate(rapid),
+                rapid_starts: search_modes::RapidStarts::of(rapid_starts),
                 lp_jump: toggle::Toggle::of_propagate(lp_jump),
                 scaled_polish: toggle::Toggle::of_propagate(scaled_polish),
                 extended_no_inc: toggle::Toggle::of_propagate(extended_no_inc),
@@ -4905,6 +4913,7 @@ pub mod search {
                     budget: work::Units::new(self.dive_budget),
                     grains: self.dive_grains.rebuild(),
                     rapid: self.rapid.propagate(),
+                    rapid_starts: self.rapid_starts.rebuild(),
                     lp_jump: self.lp_jump.propagate(),
                     scaled_polish: self.scaled_polish.propagate(),
                     extended_no_inc: self.extended_no_inc.propagate(),
@@ -5049,6 +5058,47 @@ pub mod search_modes {
             match self {
                 HybridMode::UnobservedOnly => settings::HybridMode::UnobservedOnly,
                 HybridMode::Always => settings::HybridMode::Always,
+            }
+        }
+    }
+
+    /// Written rapid shift-and-propagate start-set policy.
+    ///
+    /// Omitted when equal to [`RapidStarts::Standard`] so older bundles replay unchanged.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum RapidStarts {
+        /// Standard start set capped at `8_192` columns and `150_000` nonzeros.
+        #[default]
+        Standard,
+        /// Extended start set (`Lock` and `LpFloor`) capped at `32_768` columns and `350_000` nonzeros.
+        Extended,
+    }
+
+    impl RapidStarts {
+        /// Returns the legacy `standard` baseline [`RapidStarts`].
+        pub fn standard() -> RapidStarts {
+            RapidStarts::Standard
+        }
+
+        /// Returns `true` when `self` equals [`RapidStarts::Standard`].
+        pub fn is_standard(&self) -> bool {
+            *self == RapidStarts::Standard
+        }
+
+        /// Converts runtime [`settings::RapidStarts`] to its written form.
+        pub fn of(starts: settings::RapidStarts) -> RapidStarts {
+            match starts {
+                settings::RapidStarts::Standard => RapidStarts::Standard,
+                settings::RapidStarts::Extended => RapidStarts::Extended,
+            }
+        }
+
+        /// Rebuilds runtime [`settings::RapidStarts`] from its written form.
+        pub fn rebuild(self) -> settings::RapidStarts {
+            match self {
+                RapidStarts::Standard => settings::RapidStarts::Standard,
+                RapidStarts::Extended => settings::RapidStarts::Extended,
             }
         }
     }

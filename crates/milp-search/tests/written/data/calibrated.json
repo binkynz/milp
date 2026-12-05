@@ -43,16 +43,18 @@
     "thrift": {
       "share": {
         "share": {
-          "numerator": 7,
-          "denominator": 8
+          "numerator": 1,
+          "denominator": 2
         },
         "pivots": 8
       }
     },
+    "hybrid": "always",
     "probe_budget": 4096,
     "dive_period": 64,
     "dive_pivots": 64,
     "dive_budget": 8192,
+    "rapid_starts": "extended",
     "link": {
       "gate": "progress",
       "min_rows": 1000,
@@ -95,6 +97,13 @@
     "run_on": {
       "near": {
         "steps": 32
+      }
+    },
+    "restarts": {
+      "bounded": {
+        "max_restarts": 4,
+        "cooldown_nodes": 256,
+        "min_activity": 64
       }
     }
   },
@@ -232,9 +241,6 @@
         "numerator": 1,
         "denominator": 1
       }
-    },
-    "past": {
-      "budgets": 1
     }
   },
   "ties": {

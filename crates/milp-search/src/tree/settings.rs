@@ -371,6 +371,7 @@ mod defaults {
                 budget: work::Units::new(8_192),
                 grains: super::Scale::new(1),
                 rapid: propagate::Switch::Off,
+                rapid_starts: super::RapidStarts::Standard,
                 lp_jump: propagate::Switch::Off,
                 scaled_polish: propagate::Switch::Off,
                 extended_no_inc: propagate::Switch::Off,
@@ -513,14 +514,26 @@ pub struct Diving {
     pub grains: Scale,
     /// Whether LP-free shift-and-propagate runs at root and periodic no-incumbent tree nodes.
     pub rapid: propagate::Switch,
+    /// Which start set and size caps LP-free shift-and-propagate uses when `rapid` is on.
+    pub rapid_starts: RapidStarts,
     /// Whether LP-seeded and objective-targeted feasibility jump runs at the root LP and
     /// periodic no-incumbent tree nodes.
     pub lp_jump: propagate::Switch,
     /// Whether relative-gap scaling and intermediate-target polish retries are enabled on jump polish.
     pub scaled_polish: propagate::Switch,
     /// Whether extended no-incumbent starts (`LpFloor`, `Lock`), wider repair shifts, and
-    /// `16_384`-column heuristic caps are enabled.
+    /// `16_384`-column LP-dive boost caps are enabled.
     pub extended_no_inc: propagate::Switch,
+}
+
+/// Start set and matrix-size bounds for LP-free shift-and-propagate (`rapid`) heuristics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RapidStarts {
+    /// Standard start set capped at `8_192` columns and `150_000` nonzeros.
+    #[default]
+    Standard,
+    /// Extended start set (`Lock` and `LpFloor`) capped at `32_768` columns and `350_000` nonzeros.
+    Extended,
 }
 
 /// Branch-and-bound tree plunging, open-node limits, RINS lending, and tree memory settings.

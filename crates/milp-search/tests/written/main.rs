@@ -384,8 +384,13 @@ fn a_form_written_before_a_key_existed_rebuilds_what_ran_then() {
                     hybrid: calibrated.search.branching.hybrid,
                     ..early.search.branching
                 },
+                diving: search_settings::Diving {
+                    rapid_starts: calibrated.search.diving.rapid_starts,
+                    ..early.search.diving
+                },
                 frontier: search_settings::Frontier {
                     open_nodes: calibrated.search.frontier.open_nodes,
+                    restarts: calibrated.search.frontier.restarts,
                     ..early.search.frontier
                 },
                 propagation: search_settings::Propagation {
@@ -397,7 +402,6 @@ fn a_form_written_before_a_key_existed_rebuilds_what_ran_then() {
                     run_on: calibrated.search.level.run_on,
                     ..early.search.level
                 },
-                ..early.search
             },
             ..early
         },
@@ -459,10 +463,12 @@ fn a_form_written_before_a_key_existed_rebuilds_what_ran_then() {
                 pivots: pivots::Pivots::new(128),
                 budget: work::Units::new(16_384),
                 grains: search_settings::Scale::new(2),
+                rapid_starts: search_settings::RapidStarts::Standard,
                 ..calibrated.search.diving
             },
             frontier: search_settings::Frontier {
                 open_nodes: search_settings::Nodes::new(100_000),
+                restarts: search_settings::Restarts::Off,
                 ..calibrated.search.frontier
             },
             propagation: search_settings::Propagation {
@@ -709,8 +715,8 @@ fn a_value_out_of_range_is_refused() {
     // The share of node work the thrift waits for, above one.
     let thrift = edited(
         "calibrated",
-        "\"numerator\": 7,\n          \"denominator\": 8",
-        "\"numerator\": 9,\n          \"denominator\": 8",
+        "          \"numerator\": 1,\n          \"denominator\": 2",
+        "          \"numerator\": 9,\n          \"denominator\": 8",
     );
     assert!(matches!(
         read(&thrift).rebuild(),
@@ -852,12 +858,12 @@ fn the_allowance_past_every_share_and_the_constructions_stop_and_order_rebuild_a
     use milp_search::member::steered::{self, after};
     let defaults = settings::Settings::default();
     let text = serde_json::to_string_pretty(&written::Settings::of(&defaults, Bare {})).unwrap();
-    assert!(text.contains("\"past\""));
+    assert!(!text.contains("\"past\""));
     assert!(text.contains("\"after_stop\"") && text.contains("\"after_order\""));
     assert!(text.contains("\"after_entries\": 16000000"), "{text}");
-    let unbounded = settings::Settings {
+    let bounded = settings::Settings {
         schedule: milp_core::control::schedule::Settings {
-            past: milp_core::control::schedule::Past::Unbounded,
+            past: milp_core::control::schedule::Past::Budgets(1),
             ..defaults.schedule
         },
         heuristics: settings::Heuristics {
@@ -869,9 +875,9 @@ fn the_allowance_past_every_share_and_the_constructions_stop_and_order_rebuild_a
         },
         ..defaults
     };
-    let text = serde_json::to_string_pretty(&written::Settings::of(&unbounded, Bare {})).unwrap();
-    assert!(!text.contains("\"past\"") && !text.contains("\"after_"));
-    assert_eq!(read(&text).rebuild().unwrap(), unbounded);
+    let text = serde_json::to_string_pretty(&written::Settings::of(&bounded, Bare {})).unwrap();
+    assert!(text.contains("\"past\"") && !text.contains("\"after_"));
+    assert_eq!(read(&text).rebuild().unwrap(), bounded);
     for (past, stop, order, entries) in [
         (
             milp_core::control::schedule::Past::Share(

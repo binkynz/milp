@@ -25,7 +25,7 @@ pub(crate) mod cutoff {
     use crate::heur::first::rows as table;
     use crate::heur::{self, candidate, draw, evaluator, jump};
     use crate::ledger::{self, kept};
-    use crate::member;
+    use crate::member::{self, polish};
     use crate::portfolio::method;
     use crate::state;
     use crate::tree::lowered;
@@ -132,7 +132,7 @@ pub(crate) mod cutoff {
             }
         }
 
-        // Runs deep incumbent-seeded objective-cutoff feasibility jump on open pure-integer last levels.
+        // Runs deep incumbent-seeded objective-cutoff feasibility jump on open levels.
         pub(crate) fn run<A, D>(
             &self,
             state: &mut state::MipState<kept::Kept<D>>,
@@ -140,48 +140,46 @@ pub(crate) mod cutoff {
             acceptor: &A,
             steer: Option<&member::Steer>,
             room: work::Units,
-        ) -> Result<work::Units, invariant::Error>
+        ) -> Result<polish::PassOutcome, invariant::Error>
         where
             A: lowered::Lowered,
             D: ledger::Hook<Witness = A::Witness>,
         {
-            if milp_core::space::shared::Shared::level(state).position() != level::Position::Last
-                || room.get() == 0
-            {
-                return Ok(work::Units::new(0));
+            if milp_core::space::shared::Shared::level(state).position() != level::Position::Last {
+                return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
             }
             let ncols = mip.columns().len();
             if ncols == 0 || ncols > CUTOFF_MAX_COLS {
-                return Ok(work::Units::new(0));
+                return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
             }
             let mix = VariableMix::of(mip);
             if mix == VariableMix::Mixed && ncols > CUTOFF_MIXED_MAX_COLS {
-                return Ok(work::Units::new(0));
+                return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
             }
             let nonzeros = problem_nonzeros(mip);
             if nonzeros == 0
                 || nonzeros > CUTOFF_MAX_NONZEROS
                 || (mix == VariableMix::Mixed && nonzeros > CUTOFF_MIXED_MAX_NONZEROS)
             {
-                return Ok(work::Units::new(0));
+                return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
             }
 
             let level_id = state.level().id();
             let Some(listed_level) = mip.objectives().level(level_id) else {
-                return Ok(work::Units::new(0));
+                return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
             };
             let Some(obj) = mip.objectives().objective(listed_level.objective()) else {
-                return Ok(work::Units::new(0));
+                return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
             };
             let obj_terms: Vec<(column::Id, i64)> = obj.terms().to_vec();
             if obj_terms.is_empty() {
-                return Ok(work::Units::new(0));
+                return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
             }
             let obj_offset = listed_level.offset();
             let Some((mut cur_linear, mut inc_seed)) =
                 current_incumbent_linear(state, acceptor, &obj_terms, obj_offset, mix)
             else {
-                return Ok(work::Units::new(0));
+                return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
             };
             let bnd_linear = match milp_core::space::shared::Shared::bound(state) {
                 Some(proof::Proven::Bound(val)) => {
@@ -194,18 +192,24 @@ pub(crate) mod cutoff {
                 _ => None,
             };
             if bnd_linear.is_some_and(|b| cur_linear <= b) {
-                return Ok(work::Units::new(0));
+                return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
             }
             if mix == VariableMix::Mixed {
                 let Some(bnd) = bnd_linear else {
-                    return Ok(work::Units::new(0));
+                    return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
                 };
                 let gap = cur_linear.saturating_sub(bnd);
                 let scale = cur_linear.saturating_abs().max(bnd.saturating_abs()).max(1);
                 // Restrict mixed cutoff-jump to near-proven instances (`<= 20` units or `<= 5%` gap).
                 if gap > 20 && gap.saturating_mul(20) > scale {
-                    return Ok(work::Units::new(0));
+                    return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
                 }
+            }
+            if room.get() == 0 {
+                return Ok(polish::PassOutcome::ExhaustedPast(work::Units::new(0)));
+            }
+            if self.stopped(state) {
+                return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
             }
 
             let (problem, caps, lowering) = capped_problem(mip, acceptor, state, self.weights)?;
@@ -215,12 +219,15 @@ pub(crate) mod cutoff {
                 state.charge(lowering);
                 spent = spent.add(lowering);
             }
-            if self.stopped(state) || room.less(spent).get() == 0 {
-                return Ok(spent);
+            if self.stopped(state) {
+                return Ok(polish::PassOutcome::Completed(spent));
+            }
+            if room.less(spent).get() == 0 {
+                return Ok(polish::PassOutcome::ExhaustedPast(spent));
             }
             let base_rows = table::Rows::new(&problem, &caps, &[]);
             if base_rows.emptied() {
-                return Ok(spent);
+                return Ok(polish::PassOutcome::Completed(spent));
             }
             let bounds: Vec<(i64, i64)> = base_rows.boxes().to_vec();
             if mix == VariableMix::Mixed
@@ -241,15 +248,24 @@ pub(crate) mod cutoff {
                 pass: 0,
             };
             let min_shot = init_est.saturating_add(128_000);
-            if budget.planned < init_est.saturating_add(64_000) || budget.room == 0 {
-                return Ok(spent);
+            if budget.planned < init_est.saturating_add(64_000) {
+                return Ok(polish::PassOutcome::Completed(spent));
+            }
+            if budget.room == 0 {
+                return Ok(polish::PassOutcome::ExhaustedPast(spent));
             }
 
             if let Some(bnd) = bnd_linear
                 && cur_linear > bnd
                 && cur_linear.saturating_sub(bnd) <= 20
             {
+                if self.stopped(state) {
+                    return Ok(polish::PassOutcome::Completed(spent));
+                }
                 let cap = budget.cap(3, min_shot);
+                if cap.limit == 0 {
+                    return Ok(polish::PassOutcome::ExhaustedPast(spent));
+                }
                 let shot = self.jump_target(
                     state,
                     (&problem, mip, acceptor, mix),
@@ -258,11 +274,11 @@ pub(crate) mod cutoff {
                     (cap, budget.pass),
                 );
                 spent = spent.add(shot.spent);
-                if budget.record(cap, shot.read)
-                    || !milp_core::space::shared::Shared::open(state)
-                    || self.stopped(state)
-                {
-                    return Ok(spent);
+                if budget.record(cap, shot.read) {
+                    return Ok(polish::PassOutcome::ExhaustedPast(spent));
+                }
+                if !milp_core::space::shared::Shared::open(state) || self.stopped(state) {
+                    return Ok(polish::PassOutcome::Completed(spent));
                 }
                 if shot.outcome == ShotOutcome::Improved
                     && let Some((new_lin, mut new_vec)) =
@@ -279,8 +295,14 @@ pub(crate) mod cutoff {
                     && let Some(steer) = steer
                     && budget.planned >= min_shot
                 {
+                    if self.stopped(state) {
+                        return Ok(polish::PassOutcome::Completed(spent));
+                    }
                     let lp_seed = steer_seed(&bounds, steer.point(), 0.5);
                     let cap2 = budget.cap(3, min_shot);
+                    if cap2.limit == 0 {
+                        return Ok(polish::PassOutcome::ExhaustedPast(spent));
+                    }
                     let shot2 = self.jump_target(
                         state,
                         (&problem, mip, acceptor, mix),
@@ -289,11 +311,11 @@ pub(crate) mod cutoff {
                         (cap2, budget.pass),
                     );
                     spent = spent.add(shot2.spent);
-                    if budget.record(cap2, shot2.read)
-                        || !milp_core::space::shared::Shared::open(state)
-                        || self.stopped(state)
-                    {
-                        return Ok(spent);
+                    if budget.record(cap2, shot2.read) {
+                        return Ok(polish::PassOutcome::ExhaustedPast(spent));
+                    }
+                    if !milp_core::space::shared::Shared::open(state) || self.stopped(state) {
+                        return Ok(polish::PassOutcome::Completed(spent));
                     }
                     if shot2.outcome == ShotOutcome::Improved
                         && let Some((new_lin, mut new_vec)) =
@@ -310,7 +332,13 @@ pub(crate) mod cutoff {
                         let mid_target =
                             cur_linear.saturating_sub((cur_linear.saturating_sub(bnd) / 2).max(1));
                         if mid_target > bnd {
+                            if self.stopped(state) {
+                                return Ok(polish::PassOutcome::Completed(spent));
+                            }
                             let cap_mid = budget.cap(3, min_shot);
+                            if cap_mid.limit == 0 {
+                                return Ok(polish::PassOutcome::ExhaustedPast(spent));
+                            }
                             let mid_shot = self.jump_target(
                                 state,
                                 (&problem, mip, acceptor, mix),
@@ -319,11 +347,12 @@ pub(crate) mod cutoff {
                                 (cap_mid, budget.pass),
                             );
                             spent = spent.add(mid_shot.spent);
-                            if budget.record(cap_mid, mid_shot.read)
-                                || !milp_core::space::shared::Shared::open(state)
-                                || self.stopped(state)
+                            if budget.record(cap_mid, mid_shot.read) {
+                                return Ok(polish::PassOutcome::ExhaustedPast(spent));
+                            }
+                            if !milp_core::space::shared::Shared::open(state) || self.stopped(state)
                             {
-                                return Ok(spent);
+                                return Ok(polish::PassOutcome::Completed(spent));
                             }
                             if mid_shot.outcome == ShotOutcome::Improved
                                 && let Some((new_lin, mut new_vec)) = current_incumbent_linear(
@@ -349,12 +378,14 @@ pub(crate) mod cutoff {
             let mut stall_retries = 0_u8;
             for _ in 0..CUTOFF_PASSES {
                 if budget.planned < init_est.saturating_add(64_000)
-                    || budget.room == 0
                     || !milp_core::space::shared::Shared::open(state)
                     || self.stopped(state)
                     || bnd_linear.is_some_and(|b| cur_linear <= b)
                 {
                     break;
+                }
+                if budget.room == 0 {
+                    return Ok(polish::PassOutcome::ExhaustedPast(spent));
                 }
                 let gap = bnd_linear.map_or(1, |b| cur_linear.saturating_sub(b).max(1));
                 let step = (gap / 10).max(1);
@@ -369,13 +400,16 @@ pub(crate) mod cutoff {
                 );
                 spent = spent.add(shot.spent);
                 if budget.record(cap, shot.read) {
+                    return Ok(polish::PassOutcome::ExhaustedPast(spent));
+                }
+                if self.stopped(state) {
                     break;
                 }
                 if shot.outcome == ShotOutcome::Unimproved {
-                    if step > 1
-                        && budget.planned >= init_est.saturating_add(64_000)
-                        && !self.stopped(state)
-                    {
+                    if step > 1 && budget.planned >= init_est.saturating_add(64_000) {
+                        if budget.room == 0 {
+                            return Ok(polish::PassOutcome::ExhaustedPast(spent));
+                        }
                         let fallback = budget.full();
                         let retry = self.jump_target(
                             state,
@@ -385,15 +419,15 @@ pub(crate) mod cutoff {
                             (fallback, budget.pass),
                         );
                         spent = spent.add(retry.spent);
-                        if budget.record(fallback, retry.read)
-                            || retry.outcome == ShotOutcome::Unimproved
-                        {
+                        if budget.record(fallback, retry.read) {
+                            return Ok(polish::PassOutcome::ExhaustedPast(spent));
+                        }
+                        if retry.outcome == ShotOutcome::Unimproved || self.stopped(state) {
                             break;
                         }
                     } else if gap <= 20
                         && stall_retries < 2
                         && budget.planned >= init_est.saturating_add(64_000)
-                        && !self.stopped(state)
                     {
                         // Retry from the current incumbent with a fresh RNG pass seed when the
                         // remaining gap is small (`<= 20`), rather than abandoning immediately.
@@ -421,7 +455,7 @@ pub(crate) mod cutoff {
                 stall_retries = 0;
             }
 
-            Ok(spent)
+            Ok(polish::PassOutcome::Completed(spent))
         }
 
         fn jump_target<A, D>(
@@ -498,6 +532,7 @@ pub(crate) mod cutoff {
             );
             let mut outcome = ShotOutcome::Unimproved;
             if let Some(point) = found
+                && !self.stopped(state)
                 && (broken == 0 || (mix == VariableMix::Mixed && broken <= CUTOFF_MIXED_MAX_BROKEN))
             {
                 let before = state.value();
@@ -760,20 +795,21 @@ use milp_core::space::{hold, record};
 use crate::heur::first::rows as table;
 use crate::heur::{self, candidate, draw, jump};
 use crate::ledger::{self, kept};
-use crate::member;
+use crate::member::{self, polish};
 use crate::portfolio::method;
 use crate::state;
 use crate::tree::lowered;
 
 /// Object-safe seam invoked after polish and neighbourhood passes to run post-member rescue.
 pub trait Polish<D: ledger::Hook> {
-    /// Runs post-member rescue on `state` within `beyond`, returning deterministic work charged.
+    /// Runs post-member rescue on `state` within `beyond`, returning deterministic work charged and
+    /// whether the pass was truncated by `beyond`.
     fn polish(
         &mut self,
         state: &mut state::MipState<kept::Kept<D>>,
         steer: Option<&member::Steer>,
         beyond: work::Units,
-    ) -> Result<work::Units, invariant::Error>;
+    ) -> Result<polish::PassOutcome, invariant::Error>;
 }
 
 /// Whether the post-member feasibility and cutoff-jump rescue pass runs on open levels.
@@ -844,7 +880,7 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
         state: &mut state::MipState<kept::Kept<D>>,
         steer: Option<&member::Steer>,
         beyond: work::Units,
-    ) -> Result<work::Units, invariant::Error>
+    ) -> Result<polish::PassOutcome, invariant::Error>
     where
         D: ledger::Hook<Witness = A::Witness>,
     {
@@ -852,9 +888,8 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
             || !milp_core::space::shared::Shared::open(state)
             || self.config.net.fired()
             || Rescue::<A>::halted(state)
-            || beyond.get() == 0
         {
-            return Ok(work::Units::new(0));
+            return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
         }
 
         let key = HoldKey {
@@ -862,7 +897,10 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
             held: state.held().to_vec(),
         };
         if self.ran.as_ref() == Some(&key) {
-            return Ok(work::Units::new(0));
+            return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
+        }
+        if beyond.get() == 0 {
+            return Ok(polish::PassOutcome::ExhaustedPast(work::Units::new(0)));
         }
         self.ran = Some(key);
 
@@ -876,10 +914,10 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
             mode,
             work = tracing::field::Empty,
         );
-        let spent = span.in_scope(|| self.pass(state, steer, beyond))?;
-        span.record("work", spent.get());
+        let outcome = span.in_scope(|| self.pass(state, steer, beyond))?;
+        span.record("work", outcome.spent().get());
 
-        Ok(spent)
+        Ok(outcome)
     }
 
     fn pass<D>(
@@ -887,13 +925,13 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
         state: &mut state::MipState<kept::Kept<D>>,
         steer: Option<&member::Steer>,
         beyond: work::Units,
-    ) -> Result<work::Units, invariant::Error>
+    ) -> Result<polish::PassOutcome, invariant::Error>
     where
         D: ledger::Hook<Witness = A::Witness>,
     {
         let opened = Instant::now();
         let Some((mip, acceptor, read)) = (self.build)()? else {
-            return Ok(work::Units::new(0));
+            return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
         };
         let formed = self.config.weights.read(read);
         let mut spent = work::Units::new(0);
@@ -909,17 +947,24 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
             state.domain_mut(),
             record::Span::Action(opened.elapsed()),
         );
-        if self.config.net.fired() || Rescue::<A>::halted(state) || beyond.less(spent).get() == 0 {
-            return Ok(spent);
+        if self.config.net.fired() || Rescue::<A>::halted(state) {
+            return Ok(polish::PassOutcome::Completed(spent));
+        }
+        if beyond.less(spent).get() == 0 {
+            return Ok(polish::PassOutcome::ExhaustedPast(spent));
         }
 
-        let mode_spent = match state.value() {
+        let mode_outcome = match state.value() {
             None => self.rescue_feasible(state, &mip, &acceptor, steer, beyond.less(spent))?,
             Some(_) => cutoff::Cutoff::new(self.config.weights, self.config.grain, self.config.net)
                 .run(state, &mip, &acceptor, steer, beyond.less(spent))?,
         };
+        let total = spent.add(mode_outcome.spent());
 
-        Ok(spent.add(mode_spent))
+        Ok(match mode_outcome.is_exhausted_past() {
+            true => polish::PassOutcome::ExhaustedPast(total),
+            false => polish::PassOutcome::Completed(total),
+        })
     }
 
     fn rescue_feasible<D>(
@@ -929,7 +974,7 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
         acceptor: &A,
         steer: Option<&member::Steer>,
         room: work::Units,
-    ) -> Result<work::Units, invariant::Error>
+    ) -> Result<polish::PassOutcome, invariant::Error>
     where
         D: ledger::Hook<Witness = A::Witness>,
     {
@@ -941,8 +986,11 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
             state.charge(lowering);
             spent = spent.add(lowering);
         }
-        if self.config.net.fired() || Rescue::<A>::halted(state) || room.less(spent).get() == 0 {
-            return Ok(spent);
+        if self.config.net.fired() || Rescue::<A>::halted(state) {
+            return Ok(polish::PassOutcome::Completed(spent));
+        }
+        if room.less(spent).get() == 0 {
+            return Ok(polish::PassOutcome::ExhaustedPast(spent));
         }
 
         let mix = cutoff::VariableMix::of(&problem);
@@ -952,94 +1000,100 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
         // restrict full-model rescue jump on mixed models to moderate column counts.
         let allow_full_jump = mix == cutoff::VariableMix::PureInteger
             || problem.columns().len() <= Rescue::<A>::JUMP_MIXED_MAX_COLS;
-        let mut truncated = false;
         if allow_full_jump && !rows.emptied() {
             let room_entries = cutoff::entries_for(room.less(spent), self.config.weights);
             let planned_cap = nonzeros
                 .saturating_mul(Rescue::<A>::JUMP_READINGS)
                 .min(Rescue::<A>::JUMP_MAX_ENTRIES);
+            if room_entries == 0 {
+                return Ok(polish::PassOutcome::ExhaustedPast(spent));
+            }
             let effective_cap = planned_cap.min(room_entries);
-            if effective_cap > 0 {
-                let idle = nonzeros
-                    .saturating_mul(Rescue::<A>::JUMP_IDLE_READINGS)
-                    .min(planned_cap)
-                    .max(planned_cap / 8)
-                    .max(1);
-                let limits = jump::Limits {
-                    sample: Rescue::<A>::JUMP_SAMPLE,
-                    idle,
-                    total: effective_cap,
-                    weight_cap: Rescue::<A>::JUMP_WEIGHT_CAP,
+            let idle = nonzeros
+                .saturating_mul(Rescue::<A>::JUMP_IDLE_READINGS)
+                .min(planned_cap)
+                .max(planned_cap / 8)
+                .max(1);
+            let limits = jump::Limits {
+                sample: Rescue::<A>::JUMP_SAMPLE,
+                idle,
+                total: effective_cap,
+                weight_cap: Rescue::<A>::JUMP_WEIGHT_CAP,
+            };
+            let seed = [
+                0x5245_5343_5545_0001_u64,
+                u64::from(state.level().id().get()),
+                u64::try_from(state.held().len()).unwrap_or(u64::MAX),
+            ];
+            let took = Instant::now();
+            let mut walker = jump::Jump::new(
+                Arc::clone(&rows),
+                heur::Id::new(Rescue::<A>::JUMP_ID),
+                (limits, draw::Draw::seeded(&seed)),
+                (self.config.grain, self.config.weights),
+            );
+            let mut pace = job::Pace::new(
+                state.job(),
+                control::Point::Polish,
+                work::Grain::new(self.config.grain, self.config.grain),
+            );
+            let weights = self.config.weights;
+            let net = self.config.net;
+            let (found, broken, read) = walker.run_paced(|delta| {
+                pace.meter(
+                    tally::Tally::polished(delta)
+                        .add(tally::Tally::improved(weights.polish(delta))),
+                );
+                pace.did() != job::Verdict::Go || net.fired()
+            });
+            drop(pace);
+            let truncated = effective_cap < planned_cap && read >= effective_cap;
+            let jump_work = self.config.weights.polish(read);
+            if read > 0 || jump_work.get() > 0 {
+                milp_core::space::shared::Shared::count(
+                    state,
+                    tally::Tally::polished(read).add(tally::Tally::improved(jump_work)),
+                );
+                state.charge(jump_work);
+                spent = spent.add(jump_work);
+            }
+            milp_core::space::record::Recorder::time(
+                state.domain_mut(),
+                record::Span::Action(took.elapsed()),
+            );
+            if let Some(point) = found
+                && !self.config.net.fired()
+                && !Rescue::<A>::halted(state)
+                && (broken == 0 || mix == cutoff::VariableMix::Mixed)
+            {
+                let candidate = match broken {
+                    0 => candidate::Candidate::Complete(point),
+                    _ => candidate::Candidate::Integral(point),
                 };
-                let seed = [
-                    0x5245_5343_5545_0001_u64,
-                    u64::from(state.level().id().get()),
-                    u64::try_from(state.held().len()).unwrap_or(u64::MAX),
-                ];
-                let took = Instant::now();
-                let mut walker = jump::Jump::new(
-                    Arc::clone(&rows),
-                    heur::Id::new(Rescue::<A>::JUMP_ID),
-                    (limits, draw::Draw::seeded(&seed)),
-                    (self.config.grain, self.config.weights),
+                let eval_work = cutoff::submit_candidate(
+                    state,
+                    mip,
+                    acceptor,
+                    candidate,
+                    self.config.grain,
+                    method::Kind::Construction,
                 );
-                let mut pace = job::Pace::new(
-                    state.job(),
-                    control::Point::Polish,
-                    work::Grain::new(self.config.grain, self.config.grain),
-                );
-                let weights = self.config.weights;
-                let net = self.config.net;
-                let (found, broken, read) = walker.run_paced(|delta| {
-                    pace.meter(
-                        tally::Tally::polished(delta)
-                            .add(tally::Tally::improved(weights.polish(delta))),
-                    );
-                    pace.did() != job::Verdict::Go || net.fired()
-                });
-                drop(pace);
-                truncated = effective_cap < planned_cap && read >= effective_cap;
-                let jump_work = self.config.weights.polish(read);
-                if read > 0 || jump_work.get() > 0 {
-                    milp_core::space::shared::Shared::count(
-                        state,
-                        tally::Tally::polished(read).add(tally::Tally::improved(jump_work)),
-                    );
-                    state.charge(jump_work);
-                    spent = spent.add(jump_work);
-                }
-                milp_core::space::record::Recorder::time(
-                    state.domain_mut(),
-                    record::Span::Action(took.elapsed()),
-                );
-                if let Some(point) = found
-                    && (broken == 0 || mix == cutoff::VariableMix::Mixed)
-                {
-                    let candidate = match broken {
-                        0 => candidate::Candidate::Complete(point),
-                        _ => candidate::Candidate::Integral(point),
-                    };
-                    let eval_work = cutoff::submit_candidate(
-                        state,
-                        mip,
-                        acceptor,
-                        candidate,
-                        self.config.grain,
-                        method::Kind::Construction,
-                    );
-                    spent = spent.add(eval_work);
-                }
+                spent = spent.add(eval_work);
+            }
+            if truncated {
+                return Ok(polish::PassOutcome::ExhaustedPast(spent));
             }
         }
 
-        if truncated
-            || state.value().is_some()
+        if state.value().is_some()
             || !milp_core::space::shared::Shared::open(state)
             || self.config.net.fired()
             || Rescue::<A>::halted(state)
-            || room.less(spent).get() == 0
         {
-            return Ok(spent);
+            return Ok(polish::PassOutcome::Completed(spent));
+        }
+        if room.less(spent).get() == 0 {
+            return Ok(polish::PassOutcome::ExhaustedPast(spent));
         }
 
         // On mixed-integer problems with an available LP steering point, try jumping over the
@@ -1049,14 +1103,17 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
             && nonzeros <= Rescue::<A>::PURE_MAX_NONZEROS
             && let Some(steer) = steer
         {
-            let pure_spent = self.jump_pure_integer(
+            let pure_outcome = self.jump_pure_integer(
                 state,
                 (mip, &problem, acceptor),
                 &rows,
                 steer,
                 room.less(spent),
             );
-            spent = spent.add(pure_spent);
+            spent = spent.add(pure_outcome.spent());
+            if pure_outcome.is_exhausted_past() {
+                return Ok(polish::PassOutcome::ExhaustedPast(spent));
+            }
         } else if mix == cutoff::VariableMix::PureInteger
             && !rows.emptied()
             && problem.columns().len() <= Rescue::<A>::PURE_MAX_COLS
@@ -1068,11 +1125,13 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
                     || !milp_core::space::shared::Shared::open(state)
                     || self.config.net.fired()
                     || Rescue::<A>::halted(state)
-                    || room.less(spent).get() == 0
                 {
                     break;
                 }
-                let (seeded_spent, seeded_truncated) = self.jump_steered_feasible(
+                if room.less(spent).get() == 0 {
+                    return Ok(polish::PassOutcome::ExhaustedPast(spent));
+                }
+                let seeded_outcome = self.jump_steered_feasible(
                     state,
                     (mip, acceptor),
                     &rows,
@@ -1080,14 +1139,14 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
                     room.less(spent),
                     (threshold, u64::try_from(idx).unwrap_or(0)),
                 );
-                spent = spent.add(seeded_spent);
-                if seeded_truncated {
-                    break;
+                spent = spent.add(seeded_outcome.spent());
+                if seeded_outcome.is_exhausted_past() {
+                    return Ok(polish::PassOutcome::ExhaustedPast(spent));
                 }
             }
         }
 
-        Ok(spent)
+        Ok(polish::PassOutcome::Completed(spent))
     }
 
     fn jump_steered_feasible<D>(
@@ -1098,10 +1157,13 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
         steer: &member::Steer,
         room: work::Units,
         (threshold, attempt): (f64, u64),
-    ) -> (work::Units, bool)
+    ) -> polish::PassOutcome
     where
         D: ledger::Hook<Witness = A::Witness>,
     {
+        if self.config.net.fired() || Rescue::<A>::halted(state) {
+            return polish::PassOutcome::Completed(work::Units::new(0));
+        }
         let nonzeros = rows.nonzeros().max(1);
         let room_entries = cutoff::entries_for(room, self.config.weights);
         let planned_cap = nonzeros
@@ -1109,7 +1171,7 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
             .clamp(256_000, Rescue::<A>::JUMP_PURE_MAX_ENTRIES);
         let effective_cap = planned_cap.min(room_entries);
         if effective_cap == 0 {
-            return (work::Units::new(0), true);
+            return polish::PassOutcome::ExhaustedPast(work::Units::new(0));
         }
         let bounds = rows.boxes();
         let initial = cutoff::steer_seed(bounds, steer.point(), threshold);
@@ -1163,6 +1225,8 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
         );
         if let Some(point) = found
             && broken == 0
+            && !self.config.net.fired()
+            && !Rescue::<A>::halted(state)
         {
             let eval_work = cutoff::submit_candidate(
                 state,
@@ -1175,7 +1239,10 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
             spent = spent.add(eval_work);
         }
 
-        (spent, truncated)
+        match truncated {
+            true => polish::PassOutcome::ExhaustedPast(spent),
+            false => polish::PassOutcome::Completed(spent),
+        }
     }
 
     fn jump_pure_integer<D>(
@@ -1185,13 +1252,16 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
         full_rows: &table::Rows,
         steer: &member::Steer,
         room: work::Units,
-    ) -> work::Units
+    ) -> polish::PassOutcome
     where
         D: ledger::Hook<Witness = A::Witness>,
     {
+        if self.config.net.fired() || Rescue::<A>::halted(state) {
+            return polish::PassOutcome::Completed(work::Units::new(0));
+        }
         let bounds = full_rows.boxes();
         let Some(pure_rows) = table::Rows::with_bounds_pure_integer(problem, bounds) else {
-            return work::Units::new(0);
+            return polish::PassOutcome::Completed(work::Units::new(0));
         };
         let pure_nnz = pure_rows.nonzeros().max(1);
         let room_entries = cutoff::entries_for(room, self.config.weights);
@@ -1200,7 +1270,7 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
             .clamp(256_000, Rescue::<A>::JUMP_PURE_MAX_ENTRIES);
         let effective_cap = planned_cap.min(room_entries);
         if effective_cap == 0 {
-            return work::Units::new(0);
+            return polish::PassOutcome::ExhaustedPast(work::Units::new(0));
         }
         let initial = cutoff::steer_seed(bounds, steer.point(), 0.5);
         let limits = jump::Limits {
@@ -1236,6 +1306,7 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
             pace.did() != job::Verdict::Go || net.fired()
         });
         drop(pace);
+        let truncated = effective_cap < planned_cap && read >= effective_cap;
         let mut spent = self.config.weights.polish(read);
         if read > 0 || spent.get() > 0 {
             milp_core::space::shared::Shared::count(
@@ -1250,6 +1321,8 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
         );
         if let Some(point) = found
             && broken == 0
+            && !self.config.net.fired()
+            && !Rescue::<A>::halted(state)
         {
             spent = spent.add(cutoff::submit_candidate(
                 state,
@@ -1261,7 +1334,10 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
             ));
         }
 
-        spent
+        match truncated {
+            true => polish::PassOutcome::ExhaustedPast(spent),
+            false => polish::PassOutcome::Completed(spent),
+        }
     }
 
     fn halted<D: ledger::Hook>(state: &state::MipState<kept::Kept<D>>) -> bool {
@@ -1294,7 +1370,7 @@ where
         state: &mut state::MipState<kept::Kept<D>>,
         steer: Option<&member::Steer>,
         beyond: work::Units,
-    ) -> Result<work::Units, invariant::Error> {
+    ) -> Result<polish::PassOutcome, invariant::Error> {
         Rescue::polish(self, state, steer, beyond)
     }
 }

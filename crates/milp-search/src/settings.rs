@@ -107,9 +107,14 @@ impl Settings {
         Settings {
             heuristics: Heuristics::off(),
             search: search_settings::Settings {
+                branching: search_settings::Branching {
+                    hybrid: search_settings::HybridMode::UnobservedOnly,
+                    ..self.search.branching
+                },
                 diving: search_settings::Diving {
                     budget: work::Units::new(0),
                     rapid: crate::tree::propagate::Switch::Off,
+                    rapid_starts: search_settings::RapidStarts::Standard,
                     lp_jump: crate::tree::propagate::Switch::Off,
                     scaled_polish: crate::tree::propagate::Switch::Off,
                     extended_no_inc: crate::tree::propagate::Switch::Off,
@@ -164,6 +169,7 @@ impl Settings {
                 },
                 diving: search_settings::Diving {
                     rapid: crate::tree::propagate::Switch::Off,
+                    rapid_starts: search_settings::RapidStarts::Standard,
                     lp_jump: crate::tree::propagate::Switch::Off,
                     scaled_polish: crate::tree::propagate::Switch::Off,
                     extended_no_inc: crate::tree::propagate::Switch::Off,
@@ -220,12 +226,10 @@ impl Settings {
     const PRESOLVE_LEAST: u32 = 100;
     // The share of a level's node work its probes must have spent before each strong-branch child
     // gets the thrift's pivots, and those pivots.
-    const THRIFT_SHARE: (u32, u32) = (7, 8);
+    const THRIFT_SHARE: (u32, u32) = (1, 2);
     const THRIFT_PIVOTS: u32 = 8;
     // The open-and-close move's reading limit, in readings of the problem's entries.
     const MOVE_READINGS: u64 = 32;
-    // The budgets of work the passes past every share may take over a job, together.
-    const PAST_BUDGETS: u32 = 1;
     // A level whose root LP finished and whose incumbent is within this many grid steps of its
     // bound runs its tree on past the share, from the job's allowance for work past every share.
     const RUN_ON_STEPS: u32 = 32;
@@ -292,7 +296,7 @@ impl Default for Settings {
                         .unwrap_or(ratio::Ratio::ZERO),
                         pivots: pivots::Pivots::new(Settings::THRIFT_PIVOTS),
                     },
-                    hybrid: search_settings::HybridMode::UnobservedOnly,
+                    hybrid: search_settings::HybridMode::Always,
                     ..search_settings::Branching::default()
                 },
                 diving: search_settings::Diving {
@@ -301,6 +305,7 @@ impl Default for Settings {
                     budget: work::Units::new(32_768),
                     grains: search_settings::Scale::new(4),
                     rapid: crate::tree::propagate::Switch::On,
+                    rapid_starts: search_settings::RapidStarts::Extended,
                     lp_jump: crate::tree::propagate::Switch::On,
                     scaled_polish: crate::tree::propagate::Switch::On,
                     extended_no_inc: crate::tree::propagate::Switch::Off,
@@ -322,6 +327,11 @@ impl Default for Settings {
                     },
                     polish_gap: crate::tree::propagate::Switch::On,
                     early_rins: crate::tree::propagate::Switch::On,
+                    restarts: search_settings::Restarts::Bounded {
+                        max_restarts: 4,
+                        cooldown_nodes: 256,
+                        min_activity: 64,
+                    },
                     ..search_settings::Frontier::default()
                 },
                 propagation: search_settings::Propagation {
@@ -467,7 +477,7 @@ impl Default for Settings {
                 again: schedule::Again::ClosingKept(
                     ratio::Ratio::new(1, 1).unwrap_or(ratio::Ratio::ZERO),
                 ),
-                past: schedule::Past::Budgets(Settings::PAST_BUDGETS),
+                past: schedule::Past::Unbounded,
                 ..schedule::Settings::default()
             },
             ties: Ties::Allowance(work::Units::new(grain.get().saturating_mul(Ties::GRAINS))),
@@ -582,7 +592,13 @@ mod tests {
         assert_eq!(search_only.certificate, base.certificate);
 
         assert_eq!(search_only.search.lp, base.search.lp);
-        assert_eq!(search_only.search.branching, base.search.branching);
+        assert_eq!(
+            search_only.search.branching,
+            search_settings::Branching {
+                hybrid: search_settings::HybridMode::UnobservedOnly,
+                ..base.search.branching
+            }
+        );
         assert_eq!(search_only.search.diving.period, base.search.diving.period);
         assert_eq!(search_only.search.diving.early, base.search.diving.early);
         assert_eq!(search_only.search.diving.until, base.search.diving.until);

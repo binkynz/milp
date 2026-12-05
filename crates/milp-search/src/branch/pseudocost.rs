@@ -323,10 +323,10 @@ impl Pseudocosts {
                 base * factor + aux
             }
             settings::HybridMode::Always => {
-                if base > 1e-9 {
+                if base > 1e-11 {
                     base
                 } else {
-                    base + 1e-9
+                    base + 1e-13
                         * (0.45 * conflict + 0.25 * closure_bonus + 0.20 * inference + 0.10 * frac)
                 }
             }

@@ -234,7 +234,7 @@ where
                 steered.unheld(state, context.origin)
             });
         let stopped = Suite::<A, D>::halted(state);
-        let made = match self.passes.steered.as_mut().filter(|_| !stopped) {
+        let steered_outcome = match self.passes.steered.as_mut().filter(|_| !stopped) {
             Some(steered) => Some(steered.polish(
                 state,
                 &mut self.share,
@@ -254,14 +254,30 @@ where
             )?),
             None => None,
         };
-        let made = match made {
-            Some((made, found)) => {
+        let finish = |made: polished::Polished,
+                      spent: work::Units,
+                      drawing: &lex::Drawing,
+                      searched: work::Units| {
+            made.add(polished::Polished::new(
+                work::Units::new(0),
+                spent.less(drawing.drawn()),
+            ))
+            .add(polished::Polished::drawing(drawing.drawn()))
+            .add(polished::Polished::drawing(searched))
+        };
+        let (made, steered_exhausted) = match steered_outcome {
+            Some(steered_res) => {
                 // What they drew on a held level is gone from the allowance for the passes after.
                 if !unheld {
-                    drawing.took(made.drawn());
+                    drawing.took(steered_res.made.drawn());
+                }
+                let exhausted = !unheld && steered_res.outcome.is_exhausted_past();
+                if exhausted {
+                    let made = steered_res.made;
+                    return Ok(finish(made, spent, &drawing, work::Units::new(0)));
                 }
                 // The best point comes first; only it is improved and moved.
-                let mut ranked = found.into_iter();
+                let mut ranked = steered_res.solutions.into_iter();
                 if let Some(best) = ranked.next() {
                     spent = spent.add(self.rival(
                         state,
@@ -278,14 +294,17 @@ where
                 for other in ranked {
                     member::Rival::new(other, method::Kind::Improvement).offer(state);
                 }
-                made
+                (steered_res.made, exhausted)
             }
-            None => polished::Polished::default(),
+            None => (polished::Polished::default(), false),
         };
         let made = match unheld {
             true => polished::Polished::new(made.within(), made.past()),
             false => made,
         };
+        if steered_exhausted {
+            return Ok(finish(made, spent, &drawing, work::Units::new(0)));
+        }
         if self.passes.opendrop.is_some() {
             let room = Suite::<A, D>::room(state, drawing.room(first));
             let Some(opendrop) = self.passes.opendrop.as_mut() else {
@@ -299,7 +318,7 @@ where
         let stopped = Suite::<A, D>::halted(state);
         if let Some(neighbourhood) = self.passes.neighbourhood.as_mut().filter(|_| !stopped) {
             let opened = state.spent().less(context.opened_at);
-            searched = neighbourhood.polish(
+            let neigh_outcome = neighbourhood.polish(
                 state,
                 steer.as_ref(),
                 neighbourhood::Opening {
@@ -308,7 +327,12 @@ where
                 },
                 budget.beyond.less(drawing.used()),
             )?;
-            drawing.took(searched);
+            let neigh_spent = neigh_outcome.spent();
+            drawing.took(neigh_spent);
+            searched = searched.add(neigh_spent);
+            if neigh_outcome.is_exhausted_past() {
+                return Ok(finish(made, spent, &drawing, searched));
+            }
         }
         if let Some(rescue) = self
             .passes
@@ -317,18 +341,22 @@ where
             .filter(|_| !Suite::<A, D>::halted(state))
         {
             // On a level with no incumbent, feasibility rescue runs outside `budget.beyond`
-            // (bounded by its own fixed reading caps, matching `seed` and `steered`).
+            // (bounded by its own fixed reading caps and cooperative job limit checks).
             let rescue_unheld = state.value().is_none();
             let rescue_room = match rescue_unheld {
                 true => work::Units::new(u64::MAX),
                 false => budget.beyond.less(drawing.used()),
             };
-            let rescued = rescue.polish(state, steer.as_ref(), rescue_room)?;
+            let rescue_outcome = rescue.polish(state, steer.as_ref(), rescue_room)?;
+            let rescued = rescue_outcome.spent();
             if rescue_unheld {
                 spent = spent.add(rescued);
             } else {
                 drawing.took(rescued);
                 searched = searched.add(rescued);
+            }
+            if !rescue_unheld && rescue_outcome.is_exhausted_past() {
+                return Ok(finish(made, spent, &drawing, searched));
             }
         }
         if state.value().is_none()
@@ -337,13 +365,17 @@ where
             && !Suite::<A, D>::halted(state)
             && let Some(neighbourhood) = self.passes.neighbourhood.as_mut()
         {
-            let rens_spent = neighbourhood.rescue_rens(
+            let rens_outcome = neighbourhood.rescue_rens(
                 state,
                 steer.as_ref(),
                 budget.beyond.less(drawing.used()),
             )?;
+            let rens_spent = rens_outcome.spent();
             drawing.took(rens_spent);
             searched = searched.add(rens_spent);
+            if rens_outcome.is_exhausted_past() {
+                return Ok(finish(made, spent, &drawing, searched));
+            }
         }
         let lowered = match (moved, state.value()) {
             (Some(moved), Some(value)) => value < moved,
@@ -360,13 +392,7 @@ where
             spent = spent.add(self.again(state, steer.as_ref(), repeat, &mut drawing)?);
         }
 
-        Ok(made
-            .add(polished::Polished::new(
-                work::Units::new(0),
-                spent.less(drawing.drawn()),
-            ))
-            .add(polished::Polished::drawing(drawing.drawn()))
-            .add(polished::Polished::drawing(searched)))
+        Ok(finish(made, spent, &drawing, searched))
     }
 
     fn again(

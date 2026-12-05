@@ -201,10 +201,6 @@ where
             let input = tree::RestartInput {
                 policy: self.driver.context.settings().frontier.restarts,
                 processed: self.driver.shared.counters().nodes(),
-                incumbent: match self.driver.shared.incumbent() {
-                    Some(_) => tree::IncumbentState::Present,
-                    None => tree::IncumbentState::Absent,
-                },
             };
             self.engine.tree.maybe_restart(
                 self.engine.lp,

@@ -63,10 +63,10 @@ fn the_calibrated_settings_are_the_measured_ones() {
             },
         }
     );
-    // The passes past every share take at most one budget over a job's levels.
+    // The passes past every share run within their own structural caps without scaling off job budget.
     assert_eq!(
         defaults_settings.schedule.past,
-        milp_core::control::schedule::Past::Budgets(1)
+        milp_core::control::schedule::Past::Unbounded
     );
     assert_eq!(
         defaults_settings.weights,
@@ -83,9 +83,10 @@ fn the_calibrated_settings_are_the_measured_ones() {
             },
             branching: milp_search::tree::settings::Branching {
                 thrift: milp_search::tree::settings::Thrift::Share {
-                    share: milp_core::model::ratio::Ratio::new(7, 8).unwrap(),
+                    share: milp_core::model::ratio::Ratio::new(1, 2).unwrap(),
                     pivots: milp_core::lp::pivots::Pivots::new(8),
                 },
+                hybrid: milp_search::tree::settings::HybridMode::Always,
                 ..milp_search::tree::settings::Branching::default()
             },
             diving: milp_search::tree::settings::Diving {
@@ -94,6 +95,7 @@ fn the_calibrated_settings_are_the_measured_ones() {
                 budget: work::Units::new(32_768),
                 grains: milp_search::tree::settings::Scale::new(4),
                 rapid: milp_search::tree::propagate::Switch::On,
+                rapid_starts: milp_search::tree::settings::RapidStarts::Extended,
                 lp_jump: milp_search::tree::propagate::Switch::On,
                 scaled_polish: milp_search::tree::propagate::Switch::On,
                 ..milp_search::tree::settings::Diving::default()
@@ -114,6 +116,11 @@ fn the_calibrated_settings_are_the_measured_ones() {
                 },
                 polish_gap: milp_search::tree::propagate::Switch::On,
                 early_rins: milp_search::tree::propagate::Switch::On,
+                restarts: milp_search::tree::settings::Restarts::Bounded {
+                    max_restarts: 4,
+                    cooldown_nodes: 256,
+                    min_activity: 64,
+                },
                 ..milp_search::tree::settings::Frontier::default()
             },
             propagation: milp_search::tree::settings::Propagation {

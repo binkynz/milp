@@ -214,6 +214,33 @@ pub enum Order {
     Move,
 }
 
+/// Outcome of a past-allowance-bounded post-member pass.
+///
+/// Returning [`PassOutcome::ExhaustedPast`] informs the coordinator that the pass was truncated by
+/// or could not afford the remaining past-work allowance, so subsequent passes halt immediately to
+/// preserve strict prefix determinism across budget sizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PassOutcome {
+    /// Pass ran within its structural caps without being truncated by the past-work allowance.
+    Completed(work::Units),
+    /// Pass was truncated by or could not afford the remaining past-work allowance.
+    ExhaustedPast(work::Units),
+}
+
+impl PassOutcome {
+    /// Returns the deterministic work units spent by the pass.
+    pub const fn spent(self) -> work::Units {
+        match self {
+            PassOutcome::Completed(units) | PassOutcome::ExhaustedPast(units) => units,
+        }
+    }
+
+    /// Returns `true` when the pass exhausted or was truncated by the past-work allowance.
+    pub const fn is_exhausted_past(self) -> bool {
+        matches!(self, PassOutcome::ExhaustedPast(_))
+    }
+}
+
 /// Two-state enable/disable switch for individual post-member polish passes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Switch {

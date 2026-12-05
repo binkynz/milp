@@ -384,7 +384,7 @@ impl<'a, L: fmt::Debug> Session<'a, L> {
         }
 
         // Single-component post-schedule polish over the unproved suffix `first_open..L`,
-        // using the reserved 20% tail of `schedule.past` (or 20% of budget when unbounded).
+        // using the reserved 20% tail of `schedule.past` (or unscaled structural caps when unbounded).
         if has_post_polish
             && let Some(component) = components.first_mut()
             && !self.halted()
@@ -393,10 +393,9 @@ impl<'a, L: fmt::Debug> Session<'a, L> {
                 .position(|rec| rec.status() != record::Status::Proven)
         {
             let case = component.case_mut();
-            let cap = self.config.budget.portion(1, 5);
             let allowance = self.within(match bounded {
-                Some(total) => total.less(drawn).min(cap),
-                None => cap,
+                Some(total) => total.less(drawn).min(self.config.budget.portion(1, 5)),
+                None => work::Units::new(u64::MAX),
             });
             if allowance.get() > 0 {
                 let open_rules: Vec<(level::Id, level::Rule)> =

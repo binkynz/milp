@@ -1920,6 +1920,13 @@ pub(crate) mod rounding {
             }
         }
 
+        pub(crate) fn stall_cap(self) -> u32 {
+            match self {
+                Stage::Binaries => 70,
+                Stage::Integers => 200,
+            }
+        }
+
         // The weighted distance of the LP point `at`, by distance, from the targets over the columns
         // the stage reads.
         pub(crate) fn distance(
@@ -2058,6 +2065,7 @@ pub(crate) mod rounding {
 }
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use milp_core::control::{self, job, tally, work};
 use milp_core::invariant;
@@ -2066,7 +2074,7 @@ use milp_core::model::column;
 use milp_core::space::{point, record, shared};
 use milp_simplex::row as engine_row;
 
-use crate::heur::{candidate, draw};
+use crate::heur::{self, candidate, draw, first, jump};
 use crate::tree::{context, lowered};
 
 pub(super) fn cap_units(
@@ -2125,6 +2133,14 @@ impl Settings {
     pub fn feasibility() -> Settings {
         Settings {
             mode: Mode::Feasibility,
+            ..Settings::default()
+        }
+    }
+
+    /// Returns default settings with [`Mode::Objective`] enabled at [`Seat::RootRound`].
+    pub fn objective() -> Settings {
+        Settings {
+            mode: Mode::Objective,
             ..Settings::default()
         }
     }
@@ -2465,19 +2481,23 @@ where
             })
             .map(|(_, row)| row)
             .collect();
-        let integer_feasible = |values: &[i64]| -> bool {
+        let pure_integer_broken = |values: &[i64]| -> Option<usize> {
             let cols_ok = integer_cols.iter().all(|&(slot, lower, upper)| {
                 values
                     .get(slot)
                     .is_some_and(|&val| lower <= val && val <= upper)
             });
-            cols_ok
-                && pure_integer_rows.iter().all(|row| {
+            if !cols_ok {
+                return None;
+            }
+            let broken = pure_integer_rows
+                .iter()
+                .filter(|row| {
                     let activity = row.terms().iter().try_fold(0_i128, |sum, (col, coeff)| {
                         let val = values.get(col.slot()).copied()?;
                         sum.checked_add(i128::from(*coeff).checked_mul(i128::from(val))?)
                     });
-                    activity.is_some_and(|act| match row.range() {
+                    !activity.is_some_and(|act| match row.range() {
                         engine_row::Range::AtMost(upper) => act <= i128::from(upper),
                         engine_row::Range::AtLeast(lower) => act >= i128::from(lower),
                         engine_row::Range::Between(between) => {
@@ -2486,6 +2506,9 @@ where
                         engine_row::Range::Equal(target) => act == i128::from(target),
                     })
                 })
+                .count();
+
+            Some(broken)
         };
         let integer_key = |values: &[i64]| -> Vec<i64> {
             integer_cols
@@ -2497,6 +2520,9 @@ where
         let first = stage;
         let fade_len = projection.fade_rounds();
         let mut rounds = 0_u32;
+        let mut stall_rounds = 0_u32;
+        let mut best_dist: Option<f64> = None;
+        let mut best_near: Option<(usize, Vec<i64>)> = None;
         loop {
             if spent >= cap || self.stopped(since, spent) {
                 break;
@@ -2508,37 +2534,44 @@ where
             self.shared
                 .count(tally::Tally::propagation(now.saturating_sub(touched)));
             touched = now;
-            if integer_feasible(&rounded) && tried.insert(integer_key(&rounded)) {
-                let candidate = if continuous_slots.is_empty() {
-                    Some(candidate::Candidate::Integral(point::Point::new(
-                        rounded.clone(),
-                    )))
-                } else {
-                    let (comp, comp_work, comp_pivots) = projection.complete_continuous(
-                        &rounded,
-                        &integer_slots,
-                        &continuous_slots,
-                        weights,
-                    );
-                    spent = spent.add(comp_work);
-                    pivots_total = pivots_total.saturating_add(comp_pivots);
-                    match comp {
-                        projection::ContinuousCompletion::Infeasible => None,
-                        projection::ContinuousCompletion::FeasibleComplete(full) => {
-                            Some(candidate::Candidate::Complete(point::Point::new(full)))
+            if let Some(broken) = pure_integer_broken(&rounded) {
+                if broken == 0 && tried.insert(integer_key(&rounded)) {
+                    let candidate = if continuous_slots.is_empty() {
+                        Some(candidate::Candidate::Integral(point::Point::new(
+                            rounded.clone(),
+                        )))
+                    } else {
+                        let (comp, comp_work, comp_pivots) = projection.complete_continuous(
+                            &rounded,
+                            &integer_slots,
+                            &continuous_slots,
+                            weights,
+                        );
+                        spent = spent.add(comp_work);
+                        pivots_total = pivots_total.saturating_add(comp_pivots);
+                        match comp {
+                            projection::ContinuousCompletion::Infeasible => None,
+                            projection::ContinuousCompletion::FeasibleComplete(full) => {
+                                Some(candidate::Candidate::Complete(point::Point::new(full)))
+                            }
+                            projection::ContinuousCompletion::FeasibleIntegral => Some(
+                                candidate::Candidate::Integral(point::Point::new(rounded.clone())),
+                            ),
                         }
-                        projection::ContinuousCompletion::FeasibleIntegral => Some(
-                            candidate::Candidate::Integral(point::Point::new(rounded.clone())),
-                        ),
+                    };
+                    if let Some(cand) = candidate {
+                        let (taken, accepting) = self.offer_candidate(cand);
+                        spent = spent.add(accepting);
+                        offered = Some(taken);
+                        if taken == shared::Offered::Improved {
+                            break;
+                        }
                     }
-                };
-                if let Some(cand) = candidate {
-                    let (taken, accepting) = self.offer_candidate(cand);
-                    spent = spent.add(accepting);
-                    offered = Some(taken);
-                    if taken == shared::Offered::Improved {
-                        break;
-                    }
+                } else if broken > 0
+                    && broken <= 64
+                    && best_near.as_ref().is_none_or(|(best, _)| broken < *best)
+                {
+                    best_near = Some((broken, rounded.clone()));
                 }
             }
             let at = along(&point);
@@ -2576,22 +2609,34 @@ where
             };
             point = solved;
             rounds = rounds.saturating_add(1);
-            let reached =
-                stage.distance(projection, &along(&point), &targets) <= Pump::<S, A>::REACHED;
-            if !reached && rounds < stage.rounds(settings) {
+            let distance = stage.distance(projection, &along(&point), &targets);
+            let reached = distance <= Pump::<S, A>::REACHED;
+            if best_dist.is_none_or(|best| distance < best * 0.9) {
+                best_dist = Some(distance);
+                stall_rounds = 0;
+            } else {
+                stall_rounds = stall_rounds.saturating_add(1);
+            }
+            let advance =
+                reached || rounds >= stage.rounds(settings) || stall_rounds >= stage.stall_cap();
+            if !advance {
                 continue;
             }
             match stage.next(projection) {
                 Some(next) => {
                     stage = next;
                     rounds = 0;
+                    stall_rounds = 0;
+                    best_dist = None;
                     cycle.clear();
                 }
                 // The last stage reached its distance: one more rounding offers its point.
                 None if reached => {
                     let (rounded, _) =
                         rounding.round(&point, rounding.touched().saturating_add(reading(spent)));
-                    if integer_feasible(&rounded) && tried.insert(integer_key(&rounded)) {
+                    if pure_integer_broken(&rounded) == Some(0)
+                        && tried.insert(integer_key(&rounded))
+                    {
                         let candidate = if continuous_slots.is_empty() {
                             Some(candidate::Candidate::Integral(point::Point::new(rounded)))
                         } else {
@@ -2622,6 +2667,93 @@ where
                     break;
                 }
                 None => break,
+            }
+        }
+        if offered != Some(shared::Offered::Improved)
+            && self.shared.incumbent().is_none()
+            && self.shared.open()
+            && spent < cap
+            && !self.stopped(since, spent)
+            && let Some((_, near_seed)) = best_near
+        {
+            let full_bounds: Vec<(i64, i64)> = problem
+                .columns()
+                .iter()
+                .map(|(id, col)| {
+                    boxes.problem_column(id).map_or(
+                        (col.bounds().lower(), col.bounds().upper()),
+                        |boxed| {
+                            (
+                                col.bounds().lower().max(boxed.lower()),
+                                col.bounds().upper().min(boxed.upper()),
+                            )
+                        },
+                    )
+                })
+                .collect();
+            let repair_units = cap
+                .less(spent)
+                .min(work::Units::new(grain.get().saturating_mul(16)));
+            let entry_cap = repair_units
+                .get()
+                .saturating_mul(64)
+                .checked_div(u64::from(weights.polish_per_64.max(1)))
+                .unwrap_or(u64::MAX)
+                .clamp(64_000, 1_000_000);
+            let rows = Arc::new(first::rows::Rows::with_bounds(problem, &full_bounds, &[]));
+            let limits = jump::Limits {
+                sample: 25,
+                idle: (entry_cap / 3).max(16_000),
+                total: entry_cap,
+                weight_cap: 1 << 20,
+            };
+            let seed_words = [
+                0x5055_4d50_5250_0001_u64,
+                u64::from(self.shared.level().id().get()),
+                u64::try_from(self.shared.held().len()).unwrap_or(u64::MAX),
+            ];
+            let mut walker = jump::Jump::seeded(
+                rows,
+                heur::Id::new(16),
+                (limits, draw::Draw::seeded(&seed_words)),
+                (grain, weights),
+                &near_seed,
+            );
+            let (repaired, broken, read) = walker.run_to_end();
+            if read > 0 {
+                self.shared.count(tally::Tally::polished(read));
+                spent = spent.add(weights.polish(read));
+            }
+            if let Some(found) = repaired
+                && broken == 0
+                && pure_integer_broken(found.values()) == Some(0)
+            {
+                let cand = if continuous_slots.is_empty() {
+                    Some(candidate::Candidate::Integral(found))
+                } else {
+                    let (comp, comp_work, comp_pivots) = projection.complete_continuous(
+                        found.values(),
+                        &integer_slots,
+                        &continuous_slots,
+                        weights,
+                    );
+                    spent = spent.add(comp_work);
+                    pivots_total = pivots_total.saturating_add(comp_pivots);
+                    match comp {
+                        projection::ContinuousCompletion::Infeasible => None,
+                        projection::ContinuousCompletion::FeasibleComplete(full) => {
+                            Some(candidate::Candidate::Complete(point::Point::new(full)))
+                        }
+                        projection::ContinuousCompletion::FeasibleIntegral => {
+                            Some(candidate::Candidate::Integral(found))
+                        }
+                    }
+                };
+                if let Some(cand) = cand {
+                    let (taken, accepting) = self.offer_candidate(cand);
+                    spent = spent.add(accepting);
+                    offered = Some(taken);
+                }
             }
         }
         let now = rounding.touched();

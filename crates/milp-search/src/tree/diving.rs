@@ -935,6 +935,24 @@ pub(crate) mod lp_jump {
         S: shared::Shared<Witness = A::Witness>,
         A: lowered::Lowered,
     {
+        fn objective_anchor(&self, lp_values: &[f64]) -> Option<jump::ObjectiveAnchor> {
+            let problem = self.lp.formulation().problem();
+            let listed = problem.objectives().level(self.shared.level().id())?;
+            let objective = problem.objectives().objective(listed.objective())?;
+            let mut costs = vec![0_i64; problem.columns().len()];
+            for (column, coeff) in objective.terms() {
+                if let Some(slot) = costs.get_mut(column.slot()) {
+                    *slot = *coeff;
+                }
+            }
+
+            Some(jump::ObjectiveAnchor {
+                costs: Arc::from(costs),
+                lp_values: Arc::from(lp_values),
+                bias: jump::AnchorBias::LpAndCost,
+            })
+        }
+
         // LP-seeded feasibility jump when no incumbent is held, trying nearest-integer rounding first
         // and, at root/opening, a support-biased (0.25-threshold) rounding fallback for covering models.
         pub(super) fn run_lp_jump_feasible(
@@ -953,11 +971,12 @@ pub(crate) mod lp_jump {
             }
             let mix = VariableMix::of(problem);
             let (bounds, lp_values) = self.read_rapid_state(vertex);
+            let anchor = self.objective_anchor(&lp_values);
             let mut total_work = work::Units::new(0);
             // On mixed-integer problems, first try jumping over pure-integer rows only so continuous
             // equalities cannot block integer feasibility, then submit for exact continuous completion.
             if mix == VariableMix::Mixed
-                && ncols <= 10_000
+                && ncols <= MAX_COLS
                 && let Some(pure_rows) =
                     first::rows::Rows::with_bounds_pure_integer(problem, &bounds)
             {
@@ -975,13 +994,23 @@ pub(crate) mod lp_jump {
                     u64::from(self.shared.level().id().get()),
                     node_index,
                 ];
-                let mut walker = jump::Jump::seeded(
-                    Arc::new(pure_rows),
-                    heur::Id::new(14),
-                    (limits, draw::Draw::seeded(&seed_words)),
-                    (self.context.grain().units(), self.context.weights()),
-                    &initial,
-                );
+                let mut walker = match anchor.clone() {
+                    Some(obj_anchor) => jump::Jump::seeded_anchored(
+                        Arc::new(pure_rows),
+                        heur::Id::new(14),
+                        (limits, draw::Draw::seeded(&seed_words)),
+                        (self.context.grain().units(), self.context.weights()),
+                        &initial,
+                        obj_anchor,
+                    ),
+                    None => jump::Jump::seeded(
+                        Arc::new(pure_rows),
+                        heur::Id::new(14),
+                        (limits, draw::Draw::seeded(&seed_words)),
+                        (self.context.grain().units(), self.context.weights()),
+                        &initial,
+                    ),
+                };
                 let (point, broken, read) = walker.run_to_end();
                 let polish_work = self.context.weights().polish(read);
                 if read > 0 {
@@ -1038,13 +1067,23 @@ pub(crate) mod lp_jump {
                     u64::from(self.shared.level().id().get()),
                     node_index.wrapping_mul(31).wrapping_add(attempt as u64),
                 ];
-                let mut walker = jump::Jump::seeded(
-                    Arc::clone(&rows),
-                    heur::Id::new(14),
-                    (limits, draw::Draw::seeded(&seed_words)),
-                    (self.context.grain().units(), self.context.weights()),
-                    &initial,
-                );
+                let mut walker = match anchor.clone() {
+                    Some(obj_anchor) => jump::Jump::seeded_anchored(
+                        Arc::clone(&rows),
+                        heur::Id::new(14),
+                        (limits, draw::Draw::seeded(&seed_words)),
+                        (self.context.grain().units(), self.context.weights()),
+                        &initial,
+                        obj_anchor,
+                    ),
+                    None => jump::Jump::seeded(
+                        Arc::clone(&rows),
+                        heur::Id::new(14),
+                        (limits, draw::Draw::seeded(&seed_words)),
+                        (self.context.grain().units(), self.context.weights()),
+                        &initial,
+                    ),
+                };
                 let (point, broken, read) = walker.run_to_end();
                 let polish_work = self.context.weights().polish(read);
                 if read > 0 {
@@ -2386,7 +2425,7 @@ use milp_simplex::{basis, engine};
 use crate::branch::pseudocost;
 use crate::heur::{candidate, evaluator, shift_propagate};
 use crate::node;
-use crate::tree::{self, context, lowered, propagate, root, settle};
+use crate::tree::{self, context, lowered, propagate, root, settings, settle};
 
 /// Maximum number of dead-end opposite-side backtracks allowed inside a single [`Dive`].
 pub const MAX_BACKTRACKS: u32 = 3;
@@ -2509,7 +2548,12 @@ where
             let extended = self.context.settings().diving.extended_no_inc == propagate::Switch::On;
             let lp_jump_due = match extended {
                 true => is_root || matches!(tree.nodes_processed(), 4 | 16 | 48 | 128 | 320),
-                false => is_root || matches!(tree.nodes_processed(), 4 | 16 | 48),
+                false => {
+                    is_root
+                        || matches!(tree.nodes_processed(), 4 | 16 | 48 | 128 | 320 | 768)
+                        || (tree.nodes_processed() >= 1_024
+                            && tree.nodes_processed().is_multiple_of(512))
+                }
             };
             if self.shared.incumbent().is_none() && lp_jump_due {
                 let jump_idx = match is_root {
@@ -2650,11 +2694,13 @@ where
     }
 
     fn run_rapid(&mut self, vertex: &vertex::Vertex) -> work::Units {
-        let extended = self.context.settings().diving.extended_no_inc == propagate::Switch::On;
+        let diving = &self.context.settings().diving;
+        let extended = diving.rapid_starts == settings::RapidStarts::Extended
+            || diving.extended_no_inc == propagate::Switch::On;
         let (max_cols, max_nonzeros, starts) = match extended {
             true => (
-                16_384_usize,
-                250_000_u64,
+                32_768_usize,
+                350_000_u64,
                 shift_propagate::StartSet::Extended,
             ),
             false => (

@@ -309,7 +309,7 @@ use milp_core::space::{self, acceptor, hold, point, record, solution};
 use crate::heur::{candidate, evaluator, steered};
 use crate::ledger;
 use crate::lex::polished;
-use crate::member::{self, share};
+use crate::member::{self, polish, share};
 use crate::portfolio::method;
 use crate::state;
 
@@ -517,6 +517,16 @@ pub struct PolishBudget {
     pub beyond: work::Units,
 }
 
+/// Outcome returned by [`Steered::polish`].
+pub struct PolishOutcome<W> {
+    /// Whether the pass completed structurally or was truncated by `beyond`.
+    pub outcome: polish::PassOutcome,
+    /// Work split between within-budget, past-share, and allowance draws.
+    pub made: polished::Polished,
+    /// Ranked candidate solutions found by steered constructions.
+    pub solutions: Vec<solution::Solution<W>>,
+}
+
 /// Post-member steered construction pass running at most once per `(level, holds)`.
 pub struct Steered<'p, A: acceptor::Acceptor> {
     build: member::Build<'p, A>,
@@ -549,8 +559,8 @@ impl<'p, A: acceptor::Acceptor + hold::HoldLowering + space::Space> Steered<'p, 
             .holds(state.value(), origin.is_first_point())
     }
 
-    /// Runs steered constructions at `state`'s active level, returning polish work spent and
-    /// unoffered candidate solutions sorted best-first.
+    /// Runs steered constructions at `state`'s active level, returning polish work spent,
+    /// truncation status, and unoffered candidate solutions sorted best-first.
     pub fn polish<D>(
         &mut self,
         state: &mut state::MipState<D>,
@@ -558,7 +568,7 @@ impl<'p, A: acceptor::Acceptor + hold::HoldLowering + space::Space> Steered<'p, 
         lent: &[member::Steer],
         context: PolishContext,
         budget: PolishBudget,
-    ) -> Result<(polished::Polished, Vec<solution::Solution<A::Witness>>), invariant::Error>
+    ) -> Result<PolishOutcome<A::Witness>, invariant::Error>
     where
         D: state::Domain<Method = method::Kind, Witness = A::Witness> + ledger::Rooted,
     {
@@ -602,7 +612,7 @@ impl<'p, A: acceptor::Acceptor + hold::HoldLowering + space::Space> Steered<'p, 
         };
         let spent_out = budget.beyond.get() == 0;
         let ran = self.ran.as_ref() == Some(&key);
-        if met || unsteered || closed || spent_out || ran || self.config.net.fired() {
+        if met || unsteered || closed || ran || self.config.net.fired() {
             let by_start = started
                 && !self.config.gate.closed(
                     state,
@@ -620,7 +630,18 @@ impl<'p, A: acceptor::Acceptor + hold::HoldLowering + space::Space> Steered<'p, 
                     record::Event::Gated(record::Constructed::Steered),
                 );
             }
-            return Ok((polished::Polished::default(), Vec::new()));
+            return Ok(PolishOutcome {
+                outcome: polish::PassOutcome::Completed(work::Units::new(0)),
+                made: polished::Polished::default(),
+                solutions: Vec::new(),
+            });
+        }
+        if spent_out {
+            return Ok(PolishOutcome {
+                outcome: polish::PassOutcome::ExhaustedPast(work::Units::new(0)),
+                made: polished::Polished::default(),
+                solutions: Vec::new(),
+            });
         }
         self.ran = Some(key);
 
@@ -639,12 +660,12 @@ impl<'p, A: acceptor::Acceptor + hold::HoldLowering + space::Space> Steered<'p, 
             left,
             beyond: budget.beyond,
         };
-        let (made, found) =
+        let outcome =
             span.in_scope(|| self.pass(state, share, steer, reading, context.spent, effective))?;
-        span.record("work", made.total().get());
-        state.charge(made.total());
+        span.record("work", outcome.made.total().get());
+        state.charge(outcome.made.total());
 
-        Ok((made, found))
+        Ok(outcome)
     }
 
     fn bought(&self, spent: work::Units) -> u64 {
@@ -669,12 +690,16 @@ impl<'p, A: acceptor::Acceptor + hold::HoldLowering + space::Space> Steered<'p, 
         reading: Reading,
         spent: work::Units,
         budget: PolishBudget,
-    ) -> Result<(polished::Polished, Vec<solution::Solution<A::Witness>>), invariant::Error>
+    ) -> Result<PolishOutcome<A::Witness>, invariant::Error>
     where
         D: state::Domain<Method = method::Kind, Witness = A::Witness>,
     {
         let Some((mip, acceptor, read)) = (self.build)()? else {
-            return Ok((polished::Polished::default(), Vec::new()));
+            return Ok(PolishOutcome {
+                outcome: polish::PassOutcome::Completed(work::Units::new(0)),
+                made: polished::Polished::default(),
+                solutions: Vec::new(),
+            });
         };
         let level = state.level().id();
         let (caps, lowering) = member::Lowered::of(&mip, &acceptor, state, self.config.weights)?;
@@ -683,21 +708,36 @@ impl<'p, A: acceptor::Acceptor + hold::HoldLowering + space::Space> Steered<'p, 
         let nonzeros: usize = mip.rows().iter().map(|(_, row)| row.terms().len()).sum();
         let entries = u64::try_from(nonzeros).unwrap_or(u64::MAX);
         let least = entries.saturating_mul(Self::LEAST);
-        // Bound only by the past-share allowance (not remaining session budget) so prefix
-        // determinism never depends on `budget.left`.
+        // Structural entry cap is computed solely from problem structure and level work spent;
+        // `budget.beyond` only truncates execution as a strict prefix and halts subsequent passes.
         let room = budget.beyond.less(formed);
-        let limit = entries
+        let structural_limit = entries
             .saturating_mul(self.config.pass.readings)
             .min(self.config.pass.entries.unwrap_or(u64::MAX))
-            .min(self.bought(spent))
-            .min(self.buys(room));
-        if limit < least {
+            .min(self.bought(spent));
+        if structural_limit < least {
             let made = polished::Polished::split(formed, budget.left);
             milp_core::space::shared::Shared::count(
                 state,
                 tally::Tally::read(read).add(reading.booked(made)),
             );
-            return Ok((made, Vec::new()));
+            return Ok(PolishOutcome {
+                outcome: polish::PassOutcome::Completed(made.total()),
+                made,
+                solutions: Vec::new(),
+            });
+        }
+        if self.buys(room) < least {
+            let made = polished::Polished::split(formed, budget.left);
+            milp_core::space::shared::Shared::count(
+                state,
+                tally::Tally::read(read).add(reading.booked(made)),
+            );
+            return Ok(PolishOutcome {
+                outcome: polish::PassOutcome::ExhaustedPast(made.total()),
+                made,
+                solutions: Vec::new(),
+            });
         }
         let openers = share.openers(&mip, level, state.held(), &columns);
         let ground = steered::Ground::new(&mip, level, (rows, columns), Vec::new());
@@ -739,22 +779,27 @@ impl<'p, A: acceptor::Acceptor + hold::HoldLowering + space::Space> Steered<'p, 
                     .iter()
                     .map(move |chore| (round, *order, ground, *chore))
             });
+        let mut exhausted_past = false;
         for (round, order, ground, chore) in steps {
             let holds = reading.held(state.value(), &found);
             if round > 0 && (holds || !found.is_empty()) {
                 break;
             }
-            let held = self.buys(
-                room.less(self.config.weights.polish(touched))
-                    .less(meter.spent()),
-            );
-            if self.config.net.fired() || held < least || pace.did() != job::Verdict::Go {
+            if self.config.net.fired() || pace.did() != job::Verdict::Go {
                 break;
             }
             if !self.config.pass.order.runs(chore, holds) {
                 continue;
             }
-            let limit = limit.min(held);
+            let held = self.buys(
+                room.less(self.config.weights.polish(touched))
+                    .less(meter.spent()),
+            );
+            if held < least {
+                exhausted_past = true;
+                break;
+            }
+            let limit = structural_limit.min(held);
             let span = tracing::info_span!(
                 "construction",
                 pass = "steered",
@@ -768,6 +813,7 @@ impl<'p, A: acceptor::Acceptor + hold::HoldLowering + space::Space> Steered<'p, 
             pace.meter(tally::Tally::polished(read));
             touched = touched.saturating_add(read);
             span.record("touched", read);
+            let truncated = limit < structural_limit && read >= limit;
             let solution = candidate.and_then(|candidate| {
                 evaluator::Evaluator
                     .evaluate(
@@ -797,6 +843,10 @@ impl<'p, A: acceptor::Acceptor + hold::HoldLowering + space::Space> Steered<'p, 
                         work,
                     },
                 );
+                if truncated {
+                    exhausted_past = true;
+                    break;
+                }
                 continue;
             };
             span.record("kept", true);
@@ -835,6 +885,10 @@ impl<'p, A: acceptor::Acceptor + hold::HoldLowering + space::Space> Steered<'p, 
                     }
                 }
             }
+            if truncated {
+                exhausted_past = true;
+                break;
+            }
         }
         let span = tracing::Span::current();
         span.record("touched", touched);
@@ -866,14 +920,19 @@ impl<'p, A: acceptor::Acceptor + hold::HoldLowering + space::Space> Steered<'p, 
                 .add(tally::Tally::polished(touched))
                 .add(reading.booked(made)),
         );
+        let outcome = match exhausted_past {
+            true => polish::PassOutcome::ExhaustedPast(made.total()),
+            false => polish::PassOutcome::Completed(made.total()),
+        };
 
-        Ok((
+        Ok(PolishOutcome {
+            outcome,
             made,
-            ranked
+            solutions: ranked
                 .into_iter()
                 .map(|(_, _, solution)| solution)
                 .collect(),
-        ))
+        })
     }
 }
 

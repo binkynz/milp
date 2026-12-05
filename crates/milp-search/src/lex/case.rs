@@ -217,7 +217,9 @@ where
         let before_spent = self.state.spent();
         let before_apart = self.state.apart();
         if let pre_search::Outcome::Ended(ended) =
-            self.pipeline.pre_search.run(&mut self.state, budget)?
+            self.pipeline
+                .pre_search
+                .run(&mut self.state, &mut self.pipeline.first, budget)?
         {
             self.unreached();
             return Ok(ended);
@@ -306,14 +308,19 @@ where
         schedule: schedule::Weighted,
         budget: work::Units,
     ) -> Result<pre_search::Opened, invariant::Error> {
-        let ran = match self.pipeline.pre_search.run(&mut self.state, budget)? {
-            pre_search::Outcome::Ended(ended) => {
-                self.unreached();
-                return Ok(pre_search::Opened::Ended(ended));
-            }
-            pre_search::Outcome::Ran => true,
-            pre_search::Outcome::Skipped => false,
-        };
+        let ran =
+            match self
+                .pipeline
+                .pre_search
+                .run(&mut self.state, &mut self.pipeline.first, budget)?
+            {
+                pre_search::Outcome::Ended(ended) => {
+                    self.unreached();
+                    return Ok(pre_search::Opened::Ended(ended));
+                }
+                pre_search::Outcome::Ran => true,
+                pre_search::Outcome::Skipped => false,
+            };
         if self.state.reading().closed() == state::Closure::Closed {
             self.unreached();
             return Ok(pre_search::Opened::Ended(portfolio::Ended::Budget));
@@ -430,12 +437,19 @@ where
             && self.state.value().is_none()
             && milp_core::space::shared::Shared::open(&self.state)
             && self.state.domain().collected().is_none()
+            && !self.state.job().is_some_and(|job| {
+                job.at(milp_core::control::Point::Polish) != milp_core::control::job::Verdict::Go
+            })
         {
             let mut room = work::Units::new(u64::MAX);
             for method in self.pipeline.methods.iter_mut() {
                 if self.state.value().is_some()
                     || !milp_core::space::shared::Shared::open(&self.state)
                     || room.get() == 0
+                    || self.state.job().is_some_and(|job| {
+                        job.at(milp_core::control::Point::Polish)
+                            != milp_core::control::job::Verdict::Go
+                    })
                 {
                     break;
                 }
