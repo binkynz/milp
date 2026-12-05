@@ -2619,11 +2619,18 @@ mod selection {
                 if !excluded(position) {
                     let weight = rows.weight(position)?;
                     let sq = infeasibility * infeasibility;
-                    let below = best.is_some() && sq < best_threshold * weight;
+                    // Guard the threshold check against subnormal scores or products where `1 - 1e-12`
+                    // or `best_threshold * weight` can round back onto or above a tying candidate.
+                    let bound = best_threshold * weight;
+                    let below = best.is_some() && bound >= f64::MIN_POSITIVE && sq < bound;
                     if !below {
                         best = Choice::better(best, position, var, (infeasibility, weight));
                         if let Some(top) = best {
-                            best_threshold = top.score * (1.0 - 1e-12);
+                            best_threshold = if top.score.is_finite() && top.score >= 1.0e-290 {
+                                top.score * (1.0 - 1e-12)
+                            } else {
+                                0.0
+                            };
                         }
                     }
                 }
@@ -2939,6 +2946,43 @@ mod selection {
                 chosen(&[(3, 2.0), (1, 2.0)]).leaving().var,
                 index::Var::from_slot(1)
             );
+        }
+
+        #[test]
+        fn subnormal_score_never_skips_tying_smaller_var() {
+            let weight = crate::tolerance::WEIGHT_CEILING;
+            // Choose tiny infeasibility (~2^-18) so score = sq / weight < 2^-1034 (subnormal f64).
+            let infeas = f64::from_bits(0x3ED0_0000_0000_0001);
+            let sq = infeas * infeas;
+            let top = selection::Choice::better(
+                None,
+                index::Position::from_slot(1),
+                index::Var::from_slot(10),
+                (infeas, weight),
+            )
+            .unwrap();
+            let top_score = selection::Choice::score(infeas, weight);
+            assert!(top_score < 2.0_f64.powi(-1034));
+            assert_eq!(top_score * (1.0 - 1e-12), top_score);
+
+            // A smaller canonical var with identical (infeas, weight) must never be skipped by
+            // the listed threshold filter.
+            let best_threshold = if top_score.is_finite() && top_score >= 1.0e-290 {
+                top_score * (1.0 - 1e-12)
+            } else {
+                0.0
+            };
+            let bound = best_threshold * weight;
+            let below = bound >= f64::MIN_POSITIVE && sq < bound;
+            assert!(!below);
+            let next = selection::Choice::better(
+                Some(top),
+                index::Position::from_slot(0),
+                index::Var::from_slot(2),
+                (infeas, weight),
+            )
+            .unwrap();
+            assert_eq!(next.leaving().var, index::Var::from_slot(2));
         }
     }
 }

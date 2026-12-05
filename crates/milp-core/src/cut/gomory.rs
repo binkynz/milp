@@ -456,6 +456,17 @@ pub mod trace {
                 vec![(derivation::Premised::Assumed, keep)],
                 vec![(derivation::Premised::Assumed, remainder)],
             );
+            let add_arm_weight = |list: &mut Vec<(derivation::Premised, i128)>,
+                                  premise: derivation::Premised,
+                                  weight: i128|
+             -> Option<()> {
+                if let Some((_, existing)) = list.iter_mut().find(|(p, _)| *p == premise) {
+                    *existing = existing.checked_add(weight)?;
+                } else {
+                    list.push((premise, weight));
+                }
+                Some(())
+            };
             for (var, value, shift, integrality) in gmi.terms() {
                 let c = value.checked_mul(k)?;
                 let pi = match integrality {
@@ -527,10 +538,10 @@ pub mod trace {
                     return None;
                 }
                 if under > 0 {
-                    first.push((premise, under));
+                    add_arm_weight(&mut first, premise, under)?;
                 }
                 if over > 0 {
-                    second.push((premise, over));
+                    add_arm_weight(&mut second, premise, over)?;
                 }
             }
 
@@ -577,8 +588,8 @@ pub mod trace {
                             side,
                             value: bound_val,
                         };
-                        first.push((premise, weight));
-                        second.push((premise, weight));
+                        add_arm_weight(&mut first, premise, weight)?;
+                        add_arm_weight(&mut second, premise, weight)?;
                         final_upper =
                             final_upper.checked_sub(r.checked_mul(i128::from(bound_val))?)?;
                         if q != 0 {
@@ -3355,6 +3366,46 @@ pub(crate) mod tests {
                     let split = trace.stated(formulation).expect("split must state");
                     assert_eq!(arm_holds(&split, 0, (formulation, &boxes)), Some(true));
                     assert_eq!(arm_holds(&split, 1, (formulation, &boxes)), Some(true));
+                }
+            }
+
+            #[test]
+            fn relaxed_trace_stated_deduplicates_repeated_column_premises() {
+                let mixed = crate::cut::fixture::Mixed::costed(
+                    vec![
+                        (0, 10, column::Integrality::Continuous),
+                        (0, 1, column::Integrality::Integer),
+                    ],
+                    vec![(vec![-3, 6], milp_simplex::row::Range::AtLeast(1))],
+                    vec![1, 1],
+                );
+                let Some((mut lp, boxes, point)) = tests::solved(&mixed) else {
+                    panic!("expected optimal LP");
+                };
+                let settings = crate::cut::gomory::settings::Settings {
+                    away_rhs: crate::model::ratio::Ratio::new(1, 5).unwrap(),
+                    commit: crate::cut::gomory::settings::Commit::Replayed,
+                    ..crate::cut::gomory::settings::Settings::default()
+                };
+                let cuts = tests::separate(&mut lp, &boxes, &point, settings);
+                let formulation = lp.formulation();
+                for cut in &cuts {
+                    if let pool::Proof::Mir(trace) = cut.proof()
+                        && let Some(split) = trace.stated(formulation)
+                    {
+                        for arm in split.arms() {
+                            let weights = arm.weights();
+                            for i in 0..weights.len() {
+                                for j in (i + 1)..weights.len() {
+                                    assert_ne!(
+                                        weights.get(i).map(|w| w.0),
+                                        weights.get(j).map(|w| w.0),
+                                        "duplicate premise in split arm: {weights:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

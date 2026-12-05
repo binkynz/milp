@@ -225,10 +225,8 @@ pub struct Counts {
     pub probed_fixed: u64,
     /// Column bounds tightened because both branches of a binary probe imply the bound.
     pub probed_tightened: u64,
-    /// Binary equivalences and complements eliminated via probing or implication SCCs.
+    /// Binary equivalences and complements eliminated via probing.
     pub equivalences: u64,
-    /// Packing rows removed as subsumed by a live clique witness row.
-    pub clique_removed: u64,
     /// Redundant single sides dropped from between-range rows.
     pub sides_dropped: u64,
 }

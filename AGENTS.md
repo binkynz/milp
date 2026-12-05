@@ -40,7 +40,8 @@ Contributor and coding-agent guide for `milp` (`https://github.com/binkynz/milp`
    `serde`/`clap`; no published crate depends on `milp-testkit` or `milp-cli`).
 9. **Types, style & formality:** Prefer domain-named two-variant enums over bare `bool` flags and checked newtypes over raw primitives; keep zero permissive `[workspace.lints.clippy]` allows, flat cohesive modules without `foo::bar::Bar` stutter, `<= 4`-sub-struct lifecycle decomposition, `<= 7` function parameters, whole-value construction, and one unambiguous optimization vocabulary.
 10. **Commits & changelog:** Use Conventional Commits (`type(scope): subject`, `!` for breaking
-   changes). Record user-visible changes under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md).
+   changes). Keep history linear — rebase or cherry-pick only, no merge commits. Record user-visible
+   changes under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md).
 
 ## Verification
 

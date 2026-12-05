@@ -513,7 +513,7 @@ pub struct ScaledRow<K> {
 ///
 /// Combines duplicate keys in exact rational arithmetic before scaling, multiplies through by the
 /// least common multiple of all denominators, divides by the greatest common divisor of all scaled
-/// integers, and validates every scaled coefficient against the exact engine limit (`±2^40`).
+/// integers, and validates every scaled coefficient against the exact engine limit (`±2^46`).
 pub fn scale_rational_row<K: Copy + Ord>(
     terms: impl IntoIterator<Item = (K, Rational)>,
     lower: Option<Rational>,

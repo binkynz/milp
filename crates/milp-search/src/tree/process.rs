@@ -209,12 +209,6 @@ pub(crate) mod choosing {
                 true => process::Pause::Budget,
                 false => process::Pause::Clock,
             };
-            strong.apply_feedback(self.pseudocosts);
-            if let Ok(branch::Scanned::Done(Some(branch::Choice::Fix(ref changes)))) = scanned {
-                for change in changes {
-                    self.pseudocosts.record_inference(change.column(), 1.0);
-                }
-            }
             let work = strong.record(self.shared);
             self.tree.probed(work);
 

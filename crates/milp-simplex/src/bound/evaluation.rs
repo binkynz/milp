@@ -47,8 +47,8 @@ pub(crate) enum Reading {
 }
 
 impl Evaluation {
-    // Within the magnitude limits the common exponent stays below 100 and each row's shift to it
-    // below 50; anything larger is a broken scale, reported as an overflow.
+    // Within the magnitude limits the common exponent and per-row shift stay well below this bound;
+    // anything larger is a broken scale, reported as an overflow.
     const LARGEST_SHIFT: u32 = 126;
 
     pub(crate) fn new(rows: u32, columns: u32) -> Evaluation {

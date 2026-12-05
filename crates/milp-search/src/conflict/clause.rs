@@ -610,9 +610,7 @@ pub(crate) mod propagate {
             };
             let is_conflict = s0 == literal::State::Falsified && s1 == literal::State::Falsified;
             if is_conflict || unit_lit.is_some() {
-                clause.activity = clause
-                    .activity
-                    .saturating_add(super::ClauseStore::WATCH_BUMP);
+                clause.activity = clause.activity.saturating_add(1);
             }
 
             if drop_c0 {
@@ -689,7 +687,6 @@ pub(crate) mod propagate {
 
 #[cfg(any(test, feature = "testing"))]
 use std::cell::RefCell;
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::lp::{column, trail};
@@ -720,12 +717,8 @@ impl Default for ClauseStore {
 }
 
 impl ClauseStore {
-    pub(crate) const DEFAULT_MAX_CLAUSES: usize = 4_096;
+    pub(crate) const DEFAULT_MAX_CLAUSES: usize = 2_048;
     pub(crate) const DEFAULT_MAX_WIDTH: usize = 64;
-    pub(crate) const INITIAL_ACTIVITY: u64 = 1_024;
-    pub(crate) const WATCH_BUMP: u64 = 256;
-    pub(crate) const RESOLVED_BUMP: u64 = 1_024;
-    const DECAY_PERIOD: u32 = 64;
 
     pub(crate) fn new(max_clauses: usize, max_width: usize) -> ClauseStore {
         ClauseStore {
@@ -761,41 +754,14 @@ impl ClauseStore {
         self.table.slots.get(slot as usize).and_then(Option::as_ref)
     }
 
-    #[cfg(test)]
-    pub(crate) fn units(&self) -> Vec<literal::Literal> {
-        self.table
-            .units
-            .iter()
-            .filter_map(|&slot| {
-                self.table
-                    .slots
-                    .get(slot as usize)
-                    .and_then(Option::as_ref)
-                    .and_then(|clause| clause.literals.first().copied())
-            })
-            .collect()
-    }
-
     // Normalizes `literals` into a canonical non-tautological disjunction and inserts it if
     // non-empty and within `max_width`. Returns `(clause_id, touched)` where `clause_id` is
     // `Some` on duplicate or insertion, or `None` if discarded or capacity could not be freed
     // without evicting a live trail reason.
-    #[cfg(test)]
     pub(crate) fn insert(
         &mut self,
         literals: Vec<literal::Literal>,
         scope: literal::Scope,
-        live: &BTreeSet<trail::ClauseRef>,
-    ) -> (Option<trail::ClauseRef>, u64) {
-        let lbd = u16::try_from(literals.len()).unwrap_or(u16::MAX).max(1);
-        self.insert_with_lbd(literals, scope, lbd, live)
-    }
-
-    pub(crate) fn insert_with_lbd(
-        &mut self,
-        literals: Vec<literal::Literal>,
-        scope: literal::Scope,
-        lbd: u16,
         live: &BTreeSet<trail::ClauseRef>,
     ) -> (Option<trail::ClauseRef>, u64) {
         let mut touched = literals.len() as u64;
@@ -812,8 +778,7 @@ impl ClauseStore {
             if let Some(&slot) = self.index.by_id.get(&existing_id)
                 && let Some(Some(clause)) = self.table.slots.get_mut(slot as usize)
             {
-                clause.activity = clause.activity.saturating_add(Self::RESOLVED_BUMP);
-                clause.lbd = clause.lbd.min(lbd.max(1));
+                clause.activity = clause.activity.saturating_add(1);
                 if scope == literal::Scope::Global {
                     clause.scope = literal::Scope::Global;
                 }
@@ -827,7 +792,7 @@ impl ClauseStore {
         }
         if !is_unit
             && self.table.active_non_unit >= self.limits.max_clauses
-            && !self.prune_to_half(live, &mut touched)
+            && !self.evict_one(live, &mut touched)
         {
             return (None, touched);
         }
@@ -849,9 +814,8 @@ impl ClauseStore {
             id,
             literals: normalized.clone(),
             watch,
-            activity: Self::INITIAL_ACTIVITY,
+            activity: 1,
             age,
-            lbd: lbd.max(1),
             scope,
         };
         let slot = match self.table.free_slots.pop() {
@@ -891,11 +855,6 @@ impl ClauseStore {
             }
         }
         self.stats.learned = self.stats.learned.saturating_add(1);
-        self.table.learned_since_decay = self.table.learned_since_decay.saturating_add(1);
-        if self.table.learned_since_decay >= Self::DECAY_PERIOD {
-            self.table.learned_since_decay = 0;
-            self.decay_activities();
-        }
 
         (Some(id), touched)
     }
@@ -903,22 +862,10 @@ impl ClauseStore {
     // Bumps activity on a clause that participated in conflict resolution.
     #[cfg(test)]
     pub(crate) fn bump(&mut self, id: trail::ClauseRef) {
-        self.bump_resolved(id);
-    }
-
-    // Bumps activity on a clause that participated in 1-UIP conflict resolution.
-    pub(crate) fn bump_resolved(&mut self, id: trail::ClauseRef) {
         if let Some(&slot) = self.index.by_id.get(&id)
             && let Some(Some(clause)) = self.table.slots.get_mut(slot as usize)
         {
-            clause.activity = clause.activity.saturating_add(Self::RESOLVED_BUMP);
-        }
-    }
-
-    // Periodically halves stored clause activities to favor recently active conflict clauses.
-    pub(crate) fn decay_activities(&mut self) {
-        for clause in self.table.slots.iter_mut().flatten() {
-            clause.activity >>= 1;
+            clause.activity = clause.activity.saturating_add(1);
         }
     }
 
@@ -945,84 +892,26 @@ impl ClauseStore {
         }
     }
 
-    // Bulk-prunes stored non-unit clauses down toward half capacity in O(1) amortized per
-    // insertion, keeping binary/ternary (`len <= 3`) and low-LBD (`lbd <= 2`) clauses pinned up
-    // to `max_clauses / 2` and never evicting live trail reasons.
-    fn prune_to_half(&mut self, live: &BTreeSet<trail::ClauseRef>, touched: &mut u64) -> bool {
+    fn evict_one(&mut self, live: &BTreeSet<trail::ClauseRef>, touched: &mut u64) -> bool {
         *touched = touched.saturating_add(self.table.slots.len() as u64);
-        let pin_cap = self.limits.max_clauses / 2;
-        let target = (self.limits.max_clauses / 2).min(self.limits.max_clauses.saturating_sub(1));
-
-        let mut pinned_live = 0_usize;
-        let mut pinned: Vec<(
-            (u16, usize, Reverse<u64>, Reverse<u64>, trail::ClauseRef),
-            usize,
-        )> = Vec::new();
-        let mut removable: Vec<((Reverse<u16>, u64, u64, trail::ClauseRef), usize)> = Vec::new();
-
-        for (slot_idx, entry) in self.table.slots.iter().enumerate() {
-            let Some(clause) = entry.as_ref() else {
-                continue;
-            };
-            if clause.literals.len() <= 1 {
-                continue;
-            }
-            let is_pinned_tier = clause.is_short() || clause.lbd <= 2;
-            if live.contains(&clause.id) {
-                if is_pinned_tier {
-                    pinned_live = pinned_live.saturating_add(1);
+        let victim = self
+            .table
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(slot_idx, entry)| {
+                let clause = entry.as_ref()?;
+                if clause.literals.len() <= 1 || live.contains(&clause.id) {
+                    return None;
                 }
-                continue;
-            }
-            if is_pinned_tier {
-                pinned.push((
-                    (
-                        clause.lbd,
-                        clause.literals.len(),
-                        Reverse(clause.activity),
-                        Reverse(clause.age),
-                        clause.id,
-                    ),
-                    slot_idx,
-                ));
-            } else {
-                removable.push((
-                    (Reverse(clause.lbd), clause.activity, clause.age, clause.id),
-                    slot_idx,
-                ));
-            }
-        }
+                Some(((clause.activity, clause.age, clause.id), slot_idx))
+            })
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, slot_idx)| slot_idx);
 
-        // Sort removable worst-first (largest LBD, lowest activity, oldest age, smallest id).
-        removable.sort_by_key(|(left, _)| *left);
-        // Sort pinned best-first so only excess beyond `pin_cap` is eligible for eviction (worst-first).
-        pinned.sort_by_key(|(left, _)| *left);
-        let keep_pinned = pin_cap.saturating_sub(pinned_live);
-        let overflow_pinned: Vec<usize> = pinned
-            .into_iter()
-            .skip(keep_pinned)
-            .rev()
-            .map(|(_, slot_idx)| slot_idx)
-            .collect();
-
-        let mut evicted_any = false;
-        let mut victims = removable
-            .into_iter()
-            .map(|(_, slot_idx)| slot_idx)
-            .chain(overflow_pinned);
-        while self.table.active_non_unit > target {
-            let Some(slot_idx) = victims.next() else {
-                break;
-            };
-            if self.evict_slot(slot_idx, touched) {
-                evicted_any = true;
-            }
-        }
-
-        evicted_any && self.table.active_non_unit < self.limits.max_clauses
-    }
-
-    fn evict_slot(&mut self, slot_idx: usize, touched: &mut u64) -> bool {
+        let Some(slot_idx) = victim else {
+            return false;
+        };
         let Some(removed) = self.table.slots.get_mut(slot_idx).and_then(Option::take) else {
             return false;
         };
@@ -1065,22 +954,12 @@ pub(crate) struct Clause {
     pub(super) watch: (usize, usize),
     pub(super) activity: u64,
     age: u64,
-    lbd: u16,
     scope: literal::Scope,
 }
 
 impl Clause {
     pub(crate) fn literals(&self) -> &[literal::Literal] {
         &self.literals
-    }
-
-    pub(crate) fn is_short(&self) -> bool {
-        self.literals.len() <= 3
-    }
-
-    #[cfg(test)]
-    pub(crate) fn lbd(&self) -> u16 {
-        self.lbd
     }
 
     #[cfg(test)]
@@ -1168,7 +1047,6 @@ struct ClauseTable {
     next_id: u32,
     sequence: u64,
     active_non_unit: usize,
-    learned_since_decay: u32,
     slots: Vec<Option<Clause>>,
     free_slots: Vec<u32>,
     units: Vec<u32>,
@@ -1588,87 +1466,5 @@ mod tests {
         );
         assert_eq!(id3, None);
         assert!(refused_touched > 2);
-    }
-
-    #[test]
-    fn prune_preserves_binary_and_low_lbd_clauses_and_matches_prefix_determinism() {
-        let (_, cols) = binary_lp(10);
-        let empty_live = BTreeSet::new();
-        let make_store = |count: usize| {
-            let mut store = clause::ClauseStore::new(6, 16);
-            // Insert 2 binary clauses (short, LBD 2) + 1 low-LBD 4-literal clause (LBD 2).
-            let (b0, _) = store.insert_with_lbd(
-                vec![
-                    literal::Literal::new(at(&cols, 0), bound::Side::Lower, 1),
-                    literal::Literal::new(at(&cols, 1), bound::Side::Lower, 1),
-                ],
-                literal::Scope::Global,
-                2,
-                &empty_live,
-            );
-            let (b1, _) = store.insert_with_lbd(
-                vec![
-                    literal::Literal::new(at(&cols, 2), bound::Side::Lower, 1),
-                    literal::Literal::new(at(&cols, 3), bound::Side::Lower, 1),
-                ],
-                literal::Scope::Global,
-                2,
-                &empty_live,
-            );
-            let (glue, _) = store.insert_with_lbd(
-                vec![
-                    literal::Literal::new(at(&cols, 0), bound::Side::Upper, 0),
-                    literal::Literal::new(at(&cols, 1), bound::Side::Upper, 0),
-                    literal::Literal::new(at(&cols, 2), bound::Side::Upper, 0),
-                    literal::Literal::new(at(&cols, 4), bound::Side::Lower, 1),
-                ],
-                literal::Scope::Global,
-                2,
-                &empty_live,
-            );
-            let mut ids = vec![b0.unwrap(), b1.unwrap(), glue.unwrap()];
-            // Fill remaining slots with high-LBD removable 4-literal clauses.
-            for idx in 0..count {
-                let c_base = (idx % 5) + 1;
-                let (id, _) = store.insert_with_lbd(
-                    vec![
-                        literal::Literal::new(at(&cols, c_base), bound::Side::Lower, 1),
-                        literal::Literal::new(at(&cols, c_base + 1), bound::Side::Lower, 1),
-                        literal::Literal::new(at(&cols, c_base + 2), bound::Side::Lower, 1),
-                        literal::Literal::new(at(&cols, (idx % 2) + 8), bound::Side::Upper, 0),
-                    ],
-                    literal::Scope::Global,
-                    4,
-                    &empty_live,
-                );
-                if let Some(id) = id {
-                    ids.push(id);
-                }
-            }
-            (store, ids)
-        };
-
-        let (prefix_store, prefix_ids) = make_store(3);
-        let (full_store, full_ids) = make_store(6);
-
-        // Prefix equivalence up to common step 3 (same clauses before prune triggered at 6).
-        assert_eq!(
-            full_ids.get(..prefix_ids.len()),
-            Some(prefix_ids.as_slice())
-        );
-        for id in &prefix_ids {
-            assert!(prefix_store.get(*id).is_some());
-        }
-
-        // After pruning at capacity 6, binary & LBD <= 2 clauses survive while removable clauses are evicted.
-        let c0 = *full_ids.first().unwrap();
-        let c1 = *full_ids.get(1).unwrap();
-        let c2 = *full_ids.get(2).unwrap();
-        assert!(full_store.get(c0).is_some());
-        assert!(full_store.get(c1).is_some());
-        assert_eq!(full_store.get(c1).unwrap().lbd(), 2);
-        assert!(full_store.get(c2).is_some());
-        assert!(prefix_store.units().is_empty());
-        assert!(full_store.stats().evictions >= 3);
     }
 }

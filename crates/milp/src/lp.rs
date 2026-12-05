@@ -29,9 +29,9 @@ use milp_exact::dixon;
 use milp_simplex::engine::settings as simplex_settings;
 use milp_simplex::model::builder as simplex_builder;
 use milp_simplex::{
-    basis, bound as simplex_bound, column as simplex_column, cut as simplex_cut, engine, outcome,
-    presolve as simplex_presolve, row as simplex_row, solution as simplex_solution,
-    solve as simplex_solve, term as simplex_term, trail,
+    basis, bound as simplex_bound, coefficient as simplex_coeff, column as simplex_column,
+    cut as simplex_cut, engine, outcome, presolve as simplex_presolve, row as simplex_row,
+    solution as simplex_solution, solve as simplex_solve, term as simplex_term, trail,
 };
 
 use crate::engine::completion;
@@ -269,7 +269,7 @@ pub enum Error {
     /// Referenced a variable handle not belonging to this LP.
     #[error("unknown LP variable index {}", .0.index())]
     UnknownVar(Var),
-    /// Linear coefficient exceeded the exact engine limit (`±2^40`).
+    /// Linear coefficient exceeded the exact engine limit (`±2^46`).
     #[error("coefficient {coefficient} exceeds the exact engine limit")]
     CoefficientLimitExceeded {
         /// Out-of-range coefficient value.
@@ -1503,6 +1503,7 @@ pub(crate) enum NeedDuals {
 #[derive(Clone, Copy)]
 pub(crate) enum RowTerms<'a> {
     Indexed(&'a [(u32, i64)]),
+    Simplex(&'a [(simplex_column::Id, simplex_coeff::Coefficient)]),
     Core(&'a [(core_column::Id, i64)]),
 }
 
@@ -1510,6 +1511,7 @@ impl<'a> RowTerms<'a> {
     fn iter(self) -> RowTermsIter<'a> {
         match self {
             RowTerms::Indexed(slice) => RowTermsIter::Indexed(slice.iter()),
+            RowTerms::Simplex(slice) => RowTermsIter::Simplex(slice.iter()),
             RowTerms::Core(slice) => RowTermsIter::Core(slice.iter()),
         }
     }
@@ -1517,6 +1519,7 @@ impl<'a> RowTerms<'a> {
 
 enum RowTermsIter<'a> {
     Indexed(std::slice::Iter<'a, (u32, i64)>),
+    Simplex(std::slice::Iter<'a, (simplex_column::Id, simplex_coeff::Coefficient)>),
     Core(std::slice::Iter<'a, (core_column::Id, i64)>),
 }
 
@@ -1526,6 +1529,7 @@ impl Iterator for RowTermsIter<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             RowTermsIter::Indexed(it) => it.next().copied(),
+            RowTermsIter::Simplex(it) => it.next().map(|&(col, coeff)| (col.get(), coeff.get())),
             RowTermsIter::Core(it) => it.next().map(|&(col, coeff)| (col.get(), coeff)),
         }
     }
@@ -3046,8 +3050,9 @@ pub(crate) fn postsolve_and_verify_presolved(
 
     let mut primals = vec![BigRational::zero(); n_orig];
     for (orig_slot, mapped) in stack.col_map().iter().enumerate() {
-        if let Some(red_slot) = mapped
-            && let Some(val) = red_primals.get(*red_slot as usize)
+        if let Some(red_col) = mapped
+            && let Ok(red_slot) = usize::try_from(red_col.get())
+            && let Some(val) = red_primals.get(red_slot)
             && let Some(dst) = primals.get_mut(orig_slot)
         {
             *dst = val.to_big();
@@ -3058,7 +3063,8 @@ pub(crate) fn postsolve_and_verify_presolved(
         match step {
             simplex_presolve::Reduction::FixedVar { col, value }
             | simplex_presolve::Reduction::ParallelFixed { col, value, .. } => {
-                *primals.get_mut(*col as usize)? = BigRational::from_integer(BigInt::from(*value));
+                let col_slot = usize::try_from(col.get()).ok()?;
+                *primals.get_mut(col_slot)? = BigRational::from_integer(BigInt::from(*value));
             }
             simplex_presolve::Reduction::SubstitutedCol {
                 col,
@@ -3068,26 +3074,29 @@ pub(crate) fn postsolve_and_verify_presolved(
             } => {
                 let mut acc = BigRational::from_integer(BigInt::from(*rhs));
                 for &(other, a) in terms {
-                    let x_other = primals.get(other as usize)?;
-                    acc -= x_other * BigInt::from(a);
+                    let other_slot = usize::try_from(other.get()).ok()?;
+                    let x_other = primals.get(other_slot)?;
+                    acc -= x_other * BigInt::from(a.get());
                 }
-                *primals.get_mut(*col as usize)? = acc * BigInt::from(*coeff);
+                let col_slot = usize::try_from(col.get()).ok()?;
+                *primals.get_mut(col_slot)? = acc * BigInt::from(coeff.as_i64());
             }
             simplex_presolve::Reduction::ParallelMerged {
                 col,
                 partner,
-                partner_upper,
-                col_lower,
-                ..
+                partner_bounds,
+                col_bounds,
             } => {
-                let sum_val = primals.get(*partner as usize)?.clone();
-                let col_lo = BigRational::from_integer(BigInt::from(*col_lower));
-                let part_hi = BigRational::from_integer(BigInt::from(*partner_upper));
+                let partner_slot = usize::try_from(partner.get()).ok()?;
+                let col_slot = usize::try_from(col.get()).ok()?;
+                let sum_val = primals.get(partner_slot)?.clone();
+                let col_lo = BigRational::from_integer(BigInt::from(col_bounds.lower()));
+                let part_hi = BigRational::from_integer(BigInt::from(partner_bounds.upper()));
                 let cand = &sum_val - &col_lo;
                 let x_partner = if cand <= part_hi { cand } else { part_hi };
                 let x_col = &sum_val - &x_partner;
-                *primals.get_mut(*partner as usize)? = x_partner;
-                *primals.get_mut(*col as usize)? = x_col;
+                *primals.get_mut(partner_slot)? = x_partner;
+                *primals.get_mut(col_slot)? = x_col;
             }
             _ => return None,
         }

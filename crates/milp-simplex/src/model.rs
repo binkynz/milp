@@ -145,8 +145,8 @@ impl Model {
             .map_or(column::Steering::NONE, |range| range.steering())
     }
 
-    pub(crate) fn is_single_level(&self) -> bool {
-        self.mode == ObjectiveMode::SingleLevel
+    pub(crate) fn objective_mode(&self) -> ObjectiveMode {
+        self.mode
     }
 
     pub(crate) fn objective(&self, objective: objective::Id) -> Option<&[(index::Var, i64)]> {

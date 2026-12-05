@@ -32,7 +32,7 @@ use milp_core::certificate::proof;
 use milp_core::control::{memory, stop, tally, work};
 use milp_core::cut::{self, local, separation};
 use milp_core::invariant;
-use milp_core::lp::{self, boxes, change, chunk, column, formulation};
+use milp_core::lp::{self, boxes, change, chunk, formulation};
 use milp_core::model::{level, row, value};
 use milp_core::space::{
     self, fixing as core_fixing, method, node as core_node, point, shared, start as core_start,
@@ -1803,10 +1803,6 @@ struct CutState {
     purged: Vec<cut::PoolRef>,
     pump: Option<work::Units>,
     clauses: clause::ClauseStore,
-    restarts: u32,
-    last_restart_node: u64,
-    root_epoch: u32,
-    pending_conflict_columns: Vec<column::Id>,
 }
 
 #[derive(Debug)]
@@ -1853,10 +1849,6 @@ impl Tree {
                 purged: Vec::new(),
                 pump: None,
                 clauses: clause::ClauseStore::default(),
-                restarts: 0,
-                last_restart_node: 0,
-                root_epoch: init.epoch,
-                pending_conflict_columns: Vec::new(),
             },
             metrics: TreeMetrics {
                 spent: Spent::default(),
@@ -2040,88 +2032,6 @@ impl Tree {
         &mut self.cuts.clauses
     }
 
-    pub(crate) fn queue_conflict_columns(&mut self, columns: &[column::Id]) {
-        self.cuts
-            .pending_conflict_columns
-            .extend_from_slice(columns);
-    }
-
-    pub(crate) fn drain_conflict_columns(&mut self) -> Vec<column::Id> {
-        std::mem::take(&mut self.cuts.pending_conflict_columns)
-    }
-
-    // Restarts the open frontier back to a fresh root node carrying the global dual bound, global
-    // fixings, learned cuts/clauses, and updated pseudocosts when bounded restart triggers fire
-    // cleanly without any stuck bounds or active VIPR proof sink.
-    pub(crate) fn maybe_restart(
-        &mut self,
-        lp: &mut lp::NodeLp,
-        fixings: core_fixing::View<'_>,
-        space: &impl space::Space,
-        pseudocosts: &mut pseudocost::Pseudocosts,
-        input: RestartInput,
-    ) -> Result<bool, invariant::Error> {
-        let crate::tree::settings::Restarts::Bounded {
-            max_restarts,
-            cooldown_nodes,
-            min_activity,
-        } = input.policy
-        else {
-            return Ok(false);
-        };
-        if !self.frontier.stuck.is_empty()
-            || self.frontier.in_process.is_some()
-            || (self.frontier.queue.len() == 0 && self.frontier.next.is_none())
-            || self.cuts.restarts >= max_restarts
-            || input.processed < self.cuts.last_restart_node.saturating_add(cooldown_nodes)
-        {
-            return Ok(false);
-        }
-        let new_fixings =
-            u64::try_from(fixings.len().saturating_sub(self.spec.root.fixed())).unwrap_or(u64::MAX);
-        // Only restart once an incumbent is held if newly learned global fixings tightened the
-        // root domain; while searching for a first incumbent, also allow activity-based restarts.
-        let activity = pseudocosts
-            .updates_since_restart()
-            .saturating_add(new_fixings);
-        let triggers = new_fixings > 0
-            || (input.incumbent == IncumbentState::Absent && activity >= min_activity);
-        if !triggers {
-            return Ok(false);
-        }
-        let Some(floor) = self.least() else {
-            return Ok(false);
-        };
-
-        lp.undo(self.spec.root.mark())
-            .map_err(|error| invariant::Error::engine(&"search::tree::restart", &error))?;
-        self.reroot(lp, fixings, space)?;
-        if self.frontier.queue.len() == 0 && self.frontier.next.is_none() {
-            return Ok(false);
-        }
-
-        self.frontier.next = None;
-        self.frontier.sibling = None;
-        self.frontier.queue.drain().for_each(drop);
-        self.frontier.propagation.reset();
-        self.frontier.created = 1;
-        self.metrics.account.emptied();
-        self.cuts.root_epoch = self.cuts.root_epoch.saturating_add(1);
-        let root_node = node::Node::root(floor, self.cuts.root_epoch);
-        self.metrics.account.enter(&root_node);
-        self.frontier.queue.push(root_node);
-        self.cuts.restarts = self.cuts.restarts.saturating_add(1);
-        self.cuts.last_restart_node = input.processed;
-        pseudocosts.clear_restart_updates();
-        tracing::debug!(
-            restarts = self.cuts.restarts,
-            nodes = input.processed,
-            "restart"
-        );
-
-        Ok(true)
-    }
-
     // The level's root owes the pump its turn, the root LP having taken `solved`.
     pub(crate) fn owe(&mut self, solved: work::Units) {
         self.cuts.pump = Some(solved);
@@ -2177,19 +2087,6 @@ impl Tree {
     pub(crate) fn has_in_process(&self) -> bool {
         self.frontier.in_process.is_some()
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum IncumbentState {
-    Absent,
-    Present,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RestartInput {
-    pub(crate) policy: crate::tree::settings::Restarts,
-    pub(crate) processed: u64,
-    pub(crate) incumbent: IncumbentState,
 }
 
 pub mod approach {
@@ -2399,11 +2296,11 @@ pub(crate) mod closing {
                 .filter(|analyzer| analyzer.settings().children.reads(site));
             match (&mut self.shadow, analyzer) {
                 (Some(shadow), Some(analyzer)) => {
-                    analyzer.proved_site(lp, site, proof.clone(), cutoff);
+                    analyzer.proved(lp, proof.clone(), cutoff);
                     shadow.proved(lp, site, depth, proof, cutoff);
                 }
                 (Some(shadow), None) => shadow.proved(lp, site, depth, proof, cutoff),
-                (None, Some(analyzer)) => analyzer.proved_site(lp, site, proof, cutoff),
+                (None, Some(analyzer)) => analyzer.proved(lp, proof, cutoff),
                 (None, None) => {}
             }
         }

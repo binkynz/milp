@@ -281,7 +281,7 @@ pub mod run {
                 let running = portfolio::RunningOn::begin(position, room, state);
                 let mut ended = None;
                 while let Some(size) = running.next(state, self.portfolio.slice) {
-                    if state.reading().closed() == state::Closure::Closed
+                    if !shared::Shared::open(state)
                         || !self.members.active.contains(&position)
                         || self.quiet(gate, state)
                     {

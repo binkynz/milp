@@ -209,7 +209,6 @@ pub(crate) mod projection {
 
         impl FadeSchedule {
             const WHOLE: u64 = 1_000_000;
-            const START: u64 = 500_000;
             const LAST: u64 = 10_000;
             const SCALE: u64 = 1_000;
             const ENTRIES: usize = 1 << 22;
@@ -229,14 +228,14 @@ pub(crate) mod projection {
                 let unit = FadeSchedule::SCALE as f64 * (distance_len as f64).sqrt() / length;
                 let count = (FadeSchedule::ENTRIES
                     / distance_len.saturating_add(costs.len()).max(1))
-                .clamp(1, 12);
-                let mut share = FadeSchedule::START;
+                .max(1);
+                let mut share = FadeSchedule::WHOLE;
                 let mut rounds = Vec::new();
                 while share >= FadeSchedule::LAST && rounds.len() < count {
                     let kept = FadeSchedule::SCALE.saturating_mul(FadeSchedule::WHOLE - share)
                         / FadeSchedule::WHOLE;
                     rounds.push((share, kept));
-                    share = share.saturating_mul(7) / 10;
+                    share = share.saturating_mul(9) / 10;
                 }
 
                 Some(FadeSchedule { unit, rounds })
@@ -278,28 +277,26 @@ pub(crate) mod projection {
     use milp_core::model::column as core_column;
     use milp_core::space::validity;
     use milp_simplex::model::builder;
-    use milp_simplex::{basis, bound, column, counter, engine, objective, outcome, row, solve};
+    use milp_simplex::{basis, bound, column, counter, engine, objective, row};
 
     use crate::tree::pump::rounding;
 
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub(crate) enum ContinuousCompletion {
-        FeasibleComplete(Vec<i64>),
-        FeasibleIntegral,
-        Infeasible,
-    }
-
+    // The pump's own LP: a compact copy of the root's formulation as the search's engine holds it at
+    // the seat (active rows and root boxes), rebuilt with only the round's active objective and
+    // warm-started from the previous basis. Boundary targets (`t_j == lb_j` or `t_j == ub_j`, including
+    // all 0-1 binaries) enter directly as `+w_j * x_j` or `-w_j * x_j` with zero auxiliary columns or
+    // linking rows; `d_j` and its two linking rows are allocated only for strictly interior general
+    // integer targets (`lb_j < t_j < ub_j`).
     pub(crate) struct Projection {
         base: base::BaseModel,
         columns: Vec<column::Id>,
         base_rows: Vec<row::Id>,
         level: objective::Id,
-        orig_level: Option<objective::Id>,
         distances: Vec<Distance>,
         has_binaries: bool,
         has_non_binary: bool,
         fade: Option<base::FadeSchedule>,
-        copy: engine::Engine,
+        engine: engine::Engine,
         prior_apart: tally::Apart,
         prior_corrected: tally::Corrected,
         interior: BTreeMap<usize, base::Interior>,
@@ -425,15 +422,10 @@ pub(crate) mod projection {
                 .filter_map(|(column, cost)| Some((*own.get(&column)?, cost)))
                 .collect();
             let objective_terms = base::terms(costs.iter().copied())?;
-            let orig_terms = base::terms(costs.iter().copied());
-            let (built, ids) = match orig_terms {
-                Some(orig) => built.objectives([objective_terms, orig]).ok()?,
-                None => built.objectives([objective_terms]).ok()?,
-            };
+            let (built, ids) = built.objectives([objective_terms]).ok()?;
             let level_id = *ids.first()?;
-            let orig_level = ids.get(1).copied();
             let built_model = Arc::new(built.build());
-            let mut copy = engine::Engine::new(
+            let mut engine = engine::Engine::new(
                 Arc::clone(&built_model),
                 engine::settings::Settings::default(),
             );
@@ -441,7 +433,7 @@ pub(crate) mod projection {
             if iterate.is_some()
                 && let Ok(warm) = basis::Snapshot::from_statuses(&built_model, &given)
             {
-                let _ = copy.load(&warm);
+                let _ = engine.load(&warm);
             }
 
             let has_binaries = distances.iter().any(Distance::binary);
@@ -464,12 +456,11 @@ pub(crate) mod projection {
                 columns,
                 base_rows: base_row_ids,
                 level: level_id,
-                orig_level,
                 distances,
                 has_binaries,
                 has_non_binary,
                 fade,
-                copy,
+                engine,
                 prior_apart: tally::Apart::default(),
                 prior_corrected: tally::Corrected::default(),
                 interior: BTreeMap::new(),
@@ -478,11 +469,11 @@ pub(crate) mod projection {
         }
 
         pub(crate) fn engine_mut(&mut self) -> &mut engine::Engine {
-            &mut self.copy
+            &mut self.engine
         }
 
         pub(crate) fn engine(&self) -> &engine::Engine {
-            &self.copy
+            &self.engine
         }
 
         pub(crate) fn columns(&self) -> &[column::Id] {
@@ -514,142 +505,27 @@ pub(crate) mod projection {
         }
 
         pub(crate) fn kept(&self) -> (tally::Apart, tally::Corrected) {
-            let counted =
-                accounting::Counted::between(counter::Counters::default(), self.copy.counters());
+            let engine =
+                accounting::Counted::between(counter::Counters::default(), self.engine.counters());
             let cur_apart = tally::Apart::pumping(
-                counted.pivots(),
-                counted.touched(),
+                engine.pivots(),
+                engine.touched(),
                 tally::Apart::engine(
-                    counted.factored(),
-                    counted.updated(),
-                    counted.eliminated(),
-                    counted.replaced(),
+                    engine.factored(),
+                    engine.updated(),
+                    engine.eliminated(),
+                    engine.replaced(),
                 ),
             );
 
             (
                 self.prior_apart.add(cur_apart),
-                self.prior_corrected.add(counted.corrected()),
+                self.prior_corrected.add(engine.corrected()),
             )
         }
 
-        // Solves a bounded continuous LP completion (`<= 512` pivots) with all integer columns
-        // fixed at `rounded` and the original level objective active, avoiding expensive exact
-        // completion in the evaluator on LP-infeasible integer proposals.
-        pub(crate) fn complete_continuous(
-            &mut self,
-            rounded: &[i64],
-            integer_slots: &[usize],
-            continuous_slots: &[usize],
-            weights: work::Weights,
-        ) -> (ContinuousCompletion, work::Units, u64) {
-            let Some(orig_level) = self.orig_level else {
-                return (
-                    ContinuousCompletion::FeasibleIntegral,
-                    work::Units::new(0),
-                    0,
-                );
-            };
-            let before = self.copy.counters();
-            let mark = self.copy.mark();
-
-            for &slot in integer_slots {
-                let Some(&col_id) = self.columns.get(slot) else {
-                    let _ = self.copy.undo(mark);
-                    return (ContinuousCompletion::Infeasible, work::Units::new(0), 0);
-                };
-                let Some(&val) = rounded.get(slot) else {
-                    let _ = self.copy.undo(mark);
-                    return (ContinuousCompletion::Infeasible, work::Units::new(0), 0);
-                };
-                let Some(held) = self.copy.bounds(bound::Target::Column(col_id)) else {
-                    let _ = self.copy.undo(mark);
-                    return (ContinuousCompletion::Infeasible, work::Units::new(0), 0);
-                };
-                if held.lower() < val {
-                    match self.copy.tighten(col_id, bound::Side::Lower, val) {
-                        Ok(bound::Tightened::Applied | bound::Tightened::Unchanged) => {}
-                        Ok(bound::Tightened::Empty) | Err(_) => {
-                            let _ = self.copy.undo(mark);
-                            return (ContinuousCompletion::Infeasible, work::Units::new(0), 0);
-                        }
-                    }
-                }
-                if held.upper() > val {
-                    match self.copy.tighten(col_id, bound::Side::Upper, val) {
-                        Ok(bound::Tightened::Applied | bound::Tightened::Unchanged) => {}
-                        Ok(bound::Tightened::Empty) | Err(_) => {
-                            let _ = self.copy.undo(mark);
-                            return (ContinuousCompletion::Infeasible, work::Units::new(0), 0);
-                        }
-                    }
-                }
-            }
-
-            if self.copy.activate(orig_level).is_err() {
-                let _ = self.copy.undo(mark);
-                return (
-                    ContinuousCompletion::FeasibleIntegral,
-                    work::Units::new(0),
-                    0,
-                );
-            }
-            let solved = self.copy.solve(solve::Request {
-                budget: solve::Budget {
-                    pivots: solve::Pivots::new(512),
-                },
-                cutoff: None,
-                bound: solve::Bound::Asked,
-            });
-            let result = match solved {
-                Ok(outcome::Outcome::Optimal(view)) => {
-                    let mut completed = rounded.to_vec();
-                    let mut all_integral = true;
-                    for &slot in continuous_slots {
-                        let Some(&col_id) = self.columns.get(slot) else {
-                            all_integral = false;
-                            break;
-                        };
-                        let Some(val) = view.value(col_id) else {
-                            all_integral = false;
-                            break;
-                        };
-                        let nearest = val.round();
-                        if !val.is_finite()
-                            || (val - nearest).abs() > 1e-9
-                            || nearest < i64::MIN as f64
-                            || nearest > i64::MAX as f64
-                        {
-                            all_integral = false;
-                            break;
-                        }
-                        if let Some(target) = completed.get_mut(slot) {
-                            *target = nearest as i64;
-                        }
-                    }
-                    if all_integral {
-                        ContinuousCompletion::FeasibleComplete(completed)
-                    } else {
-                        ContinuousCompletion::FeasibleIntegral
-                    }
-                }
-                Ok(outcome::Outcome::Cutoff(_)) => ContinuousCompletion::FeasibleIntegral,
-                Ok(outcome::Outcome::Infeasible(_) | outcome::Outcome::Unsolved(_)) | Err(_) => {
-                    ContinuousCompletion::Infeasible
-                }
-            };
-            let _ = self.copy.undo(mark);
-            let _ = self.copy.activate(self.level);
-            let after = self.copy.counters();
-            let rows = u64::from(self.copy.model().rows());
-            let spent = accounting::Spent::between(before, after, weights, rows);
-            (result, spent.work(), spent.pivots())
-        }
-
         // Aims the projection LP at `targets` for `stage` and optional `fade_round`, avoiding `d_j`
-        // and linking rows whenever `t_j == lb_j` or `t_j == ub_j` when no interior targets remain,
-        // while keeping already-allocated split slacks in place across bound visits if any other
-        // interior target stays active so only `restrict`/`relax` RHS updates are needed.
+        // and linking rows whenever `t_j == lb_j` or `t_j == ub_j`. Returns `(ok, extra_scan_work)`.
         pub(crate) fn aim(
             &mut self,
             stage: rounding::Stage,
@@ -665,7 +541,6 @@ pub(crate) mod projection {
 
             let mut boundary: Vec<(usize, i8)> = Vec::new();
             let mut interior: Vec<(usize, i64)> = Vec::new();
-            let mut deferred: Vec<(usize, i64)> = Vec::new();
             for (idx, (distance, raw_target)) in self.distances.iter().zip(targets).enumerate() {
                 if !stage.counts(distance) {
                     continue;
@@ -673,38 +548,12 @@ pub(crate) mod projection {
                 let (lower, upper) = distance.bounds();
                 let target = (*raw_target).clamp(lower, upper.max(lower));
                 if target == lower {
-                    deferred.push((idx, lower));
                     boundary.push((idx, 1));
                 } else if target == upper {
-                    deferred.push((idx, upper));
                     boundary.push((idx, -1));
                 } else {
                     interior.push((idx, target));
                 }
-            }
-
-            if !interior.is_empty()
-                && let Some(ref prev) = self.aimed
-                && prev.stage == stage
-                && prev.fade_round == active_round
-                && interior
-                    .iter()
-                    .all(|(idx, _)| self.interior.contains_key(idx))
-                && boundary.iter().all(|(idx, sign)| {
-                    self.interior.contains_key(idx) || prev.boundary.contains(&(*idx, *sign))
-                })
-                && prev.boundary.iter().all(|(idx, sign)| {
-                    self.interior.contains_key(idx) || boundary.contains(&(*idx, *sign))
-                })
-            {
-                let mut combined = interior;
-                for (idx, val) in deferred {
-                    if self.interior.contains_key(&idx) {
-                        combined.push((idx, val));
-                    }
-                }
-                let moved = self.aim_interior(&combined);
-                return (moved, work::Units::new(0));
             }
 
             let interior_indices: Vec<usize> = interior.iter().map(|(idx, _)| *idx).collect();
@@ -737,11 +586,12 @@ pub(crate) mod projection {
                 {
                     let moved = match wanted.cmp(&held) {
                         Ordering::Equal => true,
-                        Ordering::Greater => {
-                            self.copy.restrict(row, bound::Side::Lower, wanted).is_ok()
-                        }
+                        Ordering::Greater => self
+                            .engine
+                            .restrict(row, bound::Side::Lower, wanted)
+                            .is_ok(),
                         Ordering::Less => self
-                            .copy
+                            .engine
                             .relax(bound::Target::Row(row), bound::Side::Lower, wanted)
                             .is_ok(),
                     };
@@ -763,7 +613,7 @@ pub(crate) mod projection {
             next_state: base::AimedState,
             weights: work::Weights,
         ) -> (bool, work::Units) {
-            let prev_basis = self.copy.basis(basis::Weights::Drop);
+            let prev_basis = self.engine.basis(basis::Weights::Drop);
             let (apart, corrected) = self.kept();
             let Some(rebuilt) = self.base.rebuild(
                 &prev_basis,
@@ -785,19 +635,11 @@ pub(crate) mod projection {
             ) else {
                 return (false, work::Units::new(0));
             };
-            let orig_terms = base::terms(self.base.costs.iter().copied());
-            let Ok((built, ids)) = (match orig_terms {
-                Some(orig) => rebuilt.builder.objectives([obj_terms, orig]),
-                None => rebuilt.builder.objectives([obj_terms]),
-            }) else {
+            let Ok((built, _)) = rebuilt.builder.objectives([obj_terms]) else {
                 return (false, work::Units::new(0));
             };
-            let Some(&level_id) = ids.first() else {
-                return (false, work::Units::new(0));
-            };
-            let orig_level = ids.get(1).copied();
             let model = Arc::new(built.build());
-            let mut copy =
+            let mut engine =
                 engine::Engine::new(Arc::clone(&model), engine::settings::Settings::default());
             let given: Vec<basis::Status> = rebuilt
                 .col_statuses
@@ -805,7 +647,7 @@ pub(crate) mod projection {
                 .chain(rebuilt.row_statuses)
                 .collect();
             if let Ok(warm) = basis::Snapshot::from_statuses(&model, &given) {
-                let _ = copy.load(&warm);
+                let _ = engine.load(&warm);
             }
 
             let scan_entries = model
@@ -814,9 +656,7 @@ pub(crate) mod projection {
                 .saturating_add(u64::from(model.columns()));
             self.prior_apart = apart;
             self.prior_corrected = corrected;
-            self.level = level_id;
-            self.orig_level = orig_level;
-            self.copy = copy;
+            self.engine = engine;
             self.interior = rebuilt.interior;
             self.aimed = Some(next_state);
             let moved = self.aim_interior(interior);
@@ -1263,136 +1103,6 @@ pub(crate) mod projection {
             assert!(ok);
             assert!(solve_l1(&mut proj).is_some());
         }
-
-        #[test]
-        fn split_slack_rhs_update_matches_full_rebuild_objective() {
-            let built = make_lp(
-                &[(0, 5), (0, 5)],
-                &[(vec![2, 1], row::Range::AtLeast(3))],
-                &[(0, 3), (1, 1)],
-            );
-            assert!(built.is_some());
-            let Some((lp, level)) = built else {
-                return;
-            };
-            let weighted = weighted_all(&lp);
-            let mut incremental =
-                projection::Projection::build(&lp, level, &weighted, false).unwrap();
-
-            let (ok, _) = incremental.aim(
-                rounding::Stage::Integers,
-                None,
-                &[2, 3],
-                work::Weights::default(),
-            );
-            assert!(ok);
-
-            let (ok, extra) = incremental.aim(
-                rounding::Stage::Integers,
-                None,
-                &[0, 3],
-                work::Weights::default(),
-            );
-            assert!(ok);
-            assert_eq!(extra, work::Units::new(0));
-            let inc_sol = solve_l1(&mut incremental).unwrap();
-            let inc_l1: f64 = inc_sol
-                .iter()
-                .zip([0.0_f64, 3.0])
-                .map(|(x, t)| (*x - t).abs())
-                .sum();
-
-            let mut fresh = projection::Projection::build(&lp, level, &weighted, false).unwrap();
-            let (ok, _) = fresh.aim(
-                rounding::Stage::Integers,
-                None,
-                &[0, 3],
-                work::Weights::default(),
-            );
-            assert!(ok);
-            let fresh_sol = solve_l1(&mut fresh).unwrap();
-            let fresh_l1: f64 = fresh_sol
-                .iter()
-                .zip([0.0_f64, 3.0])
-                .map(|(x, t)| (*x - t).abs())
-                .sum();
-            assert!((inc_l1 - fresh_l1).abs() < 1e-9);
-        }
-
-        #[test]
-        fn mixed_integer_pump_completes_continuous_columns_for_evaluator() {
-            let mut built = builder::Builder::new();
-            let x = built
-                .column(
-                    column::Bounds::new(0, 1).unwrap(),
-                    core_column::Integrality::Integer,
-                )
-                .unwrap();
-            let y = built
-                .column(
-                    column::Bounds::new(2, 10).unwrap(),
-                    core_column::Integrality::Continuous,
-                )
-                .unwrap();
-            built
-                .row(
-                    vec![(x, 5), (y, -1)],
-                    row::Range::AtLeast(3),
-                    core_row::Origin::Model(core_row::Tag::new(0)),
-                )
-                .unwrap();
-            let obj = built.objective(vec![(y, 1)]).unwrap();
-            built
-                .level(level::Level::new(
-                    obj,
-                    0,
-                    Some(1),
-                    level::Rule::Exact,
-                    None,
-                    level::Position::Last,
-                ))
-                .unwrap();
-            let form = formulation::Formulation::new(Arc::new(built.build())).unwrap();
-            let lvl = form
-                .objective(milp_core::model::level::Id::new(0))
-                .unwrap()
-                .id();
-            let mut node_lp = lp::NodeLp::new(form);
-            let _ = node_lp.engine_mut().solve(solve::Request {
-                budget: solve::Budget {
-                    pivots: solve::Pivots::new(500),
-                },
-                cutoff: None,
-                bound: solve::Bound::Each,
-            });
-            let weighted = weighted_all(&node_lp);
-            let mut proj = projection::Projection::build(&node_lp, lvl, &weighted, true).unwrap();
-
-            let (infeas, _, _) =
-                proj.complete_continuous(&[0, 2], &[0], &[1], work::Weights::default());
-            assert_eq!(infeas, projection::ContinuousCompletion::Infeasible);
-
-            let (feas, _, _) =
-                proj.complete_continuous(&[1, 10], &[0], &[1], work::Weights::default());
-            assert_eq!(
-                feas,
-                projection::ContinuousCompletion::FeasibleComplete(vec![1, 2])
-            );
-        }
-
-        #[test]
-        fn pump_work_budget_respects_work_multiplier() {
-            let grain = work::Units::new(100);
-            let settings = crate::tree::pump::Settings {
-                work: 5,
-                grains: 0,
-                ..crate::tree::pump::Settings::default()
-            };
-            assert_eq!(
-                crate::tree::pump::cap_units(work::Units::new(100), settings, grain),
-                work::Units::new(500)
-            );
-        }
     }
 }
 pub(crate) mod rounding {
@@ -1409,7 +1119,7 @@ pub(crate) mod rounding {
     use milp_core::lp::propagation::activity;
     use milp_core::lp::{accounting, boxes};
     use milp_core::model::{column, problem};
-    use milp_core::space::{self, shared};
+    use milp_core::space::{self, point, shared};
     use milp_simplex::{objective, outcome, solve};
 
     use crate::heur::{candidate, draw, evaluator};
@@ -1468,7 +1178,7 @@ pub(crate) mod rounding {
         // entries in all. On propagation failure, tries the opposite integer side with bounded
         // backtracking (`<= MAX_BACKTRACKS`).
         pub(crate) fn round(&mut self, values: &[f64], limit: u64) -> (Vec<i64>, bool) {
-            const MAX_BACKTRACKS: u32 = 32;
+            const MAX_BACKTRACKS: u32 = 10;
 
             self.activities.undo(self.start);
             let value = |id: column::Id| values.get(id.slot()).copied().unwrap_or(0.0);
@@ -1735,15 +1445,13 @@ pub(crate) mod rounding {
             (values, taken.work(), taken.pivots())
         }
 
-        // An integral or completed point through the evaluator on the problem with no rank to
-        // beat, with the work the domain's acceptance took.
-        pub(super) fn offer_candidate(
-            &mut self,
-            cand: candidate::Candidate,
-        ) -> (shared::Offered, work::Units) {
+        // An integral point through the evaluator on the problem with no rank to beat, as the dive
+        // offers its own, with the work the domain's acceptance took: the pump offers once a round, so
+        // that work is its own and counts toward its cap.
+        pub(super) fn offer(&mut self, values: Vec<i64>) -> (shared::Offered, work::Units) {
             let mut meter = work::Meter::default();
             let evaluated = evaluator::Evaluator.evaluate(
-                cand,
+                candidate::Candidate::Integral(point::Point::new(values)),
                 self.lp.formulation().problem(),
                 &space::Identity,
                 self.context.domain(),
@@ -1781,7 +1489,7 @@ pub(crate) mod rounding {
     }
 
     impl Cycle {
-        const KEPT: usize = 8;
+        const KEPT: usize = 3;
 
         pub(crate) fn new(draw: draw::Draw, flips: (u32, u32)) -> Cycle {
             Cycle {
@@ -2066,21 +1774,8 @@ use milp_core::model::column;
 use milp_core::space::{point, record, shared};
 use milp_simplex::row as engine_row;
 
-use crate::heur::{candidate, draw};
+use crate::heur::draw;
 use crate::tree::{context, lowered};
-
-pub(super) fn cap_units(
-    rooted: work::Units,
-    settings: Settings,
-    grain: work::Units,
-) -> work::Units {
-    let raw_cap = rooted
-        .get()
-        .saturating_mul(u64::from(settings.work))
-        .saturating_add(grain.get().saturating_mul(u64::from(settings.grains)));
-    let ceiling = grain.get().saturating_mul(64);
-    work::Units::new(raw_cap.min(ceiling))
-}
 
 /// Settings controlling the root feasibility pump.
 ///
@@ -2294,7 +1989,20 @@ where
     fn pumped(&mut self) -> (Option<shared::Offered>, work::Units, u64) {
         let settings = self.context.settings().level.pump;
         let grain = self.context.grain().units();
-        let cap = cap_units(self.rooted, settings, grain);
+        let raw_cap = self
+            .rooted
+            .get()
+            .saturating_mul(u64::from(settings.work))
+            .saturating_add(grain.get().saturating_mul(u64::from(settings.grains)));
+        let ceiling = grain.get().saturating_mul(64);
+        let bounded = raw_cap
+            .min(
+                self.rooted
+                    .get()
+                    .max(grain.get().saturating_mul(u64::from(settings.grains))),
+            )
+            .min(ceiling);
+        let cap = work::Units::new(bounded);
 
         self.pumped_capped(cap, settings.mode, None)
     }
@@ -2445,13 +2153,6 @@ where
                 Some((id.slot(), lower, upper))
             })
             .collect();
-        let integer_slots: Vec<usize> = integer_cols.iter().map(|&(slot, ..)| slot).collect();
-        let continuous_slots: Vec<usize> = problem
-            .columns()
-            .iter()
-            .filter(|(_, col)| col.integrality() == column::Integrality::Continuous)
-            .map(|(id, _)| id.slot())
-            .collect();
         let pure_integer_rows: Vec<_> = problem
             .rows()
             .iter()
@@ -2509,40 +2210,11 @@ where
                 .count(tally::Tally::propagation(now.saturating_sub(touched)));
             touched = now;
             if integer_feasible(&rounded) && tried.insert(integer_key(&rounded)) {
-                let candidate = if continuous_slots.is_empty() {
-                    Some(candidate::Candidate::Integral(
-                        milp_core::space::point::Point::new(rounded.clone()),
-                    ))
-                } else {
-                    let (comp, comp_work, comp_pivots) = projection.complete_continuous(
-                        &rounded,
-                        &integer_slots,
-                        &continuous_slots,
-                        weights,
-                    );
-                    spent = spent.add(comp_work);
-                    pivots_total = pivots_total.saturating_add(comp_pivots);
-                    match comp {
-                        projection::ContinuousCompletion::Infeasible => None,
-                        projection::ContinuousCompletion::FeasibleComplete(full) => {
-                            Some(candidate::Candidate::Complete(
-                                milp_core::space::point::Point::new(full),
-                            ))
-                        }
-                        projection::ContinuousCompletion::FeasibleIntegral => {
-                            Some(candidate::Candidate::Integral(
-                                milp_core::space::point::Point::new(rounded.clone()),
-                            ))
-                        }
-                    }
-                };
-                if let Some(cand) = candidate {
-                    let (taken, accepting) = self.offer_candidate(cand);
-                    spent = spent.add(accepting);
-                    offered = Some(taken);
-                    if taken == shared::Offered::Improved {
-                        break;
-                    }
+                let (taken, accepting) = self.offer(rounded.clone());
+                spent = spent.add(accepting);
+                offered = Some(taken);
+                if taken == shared::Offered::Improved {
+                    break;
                 }
             }
             let at = along(&point);
@@ -2596,38 +2268,9 @@ where
                     let (rounded, _) =
                         rounding.round(&point, rounding.touched().saturating_add(reading(spent)));
                     if integer_feasible(&rounded) && tried.insert(integer_key(&rounded)) {
-                        let candidate = if continuous_slots.is_empty() {
-                            Some(candidate::Candidate::Integral(
-                                milp_core::space::point::Point::new(rounded),
-                            ))
-                        } else {
-                            let (comp, comp_work, comp_pivots) = projection.complete_continuous(
-                                &rounded,
-                                &integer_slots,
-                                &continuous_slots,
-                                weights,
-                            );
-                            spent = spent.add(comp_work);
-                            pivots_total = pivots_total.saturating_add(comp_pivots);
-                            match comp {
-                                projection::ContinuousCompletion::Infeasible => None,
-                                projection::ContinuousCompletion::FeasibleComplete(full) => {
-                                    Some(candidate::Candidate::Complete(
-                                        milp_core::space::point::Point::new(full),
-                                    ))
-                                }
-                                projection::ContinuousCompletion::FeasibleIntegral => {
-                                    Some(candidate::Candidate::Integral(
-                                        milp_core::space::point::Point::new(rounded),
-                                    ))
-                                }
-                            }
-                        };
-                        if let Some(cand) = candidate {
-                            let (taken, accepting) = self.offer_candidate(cand);
-                            spent = spent.add(accepting);
-                            offered = Some(taken);
-                        }
+                        let (taken, accepting) = self.offer(rounded);
+                        spent = spent.add(accepting);
+                        offered = Some(taken);
                     }
                     break;
                 }

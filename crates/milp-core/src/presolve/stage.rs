@@ -390,11 +390,8 @@ impl Stage {
                 | record::Record::ProbedTightened { .. }
                 | record::Record::RowRemoved { .. }
                 | record::Record::SideDropped { .. }
-                | record::Record::CliqueSubsumedRemoved { .. }
                 | record::Record::RowScaled { .. }
                 | record::Record::CoefficientTightened { .. }
-                | record::Record::CliqueCoefficientTightened { .. }
-                | record::Record::ProbedCoefficientTightened { .. }
                 | record::Record::RowMerged { .. }
                 | record::Record::ImpliedInteger { .. }
                 | record::Record::Substituted { .. }

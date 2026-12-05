@@ -116,7 +116,7 @@ impl Costs {
 
     // The active objective at 2^-exponent instead: every cost, true, perturbed, shifted and
     // working, multiplied by the power of two between the two exponents, which is exact for
-    // costs of at most 2^40 at any exponent from 0 to 62, so going back is bit for bit.
+    // costs of at most 2^46 at any exponent from 0 to 62, so going back is bit for bit.
     pub(crate) fn rescale(&mut self, exponent: i32) -> counter::Pass {
         let factor = scale::Scaling::power(self.exponent.saturating_sub(exponent));
         for values in [

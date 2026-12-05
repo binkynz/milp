@@ -6,8 +6,28 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ## [Unreleased]
 
+### Added
+
+- `feat(simplex,exact)`: added exact `i128` LP presolve (`milp_simplex::presolve`) with primal
+  postsolve reconstruction (`PostsolveStack::restore_dyadic`), `Builder<Pending>::lp_objective` for
+  wide single-level LP objectives, `Crash::Auto`, and exact `Value` arithmetic helpers
+  (`Value::{ZERO, from_i128, checked_add, checked_sub, checked_mul_i128}`).
+- `feat(presolve)`: added multi-round adaptive binary probing, single-side `Between` drops,
+  shifted-binary `[l, l + 1]` coefficient tightening, mixed-row GCD scaling, relaxed degree-2
+  equality substitution, 256-bit `Canonical` parallel-row merging with dominance fallback, and
+  unboxed presolve staging with full `Replay` proof verification.
+- `fix(search)`: stopped first-level portfolio execution as soon as a level closes as tied
+  (`Closure::Tied`), preserving strict prefix determinism under larger work budgets.
+
 ### Changed
 
+- `perf(simplex,lp)`: raised `Coefficient::LIMIT` (and `PublishedMps::COEFFICIENT`) from `2^40` to
+  `2^46`; wired exact LP presolve and `BigRational` verification into `direct_lp`; and added
+  `Nonbasic::empty`, lazy `Vertex` allocation, pooled `Proof` scratch, and small-vec `Upper::replace`
+  fast paths.
+- `perf(cut)`: improved `Flow` cover lifting, extended Gomory `k in [1, 2, 3]` with `RelaxedTrace`
+  VIPR support and premise deduplication, and added `Score::Integral` scaling and `O(K)`
+  orthogonality selection presets (`Settings::balanced`).
 - `perf(simplex)`: added reverse-rank packed rows in `Upper` (`ftran`/`btran`), `O(1)` twin-indexed
   LU table removals, lazy `u128` row-eta masks, sparse general ratio scans and sampled Pass-2
   slope-absorbing window collection, branch-free dense chunk and fused lower/general ratio

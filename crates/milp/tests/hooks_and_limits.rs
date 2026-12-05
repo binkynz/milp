@@ -216,23 +216,26 @@ fn doubling_work_ticks_preserves_strict_prefix_determinism_on_multi_level_mip() 
     }
 
     let mut b = model::Builder::new();
-    let n = 18_usize;
+    let n = 24_usize;
     let vars: Vec<model::Var> = (0..n).map(|_| b.add_binary().unwrap()).collect();
     let w1 = [
-        7_i64, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41,
+        7_i64, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41, 43, 45, 47, 49,
+        51, 53,
     ];
     let w2 = [
-        13_i64, 5, 19, 7, 23, 11, 17, 29, 3, 31, 9, 15, 21, 25, 12, 28, 8, 22,
+        13_i64, 5, 19, 7, 23, 11, 17, 29, 3, 31, 9, 15, 21, 25, 12, 28, 8, 22, 14, 27, 6, 33, 10,
+        24,
     ];
     let c0 = [
-        11_i64, 14, 17, 19, 23, 25, 29, 31, 35, 37, 41, 43, 47, 49, 53, 55, 59, 61,
+        11_i64, 14, 17, 19, 23, 25, 29, 31, 35, 37, 41, 43, 47, 49, 53, 55, 59, 61, 65, 67, 71, 73,
+        77, 79,
     ];
     let c1 = [
-        5_i64, 8, 3, 11, 6, 9, 4, 12, 7, 10, 2, 13, 6, 15, 9, 4, 11, 7,
+        5_i64, 8, 3, 11, 6, 9, 4, 12, 7, 10, 2, 13, 6, 15, 9, 4, 11, 7, 14, 3, 8, 12, 5, 10,
     ];
-    b.add_le(vars.iter().copied().zip(w1), 137).unwrap();
-    b.add_le(vars.iter().copied().zip(w2), 121).unwrap();
-    b.add_ge(vars.iter().copied().map(|v| (v, 1_i64)), 4)
+    b.add_le(vars.iter().copied().zip(w1), 173).unwrap();
+    b.add_le(vars.iter().copied().zip(w2), 157).unwrap();
+    b.add_ge(vars.iter().copied().map(|v| (v, 1_i64)), 5)
         .unwrap();
     b.add_level(
         model::Sense::Maximize,

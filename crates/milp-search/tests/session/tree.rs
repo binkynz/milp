@@ -145,84 +145,11 @@ fn root_rens_preserves_prefix_determinism_without_initial_incumbent() {
     prefix::passes_on(&groups, with_tree, base, &[]);
 }
 
-// `Settings::certified(...)` forces `search.frontier.rins = Tree::Off`, `restarts = Restarts::Off`,
-// and `children = Children::Skipped` so certified runs maintain a single VIPR root.
+// `Settings::certified(...)` forces `search.frontier.rins = Tree::Off` so certified runs never
+// invoke root RENS or in-tree RINS.
 #[test]
 fn certified_settings_disable_tree_rens_and_rins() {
     let certified = forced().certified(memory::Bytes::new(1 << 20));
     assert_eq!(certified.search.frontier.rins, tree::Tree::Off);
-    assert_eq!(
-        certified.search.frontier.restarts,
-        search_settings::Restarts::Off
-    );
-    assert_eq!(
-        certified.search.propagation.conflict.children,
-        milp_search::conflict::Children::Skipped
-    );
     assert!(certified.certificate.on());
-}
-
-// Bounded root restarts preserve strict prefix determinism under work-budget doubling and prove
-// the exact same lexicographic optima as `Restarts::Off`.
-#[test]
-fn bounded_restarts_preserve_prefix_determinism_and_exact_optimum() {
-    let calibrated = arms::calibrated();
-    let base = settings::Settings {
-        heuristics: settings::Heuristics {
-            blocks: blocks::Settings {
-                switch: blocks::Switch::Off,
-                ..calibrated.heuristics.blocks
-            },
-            first_point: first_point::Settings::default(),
-            ..calibrated.heuristics
-        },
-        search: milp_search::tree::settings::Settings {
-            diving: milp_search::tree::settings::Diving {
-                budget: work::Units::new(0),
-                ..calibrated.search.diving
-            },
-            frontier: milp_search::tree::settings::Frontier {
-                restarts: search_settings::Restarts::Off,
-                ..calibrated.search.frontier
-            },
-            ..calibrated.search
-        },
-        ..calibrated
-    };
-    let with_restarts = settings::Settings {
-        search: milp_search::tree::settings::Settings {
-            frontier: milp_search::tree::settings::Frontier {
-                restarts: search_settings::Restarts::Bounded {
-                    max_restarts: 2,
-                    cooldown_nodes: 1,
-                    min_activity: 0,
-                },
-                ..base.search.frontier
-            },
-            ..base.search
-        },
-        ..base
-    };
-    let groups: Vec<Vec<fixture::Program>> = prefix::small()
-        .into_iter()
-        .chain(fixture::Program::drawn(50, 100, &[1], 0))
-        .collect();
-    prefix::passes_on(&groups, with_restarts, base, &[]);
-
-    let lines = check::parallel(&prefix::small(), |programs| {
-        let name = &programs.first().unwrap().name;
-        let (with, _) = fixture::solve(programs, &with_restarts, fixture::PROVING);
-        let (without, _) = fixture::solve(programs, &base, fixture::PROVING);
-        match (proven(&with), proven(&without)) {
-            (Some(left), Some(right)) => {
-                assert_eq!(left, right, "{name}");
-                format!("{name}: both proven\n")
-            }
-            _ => format!("{name}: not both proven\n"),
-        }
-    });
-    assert!(
-        lines.lines().any(|line| line.ends_with(": both proven")),
-        "{lines}"
-    );
 }

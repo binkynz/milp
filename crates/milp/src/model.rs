@@ -149,7 +149,7 @@ pub enum BuildError {
     /// Linear coefficient, offset, or activity overflowed exact arithmetic.
     #[error("coefficient, offset, or activity overflowed exact arithmetic")]
     Overflow,
-    /// Linear coefficient exceeded `±2^40`.
+    /// Linear coefficient exceeded `±2^46`.
     #[error("coefficient {coefficient} exceeds the exact engine limit")]
     CoefficientLimitExceeded {
         /// Out-of-range coefficient value.

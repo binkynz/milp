@@ -11,7 +11,10 @@ use milp_core::control::{net, work};
 use milp_core::lp::accounting;
 use milp_core::model::{ids, problem};
 use milp_search::settings as engine_settings_mod;
-use milp_simplex::{bound as simplex_bound, engine, outcome, presolve, solve as simplex_solve};
+use milp_simplex::{
+    bound as simplex_bound, coefficient as simplex_coeff, engine, outcome, presolve,
+    solve as simplex_solve,
+};
 
 use crate::engine::settings as map_settings;
 use crate::{exact, lp, model, options, solve};
@@ -94,8 +97,8 @@ pub(crate) fn try_solve_pure_lp(
     )
     .unwrap_or(u32::MAX);
 
-    if built_lp.rows() >= 16
-        && let Some(presolved_result) = try_solve_presolved(
+    let (presolved_work, mut pivots_left) = if built_lp.rows() >= 16 {
+        match try_solve_presolved(
             PresolvedSolveCtx {
                 problem,
                 ids: &ids,
@@ -110,26 +113,35 @@ pub(crate) fn try_solve_pure_lp(
                 safety_net,
             },
             &mut observer,
-        )
-    {
-        return presolved_result;
-    }
+        ) {
+            PresolvedOutcome::Completed(outcome) => return DirectLpResult::Completed(outcome),
+            PresolvedOutcome::Fallback {
+                spent_work,
+                pivots_left,
+            } => (spent_work, pivots_left),
+        }
+    } else {
+        (0, max_total_pivots)
+    };
 
     let mut simplex_engine =
         engine::Engine::new(Arc::new(built_lp), lp::equilibrated_simplex_settings());
     if let Some(obj_id) = ids.objective(listed.objective())
         && simplex_engine.activate(obj_id).is_err()
     {
-        return DirectLpResult::Fallback { spent_work: 0 };
+        return DirectLpResult::Fallback {
+            spent_work: presolved_work,
+        };
     }
 
     let Some(active_cols) = build_active_cols(problem, &ids, &simplex_engine) else {
-        return DirectLpResult::Fallback { spent_work: 0 };
+        return DirectLpResult::Fallback {
+            spent_work: presolved_work,
+        };
     };
 
     let initial_counters = simplex_engine.counters();
-    let mut work_units = 0_u64;
-    let mut pivots_left = max_total_pivots;
+    let mut work_units = presolved_work;
 
     loop {
         if safety_net.fired() {
@@ -152,7 +164,7 @@ pub(crate) fn try_solve_pure_lp(
                 work_units,
             )));
         }
-        if work_units >= tick_limit {
+        if work_units >= tick_limit || pivots_left == 0 {
             emit_terminal_events(
                 &mut observer,
                 level0,
@@ -218,7 +230,7 @@ pub(crate) fn try_solve_pure_lp(
             outcome::Outcome::Cutoff(_) | outcome::Outcome::Unsolved(_) => StepResult::Fallback,
         };
         let after = simplex_engine.counters();
-        work_units = lp_work_units(initial_counters, after, weights);
+        work_units = presolved_work.saturating_add(lp_work_units(initial_counters, after, weights));
         let actual_pivots =
             u32::try_from(after.pivots.saturating_sub(before.pivots)).unwrap_or(u32::MAX);
         let deduct = if matches!(step_result, StepResult::Budget) && actual_pivots == 0 {
@@ -430,10 +442,26 @@ struct PresolvedSolveCtx<'a> {
     safety_net: net::SafetyNet,
 }
 
+enum PresolvedOutcome {
+    Completed(Box<solve::Outcome>),
+    Fallback { spent_work: u64, pivots_left: u32 },
+}
+
+fn approx_offset(offset_min: i128, presolve_offset: i128) -> f64 {
+    offset_min.checked_add(presolve_offset).map_or_else(
+        || (offset_min as f64) + (presolve_offset as f64),
+        |sum| sum as f64,
+    )
+}
+
 fn try_solve_presolved(
     ctx: PresolvedSolveCtx<'_>,
     observer: &mut Option<&mut dyn solve::Observer>,
-) -> Option<DirectLpResult> {
+) -> PresolvedOutcome {
+    let fallback_unused = PresolvedOutcome::Fallback {
+        spent_work: 0,
+        pivots_left: ctx.max_total_pivots,
+    };
     let presolved = match presolve::presolve(ctx.built_lp) {
         presolve::Outcome::Infeasible => {
             emit_terminal_events(
@@ -444,27 +472,25 @@ fn try_solve_presolved(
                 None,
                 0,
             );
-            return Some(DirectLpResult::Completed(Box::new(
-                assemble_simple_outcome(
-                    solve::Status::Infeasible,
-                    solve::StopReason::Completed,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    0,
-                ),
+            return PresolvedOutcome::Completed(Box::new(assemble_simple_outcome(
+                solve::Status::Infeasible,
+                solve::StopReason::Completed,
+                None,
+                None,
+                None,
+                None,
+                None,
+                0,
             )));
         }
         presolve::Outcome::Presolved(p) => p,
-        _ => return None,
+        _ => return fallback_unused,
     };
 
     if presolved.model().columns() >= ctx.built_lp.columns()
         && presolved.model().rows() >= ctx.built_lp.rows()
     {
-        return None;
+        return fallback_unused;
     }
 
     let orig_cols: Vec<lp::ActiveCol> = ctx
@@ -483,12 +509,14 @@ fn try_solve_presolved(
         })
         .collect();
     if orig_cols.len() != ctx.problem.columns().len() {
-        return None;
+        return fallback_unused;
     }
-    let orig_rows = build_row_views(ctx.problem, ctx.ids)?;
+    let Some(orig_rows) = build_row_views(ctx.problem, ctx.ids) else {
+        return fallback_unused;
+    };
 
     if presolved.model().columns() == 0 && presolved.model().rows() == 0 {
-        let opt = lp::postsolve_and_verify_presolved(
+        let Some(opt) = lp::postsolve_and_verify_presolved(
             presolved.stack(),
             &[],
             &exact::Rational::zero(),
@@ -499,9 +527,11 @@ fn try_solve_presolved(
                 offset_min: ctx.offset_min,
                 sense: ctx.sense,
             },
-        )?;
+        ) else {
+            return fallback_unused;
+        };
         let approx_root = {
-            let raw = (ctx.offset_min + presolved.stack().objective_offset()) as f64;
+            let raw = approx_offset(ctx.offset_min, presolved.stack().objective_offset());
             match ctx.sense {
                 model::Sense::Minimize => raw,
                 model::Sense::Maximize => -raw,
@@ -515,17 +545,15 @@ fn try_solve_presolved(
             Some(&opt.bound),
             0,
         );
-        return Some(DirectLpResult::Completed(Box::new(
-            assemble_simple_outcome(
-                solve::Status::Optimal,
-                solve::StopReason::Completed,
-                Some(opt.objective),
-                Some(opt.bound),
-                Some(approx_root),
-                Some(solve::Solution::new(opt.primals)),
-                None,
-                0,
-            ),
+        return PresolvedOutcome::Completed(Box::new(assemble_simple_outcome(
+            solve::Status::Optimal,
+            solve::StopReason::Completed,
+            Some(opt.objective),
+            Some(opt.bound),
+            Some(approx_root),
+            Some(solve::Solution::new(opt.primals)),
+            None,
+            0,
         )));
     }
 
@@ -534,8 +562,8 @@ fn try_solve_presolved(
         .iter()
         .map(|c| lp::ActiveCol {
             id: c.id,
-            lower: c.lower,
-            upper: c.upper,
+            lower: c.bounds.lower(),
+            upper: c.bounds.upper(),
             free_lower: c.steering.lower,
             free_upper: c.steering.upper,
         })
@@ -545,11 +573,15 @@ fn try_solve_presolved(
         .iter()
         .map(|r| lp::RowView {
             id: r.id,
-            terms: lp::RowTerms::Indexed(&r.terms),
+            terms: lp::RowTerms::Simplex(&r.terms),
             range: r.range,
         })
         .collect();
-    let red_costs: Vec<i64> = presolved.reduced_columns().iter().map(|c| c.cost).collect();
+    let red_costs: Vec<i64> = presolved
+        .reduced_columns()
+        .iter()
+        .map(|c| c.cost.map_or(0, simplex_coeff::Coefficient::get))
+        .collect();
     let mut red_engine = engine::Engine::new(
         Arc::new(presolved.model().clone()),
         lp::equilibrated_simplex_settings(),
@@ -568,20 +600,18 @@ fn try_solve_presolved(
                 None,
                 work_units,
             );
-            return Some(DirectLpResult::Completed(Box::new(
-                assemble_simple_outcome(
-                    solve::Status::Unknown,
-                    solve::StopReason::TimeLimit,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    work_units,
-                ),
+            return PresolvedOutcome::Completed(Box::new(assemble_simple_outcome(
+                solve::Status::Unknown,
+                solve::StopReason::TimeLimit,
+                None,
+                None,
+                None,
+                None,
+                None,
+                work_units,
             )));
         }
-        if work_units >= ctx.tick_limit {
+        if work_units >= ctx.tick_limit || pivots_left == 0 {
             emit_terminal_events(
                 observer,
                 ctx.level0,
@@ -590,17 +620,15 @@ fn try_solve_presolved(
                 None,
                 work_units,
             );
-            return Some(DirectLpResult::Completed(Box::new(
-                assemble_simple_outcome(
-                    solve::Status::Unknown,
-                    solve::StopReason::WorkLimit,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    work_units,
-                ),
+            return PresolvedOutcome::Completed(Box::new(assemble_simple_outcome(
+                solve::Status::Unknown,
+                solve::StopReason::WorkLimit,
+                None,
+                None,
+                None,
+                None,
+                None,
+                work_units,
             )));
         }
 
@@ -613,7 +641,14 @@ fn try_solve_presolved(
             cutoff: None,
             bound: simplex_solve::Bound::Asked,
         }) else {
-            return None;
+            let after = red_engine.counters();
+            let spent_work = lp_work_units(initial_counters, after, ctx.weights);
+            let actual_pivots =
+                u32::try_from(after.pivots.saturating_sub(before.pivots)).unwrap_or(u32::MAX);
+            return PresolvedOutcome::Fallback {
+                spent_work,
+                pivots_left: pivots_left.saturating_sub(actual_pivots),
+            };
         };
         enum RedStep {
             Infeasible,
@@ -626,7 +661,7 @@ fn try_solve_presolved(
             outcome::Outcome::Optimal(view) => {
                 let approx_root = {
                     let raw = (view.objective() * (presolved.stack().objective_gcd() as f64))
-                        + (ctx.offset_min + presolved.stack().objective_offset()) as f64;
+                        + approx_offset(ctx.offset_min, presolved.stack().objective_offset());
                     match ctx.sense {
                         model::Sense::Minimize => raw,
                         model::Sense::Maximize => -raw,
@@ -667,22 +702,20 @@ fn try_solve_presolved(
                     None,
                     work_units,
                 );
-                return Some(DirectLpResult::Completed(Box::new(
-                    assemble_simple_outcome(
-                        solve::Status::Infeasible,
-                        solve::StopReason::Completed,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        work_units,
-                    ),
+                return PresolvedOutcome::Completed(Box::new(assemble_simple_outcome(
+                    solve::Status::Infeasible,
+                    solve::StopReason::Completed,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    work_units,
                 )));
             }
             RedStep::Optimal(approx_root, evaluated) => match *evaluated {
                 lp::EvaluatedView::Optimal(red_opt) => {
-                    let opt = lp::postsolve_and_verify_presolved(
+                    let Some(opt) = lp::postsolve_and_verify_presolved(
                         presolved.stack(),
                         &red_opt.primals,
                         &red_opt.objective,
@@ -693,7 +726,12 @@ fn try_solve_presolved(
                             offset_min: ctx.offset_min,
                             sense: ctx.sense,
                         },
-                    )?;
+                    ) else {
+                        return PresolvedOutcome::Fallback {
+                            spent_work: work_units,
+                            pivots_left,
+                        };
+                    };
                     emit_terminal_events(
                         observer,
                         ctx.level0,
@@ -702,17 +740,15 @@ fn try_solve_presolved(
                         Some(&opt.bound),
                         work_units,
                     );
-                    return Some(DirectLpResult::Completed(Box::new(
-                        assemble_simple_outcome(
-                            solve::Status::Optimal,
-                            solve::StopReason::Completed,
-                            Some(opt.objective),
-                            Some(opt.bound),
-                            Some(approx_root),
-                            Some(solve::Solution::new(opt.primals)),
-                            None,
-                            work_units,
-                        ),
+                    return PresolvedOutcome::Completed(Box::new(assemble_simple_outcome(
+                        solve::Status::Optimal,
+                        solve::StopReason::Completed,
+                        Some(opt.objective),
+                        Some(opt.bound),
+                        Some(approx_root),
+                        Some(solve::Solution::new(opt.primals)),
+                        None,
+                        work_units,
                     )));
                 }
                 lp::EvaluatedView::Infeasible(_) => {
@@ -724,20 +760,23 @@ fn try_solve_presolved(
                         None,
                         work_units,
                     );
-                    return Some(DirectLpResult::Completed(Box::new(
-                        assemble_simple_outcome(
-                            solve::Status::Infeasible,
-                            solve::StopReason::Completed,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            work_units,
-                        ),
+                    return PresolvedOutcome::Completed(Box::new(assemble_simple_outcome(
+                        solve::Status::Infeasible,
+                        solve::StopReason::Completed,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        work_units,
                     )));
                 }
-                lp::EvaluatedView::Unbounded { .. } | lp::EvaluatedView::Unsolved => return None,
+                lp::EvaluatedView::Unbounded { .. } | lp::EvaluatedView::Unsolved => {
+                    return PresolvedOutcome::Fallback {
+                        spent_work: work_units,
+                        pivots_left,
+                    };
+                }
             },
             RedStep::Budget => {
                 if pivots_left == 0 {
@@ -749,21 +788,24 @@ fn try_solve_presolved(
                         None,
                         work_units,
                     );
-                    return Some(DirectLpResult::Completed(Box::new(
-                        assemble_simple_outcome(
-                            solve::Status::Unknown,
-                            solve::StopReason::WorkLimit,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            work_units,
-                        ),
+                    return PresolvedOutcome::Completed(Box::new(assemble_simple_outcome(
+                        solve::Status::Unknown,
+                        solve::StopReason::WorkLimit,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        work_units,
                     )));
                 }
             }
-            RedStep::Fallback => return None,
+            RedStep::Fallback => {
+                return PresolvedOutcome::Fallback {
+                    spent_work: work_units,
+                    pivots_left,
+                };
+            }
         }
     }
 }

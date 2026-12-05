@@ -34,14 +34,12 @@ pub enum Outcome {
 pub struct ReducedColumn {
     /// Column handle in the reduced model.
     pub id: column::Id,
-    /// Active lower bound (or steering stand-in when `steering.lower` is true).
-    pub lower: i64,
-    /// Active upper bound (or steering stand-in when `steering.upper` is true).
-    pub upper: i64,
+    /// Active bounds `[lower, upper]` (or steering stand-ins on free sides).
+    pub bounds: column::Bounds,
     /// Steering flags for free sides.
     pub steering: column::Steering,
-    /// Reduced objective coefficient.
-    pub cost: i64,
+    /// Reduced objective coefficient, or `None` when zero.
+    pub cost: Option<coefficient::Coefficient>,
 }
 
 /// Reduced constraint row metadata emitted alongside [`Presolved::model`].
@@ -50,8 +48,8 @@ pub struct ReducedColumn {
 pub struct ReducedRow {
     /// Row handle in the reduced model.
     pub id: row::Id,
-    /// Sorted `(reduced_col_slot, coeff)` terms.
-    pub terms: Vec<(u32, i64)>,
+    /// Sorted `(reduced_column, coeff)` terms.
+    pub terms: Vec<(column::Id, coefficient::Coefficient)>,
     /// Constraint range in the reduced model.
     pub range: row::Range,
 }
@@ -144,7 +142,7 @@ impl Stats {
 pub struct PostsolveStack {
     orig_columns: u32,
     orig_rows: u32,
-    col_map: Vec<Option<u32>>,
+    col_map: Vec<Option<column::Id>>,
     objective_gcd: i128,
     objective_offset: i128,
     steps: Vec<Reduction>,
@@ -161,8 +159,8 @@ impl PostsolveStack {
         self.orig_rows
     }
 
-    /// Maps each original column slot to its reduced column slot, or `None` if eliminated.
-    pub fn col_map(&self) -> &[Option<u32>] {
+    /// Maps each original column slot to its reduced column handle, or `None` if eliminated.
+    pub fn col_map(&self) -> &[Option<column::Id>] {
         &self.col_map
     }
 
@@ -199,8 +197,9 @@ impl PostsolveStack {
 
         let mut primals = vec![exact::Value::ZERO; self.orig_columns as usize];
         for (orig_slot, mapped) in self.col_map.iter().enumerate() {
-            if let Some(red_slot) = mapped
-                && let Some(val) = reduced_primals.get(*red_slot as usize)
+            if let Some(red_col) = mapped
+                && let Ok(red_slot) = usize::try_from(red_col.get())
+                && let Some(val) = reduced_primals.get(red_slot)
                 && let Some(dst) = primals.get_mut(orig_slot)
             {
                 *dst = *val;
@@ -211,8 +210,10 @@ impl PostsolveStack {
             match step {
                 Reduction::FixedVar { col, value }
                 | Reduction::ParallelFixed { col, value, .. } => {
+                    let col_slot =
+                        usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
                     let dst = primals
-                        .get_mut(*col as usize)
+                        .get_mut(col_slot)
                         .ok_or(PostsolveError::InvalidIndex)?;
                     *dst = exact::Value::from_i128(i128::from(*value));
                 }
@@ -224,36 +225,43 @@ impl PostsolveStack {
                 } => {
                     let mut acc = exact::Value::from_i128(i128::from(*rhs));
                     for &(other, a) in terms {
+                        let other_slot = usize::try_from(other.get())
+                            .map_err(|_| PostsolveError::InvalidIndex)?;
                         let x_other = *primals
-                            .get(other as usize)
+                            .get(other_slot)
                             .ok_or(PostsolveError::InvalidIndex)?;
                         let term = x_other
-                            .checked_mul_i128(i128::from(a))
+                            .checked_mul_i128(i128::from(a.get()))
                             .ok_or(PostsolveError::ArithmeticOverflow)?;
                         acc = acc
                             .checked_sub(term)
                             .ok_or(PostsolveError::ArithmeticOverflow)?;
                     }
                     let recovered = acc
-                        .checked_mul_i128(i128::from(*coeff))
+                        .checked_mul_i128(i128::from(coeff.as_i64()))
                         .ok_or(PostsolveError::ArithmeticOverflow)?;
+                    let col_slot =
+                        usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
                     let dst = primals
-                        .get_mut(*col as usize)
+                        .get_mut(col_slot)
                         .ok_or(PostsolveError::InvalidIndex)?;
                     *dst = recovered;
                 }
                 Reduction::ParallelMerged {
                     col,
                     partner,
-                    partner_upper,
-                    col_lower,
-                    ..
+                    partner_bounds,
+                    col_bounds,
                 } => {
+                    let partner_slot =
+                        usize::try_from(partner.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+                    let col_slot =
+                        usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
                     let sum_val = *primals
-                        .get(*partner as usize)
+                        .get(partner_slot)
                         .ok_or(PostsolveError::InvalidIndex)?;
-                    let col_lo = exact::Value::from_i128(i128::from(*col_lower));
-                    let part_hi = exact::Value::from_i128(i128::from(*partner_upper));
+                    let col_lo = exact::Value::from_i128(i128::from(col_bounds.lower()));
+                    let part_hi = exact::Value::from_i128(i128::from(partner_bounds.upper()));
                     let cand = sum_val
                         .checked_sub(col_lo)
                         .ok_or(PostsolveError::ArithmeticOverflow)?;
@@ -266,10 +274,10 @@ impl PostsolveStack {
                         .checked_sub(x_partner)
                         .ok_or(PostsolveError::ArithmeticOverflow)?;
                     *primals
-                        .get_mut(*partner as usize)
+                        .get_mut(partner_slot)
                         .ok_or(PostsolveError::InvalidIndex)? = x_partner;
                     *primals
-                        .get_mut(*col as usize)
+                        .get_mut(col_slot)
                         .ok_or(PostsolveError::InvalidIndex)? = x_col;
                 }
             }
@@ -299,51 +307,66 @@ pub enum PostsolveError {
     ArithmeticOverflow,
 }
 
+/// Unit sign (`+1` or `-1`) of a substituted equality pivot coefficient.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnitSign {
+    /// Coefficient `+1`.
+    Plus,
+    /// Coefficient `-1`.
+    Minus,
+}
+
+impl UnitSign {
+    /// Returns `+1` for [`UnitSign::Plus`] and `-1` for [`UnitSign::Minus`].
+    pub fn as_i64(self) -> i64 {
+        match self {
+            UnitSign::Plus => 1,
+            UnitSign::Minus => -1,
+        }
+    }
+}
+
 /// Individual exact variable elimination recorded for postsolve reconstruction.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reduction {
     /// Variable fixed at an exact integer value (`l == u`, forcing row, or optimal empty column).
     FixedVar {
-        /// Original column index.
-        col: u32,
+        /// Original column handle.
+        col: column::Id,
         /// Fixed integer value.
         value: i64,
     },
     /// Unit doubly-free column singleton substituted out of an exact equality row.
     SubstitutedCol {
-        /// Original eliminated column index.
-        col: u32,
-        /// Coefficient on `col` (`+1` or `-1`).
-        coeff: i64,
+        /// Original eliminated column handle.
+        col: column::Id,
+        /// Sign of the coefficient on `col` (`+1` or `-1`).
+        coeff: UnitSign,
         /// Right-hand side of the equality row when eliminated.
         rhs: i64,
         /// Remaining `(col, coeff)` terms of the equality row when eliminated.
-        terms: Vec<(u32, i64)>,
+        terms: Vec<(column::Id, coefficient::Coefficient)>,
     },
     /// Column fixed at a finite bound because a parallel partner dominates it.
     ParallelFixed {
-        /// Original eliminated column index.
-        col: u32,
-        /// Original dominating partner column index.
-        partner: u32,
+        /// Original eliminated column handle.
+        col: column::Id,
+        /// Original dominating partner column handle.
+        partner: column::Id,
         /// Fixed integer value of `col`.
         value: i64,
     },
     /// Two equal-cost finite parallel columns merged into `partner`.
     ParallelMerged {
-        /// Original merged-away column index.
-        col: u32,
-        /// Original surviving partner column index.
-        partner: u32,
-        /// Partner's lower bound before merge.
-        partner_lower: i64,
-        /// Partner's upper bound before merge.
-        partner_upper: i64,
-        /// Merged column's lower bound before merge.
-        col_lower: i64,
-        /// Merged column's upper bound before merge.
-        col_upper: i64,
+        /// Original merged-away column handle.
+        col: column::Id,
+        /// Original surviving partner column handle.
+        partner: column::Id,
+        /// Partner's bounds before merge.
+        partner_bounds: column::Bounds,
+        /// Merged column's bounds before merge.
+        col_bounds: column::Bounds,
     },
 }
 
@@ -378,7 +401,7 @@ fn unchanged(model: &model::Model) -> Presolved {
         stack: PostsolveStack {
             orig_columns: cols,
             orig_rows: model.rows(),
-            col_map: (0..cols).map(Some).collect(),
+            col_map: (0..cols).map(|slot| Some(column::Id::new(slot))).collect(),
             objective_gcd: 1,
             objective_offset: 0,
             steps: Vec::new(),
@@ -701,15 +724,15 @@ impl Working {
         match partner {
             Some(p) => {
                 self.steps.push(Reduction::ParallelFixed {
-                    col: c_slot,
-                    partner: p,
+                    col: column::Id::new(c_slot),
+                    partner: column::Id::new(p),
                     value: val,
                 });
                 self.stats.parallel_cols = self.stats.parallel_cols.saturating_add(1);
             }
             None => {
                 self.steps.push(Reduction::FixedVar {
-                    col: c_slot,
+                    col: column::Id::new(c_slot),
                     value: val,
                 });
                 self.stats.fixed_vars = self.stats.fixed_vars.saturating_add(1);
@@ -987,9 +1010,11 @@ impl Working {
             let Some(&(_, a_col)) = row.entries.iter().find(|&&(c, _)| c == c_u32) else {
                 continue;
             };
-            if a_col != 1 && a_col != -1 {
-                continue;
-            }
+            let coeff_sign = match a_col {
+                1 => UnitSign::Plus,
+                -1 => UnitSign::Minus,
+                _ => continue,
+            };
 
             let rhs = row.lower;
             let Some(scale) = col.cost.checked_mul(i128::from(a_col)) else {
@@ -1016,6 +1041,10 @@ impl Working {
                 if !k_col.alive {
                     continue;
                 }
+                let Ok(coeff_k) = coefficient::Coefficient::try_from(a_k) else {
+                    ok = false;
+                    break;
+                };
                 let Some(new_c) = scale
                     .checked_mul(i128::from(a_k))
                     .and_then(|sub| k_col.cost.checked_sub(sub))
@@ -1028,7 +1057,7 @@ impl Working {
                     break;
                 }
                 cost_updates.push((k as usize, new_c));
-                terms.push((k, a_k));
+                terms.push((column::Id::new(k), coeff_k));
             }
             if !ok {
                 continue;
@@ -1048,8 +1077,8 @@ impl Working {
             }
             self.obj_offset = new_offset;
             self.steps.push(Reduction::SubstitutedCol {
-                col: c_u32,
-                coeff: a_col,
+                col: column::Id::new(c_u32),
+                coeff: coeff_sign,
                 rhs,
                 terms,
             });
@@ -1211,6 +1240,10 @@ impl Working {
             && column::Bounds::admits(new_lo)
             && column::Bounds::admits(new_hi)
             && let (Ok(lo), Ok(hi)) = (i64::try_from(new_lo), i64::try_from(new_hi))
+            && let (Ok(partner_bounds), Ok(col_bounds)) = (
+                column::Bounds::new(p_state.lower, p_state.upper),
+                column::Bounds::new(c_state.lower, c_state.upper),
+            )
         {
             if let Some(row_list) = self.col_rows.get(col as usize).cloned() {
                 for r_u32 in row_list {
@@ -1230,12 +1263,10 @@ impl Working {
                 c_mut.cost = 0;
             }
             self.steps.push(Reduction::ParallelMerged {
-                col,
-                partner,
-                partner_lower: p_state.lower,
-                partner_upper: p_state.upper,
-                col_lower: c_state.lower,
-                col_upper: c_state.upper,
+                col: column::Id::new(col),
+                partner: column::Id::new(partner),
+                partner_bounds,
+                col_bounds,
             });
             self.stats.parallel_cols = self.stats.parallel_cols.saturating_add(1);
         }
@@ -1260,15 +1291,17 @@ impl Working {
                 built.column(bounds).ok()?
             };
             let cost = i64::try_from(col.cost).ok()?;
-            let red_slot = id.get();
-            *col_map.get_mut(c_idx)? = Some(red_slot);
+            let checked_cost = match cost {
+                0 => None,
+                nz => Some(coefficient::Coefficient::try_from(nz).ok()?),
+            };
+            *col_map.get_mut(c_idx)? = Some(id);
             *col_ids.get_mut(c_idx)? = Some(id);
             reduced_columns.push(ReducedColumn {
                 id,
-                lower: col.lower,
-                upper: col.upper,
+                bounds,
                 steering: col.steering,
-                cost,
+                cost: checked_cost,
             });
         }
 
@@ -1281,8 +1314,9 @@ impl Working {
             let mut red_terms = Vec::with_capacity(row_state.entries.len());
             for &(c_u32, coeff) in &row_state.entries {
                 if let Some(id) = col_ids.get(c_u32 as usize).copied().flatten() {
+                    let checked_coeff = coefficient::Coefficient::try_from(coeff).ok()?;
                     pairs.push((id, coeff));
-                    red_terms.push((id.get(), coeff));
+                    red_terms.push((id, checked_coeff));
                 }
             }
             let terms = term::Terms::from_values(pairs).ok()?;
@@ -1313,13 +1347,12 @@ impl Working {
             obj_pairs.push((id, cost));
         }
         let obj_terms = term::Terms::from_values(obj_pairs).ok()?;
-        let built = if orig_model.is_single_level() {
-            built.lp_objective(obj_terms).ok()?.0
-        } else {
-            match built.objective(obj_terms.clone()) {
+        let built = match orig_model.objective_mode() {
+            model::ObjectiveMode::SingleLevel => built.lp_objective(obj_terms).ok()?.0,
+            model::ObjectiveMode::MultiLevel => match built.objective(obj_terms.clone()) {
                 Ok((ready, _)) => ready,
                 Err(rejected) => rejected.into_builder().lp_objective(obj_terms).ok()?.0,
-            }
+            },
         };
 
         Some(Presolved {
@@ -1372,18 +1405,16 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     a
 }
 
-// Ordered by `Ordering::cmp` only to avoid unused import warnings if needed.
-const _: fn(Ordering) -> Ordering = |o| o;
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
+    use proptest::prelude::*;
 
     use crate::model::builder;
     use crate::model::builder::fixture::{between, bounds, terms};
     use crate::presolve::{self, Outcome};
     use crate::{column, engine, exact, outcome, row, solve};
-    use proptest::prelude::*;
 
     #[test]
     fn row_and_objective_gcd_and_fixed_vars_preserve_exact_optimum() {

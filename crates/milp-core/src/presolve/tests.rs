@@ -2253,15 +2253,15 @@ mod engine_limits {
         let none = holds::Holds::default();
         let s = settings::Settings::strengthened();
 
-        // `pivot + 2_000_000 * x1 = 0` (`x1 in [0, 1]`) leaves `pivot` implied-free on `[-2_000_000, 0]`.
+        // `pivot + 100_000_000 * x1 = 0` (`x1 in [0, 1]`) leaves `pivot` implied-free on `[-100_000_000, 0]`.
         // Row 1 `1_000_000 * pivot + 1_000_001 * x2 <= 0` (`x2 in [-1, 3]`) has GCD 1, is live and
         // non-redundant, and tightens neither `pivot` nor `x2`, while substituting
-        // `pivot = -2_000_000 * x1` would produce row coefficient `-2_000_000_000_000` in
+        // `pivot = -100_000_000 * x1` would produce row coefficient `-100_000_000_000_000` in
         // `(Coefficient::LIMIT, Bounds::LIMIT]`. An independent valid substitution must still apply.
         let mut built = builder::Builder::new();
         let pivot = built
             .column(
-                engine_column::Bounds::new(-5_000_000, 5_000_000).unwrap(),
+                engine_column::Bounds::new(-200_000_000, 200_000_000).unwrap(),
                 column::Integrality::Integer,
             )
             .unwrap();
@@ -2279,7 +2279,7 @@ mod engine_limits {
             .unwrap();
         built
             .row(
-                vec![(pivot, 1), (x1, 2_000_000)],
+                vec![(pivot, 1), (x1, 100_000_000)],
                 engine_row::Range::Equal(0),
                 row::Origin::Model(row::Tag::new(0)),
             )
@@ -2327,9 +2327,9 @@ mod engine_limits {
         let none = holds::Holds::default();
         let s = settings::Settings::strengthened();
 
-        // Reproducing the exact objective-cost overflow band (2^40, 2^53]:
-        //   pivot + 1_300_897 * x1 = 0  =>  pivot = -1_300_897 * x1
-        //   objective has 1_000_000 * pivot  =>  new cost -1_300_897_000_000 > 2^40 = 1_099_511_627_776.
+        // Reproducing the exact objective-cost overflow band (2^46, 2^53]:
+        //   pivot + 100_000_000 * x1 = 0  =>  pivot = -100_000_000 * x1
+        //   objective has 1_000_000 * pivot  =>  new cost -100_000_000_000_000 > 2^46.
         // A separate valid substitution (y_pivot + 2 * y1 = 4) must still succeed and emit an
         // engine-admissible reduced problem.
         let mut built = builder::Builder::new();
@@ -2351,7 +2351,7 @@ mod engine_limits {
             .unwrap();
         built
             .row(
-                vec![(pivot, 1), (x1, 1_300_897)],
+                vec![(pivot, 1), (x1, 100_000_000)],
                 engine_row::Range::Equal(0),
                 row::Origin::Model(row::Tag::new(0)),
             )
@@ -2393,11 +2393,11 @@ mod engine_limits {
     fn substitution_enforces_exact_coefficient_limit_boundary() {
         let none = holds::Holds::default();
         let s = settings::Settings::strengthened();
-        let factor = 1_i64 << 20;
+        let factor = 1_i64 << 23;
         let limit = coefficient::Coefficient::LIMIT;
 
         for sign in [1_i64, -1_i64] {
-            // 1. Exact boundary `sign * 2^40` in both row and objective must be admitted.
+            // 1. Exact boundary `sign * 2^46` in both row and objective must be admitted.
             {
                 let mut built = builder::Builder::new();
                 let pivot = built
@@ -2478,7 +2478,7 @@ mod engine_limits {
                 );
             }
 
-            // 2. Row coefficient `sign * (2^40 + 1)` must be rejected while keeping a valid reduction.
+            // 2. Row coefficient `sign * (2^46 + 1)` must be rejected while keeping a valid reduction.
             {
                 let mut built = builder::Builder::new();
                 let pivot = built
@@ -2533,7 +2533,7 @@ mod engine_limits {
                 let outcome::Outcome::Reduced(reduced) =
                     presolve::Presolve::new(s).run(&problem, &none)
                 else {
-                    panic!("expected valid substitution while rejecting row coeff at ±(2^40 + 1)");
+                    panic!("expected valid substitution while rejecting row coeff at ±(2^46 + 1)");
                 };
                 assert_eq!(reduced.counts().substituted, 1);
                 assert!(reduced.problem().engine().is_ok());
@@ -2544,7 +2544,7 @@ mod engine_limits {
                 }
             }
 
-            // 3. Objective cost `sign * (2^40 + 1)` must be rejected while keeping a valid reduction.
+            // 3. Objective cost `sign * (2^46 + 1)` must be rejected while keeping a valid reduction.
             {
                 let mut built = builder::Builder::new();
                 let pivot = built
@@ -2591,7 +2591,7 @@ mod engine_limits {
                 let outcome::Outcome::Reduced(reduced) =
                     presolve::Presolve::new(s).run(&problem, &none)
                 else {
-                    panic!("expected valid substitution while rejecting obj cost at ±(2^40 + 1)");
+                    panic!("expected valid substitution while rejecting obj cost at ±(2^46 + 1)");
                 };
                 assert_eq!(reduced.counts().substituted, 1);
                 assert!(reduced.problem().engine().is_ok());
@@ -2636,9 +2636,20 @@ mod engine_limits {
                 )
                 .unwrap();
             let obj = built.objective(vec![(pivot, 1_000_000)]).unwrap();
+            let obj1 = built.objective(vec![(x1, 1)]).unwrap();
             built
                 .level(level::Level::new(
                     obj,
+                    0,
+                    Some(1),
+                    level::Rule::Exact,
+                    None,
+                    level::Position::Earlier,
+                ))
+                .unwrap();
+            built
+                .level(level::Level::new(
+                    obj1,
                     0,
                     Some(1),
                     level::Rule::Exact,
@@ -3061,9 +3072,20 @@ mod engine_limits {
         let obj = built
             .objective(vec![(x1, 10_000_000_000), (x2, 10_000_000_000)])
             .unwrap();
+        let obj1 = built.objective(vec![(x2, 1)]).unwrap();
         built
             .level(level::Level::new(
                 obj,
+                0,
+                Some(1),
+                level::Rule::Exact,
+                None,
+                level::Position::Earlier,
+            ))
+            .unwrap();
+        built
+            .level(level::Level::new(
+                obj1,
                 0,
                 Some(1),
                 level::Rule::Exact,
@@ -3086,10 +3108,10 @@ mod engine_limits {
     #[test]
     fn parallel_column_gate_join_enforces_exact_coefficient_limit_boundary() {
         let none = holds::Holds::default();
-        let half = 1_i64 << 39;
+        let half = 1_i64 << 45;
         let limit = coefficient::Coefficient::LIMIT;
 
-        // 1. Summed gate coefficient `-2^40 == -Coefficient::LIMIT` must be admitted.
+        // 1. Summed gate coefficient `-2^46 == -Coefficient::LIMIT` must be admitted.
         {
             let mut built = builder::Builder::new();
             let gate = built
@@ -3162,7 +3184,7 @@ mod engine_limits {
             );
         }
 
-        // 2. Summed gate coefficient `-(2^40 + 1)` must be rejected while keeping a valid merge.
+        // 2. Summed gate coefficient `-(2^46 + 1)` must be rejected while keeping a valid merge.
         {
             let mut built = builder::Builder::new();
             let gate = built
@@ -3224,7 +3246,7 @@ mod engine_limits {
             let outcome::Outcome::Reduced(reduced) = stage::Stage::new(settings::Columns::on())
                 .run(&problem, &none, acceptor::Acceptance::Every)
             else {
-                panic!("expected valid merge on z1/z2 while rejecting gate coeff at -(2^40 + 1)");
+                panic!("expected valid merge on z1/z2 while rejecting gate coeff at -(2^46 + 1)");
             };
             assert_eq!(reduced.counts().merged, 1);
             assert!(reduced.problem().engine().is_ok());
@@ -3861,9 +3883,6 @@ mod mapping {
                             }
                             record::Record::Merged { .. }
                             | record::Record::Joined { .. }
-                            | record::Record::CliqueSubsumedRemoved { .. }
-                            | record::Record::CliqueCoefficientTightened { .. }
-                            | record::Record::ProbedCoefficientTightened { .. }
                             | record::Record::ProbedTightened { .. }
                             | record::Record::ProbedSubstituted { .. }
                             | record::Record::RowScaled { .. }
@@ -5726,21 +5745,7 @@ mod probe_cases {
                 working::Working::new(&problem, guard_map, costs, &mut job::Pace::idle()).unwrap();
             let before = work_state.entries();
             let mut pace = job::Pace::idle();
-            let (cliques, _) = crate::presolve::clique::CliqueTable::extract(
-                work_state.boxes().len(),
-                std::iter::empty(),
-                work_state.column_view(),
-            );
-            let mut implications =
-                crate::presolve::clique::ImplicationGraph::new(work_state.boxes().len());
-            let result = probe_pass::Probe::run(
-                &mut work_state,
-                8,
-                u64::MAX,
-                (&cliques, &mut implications),
-                &mut pace,
-            )
-            .unwrap();
+            let result = probe_pass::Probe::run(&mut work_state, 8, u64::MAX, &mut pace).unwrap();
 
             (work_state.entries().saturating_sub(before), result)
         };
@@ -6224,9 +6229,6 @@ mod round_trip {
                             // checked against the best rank instead.
                             record::Record::Merged { .. }
                             | record::Record::Joined { .. }
-                            | record::Record::CliqueSubsumedRemoved { .. }
-                            | record::Record::CliqueCoefficientTightened { .. }
-                            | record::Record::ProbedCoefficientTightened { .. }
                             | record::Record::ProbedTightened { .. }
                             | record::Record::ProbedSubstituted { .. }
                             | record::Record::RowScaled { .. }
@@ -7903,18 +7905,8 @@ mod strengthen_cases {
         let (gcd_tx, gcd_scanned) = gcd::Gcd::run(&view::Primal::new(&working), &[0]);
         assert!(gcd_tx.is_empty());
         assert_eq!(gcd_scanned, 12);
-        let (cliques, _) = crate::presolve::clique::CliqueTable::extract(
-            working.boxes().len(),
-            std::iter::empty(),
-            working.column_view(),
-        );
-        let implications = crate::presolve::clique::ImplicationGraph::new(working.boxes().len());
-        let (coeff_tx, coeff_scanned) = coefficient::Coefficient::run(
-            &view::Primal::new(&working),
-            &[0],
-            &cliques,
-            &implications,
-        );
+        let (coeff_tx, coeff_scanned) =
+            coefficient::Coefficient::run(&view::Primal::new(&working), &[0]);
         assert!(coeff_tx.is_empty());
         assert_eq!(coeff_scanned, 24);
 
@@ -10363,9 +10355,7 @@ mod upgrade_suite {
     use crate::presolve::protected::guard;
     use crate::presolve::tests::{brute, holds, instance, rank};
     use crate::presolve::working::{canonical, probe as working_probe, row::open, strengthen};
-    use crate::presolve::{
-        self, clique, outcome, postsolve, record, replay, settings, stage, working,
-    };
+    use crate::presolve::{self, outcome, postsolve, record, replay, settings, stage, working};
     use crate::space::{acceptor, point};
 
     struct Lcg(u64);
@@ -10461,276 +10451,6 @@ mod upgrade_suite {
         ));
         // Valid DropSide(Lower) alone holds and chain agrees.
         let _ = r_bet;
-    }
-
-    #[test]
-    fn clique_subsumed_removal_and_replay_guards() {
-        let mut built = builder::Builder::new();
-        let x0 = bin_col(&mut built);
-        let x1 = bin_col(&mut built);
-        let x2 = bin_col(&mut built);
-        let r_witness = built
-            .row(
-                vec![(x0, 1), (x1, 1), (x2, 1)],
-                engine_row::Range::AtMost(1),
-                row::Origin::Model(row::Tag::new(0)),
-            )
-            .unwrap();
-        let r_subsumed = built
-            .row(
-                vec![(x0, 1), (x1, 1)],
-                engine_row::Range::AtMost(1),
-                row::Origin::Model(row::Tag::new(1)),
-            )
-            .unwrap();
-        let r_eq = built
-            .row(
-                vec![(x0, 1), (x1, 1), (x2, 1)],
-                engine_row::Range::Equal(1),
-                row::Origin::Model(row::Tag::new(2)),
-            )
-            .unwrap();
-        let problem = built.build();
-
-        let res = presolve::Presolve::new(settings::Settings::strengthened())
-            .run(&problem, &holds::Holds::default());
-        let outcome::Outcome::Reduced(reduced) = res else {
-            panic!("expected clique subsumed removal: {res:?}");
-        };
-        assert!(
-            reduced.counts().clique_removed >= 1,
-            "{:?}",
-            reduced.counts()
-        );
-
-        // `ExactlyOne` row `r_eq` MUST NEVER be subsumed by `AtMostOne` witness `r_witness`.
-        assert!(!replay::Replay::check(
-            &problem,
-            &[
-                record::Record::CliqueSubsumedRemoved {
-                    row: r_eq,
-                    by: r_witness,
-                },
-                record::Record::CliqueSubsumedRemoved {
-                    row: r_subsumed,
-                    by: r_witness,
-                },
-            ],
-            outcome::Contradiction::Row(r_witness),
-        ));
-        // Valid `CliqueSubsumedRemoved` step succeeds; non-subsuming witness fails.
-        assert!(!replay::Replay::check(
-            &problem,
-            &[record::Record::CliqueSubsumedRemoved {
-                row: r_witness,
-                by: r_subsumed,
-            }],
-            outcome::Contradiction::Row(r_witness),
-        ));
-    }
-
-    #[test]
-    fn clique_and_probed_coefficient_tightening_replay_and_scc_equivalences() {
-        // 1. Multi-clique partition tightening: `10 x0 + 10 x1 + 4 y <= 14` with clique `x0 + x1 <= 1`.
-        // Global bound on x0=0 gives `10*x1 + 4*y <= 14` (tight!), clique gives `10*(1) + 4*y <= 14`:
-        // Actually with clique `x0 + x1 <= 1` and `10 x0 + 10 x1 + 4 x2 <= 14`, wait: for row
-        // `10 x0 + 10 x1 <= 12` with clique `x0 + x1 <= 1`: when `x0 = 0`, `x1 <= 1`, so
-        // clique bound is `10*1 = 10 < 12`, delta = 2 (`8 x0 + 10 x1 <= 10`)!
-        let mut built = builder::Builder::new();
-        let x0 = bin_col(&mut built);
-        let x1 = bin_col(&mut built);
-        let r_knap = built
-            .row(
-                vec![(x0, 10), (x1, 10)],
-                engine_row::Range::AtMost(12),
-                row::Origin::Model(row::Tag::new(0)),
-            )
-            .unwrap();
-        let r_clique = built
-            .row(
-                vec![(x0, 1), (x1, 1)],
-                engine_row::Range::AtMost(1),
-                row::Origin::Model(row::Tag::new(1)),
-            )
-            .unwrap();
-        // Force infeasibility later only on `10 x0 + 10 x1`: wait, add `x0 + x1 >= 2`? No, check Replay step
-        // via direct infeasible system: `x0 + x1 <= 1`, `8 x0 + 10 x1 <= 12`, wait - let's check both
-        // `CliqueCoefficientTightened(witness: Some)` and `CliqueCoefficientTightened(witness: None)`.
-        let r_x0 = built
-            .row(
-                vec![(x0, 1)],
-                engine_row::Range::Equal(1),
-                row::Origin::Model(row::Tag::new(2)),
-            )
-            .unwrap();
-        let r_x1 = built
-            .row(
-                vec![(x1, 1)],
-                engine_row::Range::Equal(1),
-                row::Origin::Model(row::Tag::new(3)),
-            )
-            .unwrap();
-        let problem = built.build();
-        assert!(replay::Replay::check(
-            &problem,
-            &[
-                record::Record::CliqueCoefficientTightened {
-                    row: r_knap,
-                    column: x0,
-                    delta: 2,
-                    witness: Some(r_clique),
-                },
-                record::Record::Tightened {
-                    column: x0,
-                    side: record::Side::Lower,
-                    value: 1,
-                    row: r_x0,
-                },
-                record::Record::Tightened {
-                    column: x1,
-                    side: record::Side::Lower,
-                    value: 1,
-                    row: r_x1,
-                },
-            ],
-            outcome::Contradiction::Row(r_knap),
-        ));
-        assert!(replay::Replay::check(
-            &problem,
-            &[
-                record::Record::CliqueCoefficientTightened {
-                    row: r_knap,
-                    column: x0,
-                    delta: 2,
-                    witness: None,
-                },
-                record::Record::Tightened {
-                    column: x0,
-                    side: record::Side::Lower,
-                    value: 1,
-                    row: r_x0,
-                },
-                record::Record::Tightened {
-                    column: x1,
-                    side: record::Side::Lower,
-                    value: 1,
-                    row: r_x1,
-                },
-            ],
-            outcome::Contradiction::Row(r_knap),
-        ));
-        // Tampered delta (> allowed = 2) MUST be rejected!
-        assert!(!replay::Replay::check(
-            &problem,
-            &[
-                record::Record::CliqueCoefficientTightened {
-                    row: r_knap,
-                    column: x0,
-                    delta: 3,
-                    witness: Some(r_clique),
-                },
-                record::Record::Tightened {
-                    column: x0,
-                    side: record::Side::Lower,
-                    value: 1,
-                    row: r_x0,
-                },
-                record::Record::Tightened {
-                    column: x1,
-                    side: record::Side::Lower,
-                    value: 1,
-                    row: r_x1,
-                },
-            ],
-            outcome::Contradiction::Row(r_knap),
-        ));
-
-        // 2. Complemented & direct binary equivalence via 2-SAT SCC + `ProbedSubstituted`.
-        let mut scc_b = builder::Builder::new();
-        let a = bin_col(&mut scc_b);
-        let b = bin_col(&mut scc_b);
-        let c = bin_col(&mut scc_b);
-        // `a + b == 1` => `b = 1 - a`; `b + c == 1` => `c = a`.
-        scc_b
-            .row(
-                vec![(a, 1), (b, 1)],
-                engine_row::Range::Equal(1),
-                row::Origin::Model(row::Tag::new(0)),
-            )
-            .unwrap();
-        scc_b
-            .row(
-                vec![(b, 1), (c, 1)],
-                engine_row::Range::Equal(1),
-                row::Origin::Model(row::Tag::new(1)),
-            )
-            .unwrap();
-        let scc_prob = scc_b.build();
-        let scc_res = presolve::Presolve::new(settings::Settings::strengthened())
-            .run(&scc_prob, &holds::Holds::default());
-        let outcome::Outcome::Reduced(scc_red) = scc_res else {
-            panic!("expected equivalence reduction: {scc_res:?}");
-        };
-        assert!(
-            scc_red.counts().equivalences + scc_red.counts().substituted >= 1,
-            "{:?}",
-            scc_red.counts()
-        );
-        // Verify uncrushing recovers exact binary assignments!
-        for v in 0_i64..=1 {
-            let p = point::Point::new(vec![v; scc_red.problem().columns().len()]);
-            if brute::Brute::feasible(scc_red.problem(), &p) {
-                let x = scc_red.postsolve().uncrush(&p).into_owned();
-                assert!(brute::Brute::feasible(&scc_prob, &x));
-            }
-        }
-    }
-
-    #[test]
-    fn aside_indicator_rows_never_leak_into_cliques_or_implications() {
-        let mut built = builder::Builder::new();
-        let lit = bin_col(&mut built);
-        let forced = bin_col(&mut built);
-        let x2 = bin_col(&mut built);
-        let r_knap = built
-            .row(
-                vec![(lit, 5), (forced, 5), (x2, 1)],
-                engine_row::Range::AtMost(6),
-                row::Origin::Model(row::Tag::new(0)),
-            )
-            .unwrap();
-        let r_aside = built
-            .row(
-                vec![(forced, 1), (lit, 1)],
-                engine_row::Range::AtMost(1),
-                row::Origin::Model(row::Tag::new(1)),
-            )
-            .unwrap();
-        built.indicator(lit, forced, r_aside).unwrap();
-        let prob_with_aside = built.build();
-
-        // Attempting to cite `r_aside` as witness in `Replay::check` MUST fail (`!aside`).
-        assert!(!replay::Replay::check(
-            &prob_with_aside,
-            &[record::Record::CliqueCoefficientTightened {
-                row: r_knap,
-                column: lit,
-                delta: 1,
-                witness: Some(r_aside),
-            }],
-            outcome::Contradiction::Row(r_knap),
-        ));
-        // Multi-clique `witness: None` also ignores `r_aside`, so tightening `lit` on `r_knap` is rejected.
-        assert!(!replay::Replay::check(
-            &prob_with_aside,
-            &[record::Record::CliqueCoefficientTightened {
-                row: r_knap,
-                column: lit,
-                delta: 1,
-                witness: None,
-            }],
-            outcome::Contradiction::Row(r_knap),
-        ));
     }
 
     #[test]
@@ -10887,11 +10607,10 @@ mod upgrade_suite {
     }
 
     #[test]
-    fn ten_thousand_random_mixed_clique_probe_between_and_unboxed_mips() {
+    fn ten_thousand_random_mixed_probe_between_and_unboxed_mips() {
         let mut reduced_cnt = 0_usize;
         let mut infeasible_cnt = 0_usize;
         let mut side_drops = 0_u64;
-        let mut clique_rm = 0_u64;
         let mut equivs = 0_u64;
         let mut coeffs = 0_u64;
 
@@ -10991,7 +10710,6 @@ mod upgrade_suite {
                     reduced_cnt += 1;
                     let counts = reduced.counts();
                     side_drops = side_drops.saturating_add(counts.sides_dropped);
-                    clique_rm = clique_rm.saturating_add(counts.clique_removed);
                     equivs = equivs.saturating_add(counts.equivalences);
                     coeffs = coeffs.saturating_add(counts.coefficients);
 
@@ -11074,7 +10792,7 @@ mod upgrade_suite {
         assert!(infeasible_cnt > 500, "infeasible_cnt={infeasible_cnt}");
         assert!(side_drops > 50, "side_drops={side_drops}");
         assert!(coeffs > 50, "coeffs={coeffs}");
-        let _ = (clique_rm, equivs);
+        let _ = equivs;
 
         // Also sweep 1,000 random boxed + unboxed instances through `Stage` + `DualFix::On`.
         let mut stage_reduced = 0_usize;
@@ -11103,7 +10821,6 @@ mod upgrade_suite {
                 value: 0,
                 fixing: record::Fixing::Chosen,
             },
-            clique::CliqueTable::cliques,
             working::substitute::Limits::Enforced,
         );
     }

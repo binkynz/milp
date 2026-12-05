@@ -51,13 +51,6 @@ pub enum Record {
         /// Redundant side dropped from the row.
         side: Side,
     },
-    /// Binary at-most-one row removed because a live clique witness row subsumes its literals.
-    CliqueSubsumedRemoved {
-        /// Subsumed packing row removed.
-        row: row::Id,
-        /// Surviving clique witness row subsuming `row`.
-        by: row::Id,
-    },
     /// Row divided by the GCD of its live coefficients with integer sides rounded when all-integer.
     RowScaled {
         /// Scaled row identifier.
@@ -73,28 +66,6 @@ pub enum Record {
         column: column::Id,
         /// Positive magnitude of coefficient reduction applied.
         delta: i64,
-    },
-    /// Binary column coefficient tightened using clique bounds in a one-sided row.
-    CliqueCoefficientTightened {
-        /// Row whose term was tightened.
-        row: row::Id,
-        /// Binary column whose coefficient changed.
-        column: column::Id,
-        /// Positive magnitude of coefficient reduction applied.
-        delta: i64,
-        /// Optional single clique witness row, or `None` when a multi-clique partition is used.
-        witness: Option<row::Id>,
-    },
-    /// Binary column coefficient tightened using implied bounds from probing one binary column.
-    ProbedCoefficientTightened {
-        /// Row whose term was tightened.
-        row: row::Id,
-        /// Binary column whose coefficient changed.
-        column: column::Id,
-        /// Positive magnitude of coefficient reduction applied.
-        delta: i64,
-        /// Binary column probed to justify the tightened activity bound.
-        probe: column::Id,
     },
     /// Parallel row merged into a surviving row with intersected range.
     RowMerged {

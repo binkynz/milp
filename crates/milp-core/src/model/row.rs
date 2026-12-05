@@ -14,7 +14,7 @@ pub struct Row {
 }
 
 impl Row {
-    /// Maximum allowed absolute value (`2^40`) for any row or objective coefficient.
+    /// Maximum allowed absolute value (`2^46`) for any row or objective coefficient.
     pub const COEFFICIENT_LIMIT: i64 = coefficient::Coefficient::LIMIT;
 
     /// Creates a row from canonical `terms`, `range`, and `origin`.

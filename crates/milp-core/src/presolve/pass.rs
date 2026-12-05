@@ -7,8 +7,7 @@
 //! - T. Achterberg, R. E. Bixby, Z. Gu, E. Rothberg, D. Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
 
 pub(crate) mod coefficient {
-    //! Exact coefficient tightening on unit-span integer variables using global activity, clique
-    //! partitions, and binary probing implications.
+    //! Exact coefficient tightening on unit-span integer variables using global activity.
     //!
     //! # References
     //!
@@ -21,33 +20,22 @@ pub(crate) mod coefficient {
 
     use crate::model::{column, row};
     use crate::presolve::protected::guard;
-    use crate::presolve::working::probe as working_probe;
     use crate::presolve::working::row::span;
     use crate::presolve::working::strengthen;
-    use crate::presolve::{clique, record, transaction, view};
+    use crate::presolve::{record, transaction, view};
 
     // Exact unit-span (`upper - lower == 1`) integer coefficient tightening on strictly one-sided
     // (`AtMost` or `AtLeast`) live `Guard::Open` rows with finite relevant activity. Candidates
-    // inside each row are processed in descending `|a_j|` order so large coefficients tighten first,
-    // combining global activity slack, clique-partitioned bounds, and probing implications.
+    // inside each row are processed in descending `|a_j|` order so large coefficients tighten first.
     pub(crate) struct Coefficient;
 
     impl Coefficient {
         pub(crate) fn run(
             view: &view::Primal<'_>,
             rows: &[u32],
-            cliques: &clique::CliqueTable,
-            implications: &clique::ImplicationGraph,
         ) -> (Vec<transaction::Transaction>, u64) {
-            const MAX_CLIQUE_ROW_TERMS: usize = 2_048;
-            const MAX_CLIQUE_CHECKS_PER_ROW: usize = 32;
-            const MAX_COEFF_PROBE_ENTRIES: u64 = 50_000;
-
             let mut transactions = Vec::new();
             let mut scanned = 0_u64;
-            let mut pass_probe_entries = 0_u64;
-            let col_view = view.column_view();
-            let probe_matrix = view.probe_matrix();
 
             for &slot in rows {
                 let Some(listed) = view.row(slot) else {
@@ -120,20 +108,9 @@ pub(crate) mod coefficient {
                 let mut most = row_span.most();
                 let mut least = row_span.least();
                 let mut changes = Vec::new();
-                let mut probe_checks = 0_usize;
-                let mut clique_checks = 0_usize;
-                let row_clique_eligible = !cliques.cliques().is_empty()
-                    && cur_terms.len() <= MAX_CLIQUE_ROW_TERMS
-                    && cur_terms.iter().any(|&(c, _)| cliques.has_column(c));
-                let mut base_clique_bounds: Option<clique::CliqueBounds> = if row_clique_eligible {
-                    scanned = scanned.saturating_add(u64::try_from(cur_terms.len()).unwrap_or(0));
-                    Some(cliques.row_clique_bounds(&cur_terms, col_view, None))
-                } else {
-                    None
-                };
 
                 for &(_, col_slot, pos) in &candidates {
-                    let Some(&(_, mut a)) = cur_terms.get(pos) else {
+                    let Some(&(_, a)) = cur_terms.get(pos) else {
                         continue;
                     };
                     if a.unsigned_abs() <= 1 {
@@ -178,234 +155,15 @@ pub(crate) mod coefficient {
                         if let Some(entry) = cur_terms.get_mut(pos) {
                             entry.1 = step.new_a;
                         }
-                        a = step.new_a;
                         cur_lower = step.next_lower;
                         cur_upper = step.next_upper;
                         most = step.next_most;
                         least = step.next_least;
-                        base_clique_bounds = None;
                         changes.push(transaction::Change::TightenCoefficient {
                             row: id,
                             column: col_id,
                             delta,
                         });
-                    }
-
-                    if a.unsigned_abs() <= 1 {
-                        continue;
-                    }
-                    let Some(slack_val) = strengthen::RowMath::unit_span_slack_value(
-                        &cur_terms, cur_lower, cur_upper, col_view, col_slot,
-                    ) else {
-                        continue;
-                    };
-
-                    // 2. Clique-aware tightening (single witness row or multi-clique partition).
-                    if row_clique_eligible {
-                        let col_in_clique = cliques.has_column(col_slot);
-                        if !col_in_clique && base_clique_bounds.is_none() {
-                            scanned =
-                                scanned.saturating_add(u64::try_from(cur_terms.len()).unwrap_or(0));
-                            base_clique_bounds =
-                                Some(cliques.row_clique_bounds(&cur_terms, col_view, None));
-                        }
-                        let clique_res = if col_in_clique {
-                            if clique_checks < MAX_CLIQUE_CHECKS_PER_ROW {
-                                clique_checks = clique_checks.saturating_add(1);
-                                scanned = scanned
-                                    .saturating_add(u64::try_from(cur_terms.len()).unwrap_or(0));
-                                Some(cliques.row_clique_bounds(
-                                    &cur_terms,
-                                    col_view,
-                                    Some((col_slot, slack_val)),
-                                ))
-                            } else {
-                                None
-                            }
-                        } else if let Some(clique::CliqueBounds::Bounded {
-                            least: b_lo,
-                            most: b_hi,
-                            ..
-                        }) = base_clique_bounds
-                        {
-                            let derived_m = match sense {
-                                record::Side::Upper => b_hi.and_then(|hi| {
-                                    strengthen::RowMath::global_slack_bound_at_most(hi, a)
-                                }),
-                                record::Side::Lower => b_lo.and_then(|lo| {
-                                    strengthen::RowMath::global_slack_bound_at_least(lo, a)
-                                }),
-                            };
-                            derived_m.map(|m| clique::CliqueBounds::Bounded {
-                                least: (sense == record::Side::Lower).then_some(m),
-                                most: (sense == record::Side::Upper).then_some(m),
-                                least_witness: clique::CliqueWitness::Multiple,
-                                most_witness: clique::CliqueWitness::Multiple,
-                            })
-                        } else {
-                            None
-                        };
-                        if let Some(clique::CliqueBounds::Bounded {
-                            least: c_least,
-                            most: c_most,
-                            least_witness,
-                            most_witness,
-                        }) = clique_res
-                        {
-                            let (m_opt, witness_kind) = match sense {
-                                record::Side::Upper => (c_most, most_witness),
-                                record::Side::Lower => (c_least, least_witness),
-                            };
-                            if let Some(m_clique) = m_opt {
-                                let witness = match witness_kind {
-                                    clique::CliqueWitness::None => None,
-                                    clique::CliqueWitness::Single(w) if w != id => Some(Some(w)),
-                                    clique::CliqueWitness::Single(_)
-                                    | clique::CliqueWitness::Multiple => Some(None),
-                                };
-                                if let Some(witness) = witness {
-                                    let verified_m = match witness {
-                                        Some(w_id) => view.row(w_id.get()).and_then(|w_row| {
-                                            let bounds = clique::CliqueTable::single_clique_bounds(
-                                                &cur_terms,
-                                                col_view,
-                                                (col_slot, slack_val),
-                                                clique::RowSlice {
-                                                    terms: w_row.terms(),
-                                                    lower: w_row.lower(),
-                                                    upper: w_row.upper(),
-                                                },
-                                            )?;
-                                            match sense {
-                                                record::Side::Upper => bounds.1,
-                                                record::Side::Lower => bounds.0,
-                                            }
-                                        }),
-                                        None => Some(m_clique),
-                                    };
-                                    if let Some(m_slack) = verified_m
-                                        && let Some(delta) = match sense {
-                                            record::Side::Upper => cur_upper.and_then(|u| {
-                                                strengthen::RowMath::max_delta_from_slack_at_most(
-                                                    m_slack, u, a,
-                                                )
-                                            }),
-                                            record::Side::Lower => cur_lower.and_then(|l| {
-                                                strengthen::RowMath::max_delta_from_slack_at_least(
-                                                    m_slack, l, a,
-                                                )
-                                            }),
-                                        }
-                                        && let Some(step) =
-                                            strengthen::RowMath::step_unit_span_tighten(
-                                                (cur_lower, cur_upper),
-                                                (most, least),
-                                                fixed_sum,
-                                                col_lower,
-                                                a,
-                                                delta,
-                                                m_slack,
-                                            )
-                                    {
-                                        if let Some(entry) = cur_terms.get_mut(pos) {
-                                            entry.1 = step.new_a;
-                                        }
-                                        a = step.new_a;
-                                        cur_lower = step.next_lower;
-                                        cur_upper = step.next_upper;
-                                        most = step.next_most;
-                                        least = step.next_least;
-                                        base_clique_bounds = None;
-                                        changes.push(
-                                            transaction::Change::CliqueCoefficientTighten {
-                                                row: id,
-                                                column: col_id,
-                                                delta,
-                                                witness,
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if a.unsigned_abs() <= 1
-                        || probe_checks >= 8
-                        || pass_probe_entries >= MAX_COEFF_PROBE_ENTRIES
-                    {
-                        continue;
-                    }
-                    // 3. Implication / probing-aware tightening on `[0, 1]` binary columns.
-                    if strengthen::RowMath::is_binary(
-                        col_idx,
-                        view.boxes(),
-                        view.opens(),
-                        view.integrality_slice(),
-                    ) && let Some(pol) = clique::Polarity::from_value(slack_val)
-                        && let Some(lit) = clique::Literal::new(col_slot, pol)
-                    {
-                        let candidate_probes =
-                            collect_candidate_probes(implications, lit, col_slot, &cur_terms, view);
-                        for probe_col in candidate_probes {
-                            if probe_checks >= 8 || pass_probe_entries >= MAX_COEFF_PROBE_ENTRIES {
-                                break;
-                            }
-                            probe_checks = probe_checks.saturating_add(1);
-                            let (m_probed, probe_entries) =
-                                working_probe::ProbeMath::probed_row_bound(
-                                    &probe_matrix,
-                                    col_view,
-                                    &cur_terms,
-                                    (col_slot, slack_val),
-                                    (probe_col, sense),
-                                    working_probe::Limits::Enforced,
-                                    None,
-                                );
-                            scanned = scanned.saturating_add(probe_entries);
-                            pass_probe_entries = pass_probe_entries.saturating_add(probe_entries);
-                            let Some(m_slack) = m_probed else {
-                                continue;
-                            };
-                            let Some(delta) = (match sense {
-                                record::Side::Upper => cur_upper.and_then(|u| {
-                                    strengthen::RowMath::max_delta_from_slack_at_most(m_slack, u, a)
-                                }),
-                                record::Side::Lower => cur_lower.and_then(|l| {
-                                    strengthen::RowMath::max_delta_from_slack_at_least(
-                                        m_slack, l, a,
-                                    )
-                                }),
-                            }) else {
-                                continue;
-                            };
-                            let Some(step) = strengthen::RowMath::step_unit_span_tighten(
-                                (cur_lower, cur_upper),
-                                (most, least),
-                                fixed_sum,
-                                col_lower,
-                                a,
-                                delta,
-                                m_slack,
-                            ) else {
-                                continue;
-                            };
-                            if let Some(entry) = cur_terms.get_mut(pos) {
-                                entry.1 = step.new_a;
-                            }
-                            cur_lower = step.next_lower;
-                            cur_upper = step.next_upper;
-                            most = step.next_most;
-                            least = step.next_least;
-                            base_clique_bounds = None;
-                            changes.push(transaction::Change::ProbedCoefficientTighten {
-                                row: id,
-                                column: col_id,
-                                delta,
-                                probe: column::Id::new(probe_col),
-                            });
-                            break;
-                        }
                     }
                 }
 
@@ -420,77 +178,6 @@ pub(crate) mod coefficient {
 
             (transactions, scanned)
         }
-    }
-
-    fn collect_candidate_probes(
-        implications: &clique::ImplicationGraph,
-        lit: clique::Literal,
-        col_slot: u32,
-        cur_terms: &[(u32, i64)],
-        view: &view::Primal<'_>,
-    ) -> Vec<u32> {
-        let edges = implications.edges_of(lit);
-        let bounds = implications.bounds_of(lit);
-        if edges.is_empty() && bounds.is_empty() {
-            return Vec::new();
-        }
-        let sorted = cur_terms
-            .windows(2)
-            .all(|pair| matches!(pair, [a, b] if a.0 <= b.0));
-        let mut probes = Vec::new();
-        let in_row = |c: u32| {
-            c != col_slot
-                && if sorted {
-                    cur_terms.binary_search_by_key(&c, |&(s, _)| s).is_ok()
-                } else {
-                    cur_terms.iter().any(|&(s, _)| s == c)
-                }
-        };
-        for &(to_lit, witness) in edges {
-            if !in_row(to_lit.column()) {
-                continue;
-            }
-            let p = match witness {
-                clique::Witness::Row(_) => col_slot,
-                clique::Witness::Probed(id) => id.get(),
-            };
-            if let Ok(p_idx) = usize::try_from(p)
-                && !view.substituted(p)
-                && strengthen::RowMath::is_binary(
-                    p_idx,
-                    view.boxes(),
-                    view.opens(),
-                    view.integrality_slice(),
-                )
-            {
-                probes.push(p);
-            }
-        }
-        for ib in bounds {
-            if !in_row(ib.column) {
-                continue;
-            }
-            let p = match ib.witness {
-                clique::Witness::Row(_) => col_slot,
-                clique::Witness::Probed(id) => id.get(),
-            };
-            if let Ok(p_idx) = usize::try_from(p)
-                && !view.substituted(p)
-                && strengthen::RowMath::is_binary(
-                    p_idx,
-                    view.boxes(),
-                    view.opens(),
-                    view.integrality_slice(),
-                )
-            {
-                probes.push(p);
-            }
-        }
-        probes.sort_unstable();
-        probes.dedup();
-        probes.truncate(2);
-
-        probes
     }
 
     #[expect(dead_code, reason = "helper used by tests or internal checks")]
@@ -1508,15 +1195,14 @@ pub(crate) mod probe {
     use crate::presolve::protected::guard;
     use crate::presolve::working::probe;
     use crate::presolve::working::row::{liveness, open};
-    use crate::presolve::{self, clique, outcome, record, transaction, view, working};
+    use crate::presolve::{self, outcome, record, transaction, view, working};
 
     // Exact, deterministic binary probing pass over unfixed `[0, 1]` integer columns appearing in at
     // least two live non-`Aside` rows. Speculatively propagates `b = 0` and `b = 1` over a sparse
-    // zero-clone overlay with 1-step clique propagation and adaptive yield-scaled budgeting,
-    // committing single-side refutations as `Fixing::Probed`, two-sided refutations as exact
-    // replay-verifiable `Contradiction`s, two-sided common bound tightenings as
-    // `Record::ProbedTightened`, and opposite-branch binary fixings as `Record::ProbedSubstituted`,
-    // while feeding single-branch implications into `ImplicationGraph` for SCC compression.
+    // zero-clone overlay with adaptive yield-scaled budgeting, committing single-side refutations as
+    // `Fixing::Probed`, two-sided refutations as exact replay-verifiable `Contradiction`s, two-sided
+    // common bound tightenings as `Record::ProbedTightened`, and opposite-branch binary fixings as
+    // `Record::ProbedSubstituted`.
     pub(crate) struct Probe;
 
     // Result of running the binary probing pass on `working`.
@@ -1531,7 +1217,6 @@ pub(crate) mod probe {
             working: &mut working::Working,
             nonzeros: u64,
             limit: u64,
-            (cliques, implications): (&clique::CliqueTable, &mut clique::ImplicationGraph),
             pace: &mut job::Pace,
         ) -> Result<ProbeResult, outcome::Contradiction> {
             let Some(candidates) = Probe::candidates(working, limit, pace) else {
@@ -1568,13 +1253,12 @@ pub(crate) mod probe {
                     continue;
                 }
 
-                let branch_0 = probe::ProbeMath::propagate_with_cliques(
+                let branch_0 = probe::ProbeMath::propagate(
                     &probe::WorkingMatrix::new(working),
                     working.column_view(),
                     candidate.column,
                     0,
                     probe::Limits::Enforced,
-                    Some(cliques),
                 );
                 let e0 = branch_0.entries();
                 working.charge(e0);
@@ -1583,13 +1267,12 @@ pub(crate) mod probe {
                     return Ok(ProbeResult::Stopped);
                 }
 
-                let branch_1 = probe::ProbeMath::propagate_with_cliques(
+                let branch_1 = probe::ProbeMath::propagate(
                     &probe::WorkingMatrix::new(working),
                     working.column_view(),
                     candidate.column,
                     1,
                     probe::Limits::Enforced,
-                    Some(cliques),
                 );
                 let e1 = branch_1.entries();
                 working.charge(e1);
@@ -1704,27 +1387,10 @@ pub(crate) mod probe {
                             );
                             narrowed.extend(applied);
                         }
-                        let learned = Probe::record_implications(
-                            working,
-                            col_id,
-                            (&map0, &map1),
-                            implications,
-                        );
-                        step_points = step_points.saturating_add(learned);
                     }
                 }
                 yield_points = yield_points.saturating_add(step_points);
                 yield_milli = (yield_points.saturating_mul(100) / probed_count).clamp(100, 10_000);
-            }
-
-            implications.normalize();
-            if working.entries() < limit {
-                let Some(scc_changed) =
-                    clique::CliquePass::harvest_scc(working, implications, limit, pace)?
-                else {
-                    return Ok(ProbeResult::Stopped);
-                };
-                narrowed.extend(scc_changed);
             }
 
             narrowed.sort_unstable();
@@ -1992,76 +1658,6 @@ pub(crate) mod probe {
         }
 
         // Feed single-branch binary fixings and bound tightenings into `ImplicationGraph`.
-        fn record_implications(
-            working: &working::Working,
-            probe: column::Id,
-            (map0, map1): (
-                &BTreeMap<u32, probe::BranchBound>,
-                &BTreeMap<u32, probe::BranchBound>,
-            ),
-            implications: &mut clique::ImplicationGraph,
-        ) -> u64 {
-            let mut points = 0_u64;
-            let boxes = working.boxes();
-            let opens = working.opens();
-            let witness = clique::Witness::Probed(probe);
-            for (branch_val, map) in [(0_i64, map0), (1_i64, map1)] {
-                let Some(pol) = clique::Polarity::from_value(branch_val) else {
-                    continue;
-                };
-                let Some(from_lit) = clique::Literal::new(probe.get(), pol) else {
-                    continue;
-                };
-                for (&col_slot, &bb) in map {
-                    if col_slot == probe.get() {
-                        continue;
-                    }
-                    let Ok(col_idx) = usize::try_from(col_slot) else {
-                        continue;
-                    };
-                    if working.is_substituted(col_idx) {
-                        continue;
-                    }
-                    if probe::ProbeMath::is_binary(working.column_view(), col_idx)
-                        && !bb.open.any()
-                        && bb.bounds.lower() == bb.bounds.upper()
-                        && let Some(to_pol) = clique::Polarity::from_value(bb.bounds.lower())
-                        && let Some(to_lit) = clique::Literal::new(col_slot, to_pol)
-                    {
-                        implications.add_implication(from_lit, to_lit, witness);
-                        points = points.saturating_add(20);
-                        continue;
-                    }
-                    let Some(&orig) = boxes.get(col_idx) else {
-                        continue;
-                    };
-                    let orig_open = open::Open::at(opens, col_idx);
-                    if !bb.open.lower && (orig_open.lower || bb.bounds.lower() > orig.lower()) {
-                        implications.add_implied_bound(
-                            from_lit,
-                            col_slot,
-                            record::Side::Lower,
-                            bb.bounds.lower(),
-                            witness,
-                        );
-                        points = points.saturating_add(10);
-                    }
-                    if !bb.open.upper && (orig_open.upper || bb.bounds.upper() < orig.upper()) {
-                        implications.add_implied_bound(
-                            from_lit,
-                            col_slot,
-                            record::Side::Upper,
-                            bb.bounds.upper(),
-                            witness,
-                        );
-                        points = points.saturating_add(10);
-                    }
-                }
-            }
-
-            points
-        }
-
         // After committing `b = 1` (justified by `b = 0` infeasible) when `b = 1` was also proved
         // infeasible, run exact `Clean` + `Activity` propagation from `b` so `Working` records the
         // exact intermediate `Tightened` steps and returns a replay-verifiable `Contradiction`.
@@ -2510,7 +2106,7 @@ pub(crate) mod substitute {
 
         #[test]
         fn objective_screening_limit_overflow_and_pinned() -> Result<(), &'static str> {
-            let factor = 1_i64 << 20;
+            let factor = 1_i64 << 23;
             let s = settings::Settings::strengthened();
 
             // 1. Exact Coefficient::LIMIT in objective is admitted via `can_substitute`.
