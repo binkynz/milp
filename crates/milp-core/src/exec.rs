@@ -675,51 +675,51 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::thread;
 
-    use crate::clock;
-    use crate::exec::{ExecError, Execution, SolveId, ThreadPool, ThreadPoolConfig, WorkerCount};
+    use crate::{clock, exec};
 
     #[test]
     fn worker_count_and_config_validation() {
-        assert!(WorkerCount::new(0).is_err());
-        assert!(WorkerCount::new(1_025).is_err());
-        assert_eq!(WorkerCount::new(1).unwrap(), WorkerCount::ONE);
-        assert_eq!(WorkerCount::new(1_024).unwrap().get(), 1_024);
+        assert!(exec::WorkerCount::new(0).is_err());
+        assert!(exec::WorkerCount::new(1_025).is_err());
+        assert_eq!(exec::WorkerCount::new(1).unwrap(), exec::WorkerCount::ONE);
+        assert_eq!(exec::WorkerCount::new(1_024).unwrap().get(), 1_024);
 
-        let bad_prefix =
-            ThreadPoolConfig::new(WorkerCount::new(2).unwrap()).with_name_prefix("bad\0prefix");
+        let bad_prefix = exec::ThreadPoolConfig::new(exec::WorkerCount::new(2).unwrap())
+            .with_name_prefix("bad\0prefix");
         assert!(matches!(
-            ThreadPool::new(bad_prefix),
-            Err(ExecError::InvalidNamePrefix)
+            exec::ThreadPool::new(bad_prefix),
+            Err(exec::ExecError::InvalidNamePrefix)
         ));
 
-        let bad_stack = ThreadPoolConfig::new(WorkerCount::new(2).unwrap()).with_stack_size(0);
+        let bad_stack =
+            exec::ThreadPoolConfig::new(exec::WorkerCount::new(2).unwrap()).with_stack_size(0);
         assert!(matches!(
-            ThreadPool::new(bad_stack),
-            Err(ExecError::InvalidStackSize)
+            exec::ThreadPool::new(bad_stack),
+            Err(exec::ExecError::InvalidStackSize)
         ));
     }
 
     #[test]
     fn inline_and_dedicated_fast_paths_execute_and_isolate_panics() {
-        let exec_inline = Execution::Inline;
-        assert_eq!(exec_inline.workers(), WorkerCount::ONE);
+        let exec_inline = exec::Execution::Inline;
+        assert_eq!(exec_inline.workers(), exec::WorkerCount::ONE);
         let out = exec_inline
-            .execute_epoch(SolveId::new(1), None, |w| w.get() + 10)
+            .execute_epoch(exec::SolveId::new(1), None, |w| w.get() + 10)
             .unwrap();
         assert_eq!(out, vec![10]);
 
         let cancel = clock::CancelToken::new();
         cancel.cancel();
-        let cancelled = exec_inline.execute_epoch(SolveId::new(2), Some(&cancel), |_| 1_u32);
-        assert!(matches!(cancelled, Err(ExecError::Cancelled { .. })));
+        let cancelled = exec_inline.execute_epoch(exec::SolveId::new(2), Some(&cancel), |_| 1_u32);
+        assert!(matches!(cancelled, Err(exec::ExecError::Cancelled { .. })));
 
-        let exec_ded = Execution::Dedicated(WorkerCount::new(3).unwrap());
+        let exec_ded = exec::Execution::Dedicated(exec::WorkerCount::new(3).unwrap());
         let out_ded = exec_ded
-            .execute_epoch(SolveId::new(3), None, |w| u32::from(w.get()) * 2)
+            .execute_epoch(exec::SolveId::new(3), None, |w| u32::from(w.get()) * 2)
             .unwrap();
         assert_eq!(out_ded, vec![0, 2, 4]);
 
-        let panic_ded = exec_ded.execute_epoch(SolveId::new(4), None, |w| {
+        let panic_ded = exec_ded.execute_epoch(exec::SolveId::new(4), None, |w| {
             if w == clock::WorkerId::new(2) {
                 panic!("boom");
             }
@@ -727,7 +727,7 @@ mod tests {
         });
         assert!(matches!(
             panic_ded,
-            Err(ExecError::WorkerPanicked {
+            Err(exec::ExecError::WorkerPanicked {
                 worker,
                 ..
             }) if worker == clock::WorkerId::new(2)
@@ -736,8 +736,8 @@ mod tests {
 
     #[test]
     fn stress_eight_concurrent_solves_on_two_thread_pool_with_three_workers() {
-        let pool = ThreadPool::new(
-            ThreadPoolConfig::new(WorkerCount::new(2).unwrap())
+        let pool = exec::ThreadPool::new(
+            exec::ThreadPoolConfig::new(exec::WorkerCount::new(2).unwrap())
                 .with_name_prefix("stress")
                 .with_stack_size(1024 * 1024),
         )
@@ -752,9 +752,9 @@ mod tests {
             let sb = Arc::clone(&start_barrier);
             handles.push(thread::spawn(move || {
                 let solve = p.next_solve_id();
-                let exec = Execution::Pool {
+                let exec = exec::Execution::Pool {
                     pool: p,
-                    workers: WorkerCount::new(3).unwrap(),
+                    workers: exec::WorkerCount::new(3).unwrap(),
                 };
                 sb.wait();
                 let mut sum = 0_u64;
@@ -792,8 +792,11 @@ mod tests {
 
     #[test]
     fn worker_panic_isolates_only_its_solve_and_drains_inflight_workers() {
-        let pool = ThreadPool::new(ThreadPoolConfig::new(WorkerCount::new(2).unwrap())).unwrap();
-        let workers = WorkerCount::new(3).unwrap();
+        let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(
+            exec::WorkerCount::new(2).unwrap(),
+        ))
+        .unwrap();
+        let workers = exec::WorkerCount::new(3).unwrap();
 
         let in_flight_done = Arc::new(AtomicBool::new(false));
         let entered_w1 = Arc::new(Barrier::new(2));
@@ -805,7 +808,7 @@ mod tests {
         let r1 = Arc::clone(&release_w1);
 
         let bad_handle = thread::spawn(move || {
-            p_bad.execute_epoch(SolveId::new(100), workers, None, move |w| {
+            p_bad.execute_epoch(exec::SolveId::new(100), workers, None, move |w| {
                 if w == clock::WorkerId::new(1) {
                     e1.wait();
                     r1.wait();
@@ -826,21 +829,24 @@ mod tests {
         let bad_result = bad_handle.join().unwrap();
         assert!(matches!(
             bad_result,
-            Err(ExecError::WorkerPanicked { solve, .. }) if solve == SolveId::new(100)
+            Err(exec::ExecError::WorkerPanicked { solve, .. }) if solve == exec::SolveId::new(100)
         ));
         // Full drain invariant: in-flight worker 1 completed before execute_epoch returned.
         assert!(in_flight_done.load(Ordering::Acquire));
 
         // Pool threads stay alive and healthy for subsequent and concurrent solves.
         let ok_res = pool
-            .execute_epoch(SolveId::new(101), workers, None, |w| w.get() + 1)
+            .execute_epoch(exec::SolveId::new(101), workers, None, |w| w.get() + 1)
             .unwrap();
         assert_eq!(ok_res, vec![1, 2, 3]);
     }
 
     #[test]
     fn cancel_token_aborts_unclaimed_tasks_and_drains_inflight_tasks() {
-        let pool = ThreadPool::new(ThreadPoolConfig::new(WorkerCount::new(2).unwrap())).unwrap();
+        let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(
+            exec::WorkerCount::new(2).unwrap(),
+        ))
+        .unwrap();
         let cancel = clock::CancelToken::new();
         let entered = Arc::new(AtomicUsize::new(0));
         let completed = Arc::new(AtomicUsize::new(0));
@@ -850,8 +856,8 @@ mod tests {
         let d_task = Arc::clone(&completed);
 
         let res = pool.execute_epoch(
-            SolveId::new(200),
-            WorkerCount::new(4).unwrap(),
+            exec::SolveId::new(200),
+            exec::WorkerCount::new(4).unwrap(),
             Some(&cancel),
             move |w| {
                 e_task.fetch_add(1, Ordering::AcqRel);
@@ -865,7 +871,7 @@ mod tests {
 
         assert!(
             res.is_ok()
-                || matches!(res, Err(ExecError::Cancelled { solve }) if solve == SolveId::new(200))
+                || matches!(res, Err(exec::ExecError::Cancelled { solve }) if solve == exec::SolveId::new(200))
         );
         // Every task that started running also finished before return.
         assert_eq!(

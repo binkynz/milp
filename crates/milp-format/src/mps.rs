@@ -862,7 +862,7 @@ impl Sense {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mps, PermuteSeed};
+    use crate::mps;
 
     const SAMPLE_MPS: &str = "\
 NAME          SAMPLE
@@ -899,11 +899,11 @@ ENDATA
 
     #[test]
     fn permute_is_deterministic_preserves_objective_and_roundtrips() {
-        let orig = Mps::parse(SAMPLE_MPS).unwrap();
-        let hash = PermuteSeed::hash_name("SAMPLE");
-        let p1_a = orig.permute(PermuteSeed::new(1, hash));
-        let p1_b = orig.permute(PermuteSeed::new(1, hash));
-        let p2 = orig.permute(PermuteSeed::new(2, hash));
+        let orig = mps::Mps::parse(SAMPLE_MPS).unwrap();
+        let hash = mps::PermuteSeed::hash_name("SAMPLE");
+        let p1_a = orig.permute(mps::PermuteSeed::new(1, hash));
+        let p1_b = orig.permute(mps::PermuteSeed::new(1, hash));
+        let p2 = orig.permute(mps::PermuteSeed::new(2, hash));
 
         assert_eq!(p1_a, p1_b);
         assert_ne!(p1_a, p2);
@@ -913,7 +913,7 @@ ENDATA
         assert_eq!(p1_a.columns().len(), orig.columns().len());
 
         // Round-tripping permuted MPS text preserves boxes, kinds, sides, and instance lowering.
-        let reparsed = Mps::parse(&p1_a.text().unwrap()).unwrap();
+        let reparsed = mps::Mps::parse(&p1_a.text().unwrap()).unwrap();
         assert_eq!(reparsed.boxes().unwrap(), p1_a.boxes().unwrap());
         assert_eq!(reparsed.kinds(), p1_a.kinds());
         assert_eq!(reparsed.sides().unwrap(), p1_a.sides().unwrap());

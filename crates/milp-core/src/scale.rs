@@ -1925,11 +1925,7 @@ mod tests {
 
     use milp_exact::{decimal, number};
 
-    use crate::domain;
-    use crate::raw::{RawBounds, RawColumn, RawModel, RawObjective, RawRow, RawSense, RawVarKind};
-    use crate::scale::{
-        ColumnRole, CompatPolicy, ExactScaler, ScaleError, ScalePolicy, SnapDigits,
-    };
+    use crate::{domain, raw, scale};
 
     fn dec(s: &str) -> decimal::Decimal {
         s.parse().unwrap()
@@ -1938,26 +1934,26 @@ mod tests {
     #[test]
     fn fractional_rows_maximize_sense_and_column_scaling_round_trip() {
         let cols = vec![
-            RawColumn::new(
+            raw::RawColumn::new(
                 "x",
-                RawVarKind::Continuous,
-                RawBounds::new(Some(dec("0.25")), Some(dec("2.5"))),
+                raw::RawVarKind::Continuous,
+                raw::RawBounds::new(Some(dec("0.25")), Some(dec("2.5"))),
             ),
-            RawColumn::new("y", RawVarKind::Integer, RawBounds::binary()),
+            raw::RawColumn::new("y", raw::RawVarKind::Integer, raw::RawBounds::binary()),
         ];
-        let rows = vec![RawRow::at_most(
+        let rows = vec![raw::RawRow::at_most(
             "r0",
             vec![(0, dec("0.5")), (1, dec("1.5"))],
             dec("2.25"),
         )];
-        let objs = vec![RawObjective::new(
+        let objs = vec![raw::RawObjective::new(
             "obj",
-            RawSense::Maximize,
+            raw::RawSense::Maximize,
             vec![(0, dec("3.5")), (1, dec("7"))],
             dec("1.25"),
         )];
-        let model = RawModel::new("frac_max", cols, rows, objs).unwrap();
-        let spec = ExactScaler::exact().scale(&model, None).unwrap();
+        let model = raw::RawModel::new("frac_max", cols, rows, objs).unwrap();
+        let spec = scale::ExactScaler::exact().scale(&model, None).unwrap();
 
         // Column 0 had bounds [0.25, 2.5] -> LCM denom = 4 -> x' = 4 * x in [1, 10].
         assert_eq!(spec.columns.first().unwrap().bounds.lower(), 1);
@@ -2002,25 +1998,27 @@ mod tests {
 
     #[test]
     fn inward_integer_rounding_and_trivial_infeasibility() {
-        let cols_feasible = vec![RawColumn::new(
+        let cols_feasible = vec![raw::RawColumn::new(
             "z",
-            RawVarKind::Integer,
-            RawBounds::new(Some(dec("1.2")), Some(dec("3.8"))),
+            raw::RawVarKind::Integer,
+            raw::RawBounds::new(Some(dec("1.2")), Some(dec("3.8"))),
         )];
-        let model_ok = RawModel::new("round_ok", cols_feasible, Vec::new(), Vec::new()).unwrap();
-        let spec_ok = ExactScaler::exact().scale(&model_ok, None).unwrap();
+        let model_ok =
+            raw::RawModel::new("round_ok", cols_feasible, Vec::new(), Vec::new()).unwrap();
+        let spec_ok = scale::ExactScaler::exact().scale(&model_ok, None).unwrap();
         assert_eq!(spec_ok.columns.first().unwrap().bounds.lower(), 2);
         assert_eq!(spec_ok.columns.first().unwrap().bounds.upper(), 3);
 
-        let cols_empty = vec![RawColumn::new(
+        let cols_empty = vec![raw::RawColumn::new(
             "z",
-            RawVarKind::Integer,
-            RawBounds::new(Some(dec("1.2")), Some(dec("1.8"))),
+            raw::RawVarKind::Integer,
+            raw::RawBounds::new(Some(dec("1.2")), Some(dec("1.8"))),
         )];
-        let model_empty = RawModel::new("round_empty", cols_empty, Vec::new(), Vec::new()).unwrap();
+        let model_empty =
+            raw::RawModel::new("round_empty", cols_empty, Vec::new(), Vec::new()).unwrap();
         assert!(matches!(
-            ExactScaler::exact().scale(&model_empty, None),
-            Err(ScaleError::TriviallyInfeasible { ref column }) if column == "z"
+            scale::ExactScaler::exact().scale(&model_empty, None),
+            Err(scale::ScaleError::TriviallyInfeasible { ref column }) if column == "z"
         ));
     }
 
@@ -2028,26 +2026,26 @@ mod tests {
     fn free_side_steering_at_2_pow_53_and_const_split_at_2_pow_28() {
         // Free column x with RHS > 2^53: 10^8*x1 + 10^7*x2 >= 2*10^16 + 10^7.
         let cols = vec![
-            RawColumn::new("x1", RawVarKind::Continuous, RawBounds::free()),
-            RawColumn::new(
+            raw::RawColumn::new("x1", raw::RawVarKind::Continuous, raw::RawBounds::free()),
+            raw::RawColumn::new(
                 "x2",
-                RawVarKind::Continuous,
-                RawBounds::new(Some(dec("0")), Some(dec("300000000"))),
+                raw::RawVarKind::Continuous,
+                raw::RawBounds::new(Some(dec("0")), Some(dec("300000000"))),
             ),
         ];
-        let rows = vec![RawRow::at_least(
+        let rows = vec![raw::RawRow::at_least(
             "big_rhs",
             vec![(0, dec("100000000")), (1, dec("10000000"))],
             dec("20000000010000000"),
         )];
-        let model = RawModel::new(
+        let model = raw::RawModel::new(
             "big",
             cols,
             rows,
-            vec![RawObjective::minimize("obj", vec![(0, dec("1"))])],
+            vec![raw::RawObjective::minimize("obj", vec![(0, dec("1"))])],
         )
         .unwrap();
-        let spec = ExactScaler::exact().scale(&model, None).unwrap();
+        let spec = scale::ExactScaler::exact().scale(&model, None).unwrap();
 
         // Free x1 steered at +-2^53.
         let c0 = spec.columns.first().unwrap();
@@ -2063,15 +2061,13 @@ mod tests {
         );
 
         // Expect __const_split (fixed at 2^28) and __surplus_0 (0-cost slack).
+        assert!(spec.columns.iter().any(|c| {
+            c.role == scale::ColumnRole::ConstSplit && c.bounds.lower() == (1_i64 << 28)
+        }));
         assert!(
             spec.columns
                 .iter()
-                .any(|c| c.role == ColumnRole::ConstSplit && c.bounds.lower() == (1_i64 << 28))
-        );
-        assert!(
-            spec.columns
-                .iter()
-                .any(|c| matches!(c.role, ColumnRole::Surplus { row: 0 }))
+                .any(|c| matches!(c.role, scale::ColumnRole::Surplus { row: 0 }))
         );
         let r0 = spec.rows.first().unwrap();
         assert!(matches!(r0.range, domain::Range::Equal(_)));
@@ -2096,27 +2092,27 @@ mod tests {
     fn coupled_three_pass_gcd_and_10_2_5_reduces_huge_ratios() {
         // Row R1: 10000*x1 + 1e-10*x2 = 10000.0000000002 pushes raw scaled coeff to 1e14 > 2^46.
         let cols = vec![
-            RawColumn::new("x1", RawVarKind::Continuous, RawBounds::free()),
-            RawColumn::new(
+            raw::RawColumn::new("x1", raw::RawVarKind::Continuous, raw::RawBounds::free()),
+            raw::RawColumn::new(
                 "x2",
-                RawVarKind::Continuous,
-                RawBounds::new(Some(dec("2")), Some(dec("4"))),
+                raw::RawVarKind::Continuous,
+                raw::RawBounds::new(Some(dec("2")), Some(dec("4"))),
             ),
         ];
         let rows = vec![
-            RawRow::equal(
+            raw::RawRow::equal(
                 "r1",
                 vec![(0, dec("10000")), (1, dec("0.0000000001"))],
                 dec("10000.0000000002"),
             ),
-            RawRow::at_most("r2", vec![(0, dec("20000")), (1, dec("6"))], dec("20012")),
+            raw::RawRow::at_most("r2", vec![(0, dec("20000")), (1, dec("6"))], dec("20012")),
         ];
-        let objs = vec![RawObjective::minimize(
+        let objs = vec![raw::RawObjective::minimize(
             "obj",
             vec![(0, dec("10000")), (1, dec("3"))],
         )];
-        let model = RawModel::new("coupled", cols, rows, objs).unwrap();
-        let spec = ExactScaler::exact().scale(&model, None).unwrap();
+        let model = raw::RawModel::new("coupled", cols, rows, objs).unwrap();
+        let spec = scale::ExactScaler::exact().scale(&model, None).unwrap();
 
         // All scaled coefficients fit inside COEFFICIENT_LIMIT and bounds inside BOUND_LIMIT.
         for row in &spec.rows {
@@ -2144,21 +2140,22 @@ mod tests {
 
     #[test]
     fn compat_handles_lo_zero_plus_negative_up_while_exact_refuses() {
-        let cols = vec![RawColumn::new(
+        let cols = vec![raw::RawColumn::new(
             "x",
-            RawVarKind::Continuous,
-            RawBounds::new(Some(dec("0")), Some(dec("-5"))),
+            raw::RawVarKind::Continuous,
+            raw::RawBounds::new(Some(dec("0")), Some(dec("-5"))),
         )];
-        let model = RawModel::new("quirk", cols, Vec::new(), Vec::new()).unwrap();
+        let model = raw::RawModel::new("quirk", cols, Vec::new(), Vec::new()).unwrap();
 
         assert!(matches!(
-            ExactScaler::exact().scale(&model, None),
-            Err(ScaleError::TriviallyInfeasible { ref column }) if column == "x"
+            scale::ExactScaler::exact().scale(&model, None),
+            Err(scale::ScaleError::TriviallyInfeasible { ref column }) if column == "x"
         ));
 
-        let compat_spec = ExactScaler::new(ScalePolicy::Compat(CompatPolicy::standard()))
-            .scale(&model, None)
-            .unwrap();
+        let compat_spec =
+            scale::ExactScaler::new(scale::ScalePolicy::Compat(scale::CompatPolicy::standard()))
+                .scale(&model, None)
+                .unwrap();
         let c0 = compat_spec.columns.first().unwrap();
         assert_eq!(c0.lower_side, domain::Endpoint::Free);
         assert_eq!(c0.upper_side, domain::Endpoint::Finite(-5));
@@ -2168,20 +2165,20 @@ mod tests {
 
     #[test]
     fn snap_policy_and_abort_flag_work() {
-        let cols = vec![RawColumn::new(
+        let cols = vec![raw::RawColumn::new(
             "x",
-            RawVarKind::Continuous,
-            RawBounds::new(Some(dec("0")), Some(dec("10"))),
+            raw::RawVarKind::Continuous,
+            raw::RawBounds::new(Some(dec("0")), Some(dec("10"))),
         )];
-        let rows = vec![RawRow::at_most(
+        let rows = vec![raw::RawRow::at_most(
             "r",
             vec![(0, dec("1.000000000001"))],
             dec("5"),
         )];
-        let model = RawModel::new("snap", cols, rows, Vec::new()).unwrap();
+        let model = raw::RawModel::new("snap", cols, rows, Vec::new()).unwrap();
 
-        let snapped = ExactScaler::new(ScalePolicy::Snap)
-            .with_snap_digits(SnapDigits::new(6).unwrap())
+        let snapped = scale::ExactScaler::new(scale::ScalePolicy::Snap)
+            .with_snap_digits(scale::SnapDigits::new(6).unwrap())
             .scale(&model, None)
             .unwrap();
         assert_eq!(
@@ -2191,11 +2188,15 @@ mod tests {
 
         let abort = AtomicBool::new(true);
         assert!(matches!(
-            ExactScaler::exact().scale(&model, Some(&abort)),
-            Err(ScaleError::Aborted)
+            scale::ExactScaler::exact().scale(&model, Some(&abort)),
+            Err(scale::ScaleError::Aborted)
         ));
         abort.store(false, Ordering::Release);
-        assert!(ExactScaler::exact().scale(&model, Some(&abort)).is_ok());
+        assert!(
+            scale::ExactScaler::exact()
+                .scale(&model, Some(&abort))
+                .is_ok()
+        );
     }
 
     proptest! {
@@ -2216,24 +2217,24 @@ mod tests {
             let lo0 = dec_frac(0);
             let hi0 = dec_frac(20 * scale_pow + 3);
             let cols = vec![
-                RawColumn::new("x0", RawVarKind::Continuous, RawBounds::new(Some(lo0), Some(hi0))),
-                RawColumn::new("x1", RawVarKind::Integer, RawBounds::new(Some(decimal::Decimal::integer(0)), Some(decimal::Decimal::integer(10)))),
+                raw::RawColumn::new("x0", raw::RawVarKind::Continuous, raw::RawBounds::new(Some(lo0), Some(hi0))),
+                raw::RawColumn::new("x1", raw::RawVarKind::Integer, raw::RawBounds::new(Some(decimal::Decimal::integer(0)), Some(decimal::Decimal::integer(10)))),
             ];
             let rhs_num = a0 * x0_num + a1 * x1_num * scale_pow;
-            let rows = vec![RawRow::equal(
+            let rows = vec![raw::RawRow::equal(
                 "eq",
                 vec![(0, dec_frac(a0)), (1, dec_frac(a1))],
                 decimal::Decimal::integer(rhs_num).shifted(-i32::try_from(denom * 2).unwrap()).unwrap(),
             )];
-            let sense = if sense_max { RawSense::Maximize } else { RawSense::Minimize };
-            let objs = vec![RawObjective::new(
+            let sense = if sense_max { raw::RawSense::Maximize } else { raw::RawSense::Minimize };
+            let objs = vec![raw::RawObjective::new(
                 "obj",
                 sense,
                 vec![(0, dec_frac(c0)), (1, dec_frac(c1))],
                 dec_frac(17),
             )];
-            let model = RawModel::new("prop", cols, rows, objs).unwrap();
-            let spec = ExactScaler::exact().scale(&model, None).unwrap();
+            let model = raw::RawModel::new("prop", cols, rows, objs).unwrap();
+            let spec = scale::ExactScaler::exact().scale(&model, None).unwrap();
 
             let x0 = number::Rational::new(i128::from(x0_num), i128::from(scale_pow)).unwrap();
             let x1 = number::Rational::from(x1_num);

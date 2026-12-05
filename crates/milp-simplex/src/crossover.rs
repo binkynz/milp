@@ -394,7 +394,7 @@ fn beats(cand_ewma: u64, inc_ewma: u64, cand_slot: usize, inc_slot: usize, spec:
 
 #[cfg(test)]
 mod tests {
-    use super::{Arm, Crossover, Observation, Phase, Spec};
+    use crate::crossover;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     enum TestArm {
@@ -403,7 +403,7 @@ mod tests {
         Slow,
     }
 
-    impl Arm for TestArm {
+    impl crossover::Arm for TestArm {
         const ALL: &'static [Self] = &[TestArm::Fast, TestArm::Medium, TestArm::Slow];
 
         fn slot(self) -> usize {
@@ -415,8 +415,8 @@ mod tests {
         }
     }
 
-    fn spec() -> Spec {
-        Spec {
+    fn spec() -> crossover::Spec {
+        crossover::Spec {
             probe_steps: 4,
             hold_steps: 8,
             max_hold_steps: 64,
@@ -436,19 +436,19 @@ mod tests {
 
     #[test]
     fn converges_to_cheapest_arm_and_backs_off_losing_probes() {
-        let mut ctrl = Crossover::new(spec(), TestArm::Slow);
-        assert_eq!(ctrl.phase(), Phase::Seed(TestArm::Slow));
+        let mut ctrl = crossover::Crossover::new(spec(), TestArm::Slow);
+        assert_eq!(ctrl.phase(), crossover::Phase::Seed(TestArm::Slow));
 
         for _ in 0..4 {
             let active = ctrl.active();
-            ctrl.observe(Observation {
+            ctrl.observe(crossover::Observation {
                 work: work_for(active),
                 steps: 1,
             });
         }
         assert_eq!(
             ctrl.phase(),
-            Phase::Hold {
+            crossover::Phase::Hold {
                 active: TestArm::Slow,
                 shifts: 0,
                 countdown: 8,
@@ -457,14 +457,14 @@ mod tests {
 
         for _ in 0..8 {
             let active = ctrl.active();
-            ctrl.observe(Observation {
+            ctrl.observe(crossover::Observation {
                 work: work_for(active),
                 steps: 1,
             });
         }
         assert_eq!(
             ctrl.phase(),
-            Phase::Probe {
+            crossover::Phase::Probe {
                 candidate: TestArm::Fast,
                 remaining: 4,
             }
@@ -472,7 +472,7 @@ mod tests {
 
         for _ in 0..4 {
             let active = ctrl.active();
-            ctrl.observe(Observation {
+            ctrl.observe(crossover::Observation {
                 work: work_for(active),
                 steps: 1,
             });
@@ -480,7 +480,7 @@ mod tests {
         assert_eq!(ctrl.incumbent(), TestArm::Fast);
         assert_eq!(
             ctrl.phase(),
-            Phase::Hold {
+            crossover::Phase::Hold {
                 active: TestArm::Fast,
                 shifts: 0,
                 countdown: 8,
@@ -490,7 +490,7 @@ mod tests {
         // Hold expires and probes Medium (unseen); Medium loses and hold backs off (shifts = 1, 16).
         for _ in 0..12 {
             let active = ctrl.active();
-            ctrl.observe(Observation {
+            ctrl.observe(crossover::Observation {
                 work: work_for(active),
                 steps: 1,
             });
@@ -498,7 +498,7 @@ mod tests {
         assert_eq!(ctrl.incumbent(), TestArm::Fast);
         assert_eq!(
             ctrl.phase(),
-            Phase::Hold {
+            crossover::Phase::Hold {
                 active: TestArm::Fast,
                 shifts: 1,
                 countdown: 16,
@@ -508,45 +508,45 @@ mod tests {
 
     #[test]
     fn hysteresis_prevents_switching_within_margin_and_canonical_slot_breaks_zero_margin_ties() {
-        let mut ctrl = Crossover::new(spec(), TestArm::Medium);
+        let mut ctrl = crossover::Crossover::new(spec(), TestArm::Medium);
         // Seed Medium at work 100.
         for _ in 0..4 {
-            ctrl.observe(Observation {
+            ctrl.observe(crossover::Observation {
                 work: 100,
                 steps: 1,
             });
         }
         // Hold 8 steps at 100, then Probe Fast for 4 steps at 90 (only 10% better < 15% margin).
         for _ in 0..8 {
-            ctrl.observe(Observation {
+            ctrl.observe(crossover::Observation {
                 work: 100,
                 steps: 1,
             });
         }
         assert_eq!(
             ctrl.phase(),
-            Phase::Probe {
+            crossover::Phase::Probe {
                 candidate: TestArm::Fast,
                 remaining: 4,
             }
         );
         for _ in 0..4 {
-            ctrl.observe(Observation { work: 90, steps: 1 });
+            ctrl.observe(crossover::Observation { work: 90, steps: 1 });
         }
         assert_eq!(ctrl.incumbent(), TestArm::Medium);
 
         // With 1:1 margin, exact tie switches to lower canonical slot (Fast slot 0 < Medium slot 1).
-        let zero_margin = Spec {
+        let zero_margin = crossover::Spec {
             margin_num: 1,
             margin_den: 1,
             ..spec()
         };
-        let mut tie_ctrl = Crossover::new(zero_margin, TestArm::Medium);
+        let mut tie_ctrl = crossover::Crossover::new(zero_margin, TestArm::Medium);
         for _ in 0..12 {
-            tie_ctrl.observe(Observation { work: 50, steps: 1 });
+            tie_ctrl.observe(crossover::Observation { work: 50, steps: 1 });
         }
         for _ in 0..4 {
-            tie_ctrl.observe(Observation { work: 50, steps: 1 });
+            tie_ctrl.observe(crossover::Observation { work: 50, steps: 1 });
         }
         assert_eq!(tie_ctrl.incumbent(), TestArm::Fast);
     }
@@ -554,7 +554,7 @@ mod tests {
     #[test]
     fn strict_prefix_identical_across_horizons() {
         let run = |steps: usize| {
-            let mut ctrl = Crossover::new(spec(), TestArm::Medium);
+            let mut ctrl = crossover::Crossover::new(spec(), TestArm::Medium);
             let mut trace = Vec::with_capacity(steps);
             for step in 0..steps {
                 let active = ctrl.active();
@@ -571,7 +571,7 @@ mod tests {
                         TestArm::Slow => 120,
                     }
                 };
-                ctrl.observe(Observation { work, steps: 1 });
+                ctrl.observe(crossover::Observation { work, steps: 1 });
                 trace.push((active, ctrl.phase()));
             }
             trace

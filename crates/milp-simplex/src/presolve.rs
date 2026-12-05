@@ -2210,27 +2210,30 @@ mod tests {
 
     use proptest::prelude::*;
 
-    use crate::model::builder;
-    use crate::model::builder::fixture::{between, bounds, terms};
-    use crate::presolve::{self, Outcome};
-    use crate::{column, engine, exact, outcome, row, solve};
+    use crate::model::builder::{self, fixture};
+    use crate::{column, engine, exact, outcome, presolve, row, solve};
 
     #[test]
     fn row_and_objective_gcd_and_fixed_vars_preserve_exact_optimum() {
         let mut b = builder::Builder::new();
-        let x = b.column(bounds(3, 3)).unwrap();
-        let y = b.column(bounds(0, 10)).unwrap();
-        let z = b.column(bounds(0, 10)).unwrap();
+        let x = b.column(fixture::bounds(3, 3)).unwrap();
+        let y = b.column(fixture::bounds(0, 10)).unwrap();
+        let z = b.column(fixture::bounds(0, 10)).unwrap();
         // 2*x + 4*y + 6*z >= 14  =>  4*y + 6*z >= 8  =>  2*y + 3*z >= 4
-        b.row(terms([(x, 2), (y, 4), (z, 6)]), row::Range::AtLeast(14))
-            .unwrap();
+        b.row(
+            fixture::terms([(x, 2), (y, 4), (z, 6)]),
+            row::Range::AtLeast(14),
+        )
+        .unwrap();
         // Redundant row: y + z <= 100
-        b.row(terms([(y, 1), (z, 1)]), row::Range::AtMost(100))
+        b.row(fixture::terms([(y, 1), (z, 1)]), row::Range::AtMost(100))
             .unwrap();
-        let (b, _) = b.objective(terms([(x, 10), (y, 6), (z, 12)])).unwrap();
+        let (b, _) = b
+            .objective(fixture::terms([(x, 10), (y, 6), (z, 12)]))
+            .unwrap();
         let orig = Arc::new(b.build());
 
-        let Outcome::Presolved(presolved) = presolve::presolve(&orig) else {
+        let presolve::Outcome::Presolved(presolved) = presolve::presolve(&orig) else {
             panic!("expected feasible presolved model");
         };
         assert_eq!(presolved.stats().fixed_vars, 1);
@@ -2276,17 +2279,17 @@ mod tests {
     #[test]
     fn forcing_row_infeasible_detected_by_presolve() {
         let mut b = builder::Builder::new();
-        let x = b.column(bounds(0, 2)).unwrap();
-        let y = b.column(bounds(0, 2)).unwrap();
+        let x = b.column(fixture::bounds(0, 2)).unwrap();
+        let y = b.column(fixture::bounds(0, 2)).unwrap();
         // Row 0 forces x = 2, y = 2 (act_max = 4 == 4), then Row 1 (x + 2*y <= 5) is violated (6 > 5).
-        b.row(terms([(x, 1), (y, 1)]), row::Range::Equal(4))
+        b.row(fixture::terms([(x, 1), (y, 1)]), row::Range::Equal(4))
             .unwrap();
-        b.row(terms([(x, 1), (y, 2)]), row::Range::AtMost(5))
+        b.row(fixture::terms([(x, 1), (y, 2)]), row::Range::AtMost(5))
             .unwrap();
-        let (b, _) = b.objective(terms([(x, 1), (y, 1)])).unwrap();
+        let (b, _) = b.objective(fixture::terms([(x, 1), (y, 1)])).unwrap();
         let orig = b.build();
 
-        assert_eq!(presolve::presolve(&orig), Outcome::Infeasible);
+        assert_eq!(presolve::presolve(&orig), presolve::Outcome::Infeasible);
     }
 
     #[test]
@@ -2294,25 +2297,30 @@ mod tests {
         let mut b = builder::Builder::new();
         let free = b
             .steered(
-                bounds(-1000, 1000),
+                fixture::bounds(-1000, 1000),
                 column::Steering {
                     lower: true,
                     upper: true,
                 },
             )
             .unwrap();
-        let x1 = b.column(bounds(0, 5)).unwrap();
-        let x2 = b.column(bounds(0, 5)).unwrap();
+        let x1 = b.column(fixture::bounds(0, 5)).unwrap();
+        let x2 = b.column(fixture::bounds(0, 5)).unwrap();
         // free + 2*x1 + 2*x2 = 10 => free = 10 - 2*x1 - 2*x2
-        b.row(terms([(free, 1), (x1, 2), (x2, 2)]), row::Range::Equal(10))
-            .unwrap();
+        b.row(
+            fixture::terms([(free, 1), (x1, 2), (x2, 2)]),
+            row::Range::Equal(10),
+        )
+        .unwrap();
         // x1 + x2 >= 3
-        b.row(terms([(x1, 1), (x2, 1)]), row::Range::AtLeast(3))
+        b.row(fixture::terms([(x1, 1), (x2, 1)]), row::Range::AtLeast(3))
             .unwrap();
-        let (b, _) = b.objective(terms([(free, 3), (x1, 10), (x2, 10)])).unwrap();
+        let (b, _) = b
+            .objective(fixture::terms([(free, 3), (x1, 10), (x2, 10)]))
+            .unwrap();
         let orig = b.build();
 
-        let Outcome::Presolved(presolved) = presolve::presolve(&orig) else {
+        let presolve::Outcome::Presolved(presolved) = presolve::presolve(&orig) else {
             panic!("expected reduced");
         };
         assert_eq!(presolved.stats().free_col_singletons, 1);
@@ -2339,28 +2347,36 @@ mod tests {
     fn steered_row_retains_written_bound_against_dual_fixing_and_emission() {
         let m = 1_i64 << 50;
         let mut b = builder::Builder::new();
-        let w = b.column(bounds(0, 0)).unwrap();
+        let w = b.column(fixture::bounds(0, 0)).unwrap();
         let x = b
             .steered(
-                bounds(-2 * m, 2 * m),
+                fixture::bounds(-2 * m, 2 * m),
                 column::Steering {
                     lower: true,
                     upper: true,
                 },
             )
             .unwrap();
-        let y = b.column(bounds(m, m + 10)).unwrap();
-        let z = b.column(bounds(0, 1000)).unwrap();
+        let y = b.column(fixture::bounds(m, m + 10)).unwrap();
+        let z = b.column(fixture::bounds(0, 1000)).unwrap();
         // R1: -m - 100 <= w + x + y <= m (lower bound is below steering activity -m)
-        b.row(terms([(w, 1), (x, 1), (y, 1)]), between(-m - 100, m))
-            .unwrap();
+        b.row(
+            fixture::terms([(w, 1), (x, 1), (y, 1)]),
+            fixture::between(-m - 100, m),
+        )
+        .unwrap();
         // R2: x + z >= -2m
-        b.row(terms([(x, 1), (z, 1)]), row::Range::AtLeast(-2 * m))
+        b.row(
+            fixture::terms([(x, 1), (z, 1)]),
+            row::Range::AtLeast(-2 * m),
+        )
+        .unwrap();
+        let (b, _) = b
+            .lp_objective(fixture::terms([(x, 100), (y, 1), (z, 1)]))
             .unwrap();
-        let (b, _) = b.lp_objective(terms([(x, 100), (y, 1), (z, 1)])).unwrap();
         let orig = Arc::new(b.build());
 
-        let Outcome::Presolved(presolved) = presolve::presolve(&orig) else {
+        let presolve::Outcome::Presolved(presolved) = presolve::presolve(&orig) else {
             panic!("expected presolved outcome");
         };
         assert_eq!(presolved.stats().fixed_vars, 1);
@@ -2368,7 +2384,7 @@ mod tests {
         assert_eq!(presolved.model().rows(), 2);
         assert_eq!(
             presolved.reduced_rows().first().map(|r| r.range),
-            Some(between(-m - 100, m))
+            Some(fixture::between(-m - 100, m))
         );
         assert_eq!(
             presolved.reduced_rows().get(1).map(|r| r.range),
@@ -2411,7 +2427,7 @@ mod tests {
                         (lo, hi, column::Steering::NONE)
                     }
                 };
-                let boxed = bounds(lo, hi);
+                let boxed = fixture::bounds(lo, hi);
                 let id = if steer.any() {
                     b.steered(boxed, steer).unwrap()
                 } else {
@@ -2437,9 +2453,9 @@ mod tests {
                     0 => row::Range::Equal(rhs),
                     1 => row::Range::AtLeast(rhs),
                     2 => row::Range::AtMost(rhs),
-                    _ => between(rhs, rhs + 5),
+                    _ => fixture::between(rhs, rhs + 5),
                 };
-                if b.row(terms(pairs), range).is_err() {
+                if b.row(fixture::terms(pairs), range).is_err() {
                     row_ok = false;
                     break;
                 }
@@ -2455,7 +2471,7 @@ mod tests {
                     (c != 0).then_some((id, c))
                 })
                 .collect();
-            let Ok((b, _)) = b.lp_objective(terms(obj_pairs)) else {
+            let Ok((b, _)) = b.lp_objective(fixture::terms(obj_pairs)) else {
                 return Ok(());
             };
             let orig = Arc::new(b.build());
@@ -2471,13 +2487,13 @@ mod tests {
             let orig_out = orig_eng.solve(req).unwrap();
 
             match presolve::presolve(&orig) {
-                Outcome::Infeasible => {
+                presolve::Outcome::Infeasible => {
                     prop_assert!(
                         !matches!(orig_out, outcome::Outcome::Optimal(_)),
                         "presolve reported infeasible while direct solve was {orig_out:?}"
                     );
                 }
-                Outcome::Presolved(presolved) => {
+                presolve::Outcome::Presolved(presolved) => {
                     let red = Arc::new(presolved.model().clone());
                     let mut red_eng = engine::Engine::new(Arc::clone(&red), engine::settings::Settings::default());
                     let red_out = red_eng.solve(req).unwrap();
@@ -2514,7 +2530,7 @@ mod tests {
                         _ => {}
                     }
                 }
-                Outcome::Cancelled => unreachable!("uncancelled presolve never cancels"),
+                presolve::Outcome::Cancelled => unreachable!("uncancelled presolve never cancels"),
             }
         }
     }
@@ -2522,19 +2538,21 @@ mod tests {
     #[test]
     fn equality_doubleton_substitutes_and_transfers_bounds_exactly() {
         let mut b = builder::Builder::new();
-        let x = b.column(bounds(0, 10)).unwrap();
-        let y = b.column(bounds(2, 20)).unwrap();
-        let z = b.column(bounds(0, 10)).unwrap();
+        let x = b.column(fixture::bounds(0, 10)).unwrap();
+        let y = b.column(fixture::bounds(2, 20)).unwrap();
+        let z = b.column(fixture::bounds(0, 10)).unwrap();
         // y - x == 4  =>  y = 4 + x, with y in [2, 20] => x in [-2, 16] intersected with [0, 10] => x in [0, 10].
-        b.row(terms([(y, 1), (x, -1)]), row::Range::Equal(4))
+        b.row(fixture::terms([(y, 1), (x, -1)]), row::Range::Equal(4))
             .unwrap();
         // y + z >= 11  =>  (4 + x) + z >= 11  =>  x + z >= 7
-        b.row(terms([(y, 1), (z, 1)]), row::Range::AtLeast(11))
+        b.row(fixture::terms([(y, 1), (z, 1)]), row::Range::AtLeast(11))
             .unwrap();
-        let (b, _) = b.objective(terms([(x, 1), (y, 3), (z, 2)])).unwrap();
+        let (b, _) = b
+            .objective(fixture::terms([(x, 1), (y, 3), (z, 2)]))
+            .unwrap();
         let orig = Arc::new(b.build());
 
-        let Outcome::Presolved(presolved) = presolve::presolve(&orig) else {
+        let presolve::Outcome::Presolved(presolved) = presolve::presolve(&orig) else {
             panic!("expected presolved");
         };
         assert_eq!(presolved.stats().doubletons, 1);
@@ -2589,20 +2607,20 @@ mod tests {
     #[test]
     fn degree_two_equality_doubleton_substitutes_and_postsolves_exactly() {
         let mut b = builder::Builder::new();
-        let x = b.column(bounds(0, 10)).unwrap();
-        let y = b.column(bounds(1, 20)).unwrap();
-        let z = b.column(bounds(0, 10)).unwrap();
-        let w = b.column(bounds(0, 10)).unwrap();
+        let x = b.column(fixture::bounds(0, 10)).unwrap();
+        let y = b.column(fixture::bounds(1, 20)).unwrap();
+        let z = b.column(fixture::bounds(0, 10)).unwrap();
+        let w = b.column(fixture::bounds(0, 10)).unwrap();
         // y - x == 3 => y = 3 + x
-        b.row(terms([(y, 1), (x, -1)]), row::Range::Equal(3))
+        b.row(fixture::terms([(y, 1), (x, -1)]), row::Range::Equal(3))
             .unwrap();
         // y appears in two other rows: y + z >= 8, y + w >= 9
-        b.row(terms([(y, 1), (z, 1)]), row::Range::AtLeast(8))
+        b.row(fixture::terms([(y, 1), (z, 1)]), row::Range::AtLeast(8))
             .unwrap();
-        b.row(terms([(y, 1), (w, 1)]), row::Range::AtLeast(9))
+        b.row(fixture::terms([(y, 1), (w, 1)]), row::Range::AtLeast(9))
             .unwrap();
         let (b, _) = b
-            .objective(terms([(x, 1), (y, 2), (z, 5), (w, 5)]))
+            .objective(fixture::terms([(x, 1), (y, 2), (z, 5), (w, 5)]))
             .unwrap();
         let orig = Arc::new(b.build());
 
@@ -2660,25 +2678,33 @@ mod tests {
     #[test]
     fn scaled_parallel_columns_merge_and_restore_dyadic_exactly() {
         let mut b = builder::Builder::new();
-        let x = b.column(bounds(0, 1)).unwrap();
-        let y = b.column(bounds(0, 4)).unwrap();
-        let w = b.column(bounds(0, 5)).unwrap();
+        let x = b.column(fixture::bounds(0, 1)).unwrap();
+        let y = b.column(fixture::bounds(0, 4)).unwrap();
+        let w = b.column(fixture::bounds(0, 5)).unwrap();
         // A_y = 3 * A_x and c_y = 3 * c_x; w prevents dual-fixing of the merged variable.
-        b.row(terms([(x, 2), (y, 6), (w, 1)]), row::Range::AtLeast(8))
+        b.row(
+            fixture::terms([(x, 2), (y, 6), (w, 1)]),
+            row::Range::AtLeast(8),
+        )
+        .unwrap();
+        b.row(
+            fixture::terms([(x, -1), (y, -3), (w, 1)]),
+            row::Range::AtMost(-1),
+        )
+        .unwrap();
+        let (b, _) = b
+            .objective(fixture::terms([(x, 2), (y, 6), (w, 1)]))
             .unwrap();
-        b.row(terms([(x, -1), (y, -3), (w, 1)]), row::Range::AtMost(-1))
-            .unwrap();
-        let (b, _) = b.objective(terms([(x, 2), (y, 6), (w, 1)])).unwrap();
         let orig = Arc::new(b.build());
 
-        let super::Outcome::Presolved(presolved) = super::presolve(&orig) else {
+        let presolve::Outcome::Presolved(presolved) = presolve::presolve(&orig) else {
             panic!("expected presolved");
         };
         assert!(presolved.stats().parallel_cols >= 1);
         assert!(presolved.stack().steps().iter().any(|step| {
             matches!(
                 step,
-                super::Reduction::ParallelScaledMerged { scale, .. } if scale.get() == 3
+                presolve::Reduction::ParallelScaledMerged { scale, .. } if scale.get() == 3
             )
         }));
 
@@ -2699,25 +2725,27 @@ mod tests {
     #[test]
     fn degree_two_equality_doubleton_skips_high_degree_partner() {
         let mut b = builder::Builder::new();
-        let e = b.column(bounds(0, 10)).unwrap();
-        let k = b.column(bounds(0, 10)).unwrap();
-        let s: Vec<_> = (0..5).map(|_| b.column(bounds(0, 10)).unwrap()).collect();
-        b.row(terms([(e, 1), (k, -1)]), row::Range::Equal(1))
+        let e = b.column(fixture::bounds(0, 10)).unwrap();
+        let k = b.column(fixture::bounds(0, 10)).unwrap();
+        let s: Vec<_> = (0..5)
+            .map(|_| b.column(fixture::bounds(0, 10)).unwrap())
+            .collect();
+        b.row(fixture::terms([(e, 1), (k, -1)]), row::Range::Equal(1))
             .unwrap();
         b.row(
-            terms([(e, 1), (*s.first().unwrap(), 1)]),
+            fixture::terms([(e, 1), (*s.first().unwrap(), 1)]),
             row::Range::AtLeast(2),
         )
         .unwrap();
         for &si in &s {
-            b.row(terms([(k, 1), (si, 1)]), row::Range::AtLeast(3))
+            b.row(fixture::terms([(k, 1), (si, 1)]), row::Range::AtLeast(3))
                 .unwrap();
         }
-        let (b, _) = b.objective(terms([(e, 1), (k, 1)])).unwrap();
+        let (b, _) = b.objective(fixture::terms([(e, 1), (k, 1)])).unwrap();
         let orig = Arc::new(b.build());
 
-        let mut working = super::Working::from_model(&orig);
+        let mut working = presolve::Working::from_model(&orig);
         let outcome = working.try_substitute_doubleton(0, 1, (0, 1), (1, -1), 2);
-        assert_eq!(outcome, super::SingletonOutcome::Kept);
+        assert_eq!(outcome, presolve::SingletonOutcome::Kept);
     }
 }

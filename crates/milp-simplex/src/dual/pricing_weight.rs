@@ -718,7 +718,8 @@ mod tests {
     mod update {
         use crate::counter;
         use crate::dual::{pricing, pricing_weight as weight};
-        use crate::index::{self, Key as _};
+        use crate::index;
+        use crate::index::Key as _;
         use crate::sparse::scattered;
         use crate::tolerance;
 
@@ -1066,9 +1067,9 @@ mod tests {
 
     use crate::counter;
     use crate::dual::{pricing, pricing_weight as weight};
-    use crate::index::{self, Key as _};
+    use crate::index::Key as _;
     use crate::sparse::scattered;
-    use crate::{basis, tolerance};
+    use crate::{basis, index, tolerance};
 
     // The default pricing tolerances with another weight floor.
     fn floored(floor: f64) -> tolerance::Pricing {

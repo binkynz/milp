@@ -873,7 +873,8 @@ impl Tally {
 #[cfg(test)]
 mod tests {
     use crate::dual::{pivot, pricing_selection as selection};
-    use crate::index::{self, Key as _};
+    use crate::index;
+    use crate::index::Key as _;
 
     fn chosen(candidates: &[(u32, f64)]) -> selection::Choice {
         candidates

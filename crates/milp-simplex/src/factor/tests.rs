@@ -1,16 +1,17 @@
 mod product {
-    use crate::factor::{Factor, route};
-    use crate::index::{self, Key as _};
+    use crate::factor::{self, route};
+    use crate::index;
+    use crate::index::Key as _;
     use crate::sparse::scattered;
 
     pub(super) struct ProductForm {
-        base: Factor,
+        base: factor::Factor,
         etas: Vec<(usize, f64, Vec<(usize, f64)>)>,
         rows: u32,
     }
 
     impl ProductForm {
-        pub(super) fn new(base: Factor, rows: u32) -> ProductForm {
+        pub(super) fn new(base: factor::Factor, rows: u32) -> ProductForm {
             ProductForm {
                 base,
                 etas: Vec::new(),
@@ -92,9 +93,9 @@ mod product {
 }
 mod refactor {
     use crate::engine::settings;
-    use crate::factor::tests::{Problem, small};
-    use crate::factor::{Factor, policy, route};
-    use crate::index::{self, Key as _};
+    use crate::factor::{self, policy, route, tests};
+    use crate::index;
+    use crate::index::Key as _;
     use crate::sparse::scattered;
     use crate::tolerance;
 
@@ -185,8 +186,8 @@ mod refactor {
     }
 
     // A dense block, so that an update grows the factor and the amortised account moves.
-    fn dense() -> Problem {
-        small(
+    fn dense() -> tests::Problem {
+        tests::small(
             &[(0, 1), (0, 1), (0, 1), (0, 1)],
             &[
                 &[(0, 4), (1, 1), (2, 1), (3, 1)],
@@ -203,7 +204,7 @@ mod refactor {
     fn only_the_paths_solves_move_the_amortised_account() {
         let problem = dense();
         let mut basic = problem.slack();
-        let mut factor = Factor::new(
+        let mut factor = factor::Factor::new(
             problem.rows,
             problem.structurals,
             settings::Hypersparsity::On,
@@ -242,14 +243,12 @@ mod refactor {
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::engine::settings;
-use crate::factor::{Factor, Factorised, policy, route};
-use crate::index::{self, Key as _};
+use crate::factor::{self, policy, route};
+use crate::index::Key as _;
 use crate::model::builder::fixture::generator::catalogue;
-use crate::model::builder::fixture::{self, bounds, terms};
-use crate::model::{Model, builder};
-use crate::row::Range;
+use crate::model::builder::{self, fixture};
 use crate::sparse::{self, scattered};
-use crate::{column, tolerance};
+use crate::{column, index, model, row, tolerance};
 
 const FT_AGREEMENT: f64 = 1e-10;
 
@@ -282,7 +281,7 @@ struct Problem {
 }
 
 impl Problem {
-    fn from_model(name: &str, model: &Model) -> Problem {
+    fn from_model(name: &str, model: &model::Model) -> Problem {
         let unscaled = model.by_column().map(|value| value as f64);
         let mut extremes = vec![(f64::INFINITY, 0.0_f64); model.rows() as usize];
         for column in 0..unscaled.count() {
@@ -349,8 +348,8 @@ impl Problem {
         basic
     }
 
-    fn factor(&self) -> Factor {
-        Factor::new(
+    fn factor(&self) -> factor::Factor {
+        factor::Factor::new(
             self.rows,
             self.structurals,
             settings::Hypersparsity::On,
@@ -515,7 +514,11 @@ impl Problem {
         worst / (1.0 + norm)
     }
 
-    fn solve(&self, factor: &mut Factor, rhs: &scattered::Scattered<index::Row>) -> Vec<f64> {
+    fn solve(
+        &self,
+        factor: &mut factor::Factor,
+        rhs: &scattered::Scattered<index::Row>,
+    ) -> Vec<f64> {
         let mut result = scattered::Scattered::new(self.rows);
         factor
             .ftran(rhs, &mut result, route::Purpose::Primal)
@@ -528,7 +531,7 @@ impl Problem {
         x
     }
 
-    fn solve_transposed(&self, factor: &mut Factor, rhs: &[f64]) -> Vec<f64> {
+    fn solve_transposed(&self, factor: &mut factor::Factor, rhs: &[f64]) -> Vec<f64> {
         let mut scattered = scattered::Scattered::new(self.rows);
         for (slot, &value) in (0_u32..).zip(rhs) {
             if value != 0.0 {
@@ -556,7 +559,7 @@ impl Problem {
 
     fn assert_nonsingular(
         &self,
-        factor: &mut Factor,
+        factor: &mut factor::Factor,
         basic: &index::Vec<index::Position, index::Var>,
         rng: &mut Rng,
     ) {
@@ -586,22 +589,22 @@ fn small(columns: &[(i64, i64)], rows: &[&[(usize, i64)]]) -> Problem {
     let mut builder = builder::Builder::new();
     let ids: Vec<column::Id> = columns
         .iter()
-        .map(|&(lower, upper)| builder.column(bounds(lower, upper)).unwrap())
+        .map(|&(lower, upper)| builder.column(fixture::bounds(lower, upper)).unwrap())
         .collect();
 
     for line in rows {
         builder
             .row(
-                terms(
+                fixture::terms(
                     line.iter()
                         .map(|&(column, value)| (*ids.get(column).unwrap(), value)),
                 ),
-                Range::AtMost(i64::MAX >> 12),
+                row::Range::AtMost(i64::MAX >> 12),
             )
             .unwrap();
     }
     let (builder, _) = builder
-        .objective(terms(ids.iter().map(|&id| (id, 1))))
+        .objective(fixture::terms(ids.iter().map(|&id| (id, 1))))
         .unwrap();
 
     Problem::from_model("small", &builder.build())
@@ -638,7 +641,7 @@ fn forrest_tomlin_agrees_with_product_form() {
         let mut ours = problem.factor();
         assert_eq!(
             ours.factorise(&mut basic, &problem.matrix).unwrap(),
-            Factorised::Complete
+            factor::Factorised::Complete
         );
 
         let mut base = problem.factor();
@@ -689,7 +692,7 @@ fn forrest_tomlin_agrees_with_product_form() {
                 refactors += 1;
                 assert_eq!(
                     ours.factorise(&mut basic, &problem.matrix).unwrap(),
-                    Factorised::Complete,
+                    factor::Factorised::Complete,
                     "{}",
                     problem.name
                 );
@@ -736,7 +739,7 @@ fn residuals_on_generator_bases() {
         let mut copy = basic.clone();
         assert_eq!(
             factor.factorise(&mut copy, &problem.matrix).unwrap(),
-            Factorised::Complete
+            factor::Factorised::Complete
         );
         problem.assert_nonsingular(&mut factor, &basic, &mut rng);
     }
@@ -994,7 +997,7 @@ fn kernel_scans_grow_linearly(build: fn(u32) -> Problem) {
 
         assert_eq!(
             factor.factorise(&mut basic, &problem.matrix).unwrap(),
-            Factorised::Complete
+            factor::Factorised::Complete
         );
         problem.assert_nonsingular(&mut factor, &basic, &mut Rng(3));
         factor.take_touched().kernel
@@ -1014,7 +1017,7 @@ fn kernel_scans_grow_linearly(build: fn(u32) -> Problem) {
 // pivot mismatch lasts the solve.
 #[test]
 fn a_raise_once_lasts_until_the_threshold_settles() {
-    let mut factor = Factor::new(
+    let mut factor = factor::Factor::new(
         1,
         1,
         settings::Hypersparsity::On,
@@ -1082,7 +1085,7 @@ fn duplicate_columns_are_repaired() {
     basic.push(problem.var(problem.structurals + 2));
 
     let mut factor = problem.factor();
-    let Factorised::Repaired { replacements } =
+    let factor::Factorised::Repaired { replacements } =
         factor.factorise(&mut basic, &problem.matrix).unwrap()
     else {
         panic!("duplicate columns factorised as complete");
@@ -1113,7 +1116,7 @@ fn column_emptied_by_logicals_is_repaired() {
     let mut factor = problem.factor();
     assert_eq!(
         factor.factorise(&mut basic, &problem.matrix).unwrap(),
-        Factorised::Repaired {
+        factor::Factorised::Repaired {
             replacements: vec![(index::Position::from_slot(1), problem.var(0))],
         }
     );
@@ -1142,7 +1145,7 @@ fn rank_one_block_is_repaired_twice() {
     let mut factor = problem.factor();
     assert_eq!(
         factor.factorise(&mut basic, &problem.matrix).unwrap(),
-        Factorised::Repaired {
+        factor::Factorised::Repaired {
             replacements: vec![
                 (index::Position::from_slot(1), problem.var(1)),
                 (index::Position::from_slot(2), problem.var(2)),
@@ -1190,7 +1193,10 @@ fn duplicated_generator_column_is_repaired() {
         let mut factor = problem.factor();
         let outcome = factor.factorise(&mut basic, &problem.matrix).unwrap();
         assert!(
-            matches!(outcome, Factorised::Repaired { ref replacements } if !replacements.is_empty()),
+            matches!(
+                outcome,
+                factor::Factorised::Repaired { ref replacements } if !replacements.is_empty()
+            ),
             "{}: {outcome:?}",
             problem.name
         );
@@ -1310,7 +1316,7 @@ fn threshold_defers_a_small_row_singleton() {
     let mut factor = problem.factor();
     assert_eq!(
         factor.factorise(&mut basic, &problem.matrix).unwrap(),
-        Factorised::Complete
+        factor::Factorised::Complete
     );
     assert_ne!(factor.factors.upper.rank(index::Row::from_slot(0)), Some(0));
     problem.assert_nonsingular(&mut factor, &basic, &mut Rng(8));
@@ -1542,7 +1548,7 @@ fn dense_trailing_block_lu_solves_and_repairs_singular() {
         (0..n).map(|c| problem.var(c)).collect();
     assert_eq!(
         factor.factorise(&mut basic, &problem.matrix).unwrap(),
-        Factorised::Complete
+        factor::Factorised::Complete
     );
     problem.assert_nonsingular(&mut factor, &basic, &mut Rng(11));
 
@@ -1572,7 +1578,7 @@ fn dense_trailing_block_lu_solves_and_repairs_singular() {
         sing_factor
             .factorise(&mut sing_basic, &sing.matrix)
             .unwrap(),
-        Factorised::Repaired { .. }
+        factor::Factorised::Repaired { .. }
     ));
     sing.assert_nonsingular(&mut sing_factor, &sing_basic, &mut Rng(12));
 }
@@ -1609,7 +1615,7 @@ fn cancelled_factorise_leaves_basic_intact_and_recovers_on_retry() {
         factor
             .factorise_with_cancel(&mut basic, &problem.matrix, Some(&flag))
             .unwrap(),
-        Factorised::Cancelled
+        factor::Factorised::Cancelled
     );
     assert_eq!(basic, original);
 
@@ -1619,7 +1625,7 @@ fn cancelled_factorise_leaves_basic_intact_and_recovers_on_retry() {
         factor
             .factorise_with_cancel(&mut basic, &problem.matrix, Some(&flag))
             .unwrap(),
-        Factorised::Repaired { .. }
+        factor::Factorised::Repaired { .. }
     ));
     problem.assert_nonsingular(&mut factor, &basic, &mut Rng(99));
 }
@@ -1649,7 +1655,7 @@ fn mid_elimination_cancellation_polls_past_step_zero_and_clears_factors() {
         factor
             .factorise_with_cancel(&mut basic, &problem.matrix, Some(&flag))
             .unwrap(),
-        Factorised::Cancelled
+        factor::Factorised::Cancelled
     );
     assert!(flag.load(Ordering::Relaxed));
     assert_eq!(basic, original);
@@ -1661,7 +1667,7 @@ fn mid_elimination_cancellation_polls_past_step_zero_and_clears_factors() {
         factor
             .factorise_with_cancel(&mut basic, &problem.matrix, Some(&flag))
             .unwrap(),
-        Factorised::Complete
+        factor::Factorised::Complete
     );
     problem.assert_nonsingular(&mut factor, &basic, &mut Rng(101));
 }
@@ -1702,7 +1708,7 @@ fn cancelled_repair_loop_rolls_back_non_empty_replacements_and_clears_factors() 
         factor
             .factorise_with_cancel(&mut basic, &problem.matrix, Some(&flag))
             .unwrap(),
-        Factorised::Cancelled
+        factor::Factorised::Cancelled
     );
     assert!(flag.load(Ordering::Relaxed));
     assert_eq!(basic, original);
@@ -1714,7 +1720,7 @@ fn cancelled_repair_loop_rolls_back_non_empty_replacements_and_clears_factors() 
         factor
             .factorise_with_cancel(&mut basic, &problem.matrix, Some(&flag))
             .unwrap(),
-        Factorised::Repaired { .. }
+        factor::Factorised::Repaired { .. }
     ));
     problem.assert_nonsingular(&mut factor, &basic, &mut Rng(103));
 }

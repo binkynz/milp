@@ -1913,9 +1913,7 @@ pub(crate) mod fixture {
 #[cfg(test)]
 mod tests {
     use crate::index::Key as _;
-    use crate::model::builder;
-    use crate::model::builder::fixture::{between, bounds, terms};
-    use crate::row::Range;
+    use crate::model::builder::{self, fixture};
     use crate::{column, index, objective, row};
 
     const BOUND: i64 = column::Bounds::LIMIT;
@@ -1923,18 +1921,18 @@ mod tests {
     #[test]
     fn a_clipped_row_beyond_the_magnitude_limit_is_not_representable() {
         let mut builder = builder::Builder::new();
-        let x = builder.column(bounds(0, BOUND)).unwrap();
+        let x = builder.column(fixture::bounds(0, BOUND)).unwrap();
 
         assert_eq!(
-            builder.row(terms([(x, 2)]), Range::AtLeast(0)),
+            builder.row(fixture::terms([(x, 2)]), row::Range::AtLeast(0)),
             Err(builder::Error::RowNotRepresentable {
-                range: Range::AtLeast(0),
+                range: row::Range::AtLeast(0),
                 activity_lower: 0,
                 activity_upper: 2 * i128::from(BOUND),
             })
         );
         assert_eq!(
-            builder.row(terms([(x, 2)]), between(0, BOUND)),
+            builder.row(fixture::terms([(x, 2)]), fixture::between(0, BOUND)),
             Ok(row::Id::new(0))
         );
     }
@@ -1942,18 +1940,21 @@ mod tests {
     #[test]
     fn unknown_column() {
         let mut donor = builder::Builder::new();
-        let _ = donor.column(bounds(0, 1)).unwrap();
-        let foreign = donor.column(bounds(0, 1)).unwrap();
+        let _ = donor.column(fixture::bounds(0, 1)).unwrap();
+        let foreign = donor.column(fixture::bounds(0, 1)).unwrap();
         let mut builder = builder::Builder::new();
-        let x = builder.column(bounds(0, 1)).unwrap();
+        let x = builder.column(fixture::bounds(0, 1)).unwrap();
 
         assert_eq!(
-            builder.row(terms([(x, 1), (foreign, 1)]), Range::AtMost(1)),
+            builder.row(
+                fixture::terms([(x, 1), (foreign, 1)]),
+                row::Range::AtMost(1)
+            ),
             Err(builder::Error::UnknownColumn { column: foreign })
         );
         assert_eq!(
             builder
-                .objective(terms([(foreign, 1)]))
+                .objective(fixture::terms([(foreign, 1)]))
                 .unwrap_err()
                 .error(),
             builder::Error::UnknownColumn { column: foreign }
@@ -1965,9 +1966,9 @@ mod tests {
         let mut builder = builder::Builder::new();
 
         assert_eq!(
-            builder.row(terms([]), Range::AtLeast(1)),
+            builder.row(fixture::terms([]), row::Range::AtLeast(1)),
             Err(builder::Error::UnreachableRange {
-                range: Range::AtLeast(1),
+                range: row::Range::AtLeast(1),
                 activity_lower: 0,
                 activity_upper: 0,
             })
@@ -1977,27 +1978,27 @@ mod tests {
     #[test]
     fn unreachable_range() {
         let mut builder = builder::Builder::new();
-        let x = builder.column(bounds(0, 1)).unwrap();
-        let y = builder.column(bounds(-1, 1)).unwrap();
+        let x = builder.column(fixture::bounds(0, 1)).unwrap();
+        let y = builder.column(fixture::bounds(-1, 1)).unwrap();
 
         assert_eq!(
-            builder.row(terms([(x, 2), (y, -1)]), Range::Equal(4)),
+            builder.row(fixture::terms([(x, 2), (y, -1)]), row::Range::Equal(4)),
             Err(builder::Error::UnreachableRange {
-                range: Range::Equal(4),
+                range: row::Range::Equal(4),
                 activity_lower: -1,
                 activity_upper: 3,
             })
         );
         assert_eq!(
-            builder.row(terms([(x, 2), (y, -1)]), Range::AtMost(-2)),
+            builder.row(fixture::terms([(x, 2), (y, -1)]), row::Range::AtMost(-2)),
             Err(builder::Error::UnreachableRange {
-                range: Range::AtMost(-2),
+                range: row::Range::AtMost(-2),
                 activity_lower: -1,
                 activity_upper: 3,
             })
         );
         assert_eq!(
-            builder.row(terms([(x, 2), (y, -1)]), Range::Equal(3)),
+            builder.row(fixture::terms([(x, 2), (y, -1)]), row::Range::Equal(3)),
             Ok(row::Id::new(0))
         );
     }
@@ -2005,20 +2006,25 @@ mod tests {
     #[test]
     fn objective_not_representable() {
         let mut builder = builder::Builder::new();
-        let x = builder.column(bounds(0, BOUND)).unwrap();
-        let y = builder.column(bounds(0, 1)).unwrap();
+        let x = builder.column(fixture::bounds(0, BOUND)).unwrap();
+        let y = builder.column(fixture::bounds(0, 1)).unwrap();
 
-        let rejected = builder.objective(terms([(y, 1), (x, 2)])).unwrap_err();
+        let rejected = builder
+            .objective(fixture::terms([(y, 1), (x, 2)]))
+            .unwrap_err();
         assert_eq!(
             rejected.error(),
             builder::Error::ObjectiveNotRepresentable {
                 objective: objective::Id::new(0),
             }
         );
-        let (mut builder, first) = rejected.into_builder().objective(terms([(x, 1)])).unwrap();
+        let (mut builder, first) = rejected
+            .into_builder()
+            .objective(fixture::terms([(x, 1)]))
+            .unwrap();
         assert_eq!(first, objective::Id::new(0));
         assert_eq!(
-            builder.objective(terms([(x, -1), (y, -1)])),
+            builder.objective(fixture::terms([(x, -1), (y, -1)])),
             Err(builder::Error::ObjectiveNotRepresentable {
                 objective: objective::Id::new(1),
             })
@@ -2028,13 +2034,15 @@ mod tests {
     #[test]
     fn lp_objective_admits_wide_activity_and_rejects_second_level() {
         let mut builder = builder::Builder::new();
-        let x = builder.column(bounds(0, BOUND)).unwrap();
-        let y = builder.column(bounds(0, 1)).unwrap();
+        let x = builder.column(fixture::bounds(0, BOUND)).unwrap();
+        let y = builder.column(fixture::bounds(0, 1)).unwrap();
 
-        let (mut builder, first) = builder.lp_objective(terms([(y, 1), (x, 2)])).unwrap();
+        let (mut builder, first) = builder
+            .lp_objective(fixture::terms([(y, 1), (x, 2)]))
+            .unwrap();
         assert_eq!(first, objective::Id::new(0));
         assert_eq!(
-            builder.objective(terms([(y, 1)])),
+            builder.objective(fixture::terms([(y, 1)])),
             Err(builder::Error::ObjectiveNotRepresentable {
                 objective: objective::Id::new(1),
             })
@@ -2046,11 +2054,13 @@ mod tests {
     #[test]
     fn a_rejected_first_objective_hands_back_the_builder_unchanged() {
         let mut builder = builder::Builder::new();
-        let x = builder.column(bounds(0, BOUND)).unwrap();
-        builder.row(terms([(x, 1)]), Range::AtMost(1)).unwrap();
+        let x = builder.column(fixture::bounds(0, BOUND)).unwrap();
+        builder
+            .row(fixture::terms([(x, 1)]), row::Range::AtMost(1))
+            .unwrap();
         let before = format!("{builder:?}");
 
-        let rejected = builder.objective(terms([(x, 4)])).unwrap_err();
+        let rejected = builder.objective(fixture::terms([(x, 4)])).unwrap_err();
 
         assert_eq!(format!("{:?}", rejected.into_builder()), before);
     }
@@ -2062,10 +2072,10 @@ mod tests {
             ..builder::Limits::STANDARD
         });
 
-        assert!(builder.column(bounds(0, 1)).is_ok());
-        assert!(builder.column(bounds(0, 1)).is_ok());
+        assert!(builder.column(fixture::bounds(0, 1)).is_ok());
+        assert!(builder.column(fixture::bounds(0, 1)).is_ok());
         assert_eq!(
-            builder.column(bounds(0, 1)),
+            builder.column(fixture::bounds(0, 1)),
             Err(builder::Error::TooMany {
                 quantity: builder::Quantity::Columns,
             })
@@ -2078,11 +2088,15 @@ mod tests {
             rows: 1,
             ..builder::Limits::STANDARD
         });
-        let x = builder.column(bounds(0, 1)).unwrap();
+        let x = builder.column(fixture::bounds(0, 1)).unwrap();
 
-        assert!(builder.row(terms([(x, 1)]), Range::AtMost(1)).is_ok());
+        assert!(
+            builder
+                .row(fixture::terms([(x, 1)]), row::Range::AtMost(1))
+                .is_ok()
+        );
         assert_eq!(
-            builder.row(terms([(x, 1)]), Range::AtMost(1)),
+            builder.row(fixture::terms([(x, 1)]), row::Range::AtMost(1)),
             Err(builder::Error::TooMany {
                 quantity: builder::Quantity::Rows,
             })
@@ -2092,14 +2106,14 @@ mod tests {
     #[test]
     fn too_many_objectives() {
         let mut builder = builder::Builder::new();
-        let x = builder.column(bounds(0, 1)).unwrap();
-        let (mut builder, _) = builder.objective(terms([(x, 1)])).unwrap();
+        let x = builder.column(fixture::bounds(0, 1)).unwrap();
+        let (mut builder, _) = builder.objective(fixture::terms([(x, 1)])).unwrap();
 
         for cost in 2..=256 {
-            assert!(builder.objective(terms([(x, cost)])).is_ok());
+            assert!(builder.objective(fixture::terms([(x, cost)])).is_ok());
         }
         assert_eq!(
-            builder.objective(terms([(x, 1)])),
+            builder.objective(fixture::terms([(x, 1)])),
             Err(builder::Error::TooMany {
                 quantity: builder::Quantity::Objectives,
             })
@@ -2112,21 +2126,25 @@ mod tests {
             nonzeros: 3,
             ..builder::Limits::STANDARD
         });
-        let x = builder.column(bounds(0, 1)).unwrap();
-        let y = builder.column(bounds(0, 1)).unwrap();
+        let x = builder.column(fixture::bounds(0, 1)).unwrap();
+        let y = builder.column(fixture::bounds(0, 1)).unwrap();
 
         assert!(
             builder
-                .row(terms([(x, 1), (y, 1)]), Range::AtMost(1))
+                .row(fixture::terms([(x, 1), (y, 1)]), row::Range::AtMost(1))
                 .is_ok()
         );
         assert_eq!(
-            builder.row(terms([(x, 1), (y, 1)]), Range::AtMost(1)),
+            builder.row(fixture::terms([(x, 1), (y, 1)]), row::Range::AtMost(1)),
             Err(builder::Error::TooMany {
                 quantity: builder::Quantity::Nonzeros,
             })
         );
-        assert!(builder.row(terms([(y, 1)]), Range::AtMost(1)).is_ok());
+        assert!(
+            builder
+                .row(fixture::terms([(y, 1)]), row::Range::AtMost(1))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -2135,17 +2153,25 @@ mod tests {
             column_nonzeros: 1,
             ..builder::Limits::STANDARD
         });
-        let x = builder.column(bounds(0, 1)).unwrap();
-        let y = builder.column(bounds(0, 1)).unwrap();
+        let x = builder.column(fixture::bounds(0, 1)).unwrap();
+        let y = builder.column(fixture::bounds(0, 1)).unwrap();
 
-        assert!(builder.row(terms([(x, 1)]), Range::AtMost(1)).is_ok());
+        assert!(
+            builder
+                .row(fixture::terms([(x, 1)]), row::Range::AtMost(1))
+                .is_ok()
+        );
         assert_eq!(
-            builder.row(terms([(y, 1), (x, 1)]), Range::AtMost(1)),
+            builder.row(fixture::terms([(y, 1), (x, 1)]), row::Range::AtMost(1)),
             Err(builder::Error::TooMany {
                 quantity: builder::Quantity::Nonzeros,
             })
         );
-        assert!(builder.row(terms([(y, 1)]), Range::AtMost(1)).is_ok());
+        assert!(
+            builder
+                .row(fixture::terms([(y, 1)]), row::Range::AtMost(1))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -2154,25 +2180,35 @@ mod tests {
             column_nonzeros: 1,
             ..builder::Limits::STANDARD
         });
-        let x = builder.column(bounds(0, 1)).unwrap();
+        let x = builder.column(fixture::bounds(0, 1)).unwrap();
 
-        assert!(builder.row(terms([(x, 1)]), Range::AtLeast(2)).is_err());
-        assert!(builder.row(terms([(x, 1)]), Range::AtMost(1)).is_ok());
+        assert!(
+            builder
+                .row(fixture::terms([(x, 1)]), row::Range::AtLeast(2))
+                .is_err()
+        );
+        assert!(
+            builder
+                .row(fixture::terms([(x, 1)]), row::Range::AtMost(1))
+                .is_ok()
+        );
         assert_eq!(builder.rows.count(), 1);
     }
 
     #[test]
     fn one_sided_rows_clip_to_the_activity_range() {
         let mut builder = builder::Builder::new();
-        let x = builder.column(bounds(0, 3)).unwrap();
-        let y = builder.column(bounds(-2, 5)).unwrap();
-        let line = terms([(x, 2), (y, -3)]);
+        let x = builder.column(fixture::bounds(0, 3)).unwrap();
+        let y = builder.column(fixture::bounds(-2, 5)).unwrap();
+        let line = fixture::terms([(x, 2), (y, -3)]);
 
-        let at_least = builder.row(line.clone(), Range::AtLeast(-4)).unwrap();
-        let at_most = builder.row(line.clone(), Range::AtMost(1)).unwrap();
-        let wide = builder.row(line.clone(), between(-100, 100)).unwrap();
-        let equal = builder.row(line, Range::Equal(0)).unwrap();
-        let (builder, _) = builder.objective(terms([(x, 1)])).unwrap();
+        let at_least = builder.row(line.clone(), row::Range::AtLeast(-4)).unwrap();
+        let at_most = builder.row(line.clone(), row::Range::AtMost(1)).unwrap();
+        let wide = builder
+            .row(line.clone(), fixture::between(-100, 100))
+            .unwrap();
+        let equal = builder.row(line, row::Range::Equal(0)).unwrap();
+        let (builder, _) = builder.objective(fixture::terms([(x, 1)])).unwrap();
         let model = builder.build();
 
         let range = |row: row::Id| {
@@ -2191,19 +2227,26 @@ mod tests {
     fn rows_and_columns_agree() {
         let mut builder = builder::Builder::new();
         let columns: Vec<column::Id> = (0..4)
-            .map(|_| builder.column(bounds(0, 4)).unwrap())
+            .map(|_| builder.column(fixture::bounds(0, 4)).unwrap())
             .collect();
         let [a, b, c, d] = columns.as_slice() else {
             panic!("four columns");
         };
         builder
-            .row(terms([(*c, 3), (*a, 1)]), Range::AtMost(9))
+            .row(fixture::terms([(*c, 3), (*a, 1)]), row::Range::AtMost(9))
             .unwrap();
         builder
-            .row(terms([(*b, -2), (*d, 5), (*a, 7)]), Range::AtLeast(1))
+            .row(
+                fixture::terms([(*b, -2), (*d, 5), (*a, 7)]),
+                row::Range::AtLeast(1),
+            )
             .unwrap();
-        builder.row(terms([]), Range::Equal(0)).unwrap();
-        let (builder, _) = builder.objective(terms([(*d, 1), (*b, 2)])).unwrap();
+        builder
+            .row(fixture::terms([]), row::Range::Equal(0))
+            .unwrap();
+        let (builder, _) = builder
+            .objective(fixture::terms([(*d, 1), (*b, 2)]))
+            .unwrap();
         let model = builder.build();
 
         let by_row: Vec<Vec<(u32, i64)>> = (0..model.rows())
@@ -2255,11 +2298,11 @@ mod tests {
     #[test]
     fn objectives_from_a_list_build_in_order() {
         let mut builder = builder::Builder::new();
-        let x = builder.column(bounds(0, 1)).unwrap();
-        let y = builder.column(bounds(0, 1)).unwrap();
+        let x = builder.column(fixture::bounds(0, 1)).unwrap();
+        let y = builder.column(fixture::bounds(0, 1)).unwrap();
 
         let (builder, ids) = builder
-            .objectives([terms([(x, 1)]), terms([(y, -2)])])
+            .objectives([fixture::terms([(x, 1)]), fixture::terms([(y, -2)])])
             .unwrap();
         let model = builder.build();
 
@@ -2273,7 +2316,7 @@ mod tests {
     #[test]
     fn a_rejected_objective_list_hands_back_the_builder_unchanged() {
         let mut builder = builder::Builder::new();
-        let x = builder.column(bounds(0, BOUND)).unwrap();
+        let x = builder.column(fixture::bounds(0, BOUND)).unwrap();
         let before = format!("{builder:?}");
 
         let empty = builder.objectives([]).unwrap_err();
@@ -2282,7 +2325,7 @@ mod tests {
         assert_eq!(format!("{builder:?}"), before);
 
         let refused = builder
-            .objectives([terms([(x, 1)]), terms([(x, 4)])])
+            .objectives([fixture::terms([(x, 1)]), fixture::terms([(x, 4)])])
             .unwrap_err();
         assert_eq!(
             refused.error(),
@@ -2296,9 +2339,9 @@ mod tests {
     #[test]
     fn a_rejection_formats_without_its_builder() {
         let mut builder = builder::Builder::new();
-        let x = builder.column(bounds(0, BOUND)).unwrap();
+        let x = builder.column(fixture::bounds(0, BOUND)).unwrap();
 
-        let rejected = builder.objective(terms([(x, 4)])).unwrap_err();
+        let rejected = builder.objective(fixture::terms([(x, 4)])).unwrap_err();
 
         assert_eq!(
             format!("{rejected:?}"),

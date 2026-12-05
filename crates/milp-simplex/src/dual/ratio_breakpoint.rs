@@ -444,12 +444,11 @@ mod tests {
 
     use crate::dual::ratio_breakpoint as breakpoint;
     use crate::dual::{ratio, recovery};
-    use crate::index::{self, Key as _};
-    use crate::model::builder;
-    use crate::model::builder::fixture::{between, bounds, terms};
+    use crate::index::Key as _;
+    use crate::model::builder::{self, fixture};
     use crate::sparse::scattered;
     use crate::state::partition;
-    use crate::{scale, state, tolerance};
+    use crate::{index, scale, state, tolerance};
 
     // breakpoint::Candidates with many equal breakpoints, zeros of both signs among them, in no order.
     fn candidates() -> impl Strategy<Value = Vec<breakpoint::Candidate>> {
@@ -583,18 +582,21 @@ mod tests {
         let vars: Vec<_> = (0..cols)
             .map(|slot| {
                 let b = if slot % 11 == 0 {
-                    bounds(2, 2)
+                    fixture::bounds(2, 2)
                 } else {
-                    bounds(0, i64::from(slot % 5) + 1)
+                    fixture::bounds(0, i64::from(slot % 5) + 1)
                 };
                 builder.column(b).unwrap()
             })
             .collect();
         builder
-            .row(terms(vars.iter().take(20).map(|&c| (c, 1))), between(0, 10))
+            .row(
+                fixture::terms(vars.iter().take(20).map(|&c| (c, 1))),
+                fixture::between(0, 10),
+            )
             .unwrap();
         let (builder, _) = builder
-            .objective(terms(vars.iter().map(|&c| (c, 1))))
+            .objective(fixture::terms(vars.iter().map(|&c| (c, 1))))
             .unwrap();
         let model = builder.build();
         let scaling = scale::Scaling::new(&model);
@@ -680,18 +682,21 @@ mod tests {
         let vars: Vec<_> = (0..cols)
             .map(|slot| {
                 let b = if slot % 13 == 0 {
-                    bounds(3, 3)
+                    fixture::bounds(3, 3)
                 } else {
-                    bounds(0, i64::from(slot % 6) + 1)
+                    fixture::bounds(0, i64::from(slot % 6) + 1)
                 };
                 builder.column(b).unwrap()
             })
             .collect();
         builder
-            .row(terms(vars.iter().take(24).map(|&c| (c, 1))), between(0, 12))
+            .row(
+                fixture::terms(vars.iter().take(24).map(|&c| (c, 1))),
+                fixture::between(0, 12),
+            )
             .unwrap();
         let (builder, _) = builder
-            .objective(terms(vars.iter().map(|&c| (c, 1))))
+            .objective(fixture::terms(vars.iter().map(|&c| (c, 1))))
             .unwrap();
         let model = builder.build();
         let scaling = scale::Scaling::new(&model);
@@ -774,13 +779,16 @@ mod tests {
         let cols = 96_u32;
         let mut builder = builder::Builder::new();
         let vars: Vec<_> = (0..cols)
-            .map(|_| builder.column(bounds(0, 10)).unwrap())
+            .map(|_| builder.column(fixture::bounds(0, 10)).unwrap())
             .collect();
         builder
-            .row(terms(vars.iter().take(8).map(|&c| (c, 1))), between(0, 4))
+            .row(
+                fixture::terms(vars.iter().take(8).map(|&c| (c, 1))),
+                fixture::between(0, 4),
+            )
             .unwrap();
         let (builder, _) = builder
-            .objective(terms(vars.iter().map(|&c| (c, 1))))
+            .objective(fixture::terms(vars.iter().map(|&c| (c, 1))))
             .unwrap();
         let model = builder.build();
         let scaling = scale::Scaling::new(&model);
@@ -840,19 +848,26 @@ mod tests {
         let cols = 131_u32;
         let mut builder = builder::Builder::new();
         let vars: Vec<_> = (0..cols)
-            .map(|slot| builder.column(bounds(0, i64::from(slot % 7) + 2)).unwrap())
+            .map(|slot| {
+                builder
+                    .column(fixture::bounds(0, i64::from(slot % 7) + 2))
+                    .unwrap()
+            })
             .collect();
         builder
-            .row(terms(vars.iter().take(12).map(|&c| (c, 1))), between(0, 20))
+            .row(
+                fixture::terms(vars.iter().take(12).map(|&c| (c, 1))),
+                fixture::between(0, 20),
+            )
             .unwrap();
         builder
             .row(
-                terms(vars.iter().skip(12).take(12).map(|&c| (c, 1))),
-                between(0, 20),
+                fixture::terms(vars.iter().skip(12).take(12).map(|&c| (c, 1))),
+                fixture::between(0, 20),
             )
             .unwrap();
         let (builder, _) = builder
-            .objective(terms(vars.iter().map(|&c| (c, 1))))
+            .objective(fixture::terms(vars.iter().map(|&c| (c, 1))))
             .unwrap();
         let model = builder.build();
         let scaling = scale::Scaling::new(&model);

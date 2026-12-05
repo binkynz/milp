@@ -2,6 +2,8 @@
 
 use milp_simplex::column;
 
+use crate::domain;
+
 /// A structural column of a MIP problem: lower/upper sides and integrality.
 ///
 /// Finite bounds are stored directly; a free side has no finite bound and is represented at
@@ -27,6 +29,14 @@ impl Column {
             bounds,
             integrality,
         }
+    }
+
+    /// Creates a column with finite [`domain::Bounds`] and `integrality`.
+    pub fn from_domain(bounds: domain::Bounds, integrality: Integrality) -> Column {
+        let engine_bounds =
+            column::Bounds::new(bounds.lower(), bounds.upper()).unwrap_or(column::Bounds::ZERO);
+
+        Column::new(engine_bounds, integrality)
     }
 
     /// Creates a column with finite integer bounds `[lower, upper]` and `integrality`.
@@ -93,6 +103,13 @@ impl Column {
     /// Returns the column's box with any free side placed at the engine magnitude limit.
     pub fn bounds(&self) -> column::Bounds {
         self.bounds
+    }
+
+    /// Returns the column's box as [`domain::Bounds`], with any free side placed at the
+    /// magnitude limit.
+    pub fn domain_bounds(&self) -> domain::Bounds {
+        domain::Bounds::new(self.bounds.lower(), self.bounds.upper())
+            .unwrap_or(domain::Bounds::ZERO)
     }
 
     /// Returns whether the column is integer or continuous.
@@ -216,6 +233,7 @@ pub enum Error {
 mod tests {
     use milp_simplex::column as engine_column;
 
+    use crate::domain;
     use crate::model::column;
 
     #[test]
@@ -357,6 +375,27 @@ mod tests {
                 column::Integrality::Integer,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn domain_bounds_and_from_domain_round_trip_finite_and_steered_boxes() {
+        let bounds = domain::Bounds::new(-7, 19).unwrap();
+        let col = column::Column::from_domain(bounds, column::Integrality::Integer);
+        assert_eq!(col.domain_bounds(), bounds);
+        assert_eq!(col.lower(), column::Side::Finite(-7));
+        assert_eq!(col.upper(), column::Side::Finite(19));
+        assert_eq!(col.integrality(), column::Integrality::Integer);
+
+        let free_col = column::Column::sided(
+            column::Side::Free,
+            column::Side::Finite(12),
+            column::Integrality::Continuous,
+        )
+        .unwrap();
+        assert_eq!(
+            free_col.domain_bounds(),
+            domain::Bounds::new(-domain::BOUND_LIMIT, 12).unwrap()
         );
     }
 }

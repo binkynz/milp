@@ -221,21 +221,18 @@ impl Multipliers {
 mod tests {
     use std::cmp::Ordering;
 
-    use milp_exact::integer::{self, Integer as _};
-    use milp_exact::vast;
+    use milp_exact::integer::Integer as _;
+    use milp_exact::{integer, vast};
 
     use crate::bound::{evaluation, multiplier};
-    use crate::coefficient::Coefficient;
-    use crate::column::Bounds;
-    use crate::index::{self, Key as _};
-    use crate::model::builder::fixture::{between, bounds, terms};
-    use crate::model::{self, builder};
-    use crate::{exact, scale, state, tolerance};
+    use crate::index::Key as _;
+    use crate::model::builder::{self, fixture};
+    use crate::{coefficient, column, exact, index, model, scale, state, tolerance};
 
     type Fraction = integer::Fraction<vast::Vast>;
 
-    const COEFFICIENT: i64 = Coefficient::LIMIT;
-    const BOUND: i64 = Bounds::LIMIT;
+    const COEFFICIENT: i64 = coefficient::Coefficient::LIMIT;
+    const BOUND: i64 = column::Bounds::LIMIT;
 
     fn vast_from_limbs(limbs: [u64; 6]) -> vast::Vast {
         let mut acc = vast::Vast::ZERO;
@@ -269,7 +266,7 @@ mod tests {
     // from the listed multipliers in model units.
     fn reference(
         model: &model::Model,
-        boxes: &index::Vec<index::Var, Bounds>,
+        boxes: &index::Vec<index::Var, column::Bounds>,
         multipliers: &multiplier::Multipliers,
         costs: &[i64],
     ) -> Fraction {
@@ -287,7 +284,7 @@ mod tests {
                 Fraction::integer(scaled)
             };
         }
-        let lower_of = |value: Fraction, bounds: Bounds| {
+        let lower_of = |value: Fraction, bounds: column::Bounds| {
             let at_lower = value.scaled(bounds.lower()).unwrap();
             let at_upper = value.scaled(bounds.upper()).unwrap();
             let lhs = at_lower
@@ -337,25 +334,25 @@ mod tests {
     fn extreme() -> (model::Model, Vec<i64>) {
         let mut builder = builder::Builder::new();
         let columns = [
-            builder.column(bounds(-BOUND, BOUND)).unwrap(),
-            builder.column(bounds(0, 1 << 6)).unwrap(),
-            builder.column(bounds(-BOUND, BOUND)).unwrap(),
+            builder.column(fixture::bounds(-BOUND, BOUND)).unwrap(),
+            builder.column(fixture::bounds(0, 1 << 6)).unwrap(),
+            builder.column(fixture::bounds(-BOUND, BOUND)).unwrap(),
         ];
         builder
             .row(
-                terms([(columns[0], 1), (columns[1], -1)]),
-                between(-BOUND, BOUND),
+                fixture::terms([(columns[0], 1), (columns[1], -1)]),
+                fixture::between(-BOUND, BOUND),
             )
             .unwrap();
         builder
             .row(
-                terms([(columns[0], COEFFICIENT), (columns[2], -COEFFICIENT)]),
-                between(-BOUND, BOUND),
+                fixture::terms([(columns[0], COEFFICIENT), (columns[2], -COEFFICIENT)]),
+                fixture::between(-BOUND, BOUND),
             )
             .unwrap();
         let costs = vec![0, COEFFICIENT, 0];
         let (builder, _) = builder
-            .objective(terms([(columns[1], COEFFICIENT)]))
+            .objective(fixture::terms([(columns[1], COEFFICIENT)]))
             .unwrap();
 
         (builder.build(), costs)
@@ -393,9 +390,11 @@ mod tests {
     #[test]
     fn rounding_is_to_even_on_the_grid_and_folds_the_scales_exactly() {
         let mut builder = builder::Builder::new();
-        let column = builder.column(bounds(0, 1)).unwrap();
-        builder.row(terms([(column, 4)]), between(0, 4)).unwrap();
-        let (builder, _) = builder.objective(terms([(column, 1)])).unwrap();
+        let column = builder.column(fixture::bounds(0, 1)).unwrap();
+        builder
+            .row(fixture::terms([(column, 4)]), fixture::between(0, 4))
+            .unwrap();
+        let (builder, _) = builder.objective(fixture::terms([(column, 1)])).unwrap();
         let model = builder.build();
         let scaling = scale::Scaling::new(&model);
         let half_step = scale::Scaling::power(-tolerance::SAFE_SHIFT - 1);
@@ -418,9 +417,11 @@ mod tests {
     #[test]
     fn a_dual_beyond_the_limit_coarsens_the_grid_instead_of_being_clamped() {
         let mut builder = builder::Builder::new();
-        let column = builder.column(bounds(0, 1)).unwrap();
-        builder.row(terms([(column, 4)]), between(0, 4)).unwrap();
-        let (builder, _) = builder.objective(terms([(column, 1)])).unwrap();
+        let column = builder.column(fixture::bounds(0, 1)).unwrap();
+        builder
+            .row(fixture::terms([(column, 4)]), fixture::between(0, 4))
+            .unwrap();
+        let (builder, _) = builder.objective(fixture::terms([(column, 1)])).unwrap();
         let model = builder.build();
         let scaling = scale::Scaling::new(&model);
         let mut multipliers = multiplier::Multipliers::new(1);

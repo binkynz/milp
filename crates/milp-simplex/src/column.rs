@@ -49,6 +49,9 @@ impl Bounds {
     /// Maximum allowed absolute value (`2^53`) for either endpoint of a box.
     pub const LIMIT: i64 = 1 << 53;
 
+    /// Zero singleton box `[0, 0]`.
+    pub const ZERO: Bounds = Bounds { lower: 0, upper: 0 };
+
     /// Constructs a validated finite box `[lower, upper]`.
     ///
     /// Fails with [`BoundsError::OutOfRange`] if either endpoint exceeds [`Bounds::LIMIT`] in

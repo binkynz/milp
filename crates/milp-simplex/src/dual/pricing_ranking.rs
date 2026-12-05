@@ -496,7 +496,8 @@ mod tests {
     use crate::dual::pivot;
     use crate::dual::pricing_ranking as ranking;
     use crate::hash;
-    use crate::index::{self, Key as _};
+    use crate::index;
+    use crate::index::Key as _;
 
     fn entry(slot: u32, score: f64) -> ranking::Entry {
         let var = index::Var::from_slot(slot);

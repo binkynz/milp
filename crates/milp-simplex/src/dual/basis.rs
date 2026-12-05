@@ -94,10 +94,11 @@ mod fallback {
     mod tests {
         use std::sync::Arc;
 
-        use super::Fallback;
+        use crate::dual::basis::fallback;
         use crate::dual::pivot;
         use crate::dual::{pricing, pricing_weight as weight};
-        use crate::index::{self, Key as _};
+        use crate::index;
+        use crate::index::Key as _;
         use crate::state::partition;
 
         #[test]
@@ -114,10 +115,10 @@ mod fallback {
             let mut w2 = weight::Weights::new((2, 3), pricing::Mode::Dse);
             w2.mark_unweighed();
 
-            let mut fb = Fallback::Empty;
+            let mut fb = fallback::Fallback::Empty;
             fb.save(&p1, &w1);
             let ptr_before = match &fb {
-                Fallback::Saved(arc) => Arc::as_ptr(arc),
+                fallback::Fallback::Saved(arc) => Arc::as_ptr(arc),
                 _ => panic!("expected saved"),
             };
             let change =
@@ -127,7 +128,7 @@ mod fallback {
             // Unshared: `save` reuses the same Arc allocation in place.
             fb.save(&p2, &w2);
             let ptr_reused = match &fb {
-                Fallback::Saved(arc) => Arc::as_ptr(arc),
+                fallback::Fallback::Saved(arc) => Arc::as_ptr(arc),
                 _ => panic!("expected saved"),
             };
             assert_eq!(ptr_before, ptr_reused);
@@ -142,7 +143,7 @@ mod fallback {
             .unwrap();
             fb.save(&p1, &w1);
             let ptr_fresh = match &fb {
-                Fallback::Saved(arc) => Arc::as_ptr(arc),
+                fallback::Fallback::Saved(arc) => Arc::as_ptr(arc),
                 _ => panic!("expected saved"),
             };
             assert_ne!(ptr_reused, ptr_fresh);

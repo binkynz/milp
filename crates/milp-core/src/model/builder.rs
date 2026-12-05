@@ -6,8 +6,8 @@
 
 use milp_simplex::{column as engine_column, row as engine_row};
 
-use crate::invariant;
 use crate::model::{annotation, column, indicator, level, objective, priority, problem, row, tie};
+use crate::{domain, invariant};
 
 /// Builds a [`problem::MipProblem`] in canonical insertion order.
 ///
@@ -41,6 +41,20 @@ impl Builder {
             .map_err(|_| invariant::Error::new(&"builder::column"))?;
 
         self.columns.push(column::Column::new(bounds, integrality));
+        Ok(column::Id::new(slot))
+    }
+
+    /// Adds a finite-bounded [`domain::Bounds`] column and returns its [`column::Id`].
+    pub fn column_domain(
+        &mut self,
+        bounds: domain::Bounds,
+        integrality: column::Integrality,
+    ) -> Result<column::Id, invariant::Error> {
+        let slot = u32::try_from(self.columns.len())
+            .map_err(|_| invariant::Error::new(&"builder::column_domain"))?;
+
+        self.columns
+            .push(column::Column::from_domain(bounds, integrality));
         Ok(column::Id::new(slot))
     }
 
@@ -81,6 +95,20 @@ impl Builder {
 
         self.rows.push(row::Row::new(terms, range, origin));
         Ok(row::Id::new(slot))
+    }
+
+    /// Adds a linear row using a [`domain::Range`] after verifying its range is reachable over the
+    /// columns' current sides.
+    ///
+    /// Returns [`Error::Unreachable`] if no point within the columns' sides satisfies `range`, or
+    /// [`Error::Invariant`] on unknown column ids or `i128` activity overflow.
+    pub fn row_domain(
+        &mut self,
+        terms: Vec<(column::Id, i64)>,
+        range: domain::Range,
+        origin: row::Origin,
+    ) -> Result<row::Id, Error> {
+        self.add_row(row::Row::from_domain(terms, range, origin))
     }
 
     /// Adds a pre-built linear [`row::Row`] after verifying its range is reachable over the
@@ -259,6 +287,7 @@ pub enum Error {
 mod tests {
     use milp_simplex::{column as engine_column, row as engine_row};
 
+    use crate::domain;
     use crate::model::{annotation, builder, column, priority, row, tie};
 
     const CARRIED: usize = 2050;
@@ -631,6 +660,50 @@ mod tests {
         assert_eq!(
             problem.rows().get(row::Id::new(0)).unwrap().bounds(),
             (Some(2), Some(3))
+        );
+    }
+
+    #[test]
+    fn column_domain_and_row_domain_match_engine_counterparts() {
+        let mut built = builder::Builder::new();
+        let x = built
+            .column_domain(
+                domain::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let y = built
+            .column_domain(
+                domain::Bounds::fixed(2).unwrap(),
+                column::Integrality::Continuous,
+            )
+            .unwrap();
+        let origin = row::Origin::Model(row::Tag::new(1));
+
+        let ok = built.row_domain(
+            vec![(x, 1), (y, 1)],
+            domain::Range::between(2, 3).unwrap(),
+            origin,
+        );
+        let unreachable = built.row_domain(vec![(x, 1), (y, 1)], domain::Range::AtLeast(4), origin);
+        let unknown = built.row_domain(
+            vec![(column::Id::new(9), 1)],
+            domain::Range::Equal(0),
+            origin,
+        );
+
+        assert!(ok.is_ok());
+        assert_eq!(unreachable, Err(builder::Error::Unreachable));
+        assert!(matches!(unknown, Err(builder::Error::Invariant(_))));
+
+        let problem = built.build();
+        assert_eq!(
+            problem.columns().get(x).unwrap().domain_bounds(),
+            domain::Bounds::new(0, 1).unwrap()
+        );
+        assert_eq!(
+            problem.rows().get(row::Id::new(0)).unwrap().domain_range(),
+            domain::Range::between(2, 3).unwrap()
         );
     }
 }

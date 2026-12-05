@@ -328,7 +328,8 @@ mod tests {
         pricing_candidate as candidate, pricing_ranking as ranking, pricing_selection as selection,
     };
     use crate::hash;
-    use crate::index::{self, Key as _};
+    use crate::index;
+    use crate::index::Key as _;
 
     const ROWS: u32 = 40;
 

@@ -2,12 +2,17 @@
 
 use std::collections::BTreeSet;
 
+use milp_exact::integer;
 use milp_simplex::column as engine_column;
 use milp_simplex::model::builder;
 use milp_simplex::term;
 
-use crate::model::{annotation, column, ids, indicator, key, objective, priority, row, tie};
+use crate::model::{
+    annotation, builder as model_builder, column, ids, indicator, key, level, objective, priority,
+    row, tie,
+};
 use crate::space::{lazy, validity};
+use crate::{domain, raw, scale};
 
 /// Immutable mixed-integer linear program shared by all solver layers.
 ///
@@ -49,6 +54,83 @@ impl MipProblem {
             keys: key::Keys::default(),
             families: lazy::Families::default(),
         }
+    }
+
+    /// Converts a scaled integer [`scale::ScaledSpec`] directly into a canonical [`MipProblem`].
+    ///
+    /// Preserves column integrality, finite and free (`Side::Free`) sides for downstream steering,
+    /// canonicalized constraint rows, and minimized lexicographic objectives with integer grids
+    /// and holding rows on earlier levels.
+    ///
+    /// Fails with [`Error::Unreachable`] if any row's range is unreachable over finite column
+    /// boxes, or [`Error::Engine`] if any term references an unknown column, overflows `i64`/`u32`,
+    /// or has out-of-range bounds.
+    pub fn from_scaled_spec(spec: &scale::ScaledSpec) -> Result<MipProblem, Error> {
+        let mut built = model_builder::Builder::new();
+        let mut col_ids = Vec::with_capacity(spec.columns.len());
+        let mut col_models = Vec::with_capacity(spec.columns.len());
+
+        for col in &spec.columns {
+            let integrality = match col.kind {
+                raw::RawVarKind::Integer => column::Integrality::Integer,
+                raw::RawVarKind::Continuous => column::Integrality::Continuous,
+            };
+            let side = |endpoint: domain::Endpoint| match endpoint {
+                domain::Endpoint::Finite(value) => column::Side::Finite(value),
+                domain::Endpoint::Free => column::Side::Free,
+            };
+            let col_model =
+                column::Column::sided(side(col.lower_side), side(col.upper_side), integrality)
+                    .map_err(|_| Error::Engine)?;
+            let id = built.sided(col_model).map_err(|_| Error::Engine)?;
+            col_ids.push(id);
+            col_models.push(col_model);
+        }
+
+        for (idx, scaled_row) in spec.rows.iter().enumerate() {
+            let tag = u32::try_from(idx).map_err(|_| Error::Engine)?;
+            let terms = sum_scaled_terms(&scaled_row.terms, &col_ids)?;
+            built
+                .row_domain(
+                    terms,
+                    scaled_row.range,
+                    row::Origin::Model(row::Tag::new(tag)),
+                )
+                .map_err(|err| match err {
+                    model_builder::Error::Unreachable => Error::Unreachable,
+                    model_builder::Error::Invariant(_) => Error::Engine,
+                })?;
+        }
+
+        let obj_count = spec.objectives.len();
+        for (idx, scaled_obj) in spec.objectives.iter().enumerate() {
+            let terms = sum_scaled_terms(&scaled_obj.terms, &col_ids)?;
+            let obj_id = built.objective(terms.clone()).map_err(|_| Error::Engine)?;
+            let is_last = idx + 1 == obj_count;
+            let position = match is_last {
+                true => level::Position::Last,
+                false => level::Position::Earlier,
+            };
+            let level_slot = u32::try_from(idx).map_err(|_| Error::Engine)?;
+            let level_id = level::Id::new(level_slot);
+            let level_row = match (!is_last, terms.is_empty()) {
+                (true, false) => maybe_add_level_row(&mut built, &col_models, level_id, &terms)?,
+                _ => None,
+            };
+            let grid = derive_grid(&col_models, &terms, 0);
+            built
+                .level(level::Level::new(
+                    obj_id,
+                    0,
+                    grid,
+                    level::Rule::Exact,
+                    level_row,
+                    position,
+                ))
+                .map_err(|_| Error::Engine)?;
+        }
+
+        Ok(built.build())
     }
 
     /// Attaches opaque caller [`key::Keys`] to the problem, returning [`Error::Keys`] unless they
@@ -392,6 +474,88 @@ impl Steering {
 
         engine_column::Bounds::new(lower, upper)
     }
+}
+
+fn sum_scaled_terms(
+    terms: &[(usize, domain::Coefficient)],
+    col_ids: &[column::Id],
+) -> Result<Vec<(column::Id, i64)>, Error> {
+    let mut raw_terms = Vec::with_capacity(terms.len());
+    for &(col_idx, coeff) in terms {
+        let col_id = *col_ids.get(col_idx).ok_or(Error::Engine)?;
+        raw_terms.push((col_id, i128::from(coeff.get())));
+    }
+    let summed = row::Sum::new(raw_terms).ok_or(Error::Engine)?;
+
+    Ok(summed.into_terms())
+}
+
+fn derive_grid(
+    columns: &[column::Column],
+    terms: &[(column::Id, i64)],
+    offset: i128,
+) -> Option<i128> {
+    let mut gcd: u128 = 0;
+    for &(col, coeff) in terms {
+        if coeff == 0 {
+            continue;
+        }
+        let info = columns.get(col.slot())?;
+        if info.integrality() != column::Integrality::Integer {
+            return None;
+        }
+        gcd = integer::gcd_u128(gcd, i128::from(coeff).unsigned_abs());
+    }
+    gcd = integer::gcd_u128(gcd, offset.unsigned_abs());
+    let step = if gcd == 0 { 1 } else { gcd };
+
+    i128::try_from(step).ok()
+}
+
+fn maybe_add_level_row(
+    built: &mut model_builder::Builder,
+    columns: &[column::Column],
+    level_id: level::Id,
+    terms: &[(column::Id, i64)],
+) -> Result<Option<row::Id>, Error> {
+    let mut max_act: i128 = 0;
+    for &(col, coeff) in terms {
+        let Some(info) = columns.get(col.slot()) else {
+            return Ok(None);
+        };
+        let side = match coeff > 0 {
+            true => info.upper().finite(),
+            false => info.lower().finite(),
+        };
+        let Some(bound) = side else {
+            return Ok(None);
+        };
+        let Some(prod) = i128::from(coeff).checked_mul(i128::from(bound)) else {
+            return Ok(None);
+        };
+        let Some(next) = max_act.checked_add(prod) else {
+            return Ok(None);
+        };
+        max_act = next;
+    }
+    let Ok(upper) = i64::try_from(max_act) else {
+        return Ok(None);
+    };
+    if !domain::Bounds::admits(i128::from(upper)) {
+        return Ok(None);
+    }
+    let row_id = built
+        .row_domain(
+            terms.to_vec(),
+            domain::Range::AtMost(upper),
+            row::Origin::Level(level_id),
+        )
+        .map_err(|err| match err {
+            model_builder::Error::Unreachable => Error::Unreachable,
+            model_builder::Error::Invariant(_) => Error::Engine,
+        })?;
+
+    Ok(Some(row_id))
 }
 
 #[cfg(test)]
@@ -776,6 +940,225 @@ mod tests {
             let (boxed, _) = half(column::Side::Finite(-2), column::Side::Finite(3));
             let (model, _) = boxed.engine().unwrap();
             assert!(!format!("{model:?}").contains("steering"));
+        }
+    }
+
+    mod from_scaled_spec_tests {
+        use milp_exact::{decimal, number};
+
+        use crate::model::{column, level, problem, row};
+        use crate::{check, domain, raw, scale};
+
+        fn dec(s: &str) -> decimal::Decimal {
+            s.parse().unwrap()
+        }
+
+        #[test]
+        fn from_scaled_spec_converts_fractional_maximize_and_mixed_integrality() {
+            let cols = vec![
+                raw::RawColumn::new(
+                    "x",
+                    raw::RawVarKind::Continuous,
+                    raw::RawBounds::new(Some(dec("0.25")), Some(dec("2.5"))),
+                ),
+                raw::RawColumn::new("y", raw::RawVarKind::Integer, raw::RawBounds::binary()),
+            ];
+            let rows = vec![raw::RawRow::at_most(
+                "r0",
+                vec![(0, dec("0.5")), (1, dec("1.5"))],
+                dec("2.25"),
+            )];
+            let objs = vec![raw::RawObjective::new(
+                "obj",
+                raw::RawSense::Maximize,
+                vec![(0, dec("3.5")), (1, dec("7"))],
+                dec("1.25"),
+            )];
+            let raw_model = raw::RawModel::new("frac_max", cols, rows, objs).unwrap();
+            let spec = scale::ExactScaler::exact().scale(&raw_model, None).unwrap();
+
+            let problem = problem::MipProblem::from_scaled_spec(&spec).unwrap();
+            assert!(problem.boxed());
+            assert_eq!(problem.columns().len(), spec.columns.len());
+            assert_eq!(problem.rows().len(), spec.rows.len());
+
+            for ((_, prob_col), spec_col) in problem.columns().iter().zip(&spec.columns) {
+                let expected_kind = match spec_col.kind {
+                    raw::RawVarKind::Integer => column::Integrality::Integer,
+                    raw::RawVarKind::Continuous => column::Integrality::Continuous,
+                };
+                assert_eq!(prob_col.integrality(), expected_kind);
+                assert_eq!(prob_col.domain_bounds(), spec_col.bounds);
+            }
+            for ((idx, prob_row), spec_row) in problem.rows().iter().zip(&spec.rows) {
+                assert_eq!(prob_row.domain_range(), spec_row.range);
+                assert_eq!(
+                    prob_row.origin(),
+                    row::Origin::Model(row::Tag::new(idx.get()))
+                );
+            }
+
+            assert_eq!(problem.objectives().objectives().len(), 1);
+            let (_, lvl) = problem.objectives().levels().next().unwrap();
+            assert_eq!(lvl.offset(), 0);
+            assert_eq!(lvl.grid(), None);
+            assert_eq!(lvl.rule(), level::Rule::Exact);
+            assert_eq!(lvl.row(), None);
+            assert_eq!(lvl.position(), level::Position::Last);
+
+            let (engine_model, _) = problem.engine().unwrap();
+            assert_eq!(
+                engine_model.columns(),
+                u32::try_from(spec.columns.len()).unwrap()
+            );
+            assert_eq!(engine_model.rows(), u32::try_from(spec.rows.len()).unwrap());
+
+            let orig_pt = vec![
+                number::Rational::new(3, 2).unwrap(),
+                number::Rational::one(),
+            ];
+            let scaled_pt = spec.rescale.scale_primal(&orig_pt).unwrap();
+            let raw_vals =
+                check::check_raw(&raw_model, &orig_pt, check::CheckMode::Integral).unwrap();
+            let prob_vals =
+                check::check_problem(&problem, &scaled_pt, check::CheckMode::Integral).unwrap();
+            assert_eq!(
+                spec.rescale
+                    .unscale_objective(0, prob_vals.first().unwrap())
+                    .unwrap(),
+                *raw_vals.first().unwrap()
+            );
+        }
+
+        #[test]
+        fn from_scaled_spec_preserves_free_sides_and_steering_metadata() {
+            let cols = vec![
+                raw::RawColumn::new("x1", raw::RawVarKind::Continuous, raw::RawBounds::free()),
+                raw::RawColumn::new(
+                    "x2",
+                    raw::RawVarKind::Continuous,
+                    raw::RawBounds::new(Some(dec("0")), Some(dec("300000000"))),
+                ),
+            ];
+            let rows = vec![raw::RawRow::at_least(
+                "big_rhs",
+                vec![(0, dec("100000000")), (1, dec("10000000"))],
+                dec("20000000010000000"),
+            )];
+            let raw_model = raw::RawModel::new(
+                "big",
+                cols,
+                rows,
+                vec![raw::RawObjective::minimize("obj", vec![(0, dec("1"))])],
+            )
+            .unwrap();
+            let spec = scale::ExactScaler::exact().scale(&raw_model, None).unwrap();
+
+            let problem = problem::MipProblem::from_scaled_spec(&spec).unwrap();
+            let expected_free: usize = spec
+                .columns
+                .iter()
+                .map(|c| usize::from(c.lower_side.is_free()) + usize::from(c.upper_side.is_free()))
+                .sum();
+            assert!(!problem.boxed());
+            assert_eq!(problem.columns().free(), expected_free);
+
+            for ((_, prob_col), spec_col) in problem.columns().iter().zip(&spec.columns) {
+                assert_eq!(prob_col.lower().is_free(), spec_col.lower_side.is_free());
+                assert_eq!(prob_col.upper().is_free(), spec_col.upper_side.is_free());
+            }
+
+            assert!(problem.steering_bounds().iter().all(Result::is_ok));
+            let (engine_model, ids) = problem.engine().unwrap();
+            for ((id, _), spec_col) in problem.columns().iter().zip(&spec.columns) {
+                let engine_id = ids.column(id).unwrap();
+                assert_eq!(
+                    engine_model.steering(milp_simplex::bound::Target::Column(engine_id)),
+                    Some(milp_simplex::column::Steering {
+                        lower: spec_col.lower_side.is_free(),
+                        upper: spec_col.upper_side.is_free(),
+                    })
+                );
+            }
+        }
+
+        #[test]
+        fn from_scaled_spec_derives_integer_grid_and_lexicographic_level_rows() {
+            let cols = vec![
+                raw::RawColumn::new("x", raw::RawVarKind::Integer, raw::RawBounds::binary()),
+                raw::RawColumn::new(
+                    "y",
+                    raw::RawVarKind::Integer,
+                    raw::RawBounds::new(Some(dec("0")), Some(dec("5"))),
+                ),
+            ];
+            let rows = vec![raw::RawRow::at_least(
+                "r0",
+                vec![(0, dec("1")), (1, dec("1"))],
+                dec("1"),
+            )];
+            let objs = vec![
+                raw::RawObjective::minimize("p0", vec![(0, dec("4")), (1, dec("6"))]),
+                raw::RawObjective::minimize("p1", vec![(0, dec("1")), (1, dec("-3"))]),
+            ];
+            let raw_model = raw::RawModel::new("lex", cols, rows, objs).unwrap();
+            let spec = scale::ExactScaler::exact().scale(&raw_model, None).unwrap();
+
+            let problem = problem::MipProblem::from_scaled_spec(&spec).unwrap();
+            assert_eq!(problem.objectives().objectives().len(), 2);
+            let levels: Vec<_> = problem.objectives().levels().collect();
+            assert_eq!(levels.len(), 2);
+
+            let (l0_id, l0) = *levels.first().unwrap();
+            let (_, l1) = *levels.get(1).unwrap();
+            assert_eq!(l0.position(), level::Position::Earlier);
+            assert_eq!(l0.grid(), Some(2));
+            assert_eq!(l0.offset(), 0);
+            assert_eq!(l0.rule(), level::Rule::Exact);
+            let hold_row_id = l0.row().expect("earlier finite level should have hold row");
+            let hold_row = problem.rows().get(hold_row_id).unwrap();
+            assert_eq!(hold_row.origin(), row::Origin::Level(l0_id));
+            assert_eq!(hold_row.domain_range(), domain::Range::AtMost(34));
+
+            assert_eq!(l1.position(), level::Position::Last);
+            assert_eq!(l1.grid(), Some(1));
+            assert_eq!(l1.row(), None);
+            assert!(problem.engine().is_ok());
+        }
+
+        #[test]
+        fn from_scaled_spec_handles_empty_objectives_and_rejects_invalid_specs() {
+            let cols = vec![raw::RawColumn::new(
+                "x",
+                raw::RawVarKind::Integer,
+                raw::RawBounds::binary(),
+            )];
+            let rows = vec![raw::RawRow::at_most("r", vec![(0, dec("1"))], dec("1"))];
+            let raw_model = raw::RawModel::new("feas", cols, rows, Vec::new()).unwrap();
+            let spec = scale::ExactScaler::exact().scale(&raw_model, None).unwrap();
+
+            let problem = problem::MipProblem::from_scaled_spec(&spec).unwrap();
+            assert!(problem.objectives().objectives().is_empty());
+            assert_eq!(problem.objectives().levels().count(), 0);
+
+            let mut bad_col = spec.clone();
+            bad_col
+                .rows
+                .first_mut()
+                .unwrap()
+                .terms
+                .push((99, domain::Coefficient::new(1).unwrap()));
+            assert_eq!(
+                problem::MipProblem::from_scaled_spec(&bad_col),
+                Err(problem::Error::Engine)
+            );
+
+            let mut unreachable = spec;
+            unreachable.rows.first_mut().unwrap().range = domain::Range::AtLeast(5);
+            assert_eq!(
+                problem::MipProblem::from_scaled_spec(&unreachable),
+                Err(problem::Error::Unreachable)
+            );
         }
     }
 }

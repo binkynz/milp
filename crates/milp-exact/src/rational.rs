@@ -521,7 +521,7 @@ mod tests {
     use num_traits::{One as _, Signed as _, Zero as _};
     use proptest::prelude::*;
 
-    use crate::rational::{Dyadic, Rational};
+    use crate::rational;
 
     fn rat(num: i64, den: i64) -> BigRational {
         BigRational::new(BigInt::from(num), BigInt::from(den))
@@ -532,26 +532,38 @@ mod tests {
         let costs = [rat(0, 1), rat(3, 4), rat(-5, 1), rat(7, 6)];
         let vals = [rat(11, 13), rat(2, 9), rat(4, 9), rat(-3, 2)];
 
-        assert_eq!(Rational::common_denom(costs.iter()), BigInt::from(12));
-        assert_eq!(Rational::common_denom(vals.iter()), BigInt::from(234));
+        assert_eq!(
+            rational::Rational::common_denom(costs.iter()),
+            BigInt::from(12)
+        );
+        assert_eq!(
+            rational::Rational::common_denom(vals.iter()),
+            BigInt::from(234)
+        );
 
         let expected: BigRational = costs.iter().zip(&vals).map(|(c, v)| c * v).sum();
-        assert_eq!(Rational::dot(&costs, &vals), expected);
+        assert_eq!(rational::Rational::dot(&costs, &vals), expected);
 
         let int_costs = [rat(2, 1), rat(-3, 1), rat(0, 1)];
         let common_vals = [rat(5, 7), rat(4, 7), rat(9, 7)];
         let expected_int: BigRational =
             int_costs.iter().zip(&common_vals).map(|(c, v)| c * v).sum();
-        assert_eq!(Rational::dot(&int_costs, &common_vals), expected_int);
+        assert_eq!(
+            rational::Rational::dot(&int_costs, &common_vals),
+            expected_int
+        );
 
         let val_den = BigInt::from(234);
         let val_nums: Vec<BigInt> = vals
             .iter()
-            .map(|v| Rational::scale_to(v, &val_den))
+            .map(|v| rational::Rational::scale_to(v, &val_den))
             .collect();
-        assert_eq!(Rational::dot_scaled(&costs, &val_nums, &val_den), expected);
         assert_eq!(
-            Rational::dot_scaled(
+            rational::Rational::dot_scaled(&costs, &val_nums, &val_den),
+            expected
+        );
+        assert_eq!(
+            rational::Rational::dot_scaled(
                 &int_costs,
                 &[BigInt::from(5), BigInt::from(4), BigInt::from(9)],
                 &BigInt::from(7),
@@ -578,33 +590,39 @@ mod tests {
             12345.6789012345,
         ];
         for &v in &samples {
-            let d = Dyadic::from_float(v).unwrap();
+            let d = rational::Dyadic::from_float(v).unwrap();
             let expected = BigRational::from_float(v).unwrap();
             assert_eq!(d.to_rational(), expected, "v={v}");
             for bound in [-1_000_000_i64, -1, 0, 1, 1_000_000] {
                 let (num, shift) = d.sub_i64(bound);
-                let got = Dyadic::from_bigint_shifted(num, shift);
+                let got = rational::Dyadic::from_bigint_shifted(num, shift);
                 assert_eq!(
                     got,
                     &expected - BigRational::from_integer(BigInt::from(bound))
                 );
             }
         }
-        assert!(Dyadic::from_float(f64::NAN).is_none());
-        assert!(Dyadic::from_float(f64::INFINITY).is_none());
-        assert!(Dyadic::from_float(f64::NEG_INFINITY).is_none());
+        assert!(rational::Dyadic::from_float(f64::NAN).is_none());
+        assert!(rational::Dyadic::from_float(f64::INFINITY).is_none());
+        assert!(rational::Dyadic::from_float(f64::NEG_INFINITY).is_none());
 
-        assert_eq!(Rational::power_of_two_shift(&BigInt::from(1)), Some(0));
         assert_eq!(
-            Rational::power_of_two_shift(&(BigInt::from(1) << 127)),
+            rational::Rational::power_of_two_shift(&BigInt::from(1)),
+            Some(0)
+        );
+        assert_eq!(
+            rational::Rational::power_of_two_shift(&(BigInt::from(1) << 127)),
             Some(127)
         );
-        assert_eq!(Rational::power_of_two_shift(&BigInt::from(6)), None);
+        assert_eq!(
+            rational::Rational::power_of_two_shift(&BigInt::from(6)),
+            None
+        );
 
         let factor = 1_000_000_u64;
         for shift in [0_u32, 10, 53, 80] {
             for exp in [-25_i32, -10, 0, 10] {
-                let tol = Rational::scaled(10, 10_000_000, exp);
+                let tol = rational::Rational::scaled(10, 10_000_000, exp);
                 let k = i64::from(shift) + i64::from(exp);
                 let mut candidates = vec![BigInt::from(0), BigInt::from(1), BigInt::from(2)];
                 if k >= 0 {
@@ -617,8 +635,8 @@ mod tests {
                     }
                 }
                 for num in candidates {
-                    let rat_val = Dyadic::from_bigint_shifted(num.clone(), shift);
-                    let got = Dyadic::exceeds_scaled_unit(&num, shift, factor, exp);
+                    let rat_val = rational::Dyadic::from_bigint_shifted(num.clone(), shift);
+                    let got = rational::Dyadic::exceeds_scaled_unit(&num, shift, factor, exp);
                     assert_eq!(got, rat_val > tol, "num={num}, shift={shift}, exp={exp}");
                 }
             }
@@ -634,12 +652,18 @@ mod tests {
             f0 = f1;
             f1 = next;
         }
-        assert_eq!(Rational::gcd(f0.clone(), f1.clone()), BigInt::one());
+        assert_eq!(
+            rational::Rational::gcd(f0.clone(), f1.clone()),
+            BigInt::one()
+        );
 
         let factor = (BigInt::from(1) << 2500) + BigInt::from(123_456_789_u64);
-        assert_eq!(Rational::gcd(&f0 * &factor, &f1 * &factor), factor);
-        assert_eq!(Rational::gcd(BigInt::zero(), f0.clone()), f0);
-        assert_eq!(Rational::gcd(-f0.clone(), BigInt::zero()), f0);
+        assert_eq!(
+            rational::Rational::gcd(&f0 * &factor, &f1 * &factor),
+            factor
+        );
+        assert_eq!(rational::Rational::gcd(BigInt::zero(), f0.clone()), f0);
+        assert_eq!(rational::Rational::gcd(-f0.clone(), BigInt::zero()), f0);
     }
 
     proptest! {
@@ -670,7 +694,7 @@ mod tests {
             let sign_b = if neg_b { Sign::Minus } else { Sign::Plus };
             let a = BigInt::from_biguint(sign_a, &ua * &mul_g);
             let b = BigInt::from_biguint(sign_b, &ub * &mul_g);
-            let got = Rational::gcd(a.clone(), b.clone());
+            let got = rational::Rational::gcd(a.clone(), b.clone());
             let mut ea = a.abs();
             let mut eb = b.abs();
             while !eb.is_zero() {

@@ -686,17 +686,18 @@ mod tests {
 
     use crate::dual::recovery;
     use crate::dual::{ratio, ratio_breakpoint as breakpoint};
-    use crate::index::{self, Key as _};
-    use crate::model::builder;
-    use crate::model::builder::fixture::{between, bounds, terms};
-    use crate::{scale, tolerance};
+    use crate::index::Key as _;
+    use crate::model::builder::{self, fixture};
+    use crate::{index, scale, tolerance};
 
     // Any scaling serves: it only says whether a candidate's box is wide, which both walks ask alike.
     fn scaling() -> scale::Scaling {
         let mut builder = builder::Builder::new();
-        let column = builder.column(bounds(0, 1)).unwrap();
-        builder.row(terms([(column, 1)]), between(0, 1)).unwrap();
-        let (builder, _) = builder.objective(terms([(column, 1)])).unwrap();
+        let column = builder.column(fixture::bounds(0, 1)).unwrap();
+        builder
+            .row(fixture::terms([(column, 1)]), fixture::between(0, 1))
+            .unwrap();
+        let (builder, _) = builder.objective(fixture::terms([(column, 1)])).unwrap();
         scale::Scaling::new(&builder.build())
     }
 

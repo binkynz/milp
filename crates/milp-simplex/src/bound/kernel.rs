@@ -620,12 +620,11 @@ impl Kernel {
 mod tests {
     use proptest::prelude::*;
 
-    use milp_exact::integer::{self, Integer};
-    use milp_exact::{vast, wide};
+    use milp_exact::integer::Integer as _;
+    use milp_exact::{integer, vast, wide};
 
-    use super::Kernel;
-    use super::screen::{Hadamard, Residue};
-    use crate::bound::effort::{Effort, Refusal};
+    use super::screen;
+    use crate::bound::{effort, kernel};
     use crate::counter;
 
     type Fraction = integer::Fraction<wide::Wide>;
@@ -633,7 +632,7 @@ mod tests {
 
     type System = Vec<(Vec<(u32, i64)>, Fraction)>;
 
-    fn widen_fraction<I: Integer>(value: integer::Fraction<I>) -> VastFraction {
+    fn widen_fraction<I: integer::Integer>(value: integer::Fraction<I>) -> VastFraction {
         let num = value.numerator().narrow().map_or_else(
             || vast::Vast::from_i128(value.numerator().to_i128().unwrap()),
             vast::Vast::from_wide,
@@ -713,7 +712,7 @@ mod tests {
 
     // A dense n × n system of coefficients of 34 to 35 bits, from a fixed sequence, and
     // right-hand sides 1..=n: no singleton peels off it, and its minors grow about 35 bits a row.
-    fn dense<I: Integer>(size: u32) -> Vec<(Vec<(u32, i64)>, integer::Fraction<I>)> {
+    fn dense<I: integer::Integer>(size: u32) -> Vec<(Vec<(u32, i64)>, integer::Fraction<I>)> {
         let mut state = 0x2545_f491_4f6c_dd1d_u64;
         (0..size)
             .map(|row| {
@@ -831,13 +830,16 @@ mod tests {
     #[test]
     fn a_square_system_is_solved_and_a_contradiction_refused() {
         let one = |value: i128| Fraction::integer(wide::Wide::from_i128(value));
-        let solved = Kernel::solve(
+        let solved = kernel::Kernel::solve(
             &[
                 (vec![(0, 2), (1, 1)], one(3)),
                 (vec![(0, 1), (1, 3)], one(4)),
             ],
             2,
-            (&mut { Kernel::LARGEST }, &mut Effort::default()),
+            (
+                &mut { kernel::Kernel::LARGEST },
+                &mut effort::Effort::default(),
+            ),
         )
         .unwrap();
         assert_eq!(solved, vec![one(1), one(1)]);
@@ -847,10 +849,13 @@ mod tests {
             (vec![(0, 2), (1, 2)], one(3)),
         ];
         assert_eq!(
-            Kernel::solve(
+            kernel::Kernel::solve(
                 &contradiction,
                 2,
-                (&mut { Kernel::LARGEST }, &mut Effort::default())
+                (
+                    &mut { kernel::Kernel::LARGEST },
+                    &mut effort::Effort::default()
+                )
             ),
             None
         );
@@ -866,20 +871,24 @@ mod tests {
             (vec![(0, 1), (1, 1)], one(1)),
             (vec![(0, 2), (1, 2)], one(3)),
         ];
-        let mut effort = Effort::default();
+        let mut eff = effort::Effort::default();
         assert_eq!(
-            Kernel::solve(&contradiction, 2, (&mut { Kernel::LARGEST }, &mut effort)),
+            kernel::Kernel::solve(
+                &contradiction,
+                2,
+                (&mut { kernel::Kernel::LARGEST }, &mut eff)
+            ),
             None
         );
         // Two right-hand sides to the common denominator; six entries built and two pivot rows
         // copied of three; one row eliminated over three entries.
-        assert_eq!(effort.narrow(), (3, 2, 12));
-        assert_eq!(effort.wide(), (0, 0, 0));
-        assert_eq!(effort.refusal(), Some(Refusal::Contradiction));
+        assert_eq!(eff.narrow(), (3, 2, 12));
+        assert_eq!(eff.wide(), (0, 0, 0));
+        assert_eq!(eff.refusal(), Some(effort::Refusal::Contradiction));
 
-        let mut untouched = Effort::default();
+        let mut untouched = effort::Effort::default();
         assert_eq!(
-            Kernel::solve(&contradiction, 2, (&mut 11, &mut untouched)),
+            kernel::Kernel::solve(&contradiction, 2, (&mut 11, &mut untouched)),
             None
         );
         assert_eq!(untouched.operations(), 0);
@@ -887,7 +896,7 @@ mod tests {
             (untouched.pass(), untouched.scan()),
             (counter::Pass::NONE, counter::Pass::NONE)
         );
-        assert_eq!(untouched.refusal(), Some(Refusal::Allowance));
+        assert_eq!(untouched.refusal(), Some(effort::Refusal::Allowance));
     }
 
     #[test]
@@ -900,14 +909,14 @@ mod tests {
         // Two rows over two columns and the right-hand side: 2 × 2 × 3 entry updates.
         let mut allowance = 11;
         assert_eq!(
-            Kernel::solve(&system, 2, (&mut allowance, &mut Effort::default())),
+            kernel::Kernel::solve(&system, 2, (&mut allowance, &mut effort::Effort::default())),
             None
         );
         assert_eq!(allowance, 11);
 
         let mut allowance = 20;
         assert_eq!(
-            Kernel::solve(&system, 2, (&mut allowance, &mut Effort::default())),
+            kernel::Kernel::solve(&system, 2, (&mut allowance, &mut effort::Effort::default())),
             Some(vec![one(1), one(1)])
         );
         assert_eq!(allowance, 8);
@@ -915,18 +924,24 @@ mod tests {
 
     #[test]
     fn a_dense_kernel_past_384_bits_is_solved_only_by_the_correction_only_type() {
-        let narrow = Kernel::solve(
+        let narrow = kernel::Kernel::solve(
             &dense::<wide::Wide>(10),
             10,
-            (&mut { Kernel::LARGEST }, &mut Effort::default()),
+            (
+                &mut { kernel::Kernel::LARGEST },
+                &mut effort::Effort::default(),
+            ),
         );
         assert_eq!(narrow, None);
 
         let system = dense::<vast::Vast>(10);
-        let solution = Kernel::solve(
+        let solution = kernel::Kernel::solve(
             &system,
             10,
-            (&mut { Kernel::LARGEST }, &mut Effort::default()),
+            (
+                &mut { kernel::Kernel::LARGEST },
+                &mut effort::Effort::default(),
+            ),
         )
         .unwrap();
         for (terms, rhs) in &system {
@@ -949,14 +964,14 @@ mod tests {
     #[test]
     fn a_kernel_hadamard_puts_past_3584_bits_is_refused_before_its_work_but_charged() {
         let system = dense::<vast::Vast>(56);
-        let mut allowance = Kernel::LARGEST;
-        let mut effort = Effort::default();
+        let mut allowance = kernel::Kernel::LARGEST;
+        let mut eff = effort::Effort::default();
         assert_eq!(
-            Kernel::solve(&system, 56, (&mut allowance, &mut effort)),
+            kernel::Kernel::solve(&system, 56, (&mut allowance, &mut eff)),
             None
         );
-        assert_eq!(allowance, Kernel::LARGEST - 56 * 56 * 57);
-        assert_eq!(effort.refusal(), Some(Refusal::Hadamard));
+        assert_eq!(allowance, kernel::Kernel::LARGEST - 56 * 56 * 57);
+        assert_eq!(eff.refusal(), Some(effort::Refusal::Hadamard));
     }
 
     // 205 rows over 205 columns and the right-hand side are past the size cap, whatever the
@@ -964,70 +979,78 @@ mod tests {
     #[test]
     fn a_kernel_past_the_size_cap_is_refused_for_its_size() {
         let system = dense::<wide::Wide>(205);
-        let mut effort = Effort::default();
+        let mut eff = effort::Effort::default();
         assert_eq!(
-            Kernel::solve(&system, 205, (&mut { u64::MAX }, &mut effort)),
+            kernel::Kernel::solve(&system, 205, (&mut { u64::MAX }, &mut eff)),
             None
         );
-        assert_eq!(effort.operations(), 0);
-        assert_eq!(effort.refusal(), Some(Refusal::Size));
+        assert_eq!(eff.operations(), 0);
+        assert_eq!(eff.refusal(), Some(effort::Refusal::Size));
     }
 
     #[test]
     fn the_bound_admits_up_to_the_width_less_three_bits() {
         // Rows of squared norm 2^381 and 2^380 + 2^191 + 1 both fit 2H + 3 ≤ 384.
         let exact = [power(190), power(190)];
-        assert!(Hadamard::admits(&exact, 2));
+        assert!(screen::Hadamard::admits(&exact, 2));
         let odd = [power(190).checked_add(wide::Wide::ONE).unwrap()];
-        assert!(Hadamard::admits(&odd, 1));
+        assert!(screen::Hadamard::admits(&odd, 1));
 
         // One more in the second entry puts the row past 2^381, and the columns are further still.
         let over = [power(190), power(190).checked_add(wide::Wide::ONE).unwrap()];
-        assert!(!Hadamard::admits(&over, 2));
+        assert!(!screen::Hadamard::admits(&over, 2));
     }
 
     #[test]
     fn the_smaller_side_decides_and_zero_lines_add_nothing() {
         // Two rows of norm² 2^200 each give 2^400 on the rows; the one nonzero column gives 2^201.
         let tall = [power(100), wide::Wide::ZERO, power(100), wide::Wide::ZERO];
-        assert!(Hadamard::admits(&tall, 2));
+        assert!(screen::Hadamard::admits(&tall, 2));
         // A square past the type refuses its side only.
-        assert!(!Hadamard::admits(&[power(200)], 1));
-        assert!(!Hadamard::admits(&[wide::Wide::ONE], 0));
+        assert!(!screen::Hadamard::admits(&[power(200)], 1));
+        assert!(!screen::Hadamard::admits(&[wide::Wide::ONE], 0));
     }
 
     #[test]
     fn the_correction_only_type_admits_kernels_no_narrow_one_could() {
         let wide = vast::Vast::from_wide(power(300));
-        assert!(Hadamard::admits(&[wide; 4], 2));
-        assert!(!Hadamard::admits(&[power(300); 4], 2));
+        assert!(screen::Hadamard::admits(&[wide; 4], 2));
+        assert!(!screen::Hadamard::admits(&[power(300); 4], 2));
     }
 
     #[test]
     fn an_overdetermined_inconsistent_system_contradicts() {
         // x = 1, y = 2, x + y = 4: [A | b] has rank 3.
         let system = matrix(&[&[1, 0, 1], &[0, 1, 2], &[1, 1, 4]]);
-        assert!(Residue::contradicts(&system, 3, &mut Effort::default()));
+        assert!(screen::Residue::contradicts(
+            &system,
+            3,
+            &mut effort::Effort::default()
+        ));
     }
 
     #[test]
     fn a_consistent_or_dependent_system_says_nothing() {
         // x + y = 3 twice over: rank 2 < 3.
         let consistent = matrix(&[&[1, 1, 3], &[2, 2, 6], &[1, 0, 1]]);
-        assert!(!Residue::contradicts(
+        assert!(!screen::Residue::contradicts(
             &consistent,
             3,
-            &mut Effort::default()
+            &mut effort::Effort::default()
         ));
         // Fewer rows than the width can never have full column rank.
-        assert!(!Residue::contradicts(
+        assert!(!screen::Residue::contradicts(
             &matrix(&[&[1, 0, 5]]),
             3,
-            &mut Effort::default()
+            &mut effort::Effort::default()
         ));
         // x + y = 1 and 2x + 2y = 3 contradict, but A's rank is 1, so the augmented rank is 2 < 3.
         let dependent = matrix(&[&[1, 1, 1], &[2, 2, 3]]);
-        assert!(!Residue::contradicts(&dependent, 3, &mut Effort::default()));
+        assert!(!screen::Residue::contradicts(
+            &dependent,
+            3,
+            &mut effort::Effort::default()
+        ));
     }
 
     #[test]
@@ -1072,7 +1095,7 @@ mod tests {
                 })
                 .collect();
 
-            match Kernel::solve(&system, columns, (&mut { Kernel::LARGEST }, &mut Effort::default())) {
+            match kernel::Kernel::solve(&system, columns, (&mut { kernel::Kernel::LARGEST }, &mut effort::Effort::default())) {
                 Some(solution) => {
                     prop_assert_eq!(solution.len(), width);
                     for (row, (_, rhs)) in dense.iter().zip(&system) {
@@ -1096,13 +1119,13 @@ mod tests {
         ) {
             let matrix: Vec<vast::Vast> = entries.iter().map(|&entry| vast::Vast::from_i128(i128::from(entry))).collect();
             let mut exact = BigLimbs::one();
-            let mut bound = Hadamard::ONE;
+            let mut bound = screen::Hadamard::ONE;
             for (line, values) in matrix.chunks(width).zip(entries.chunks(width)) {
                 let square = row_square_limbs(values);
                 if !square.is_empty() {
                     exact.mul_u64_limbs(&square);
                 }
-                bound = bound.times(Hadamard::square(line.iter()).unwrap()).unwrap();
+                bound = bound.times(screen::Hadamard::square(line.iter()).unwrap()).unwrap();
             }
             let floor = exact.ceiling_log();
             let rows = u64::try_from(matrix.len().div_ceil(width)).unwrap();
@@ -1126,7 +1149,7 @@ mod tests {
                 })
                 .collect();
             let lines: Vec<&[i128]> = rows.iter().map(Vec::as_slice).collect();
-            prop_assert!(!Residue::contradicts(&matrix(&lines), 4, &mut Effort::default()));
+            prop_assert!(!screen::Residue::contradicts(&matrix(&lines), 4, &mut effort::Effort::default()));
         }
     }
 
@@ -1146,10 +1169,13 @@ mod tests {
             ),
         ];
 
-        let sol = Kernel::solve(
+        let sol = kernel::Kernel::solve(
             &system,
             10,
-            (&mut { Kernel::LARGEST }, &mut Effort::default()),
+            (
+                &mut { kernel::Kernel::LARGEST },
+                &mut effort::Effort::default(),
+            ),
         )
         .expect("consistent wide rank-deficient system must solve");
         assert_eq!(sol.len(), 10);
@@ -1166,10 +1192,13 @@ mod tests {
         let mut inconsistent = system;
         inconsistent.get_mut(3).unwrap().1 = frac(14, 3);
         assert!(
-            Kernel::solve(
+            kernel::Kernel::solve(
                 &inconsistent,
                 10,
-                (&mut { Kernel::LARGEST }, &mut Effort::default())
+                (
+                    &mut { kernel::Kernel::LARGEST },
+                    &mut effort::Effort::default()
+                )
             )
             .is_none()
         );

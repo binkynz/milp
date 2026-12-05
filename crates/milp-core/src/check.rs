@@ -605,9 +605,8 @@ pub fn check_problem(
 mod tests {
     use milp_exact::{decimal, number};
 
-    use crate::check::{CheckMode, Violation, check_problem, check_raw};
     use crate::model::{builder, column, level, row};
-    use crate::raw::{RawBounds, RawColumn, RawModel, RawObjective, RawRow, RawSense, RawVarKind};
+    use crate::{check, raw};
 
     fn dec(s: &str) -> decimal::Decimal {
         s.parse().unwrap()
@@ -616,35 +615,39 @@ mod tests {
     #[test]
     fn catches_tiny_1e_minus_12_bound_row_and_integrality_violations() {
         let cols = vec![
-            RawColumn::new("x", RawVarKind::Continuous, RawBounds::nonnegative()),
-            RawColumn::new("y", RawVarKind::Integer, RawBounds::binary()),
+            raw::RawColumn::new(
+                "x",
+                raw::RawVarKind::Continuous,
+                raw::RawBounds::nonnegative(),
+            ),
+            raw::RawColumn::new("y", raw::RawVarKind::Integer, raw::RawBounds::binary()),
         ];
-        let rows = vec![RawRow::at_most(
+        let rows = vec![raw::RawRow::at_most(
             "cap",
             vec![(0, dec("1")), (1, dec("1"))],
             dec("2"),
         )];
         let objs = vec![
-            RawObjective::new(
+            raw::RawObjective::new(
                 "primary",
-                RawSense::Minimize,
+                raw::RawSense::Minimize,
                 vec![(0, dec("3")), (1, dec("5"))],
                 dec("10"),
             ),
-            RawObjective::new(
+            raw::RawObjective::new(
                 "secondary",
-                RawSense::Maximize,
+                raw::RawSense::Maximize,
                 vec![(0, dec("-1")), (1, dec("2"))],
                 dec("0.5"),
             ),
         ];
-        let model = RawModel::new("tiny", cols, rows, objs).unwrap();
+        let model = raw::RawModel::new("tiny", cols, rows, objs).unwrap();
 
         let eps = number::Rational::new(1, 1_000_000_000_000).unwrap();
 
         // Exact feasible point (1, 1): primary = 18, secondary = 1.5.
         let feasible = vec![number::Rational::one(), number::Rational::one()];
-        let vals = check_raw(&model, &feasible, CheckMode::Integral).unwrap();
+        let vals = check::check_raw(&model, &feasible, check::CheckMode::Integral).unwrap();
         assert_eq!(
             vals,
             vec![
@@ -656,24 +659,24 @@ mod tests {
         // 1e-12 below column lower bound.
         let low_x = vec![eps.negated(), number::Rational::one()];
         assert!(matches!(
-            check_raw(&model, &low_x, CheckMode::Integral),
-            Err(Violation::ColumnLower(m)) if m.column == 0
+            check::check_raw(&model, &low_x, check::CheckMode::Integral),
+            Err(check::Violation::ColumnLower(m)) if m.column == 0
         ));
 
         // 1e-12 above row upper limit.
         let over_row = vec![number::Rational::one() + &eps, number::Rational::one()];
         assert!(matches!(
-            check_raw(&model, &over_row, CheckMode::Integral),
-            Err(Violation::RowUpper(m)) if m.row == 0
+            check::check_raw(&model, &over_row, check::CheckMode::Integral),
+            Err(check::Violation::RowUpper(m)) if m.row == 0
         ));
 
         // 1e-12 fractional integer variable: fails Integral, passes Relaxed.
         let frac_y = vec![number::Rational::zero(), number::Rational::one() - &eps];
         assert!(matches!(
-            check_raw(&model, &frac_y, CheckMode::Integral),
-            Err(Violation::Integrality(m)) if m.column == 1
+            check::check_raw(&model, &frac_y, check::CheckMode::Integral),
+            Err(check::Violation::Integrality(m)) if m.column == 1
         ));
-        assert!(check_raw(&model, &frac_y, CheckMode::Relaxed).is_ok());
+        assert!(check::check_raw(&model, &frac_y, check::CheckMode::Relaxed).is_ok());
     }
 
     #[test]
@@ -728,7 +731,7 @@ mod tests {
         let problem = b.build();
 
         let point = vec![number::Rational::from(1), number::Rational::from(1)];
-        let vals = check_problem(&problem, &point, CheckMode::Integral).unwrap();
+        let vals = check::check_problem(&problem, &point, check::CheckMode::Integral).unwrap();
         // Level 0: 1*1 + 2*1 + 7 = 10; Level 1: -1*1 + 4*1 - 2 = 1.
         assert_eq!(
             vals,
@@ -739,16 +742,16 @@ mod tests {
         let eps = number::Rational::new(1, 1_000_000_000_000).unwrap();
         let bad = vec![number::Rational::from(1), number::Rational::from(1) - &eps];
         assert!(matches!(
-            check_problem(&problem, &bad, CheckMode::Integral),
-            Err(Violation::RowLower(m)) if m.row == 0
+            check::check_problem(&problem, &bad, check::CheckMode::Integral),
+            Err(check::Violation::RowLower(m)) if m.row == 0
         ));
 
         // 1e-12 integrality violation on x0.
         let frac = vec![number::Rational::from(1) + &eps, number::Rational::from(1)];
         assert!(matches!(
-            check_problem(&problem, &frac, CheckMode::Integral),
-            Err(Violation::Integrality(m)) if m.column == 0
+            check::check_problem(&problem, &frac, check::CheckMode::Integral),
+            Err(check::Violation::Integrality(m)) if m.column == 0
         ));
-        assert!(check_problem(&problem, &frac, CheckMode::Relaxed).is_ok());
+        assert!(check::check_problem(&problem, &frac, check::CheckMode::Relaxed).is_ok());
     }
 }

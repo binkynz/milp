@@ -86,6 +86,9 @@ impl Bounds {
     /// Maximum allowed absolute value (`2^53`) for either endpoint.
     pub const LIMIT: i64 = BOUND_LIMIT;
 
+    /// Zero singleton interval `[0, 0]`.
+    pub const ZERO: Bounds = Bounds { lower: 0, upper: 0 };
+
     /// Constructs a validated finite interval `[lower, upper]`.
     ///
     /// Fails with [`DomainError::BoundOutOfRange`] if either endpoint exceeds [`BOUND_LIMIT`] in
@@ -325,93 +328,95 @@ pub enum DomainError {
 
 #[cfg(test)]
 mod tests {
-    use crate::domain::{
-        BOUND_LIMIT, Bounds, COEFFICIENT_LIMIT, Coefficient, DomainError, Endpoint, Range, Side,
-    };
+    use crate::domain;
 
     #[test]
     fn bounds_enforce_limits_and_order() {
-        let valid = Bounds::new(-BOUND_LIMIT, BOUND_LIMIT).unwrap();
-        assert_eq!(valid.lower(), -BOUND_LIMIT);
-        assert_eq!(valid.upper(), BOUND_LIMIT);
-        assert_eq!(valid.side(Side::Lower), -BOUND_LIMIT);
-        assert_eq!(valid.side(Side::Upper), BOUND_LIMIT);
+        let valid = domain::Bounds::new(-domain::BOUND_LIMIT, domain::BOUND_LIMIT).unwrap();
+        assert_eq!(valid.lower(), -domain::BOUND_LIMIT);
+        assert_eq!(valid.upper(), domain::BOUND_LIMIT);
+        assert_eq!(valid.side(domain::Side::Lower), -domain::BOUND_LIMIT);
+        assert_eq!(valid.side(domain::Side::Upper), domain::BOUND_LIMIT);
         assert!(!valid.is_fixed());
         assert!(valid.contains(0));
 
-        let fixed = Bounds::fixed(7).unwrap();
+        let fixed = domain::Bounds::fixed(7).unwrap();
         assert!(fixed.is_fixed());
         assert!(fixed.contains(7));
         assert!(!fixed.contains(8));
 
         assert_eq!(
-            Bounds::new(BOUND_LIMIT + 1, BOUND_LIMIT + 1),
-            Err(DomainError::BoundOutOfRange {
-                value: BOUND_LIMIT + 1
+            domain::Bounds::new(domain::BOUND_LIMIT + 1, domain::BOUND_LIMIT + 1),
+            Err(domain::DomainError::BoundOutOfRange {
+                value: domain::BOUND_LIMIT + 1
             })
         );
         assert_eq!(
-            Bounds::new(-BOUND_LIMIT - 1, 0),
-            Err(DomainError::BoundOutOfRange {
-                value: -BOUND_LIMIT - 1
+            domain::Bounds::new(-domain::BOUND_LIMIT - 1, 0),
+            Err(domain::DomainError::BoundOutOfRange {
+                value: -domain::BOUND_LIMIT - 1
             })
         );
         assert_eq!(
-            Bounds::new(5, 4),
-            Err(DomainError::InvertedBounds { lower: 5, upper: 4 })
+            domain::Bounds::new(5, 4),
+            Err(domain::DomainError::InvertedBounds { lower: 5, upper: 4 })
         );
     }
 
     #[test]
     fn endpoints_and_steered_boxes_handle_free_sides() {
-        let free = Endpoint::Free;
+        let free = domain::Endpoint::Free;
         assert!(free.is_free());
         assert_eq!(free.finite(), None);
 
-        let finite = Endpoint::finite_checked(42).unwrap();
+        let finite = domain::Endpoint::finite_checked(42).unwrap();
         assert_eq!(finite.finite(), Some(42));
         assert!(!finite.is_free());
 
-        let steered = Bounds::steered(Endpoint::Free, Endpoint::Finite(10)).unwrap();
-        assert_eq!(steered.lower(), -BOUND_LIMIT);
+        let steered =
+            domain::Bounds::steered(domain::Endpoint::Free, domain::Endpoint::Finite(10)).unwrap();
+        assert_eq!(steered.lower(), -domain::BOUND_LIMIT);
         assert_eq!(steered.upper(), 10);
 
         assert_eq!(
-            Endpoint::finite_checked(BOUND_LIMIT + 1),
-            Err(DomainError::BoundOutOfRange {
-                value: BOUND_LIMIT + 1
+            domain::Endpoint::finite_checked(domain::BOUND_LIMIT + 1),
+            Err(domain::DomainError::BoundOutOfRange {
+                value: domain::BOUND_LIMIT + 1
             })
         );
-        assert_eq!(Side::Lower.other(), Side::Upper);
-        assert_eq!(Side::Upper.other().name(), "lower");
+        assert_eq!(domain::Side::Lower.other(), domain::Side::Upper);
+        assert_eq!(domain::Side::Upper.other().name(), "lower");
     }
 
     #[test]
     fn ranges_and_coefficients_validate_invariants() {
-        let r = Range::between(-3, 5).unwrap();
+        let r = domain::Range::between(-3, 5).unwrap();
         assert_eq!(r.bounds(), (Some(-3), Some(5)));
         assert!(r.contains(-3));
         assert!(r.contains(5));
         assert!(!r.contains(6));
 
         assert_eq!(
-            Range::between(6, 5),
-            Err(DomainError::EmptyRange { lower: 6, upper: 5 })
+            domain::Range::between(6, 5),
+            Err(domain::DomainError::EmptyRange { lower: 6, upper: 5 })
         );
-        assert!(Range::Equal(4).contains(4));
-        assert!(!Range::Equal(4).contains(3));
-        assert!(Range::AtLeast(2).contains(2));
-        assert!(Range::AtMost(2).contains(2));
+        assert!(domain::Range::Equal(4).contains(4));
+        assert!(!domain::Range::Equal(4).contains(3));
+        assert!(domain::Range::AtLeast(2).contains(2));
+        assert!(domain::Range::AtMost(2).contains(2));
 
-        assert_eq!(Coefficient::new(0), Err(DomainError::ZeroCoefficient));
         assert_eq!(
-            Coefficient::new(COEFFICIENT_LIMIT + 1),
-            Err(DomainError::CoefficientOutOfRange {
-                value: COEFFICIENT_LIMIT + 1
+            domain::Coefficient::new(0),
+            Err(domain::DomainError::ZeroCoefficient)
+        );
+        assert_eq!(
+            domain::Coefficient::new(domain::COEFFICIENT_LIMIT + 1),
+            Err(domain::DomainError::CoefficientOutOfRange {
+                value: domain::COEFFICIENT_LIMIT + 1
             })
         );
-        let c = Coefficient::try_from(-COEFFICIENT_LIMIT).unwrap();
-        assert_eq!(c.get(), -COEFFICIENT_LIMIT);
-        assert_eq!(c.negated().get(), COEFFICIENT_LIMIT);
+        let c = domain::Coefficient::try_from(-domain::COEFFICIENT_LIMIT).unwrap();
+        assert_eq!(c.get(), -domain::COEFFICIENT_LIMIT);
+        assert_eq!(c.negated().get(), domain::COEFFICIENT_LIMIT);
     }
 }

@@ -2,6 +2,7 @@
 
 use milp_simplex::{coefficient, row};
 
+use crate::domain;
 use crate::model::{column, level};
 
 /// A linear constraint row with integer coefficients in canonical column order, a range, and an
@@ -24,6 +25,21 @@ impl Row {
             range,
             origin,
         }
+    }
+
+    /// Creates a row from canonical `terms`, a [`domain::Range`], and `origin`.
+    pub fn from_domain(terms: Vec<(column::Id, i64)>, range: domain::Range, origin: Origin) -> Row {
+        let engine_range = match range {
+            domain::Range::Equal(value) => row::Range::Equal(value),
+            domain::Range::AtLeast(value) => row::Range::AtLeast(value),
+            domain::Range::AtMost(value) => row::Range::AtMost(value),
+            domain::Range::Between(between) => {
+                row::Range::between(between.lower(), between.upper())
+                    .unwrap_or_else(|_| row::Range::Equal(between.lower()))
+            }
+        };
+
+        Row::new(terms, engine_range, origin)
     }
 
     /// Creates a lower-bounded linear row `a^T x >= lower`.
@@ -64,6 +80,19 @@ impl Row {
     /// Returns the row's linear activity range.
     pub fn range(&self) -> row::Range {
         self.range
+    }
+
+    /// Returns the row's linear activity range as a [`domain::Range`].
+    pub fn domain_range(&self) -> domain::Range {
+        match self.range {
+            row::Range::Equal(value) => domain::Range::Equal(value),
+            row::Range::AtLeast(value) => domain::Range::AtLeast(value),
+            row::Range::AtMost(value) => domain::Range::AtMost(value),
+            row::Range::Between(between) => {
+                domain::Range::between(between.lower(), between.upper())
+                    .unwrap_or_else(|_| domain::Range::Equal(between.lower()))
+            }
+        }
     }
 
     /// Returns the row's `(lower, upper)` activity bounds, with `None` on any unbounded side.
@@ -308,6 +337,7 @@ impl Activity {
 mod tests {
     use milp_simplex::{coefficient, column as engine_column, row as engine_row};
 
+    use crate::domain;
     use crate::model::{column, row};
 
     fn id(slot: u32) -> column::Id {
@@ -456,5 +486,22 @@ mod tests {
             inverted,
             Err(row::RangeError::Inverted { lower: 5, upper: 4 })
         );
+    }
+
+    #[test]
+    fn domain_range_and_from_domain_round_trip_all_variants() {
+        let origin = row::Origin::Model(row::Tag::new(3));
+        let terms = vec![(id(0), 2), (id(1), -5)];
+        for range in [
+            domain::Range::Equal(7),
+            domain::Range::AtLeast(-4),
+            domain::Range::AtMost(9),
+            domain::Range::between(-3, 8).unwrap(),
+        ] {
+            let built = row::Row::from_domain(terms.clone(), range, origin);
+            assert_eq!(built.terms(), terms.as_slice());
+            assert_eq!(built.origin(), origin);
+            assert_eq!(built.domain_range(), range);
+        }
     }
 }

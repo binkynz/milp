@@ -1,21 +1,18 @@
 use crate::dual::{self, iteration, perturbation, pivot, ratio, recovery};
 use crate::engine::settings;
-use crate::index::{self, Key as _};
-use crate::model::builder;
-use crate::model::builder::fixture::{between, bounds, terms};
-use crate::row::Range;
+use crate::index::Key as _;
+use crate::model::builder::{self, fixture};
 use crate::sparse::scattered;
 use crate::state::partition;
-use crate::{column, counter, scale, state, tolerance};
+use crate::{column, counter, index, row, scale, state, tolerance};
 
 mod cycle {
     use crate::dual::{self, basis, iteration, pivot, ratio, recovery};
     use crate::engine::settings;
-    use crate::index::{self, Key as _};
-    use crate::model::builder;
-    use crate::model::builder::fixture::{between, bounds, terms};
+    use crate::index::Key as _;
+    use crate::model::builder::{self, fixture};
     use crate::state::partition;
-    use crate::{counter, scale, solve, state, tolerance};
+    use crate::{counter, index, scale, solve, state, tolerance};
 
     // One row x1 + … + x11 in [0, 11] over unit boxes at zero cost, on the slack basis: every basis
     // that holds one of the twelve variables at the row's position is optimal at x = 0, so a pivot
@@ -23,15 +20,15 @@ mod cycle {
     fn ring() -> (state::State, scale::Scaling) {
         let mut builder = builder::Builder::new();
         let columns: Vec<_> = (0..11)
-            .map(|_| builder.column(bounds(0, 1)).unwrap())
+            .map(|_| builder.column(fixture::bounds(0, 1)).unwrap())
             .collect();
         builder
             .row(
-                terms(columns.iter().map(|&column| (column, 1))),
-                between(0, 11),
+                fixture::terms(columns.iter().map(|&column| (column, 1))),
+                fixture::between(0, 11),
             )
             .unwrap();
-        let (builder, _) = builder.objective(terms([])).unwrap();
+        let (builder, _) = builder.objective(fixture::terms([])).unwrap();
         let model = builder.build();
         let scaling = scale::Scaling::new(&model);
         let state = state::State::slack(&model, &scaling);
@@ -515,30 +512,28 @@ mod remedies {
     use crate::dual::{self, iteration};
     use crate::dual::{pricing, pricing_weight as weight};
     use crate::engine::settings;
-    use crate::index::{self, Key as _};
-    use crate::model::builder;
-    use crate::model::builder::fixture::{bounds, terms};
-    use crate::row::Range;
+    use crate::index::Key as _;
+    use crate::model::builder::{self, fixture};
     use crate::state::partition;
-    use crate::{bound, column, counter, outcome, scale, solve, state};
+    use crate::{bound, column, counter, index, outcome, row, scale, solve, state};
 
     // x1 + x2 ≥ 2 and x1 + x2 ≥ 1 over unit boxes at costs 1 and 2, on the slack basis: both
     // logicals are below their lower bounds, by 2 and by 1, with exact weights 1.
     fn two_rows() -> (state::State, scale::Scaling) {
         let mut builder = builder::Builder::new();
         let columns: Vec<_> = (0..2)
-            .map(|_| builder.column(bounds(0, 1)).unwrap())
+            .map(|_| builder.column(fixture::bounds(0, 1)).unwrap())
             .collect();
         for lower in [2, 1] {
             builder
                 .row(
-                    terms(columns.iter().map(|&column| (column, 1))),
-                    Range::AtLeast(lower),
+                    fixture::terms(columns.iter().map(|&column| (column, 1))),
+                    row::Range::AtLeast(lower),
                 )
                 .unwrap();
         }
         let (builder, _) = builder
-            .objective(terms(
+            .objective(fixture::terms(
                 columns
                     .iter()
                     .zip(1..)
@@ -642,16 +637,21 @@ mod remedies {
             lower: false,
             upper: true,
         };
-        let open = bounds(0, 1_i64 << 53);
+        let open = fixture::bounds(0, 1_i64 << 53);
         let x0 = builder.steered(open, steer).unwrap();
         let x1 = builder.steered(open, steer).unwrap();
-        let x2 = builder.column(bounds(0, 1)).unwrap();
-        builder.row(terms([(x2, 3)]), Range::Equal(1)).unwrap();
+        let x2 = builder.column(fixture::bounds(0, 1)).unwrap();
         builder
-            .row(terms([(x0, -1), (x1, 1), (x2, -1)]), Range::Equal(0))
+            .row(fixture::terms([(x2, 3)]), row::Range::Equal(1))
+            .unwrap();
+        builder
+            .row(
+                fixture::terms([(x0, -1), (x1, 1), (x2, -1)]),
+                row::Range::Equal(0),
+            )
             .unwrap();
         let (builder, _) = builder
-            .objective(terms([(x0, -1), (x1, 1), (x2, 1)]))
+            .objective(fixture::terms([(x0, -1), (x1, 1), (x2, 1)]))
             .unwrap();
         let model = builder.build();
         let scaling = scale::Scaling::equilibrated(&model);
@@ -757,7 +757,7 @@ mod remedies {
         let mut narrowed = state::State::slack(&model, &scaling);
         narrowed
             .placement()
-            .reshape(v0, bounds(0, (1_i64 << 53) - 1), &scaling)
+            .reshape(v0, fixture::bounds(0, (1_i64 << 53) - 1), &scaling)
             .unwrap();
         narrowed
             .placement()
@@ -789,18 +789,20 @@ mod remedies {
     fn unconfirmed_recalls_steepest_edge_and_bars_adaptive_devex() {
         let mut builder = builder::Builder::new();
         let cols: Vec<_> = (0..2)
-            .map(|_| builder.column(bounds(0, 1)).unwrap())
+            .map(|_| builder.column(fixture::bounds(0, 1)).unwrap())
             .collect();
         for lower in [2, 1] {
             builder
                 .row(
-                    terms(cols.iter().map(|&column| (column, 1))),
-                    Range::AtLeast(lower),
+                    fixture::terms(cols.iter().map(|&column| (column, 1))),
+                    row::Range::AtLeast(lower),
                 )
                 .unwrap();
         }
         let (builder, _) = builder
-            .objective(terms(cols.iter().zip(1..).map(|(&col, cost)| (col, cost))))
+            .objective(fixture::terms(
+                cols.iter().zip(1..).map(|(&col, cost)| (col, cost)),
+            ))
             .unwrap();
         let model = builder.build();
         let scaling = scale::Scaling::new(&model);
@@ -908,17 +910,17 @@ mod remedies {
     fn severely_underestimated_dse_weight_repicks_leaving_row_up_to_cap() {
         let mut builder = builder::Builder::new();
         let cols: Vec<_> = (0..4)
-            .map(|_| builder.column(bounds(0, 10)).unwrap())
+            .map(|_| builder.column(fixture::bounds(0, 10)).unwrap())
             .collect();
         // Four independent infeasible rows: violations 1, 2, 3, 4 on the slack basis.
         for (idx, &col) in cols.iter().enumerate() {
             let lower = i64::try_from(idx + 1).unwrap();
             builder
-                .row(terms([(col, 1)]), Range::AtLeast(lower))
+                .row(fixture::terms([(col, 1)]), row::Range::AtLeast(lower))
                 .unwrap();
         }
         let (builder, _) = builder
-            .objective(terms(cols.iter().map(|&col| (col, 1))))
+            .objective(fixture::terms(cols.iter().map(|&col| (col, 1))))
             .unwrap();
         let model = builder.build();
         let scaling = scale::Scaling::new(&model);
@@ -1143,16 +1145,16 @@ fn covering() -> (state::State, scale::Scaling) {
 fn covering_at_least(lower: i64) -> (state::State, scale::Scaling) {
     let mut builder = builder::Builder::new();
     let columns: Vec<_> = (0..3)
-        .map(|_| builder.column(bounds(0, 1)).unwrap())
+        .map(|_| builder.column(fixture::bounds(0, 1)).unwrap())
         .collect();
     builder
         .row(
-            terms(columns.iter().map(|&column| (column, 1))),
-            between(lower, 3),
+            fixture::terms(columns.iter().map(|&column| (column, 1))),
+            fixture::between(lower, 3),
         )
         .unwrap();
     let (builder, _) = builder
-        .objective(terms(
+        .objective(fixture::terms(
             columns
                 .iter()
                 .zip(1..)
@@ -1920,15 +1922,16 @@ fn a_row_whose_only_entering_choice_is_tabu_waits_instead_of_stepping_past_it() 
 #[test]
 fn the_start_of_a_solve_is_dual_feasible_under_its_perturbed_working_costs() {
     let mut builder = builder::Builder::new();
-    let columns: [column::Id; 5] = std::array::from_fn(|_| builder.column(bounds(0, 1)).unwrap());
+    let columns: [column::Id; 5] =
+        std::array::from_fn(|_| builder.column(fixture::bounds(0, 1)).unwrap());
     builder
         .row(
-            terms(columns.iter().map(|&column| (column, 1))),
-            Range::AtLeast(3),
+            fixture::terms(columns.iter().map(|&column| (column, 1))),
+            row::Range::AtLeast(3),
         )
         .unwrap();
     let (builder, _) = builder
-        .objective(terms([
+        .objective(fixture::terms([
             (columns.get(2).copied().unwrap(), 1),
             (columns.get(3).copied().unwrap(), -1),
         ]))

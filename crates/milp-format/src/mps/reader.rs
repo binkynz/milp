@@ -103,7 +103,7 @@ mod names {
 mod fixed {
     use milp_exact::decimal;
 
-    use crate::mps::reader::names::NameMap;
+    use crate::mps::reader::names;
     use crate::{instance, mps};
 
     pub(super) enum ColumnCard<'a> {
@@ -140,7 +140,7 @@ mod fixed {
     pub(super) fn column<'a>(
         number: usize,
         line: &'a str,
-        rows: &NameMap<'a>,
+        rows: &names::NameMap<'a>,
         out: &mut Vec<mps::Entry>,
     ) -> Result<ColumnCard<'a>, mps::Error> {
         let malformed = |reason| mps::Error::Malformed {
@@ -183,7 +183,7 @@ mod fixed {
     pub(super) fn entries<'a>(
         number: usize,
         line: &'a str,
-        rows: &NameMap<'a>,
+        rows: &names::NameMap<'a>,
         out: &mut Vec<mps::Entry>,
     ) -> Result<(), mps::Error> {
         let malformed = || mps::Error::Malformed {
@@ -204,7 +204,7 @@ mod fixed {
     pub(super) fn bound<'a>(
         number: usize,
         line: &'a str,
-        columns: &NameMap<'a>,
+        columns: &names::NameMap<'a>,
     ) -> Result<mps::Bound, mps::Error> {
         let malformed = |reason| mps::Error::Malformed {
             line: number,
@@ -301,7 +301,7 @@ mod fixed {
 
     fn pairs(
         number: usize,
-        rows: &NameMap<'_>,
+        rows: &names::NameMap<'_>,
         (row1, val1): (&str, &str),
         (row2, val2): (&str, &str),
         out: &mut Vec<mps::Entry>,
@@ -322,7 +322,7 @@ mod fixed {
 
     fn entry(
         number: usize,
-        rows: &NameMap<'_>,
+        rows: &names::NameMap<'_>,
         row: &str,
         value: &str,
     ) -> Result<mps::Entry, mps::Error> {
@@ -382,10 +382,7 @@ mod section {
 
 use milp_exact::decimal;
 
-use crate::instance;
-use crate::mps;
-use crate::mps::reader::names::NameMap;
-use crate::mps::reader::section::Section;
+use crate::{instance, mps};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Format {
@@ -414,10 +411,10 @@ struct Parser<'a> {
     sense: mps::Sense,
     objname: Option<String>,
     sections: mps::Sections,
-    rows: NameMap<'a>,
-    columns: NameMap<'a>,
+    rows: names::NameMap<'a>,
+    columns: names::NameMap<'a>,
     last_column: Option<(&'a str, usize)>,
-    section: Section,
+    section: section::Section,
     format: Format,
     // The kind the last MARKER line set for the columns that follow it.
     marker: instance::Kind,
@@ -431,10 +428,10 @@ impl<'a> Parser<'a> {
             sense: mps::Sense::Minimise,
             objname: None,
             sections: mps::Sections::default(),
-            rows: NameMap::new(),
-            columns: NameMap::new(),
+            rows: names::NameMap::new(),
+            columns: names::NameMap::new(),
             last_column: None,
-            section: Section::Start,
+            section: section::Section::Start,
             format: Format::Free,
             marker: instance::Kind::Continuous,
             entries_buf: Vec::with_capacity(4),
@@ -452,29 +449,32 @@ impl<'a> Parser<'a> {
                 && line.as_bytes().first().is_some_and(u8::is_ascii_whitespace)
                 && matches!(
                     self.section,
-                    Section::Rows
-                        | Section::Columns
-                        | Section::Rhs
-                        | Section::Ranges
-                        | Section::Bounds
+                    section::Section::Rows
+                        | section::Section::Columns
+                        | section::Section::Rhs
+                        | section::Section::Ranges
+                        | section::Section::Bounds
                 )
             {
                 if line.as_bytes().iter().all(u8::is_ascii_whitespace) {
                     continue;
                 }
                 match self.section {
-                    Section::Rows => self.row(number, line, &[])?,
-                    Section::Columns => self.column(number, line, &[])?,
-                    Section::Rhs => {
+                    section::Section::Rows => self.row(number, line, &[])?,
+                    section::Section::Columns => self.column(number, line, &[])?,
+                    section::Section::Rhs => {
                         self.read_entries(number, line, &[])?;
                         self.sections.extend_rhs(self.entries_buf.drain(..));
                     }
-                    Section::Ranges => {
+                    section::Section::Ranges => {
                         self.read_entries(number, line, &[])?;
                         self.sections.extend_ranges(self.entries_buf.drain(..));
                     }
-                    Section::Bounds => self.bound(number, line, &[])?,
-                    Section::Start | Section::Sense | Section::ObjName | Section::End => {}
+                    section::Section::Bounds => self.bound(number, line, &[])?,
+                    section::Section::Start
+                    | section::Section::Sense
+                    | section::Section::ObjName
+                    | section::Section::End => {}
                 }
                 continue;
             }
@@ -503,25 +503,25 @@ impl<'a> Parser<'a> {
             }
 
             match self.section {
-                Section::Start | Section::End => {
+                section::Section::Start | section::Section::End => {
                     return Err(mps::Error::Malformed {
                         line: number,
                         reason: "data before a section",
                     });
                 }
-                Section::Sense => self.sense(number, &tokens)?,
-                Section::ObjName => self.objname(number, &tokens)?,
-                Section::Rows => self.row(number, line, &tokens)?,
-                Section::Columns => self.column(number, line, &tokens)?,
-                Section::Rhs => {
+                section::Section::Sense => self.sense(number, &tokens)?,
+                section::Section::ObjName => self.objname(number, &tokens)?,
+                section::Section::Rows => self.row(number, line, &tokens)?,
+                section::Section::Columns => self.column(number, line, &tokens)?,
+                section::Section::Rhs => {
                     self.read_entries(number, line, &tokens)?;
                     self.sections.extend_rhs(self.entries_buf.drain(..));
                 }
-                Section::Ranges => {
+                section::Section::Ranges => {
                     self.read_entries(number, line, &tokens)?;
                     self.sections.extend_ranges(self.entries_buf.drain(..));
                 }
-                Section::Bounds => self.bound(number, line, &tokens)?,
+                section::Section::Bounds => self.bound(number, line, &tokens)?,
             }
         }
 
@@ -533,27 +533,27 @@ impl<'a> Parser<'a> {
 
     fn header(&mut self, number: usize, line: &str, tokens: &[&str]) -> Result<bool, mps::Error> {
         let keyword = tokens.first().copied().unwrap_or_default();
-        if Section::refused(keyword) {
+        if section::Section::refused(keyword) {
             return Err(mps::Error::Unsupported {
                 line: number,
                 section: keyword.to_owned(),
             });
         }
-        let section = Section::parse(keyword).ok_or(mps::Error::Malformed {
+        let section = section::Section::parse(keyword).ok_or(mps::Error::Malformed {
             line: number,
             reason: "unknown section",
         })?;
 
         self.section = match (section, tokens.get(1)) {
-            (Section::Start, _) => {
+            (section::Section::Start, _) => {
                 self.name = line.get(4..).unwrap_or_default().trim().to_owned();
-                Section::Start
+                section::Section::Start
             }
-            (Section::Sense, Some(sense)) => {
+            (section::Section::Sense, Some(sense)) => {
                 self.sense(number, &[sense])?;
-                Section::Start
+                section::Section::Start
             }
-            (Section::ObjName, Some(name)) => {
+            (section::Section::ObjName, Some(name)) => {
                 if tokens.len() > 2 {
                     return Err(mps::Error::Malformed {
                         line: number,
@@ -561,12 +561,12 @@ impl<'a> Parser<'a> {
                     });
                 }
                 self.objname(number, &[name])?;
-                Section::Start
+                section::Section::Start
             }
             (section, _) => section,
         };
 
-        Ok(self.section == Section::End)
+        Ok(self.section == section::Section::End)
     }
 
     fn sense(&mut self, number: usize, tokens: &[&str]) -> Result<(), mps::Error> {

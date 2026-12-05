@@ -366,7 +366,8 @@ enum State {
 #[cfg(test)]
 mod tests {
     use crate::dual::pricing_devex as devex;
-    use crate::index::{self, Key as _};
+    use crate::index;
+    use crate::index::Key as _;
     use crate::sparse::scattered;
     use crate::state::partition;
 

@@ -230,21 +230,21 @@ impl CutFamily {
 mod tests {
     use std::collections::BTreeSet;
 
-    use crate::row_origin::{ConflictRef, CutFamily, LocalRef, PoolRef, RowRef};
+    use crate::row_origin;
 
     #[test]
     fn row_refs_round_trip_and_order_deterministically() {
-        let p = PoolRef::new(3);
-        let l = LocalRef::new(5);
-        let c = ConflictRef::new(7);
+        let p = row_origin::PoolRef::new(3);
+        let l = row_origin::LocalRef::new(5);
+        let c = row_origin::ConflictRef::new(7);
         assert_eq!(p.get(), 3);
         assert_eq!(p.slot(), 3);
         assert_eq!(l.get(), 5);
         assert_eq!(c.get(), 7);
 
-        let rp = RowRef::Pool(p);
-        let rl = RowRef::Local(l);
-        let rc = RowRef::Conflict(c);
+        let rp = row_origin::RowRef::Pool(p);
+        let rl = row_origin::RowRef::Local(l);
+        let rc = row_origin::RowRef::Conflict(c);
         assert_eq!(rp.pool(), Some(p));
         assert_eq!(rp.local(), None);
         assert_eq!(rp.conflict(), None);
@@ -256,13 +256,19 @@ mod tests {
     #[test]
     fn cut_family_indices_and_names_are_bijective() {
         let mut names = BTreeSet::new();
-        for (idx, &family) in CutFamily::ALL.iter().enumerate() {
+        for (idx, &family) in row_origin::CutFamily::ALL.iter().enumerate() {
             assert_eq!(family.index(), idx);
-            assert_eq!(CutFamily::from_index(idx), Some(family));
+            assert_eq!(row_origin::CutFamily::from_index(idx), Some(family));
             assert!(names.insert(family.name()));
         }
-        assert_eq!(CutFamily::from_index(CutFamily::COUNT), None);
-        assert_eq!(CutFamily::FIRST, CutFamily::Knapsack);
-        assert_eq!(CutFamily::STANDARD.len(), 4);
+        assert_eq!(
+            row_origin::CutFamily::from_index(row_origin::CutFamily::COUNT),
+            None
+        );
+        assert_eq!(
+            row_origin::CutFamily::FIRST,
+            row_origin::CutFamily::Knapsack
+        );
+        assert_eq!(row_origin::CutFamily::STANDARD.len(), 4);
     }
 }

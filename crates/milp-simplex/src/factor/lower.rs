@@ -461,9 +461,10 @@ impl Clone for Links {
 
 #[cfg(test)]
 mod tests {
-    use super::Lower;
+    use crate::factor::lower as factor_lower;
     use crate::factor::{reach, route};
-    use crate::index::{self, Key as _};
+    use crate::index;
+    use crate::index::Key as _;
     use crate::sparse::scattered;
 
     struct Rng(u64);
@@ -488,12 +489,12 @@ mod tests {
 
     // Column etas over `rows` rows pivoted in a shuffled order, each with entries only in rows not
     // yet pivoted, as factorising writes them; a few rows stay unpivoted.
-    fn lower(rng: &mut Rng, rows: u32, entries: u32) -> Lower {
+    fn lower(rng: &mut Rng, rows: u32, entries: u32) -> factor_lower::Lower {
         let mut order: Vec<u32> = (0..rows).collect();
         for at in (1..order.len()).rev() {
             order.swap(at, rng.below(u32::try_from(at + 1).unwrap()) as usize);
         }
-        let mut lower = Lower::new();
+        let mut lower = factor_lower::Lower::new();
         lower
             .rebuild(rows, |etas| {
                 for (at, &pivot) in order.iter().enumerate().take(rows as usize - 3) {
@@ -511,7 +512,7 @@ mod tests {
     }
 
     fn solve(
-        lower: &mut Lower,
+        lower: &mut factor_lower::Lower,
         rhs: &[(u32, f64)],
         rows: u32,
         route: route::Route,
@@ -573,7 +574,7 @@ mod tests {
     }
 
     fn solve_ftran(
-        lower: &mut Lower,
+        lower: &mut factor_lower::Lower,
         rhs: &[(u32, f64)],
         rows: u32,
         route: route::Route,

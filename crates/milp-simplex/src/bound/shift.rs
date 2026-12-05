@@ -9,8 +9,8 @@
 use std::cmp::Ordering;
 
 use crate::bound::{correction, effort, evaluation, kernel, multiplier, peeling};
-use crate::exact::integer::{self, Integer as _};
-use crate::exact::{vast, wide};
+use crate::exact::integer::Integer as _;
+use crate::exact::{integer, vast, wide};
 use crate::index::Key as _;
 use crate::{column, exact, index, invariant, model, scale, state};
 
@@ -462,13 +462,12 @@ mod tests {
     use std::cmp::Ordering;
     use std::sync::Arc;
 
-    use milp_exact::integer::{self, Integer as _};
-    use milp_exact::vast;
+    use milp_exact::integer::Integer as _;
+    use milp_exact::{integer, vast};
 
     use crate::bound::{correction, effort, shift};
     use crate::engine::{self, settings};
-    use crate::model::builder;
-    use crate::model::builder::fixture::{between, terms};
+    use crate::model::builder::{self, fixture};
     use crate::{column, exact, index, model, state};
 
     type Fraction = integer::Fraction<vast::Vast>;
@@ -488,9 +487,14 @@ mod tests {
             .unwrap();
         let boxed = built.column(column::Bounds::new(0, 5).unwrap()).unwrap();
         built
-            .row(terms([(free, 1), (boxed, 1)]), between(1, 3))
+            .row(
+                fixture::terms([(free, 1), (boxed, 1)]),
+                fixture::between(1, 3),
+            )
             .unwrap();
-        let (built, _) = built.objective(terms([(free, 1), (boxed, 2)])).unwrap();
+        let (built, _) = built
+            .objective(fixture::terms([(free, 1), (boxed, 2)]))
+            .unwrap();
         let mut boxes = index::Vec::new();
         for (lower, upper) in [(0, 100), (0, 5), (1, 3)] {
             boxes.push(column::Bounds::new(lower, upper).unwrap());

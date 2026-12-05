@@ -386,16 +386,12 @@ struct SampleVectors {
 mod tests {
     use std::sync::Arc;
 
-    use crate::bound::Side;
-    use crate::dual::trace::Audit;
-    use crate::dual::{inverse, recompute};
+    use crate::dual::{inverse, recompute, trace};
     use crate::engine::{self, settings};
     use crate::index::Key as _;
-    use crate::model::builder;
-    use crate::model::builder::fixture::{bounds, terms};
-    use crate::row::Range;
+    use crate::model::builder::{self, fixture};
     use crate::sparse::scattered;
-    use crate::{index, outcome, solve, tolerance};
+    use crate::{bound, index, outcome, row, solve, tolerance};
 
     // ±2^40 coefficients cancelling down to O(1) leave O(2^40 * eps) rounding difference between
     // a carried iterate and a fresh solve: Audit::carried must allow for the cancelled magnitude
@@ -406,22 +402,22 @@ mod tests {
         let big = 1_i64 << 40;
         let a_x = 7_i64 << 20;
         let mut build = builder::Builder::new();
-        let x = build.column(bounds(0, 10)).unwrap();
-        let y = build.column(bounds(0, 2)).unwrap();
-        let z = build.column(bounds(0, 2)).unwrap();
-        let w = build.column(bounds(0, 10)).unwrap();
-        let u = build.column(bounds(0, 2)).unwrap();
+        let x = build.column(fixture::bounds(0, 10)).unwrap();
+        let y = build.column(fixture::bounds(0, 2)).unwrap();
+        let z = build.column(fixture::bounds(0, 2)).unwrap();
+        let w = build.column(fixture::bounds(0, 10)).unwrap();
+        let u = build.column(fixture::bounds(0, 2)).unwrap();
         build
             .row(
-                terms([(x, a_x), (y, big), (z, -big + 3)]),
-                Range::Equal(a_x + 3),
+                fixture::terms([(x, a_x), (y, big), (z, -big + 3)]),
+                row::Range::Equal(a_x + 3),
             )
             .unwrap();
         build
-            .row(terms([(w, 7), (u, 7)]), Range::Equal(21))
+            .row(fixture::terms([(w, 7), (u, 7)]), row::Range::Equal(21))
             .unwrap();
         let (build, _) = build
-            .objective(terms([
+            .objective(fixture::terms([
                 (x, 1_i64 << 20),
                 (y, big),
                 (z, big),
@@ -444,8 +440,8 @@ mod tests {
             outcome::Outcome::Optimal(_)
         ));
 
-        let _ = engine.tighten(y, Side::Lower, 1).unwrap();
-        let _ = engine.tighten(z, Side::Lower, 1).unwrap();
+        let _ = engine.tighten(y, bound::Side::Lower, 1).unwrap();
+        let _ = engine.tighten(z, bound::Side::Lower, 1).unwrap();
         let before = engine.counters();
         assert!(matches!(
             engine.solve(request).unwrap(),
@@ -502,7 +498,7 @@ mod tests {
         load_x(&mut state, primal_drift);
         state.set_reduced(u_var, fresh_u_d + dual_drift).unwrap();
 
-        let mut audit = Audit::new(scaling.rows());
+        let mut audit = trace::Audit::new(scaling.rows());
         audit
             .carried(&mut inverse, &mut recompute, scaling, &state, &tolerances)
             .unwrap();

@@ -407,66 +407,71 @@ impl Extent {
 #[cfg(test)]
 mod tests {
     use crate::engine::settings;
-    use crate::factor::route::{Density, Purpose, Route};
+    use crate::factor::route;
     use crate::sparse::scattered;
 
     #[test]
     fn ftran_and_btran_crossover_arms_adapt_independently_and_defer() {
         let rows = 10_000_u32;
-        let mut density = Density::new(rows, settings::Hypersparsity::On);
-        assert_eq!(density.route(Purpose::Entering), Route::Walk);
-        assert_eq!(density.route(Purpose::Unit), Route::Walk);
+        let mut density = route::Density::new(rows, settings::Hypersparsity::On);
+        assert_eq!(density.route(route::Purpose::Entering), route::Route::Walk);
+        assert_eq!(density.route(route::Purpose::Unit), route::Route::Walk);
 
         // Ultra-hypersparse BTRAN (`count * 64 < rows`, tiny work under `Reach`) switches BTRAN
         // to `Reach` after `Walk` probes both `Sweep` (expensive full scan) and `Reach` (cheaper
         // DFS), while leaving FTRAN on `Walk`.
         for _ in 0..300 {
-            let btran_work = match density.route(Purpose::Unit) {
-                Route::Sweep(_) => 10_000,
-                Route::Walk => 40,
-                Route::Reach => 10,
+            let btran_work = match density.route(route::Purpose::Unit) {
+                route::Route::Sweep(_) => 10_000,
+                route::Route::Walk => 40,
+                route::Route::Reach => 10,
             };
-            density.solved(Purpose::Unit, 10, btran_work, scattered::Index::Exact);
+            density.solved(
+                route::Purpose::Unit,
+                10,
+                btran_work,
+                scattered::Index::Exact,
+            );
         }
-        assert_eq!(density.route(Purpose::Unit), Route::Reach);
-        assert_eq!(density.route(Purpose::Entering), Route::Walk);
+        assert_eq!(density.route(route::Purpose::Unit), route::Route::Reach);
+        assert_eq!(density.route(route::Purpose::Entering), route::Route::Walk);
 
         // Dense FTRAN (`count * 8 >= rows`) transitions FTRAN to `Sweep(Dense)` while BTRAN
         // independently keeps `Reach`.
         for _ in 0..300 {
-            let ftran_work = match density.route(Purpose::Entering) {
-                Route::Sweep(_) => 8_000,
-                Route::Walk | Route::Reach => 12_000,
+            let ftran_work = match density.route(route::Purpose::Entering) {
+                route::Route::Sweep(_) => 8_000,
+                route::Route::Walk | route::Route::Reach => 12_000,
             };
             density.solved(
-                Purpose::Entering,
+                route::Purpose::Entering,
                 6_000,
                 ftran_work,
                 scattered::Index::Exact,
             );
         }
         assert_eq!(
-            density.route(Purpose::Entering),
-            Route::Sweep(scattered::Mode::Dense)
+            density.route(route::Purpose::Entering),
+            route::Route::Sweep(scattered::Mode::Dense)
         );
-        assert_eq!(density.route(Purpose::Unit), Route::Reach);
+        assert_eq!(density.route(route::Purpose::Unit), route::Route::Reach);
 
         // `count * 64 >= rows` defers switching away from `Walk` to `Reach`.
-        let mut deferred = Density::new(rows, settings::Hypersparsity::On);
+        let mut deferred = route::Density::new(rows, settings::Hypersparsity::On);
         for _ in 0..160 {
-            deferred.solved(Purpose::Unit, 500, 500, scattered::Index::Exact);
+            deferred.solved(route::Purpose::Unit, 500, 500, scattered::Index::Exact);
         }
-        assert_ne!(deferred.route(Purpose::Unit), Route::Reach);
+        assert_ne!(deferred.route(route::Purpose::Unit), route::Route::Reach);
 
         // `Hypersparsity::Off` always sweeps directly without using `Reach`/`Walk`.
-        let off = Density::new(rows, settings::Hypersparsity::Off);
+        let off = route::Density::new(rows, settings::Hypersparsity::Off);
         assert_eq!(
-            off.route(Purpose::Entering),
-            Route::Sweep(scattered::Mode::Sparse)
+            off.route(route::Purpose::Entering),
+            route::Route::Sweep(scattered::Mode::Sparse)
         );
         assert_eq!(
-            off.route(Purpose::Unit),
-            Route::Sweep(scattered::Mode::Sparse)
+            off.route(route::Purpose::Unit),
+            route::Route::Sweep(scattered::Mode::Sparse)
         );
     }
 }
