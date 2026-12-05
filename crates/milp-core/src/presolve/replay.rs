@@ -362,6 +362,26 @@ mod chain {
                             *flag = false;
                         }
                     }
+                    record::Record::BoundSubstituted { column, row } => {
+                        let mut d = reads_row(row.get(), None, &row_cols, &at, &int_at, &row_at);
+                        let touched: Vec<u32> =
+                            ever_in_col.get(column.slot()).cloned().unwrap_or_default();
+                        for &other_row in &touched {
+                            if other_row == row.get() {
+                                continue;
+                            }
+                            if let Some(&prev) = row_at.get(&other_row) {
+                                d.push(prev);
+                            }
+                        }
+                        if let Some(slot) = deps.get_mut(position) {
+                            *slot = d;
+                        }
+                        if let Some(cols) = row_cols.get_mut(row.slot()) {
+                            cols.retain(|&c| c != column.get());
+                        }
+                        row_at.insert(row.get(), position);
+                    }
                     record::Record::ProbedSubstituted { column, target, .. } => {
                         let mut d = {
                             let graph = ComponentGraph {
@@ -836,7 +856,10 @@ mod probe {
                 extracted
             });
             let implications = self.implications.get_or_insert_with(|| {
-                let mut graph = clique::ImplicationGraph::new(columns.boxes.len());
+                let mut graph = clique::ImplicationGraph::new_with_limits(
+                    clique::ColumnScope::Uniform(columns.boxes.len()),
+                    clique::Limits::Replay,
+                );
                 graph.populate_from_rows_with_limits(
                     (0_u32..).zip(rows).filter_map(|(slot, listed)| {
                         (listed.liveness == liveness::Liveness::Live
@@ -2081,6 +2104,54 @@ impl Replay {
                 }
                 if let Some(defining) = rows.get_mut(row.slot()) {
                     defining.liveness = liveness::Liveness::Removed;
+                }
+                if let Some(flag) = substituted.get_mut(column.slot()) {
+                    *flag = true;
+                }
+                incidence.invalidate();
+                clique_cache.invalidate();
+                true
+            }
+            record::Record::BoundSubstituted { column, row } => {
+                if substituted.get(column.slot()).copied().unwrap_or(false) {
+                    return false;
+                }
+                let Some(defining) = rows
+                    .get(row.slot())
+                    .filter(|listed| listed.liveness == liveness::Liveness::Live)
+                else {
+                    return false;
+                };
+                for (slot, other) in rows.iter().enumerate() {
+                    if slot == row.slot() || other.liveness != liveness::Liveness::Live {
+                        continue;
+                    }
+                    if other
+                        .terms
+                        .iter()
+                        .any(|&(col, a)| col == column.get() && a != 0)
+                    {
+                        return false;
+                    }
+                }
+                let Some(formula) = substitute::SubMath::extract_bound_substitution(
+                    &defining.terms,
+                    defining.lower,
+                    defining.upper,
+                    working_row::ColumnView {
+                        boxes,
+                        opens,
+                        kinds,
+                    },
+                    column.get(),
+                    substitute::Limits::Replay,
+                ) else {
+                    return false;
+                };
+                if let Some(target) = rows.get_mut(row.slot()) {
+                    target.terms = formula.new_row_terms;
+                    target.lower = formula.new_lower;
+                    target.upper = formula.new_upper;
                 }
                 if let Some(flag) = substituted.get_mut(column.slot()) {
                     *flag = true;

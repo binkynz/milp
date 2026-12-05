@@ -453,7 +453,11 @@ impl Presolve {
         }
     }
 
-    fn meter_pace(working: &working::Working, before: &mut u64, pace: &mut job::Pace) -> bool {
+    pub(crate) fn meter_pace(
+        working: &working::Working,
+        before: &mut u64,
+        pace: &mut job::Pace,
+    ) -> bool {
         let delta = working.entries().saturating_sub(*before);
         *before = working.entries();
         pace.meter(tally::Tally::read(delta));
@@ -484,6 +488,7 @@ impl Presolve {
             | record::Record::RowMerged { .. }
             | record::Record::ImpliedInteger { .. }
             | record::Record::Substituted { .. }
+            | record::Record::BoundSubstituted { .. }
             | record::Record::ProbedTightened { .. }
             | record::Record::ProbedSubstituted { .. }
             | record::Record::Fixed { .. }
@@ -507,7 +512,7 @@ impl Presolve {
         Ok(narrowed)
     }
 
-    fn apply_within(
+    pub(crate) fn apply_within(
         working: &mut working::Working,
         found: &[transaction::Transaction],
         limit: u64,
@@ -685,7 +690,7 @@ impl Presolve {
         before: &mut u64,
         pace: &mut job::Pace,
     ) -> Option<(clique::CliqueTable, clique::ImplicationGraph)> {
-        let num_cols = working.boxes().len();
+        let scope = working.column_scope();
         let (live_rows, live_nonzeros) = working
             .rows()
             .iter()
@@ -696,7 +701,7 @@ impl Presolve {
             .fold((0_usize, 0_u64), |(rows, nz), listed| {
                 (rows.saturating_add(1), nz.saturating_add(listed.entries()))
             });
-        if num_cols > clique::MAX_PROBLEM_COLS
+        if scope.live() > clique::MAX_PROBLEM_COLS
             || live_rows > clique::MAX_PROBLEM_ROWS
             || live_nonzeros > clique::MAX_PROBLEM_NONZEROS
         {
@@ -706,8 +711,8 @@ impl Presolve {
             ));
         }
 
-        let (cliques, clique_scan) = clique::CliqueTable::extract(
-            num_cols,
+        let (cliques, clique_scan) = clique::CliqueTable::extract_scoped(
+            scope,
             (0_u32..).zip(working.rows()).filter_map(|(slot, listed)| {
                 (listed.liveness() == liveness::Liveness::Live
                     && listed.guard() != guard::Guard::Aside)
@@ -726,7 +731,7 @@ impl Presolve {
         if !Presolve::meter_pace(working, before, pace) {
             return None;
         }
-        let mut implications = clique::ImplicationGraph::new(num_cols);
+        let mut implications = clique::ImplicationGraph::new_scoped(scope);
         let impl_scan = implications.populate_from_rows(
             (0_u32..).zip(working.rows()).filter_map(|(slot, listed)| {
                 (listed.liveness() == liveness::Liveness::Live
@@ -825,7 +830,7 @@ impl Presolve {
                 record::Record::ImpliedInteger { .. } => {
                     counts.implied_integers = counts.implied_integers.saturating_add(1)
                 }
-                record::Record::Substituted { .. } => {
+                record::Record::Substituted { .. } | record::Record::BoundSubstituted { .. } => {
                     counts.substituted = counts.substituted.saturating_add(1)
                 }
                 record::Record::ProbedSubstituted { .. } => {
@@ -847,7 +852,7 @@ impl Presolve {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ApplyWithin {
+pub(crate) enum ApplyWithin {
     Done,
     LimitReached,
     PaceStopped,

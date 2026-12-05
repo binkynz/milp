@@ -3719,13 +3719,42 @@ pub(crate) mod rewrite {
                 &self.working.columns.integrality,
             )
             .map_or(0, |(_, live, _)| live.len());
-            let formula = substitute::SubMath::extract_divisible_formula(
+            let zero_cost_singleton = live_len > substitute::MAX_DEG2_LIVE_LEN
+                && self
+                    .working
+                    .matrix
+                    .objectives
+                    .iter()
+                    .all(|obj| !obj.contains(column.get()))
+                && self
+                    .working
+                    .matrix
+                    .by_column
+                    .get(column.slot())
+                    .is_some_and(|incident| {
+                        incident.iter().all(|&(other_slot, a)| {
+                            other_slot == row.get()
+                                || a == 0
+                                || usize::try_from(other_slot)
+                                    .ok()
+                                    .and_then(|idx| self.working.matrix.rows.get(idx))
+                                    .is_none_or(|listed| {
+                                        listed.liveness() != liveness::Liveness::Live
+                                    })
+                        })
+                    });
+            let row_cap = match zero_cost_singleton {
+                true => substitute::RowCap::Uncapped,
+                false => substitute::RowCap::Capped,
+            };
+            let formula = substitute::SubMath::extract_divisible_formula_with_cap(
                 defining.terms(),
                 defining.lower(),
                 defining.upper(),
                 self.working.column_view(),
                 column.get(),
                 substitute::Limits::Enforced,
+                row_cap,
             );
             self.working.charge(defining_entries);
             let Some(formula) = formula else {
@@ -3746,6 +3775,115 @@ pub(crate) mod rewrite {
                 (max_fill, deg_cap),
                 record::Record::Substituted { column, row },
             )
+        }
+
+        // Eliminate a zero-cost degree-1 column in a live `Guard::Open` equality row by shifting
+        // its bounds into exact lower/upper bounds on that defining row.
+        pub(crate) fn bound_substitute(&mut self, column: column::Id, row: row::Id) -> bool {
+            if self.working.settled(column.slot())
+                || self.working.is_substituted(column.slot())
+                || self.working.guards.protected.column(column.slot()) != guard::Guard::Open
+                || self.working.in_protected_objective(column.slot())
+                || self
+                    .working
+                    .matrix
+                    .objectives
+                    .iter()
+                    .any(|obj| obj.contains(column.get()))
+            {
+                return false;
+            }
+            let (defining_entries, inc_scan, singleton_only, formula) = {
+                let Some(defining) = self.working.matrix.rows.get(row.slot()).filter(|listed| {
+                    listed.liveness() == liveness::Liveness::Live
+                        && listed.guard() == guard::Guard::Open
+                }) else {
+                    return false;
+                };
+                let Some(incident) = self.working.matrix.by_column.get(column.slot()) else {
+                    return false;
+                };
+                let inc_scan = u64::try_from(incident.len()).unwrap_or(u64::MAX);
+                let mut singleton_only = true;
+                let mut saw_defining = false;
+                for &(other_slot, a) in incident {
+                    if other_slot == row.get() {
+                        if a != 0 {
+                            saw_defining = true;
+                        }
+                        continue;
+                    }
+                    if a == 0 {
+                        continue;
+                    }
+                    let live = usize::try_from(other_slot)
+                        .ok()
+                        .and_then(|idx| self.working.matrix.rows.get(idx))
+                        .is_some_and(|listed| listed.liveness() == liveness::Liveness::Live);
+                    if live {
+                        singleton_only = false;
+                        break;
+                    }
+                }
+                let formula = if singleton_only && saw_defining {
+                    substitute::SubMath::extract_bound_substitution(
+                        defining.terms(),
+                        defining.lower(),
+                        defining.upper(),
+                        self.working.column_view(),
+                        column.get(),
+                        substitute::Limits::Enforced,
+                    )
+                } else {
+                    None
+                };
+                (
+                    defining.entries(),
+                    inc_scan,
+                    singleton_only && saw_defining,
+                    formula,
+                )
+            };
+            self.working
+                .charge(defining_entries.saturating_add(inc_scan));
+            if !singleton_only {
+                return false;
+            }
+            let Some(formula) = formula else {
+                return false;
+            };
+            let Ok(sub_idx) = u32::try_from(self.working.matrix.substitutions.len()) else {
+                return false;
+            };
+            let sub_terms: Vec<(column::Id, i64)> = formula
+                .sub_terms
+                .iter()
+                .map(|&(slot, coeff)| (column::Id::new(slot), coeff))
+                .collect();
+            self.rewrite_row(
+                row,
+                formula.new_row_terms,
+                formula.new_lower,
+                formula.new_upper,
+            );
+            self.working.journal.rewritten.push(row.get());
+            self.working
+                .matrix
+                .substitutions
+                .push(substitution::Substitution::new(
+                    column,
+                    formula.rhs,
+                    sub_terms,
+                ));
+            if let Some(slot) = self.working.columns.substituted.get_mut(column.slot()) {
+                *slot = Some(sub_idx);
+            }
+            self.working
+                .journal
+                .records
+                .push(record::Record::BoundSubstituted { column, row });
+
+            true
         }
 
         // Substitute an equivalent or complemented binary column (`column = target` or `1 - target`)
@@ -5208,12 +5346,30 @@ pub(crate) mod substitute {
         pub(crate) net_fill: i64,
     }
 
+    // Verified bound-to-range substitution for a zero-cost degree-1 column in an equality row:
+    // `column = rhs + sum (j, c_j) * x_j` and shifted bounds `new_lower <= sum a_j * x_j <= new_upper`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct BoundFormula {
+        pub(crate) rhs: i128,
+        pub(crate) sub_terms: Vec<(u32, i64)>,
+        pub(crate) new_row_terms: Vec<(u32, i64)>,
+        pub(crate) new_lower: Option<i128>,
+        pub(crate) new_upper: Option<i128>,
+    }
+
     // Whether heuristic caps and engine magnitude limits are enforced (`Enforced`) or bypassed so
     // `Replay` checks mathematical validity independently of heuristic caps (`Replay`).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Limits {
         Enforced,
         Replay,
+    }
+
+    // Whether implied-free formula extraction enforces `MAX_DEG2_LIVE_LEN` under `Limits::Enforced`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum RowCap {
+        Capped,
+        Uncapped,
     }
 
     // Shared exact arithmetic for implied-integer detection and unit-pivot implied-free equality
@@ -5359,10 +5515,36 @@ pub(crate) mod substitute {
             column: u32,
             limits: Limits,
         ) -> Option<Formula> {
+            SubMath::extract_divisible_formula_with_cap(
+                terms,
+                lower,
+                upper,
+                columns,
+                column,
+                limits,
+                RowCap::Capped,
+            )
+        }
+
+        // Extract and verify a divisible-pivot implied-free substitution formula with explicit row
+        // length policy (`RowCap::Uncapped` for zero-cost degree-1 free pivots on long equalities).
+        pub(crate) fn extract_divisible_formula_with_cap(
+            terms: &[(u32, i64)],
+            lower: Option<i128>,
+            upper: Option<i128>,
+            columns: crate::presolve::working::row::ColumnView<'_>,
+            column: u32,
+            limits: Limits,
+            row_cap: RowCap,
+        ) -> Option<Formula> {
             let (boxes, opens, kinds) = (columns.boxes, columns.opens, columns.kinds);
             let (eff_rhs, live, fixed_all_int) =
                 SubMath::fold_equality(terms, lower, upper, boxes, opens, kinds)?;
-            if live.len() < 2 || (limits == Limits::Enforced && live.len() > MAX_DEG2_LIVE_LEN) {
+            if live.len() < 2
+                || (limits == Limits::Enforced
+                    && row_cap == RowCap::Capped
+                    && live.len() > MAX_DEG2_LIVE_LEN)
+            {
                 return None;
             }
             let idx_k = usize::try_from(column).ok()?;
@@ -5390,6 +5572,129 @@ pub(crate) mod substitute {
             }
 
             SubMath::build_implied_free(eff_rhs, &live, column, a_k, boxes, opens, limits)
+        }
+
+        // Extract and verify an exact bound-to-range substitution for a degree-1 column on an
+        // equality row where at least one bound on `column` is finite (`!free_k.lower || !free_k.upper`).
+        pub(crate) fn extract_bound_substitution(
+            terms: &[(u32, i64)],
+            lower: Option<i128>,
+            upper: Option<i128>,
+            columns: crate::presolve::working::row::ColumnView<'_>,
+            column: u32,
+            limits: Limits,
+        ) -> Option<BoundFormula> {
+            let rhs_row = match (lower, upper) {
+                (Some(lo), Some(hi)) if lo == hi => lo,
+                _ => return None,
+            };
+            let (boxes, opens, kinds) = (columns.boxes, columns.opens, columns.kinds);
+            let idx_k = usize::try_from(column).ok()?;
+            let &kind_k = kinds.get(idx_k)?;
+            let &bounds_k = boxes.get(idx_k)?;
+            let free_k = open::Open::at(opens, idx_k);
+            if (free_k.lower && free_k.upper)
+                || (!free_k.lower && !free_k.upper && bounds_k.lower() > bounds_k.upper())
+            {
+                return None;
+            }
+            let mut fixed_sum = 0_i128;
+            let mut other_live: Vec<(u32, i64)> = Vec::with_capacity(terms.len());
+            let mut new_row_terms: Vec<(u32, i64)> = Vec::with_capacity(terms.len());
+            let mut pivot_coeff: Option<i64> = None;
+            let mut live_all_int = true;
+            for &(slot, a) in terms {
+                let idx = usize::try_from(slot).ok()?;
+                let listed = *boxes.get(idx)?;
+                let free = open::Open::at(opens, idx);
+                let kind = *kinds.get(idx)?;
+                if slot == column {
+                    if pivot_coeff.is_some()
+                        || a == 0
+                        || (listed.lower() == listed.upper() && !free.any())
+                    {
+                        return None;
+                    }
+                    pivot_coeff = Some(a);
+                    continue;
+                }
+                if a != 0 {
+                    new_row_terms.push((slot, a));
+                }
+                if listed.lower() == listed.upper() && !free.any() {
+                    let prod = i128::from(a).checked_mul(i128::from(listed.lower()))?;
+                    fixed_sum = fixed_sum.checked_add(prod)?;
+                } else if a != 0 {
+                    if kind != column::Integrality::Integer {
+                        live_all_int = false;
+                    }
+                    other_live.push((slot, a));
+                }
+            }
+            let a_k = pivot_coeff?;
+            if a_k == 0 || other_live.is_empty() {
+                return None;
+            }
+            if kind_k == column::Integrality::Integer && !live_all_int {
+                return None;
+            }
+            new_row_terms.sort_unstable_by_key(|&(slot, _)| slot);
+            if new_row_terms.windows(2).any(|pair| {
+                pair.first()
+                    .zip(pair.get(1))
+                    .is_none_or(|(left, right)| left.0 >= right.0)
+            }) {
+                return None;
+            }
+            let eff_rhs = rhs_row.checked_sub(fixed_sum)?;
+            let a_k_i128 = i128::from(a_k);
+            if eff_rhs.checked_rem(a_k_i128)? != 0 {
+                return None;
+            }
+            let rhs_k = eff_rhs.checked_div(a_k_i128)?;
+            let mut sub_terms = Vec::with_capacity(other_live.len());
+            for (slot, a_j) in other_live {
+                let neg_aj = i128::from(a_j).checked_neg()?;
+                if neg_aj.checked_rem(a_k_i128)? != 0 {
+                    return None;
+                }
+                let c_j = SubMath::checked_coeff(neg_aj.checked_div(a_k_i128)?, limits)?;
+                sub_terms.push((slot, c_j));
+            }
+            sub_terms.sort_unstable_by_key(|&(slot, _)| slot);
+            let (prod_min, prod_max) = span::Span::reach(a_k, bounds_k, free_k);
+            let new_lower = match prod_max {
+                Some(hi) => Some(rhs_row.checked_sub(hi)?),
+                None => None,
+            };
+            let new_upper = match prod_min {
+                Some(lo) => Some(rhs_row.checked_sub(lo)?),
+                None => None,
+            };
+            if new_lower.is_none() && new_upper.is_none() {
+                return None;
+            }
+            if let (Some(lo), Some(hi)) = (new_lower, new_upper)
+                && lo > hi
+            {
+                return None;
+            }
+            if limits == Limits::Enforced {
+                if let Some(lo) = new_lower {
+                    merge::checked_side(lo.checked_sub(fixed_sum)?)?;
+                }
+                if let Some(hi) = new_upper {
+                    merge::checked_side(hi.checked_sub(fixed_sum)?)?;
+                }
+            }
+
+            Some(BoundFormula {
+                rhs: rhs_k,
+                sub_terms,
+                new_row_terms,
+                new_lower,
+                new_upper,
+            })
         }
 
         // Build and verify an implied-free formula for `col_k` with divisible coefficient `a_k`
@@ -6299,6 +6604,15 @@ impl Working {
         }
     }
 
+    pub(crate) fn column_scope(&self) -> clique::ColumnScope {
+        let slots = self.columns.boxes.len();
+        let live = (0..slots)
+            .filter(|&slot| !self.settled(slot) && !self.is_substituted(slot))
+            .count();
+
+        clique::ColumnScope::Live { slots, live }
+    }
+
     pub(crate) fn boxes(&self) -> &[engine_column::Bounds] {
         &self.columns.boxes
     }
@@ -6488,6 +6802,7 @@ impl Working {
                 | record::Record::RowMerged { .. }
                 | record::Record::ImpliedInteger { .. }
                 | record::Record::Substituted { .. }
+                | record::Record::BoundSubstituted { .. }
                 | record::Record::ProbedSubstituted { .. }
                 | record::Record::Joined { .. } => None,
             })
@@ -6633,8 +6948,8 @@ impl Working {
                 }
                 transaction::Change::CliqueRowRemove { row } => {
                     if batch_cliques.is_none() {
-                        let (extracted, scan) = clique::CliqueTable::extract(
-                            self.columns.boxes.len(),
+                        let (extracted, scan) = clique::CliqueTable::extract_scoped(
+                            self.column_scope(),
                             (0_u32..).zip(&self.matrix.rows).filter_map(|(s, r)| {
                                 (r.liveness() == liveness::Liveness::Live
                                     && r.guard() != guard::Guard::Aside)
@@ -6664,8 +6979,8 @@ impl Working {
                 }
                 transaction::Change::CliqueDropSide { row, side } => {
                     if batch_cliques.is_none() {
-                        let (extracted, scan) = clique::CliqueTable::extract(
-                            self.columns.boxes.len(),
+                        let (extracted, scan) = clique::CliqueTable::extract_scoped(
+                            self.column_scope(),
                             (0_u32..).zip(&self.matrix.rows).filter_map(|(s, r)| {
                                 (r.liveness() == liveness::Liveness::Live
                                     && r.guard() != guard::Guard::Aside)
@@ -6728,6 +7043,9 @@ impl Working {
                 }
                 transaction::Change::Substitute { column, row } => {
                     rewrite::Rewrite::new(self).substitute(column, row);
+                }
+                transaction::Change::BoundSubstitute { column, row } => {
+                    rewrite::Rewrite::new(self).bound_substitute(column, row);
                 }
                 transaction::Change::ProbeSubstitute {
                     column,

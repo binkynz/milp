@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::model::{column, problem};
+use crate::model::{column, problem, row};
 use crate::presolve::protected::guard;
 use crate::presolve::settings;
 use crate::presolve::working::reshape::cost;
@@ -51,7 +51,7 @@ impl Trigger {
                 .is_some_and(|listed| listed.lower() == listed.upper())
                 && !open::Open::at(&opens, slot).any()
         };
-        let mut seen = vec![false; boxes.len()];
+        let mut seen = vec![Seen::Unseen; boxes.len()];
         let mut probe_first_row: Vec<Option<u32>> = match strengthen_mode {
             settings::Strengthen::On => vec![None; boxes.len()],
             settings::Strengthen::Off => Vec::new(),
@@ -69,6 +69,9 @@ impl Trigger {
             }
             let row_entries = u64::try_from(listed.terms().len()).unwrap_or(0);
             entries = entries.saturating_add(row_entries);
+            let (lower, upper) = working::Working::sides(listed.range());
+            let open = protected.row(id.slot()) == guard::Guard::Open;
+            let is_open_eq = open && lower.is_some() && lower == upper;
             // The row's span and whether it names a fixed column, in the same read that marks
             // its columns as seen.
             let mut folds = false;
@@ -77,7 +80,15 @@ impl Trigger {
                 .iter()
                 .try_fold(span::Span::new(), |span, (column, a)| {
                     if let Some(mark) = seen.get_mut(column.slot()) {
-                        *mark = true;
+                        *mark = match (*mark, *a != 0) {
+                            (Seen::Unseen, true) => Seen::Once {
+                                row: id,
+                                is_open_eq,
+                            },
+                            (Seen::Unseen, false) | (Seen::Once { .. } | Seen::Multiple, _) => {
+                                Seen::Multiple
+                            }
+                        };
                     }
                     let bounds = boxes.get(column.slot())?;
                     let free = open::Open::at(&opens, column.slot());
@@ -123,8 +134,6 @@ impl Trigger {
                     continue;
                 }
             }
-            let (lower, upper) = working::Working::sides(listed.range());
-            let open = protected.row(id.slot()) == guard::Guard::Open;
             let between_droppable = open
                 && span.is_some_and(|span| {
                     matches!((lower, upper), (Some(lo), Some(hi)) if lo < hi
@@ -210,13 +219,70 @@ impl Trigger {
             }
         }
         let empty = seen.iter().enumerate().any(|(slot, mark)| {
-            !mark
+            *mark == Seen::Unseen
                 && !fixed(slot)
                 && protected.column(slot) == guard::Guard::Open
                 && costs.get(slot) == Some(&cost::Cost::Free)
         });
         if empty {
             found = found::Found::Something;
+        }
+        if found == found::Found::Nothing && strengthen_mode == settings::Strengthen::On {
+            let col_view = working::row::ColumnView {
+                boxes: &boxes,
+                opens: &opens,
+                kinds: &kinds,
+            };
+            for (slot, &mark) in seen.iter().enumerate() {
+                let Seen::Once {
+                    row: row_id,
+                    is_open_eq: true,
+                } = mark
+                else {
+                    continue;
+                };
+                if fixed(slot)
+                    || protected.column(slot) != guard::Guard::Open
+                    || costs.get(slot) != Some(&cost::Cost::Free)
+                {
+                    continue;
+                }
+                let Some(listed) = problem.rows().get(row_id) else {
+                    continue;
+                };
+                let Ok(col_u32) = u32::try_from(slot) else {
+                    continue;
+                };
+                let row_terms: Vec<(u32, i64)> = listed
+                    .terms()
+                    .iter()
+                    .map(|(column, a)| (column.get(), *a))
+                    .collect();
+                let (lower, upper) = working::Working::sides(listed.range());
+                if substitute::SubMath::extract_bound_substitution(
+                    &row_terms,
+                    lower,
+                    upper,
+                    col_view,
+                    col_u32,
+                    substitute::Limits::Enforced,
+                )
+                .is_some()
+                    || substitute::SubMath::extract_divisible_formula_with_cap(
+                        &row_terms,
+                        lower,
+                        upper,
+                        col_view,
+                        col_u32,
+                        substitute::Limits::Enforced,
+                        substitute::RowCap::Uncapped,
+                    )
+                    .is_some()
+                {
+                    found = found::Found::Something;
+                    break;
+                }
+            }
         }
 
         Trigger { found, entries }
@@ -251,6 +317,13 @@ impl Trigger {
             _ => false,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    Unseen,
+    Once { row: row::Id, is_open_eq: bool },
+    Multiple,
 }
 
 pub(crate) mod found {

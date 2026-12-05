@@ -10,7 +10,9 @@
 
 use crate::control::{job, tally};
 use crate::model::{problem, row};
-use crate::presolve::pass::{activity, clean, dominated, dual_fix, parallel};
+use crate::presolve::pass::{
+    activity, clean, dominated, dual_fix, parallel, parallel_row, substitute,
+};
 use crate::presolve::protected::guard;
 use crate::presolve::working::row::{liveness, open, span};
 use crate::presolve::{
@@ -195,74 +197,6 @@ impl Stage {
         }
         let mut dual_rounds = 0_u32;
         if self.dual_fix == settings::DualFix::On {
-            let num_cols = working.boxes().len();
-            let (live_rows, live_nonzeros) = working
-                .rows()
-                .iter()
-                .filter(|listed| {
-                    listed.liveness() == liveness::Liveness::Live
-                        && listed.guard() != guard::Guard::Aside
-                })
-                .fold((0_usize, 0_u64), |(rows, nz), listed| {
-                    (rows.saturating_add(1), nz.saturating_add(listed.entries()))
-                });
-            if num_cols <= clique::MAX_PROBLEM_COLS
-                && live_rows <= clique::MAX_STAGE_ROWS
-                && live_nonzeros <= clique::MAX_PROBLEM_NONZEROS
-            {
-                let (cliques, clique_scan) = clique::CliqueTable::extract(
-                    num_cols,
-                    (0_u32..).zip(working.rows()).filter_map(|(slot, listed)| {
-                        (listed.liveness() == liveness::Liveness::Live
-                            && listed.guard() != guard::Guard::Aside)
-                            .then_some((
-                                slot,
-                                clique::RowSlice {
-                                    terms: listed.terms(),
-                                    lower: listed.lower(),
-                                    upper: listed.upper(),
-                                },
-                            ))
-                    }),
-                    working.column_view(),
-                );
-                working.charge(clique_scan);
-                if pace.step(tally::Tally::read(clique_scan), clique_scan.max(1))
-                    != job::Verdict::Go
-                {
-                    return outcome::Outcome::Stopped(outcome::Counts {
-                        entries: working.entries(),
-                        scans,
-                        screened,
-                        hashed,
-                        ..outcome::Counts::default()
-                    });
-                }
-                if !cliques.cliques().is_empty() {
-                    let clique_limit = working.entries().saturating_add(limit);
-                    match clique::CliquePass::remove_subsumed(
-                        &mut working,
-                        &cliques,
-                        clique_limit,
-                        pace,
-                    ) {
-                        Ok(Some(())) => {
-                            let _ = working.take_rewritten();
-                        }
-                        Ok(None) => {
-                            return outcome::Outcome::Stopped(outcome::Counts {
-                                entries: working.entries(),
-                                scans,
-                                screened,
-                                hashed,
-                                ..outcome::Counts::default()
-                            });
-                        }
-                        Err(_) => return Stage::unchanged(&working, (screened, scans, hashed)),
-                    }
-                }
-            }
-
             let dual_limit = limit.max(u64::try_from(working.boxes().len()).unwrap_or(u64::MAX));
             for _ in 0..Stage::DUAL_FIX_ROUNDS {
                 if room.is_some_and(|room| scans >= room) {
@@ -361,6 +295,89 @@ impl Stage {
                     act_dirty = working.rows_of(&act_narrowed);
                 }
             }
+
+            let scope = working.column_scope();
+            let (live_rows, live_nonzeros) = working
+                .rows()
+                .iter()
+                .filter(|listed| {
+                    listed.liveness() == liveness::Liveness::Live
+                        && listed.guard() != guard::Guard::Aside
+                })
+                .fold((0_usize, 0_u64), |(rows, nz), listed| {
+                    (rows.saturating_add(1), nz.saturating_add(listed.entries()))
+                });
+            if scope.live() <= clique::MAX_PROBLEM_COLS
+                && live_rows <= clique::MAX_STAGE_ROWS
+                && live_nonzeros <= clique::MAX_PROBLEM_NONZEROS
+            {
+                let (cliques, clique_scan) = clique::CliqueTable::extract_scoped(
+                    scope,
+                    (0_u32..).zip(working.rows()).filter_map(|(slot, listed)| {
+                        (listed.liveness() == liveness::Liveness::Live
+                            && listed.guard() != guard::Guard::Aside)
+                            .then_some((
+                                slot,
+                                clique::RowSlice {
+                                    terms: listed.terms(),
+                                    lower: listed.lower(),
+                                    upper: listed.upper(),
+                                },
+                            ))
+                    }),
+                    working.column_view(),
+                );
+                working.charge(clique_scan);
+                if pace.step(tally::Tally::read(clique_scan), clique_scan.max(1))
+                    != job::Verdict::Go
+                {
+                    return outcome::Outcome::Stopped(outcome::Counts {
+                        entries: working.entries(),
+                        scans,
+                        screened,
+                        hashed,
+                        ..outcome::Counts::default()
+                    });
+                }
+                if !cliques.cliques().is_empty() {
+                    let clique_limit = working.entries().saturating_add(limit);
+                    match clique::CliquePass::remove_subsumed(
+                        &mut working,
+                        &cliques,
+                        clique_limit,
+                        pace,
+                    ) {
+                        Ok(Some(())) => {
+                            let _ = working.take_rewritten();
+                        }
+                        Ok(None) => {
+                            return outcome::Outcome::Stopped(outcome::Counts {
+                                entries: working.entries(),
+                                scans,
+                                screened,
+                                hashed,
+                                ..outcome::Counts::default()
+                            });
+                        }
+                        Err(_) => return Stage::unchanged(&working, (screened, scans, hashed)),
+                    }
+                }
+            }
+            match Stage::contract_for_columns(&mut working, limit, pace) {
+                ContractOutcome::Done => {}
+                ContractOutcome::Stopped => {
+                    return outcome::Outcome::Stopped(outcome::Counts {
+                        entries: working.entries(),
+                        scans,
+                        screened,
+                        hashed,
+                        ..outcome::Counts::default()
+                    });
+                }
+                ContractOutcome::Contradiction => {
+                    return Stage::unchanged(&working, (screened, scans, hashed));
+                }
+            }
         }
         for pass in [Pass::Dominated, Pass::Parallel, Pass::Again] {
             // The second dominated pass finds only what a merged run's summed box allows, so it
@@ -432,7 +449,10 @@ impl Stage {
         let held = working.records().iter().any(|listed| {
             matches!(
                 listed,
-                record::Record::Fixed { .. } | record::Record::Merged { .. }
+                record::Record::Fixed {
+                    fixing: record::Fixing::Dual | record::Fixing::Dominated,
+                    ..
+                } | record::Record::Merged { .. }
             )
         });
         if !held {
@@ -504,6 +524,7 @@ impl Stage {
                 | record::Record::RowMerged { .. }
                 | record::Record::ImpliedInteger { .. }
                 | record::Record::Substituted { .. }
+                | record::Record::BoundSubstituted { .. }
                 | record::Record::ProbedSubstituted { .. }
                 | record::Record::Joined { .. } => None,
             })
@@ -603,6 +624,122 @@ impl Stage {
 
         (found, read, false)
     }
+
+    // Bounded pre-Parallel row contraction: merges parallel open rows (`live_rows <= 2 * MAX_STAGE_ROWS`),
+    // eliminates unit-pivot 2-variable equalities (`live.len() == 2`), and runs Clean/Activity over
+    // rewritten rows before `Dominated -> Parallel -> Dominated(Again)` runs.
+    fn contract_for_columns(
+        working: &mut working::Working,
+        limit: u64,
+        pace: &mut job::Pace,
+    ) -> ContractOutcome {
+        let contract_limit = working.entries().saturating_add(limit);
+        let max_parallel_rows = clique::MAX_STAGE_ROWS.saturating_mul(2);
+        let mut dirty_rows: Vec<u32> = (0_u32..).take(working.rows().len()).collect();
+        let mut run_parallel_rows = true;
+
+        for _ in 0..Stage::MAX_STAGE_ACTIVITY_ROUNDS {
+            if working.entries() >= contract_limit || dirty_rows.is_empty() {
+                break;
+            }
+            let mut merged_rows = Vec::new();
+            let live_rows = working
+                .rows()
+                .iter()
+                .filter(|listed| {
+                    listed.liveness() == liveness::Liveness::Live
+                        && listed.guard() != guard::Guard::Aside
+                })
+                .count();
+            if run_parallel_rows && live_rows <= max_parallel_rows {
+                let (found, scanned, status) =
+                    parallel_row::ParallelRow::run(&view::Primal::new(working), pace);
+                working.charge(scanned);
+                let mut before = working.entries();
+                if status != job::Verdict::Go {
+                    return ContractOutcome::Stopped;
+                }
+                match presolve::Presolve::apply_within(
+                    working,
+                    &found,
+                    contract_limit,
+                    &mut before,
+                    pace,
+                ) {
+                    Ok(presolve::ApplyWithin::Done | presolve::ApplyWithin::LimitReached) => {}
+                    Ok(presolve::ApplyWithin::PaceStopped) => return ContractOutcome::Stopped,
+                    Err(_) => return ContractOutcome::Contradiction,
+                }
+                if !presolve::Presolve::meter_pace(working, &mut before, pace) {
+                    return ContractOutcome::Stopped;
+                }
+                merged_rows = working.take_rewritten();
+            }
+            if working.entries() >= contract_limit {
+                break;
+            }
+            let sub_queue = if merged_rows.is_empty() {
+                dirty_rows.clone()
+            } else {
+                let mut combined = Vec::with_capacity(dirty_rows.len() + merged_rows.len());
+                combined.extend_from_slice(&dirty_rows);
+                combined.extend_from_slice(&merged_rows);
+                combined.sort_unstable();
+                combined.dedup();
+                combined
+            };
+            if substitute::Substitute::run_unit_eq2(working, &sub_queue, contract_limit, pace)
+                != job::Verdict::Go
+            {
+                return ContractOutcome::Stopped;
+            }
+            let sub_rows = working.take_rewritten();
+            if merged_rows.is_empty() && sub_rows.is_empty() {
+                break;
+            }
+            let mut act_queue = Vec::with_capacity(merged_rows.len() + sub_rows.len());
+            act_queue.extend_from_slice(&merged_rows);
+            act_queue.extend_from_slice(&sub_rows);
+            act_queue.sort_unstable();
+            act_queue.dedup();
+            if act_queue.is_empty() || working.entries() >= contract_limit {
+                break;
+            }
+            let mut before = working.entries();
+            let clean_found = clean::Clean::run(&view::Primal::new(working), &act_queue);
+            if presolve::Presolve::apply(working, &clean_found).is_err() {
+                return ContractOutcome::Contradiction;
+            }
+            if !presolve::Presolve::meter_pace(working, &mut before, pace) {
+                return ContractOutcome::Stopped;
+            }
+            let clean_rows = working.take_rewritten();
+            let act_found = activity::Activity::run(&view::Primal::new(working), &act_queue);
+            let Ok(narrowed) = presolve::Presolve::apply(working, &act_found) else {
+                return ContractOutcome::Contradiction;
+            };
+            if !presolve::Presolve::meter_pace(working, &mut before, pace) {
+                return ContractOutcome::Stopped;
+            }
+            let mut next_dirty = working.rows_of(&narrowed);
+            next_dirty.extend_from_slice(&merged_rows);
+            next_dirty.extend_from_slice(&sub_rows);
+            next_dirty.extend_from_slice(&clean_rows);
+            next_dirty.sort_unstable();
+            next_dirty.dedup();
+            dirty_rows = next_dirty;
+            run_parallel_rows = !dirty_rows.is_empty();
+        }
+
+        ContractOutcome::Done
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContractOutcome {
+    Done,
+    Stopped,
+    Contradiction,
 }
 
 #[derive(Clone, Copy, Debug)]

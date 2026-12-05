@@ -142,6 +142,13 @@ pub enum Record {
         /// Defining equality row used for substitution.
         row: row::Id,
     },
+    /// Zero-cost degree-one column eliminated by shifting its bounds into its equality row range.
+    BoundSubstituted {
+        /// Eliminated column identifier.
+        column: column::Id,
+        /// Equality row rewritten with shifted bounds.
+        row: row::Id,
+    },
     /// Binary column substituted out as equal to or complement of a target binary column.
     ProbedSubstituted {
         /// Eliminated binary column identifier.

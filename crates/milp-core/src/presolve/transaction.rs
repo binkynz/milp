@@ -121,6 +121,10 @@ pub(crate) enum Change {
         column: column::Id,
         row: row::Id,
     },
+    BoundSubstitute {
+        column: column::Id,
+        row: row::Id,
+    },
     ProbeSubstitute {
         column: column::Id,
         target: column::Id,

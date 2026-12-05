@@ -26,8 +26,10 @@ pub(crate) const MAX_STAGE_ROWS: usize = 8_000;
 pub(crate) const MAX_PROBLEM_NONZEROS: u64 = 400_000;
 pub(crate) const MAX_PROBLEM_COLS: usize = 25_000;
 
-const MAX_ROW_TERMS: usize = 128;
-const MAX_CLIQUE_LEN: usize = 64;
+pub(crate) const MAX_ROW_TERMS: usize = 512;
+const MAX_CLIQUE_LEN: usize = 256;
+const MAX_UNIT_CLIQUE_LEN: usize = 512;
+const MAX_IMPL_CLIQUE_LEN: usize = 64;
 const MAX_CLIQUE_TIGHTEN_LEN: usize = 32;
 const MAX_CLIQUE_TIGHTEN_WORK: u64 = 150_000;
 const MAX_LOCAL_CLIQUE_REFRESHES: usize = 4;
@@ -153,6 +155,14 @@ pub(crate) enum CliqueKind {
     ExactlyOne,
 }
 
+// Whether an extracted clique is a pure unit-coefficient packing/partition (`coeff == rhs`)
+// eligible for the wider `MAX_UNIT_CLIQUE_LEN` cap, or a general/knapsack clique (`MAX_CLIQUE_LEN`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CliqueShape {
+    UnitUniform,
+    General,
+}
+
 // Whether global clique table extraction completed without hitting table-wide caps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Truncation {
@@ -166,6 +176,7 @@ pub(crate) enum Truncation {
 pub(crate) struct Clique {
     pub(crate) row: row::Id,
     pub(crate) kind: CliqueKind,
+    pub(crate) shape: CliqueShape,
     pub(crate) literals: Vec<Literal>,
 }
 
@@ -203,6 +214,27 @@ pub(crate) enum Limits {
     Replay,
 }
 
+// Column budget scope for clique and implication table construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColumnScope {
+    Uniform(usize),
+    Live { slots: usize, live: usize },
+}
+
+impl ColumnScope {
+    pub(crate) fn slots(self) -> usize {
+        match self {
+            ColumnScope::Uniform(slots) | ColumnScope::Live { slots, .. } => slots,
+        }
+    }
+
+    pub(crate) fn live(self) -> usize {
+        match self {
+            ColumnScope::Uniform(slots) | ColumnScope::Live { live: slots, .. } => slots,
+        }
+    }
+}
+
 // Outcome of computing clique-aware activity bounds over a row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CliqueBounds {
@@ -229,14 +261,27 @@ impl CliqueTable {
     const MAX_GRAPH_CLIQUE: usize = 8;
 
     // Maximum clique width expanded inline per step inside speculative branch probing.
-    pub(crate) const MAX_PROBE_CLIQUE: usize = MAX_CLIQUE_LEN;
+    pub(crate) const MAX_PROBE_CLIQUE: usize = MAX_IMPL_CLIQUE_LEN;
 
     pub(crate) fn extract<'a>(
         num_cols: usize,
         rows: impl Iterator<Item = (u32, RowSlice<'a>)>,
         columns: working_row::ColumnView<'_>,
     ) -> (CliqueTable, u64) {
-        CliqueTable::extract_with_limits(num_cols, rows, columns, Limits::Enforced)
+        CliqueTable::extract_with_scope(
+            ColumnScope::Uniform(num_cols),
+            rows,
+            columns,
+            Limits::Enforced,
+        )
+    }
+
+    pub(crate) fn extract_scoped<'a>(
+        scope: ColumnScope,
+        rows: impl Iterator<Item = (u32, RowSlice<'a>)>,
+        columns: working_row::ColumnView<'_>,
+    ) -> (CliqueTable, u64) {
+        CliqueTable::extract_with_scope(scope, rows, columns, Limits::Enforced)
     }
 
     pub(crate) fn extract_with_limits<'a>(
@@ -245,7 +290,16 @@ impl CliqueTable {
         columns: working_row::ColumnView<'_>,
         limits: Limits,
     ) -> (CliqueTable, u64) {
-        if limits == Limits::Enforced && num_cols > MAX_PROBLEM_COLS {
+        CliqueTable::extract_with_scope(ColumnScope::Uniform(num_cols), rows, columns, limits)
+    }
+
+    pub(crate) fn extract_with_scope<'a>(
+        scope: ColumnScope,
+        rows: impl Iterator<Item = (u32, RowSlice<'a>)>,
+        columns: working_row::ColumnView<'_>,
+        limits: Limits,
+    ) -> (CliqueTable, u64) {
+        if limits == Limits::Enforced && scope.live() > MAX_PROBLEM_COLS {
             return (CliqueTable::default(), 0);
         }
         let mut cliques = Vec::new();
@@ -265,7 +319,11 @@ impl CliqueTable {
             let row_len = u64::try_from(slice.terms.len()).unwrap_or(u64::MAX);
             scanned = scanned.saturating_add(row_len);
             for clique in CliqueTable::cliques_of_row(row_slot, slice, columns) {
-                if clique.literals.len() <= MAX_CLIQUE_LEN {
+                let max_len = match clique.shape {
+                    CliqueShape::UnitUniform => MAX_UNIT_CLIQUE_LEN,
+                    CliqueShape::General => MAX_CLIQUE_LEN,
+                };
+                if clique.literals.len() <= max_len {
                     cliques.push(clique);
                     if limits == Limits::Enforced && cliques.len() >= MAX_CLIQUES {
                         truncation = Truncation::Capped;
@@ -274,7 +332,7 @@ impl CliqueTable {
                 }
             }
         }
-        let lit_count = num_cols.saturating_mul(2);
+        let lit_count = scope.slots().saturating_mul(2);
         let mut by_literal = vec![Vec::new(); lit_count];
         for (idx, clique) in cliques.iter().enumerate() {
             for &lit in &clique.literals {
@@ -358,16 +416,21 @@ impl CliqueTable {
         if upper_cliques.len() == 1
             && let Some(up) = upper_cliques.first()
             && up.domain == RowDomain::PureBinary
-            && let WeightKind::Uniform(w) = up.weights
+            && let WeightKind::Uniform { weight: w, cap } = up.weights
             && w > 0
             && let Some(lo) = folded.lower
             && let Some(lo_shifted) = lo.checked_sub(up.inactive_sum)
             && lo_shifted > 0
             && u128::try_from(lo_shifted).ok().is_some_and(|v| v <= w)
         {
+            let shape = match (cap, u128::try_from(lo_shifted).ok() == Some(w)) {
+                (CapMatch::Exact, true) => CliqueShape::UnitUniform,
+                _ => CliqueShape::General,
+            };
             return vec![Clique {
                 row: row_id,
                 kind: CliqueKind::ExactlyOne,
+                shape,
                 literals: up.literals.clone(),
             }];
         }
@@ -375,7 +438,7 @@ impl CliqueTable {
         if lower_cliques.len() == 1
             && let Some(lo) = lower_cliques.first()
             && lo.domain == RowDomain::PureBinary
-            && let WeightKind::Uniform(w) = lo.weights
+            && let WeightKind::Uniform { weight: w, cap } = lo.weights
             && w > 0
             && let Some(hi) = folded.upper
             && let Some(hi_neg) = hi.checked_neg()
@@ -383,9 +446,14 @@ impl CliqueTable {
             && hi_shifted > 0
             && u128::try_from(hi_shifted).ok().is_some_and(|v| v <= w)
         {
+            let shape = match (cap, u128::try_from(hi_shifted).ok() == Some(w)) {
+                (CapMatch::Exact, true) => CliqueShape::UnitUniform,
+                _ => CliqueShape::General,
+            };
             return vec![Clique {
                 row: row_id,
                 kind: CliqueKind::ExactlyOne,
+                shape,
                 literals: lo.literals.clone(),
             }];
         }
@@ -396,9 +464,20 @@ impl CliqueTable {
                 .iter()
                 .any(|existing| existing.literals == side.literals)
             {
+                let shape = match (side.domain, side.weights) {
+                    (
+                        RowDomain::PureBinary,
+                        WeightKind::Uniform {
+                            cap: CapMatch::Exact,
+                            ..
+                        },
+                    ) => CliqueShape::UnitUniform,
+                    _ => CliqueShape::General,
+                };
                 out.push(Clique {
                     row: row_id,
                     kind: CliqueKind::AtMostOne,
+                    shape,
                     literals: side.literals,
                 });
             }
@@ -655,11 +734,20 @@ pub(crate) struct ImplicationGraph {
 }
 
 impl ImplicationGraph {
+    #[cfg(test)]
     pub(crate) fn new(num_cols: usize) -> ImplicationGraph {
-        if num_cols > MAX_PROBLEM_COLS {
+        ImplicationGraph::new_with_limits(ColumnScope::Uniform(num_cols), Limits::Enforced)
+    }
+
+    pub(crate) fn new_scoped(scope: ColumnScope) -> ImplicationGraph {
+        ImplicationGraph::new_with_limits(scope, Limits::Enforced)
+    }
+
+    pub(crate) fn new_with_limits(scope: ColumnScope, limits: Limits) -> ImplicationGraph {
+        if limits == Limits::Enforced && scope.live() > MAX_PROBLEM_COLS {
             return ImplicationGraph::default();
         }
-        let lit_count = num_cols.saturating_mul(2);
+        let lit_count = scope.slots().saturating_mul(2);
 
         ImplicationGraph {
             edges: vec![Vec::new(); lit_count],
@@ -1655,7 +1743,7 @@ impl CliquePass {
             };
             let col_view = working.column_view();
             if let Some(target_lits) = pure_at_most_one_literals(slice, col_view) {
-                if target_lits.len() > MAX_CLIQUE_LEN {
+                if target_lits.len() > MAX_UNIT_CLIQUE_LEN {
                     continue;
                 }
                 let Some(&rarest_lit) = target_lits
@@ -2063,8 +2151,8 @@ impl CliquePass {
                         && working.entries() < limit
                         && state.work_spent < MAX_CLIQUE_TIGHTEN_WORK =>
                 {
-                    let (refreshed, scan) = CliqueTable::extract(
-                        working.boxes().len(),
+                    let (refreshed, scan) = CliqueTable::extract_scoped(
+                        working.column_scope(),
                         (0_u32..).zip(working.rows()).filter_map(|(slot, listed)| {
                             (listed.liveness() == liveness::Liveness::Live
                                 && listed.guard() != guard::Guard::Aside)
@@ -2702,8 +2790,14 @@ enum RowDomain {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CapMatch {
+    Exact,
+    Loose,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WeightKind {
-    Uniform(u128),
+    Uniform { weight: u128, cap: CapMatch },
     Varied,
 }
 
@@ -2913,10 +3007,17 @@ fn extract_side_clique(
                 .map(|(lit, _)| lit)
                 .collect();
             literals.sort_unstable();
+            let cap = match prepared.cap_u128 == first_w {
+                true => CapMatch::Exact,
+                false => CapMatch::Loose,
+            };
             return vec![ExtractedSide {
                 literals,
                 domain: prepared.domain,
-                weights: WeightKind::Uniform(first_w),
+                weights: WeightKind::Uniform {
+                    weight: first_w,
+                    cap,
+                },
                 inactive_sum: prepared.inactive_sum,
             }];
         }

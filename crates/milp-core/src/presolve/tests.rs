@@ -3896,6 +3896,7 @@ mod mapping {
                             | record::Record::RowMerged { .. }
                             | record::Record::ImpliedInteger { .. }
                             | record::Record::Substituted { .. }
+                            | record::Record::BoundSubstituted { .. }
                             | record::Record::Fixed {
                                 fixing: record::Fixing::Dominated,
                                 ..
@@ -6273,6 +6274,7 @@ mod round_trip {
                             | record::Record::RowMerged { .. }
                             | record::Record::ImpliedInteger { .. }
                             | record::Record::Substituted { .. }
+                            | record::Record::BoundSubstituted { .. }
                             | record::Record::Fixed {
                                 fixing: record::Fixing::Dominated,
                                 ..
@@ -8885,6 +8887,10 @@ mod substitute {
                     implied_int_hits += found.counts().implied_integers;
                     substituted_hits += found.counts().substituted;
                     let proof = found.contradiction();
+                    let has_bound_sub = found
+                        .chain()
+                        .iter()
+                        .any(|r| matches!(r, record::Record::BoundSubstituted { .. }));
                     let has_sub = found
                         .chain()
                         .iter()
@@ -8893,7 +8899,7 @@ mod substitute {
                         .chain()
                         .iter()
                         .any(|r| matches!(r, record::Record::ImpliedInteger { .. }));
-                    if has_sub {
+                    if has_sub || has_bound_sub {
                         sub_infeasible_chains += 1;
                     }
                     if has_imp {
@@ -8927,8 +8933,8 @@ mod substitute {
                     );
                     assert!(found.chain().len() <= found.records().len());
 
-                    // Tamper checks on ImpliedInteger and Substituted records in chains.
-                    if (has_sub || has_imp) && infeasible_runs <= 300 {
+                    // Tamper checks on ImpliedInteger, Substituted, and BoundSubstituted records in chains.
+                    if (has_sub || has_bound_sub || has_imp) && infeasible_runs <= 300 {
                         for (at, &rec) in found.chain().iter().enumerate() {
                             match rec {
                                 record::Record::ImpliedInteger { column, row } => {
@@ -8951,6 +8957,18 @@ mod substitute {
                                     assert!(
                                         !replay::Replay::check(original, &broken, proof),
                                         "seed {seed}: tampered Substituted accepted"
+                                    );
+                                }
+                                record::Record::BoundSubstituted { column, row } => {
+                                    let mut broken = found.chain().to_vec();
+                                    *broken.get_mut(at).unwrap() =
+                                        record::Record::BoundSubstituted {
+                                            column: column::Id::new(column.get().wrapping_add(100)),
+                                            row,
+                                        };
+                                    assert!(
+                                        !replay::Replay::check(original, &broken, proof),
+                                        "seed {seed}: tampered BoundSubstituted accepted"
                                     );
                                 }
                                 _ => {}
@@ -8995,6 +9013,312 @@ mod substitute {
             implied_infeasible_chains > 10,
             "implied_infeasible_chains={implied_infeasible_chains}"
         );
+    }
+
+    #[test]
+    fn ten_thousand_random_mips_bound_substitute_brute_force() {
+        let mut bound_sub_hits = 0_usize;
+        let mut infeasible_hits = 0_usize;
+        let mut bound_sub_chains = 0_usize;
+
+        for seed in 0..10_000_u64 {
+            let mut rng = rng::Rng::new(seed, 0x000B_517E);
+            let n = rng.range(3, 5) as usize;
+            let mut built = builder::Builder::new();
+            let mut twin = Vec::with_capacity(n);
+            let mut kinds = Vec::with_capacity(n);
+            for slot in 0..n {
+                let kind = if (slot == 0 && rng.range(0, 2) != 0) || rng.range(0, 3) == 0 {
+                    column::Integrality::Continuous
+                } else {
+                    column::Integrality::Integer
+                };
+                let (lo, hi) = if slot == 0 {
+                    let l = rng.range(0, 2) as i64 - 1;
+                    let w = rng.range(1, 3) as i64;
+                    (l, l + w)
+                } else if kind == column::Integrality::Integer && rng.range(0, 2) == 0 {
+                    (0_i64, 1_i64)
+                } else {
+                    let l = rng.range(0, 2) as i64 - 1;
+                    let w = rng.range(1, 2) as i64;
+                    (l, l + w)
+                };
+                let (free_lo, free_hi) = if slot == 0 && rng.range(0, 3) == 0 {
+                    match rng.range(0, 2) {
+                        0 => (true, false),
+                        1 => (false, true),
+                        _ => (false, false),
+                    }
+                } else {
+                    (false, false)
+                };
+                let col = if free_lo || free_hi {
+                    column::Column::sided(
+                        match free_lo {
+                            true => column::Side::Free,
+                            false => column::Side::Finite(lo),
+                        },
+                        match free_hi {
+                            true => column::Side::Free,
+                            false => column::Side::Finite(hi),
+                        },
+                        kind,
+                    )
+                    .unwrap()
+                } else {
+                    column::Column::new(engine_column::Bounds::new(lo, hi).unwrap(), kind)
+                };
+                built.sided(col).unwrap();
+                twin.push(engine_column::Bounds::new(lo, hi).unwrap());
+                kinds.push(kind);
+            }
+            let id = |slot: usize| column::Id::new(slot as u32);
+            let planted: Vec<i64> = twin
+                .iter()
+                .map(|b| b.lower() + rng.range(0, (b.upper() - b.lower()) as u64) as i64)
+                .collect();
+            let mut rows = 0_u32;
+
+            // Row 0: equality with zero-cost deg-1 col 0 (`a_0` divisible over surviving terms).
+            {
+                let a0 = match rng.range(0, 3) {
+                    0 => 1_i64,
+                    1 => -1_i64,
+                    2 => 2_i64,
+                    _ => -2_i64,
+                };
+                let mut terms = vec![(id(0), a0)];
+                for slot in 1..n {
+                    if kinds.first() == Some(&column::Integrality::Integer)
+                        && kinds.get(slot) == Some(&column::Integrality::Continuous)
+                    {
+                        continue;
+                    }
+                    let c = rng.range(0, 4) as i64 - 2;
+                    if c != 0 {
+                        let mult = if a0.abs() > 1 { c * a0.abs() } else { c };
+                        terms.push((id(slot), mult));
+                    }
+                }
+                if terms.len() >= 2 {
+                    let act: i64 = terms
+                        .iter()
+                        .map(|(c, a)| a * planted.get(c.slot()).unwrap())
+                        .sum();
+                    let off = if rng.range(0, 8) == 0 { a0.abs() } else { 0 };
+                    if built
+                        .row(
+                            terms,
+                            engine_row::Range::Equal(act + off),
+                            row::Origin::Model(row::Tag::new(rows)),
+                        )
+                        .is_ok()
+                    {
+                        rows += 1;
+                    }
+                }
+            }
+
+            // Extra rows on columns `1..n` ONLY (keeping col 0 degree-1!).
+            let extra = rng.range(1, 3) as usize;
+            for _ in 0..extra {
+                let terms: Vec<(column::Id, i64)> = (1..n)
+                    .filter_map(|slot| {
+                        let c = rng.range(0, 4) as i64 - 2;
+                        (c != 0).then_some((id(slot), c))
+                    })
+                    .collect();
+                if terms.is_empty() {
+                    continue;
+                }
+                let act: i64 = terms
+                    .iter()
+                    .map(|(c, a)| a * planted.get(c.slot()).unwrap())
+                    .sum();
+                let off = match rng.range(0, 6) {
+                    0 => 2_i64,
+                    1 => -2_i64,
+                    _ => 0_i64,
+                };
+                let slack = rng.range(0, 2) as i64;
+                let range = match rng.range(0, 3) {
+                    0 => engine_row::Range::AtMost(act + slack + off),
+                    1 => engine_row::Range::AtLeast(act - slack + off),
+                    2 if slack > 0 => {
+                        engine_row::Range::between(act - slack + off, act + slack + off).unwrap()
+                    }
+                    _ => engine_row::Range::Equal(act + off),
+                };
+                if built
+                    .row(terms, range, row::Origin::Model(row::Tag::new(rows)))
+                    .is_ok()
+                {
+                    rows += 1;
+                }
+            }
+
+            // Objective strictly over columns `1..n` so col 0 is zero-cost.
+            let obj_terms: Vec<(column::Id, i64)> = (1..n)
+                .filter_map(|slot| {
+                    let c = rng.range(0, 4) as i64 - 2;
+                    (c != 0).then_some((id(slot), c))
+                })
+                .collect();
+            let obj_id = built.objective(obj_terms).unwrap();
+            built
+                .level(level::Level::new(
+                    obj_id,
+                    0,
+                    Some(1),
+                    level::Rule::Exact,
+                    None,
+                    level::Position::Last,
+                ))
+                .unwrap();
+
+            // Optional tie on col 1.
+            if kinds.get(1) == Some(&column::Integrality::Integer) && rng.range(0, 4) == 0 {
+                built
+                    .tie(tie::Entry::new(tie::Coordinate::new(0), id(1), 1))
+                    .unwrap();
+            }
+
+            let original = built.build();
+            let hold_rows = holds::Holds::default();
+            let s = settings::Settings::strengthened();
+            match presolve::Presolve::new(s).run(&original, &hold_rows) {
+                outcome::Outcome::Reduced(reduced) => {
+                    let postsolve = reduced.postsolve();
+                    if postsolve
+                        .records()
+                        .iter()
+                        .any(|r| matches!(r, record::Record::BoundSubstituted { .. }))
+                    {
+                        bound_sub_hits += 1;
+                    }
+                    let problem = reduced.problem();
+                    let orig_kinds = brute::Brute::kinds(&original);
+                    let red_kinds = brute::Brute::kinds(problem);
+                    let levels: Vec<level::Id> =
+                        original.objectives().levels().map(|(lid, _)| lid).collect();
+
+                    for scale in [1_i64, 2_i64] {
+                        if scale == 2
+                            && orig_kinds
+                                .iter()
+                                .filter(|k| **k == column::Integrality::Continuous)
+                                .count()
+                                > 2
+                        {
+                            continue;
+                        }
+                        for values in brute::Brute::points(&twin, &orig_kinds, scale) {
+                            if !meets_all_boxes_and_rows(&original, &values, scale) {
+                                continue;
+                            }
+                            if scale == 1 {
+                                let x = point::Point::new(values.clone());
+                                let y = postsolve.crush(x.clone()).unwrap_or_else(|| {
+                                    panic!("seed {seed}: crush failed on {x:?}")
+                                });
+                                assert!(
+                                    meets_all_boxes_and_rows(problem, y.values(), 1),
+                                    "seed {seed}: crushed infeasible"
+                                );
+                                let back = postsolve.uncrush(&y).into_owned();
+                                assert!(
+                                    meets_all_boxes_and_rows(&original, back.values(), 1),
+                                    "seed {seed}: uncrush infeasible"
+                                );
+                                for &lvl in &levels {
+                                    assert_eq!(
+                                        scaled_level_value(&original, lvl, &values, 1),
+                                        scaled_level_value(problem, lvl, y.values(), 1),
+                                        "seed {seed}: scale-1 level mismatch"
+                                    );
+                                }
+                            }
+                        }
+                        let red_boxes: Vec<engine_column::Bounds> = problem
+                            .columns()
+                            .iter()
+                            .filter_map(|(_, col)| {
+                                match (col.lower().finite(), col.upper().finite()) {
+                                    (Some(lo), Some(hi)) => engine_column::Bounds::new(lo, hi).ok(),
+                                    _ => None,
+                                }
+                            })
+                            .collect();
+                        if red_boxes.len() == problem.columns().len()
+                            && red_boxes
+                                .iter()
+                                .all(|b| b.upper().saturating_sub(b.lower()) <= 4)
+                            && red_boxes.len() <= 5
+                        {
+                            for values in brute::Brute::points(&red_boxes, &red_kinds, scale) {
+                                if !meets_all_boxes_and_rows(problem, &values, scale) {
+                                    continue;
+                                }
+                                let lifted = postsolve.uncrush_scaled(&values, scale).unwrap();
+                                assert!(
+                                    meets_all_boxes_and_rows(&original, &lifted, scale),
+                                    "seed {seed} scale {scale}: lifted infeasible"
+                                );
+                                for &lvl in &levels {
+                                    assert_eq!(
+                                        scaled_level_value(&original, lvl, &lifted, scale),
+                                        scaled_level_value(problem, lvl, &values, scale),
+                                        "seed {seed} scale {scale}: reverse obj mismatch"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                outcome::Outcome::Infeasible(found) => {
+                    infeasible_hits += 1;
+                    if found
+                        .chain()
+                        .iter()
+                        .any(|r| matches!(r, record::Record::BoundSubstituted { .. }))
+                    {
+                        bound_sub_chains += 1;
+                    }
+                    let orig_kinds = brute::Brute::kinds(&original);
+                    let scale = if orig_kinds
+                        .iter()
+                        .filter(|k| **k == column::Integrality::Continuous)
+                        .count()
+                        <= 2
+                    {
+                        2
+                    } else {
+                        1
+                    };
+                    for pt in brute::Brute::points(&twin, &orig_kinds, scale) {
+                        assert!(
+                            !meets_all_boxes_and_rows(&original, &pt, scale),
+                            "seed {seed}: false infeasibility (scale {scale})"
+                        );
+                    }
+                    assert!(
+                        replay::Replay::check(&original, found.records(), found.contradiction()),
+                        "seed {seed}: full records failed replay"
+                    );
+                    assert!(
+                        replay::Replay::check(&original, found.chain(), found.contradiction()),
+                        "seed {seed}: chain failed replay"
+                    );
+                }
+                outcome::Outcome::Unchanged(_) => {}
+                outcome::Outcome::Stopped(_) => panic!("seed {seed}: unexpected stop"),
+            }
+        }
+
+        assert!(bound_sub_hits > 1_000, "bound_sub_hits={bound_sub_hits}");
+        assert!(infeasible_hits > 50, "infeasible_hits={infeasible_hits}");
+        assert!(bound_sub_chains > 10, "bound_sub_chains={bound_sub_chains}");
     }
 
     #[test]
@@ -9265,7 +9589,7 @@ mod substitute_cases {
         let none = holds::Holds::default();
         let s = settings::Settings::strengthened();
 
-        // 1. Non-implied-free variable MUST NOT substitute.
+        // 1. Non-implied-free variable appearing in multiple rows MUST NOT substitute.
         {
             let mut built = builder::Builder::new();
             let a = built
@@ -9295,7 +9619,7 @@ mod substitute_cases {
                 .unwrap();
             built
                 .row(
-                    vec![(a, 1), (b, -1)],
+                    vec![(a, 1), (b, -1), (c, 1)],
                     engine_row::Range::AtMost(1),
                     row::Origin::Model(row::Tag::new(1)),
                 )
@@ -9380,6 +9704,16 @@ mod substitute_cases {
                 engine_row::Range::Equal(5),
                 row::Origin::Model(row::Tag::new(0)),
             )
+            .unwrap();
+            let o = b2.objective(vec![(u, 1)]).unwrap();
+            b2.level(level::Level::new(
+                o,
+                0,
+                Some(1),
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
             .unwrap();
             let p_no_sub = b2.build();
             let res = presolve::Presolve::new(s).run(&p_no_sub, &none);
@@ -12991,5 +13325,436 @@ mod upgrade_suite {
             restored.value(fs),
             Some(4 - 2 * restored_x + 3 * restored_y)
         );
+    }
+
+    #[test]
+    fn bound_substitute_edges_long_singleton_and_replay_tamper() {
+        let cfg = settings::Settings {
+            mode: settings::Mode::On(settings::Caps::new(32, 24, 0)),
+            strengthen: settings::Strengthen::On,
+        };
+        let none = holds::Holds::default();
+
+        // 1. Continuous deg-1 divisible pivot: 2*s + 4*x - 6*y = 8 with s in [-1, 3], cost(s) = 0
+        //    becomes range 2 <= 4*x - 6*y <= 10 and uncrushes s = 4 - 2*x + 3*y.
+        {
+            let mut built = builder::Builder::new();
+            let s = built
+                .column(
+                    engine_column::Bounds::new(-1, 3).unwrap(),
+                    column::Integrality::Continuous,
+                )
+                .unwrap();
+            let x = built
+                .column(
+                    engine_column::Bounds::new(0, 5).unwrap(),
+                    column::Integrality::Integer,
+                )
+                .unwrap();
+            let y = built
+                .column(
+                    engine_column::Bounds::new(0, 5).unwrap(),
+                    column::Integrality::Integer,
+                )
+                .unwrap();
+            let obj = built.objective(vec![(x, 3), (y, 1)]).unwrap();
+            built
+                .level(level::Level::new(
+                    obj,
+                    0,
+                    Some(1),
+                    level::Rule::Exact,
+                    None,
+                    level::Position::Last,
+                ))
+                .unwrap();
+            let r_eq = built
+                .row(
+                    vec![(s, 2), (x, 4), (y, -6)],
+                    engine_row::Range::Equal(8),
+                    row::Origin::Model(row::Tag::new(0)),
+                )
+                .unwrap();
+            let r_side = built
+                .row(
+                    vec![(x, 1), (y, 1)],
+                    engine_row::Range::AtLeast(1),
+                    row::Origin::Model(row::Tag::new(1)),
+                )
+                .unwrap();
+            let prob = built.build();
+            let outcome::Outcome::Reduced(red) = presolve::Presolve::new(cfg).run(&prob, &none)
+            else {
+                panic!("expected Reduced for continuous BoundSubstituted");
+            };
+            assert!(
+                red.postsolve().records().iter().any(|r| matches!(
+                    r,
+                    record::Record::BoundSubstituted { column, row } if *column == s && *row == r_eq
+                )),
+                "records: {:?}",
+                red.postsolve().records()
+            );
+            let Some(postsolve::RowFate::Kept { row: red_r_eq, .. }) = red.postsolve().row(r_eq)
+            else {
+                panic!("expected defining row to survive with shifted range");
+            };
+            let kept = red.problem().rows().get(red_r_eq).unwrap();
+            assert_eq!(kept.range(), engine_row::Range::between(1, 5).unwrap());
+            let _ = r_side;
+            let lifted = red.postsolve().uncrush_scaled(&[2, 1], 2).unwrap();
+            // 2*x = 2 (x=1), 2*y = 1 (y=0.5) => s*2 = 8 - 4 + 3 = 7 => 2*s = 7 (or x=2/2=1, s=4-2+1.5=3.5; note Scaled: 4 - 2*x + 3*y -> 4*2 - 2*2 + 3*1 = 7).
+            assert_eq!(lifted, vec![7, 2, 1]);
+            let relaxed = red
+                .postsolve()
+                .uncrush_relaxed(point::Relaxed::new(vec![1.0, 0.5]));
+            assert!((relaxed.value(s).unwrap() - 3.5).abs() < 1e-12);
+        }
+
+        // 2. One-sided lower-bounded (`AtMost`) shift on continuous variables.
+        {
+            let mut built = builder::Builder::new();
+            let s_lo = built
+                .sided(
+                    column::Column::sided(
+                        column::Side::Finite(2),
+                        column::Side::Free,
+                        column::Integrality::Continuous,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let x = built
+                .column(
+                    engine_column::Bounds::new(0, 3).unwrap(),
+                    column::Integrality::Continuous,
+                )
+                .unwrap();
+            let y = built
+                .column(
+                    engine_column::Bounds::new(0, 3).unwrap(),
+                    column::Integrality::Continuous,
+                )
+                .unwrap();
+            let r_lo = built
+                .row(
+                    vec![(s_lo, 1), (x, 1), (y, 1)],
+                    engine_row::Range::Equal(5),
+                    row::Origin::Model(row::Tag::new(0)),
+                )
+                .unwrap();
+            built
+                .row(
+                    vec![(x, 1), (y, 1)],
+                    engine_row::Range::AtLeast(1),
+                    row::Origin::Model(row::Tag::new(1)),
+                )
+                .unwrap();
+            let prob = built.build();
+            let outcome::Outcome::Reduced(red) = presolve::Presolve::new(cfg).run(&prob, &none)
+            else {
+                panic!("expected Reduced for one-sided BoundSubstituted");
+            };
+            assert!(
+                red.postsolve().records().iter().any(|r| matches!(
+                    r,
+                    record::Record::BoundSubstituted { column, row } if *column == s_lo && *row == r_lo
+                )),
+                "records: {:?}",
+                red.postsolve().records()
+            );
+            if let Some(postsolve::RowFate::Kept { row, .. }) = red.postsolve().row(r_lo) {
+                let range = red.problem().rows().get(row).unwrap().range();
+                assert!(
+                    matches!(
+                        range,
+                        engine_row::Range::AtMost(3) | engine_row::Range::Between(_)
+                    ),
+                    "unexpected range after lower-bounded shift: {range:?}"
+                );
+            }
+        }
+
+        // 3. Guard cases: integer deg-1 with two continuous neighbors (blocking ImpliedInteger),
+        //    and nonzero cost column.
+        {
+            let mut built = builder::Builder::new();
+            let k_int = built
+                .column(
+                    engine_column::Bounds::new(0, 3).unwrap(),
+                    column::Integrality::Integer,
+                )
+                .unwrap();
+            let k_costed = built
+                .column(
+                    engine_column::Bounds::new(0, 3).unwrap(),
+                    column::Integrality::Continuous,
+                )
+                .unwrap();
+            let x_cont1 = built
+                .column(
+                    engine_column::Bounds::new(0, 5).unwrap(),
+                    column::Integrality::Continuous,
+                )
+                .unwrap();
+            let x_cont2 = built
+                .column(
+                    engine_column::Bounds::new(0, 5).unwrap(),
+                    column::Integrality::Continuous,
+                )
+                .unwrap();
+            let obj = built.objective(vec![(k_costed, 1)]).unwrap();
+            built
+                .level(level::Level::new(
+                    obj,
+                    0,
+                    Some(1),
+                    level::Rule::Exact,
+                    None,
+                    level::Position::Last,
+                ))
+                .unwrap();
+            built
+                .row(
+                    vec![(k_int, 1), (x_cont1, 1), (x_cont2, 1)],
+                    engine_row::Range::Equal(4),
+                    row::Origin::Model(row::Tag::new(0)),
+                )
+                .unwrap();
+            built
+                .row(
+                    vec![(k_costed, 1), (x_cont1, 1), (x_cont2, -1)],
+                    engine_row::Range::Equal(2),
+                    row::Origin::Model(row::Tag::new(1)),
+                )
+                .unwrap();
+            let prob = built.build();
+            let out = presolve::Presolve::new(cfg).run(&prob, &none);
+            let recs = match &out {
+                outcome::Outcome::Reduced(r) => r.postsolve().records(),
+                outcome::Outcome::Infeasible(i) => i.records(),
+                outcome::Outcome::Unchanged(_) | outcome::Outcome::Stopped(_) => &[],
+            };
+            assert!(
+                !recs
+                    .iter()
+                    .any(|r| matches!(r, record::Record::BoundSubstituted { .. })),
+                "guarded columns must not BoundSubstituted: {recs:?}"
+            );
+        }
+
+        // 4. Long (>64-term) equality row with a free-both-sides singleton uses Substituted.
+        {
+            let mut built = builder::Builder::new();
+            let s_free = built
+                .sided(
+                    column::Column::sided(
+                        column::Side::Free,
+                        column::Side::Free,
+                        column::Integrality::Continuous,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let mut terms = vec![(s_free, 1)];
+            let mut extra = Vec::new();
+            for i in 0..68 {
+                let col = match i {
+                    0 => column::Column::sided(
+                        column::Side::Finite(0),
+                        column::Side::Free,
+                        column::Integrality::Continuous,
+                    )
+                    .unwrap(),
+                    1 => column::Column::sided(
+                        column::Side::Free,
+                        column::Side::Finite(2),
+                        column::Integrality::Continuous,
+                    )
+                    .unwrap(),
+                    _ => column::Column::new(
+                        engine_column::Bounds::new(0, 2).unwrap(),
+                        column::Integrality::Continuous,
+                    ),
+                };
+                let c = built.sided(col).unwrap();
+                terms.push((c, 1));
+                extra.push((c, 1));
+            }
+            let r_long = built
+                .row(
+                    terms,
+                    engine_row::Range::Equal(10),
+                    row::Origin::Model(row::Tag::new(0)),
+                )
+                .unwrap();
+            built
+                .row(
+                    extra,
+                    engine_row::Range::AtLeast(1),
+                    row::Origin::Model(row::Tag::new(1)),
+                )
+                .unwrap();
+            let prob = built.build();
+            let outcome::Outcome::Reduced(red) = presolve::Presolve::new(cfg).run(&prob, &none)
+            else {
+                panic!("expected Reduced on long free singleton row");
+            };
+            assert!(red.postsolve().records().iter().any(|r| matches!(
+                r,
+                record::Record::Substituted { column, row } if *column == s_free && *row == r_long
+            )));
+            assert!(matches!(
+                red.postsolve().row(r_long),
+                Some(postsolve::RowFate::Removed)
+            ));
+        }
+
+        // 5. Replay tamper checks for BoundSubstituted.
+        {
+            let mut built = builder::Builder::new();
+            let s = built
+                .column(
+                    engine_column::Bounds::new(0, 1).unwrap(),
+                    column::Integrality::Integer,
+                )
+                .unwrap();
+            let x = bin_col(&mut built);
+            let y = bin_col(&mut built);
+            let c_cont = built
+                .column(
+                    engine_column::Bounds::new(0, 2).unwrap(),
+                    column::Integrality::Continuous,
+                )
+                .unwrap();
+            let r_eq = built
+                .row(
+                    vec![(s, 1), (x, 2), (y, 2)],
+                    engine_row::Range::Equal(5),
+                    row::Origin::Model(row::Tag::new(0)),
+                )
+                .unwrap();
+            let r_ineq = built
+                .row(
+                    vec![(s, 1), (x, 1)],
+                    engine_row::Range::AtMost(10),
+                    row::Origin::Model(row::Tag::new(1)),
+                )
+                .unwrap();
+            let r_nondiv = built
+                .row(
+                    vec![(c_cont, 2), (x, 3)],
+                    engine_row::Range::Equal(4),
+                    row::Origin::Model(row::Tag::new(2)),
+                )
+                .unwrap();
+            let prob = built.build();
+
+            // `s` appears in both `r_eq` and `r_ineq`: direct BoundSubstituted must fail.
+            assert!(!replay::Replay::check(
+                &prob,
+                &[record::Record::BoundSubstituted {
+                    column: s,
+                    row: r_eq,
+                }],
+                outcome::Contradiction::Row(r_eq),
+            ));
+            // Non-equality row rejected.
+            assert!(!replay::Replay::check(
+                &prob,
+                &[record::Record::BoundSubstituted {
+                    column: s,
+                    row: r_ineq,
+                }],
+                outcome::Contradiction::Row(r_ineq),
+            ));
+            // Non-divisible pivot rejected.
+            assert!(!replay::Replay::check(
+                &prob,
+                &[record::Record::BoundSubstituted {
+                    column: c_cont,
+                    row: r_nondiv,
+                }],
+                outcome::Contradiction::Row(r_nondiv),
+            ));
+        }
+
+        // Valid Replay infeasibility proof + Chain dep ordering (`r_rem` removed before BoundSubstituted).
+        {
+            let mut built = builder::Builder::new();
+            let s = built
+                .column(
+                    engine_column::Bounds::new(0, 1).unwrap(),
+                    column::Integrality::Continuous,
+                )
+                .unwrap();
+            let x = built
+                .column(
+                    engine_column::Bounds::new(0, 2).unwrap(),
+                    column::Integrality::Integer,
+                )
+                .unwrap();
+            let y = built
+                .column(
+                    engine_column::Bounds::new(0, 2).unwrap(),
+                    column::Integrality::Integer,
+                )
+                .unwrap();
+            let r_eq = built
+                .row(
+                    vec![(s, 1), (x, 1), (y, 1)],
+                    engine_row::Range::Equal(4),
+                    row::Origin::Model(row::Tag::new(0)),
+                )
+                .unwrap();
+            let r_rem = built
+                .row(
+                    vec![(s, 1), (x, 1)],
+                    engine_row::Range::AtMost(5),
+                    row::Origin::Model(row::Tag::new(1)),
+                )
+                .unwrap();
+            let r_tx = built
+                .row(
+                    vec![(x, 1)],
+                    engine_row::Range::AtMost(1),
+                    row::Origin::Model(row::Tag::new(2)),
+                )
+                .unwrap();
+            let r_ty = built
+                .row(
+                    vec![(y, 1)],
+                    engine_row::Range::AtMost(1),
+                    row::Origin::Model(row::Tag::new(3)),
+                )
+                .unwrap();
+            let prob = built.build();
+            let records = [
+                record::Record::RowRemoved { row: r_rem },
+                record::Record::Tightened {
+                    column: x,
+                    side: record::Side::Upper,
+                    value: 1,
+                    row: r_tx,
+                },
+                record::Record::BoundSubstituted {
+                    column: s,
+                    row: r_eq,
+                },
+                record::Record::Tightened {
+                    column: y,
+                    side: record::Side::Upper,
+                    value: 1,
+                    row: r_ty,
+                },
+            ];
+            let contra = outcome::Contradiction::Row(r_eq);
+            assert!(replay::Replay::check(&prob, &records, contra));
+            let chain = replay::Replay::chain(&prob, &records, contra);
+            assert_eq!(chain.len(), 4);
+            assert!(replay::Replay::check(&prob, &chain, contra));
+            // Removing the dependency step `RowRemoved(r_rem)` must fail replay.
+            assert!(!replay::Replay::check(&prob, &records[1..], contra));
+        }
     }
 }

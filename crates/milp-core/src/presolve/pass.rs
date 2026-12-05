@@ -15,6 +15,7 @@ pub(crate) mod coefficient {
     //! - T. Achterberg, R. E. Bixby, Z. Gu, E. Rothberg, D. Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
 
     use std::cmp::Reverse;
+    use std::collections::BTreeMap;
 
     use milp_simplex::column as engine_column;
 
@@ -463,15 +464,9 @@ pub(crate) mod coefficient {
         cur_terms: &[(u32, i64)],
         view: &view::Primal<'_>,
     ) -> Vec<u32> {
-        let edges = implications.edges_of(lit);
-        let bounds = implications.bounds_of(lit);
-        if edges.is_empty() && bounds.is_empty() {
-            return Vec::new();
-        }
         let sorted = cur_terms
             .windows(2)
             .all(|pair| matches!(pair, [a, b] if a.0 <= b.0));
-        let mut probes = Vec::new();
         let in_row = |c: u32| {
             c != col_slot
                 && if sorted {
@@ -480,10 +475,8 @@ pub(crate) mod coefficient {
                     cur_terms.iter().any(|&(s, _)| s == c)
                 }
         };
-        for &(to_lit, witness) in edges {
-            if !in_row(to_lit.column()) {
-                continue;
-            }
+        let mut hits: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut record_witness = |witness: clique::Witness| {
             let p = match witness {
                 clique::Witness::Row(_) => col_slot,
                 clique::Witness::Probed(id) => id.get(),
@@ -497,34 +490,30 @@ pub(crate) mod coefficient {
                     view.integrality_slice(),
                 )
             {
-                probes.push(p);
+                let count = hits.entry(p).or_insert(0);
+                *count = count.saturating_add(1);
             }
-        }
-        for ib in bounds {
-            if !in_row(ib.column) {
-                continue;
-            }
-            let p = match ib.witness {
-                clique::Witness::Row(_) => col_slot,
-                clique::Witness::Probed(id) => id.get(),
-            };
-            if let Ok(p_idx) = usize::try_from(p)
-                && !view.substituted(p)
-                && strengthen::RowMath::is_unit_span_integer(
-                    p_idx,
-                    view.boxes(),
-                    view.opens(),
-                    view.integrality_slice(),
-                )
-            {
-                probes.push(p);
-            }
-        }
-        probes.sort_unstable();
-        probes.dedup();
-        probes.truncate(2);
+        };
 
-        probes
+        for &(to_lit, witness) in implications.edges_of(lit) {
+            if in_row(to_lit.column()) {
+                record_witness(witness);
+            }
+        }
+        for ib in implications.bounds_of(lit) {
+            if in_row(ib.column) {
+                record_witness(ib.witness);
+            }
+        }
+
+        let mut ranked: Vec<(Reverse<usize>, u32)> = hits
+            .into_iter()
+            .map(|(p, count)| (Reverse(count), p))
+            .collect();
+        ranked.sort_unstable();
+        ranked.truncate(2);
+
+        ranked.into_iter().map(|(_, p)| p).collect()
     }
 
     #[expect(dead_code, reason = "helper used by tests or internal checks")]
@@ -1738,7 +1727,7 @@ pub(crate) mod probe {
             (narrowed, learned_cols): (&mut Vec<u32>, &mut Vec<u32>),
             pace: &mut job::Pace,
         ) -> Result<bool, outcome::Contradiction> {
-            let mut gate = ProbeYieldGate::new(8);
+            let mut gate = ProbeYieldGate::new(32);
 
             for candidate in candidates {
                 if working.entries() >= budget.limit
@@ -1934,7 +1923,7 @@ pub(crate) mod probe {
         ) -> Result<CandidateFlow, outcome::Contradiction> {
             let branch_cliques = (!cliques.cliques().is_empty()).then_some(cliques);
             let branch_impls = (!implications.is_empty()).then_some(implications);
-            let mut gate = ProbeYieldGate::new(8);
+            let mut gate = ProbeYieldGate::new(32);
             let mut yielded = probe::IntProbeYield::None;
 
             for candidate in candidates {
@@ -2212,10 +2201,10 @@ pub(crate) mod probe {
         }
 
         // Collect unit-span and bounded general-integer probe candidates appearing in at least two
-        // distinct live non-`Aside` rows, prioritizing 2-term, clique, and VUB reach.
+        // distinct live non-`Aside` rows, prioritizing 2-term and clique reach.
         fn candidates(
             working: &mut working::Working,
-            (cliques, implications): (&clique::CliqueTable, &clique::ImplicationGraph),
+            (cliques, _implications): (&clique::CliqueTable, &clique::ImplicationGraph),
             limit: u64,
             pace: &mut job::Pace,
         ) -> Option<(Vec<Candidate>, Vec<IntCandidate>)> {
@@ -2383,13 +2372,9 @@ pub(crate) mod probe {
                     let clique_degree = neg
                         .map_or(0, |l| cliques.by_literal(l).len())
                         .saturating_add(pos.map_or(0, |l| cliques.by_literal(l).len()));
-                    let vub_degree = neg
-                        .map_or(0, |l| implications.bounds_of(l).len())
-                        .saturating_add(pos.map_or(0, |l| implications.bounds_of(l).len()));
                     let score = two
                         .saturating_mul(8)
                         .saturating_add(clique_degree.saturating_mul(6))
-                        .saturating_add(vub_degree.saturating_mul(4))
                         .saturating_add(deg);
                     unit_candidates.push(Candidate { score, column });
                 }
@@ -2729,7 +2714,7 @@ pub(crate) mod substitute {
     use crate::model::{column, row};
     use crate::presolve::protected::guard;
     use crate::presolve::working::reshape::objective;
-    use crate::presolve::working::row::liveness;
+    use crate::presolve::working::row::{liveness, open};
     use crate::presolve::working::substitute;
     use crate::presolve::{transaction, working};
 
@@ -2756,6 +2741,25 @@ pub(crate) mod substitute {
         coeff: i64,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum DegreePolicy {
+        UnitEq2Only,
+        Full,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SingletonMode {
+        ImpliedFree,
+        BoundToRange,
+    }
+
+    struct SingletonEquality<'a> {
+        eff_rhs: i128,
+        live: &'a [(u32, i64)],
+        fixed_all_int: bool,
+        live_all_int: bool,
+    }
+
     impl Substitute {
         pub(crate) fn run(
             working: &mut working::Working,
@@ -2763,6 +2767,26 @@ pub(crate) mod substitute {
             limit: u64,
             pace: &mut job::Pace,
         ) -> job::Verdict {
+            Substitute::run_with_policy(working, rows, limit, DegreePolicy::Full, pace)
+        }
+
+        pub(crate) fn run_unit_eq2(
+            working: &mut working::Working,
+            rows: &[u32],
+            limit: u64,
+            pace: &mut job::Pace,
+        ) -> job::Verdict {
+            Substitute::run_with_policy(working, rows, limit, DegreePolicy::UnitEq2Only, pace)
+        }
+
+        fn run_with_policy(
+            working: &mut working::Working,
+            rows: &[u32],
+            limit: u64,
+            policy: DegreePolicy,
+            pace: &mut job::Pace,
+        ) -> job::Verdict {
+            let mut singleton_queue: Vec<u32> = Vec::new();
             for &row_slot in rows {
                 if working.entries() >= limit {
                     break;
@@ -2800,7 +2824,7 @@ pub(crate) mod substitute {
                 let Some((eff_rhs, live, fixed_all_int)) = folded else {
                     continue;
                 };
-                if !(2..=substitute::MAX_DEG2_LIVE_LEN).contains(&live.len()) {
+                if live.len() < 2 || (policy == DegreePolicy::UnitEq2Only && live.len() != 2) {
                     continue;
                 }
                 let long_row = live.len() > substitute::MAX_LIVE_LEN;
@@ -2811,156 +2835,161 @@ pub(crate) mod substitute {
                         == Some(&column::Integrality::Integer)
                 });
 
-                // Collect eligible divisible-pivot columns cheaply using raw incidence length first,
-                // so high-degree hub columns are never scanned when a low-degree implied-free pivot
-                // already succeeds.
-                let mut raw_candidates: Vec<(usize, ObjHit, u32, i64)> = Vec::new();
-                for &(col_slot, a_k) in &live {
-                    let a_k_i128 = i128::from(a_k);
-                    let divisible = a_k != 0
-                        && eff_rhs.checked_rem(a_k_i128) == Some(0)
-                        && (a_k == 1
-                            || a_k == -1
-                            || live
-                                .iter()
-                                .all(|&(_, a_j)| i128::from(a_j).checked_rem(a_k_i128) == Some(0)));
-                    if !divisible {
-                        continue;
-                    }
-                    let Ok(col_idx) = usize::try_from(col_slot) else {
-                        continue;
-                    };
-                    if working.is_substituted(col_idx)
-                        || working.protected().column(col_idx) != guard::Guard::Open
-                        || working.in_protected_objective(col_idx)
-                    {
-                        continue;
-                    }
-                    let Some(&kind_k) = working.integrality().get(col_idx) else {
-                        continue;
-                    };
-                    if kind_k == column::Integrality::Integer && !(fixed_all_int && live_all_int) {
-                        continue;
-                    }
-                    let Some(incident) = working.by_column().get(col_idx) else {
-                        continue;
-                    };
-                    let obj_hit = match working
-                        .objectives()
-                        .iter()
-                        .any(|obj| obj.contains(col_slot))
-                    {
-                        true => ObjHit::Present,
-                        false => ObjHit::Absent,
-                    };
-                    raw_candidates.push((incident.len(), obj_hit, col_slot, a_k));
-                }
-                if raw_candidates.is_empty() {
-                    continue;
-                }
-                raw_candidates.sort_unstable_by_key(|&(raw_deg, obj_hit, col_slot, _)| {
-                    (raw_deg, obj_hit, col_slot)
-                });
-
-                let has_hub = raw_candidates
-                    .last()
-                    .is_some_and(|&(deg, _, _, _)| deg > 64);
                 let mut chosen: Option<u32> = None;
-                let mut offset = 0_usize;
-                while offset < raw_candidates.len() && chosen.is_none() && working.entries() < limit
+                if policy == DegreePolicy::UnitEq2Only
+                    || live.len() <= substitute::MAX_DEG2_LIVE_LEN
                 {
-                    let threshold = if has_hub {
-                        raw_candidates
-                            .get(offset)
-                            .map_or(usize::MAX, |&(deg, _, _, _)| deg.saturating_add(8))
-                    } else {
-                        usize::MAX
-                    };
-                    let mut batch_end = offset;
-                    while batch_end < raw_candidates.len()
-                        && raw_candidates
-                            .get(batch_end)
-                            .is_some_and(|&(deg, _, _, _)| deg <= threshold)
-                    {
-                        batch_end = batch_end.saturating_add(1);
-                    }
-                    let mut candidates: Vec<PivotCandidate> = Vec::new();
-                    for &(_, obj_hit, col_slot, a_k) in
-                        raw_candidates.get(offset..batch_end).unwrap_or_default()
-                    {
-                        if working.entries() >= limit {
-                            break;
-                        }
-                        if substitute::SubMath::build_implied_free(
-                            eff_rhs,
-                            &live,
-                            col_slot,
-                            a_k,
-                            working.boxes(),
-                            working.opens(),
-                            substitute::Limits::Enforced,
-                        )
-                        .is_none()
-                        {
+                    // Collect eligible divisible-pivot columns cheaply using raw incidence length
+                    // first, so high-degree hub columns are never scanned when a low-degree
+                    // implied-free pivot already succeeds.
+                    let mut raw_candidates: Vec<(usize, ObjHit, u32, i64)> = Vec::new();
+                    for &(col_slot, a_k) in &live {
+                        let a_k_i128 = i128::from(a_k);
+                        let divisible = a_k != 0
+                            && eff_rhs.checked_rem(a_k_i128) == Some(0)
+                            && (a_k == 1
+                                || a_k == -1
+                                || live.iter().all(|&(_, a_j)| {
+                                    i128::from(a_j).checked_rem(a_k_i128) == Some(0)
+                                }));
+                        if !divisible {
                             continue;
                         }
                         let Ok(col_idx) = usize::try_from(col_slot) else {
                             continue;
                         };
-                        let (scan, all_open, live_degree) = {
-                            let Some(incident) = working.by_column().get(col_idx) else {
+                        if working.is_substituted(col_idx)
+                            || working.protected().column(col_idx) != guard::Guard::Open
+                            || working.in_protected_objective(col_idx)
+                        {
+                            continue;
+                        }
+                        let Some(&kind_k) = working.integrality().get(col_idx) else {
+                            continue;
+                        };
+                        if kind_k == column::Integrality::Integer
+                            && !(fixed_all_int && live_all_int)
+                        {
+                            continue;
+                        }
+                        let Some(incident) = working.by_column().get(col_idx) else {
+                            continue;
+                        };
+                        let obj_hit = match working
+                            .objectives()
+                            .iter()
+                            .any(|obj| obj.contains(col_slot))
+                        {
+                            true => ObjHit::Present,
+                            false => ObjHit::Absent,
+                        };
+                        raw_candidates.push((incident.len(), obj_hit, col_slot, a_k));
+                    }
+                    raw_candidates.sort_unstable_by_key(|&(raw_deg, obj_hit, col_slot, _)| {
+                        (raw_deg, obj_hit, col_slot)
+                    });
+
+                    let has_hub = raw_candidates
+                        .last()
+                        .is_some_and(|&(deg, _, _, _)| deg > 64);
+                    let mut offset = 0_usize;
+                    while offset < raw_candidates.len()
+                        && chosen.is_none()
+                        && working.entries() < limit
+                    {
+                        let threshold = if has_hub {
+                            raw_candidates
+                                .get(offset)
+                                .map_or(usize::MAX, |&(deg, _, _, _)| deg.saturating_add(8))
+                        } else {
+                            usize::MAX
+                        };
+                        let mut batch_end = offset;
+                        while batch_end < raw_candidates.len()
+                            && raw_candidates
+                                .get(batch_end)
+                                .is_some_and(|&(deg, _, _, _)| deg <= threshold)
+                        {
+                            batch_end = batch_end.saturating_add(1);
+                        }
+                        let mut candidates: Vec<PivotCandidate> = Vec::new();
+                        for &(_, obj_hit, col_slot, a_k) in
+                            raw_candidates.get(offset..batch_end).unwrap_or_default()
+                        {
+                            if working.entries() >= limit {
+                                break;
+                            }
+                            if substitute::SubMath::build_implied_free(
+                                eff_rhs,
+                                &live,
+                                col_slot,
+                                a_k,
+                                working.boxes(),
+                                working.opens(),
+                                substitute::Limits::Enforced,
+                            )
+                            .is_none()
+                            {
+                                continue;
+                            }
+                            let Ok(col_idx) = usize::try_from(col_slot) else {
                                 continue;
                             };
-                            let scan = u64::try_from(incident.len()).unwrap_or(u64::MAX);
-                            let mut all_open = true;
-                            let mut live_degree = 0_usize;
-                            for &(other_slot, _) in incident {
-                                let Ok(other_idx) = usize::try_from(other_slot) else {
-                                    all_open = false;
-                                    break;
-                                };
-                                let Some(other) = working.rows().get(other_idx) else {
+                            let (scan, all_open, live_degree) = {
+                                let Some(incident) = working.by_column().get(col_idx) else {
                                     continue;
                                 };
-                                if other.liveness() != liveness::Liveness::Live {
-                                    continue;
+                                let scan = u64::try_from(incident.len()).unwrap_or(u64::MAX);
+                                let mut all_open = true;
+                                let mut live_degree = 0_usize;
+                                for &(other_slot, _) in incident {
+                                    let Ok(other_idx) = usize::try_from(other_slot) else {
+                                        all_open = false;
+                                        break;
+                                    };
+                                    let Some(other) = working.rows().get(other_idx) else {
+                                        continue;
+                                    };
+                                    if other.liveness() != liveness::Liveness::Live {
+                                        continue;
+                                    }
+                                    if other.guard() != guard::Guard::Open {
+                                        all_open = false;
+                                        break;
+                                    }
+                                    live_degree = live_degree.saturating_add(1);
                                 }
-                                if other.guard() != guard::Guard::Open {
-                                    all_open = false;
-                                    break;
-                                }
-                                live_degree = live_degree.saturating_add(1);
+                                (scan, all_open, live_degree)
+                            };
+                            working.charge(scan);
+                            let status = pace.step(tally::Tally::read(scan), scan.max(1));
+                            if status != job::Verdict::Go {
+                                return status;
                             }
-                            (scan, all_open, live_degree)
+                            if all_open && (!long_row || live_degree <= 2) {
+                                candidates.push(PivotCandidate {
+                                    obj_hit,
+                                    live_degree,
+                                    col_slot,
+                                    coeff: a_k,
+                                });
+                            }
+                        }
+                        candidates.sort_unstable_by_key(|c| (c.obj_hit, c.live_degree, c.col_slot));
+                        chosen = match Substitute::select_pivot(
+                            working,
+                            row_slot,
+                            eff_rhs,
+                            &live,
+                            &candidates,
+                            limit,
+                            pace,
+                        ) {
+                            Ok(choice) => choice,
+                            Err(status) => return status,
                         };
-                        working.charge(scan);
-                        let status = pace.step(tally::Tally::read(scan), scan.max(1));
-                        if status != job::Verdict::Go {
-                            return status;
-                        }
-                        if all_open && (!long_row || live_degree <= 2) {
-                            candidates.push(PivotCandidate {
-                                obj_hit,
-                                live_degree,
-                                col_slot,
-                                coeff: a_k,
-                            });
-                        }
+                        offset = batch_end;
                     }
-                    candidates.sort_unstable_by_key(|c| (c.obj_hit, c.live_degree, c.col_slot));
-                    chosen = match Substitute::select_pivot(
-                        working,
-                        row_slot,
-                        eff_rhs,
-                        &live,
-                        &candidates,
-                        limit,
-                        pace,
-                    ) {
-                        Ok(choice) => choice,
-                        Err(status) => return status,
-                    };
-                    offset = batch_end;
                 }
                 if let Some(col_slot) = chosen {
                     let row_id = row::Id::new(row_slot);
@@ -2980,10 +3009,235 @@ pub(crate) mod substitute {
                     if status != job::Verdict::Go {
                         return status;
                     }
+                } else if policy == DegreePolicy::Full {
+                    singleton_queue.push(row_slot);
+                }
+            }
+
+            if policy == DegreePolicy::Full {
+                for &row_slot in &singleton_queue {
+                    if working.entries() >= limit {
+                        break;
+                    }
+                    let Ok(row_idx) = usize::try_from(row_slot) else {
+                        continue;
+                    };
+                    let (read, folded) = {
+                        let Some(listed) = working.rows().get(row_idx) else {
+                            continue;
+                        };
+                        if listed.liveness() != liveness::Liveness::Live
+                            || listed.guard() != guard::Guard::Open
+                            || listed.lower().is_none()
+                            || listed.lower() != listed.upper()
+                        {
+                            continue;
+                        }
+                        let read = listed.entries();
+                        let folded = substitute::SubMath::fold_equality(
+                            listed.terms(),
+                            listed.lower(),
+                            listed.upper(),
+                            working.boxes(),
+                            working.opens(),
+                            working.integrality(),
+                        );
+                        (read, folded)
+                    };
+                    working.charge(read);
+                    let status = pace.step(tally::Tally::read(read), read.max(1));
+                    if status != job::Verdict::Go {
+                        return status;
+                    }
+                    let Some((eff_rhs, live, fixed_all_int)) = folded else {
+                        continue;
+                    };
+                    if live.len() < 2 {
+                        continue;
+                    }
+                    let live_all_int = live.iter().all(|&(slot, _)| {
+                        usize::try_from(slot)
+                            .ok()
+                            .and_then(|idx| working.integrality().get(idx))
+                            == Some(&column::Integrality::Integer)
+                    });
+                    let singleton = match Substitute::select_singleton_pivot(
+                        working,
+                        row_slot,
+                        SingletonEquality {
+                            eff_rhs,
+                            live: &live,
+                            fixed_all_int,
+                            live_all_int,
+                        },
+                        limit,
+                        pace,
+                    ) {
+                        Ok(choice) => choice,
+                        Err(status) => return status,
+                    };
+                    if let Some((col_slot, mode)) = singleton {
+                        let row_id = row::Id::new(row_slot);
+                        let col_id = column::Id::new(col_slot);
+                        let change = match mode {
+                            SingletonMode::ImpliedFree => transaction::Change::Substitute {
+                                column: col_id,
+                                row: row_id,
+                            },
+                            SingletonMode::BoundToRange => transaction::Change::BoundSubstitute {
+                                column: col_id,
+                                row: row_id,
+                            },
+                        };
+                        let before = working.entries();
+                        let tx = transaction::Transaction::new(
+                            vec![transaction::Condition::Live(row_id)],
+                            vec![change],
+                            0,
+                        );
+                        let _ = working.apply(&tx);
+                        let spent = working.entries().saturating_sub(before);
+                        let status = pace.step(tally::Tally::read(spent), spent.max(1));
+                        if status != job::Verdict::Go {
+                            return status;
+                        }
+                    }
                 }
             }
 
             job::Verdict::Go
+        }
+
+        fn select_singleton_pivot(
+            working: &mut working::Working,
+            row_slot: u32,
+            eq: SingletonEquality<'_>,
+            limit: u64,
+            pace: &mut job::Pace,
+        ) -> Result<Option<(u32, SingletonMode)>, job::Verdict> {
+            let Ok(row_idx) = usize::try_from(row_slot) else {
+                return Ok(None);
+            };
+            let mut best_bound: Option<u32> = None;
+            for &(col_slot, a_k) in eq.live {
+                if working.entries() >= limit {
+                    break;
+                }
+                if a_k == 0 {
+                    continue;
+                }
+                let Ok(col_idx) = usize::try_from(col_slot) else {
+                    continue;
+                };
+                if working.is_substituted(col_idx)
+                    || working.protected().column(col_idx) != guard::Guard::Open
+                    || working.in_protected_objective(col_idx)
+                    || working
+                        .objectives()
+                        .iter()
+                        .any(|obj| obj.contains(col_slot))
+                {
+                    continue;
+                }
+                let Some(&kind_k) = working.integrality().get(col_idx) else {
+                    continue;
+                };
+                if kind_k == column::Integrality::Integer && !(eq.fixed_all_int && eq.live_all_int)
+                {
+                    continue;
+                }
+                let free_k = open::Open::at(working.opens(), col_idx);
+                let mode = match free_k.lower && free_k.upper {
+                    true => SingletonMode::ImpliedFree,
+                    false => SingletonMode::BoundToRange,
+                };
+                if mode == SingletonMode::BoundToRange && best_bound.is_some() {
+                    continue;
+                }
+                let a_k_i128 = i128::from(a_k);
+                let divisible = eq.eff_rhs.checked_rem(a_k_i128) == Some(0)
+                    && (a_k == 1
+                        || a_k == -1
+                        || eq
+                            .live
+                            .iter()
+                            .all(|&(_, a_j)| i128::from(a_j).checked_rem(a_k_i128) == Some(0)));
+                if !divisible {
+                    continue;
+                }
+                let (scan, is_singleton) = {
+                    let Some(incident) = working.by_column().get(col_idx) else {
+                        continue;
+                    };
+                    let mut scan = 0_u64;
+                    let mut saw_defining = false;
+                    let mut singleton_only = true;
+                    for &(other_slot, a) in incident {
+                        scan = scan.saturating_add(1);
+                        if other_slot == row_slot {
+                            if a != 0 {
+                                saw_defining = true;
+                            }
+                            continue;
+                        }
+                        if a == 0 {
+                            continue;
+                        }
+                        let live = usize::try_from(other_slot)
+                            .ok()
+                            .and_then(|idx| working.rows().get(idx))
+                            .is_some_and(|listed| listed.liveness() == liveness::Liveness::Live);
+                        if live {
+                            singleton_only = false;
+                            break;
+                        }
+                    }
+                    (scan, singleton_only && saw_defining)
+                };
+                working.charge(scan);
+                let status = pace.step(tally::Tally::read(scan), scan.max(1));
+                if status != job::Verdict::Go {
+                    return Err(status);
+                }
+                if !is_singleton {
+                    continue;
+                }
+                let valid = match mode {
+                    SingletonMode::ImpliedFree => substitute::SubMath::build_implied_free(
+                        eq.eff_rhs,
+                        eq.live,
+                        col_slot,
+                        a_k,
+                        working.boxes(),
+                        working.opens(),
+                        substitute::Limits::Enforced,
+                    )
+                    .is_some(),
+                    SingletonMode::BoundToRange => {
+                        working.rows().get(row_idx).is_some_and(|listed| {
+                            substitute::SubMath::extract_bound_substitution(
+                                listed.terms(),
+                                listed.lower(),
+                                listed.upper(),
+                                working.column_view(),
+                                col_slot,
+                                substitute::Limits::Enforced,
+                            )
+                            .is_some()
+                        })
+                    }
+                };
+                if valid {
+                    match mode {
+                        SingletonMode::ImpliedFree => {
+                            return Ok(Some((col_slot, SingletonMode::ImpliedFree)));
+                        }
+                        SingletonMode::BoundToRange => best_bound = Some(col_slot),
+                    }
+                }
+            }
+
+            Ok(best_bound.map(|col| (col, SingletonMode::BoundToRange)))
         }
 
         // Screen sorted `(obj_hit, live_degree, col_slot)` candidates for exact implied-freeness,

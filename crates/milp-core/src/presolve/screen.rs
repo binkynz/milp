@@ -207,6 +207,8 @@ pub(crate) mod table {
     }
 }
 
+use std::collections::BTreeSet;
+
 use milp_simplex::column;
 
 use crate::control::{job, tally};
@@ -216,6 +218,7 @@ use crate::presolve::pass::gate;
 use crate::presolve::protected::guard;
 use crate::presolve::screen::table::{costs, read, tuples};
 use crate::presolve::view::bearing;
+use crate::presolve::working::canonical;
 use crate::presolve::working::row::{open, span};
 use crate::presolve::{clique, protected, settings, working};
 
@@ -265,10 +268,14 @@ impl Screen {
             .map(|(_, listed)| listed.bounds())
             .collect();
         let opens = open::Open::read(problem);
-        let integer: Vec<bool> = problem
+        let kinds: Vec<core_column::Integrality> = problem
             .columns()
             .iter()
-            .map(|(_, listed)| listed.integrality() == core_column::Integrality::Integer)
+            .map(|(_, listed)| listed.integrality())
+            .collect();
+        let integer: Vec<bool> = kinds
+            .iter()
+            .map(|kind| *kind == core_column::Integrality::Integer)
             .collect();
         let width = boxes.len();
         let mut read = 0_u64;
@@ -290,6 +297,10 @@ impl Screen {
         let mut live_rows = 0_usize;
         let mut live_nonzeros = 0_u64;
         let mut unit_span_rows = 0_usize;
+        let mut eq2_count = 0_usize;
+        let max_parallel_rows = clique::MAX_STAGE_ROWS.saturating_mul(2);
+        let mut seen_parallel: BTreeSet<u64> = BTreeSet::new();
+        let mut parallel_row_maybe = false;
         for (row, (id, listed)) in problem.rows().iter().enumerate() {
             let terms = rows.of(row);
             let (lower, upper) = working::Working::sides(listed.range());
@@ -298,6 +309,42 @@ impl Screen {
                 live_rows = live_rows.saturating_add(1);
                 live_nonzeros =
                     live_nonzeros.saturating_add(u64::try_from(terms.len()).unwrap_or(u64::MAX));
+                if dual_fix == settings::DualFix::On
+                    && held == guard::Guard::Open
+                    && terms.len() >= 2
+                {
+                    if lower.is_some() && lower == upper && width <= clique::MAX_PROBLEM_COLS {
+                        let mut live_terms = 0_usize;
+                        for &(col, a) in terms {
+                            if a == 0 {
+                                continue;
+                            }
+                            let Ok(slot) = usize::try_from(col) else {
+                                continue;
+                            };
+                            let settled = !open::Open::at(&opens, slot).any()
+                                && boxes.get(slot).is_some_and(|b| b.lower() == b.upper());
+                            if !settled {
+                                live_terms = live_terms.saturating_add(1);
+                                if live_terms > 2 {
+                                    break;
+                                }
+                            }
+                        }
+                        if live_terms == 2 {
+                            eq2_count = eq2_count.saturating_add(1);
+                        }
+                    }
+                    if !parallel_row_maybe
+                        && live_rows <= max_parallel_rows
+                        && let Some(canon) = canonical::Canonical::canonicalize(
+                            terms, lower, upper, &boxes, &opens, &kinds,
+                        )
+                        && !seen_parallel.insert(canonical::Canonical::hash_key(&canon.key))
+                    {
+                        parallel_row_maybe = true;
+                    }
+                }
                 if dual_fix == settings::DualFix::On && unit_span_rows < 2 {
                     let mut unit_cols = 0_usize;
                     for &(col, a) in terms {
@@ -351,7 +398,10 @@ impl Screen {
                 return (Verdict::Stopped, read, 0, read.saturating_mul(2));
             }
         }
-        if clean_activity_maybe {
+        if clean_activity_maybe
+            || (eq2_count > 0 && width <= clique::MAX_PROBLEM_COLS)
+            || (parallel_row_maybe && live_rows <= max_parallel_rows)
+        {
             return (Verdict::Maybe, read, 0, read.saturating_mul(2));
         }
         let columns = rows.transposed(width);

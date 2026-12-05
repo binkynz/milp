@@ -286,15 +286,39 @@ pub(crate) mod ranked {
                 })
                 .collect::<Result<Vec<_>, u64>>()?;
             let mut costs: Vec<Vec<(u32, i64)>> = vec![Vec::new(); width];
-            for (slot, objective) in (0_u32..).zip(problem.objectives().objectives()) {
-                let read = u64::try_from(objective.terms().len()).unwrap_or(u64::MAX);
+            let mut plain_costs = vec![true; width];
+            for (slot, objective) in (0_u32..).zip(working.objectives()) {
+                let read = u64::try_from(objective.len()).unwrap_or(u64::MAX);
                 entries = entries.saturating_add(read);
                 if let job::Verdict::Stop(_) = pace.step(tally::Tally::read(read), read) {
                     return Err(entries);
                 }
-                for (column, c) in objective.terms() {
-                    if let Some(listed) = costs.get_mut(column.slot()) {
-                        listed.push((slot, *c));
+                for (column, c) in objective.iter() {
+                    let Ok(col_idx) = usize::try_from(column) else {
+                        continue;
+                    };
+                    if let Ok(c_i64) = i64::try_from(c) {
+                        if let Some(listed) = costs.get_mut(col_idx) {
+                            listed.push((slot, c_i64));
+                        }
+                    } else if let Some(mark) = plain_costs.get_mut(col_idx) {
+                        *mark = false;
+                    }
+                }
+            }
+            if working.substitutions().is_empty() {
+                for objective in problem.objectives().objectives() {
+                    let mut seen: Vec<u32> =
+                        objective.terms().iter().map(|(col, _)| col.get()).collect();
+                    seen.sort_unstable();
+                    for pair in seen.windows(2) {
+                        if let [one, other] = pair
+                            && one == other
+                            && let Ok(col_idx) = usize::try_from(*one)
+                            && let Some(mark) = plain_costs.get_mut(col_idx)
+                        {
+                            *mark = false;
+                        }
                     }
                 }
             }
@@ -321,15 +345,15 @@ pub(crate) mod ranked {
             let plain = working
                 .by_column()
                 .iter()
-                .zip(&costs)
-                .map(|(rows, costs)| {
+                .zip(&plain_costs)
+                .map(|(rows, &cost_ok)| {
                     let once = |listed: &[(u32, i64)]| {
                         listed.windows(2).all(|pair| match pair {
                             [(one, _), (other, _)] => one != other,
                             _ => true,
                         })
                     };
-                    once(rows) && once(costs)
+                    once(rows) && cost_ok
                 })
                 .collect();
 
@@ -432,7 +456,8 @@ pub(crate) mod ranked {
                     .get(slot)
                     .is_some_and(|held| held.lower() < held.upper());
 
-            open && self.integer(column)
+            open && !self.working.is_substituted(slot)
+                && self.integer(column)
                 && self.plain.get(slot) == Some(&true)
                 && self.working.protected().column(slot) != guard::Guard::Kept
         }
@@ -446,6 +471,7 @@ pub(crate) mod ranked {
             };
             let free = open::Open::at(self.working.opens(), slot);
             let open = !(free.lower && free.upper)
+                && !self.working.is_substituted(slot)
                 && self
                     .working
                     .boxes()

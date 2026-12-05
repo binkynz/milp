@@ -166,6 +166,7 @@ mod validate {
                     | record::Record::ProbedCoefficientTightened { .. }
                     | record::Record::RowMerged { .. }
                     | record::Record::Substituted { .. }
+                    | record::Record::BoundSubstituted { .. }
                     | record::Record::ProbedSubstituted { .. }
                     | record::Record::Merged { .. }
                     | record::Record::Joined { .. }
@@ -387,6 +388,7 @@ impl Emit {
                 | record::Record::RowMerged { .. }
                 | record::Record::ImpliedInteger { .. }
                 | record::Record::Substituted { .. }
+                | record::Record::BoundSubstituted { .. }
                 | record::Record::ProbedSubstituted { .. }
                 | record::Record::Joined { .. } => {}
             }
@@ -555,6 +557,7 @@ impl Emit {
                 | record::Record::RowMerged { .. }
                 | record::Record::ImpliedInteger { .. }
                 | record::Record::Substituted { .. }
+                | record::Record::BoundSubstituted { .. }
                 | record::Record::ProbedSubstituted { .. }
                 | record::Record::Fixed { .. }
                 | record::Record::Merged { .. } => None,
