@@ -251,6 +251,107 @@ impl Mps {
         lowering::canonical::Canonical::new(instance).mps()
     }
 
+    /// Returns a copy with constraint rows and variable columns deterministically permuted via
+    /// Fisher-Yates using `seed`, preserving primary objective row identity and exact semantics.
+    pub fn permute(&self, seed: PermuteSeed) -> Mps {
+        let mut rng = SplitMix64::new(seed);
+        let nrows = self.rows().len();
+        let ncols = self.columns().len();
+
+        // Keep `Free` (`N`) rows fixed in place so `objective()` and `constant()` stay invariant.
+        let constraint_slots: Vec<usize> = self
+            .rows()
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.kind != Kind::Free)
+            .map(|(idx, _)| idx)
+            .collect();
+        let mut perm_constraints = constraint_slots.clone();
+        rng.shuffle(&mut perm_constraints);
+
+        let mut new_to_old_row: Vec<usize> = (0..nrows).collect();
+        for (&slot, &old_idx) in constraint_slots.iter().zip(&perm_constraints) {
+            if let Some(dst) = new_to_old_row.get_mut(slot) {
+                *dst = old_idx;
+            }
+        }
+        let mut old_to_new_row: Vec<usize> = (0..nrows).collect();
+        for (new_idx, &old_idx) in new_to_old_row.iter().enumerate() {
+            if let Some(slot) = old_to_new_row.get_mut(old_idx) {
+                *slot = new_idx;
+            }
+        }
+
+        let mut new_to_old_col: Vec<usize> = (0..ncols).collect();
+        rng.shuffle(&mut new_to_old_col);
+        let mut old_to_new_col: Vec<usize> = (0..ncols).collect();
+        for (new_idx, &old_idx) in new_to_old_col.iter().enumerate() {
+            if let Some(slot) = old_to_new_col.get_mut(old_idx) {
+                *slot = new_idx;
+            }
+        }
+
+        let rows: Vec<Row> = new_to_old_row
+            .iter()
+            .filter_map(|&old_idx| self.rows().get(old_idx).cloned())
+            .collect();
+        let columns: Vec<Column> = new_to_old_col
+            .iter()
+            .filter_map(|&old_idx| {
+                let col = self.columns().get(old_idx)?;
+                let entries = col
+                    .entries
+                    .iter()
+                    .map(|entry| Entry {
+                        row: old_to_new_row.get(entry.row).copied().unwrap_or(entry.row),
+                        value: entry.value.clone(),
+                    })
+                    .collect();
+
+                Some(Column {
+                    name: col.name.clone(),
+                    kind: col.kind,
+                    entries,
+                })
+            })
+            .collect();
+        let rhs: Vec<Entry> = self
+            .rhs()
+            .iter()
+            .map(|entry| Entry {
+                row: old_to_new_row.get(entry.row).copied().unwrap_or(entry.row),
+                value: entry.value.clone(),
+            })
+            .collect();
+        let ranges: Vec<Entry> = self
+            .ranges()
+            .iter()
+            .map(|entry| Entry {
+                row: old_to_new_row.get(entry.row).copied().unwrap_or(entry.row),
+                value: entry.value.clone(),
+            })
+            .collect();
+        let bounds: Vec<Bound> = self
+            .bounds()
+            .iter()
+            .map(|bound| Bound {
+                column: old_to_new_col
+                    .get(bound.column)
+                    .copied()
+                    .unwrap_or(bound.column),
+                kind: bound.kind,
+                value: bound.value.clone(),
+            })
+            .collect();
+
+        Mps::new(
+            self.name.clone(),
+            self.sense,
+            Sections::new(rows, columns, rhs, ranges, bounds),
+        )
+        .with_infinity(self.infinity.clone())
+    }
+
     fn by_row(entries: &[Entry], rows: usize) -> Vec<Option<decimal::Decimal>> {
         let mut values = vec![None; rows];
 
@@ -648,6 +749,74 @@ impl Sections {
     }
 }
 
+/// Deterministic seed for permuting MPS row and column orderings via Fisher-Yates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PermuteSeed {
+    perm_idx: u32,
+    instance_hash: u64,
+}
+
+impl PermuteSeed {
+    /// Creates a permutation seed from a 0-based permutation index and a 64-bit instance hash.
+    pub const fn new(perm_idx: u32, instance_hash: u64) -> PermuteSeed {
+        PermuteSeed {
+            perm_idx,
+            instance_hash,
+        }
+    }
+
+    /// Computes a deterministic 64-bit FNV-1a hash from an MPS instance name.
+    pub fn hash_name(name: &str) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for &byte in name.as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+
+        hash
+    }
+
+    /// Returns the permutation index.
+    pub const fn perm_idx(self) -> u32 {
+        self.perm_idx
+    }
+
+    /// Returns the 64-bit instance hash.
+    pub const fn instance_hash(self) -> u64 {
+        self.instance_hash
+    }
+}
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn new(seed: PermuteSeed) -> SplitMix64 {
+        let state = seed
+            .instance_hash
+            .wrapping_add(u64::from(seed.perm_idx).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            ^ 0xbf58_476d_1ce4_e5b9;
+
+        SplitMix64(state)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+
+        z ^ (z >> 31)
+    }
+
+    fn shuffle(&mut self, values: &mut [usize]) {
+        for i in (1..values.len()).rev() {
+            let bound = u64::try_from(i.saturating_add(1)).unwrap_or(u64::MAX);
+            let j = usize::try_from(self.next_u64() % bound).unwrap_or(0);
+            values.swap(i, j);
+        }
+    }
+}
+
 /// Objective optimization sense (`Minimise` or `Maximise`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sense {
@@ -666,5 +835,66 @@ impl Sense {
             "MIN" | "MINIMIZE" | "MINIMISE" => Some(Sense::Minimise),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mps, PermuteSeed};
+
+    const SAMPLE_MPS: &str = "\
+NAME          SAMPLE
+ROWS
+ N  OBJ
+ G  R1
+ L  R2
+ E  R3
+COLUMNS
+    MARK0000  'MARKER'                 'INTORG'
+    X1        OBJ       5
+    X1        R1        2
+    X1        R3        1
+    X2        OBJ       3
+    X2        R2        4
+    X2        R3        1
+    MARK0001  'MARKER'                 'INTEND'
+    X3        OBJ       1
+    X3        R1        1
+    X3        R2        1
+RHS
+    RHS1      R1        3
+    RHS1      R2        10
+    RHS1      R3        4
+RANGES
+    RNG1      R2        2
+BOUNDS
+ UP BND       X1        5
+ LO BND       X2        1
+ UP BND       X2        6
+ BV BND       X3
+ENDATA
+";
+
+    #[test]
+    fn permute_is_deterministic_preserves_objective_and_roundtrips() {
+        let orig = Mps::parse(SAMPLE_MPS).unwrap();
+        let hash = PermuteSeed::hash_name("SAMPLE");
+        let p1_a = orig.permute(PermuteSeed::new(1, hash));
+        let p1_b = orig.permute(PermuteSeed::new(1, hash));
+        let p2 = orig.permute(PermuteSeed::new(2, hash));
+
+        assert_eq!(p1_a, p1_b);
+        assert_ne!(p1_a, p2);
+        assert_eq!(p1_a.objective(), orig.objective());
+        assert_eq!(p1_a.constant(), orig.constant());
+        assert_eq!(p1_a.rows().len(), orig.rows().len());
+        assert_eq!(p1_a.columns().len(), orig.columns().len());
+
+        // Round-tripping permuted MPS text preserves boxes, kinds, sides, and instance lowering.
+        let reparsed = Mps::parse(&p1_a.text().unwrap()).unwrap();
+        assert_eq!(reparsed.boxes().unwrap(), p1_a.boxes().unwrap());
+        assert_eq!(reparsed.kinds(), p1_a.kinds());
+        assert_eq!(reparsed.sides().unwrap(), p1_a.sides().unwrap());
+        assert_eq!(reparsed.instance().unwrap(), p1_a.instance().unwrap());
     }
 }

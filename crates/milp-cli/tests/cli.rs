@@ -371,5 +371,9 @@ fn cli_rejects_invalid_budget_time_limit_and_incompatible_flags() {
     ]);
     assert!(!bad_combo.status.success());
 
+    // --permutations 0 must fail cleanly.
+    let bad_perm = run_milp(&["bench", "run", "--suite", "miplib", "--permutations", "0"]);
+    assert!(!bad_perm.status.success());
+
     let _ = fs::remove_dir_all(&dir);
 }

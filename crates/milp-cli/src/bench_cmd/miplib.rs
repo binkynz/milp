@@ -21,6 +21,7 @@ pub fn run_instance(
     budget_multiple: u32,
     engine_settings: settings::Settings,
     timeout: Option<Duration>,
+    permutation: Option<u32>,
 ) -> BenchRow {
     let started = Instant::now();
     let group = match &entry.panel {
@@ -47,7 +48,7 @@ pub fn run_instance(
         }
     };
 
-    let parsed = match mps::Mps::read(&path) {
+    let raw_parsed = match mps::Mps::read(&path) {
         Ok(m) => m,
         Err(err) => {
             return error_row(
@@ -60,6 +61,13 @@ pub fn run_instance(
                 err.to_string(),
             );
         }
+    };
+    let parsed = match permutation {
+        Some(perm_idx) if perm_idx > 0 => {
+            let seed = mps::PermuteSeed::new(perm_idx, mps::PermuteSeed::hash_name(&entry.name));
+            raw_parsed.permute(seed)
+        }
+        _ => raw_parsed,
     };
     let rows = parsed.rows().len();
     let cols = parsed.columns().len();

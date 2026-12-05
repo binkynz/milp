@@ -5,7 +5,7 @@ pub mod diff;
 pub mod miplib;
 pub mod netlib;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -387,6 +387,10 @@ fn run_bench(args: RunArgs) -> Result<ExitCode, String> {
         }
     };
     let workers = args.workers.max(1);
+    if args.permutations == 0 {
+        return Err("--permutations must be at least 1".to_owned());
+    }
+    let permutations = args.permutations;
     let filter = parse_filter(args.only.as_deref());
     let timeout = match args.timeout {
         Some(secs) => {
@@ -413,9 +417,22 @@ fn run_bench(args: RunArgs) -> Result<ExitCode, String> {
                 return Err("no Netlib instances matched the filter".to_owned());
             }
             let scale = args.scale;
-            run_parallel(&selected, workers, |entry| {
-                netlib::run_instance(entry, &data_dir, scale, timeout)
-            })
+            if permutations == 1 {
+                run_parallel(&selected, workers, |entry| {
+                    netlib::run_instance(entry, &data_dir, scale, timeout, None)
+                })
+            } else {
+                let tasks: Vec<(&manifest::NetlibEntry, u32)> = selected
+                    .iter()
+                    .flat_map(|entry| (0..permutations).map(move |perm_idx| (entry, perm_idx)))
+                    .collect();
+                run_parallel(&tasks, workers, |(entry, perm_idx)| {
+                    let mut row =
+                        netlib::run_instance(entry, &data_dir, scale, timeout, Some(*perm_idx));
+                    row.instance = format!("{}#p{perm_idx}", entry.name);
+                    row
+                })
+            }
         }
         SuiteKind::Miplib => {
             let entries = manifest::load_miplib(&manifest_path).map_err(|e| e.to_string())?;
@@ -437,9 +454,28 @@ fn run_bench(args: RunArgs) -> Result<ExitCode, String> {
                 None => milp_search::settings::Settings::default(),
             };
             let budget = args.budget.max(1);
-            run_parallel(&selected, workers, |entry| {
-                miplib::run_instance(entry, &data_dir, budget, settings, timeout)
-            })
+            if permutations == 1 {
+                run_parallel(&selected, workers, |entry| {
+                    miplib::run_instance(entry, &data_dir, budget, settings, timeout, None)
+                })
+            } else {
+                let tasks: Vec<(&manifest::MiplibEntry, u32)> = selected
+                    .iter()
+                    .flat_map(|entry| (0..permutations).map(move |perm_idx| (entry, perm_idx)))
+                    .collect();
+                run_parallel(&tasks, workers, |(entry, perm_idx)| {
+                    let mut row = miplib::run_instance(
+                        entry,
+                        &data_dir,
+                        budget,
+                        settings,
+                        timeout,
+                        Some(*perm_idx),
+                    );
+                    row.instance = format!("{}#p{perm_idx}", entry.name);
+                    row
+                })
+            }
         }
     };
 
@@ -452,6 +488,10 @@ fn run_bench(args: RunArgs) -> Result<ExitCode, String> {
     }
 
     print!("{tsv_out}");
+
+    if permutations > 1 {
+        report_permutation_summary(&rows, permutations);
+    }
 
     if let Some(out_path) = &args.out {
         if out_path.extension().and_then(|e| e.to_str()) == Some("json") {
@@ -471,6 +511,93 @@ fn run_bench(args: RunArgs) -> Result<ExitCode, String> {
     }
 
     Ok(ExitCode::SUCCESS)
+}
+
+fn report_permutation_summary(rows: &[BenchRow], permutations: u32) {
+    let mut grouped: BTreeMap<&str, Vec<&BenchRow>> = BTreeMap::new();
+    for row in rows {
+        let base = row
+            .instance
+            .rsplit_once("#p")
+            .map_or(row.instance.as_str(), |(name, _)| name);
+        grouped.entry(base).or_default().push(row);
+    }
+
+    let mut total_proven = 0_usize;
+    let mut total_inc = 0_usize;
+    let mut total_bnd = 0_usize;
+    let mut total_wrong = 0_usize;
+    let mut total_timeout = 0_usize;
+    let mut consistent_instances = 0_usize;
+    let mut wall_log_sum = 0.0_f64;
+
+    for (name, inst_rows) in &grouped {
+        let n = inst_rows.len();
+        let proven = inst_rows
+            .iter()
+            .filter(|r| matches!(r.verdict.as_str(), "exact" | "pass"))
+            .count();
+        let inc = inst_rows
+            .iter()
+            .filter(|r| r.objective != "-" && !r.objective.is_empty())
+            .count();
+        let bnd = inst_rows
+            .iter()
+            .filter(|r| r.bound != "-" && !r.bound.is_empty())
+            .count();
+        let wrong = inst_rows.iter().filter(|r| r.is_wrong()).count();
+        let timeout = inst_rows
+            .iter()
+            .filter(|r| r.verdict == "timeout" || r.status == "timeout")
+            .count();
+        let work_sum: u128 = inst_rows.iter().map(|r| u128::from(r.work)).sum();
+        let work_min = inst_rows.iter().map(|r| r.work).min().unwrap_or(0);
+        let work_max = inst_rows.iter().map(|r| r.work).max().unwrap_or(0);
+        let wall_sum: u128 = inst_rows.iter().map(|r| r.wall_ms).sum();
+        let denom = n.max(1) as f64;
+        let work_mean = (work_sum as f64) / denom;
+        let wall_mean = (wall_sum as f64) / denom;
+
+        let opt_objs: BTreeSet<&str> = inst_rows
+            .iter()
+            .filter(|r| r.status == "optimal" && r.objective != "-")
+            .map(|r| r.objective.as_str())
+            .collect();
+        let has_infeasible = inst_rows.iter().any(|r| r.status == "infeasible");
+        let has_feasible = inst_rows
+            .iter()
+            .any(|r| matches!(r.status.as_str(), "optimal" | "feasible" | "unbounded"));
+        let consistent = wrong == 0 && opt_objs.len() <= 1 && !(has_infeasible && has_feasible);
+
+        if consistent {
+            consistent_instances += 1;
+        }
+        total_proven += proven;
+        total_inc += inc;
+        total_bnd += bnd;
+        total_wrong += wrong;
+        total_timeout += timeout;
+        for r in inst_rows {
+            wall_log_sum += ((r.wall_ms as f64) + 10.0).ln();
+        }
+
+        eprintln!(
+            "perm_summary {name}: n={n} proven={proven}/{n} inc={inc}/{n} bnd={bnd}/{n} wrong={wrong} timeout={timeout} work_mean={work_mean:.1} work_range={work_min}..{work_max} wall_ms_mean={wall_mean:.1} consistent={}",
+            if consistent { "yes" } else { "no" }
+        );
+    }
+
+    let total_runs = rows.len();
+    let geomean_wall_ms = if total_runs > 0 {
+        (wall_log_sum / (total_runs as f64)).exp() - 10.0
+    } else {
+        0.0
+    };
+    eprintln!(
+        "perm_aggregate: instances={} permutations={permutations} total_runs={total_runs} proven={total_proven} inc={total_inc} bnd={total_bnd} wrong={total_wrong} timeout={total_timeout} consistent_instances={consistent_instances}/{} geomean_wall_ms={geomean_wall_ms:.1}",
+        grouped.len(),
+        grouped.len(),
+    );
 }
 
 fn run_parallel<T, F>(items: &[T], workers: usize, func: F) -> Vec<BenchRow>

@@ -340,22 +340,12 @@ where
             .as_mut()
             .filter(|_| !Suite::<A, D>::halted(state))
         {
-            // On a level with no incumbent, feasibility rescue runs outside `budget.beyond`
-            // (bounded by its own fixed reading caps and cooperative job limit checks).
-            let rescue_unheld = state.value().is_none();
-            let rescue_room = match rescue_unheld {
-                true => work::Units::new(u64::MAX),
-                false => budget.beyond.less(drawing.used()),
-            };
+            let rescue_room = budget.beyond.less(drawing.used());
             let rescue_outcome = rescue.polish(state, steer.as_ref(), rescue_room)?;
             let rescued = rescue_outcome.spent();
-            if rescue_unheld {
-                spent = spent.add(rescued);
-            } else {
-                drawing.took(rescued);
-                searched = searched.add(rescued);
-            }
-            if !rescue_unheld && rescue_outcome.is_exhausted_past() {
+            drawing.took(rescued);
+            searched = searched.add(rescued);
+            if rescue_outcome.is_exhausted_past() {
                 return Ok(finish(made, spent, &drawing, searched));
             }
         }

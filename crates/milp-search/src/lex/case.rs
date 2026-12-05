@@ -444,7 +444,7 @@ where
                 job.at(milp_core::control::Point::Polish) != milp_core::control::job::Verdict::Go
             })
         {
-            let mut room = work::Units::new(u64::MAX);
+            let mut room = beyond.less(polished.drawn());
             for method in self.pipeline.methods.iter_mut() {
                 if self.state.value().is_some()
                     || !milp_core::space::shared::Shared::open(&self.state)
@@ -458,7 +458,7 @@ where
                 }
                 let pumped = method.rescue_pump(&mut self.state, room)?;
                 room = room.less(pumped);
-                polished = polished.add(polished::Polished::new(work::Units::new(0), pumped));
+                polished = polished.add(polished::Polished::drawing(pumped));
             }
         }
 

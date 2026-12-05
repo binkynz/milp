@@ -187,6 +187,9 @@ pub struct RunArgs {
     /// Optional per-instance wall-clock timeout in seconds.
     #[arg(long)]
     pub timeout: Option<f64>,
+    /// Number of deterministic row/column permutations per instance (default: 1).
+    #[arg(long, default_value_t = 1)]
+    pub permutations: u32,
     /// Write results to `<path>` (`.tsv` or `.json`) in addition to printing to stdout.
     #[arg(long)]
     pub out: Option<PathBuf>,

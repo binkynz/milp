@@ -612,7 +612,7 @@ pub fn solve_calibrated_mps(
         .memory
         .hard
         .unwrap_or(DEFAULT_TREE_MEMORY);
-    let job = job::Job::new(work::Limit::Off, Some(hard_memory));
+    let job = job::Job::new(work::Limit::At(budget), Some(hard_memory));
 
     let lowering = Arc::new(Lowered::new(Arc::clone(&problem)));
     let built = Arc::clone(&lowering);
@@ -633,7 +633,22 @@ pub fn solve_calibrated_mps(
     } else {
         acceptor::Acceptance::Every
     };
-    let staged = formation::Stage::within_dual_fix(lowering, acceptance, dual_fix, None, None);
+    let paced = (job.limit() != work::Limit::Off).then(|| {
+        (
+            job.clone(),
+            work::Grain::new(settings.slice, settings.grain),
+        )
+    });
+    let mut stage_pace = paced
+        .as_ref()
+        .map(|(j, g)| job::Pace::new(Some(j), control::Point::PresolveRule, *g));
+    let staged = formation::Stage::within_dual_fix(
+        lowering,
+        acceptance,
+        dual_fix,
+        None,
+        stage_pace.as_mut(),
+    );
 
     let undecided = Arc::new(Mutex::new(0_u64));
     let (formed, counted) = (Arc::clone(&problem), Arc::clone(&undecided));
@@ -644,7 +659,7 @@ pub fn solve_calibrated_mps(
         })
     });
     let formations =
-        pipeline::Pipeline::new(lower, &staged, settings.presolve, factory, (None, None));
+        pipeline::Pipeline::new(lower, &staged, settings.presolve, factory, (None, paced));
 
     let first = level::Id::new(0);
     let mut shared = state::MipState::new(
@@ -695,6 +710,10 @@ pub fn solve_calibrated_mps(
         .first()
         .map_or(work::Units::new(0), component::Component::spent)
         .add(tally.setup());
+    let work_units = match job.limit() {
+        work::Limit::Off => spent,
+        work::Limit::At(_) => job.measured(),
+    };
     let nodes = components
         .first()
         .map_or(0, |c| c.case().shared().domain().counters().nodes());
@@ -747,7 +766,9 @@ pub fn solve_calibrated_mps(
             .iter()
             .any(|r| r.level() == first)
     });
-    let root_exhausted = nodes == 0 && !has_root_bound && spent >= budget;
+    let root_exhausted = nodes == 0
+        && !has_root_bound
+        && (spent >= budget || job.stopped() == Some(control::stop::Cause::Limit));
     if matches!(status, "feasible" | "unknown")
         && raw_bound.is_none()
         && !root_exhausted
@@ -803,7 +824,7 @@ pub fn solve_calibrated_mps(
         objective,
         bound,
         solution,
-        work: spent.get(),
+        work: work_units.get(),
         nodes,
         pivots: 0,
         wall_ms: started.elapsed().as_millis(),
