@@ -83,11 +83,8 @@ fn the_calibrated_settings_are_the_measured_ones() {
             },
             branching: milp_search::tree::settings::Branching {
                 lookahead_schedule: milp_search::tree::settings::LookaheadSchedule::Fixed,
-                thrift: milp_search::tree::settings::Thrift::Share {
-                    share: milp_core::model::ratio::Ratio::new(7, 8).unwrap(),
-                    pivots: milp_core::lp::pivots::Pivots::new(8),
-                },
-                node_probe_cap: milp_search::tree::settings::NodeProbeCap::DepthScaled,
+                thrift: milp_search::tree::settings::Thrift::Off,
+                node_probe_cap: milp_search::tree::settings::NodeProbeCap::Off,
                 hybrid: milp_search::tree::settings::HybridMode::UnobservedOnly,
                 ..milp_search::tree::settings::Branching::default()
             },
@@ -152,6 +149,7 @@ fn the_calibrated_settings_are_the_measured_ones() {
                     most: None,
                     part: None
                 },
+                root_sprint: milp_search::tree::propagate::Switch::On,
                 pump: milp_search::tree::pump::Settings {
                     seat: milp_search::tree::pump::Seat::RootLp,
                     work: 2,
@@ -160,6 +158,9 @@ fn the_calibrated_settings_are_the_measured_ones() {
                 submit_per_64: 64,
                 ..milp_search::tree::settings::Level::default()
             },
+            effort: milp_search::effort::EffortMode::Adaptive(
+                milp_search::effort::EffortSpec::default()
+            ),
         }
     );
     // The search's own defaults stay off, which is what a written form without the keys reads as.

@@ -986,8 +986,6 @@ pub(crate) mod lp_jump {
     use crate::node::bound;
     use crate::tree::{lowered, propagate};
 
-    const MAX_COLS: usize = 20_000;
-    const MAX_NONZEROS: u64 = 350_000;
     const JUMP_SAMPLE: u32 = 25;
     const WEIGHT_CAP: u64 = 1 << 20;
 
@@ -1034,28 +1032,45 @@ pub(crate) mod lp_jump {
             vertex: &vertex::Vertex,
             node_index: u64,
         ) -> work::Units {
+            self.run_lp_jump_feasible_capped(vertex, node_index, None)
+        }
+
+        pub(super) fn run_lp_jump_feasible_capped(
+            &mut self,
+            vertex: &vertex::Vertex,
+            node_index: u64,
+            budget_cap: Option<work::Units>,
+        ) -> work::Units {
             let problem = self.lp.formulation().problem();
             let ncols = problem.columns().len();
-            if ncols > MAX_COLS {
+            if ncols == 0 {
                 return work::Units::new(0);
             }
             let nonzeros = problem_nonzeros(problem);
-            if nonzeros == 0 || nonzeros > MAX_NONZEROS {
+            if nonzeros == 0 {
                 return work::Units::new(0);
             }
             let mix = VariableMix::of(problem);
             let costs = Arc::new(problem_costs(problem, self.shared.level().id()));
             let (bounds, lp_values) = self.read_rapid_state(vertex);
             let problem = self.lp.formulation().problem();
-            let pure_rows = (mix == VariableMix::Mixed && ncols <= MAX_COLS)
+            let pure_rows = (mix == VariableMix::Mixed)
                 .then(|| first::rows::Rows::with_bounds_pure_integer(problem, &bounds))
                 .flatten();
             let mut total_work = work::Units::new(0);
+            let max_entries = budget_cap.map(|cap| {
+                let per = self.context.weights().polish(1_000).get().max(1);
+                cap.get().saturating_mul(1_000) / per
+            });
             // On mixed-integer problems, first try jumping over pure-integer rows only so continuous
             // equalities cannot block integer feasibility, then submit for exact continuous completion.
             if let Some(pure_rows) = pure_rows {
                 let pure_nnz = pure_rows.nonzeros().max(1);
                 let pure_cap = pure_nnz.saturating_mul(24).clamp(128_000, 1_000_000);
+                let pure_cap = max_entries.map_or(pure_cap, |cap| pure_cap.min(cap));
+                if pure_cap == 0 {
+                    return total_work;
+                }
                 let initial = threshold_seed(&bounds, &lp_values, 0.5);
                 let limits = jump::Limits {
                     sample: JUMP_SAMPLE,
@@ -1104,6 +1119,16 @@ pub(crate) mod lp_jump {
                 0 => base_total,
                 _ => (base_total / 2).max(128_000),
             };
+            let total = max_entries.map_or(total, |cap| {
+                let spent_entries = max_entries.map_or(0, |_| {
+                    let per = self.context.weights().polish(1_000).get().max(1);
+                    total_work.get().saturating_mul(1_000) / per
+                });
+                total.min(cap.saturating_sub(spent_entries))
+            });
+            if total == 0 {
+                return total_work;
+            }
 
             let extended = self.context.settings().diving.extended_no_inc == propagate::Switch::On;
             let seed_limit = match extended {
@@ -1146,10 +1171,8 @@ pub(crate) mod lp_jump {
                     self.shared.count(tally::Tally::polished(read));
                 }
                 total_work = total_work.add(polish_work);
-                let mixed_cap = MAX_COLS;
                 let submit_ok = broken == 0
                     || (mix == VariableMix::Mixed
-                        && ncols <= mixed_cap
                         && attempt == 0
                         && broken <= (row_count / 2).max(4));
                 if let Some(found) = point
@@ -1177,11 +1200,11 @@ pub(crate) mod lp_jump {
         ) -> work::Units {
             let problem = self.lp.formulation().problem();
             let ncols = problem.columns().len();
-            if ncols == 0 || ncols > MAX_COLS {
+            if ncols == 0 {
                 return work::Units::new(0);
             }
             let nonzeros = problem_nonzeros(problem);
-            if nonzeros == 0 || nonzeros > MAX_NONZEROS {
+            if nonzeros == 0 {
                 return work::Units::new(0);
             }
             let mix = VariableMix::of(problem);
@@ -1190,17 +1213,7 @@ pub(crate) mod lp_jump {
             }
             let scaled_polish =
                 self.context.settings().diving.scaled_polish == propagate::Switch::On;
-            if mix == VariableMix::Mixed
-                && match scaled_polish {
-                    true => {
-                        !matches!(node_index, 0 | 48)
-                            || (node_index == 48 && (ncols > 5_000 || nonzeros > 100_000))
-                            || ncols > 10_000
-                            || nonzeros > 200_000
-                    }
-                    false => node_index > 0 || ncols > 10_000 || nonzeros > 200_000,
-                }
-            {
+            if mix == VariableMix::Mixed && !scaled_polish && node_index > 0 {
                 return work::Units::new(0);
             }
             let level_id = self.shared.level().id();
@@ -2034,19 +2047,8 @@ pub(crate) mod restore {
 
         pub(super) fn no_incumbent_boost(&self) -> bool {
             let settings = &self.context.settings().diving;
-            if self.shared.incumbent().is_some()
-                || settings.rapid != crate::tree::propagate::Switch::On
-            {
-                return false;
-            }
-            let problem = self.lp.formulation().problem();
-            let ncols = problem.columns().len();
-            let nonzeros: u64 = problem
-                .rows()
-                .iter()
-                .map(|(_, r)| r.terms().len() as u64)
-                .fold(0, u64::saturating_add);
-            ncols <= 20_000 && nonzeros <= 250_000
+            self.shared.incumbent().is_none()
+                && settings.rapid == crate::tree::propagate::Switch::On
         }
 
         // The pivots the next LP may take: the per-solve cap, within the work the dive has left at
@@ -2057,7 +2059,7 @@ pub(crate) mod restore {
             let (budget_mult, pivot_mult): (u64, u32) = match self.no_incumbent_boost() {
                 true => {
                     let problem = self.lp.formulation().problem();
-                    if problem.rows().len() >= 1_500 && problem.columns().len() <= 12_000 {
+                    if problem.rows().len() >= 1_500 {
                         (12, 8)
                     } else {
                         (6, 3)
@@ -2078,6 +2080,10 @@ pub(crate) mod restore {
                 (true, true) => budget.max(work::Units::new(65_536)),
                 _ => budget,
             };
+            let budget = self
+                .guidance
+                .budget_cap
+                .map_or(budget, |cap| budget.min(cap));
             let used = self
                 .lp
                 .spent(weights, before)
@@ -2237,7 +2243,6 @@ pub(crate) mod tail {
     use milp_core::space::point;
     use milp_simplex::row as engine_row;
 
-    const MAX_NNZ: u64 = 200_000;
     const ENTRY_CAP: u64 = 262_144;
     const MAX_FLIPS: u32 = 16;
 
@@ -2297,11 +2302,8 @@ pub(crate) mod tail {
     pub(crate) fn complete(
         lp: &lp::NodeLp,
         vertex: &vertex::Vertex,
-        nonzeros: u64,
+        _nonzeros: u64,
     ) -> (Option<point::Point>, u64) {
-        if nonzeros > MAX_NNZ {
-            return (None, 0);
-        }
         let Some(boxes) = boxes::Boxes::read(lp, &[]) else {
             return (None, 0);
         };
@@ -2537,6 +2539,7 @@ use milp_core::space::{self, lazy, point, record, shared};
 use milp_simplex::{basis, engine};
 
 use crate::branch::pseudocost;
+use crate::effort;
 use crate::heur::{candidate, evaluator, shift_propagate};
 use crate::node;
 use crate::tree::{self, context, lowered, propagate, root, settings, settle};
@@ -2567,6 +2570,7 @@ pub(crate) struct Guidance<'d> {
     pub(crate) strategy: Option<strategy::Strategy>,
     pub(crate) pseudocosts: Option<&'d pseudocost::Pseudocosts>,
     pub(crate) fixpoint: Option<root::Fixpoint>,
+    pub(crate) budget_cap: Option<work::Units>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2617,6 +2621,12 @@ where
         self
     }
 
+    /// Overrides the chunk sizer used inside [`Dive`] LP solves.
+    pub(crate) fn with_chunk(mut self, chunk: chunk::Chunk) -> Dive<'d, 'c, S, A> {
+        self.chunk = chunk;
+        self
+    }
+
     /// Overrides the automatic [`strategy::DiveLedger`] selection with an explicit `strategy`.
     pub fn with_strategy(mut self, strategy: strategy::Strategy) -> Dive<'d, 'c, S, A> {
         self.guidance.strategy = Some(strategy);
@@ -2661,13 +2671,33 @@ where
             return (rows, cert, work);
         }
         let is_root = node.place() == node::Place::Root;
+        let adaptive = matches!(tree.effort().mode(), effort::EffortMode::Adaptive(_));
         let mut rapid_work = work::Units::new(0);
+        let rapid_due = match adaptive {
+            true => {
+                is_root
+                    || tree
+                        .effort()
+                        .heuristic_due(effort::HeuristicKind::RapidDive)
+            }
+            false => matches!(tree.nodes_processed(), 0 | 4 | 16 | 48 | 128 | 320 | 768),
+        };
         if self.context.settings().diving.rapid == propagate::Switch::On
             && self.shared.incumbent().is_none()
             && pass == settle::Pass::First
-            && matches!(tree.nodes_processed(), 0 | 4 | 16 | 48 | 128 | 320 | 768)
+            && rapid_due
         {
-            rapid_work = self.run_rapid(vertex);
+            let this_work = self.run_rapid(vertex);
+            rapid_work = rapid_work.add(this_work);
+            let outcome = match self.shared.incumbent().is_some() {
+                true => effort::HeurOutcome::FoundIncumbent,
+                false => effort::HeurOutcome::NoProgress,
+            };
+            tree.effort_mut().record_heuristic_work(
+                effort::HeuristicKind::RapidDive,
+                outcome,
+                this_work,
+            );
             if self.shared.incumbent().is_some() {
                 return (Ok(Vec::new()), settle::Certification::Proved, rapid_work);
             }
@@ -2676,14 +2706,17 @@ where
             && pass == settle::Pass::First
         {
             let extended = self.context.settings().diving.extended_no_inc == propagate::Switch::On;
-            let lp_jump_due = match extended {
-                true => is_root || matches!(tree.nodes_processed(), 4 | 16 | 48 | 128 | 320),
-                false => {
-                    is_root
-                        || matches!(tree.nodes_processed(), 4 | 16 | 48 | 128 | 320 | 768)
-                        || (tree.nodes_processed() >= 1_024
-                            && tree.nodes_processed().is_multiple_of(512))
-                }
+            let lp_jump_due = match adaptive {
+                true => is_root || tree.effort().heuristic_due(effort::HeuristicKind::LpJump),
+                false => match extended {
+                    true => is_root || matches!(tree.nodes_processed(), 4 | 16 | 48 | 128 | 320),
+                    false => {
+                        is_root
+                            || matches!(tree.nodes_processed(), 4 | 16 | 48 | 128 | 320 | 768)
+                            || (tree.nodes_processed() >= 1_024
+                                && tree.nodes_processed().is_multiple_of(512))
+                    }
+                },
             };
             if self.shared.incumbent().is_none() && lp_jump_due {
                 let jump_idx = match is_root {
@@ -2692,19 +2725,41 @@ where
                 };
                 let jump_work = self.run_lp_jump_feasible(vertex, jump_idx);
                 rapid_work = rapid_work.add(jump_work);
+                let outcome = match self.shared.incumbent().is_some() {
+                    true => effort::HeurOutcome::FoundIncumbent,
+                    false => effort::HeurOutcome::NoProgress,
+                };
+                tree.effort_mut().record_heuristic_work(
+                    effort::HeuristicKind::LpJump,
+                    outcome,
+                    jump_work,
+                );
                 if self.shared.incumbent().is_some() {
                     return (Ok(Vec::new()), settle::Certification::Proved, rapid_work);
                 }
             } else if self.shared.incumbent().is_some()
-                && (is_root || tree.nodes_processed() == 48)
+                && match adaptive {
+                    true => lp_jump_due,
+                    false => is_root || tree.nodes_processed() == 48,
+                }
                 && tree.has_gap(node.bound(), self.shared.value())
             {
                 let jump_idx = match is_root {
                     true => 0,
                     false => tree.nodes_processed(),
                 };
+                let before_val = self.shared.value();
                 let jump_work = self.run_lp_jump_polish(vertex, node.bound(), jump_idx);
                 rapid_work = rapid_work.add(jump_work);
+                let outcome = match self.shared.value() != before_val {
+                    true => effort::HeurOutcome::FoundIncumbent,
+                    false => effort::HeurOutcome::NoProgress,
+                };
+                tree.effort_mut().record_heuristic_work(
+                    effort::HeuristicKind::LpJump,
+                    outcome,
+                    jump_work,
+                );
                 if !self.shared.open() {
                     return (Ok(Vec::new()), settle::Certification::Proved, rapid_work);
                 }
@@ -2712,13 +2767,17 @@ where
         }
         let nodes = self.shared.counters().nodes();
         let no_inc_boost = self.no_incumbent_boost();
-        let due = match no_inc_boost {
-            true => {
-                node.place() == node::Place::Root
-                    || (nodes > 0
-                        && (nodes.is_multiple_of(24) || (nodes < 64 && nodes.is_multiple_of(16))))
-            }
-            false => self.context.settings().dive_due(node.place(), nodes),
+        let due = match adaptive {
+            true => is_root || tree.effort().heuristic_due(effort::HeuristicKind::Dive),
+            false => match no_inc_boost {
+                true => {
+                    node.place() == node::Place::Root
+                        || (nodes > 0
+                            && (nodes.is_multiple_of(24)
+                                || (nodes < 64 && nodes.is_multiple_of(16))))
+                }
+                false => self.context.settings().dive_due(node.place(), nodes),
+            },
         };
         let wide = match self.context.settings().frontier.polish_gap {
             propagate::Switch::On => tree.has_gap(node.bound(), self.shared.value()),
@@ -2747,9 +2806,15 @@ where
             self.run(vertex, node.depth(), chosen, &summary, tree.root().point());
         match outcome {
             RunOutcome::Completed(offered) => {
-                tree.dive_ledger_mut().record(
-                    chosen,
-                    offered == Some(shared::Offered::Improved),
+                let improved = offered == Some(shared::Offered::Improved);
+                tree.dive_ledger_mut().record(chosen, improved, work);
+                let heur_outcome = match improved {
+                    true => effort::HeurOutcome::FoundIncumbent,
+                    false => effort::HeurOutcome::NoProgress,
+                };
+                tree.effort_mut().record_heuristic_work(
+                    effort::HeuristicKind::Dive,
+                    heur_outcome,
                     work,
                 );
             }
@@ -2809,37 +2874,107 @@ where
         (ran, work)
     }
 
+    pub(crate) fn run_sprint_first_point(
+        &mut self,
+        vertex: &vertex::Vertex,
+        cycle: u32,
+        budget_cap: work::Units,
+    ) -> work::Units {
+        let mut total = self.run_rapid_capped(vertex, Some(budget_cap));
+        if self.shared.incumbent().is_some() || total >= budget_cap {
+            return total;
+        }
+        let remaining = budget_cap.less(total);
+        let nonzeros: u64 = self
+            .lp
+            .formulation()
+            .problem()
+            .rows()
+            .iter()
+            .map(|(_, r)| u64::try_from(r.terms().len()).unwrap_or(u64::MAX))
+            .fold(0, u64::saturating_add);
+        if cycle == 0 && remaining.get() > 0 {
+            let (point, touched) = tail::complete(self.lp, vertex, nonzeros);
+            let tail_work = self.context.weights().polish(touched);
+            if touched > 0 {
+                self.shared.count(tally::Tally::polished(touched));
+            }
+            total = total.add(tail_work);
+            if let Some(found) = point {
+                let (_, _, sub_work) = self.submit(found, lazy::Source::Heuristic);
+                total = total.add(sub_work);
+            }
+        }
+
+        total
+    }
+
+    pub(crate) fn run_sprint_dive(
+        mut self,
+        vertex: &vertex::Vertex,
+        cycle: u32,
+        budget_cap: work::Units,
+    ) -> (Result<(), invariant::Error>, work::Units) {
+        if self.context.settings().diving.budget.get() == 0 {
+            return (Ok(()), work::Units::new(0));
+        }
+        self.guidance.budget_cap = Some(budget_cap);
+        let strategy = match cycle % 4 {
+            0 => strategy::Strategy::Coefficient,
+            1 => strategy::Strategy::Fractional,
+            2 => strategy::Strategy::VectorLength,
+            _ => strategy::Strategy::Guided,
+        };
+        let summary = strategy::ColumnSummary::from_problem(
+            self.lp.formulation().problem(),
+            self.shared.level().id(),
+        );
+        let (ran, _, work) = self.run(vertex, 0, strategy, &summary, None);
+
+        (ran, work)
+    }
+
+    pub(crate) fn run_sprint_jump(
+        mut self,
+        vertex: &vertex::Vertex,
+        cycle: u32,
+        budget_cap: work::Units,
+    ) -> work::Units {
+        self.run_lp_jump_feasible_capped(vertex, u64::from(cycle), Some(budget_cap))
+    }
+
     fn run_rapid(&mut self, vertex: &vertex::Vertex) -> work::Units {
+        self.run_rapid_capped(vertex, None)
+    }
+
+    fn run_rapid_capped(
+        &mut self,
+        vertex: &vertex::Vertex,
+        budget_cap: Option<work::Units>,
+    ) -> work::Units {
         let diving = &self.context.settings().diving;
         let extended = diving.rapid_starts == settings::RapidStarts::Extended
             || diving.extended_no_inc == propagate::Switch::On;
-        let (max_cols, max_nonzeros, starts) = match extended {
-            true => (
-                32_768_usize,
-                350_000_u64,
-                shift_propagate::StartSet::Extended,
-            ),
-            false => (
-                8_192_usize,
-                150_000_u64,
-                shift_propagate::StartSet::Standard,
-            ),
+        let starts = match extended {
+            true => shift_propagate::StartSet::Extended,
+            false => shift_propagate::StartSet::Standard,
         };
         let problem = self.lp.formulation().problem();
-        let ncols = problem.columns().len();
-        if ncols > max_cols {
-            return work::Units::new(0);
-        }
         let nonzeros: u64 = problem
             .rows()
             .iter()
             .map(|(_, r)| r.terms().len() as u64)
             .fold(0, u64::saturating_add);
-        if nonzeros > max_nonzeros {
-            return work::Units::new(0);
-        }
         let (bounds, lp_values) = self.read_rapid_state(vertex);
-        let limit = nonzeros.saturating_mul(8).clamp(128_000, 2_000_000);
+        let mut limit = nonzeros.saturating_mul(8).clamp(128_000, 2_000_000);
+        if let Some(cap) = budget_cap {
+            let per = self.context.weights().polish(1_000).get().max(1);
+            let max_entries = cap.get().saturating_mul(1_000) / per;
+            if max_entries == 0 {
+                return work::Units::new(0);
+            }
+            limit = limit.min(max_entries);
+        }
         let outcome = shift_propagate::ShiftPropagate::new(problem, self.shared.level().id())
             .run_with_set(&bounds, &lp_values, limit, starts);
         let polish_work = self.context.weights().polish(outcome.touched);

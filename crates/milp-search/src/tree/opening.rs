@@ -1207,6 +1207,51 @@ impl Opening {
         &mut self.state.phase
     }
 
+    pub(crate) fn root_cuts_settled(&self) -> bool {
+        match &self.state.phase {
+            Phase::Cutting(round) => round.rounds() >= 1 && !round.midway(),
+            Phase::Open(_) => true,
+            Phase::Solving { .. } | Phase::Reading(_) => false,
+        }
+    }
+
+    pub(crate) fn root_lp_ticks(&self) -> work::Units {
+        self.pump.solved
+    }
+
+    pub(crate) fn root_chunk(&self) -> chunk::Chunk {
+        self.state.chunk
+    }
+
+    pub(crate) fn sprint_seed(
+        &self,
+        lp: &lp::NodeLp,
+    ) -> Option<(lp::vertex::Vertex, point::Relaxed)> {
+        let map = lp.formulation().map();
+        let relaxed = match &self.state.phase {
+            Phase::Cutting(round) if round.rounds() >= 1 && !round.midway() => {
+                self.artifacts.lent.clone()?
+            }
+            Phase::Open(tree) => tree
+                .root()
+                .point()
+                .cloned()
+                .or_else(|| self.artifacts.lent.clone())?,
+            Phase::Solving { .. } | Phase::Reading(_) | Phase::Cutting(_) => return None,
+        };
+        let mut slots = vec![0.0_f64; map.count()];
+        for (column, _) in map.columns() {
+            if let (Some(slot), Some(val)) = (
+                slots.get_mut(column.slot()),
+                relaxed.value(column.problem()),
+            ) {
+                *slot = val;
+            }
+        }
+
+        Some((lp::vertex::Vertex::new(slots), relaxed))
+    }
+
     // Whether the root LP's last chunk left a bound to be asked.
     pub(crate) fn pending(&self) -> pending::Pending {
         match &self.state.phase {
@@ -1229,6 +1274,7 @@ impl Opening {
         S: shared::Shared<Witness = A::Witness>,
         A: lowered::Lowered,
     {
+        let was_open = matches!(self.state.phase, Phase::Open(_));
         // The pump takes an action of its own at its seat: once the root LP has finished under
         // the variant seat, at the end of each cut round from the first, the first time it is due.
         let seated = match &self.state.phase {
@@ -1419,6 +1465,10 @@ impl Opening {
         };
         // A tree opened with the turn still owed takes it to its root's first settle.
         let mut phase = phase;
+        if !was_open && let Phase::Open(ref mut tree) = phase {
+            tree.init_effort(context.settings().effort, solved);
+            tree.observe_progress(shared.value());
+        }
         let turn = match (&mut phase, pump.turn) {
             (Phase::Open(tree), pump::Turn::Owed) => {
                 tree.owe(solved);

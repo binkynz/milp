@@ -142,6 +142,9 @@ where
         // Only an action that reached the advance is tallied, with its visit's work; one whose node
         // settled at its visit returned above untallied.
         self.engine.tree.acted(ran.units());
+        self.engine
+            .tree
+            .observe_progress(self.driver.shared.value());
         Ok(Some(match advanced {
             Ok(process::Advanced::Continuing(process)) => {
                 self.engine.tree.hold_process(process.stretched(stretch));

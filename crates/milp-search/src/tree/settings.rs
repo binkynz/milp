@@ -418,6 +418,7 @@ mod defaults {
                 lend: super::Lend::Open,
                 first: super::First::Every,
                 run_on: super::RunOn::Off,
+                root_sprint: propagate::Switch::Off,
                 pump: pump::Settings::default(),
                 submit_per_64: 0,
             }
@@ -434,6 +435,7 @@ use milp_simplex::engine::settings;
 use milp_simplex::solve;
 
 use crate::conflict;
+use crate::effort;
 use crate::tree::{self as search_tree, holdout, propagate, pump};
 
 /// Tuning parameters controlling branch-and-bound search, grouped by subsystem.
@@ -453,6 +455,8 @@ pub struct Settings {
     pub propagation: Propagation,
     /// Level opening, root pump, root relaxation lending, first-level scoping, and run-on.
     pub level: Level,
+    /// Work-driven effort control policy governing branching adaptation and heuristic schedules.
+    pub effort: effort::EffortMode,
 }
 
 /// LP pivot caps, dual pricing/refactorisation rules, chunk proving, and root holdout settings.
@@ -548,6 +552,57 @@ impl Branching {
                 };
 
                 Some(work::Units::new(grain.get().saturating_mul(mult)))
+            }
+        }
+    }
+
+    /// Computes effective strong-branching controls at `depth` from `controller`.
+    ///
+    /// In adaptive mode, throttles `lookahead`, `max_probes`, and `node_probe_cap` smoothly while
+    /// preserving the simplex pivot floor [`effort::EffortSpec::min_probe_pivots`]. In legacy
+    /// mode, delegates to the legacy `effective_lookahead`, `node_probe_limit`, and `thrift` rules.
+    pub fn decision(
+        self,
+        controller: &effort::EffortController,
+        depth: u32,
+        reliable_fraction: ratio::Ratio,
+        grain: work::Units,
+        spent: search_tree::Spent,
+    ) -> effort::BranchDecision {
+        match controller.mode() {
+            effort::EffortMode::Adaptive(_) => {
+                let base_max_probes = self
+                    .lookahead
+                    .get()
+                    .saturating_mul(16)
+                    .max(self.lookahead.get());
+                controller.branch_decision(
+                    depth,
+                    reliable_fraction,
+                    self.lookahead.get(),
+                    base_max_probes,
+                    self.strong_pivots.get(),
+                )
+            }
+            effort::EffortMode::Legacy => {
+                let lookahead = self.effective_lookahead(depth, spent).get();
+                let pivots = self.thrift.pivots(self.strong_pivots, spent).get();
+                let node_probe_cap = self
+                    .node_probe_limit(depth, grain, spent)
+                    .unwrap_or(work::Units::new(u64::MAX));
+                let active = lookahead > 0 && pivots > 0;
+                // Legacy mode preserves exact legacy caps directly without adaptive pivot floors.
+                let mut legacy = effort::EffortController::from_mode(effort::EffortMode::Legacy)
+                    .branch_decision(0, ratio::Ratio::ZERO, lookahead, 0, pivots);
+                legacy.lookahead = lookahead;
+                legacy.max_probes = if active { u32::MAX } else { 0 };
+                legacy.probe_pivots = if active { pivots } else { 0 };
+                legacy.node_probe_cap = if active {
+                    node_probe_cap
+                } else {
+                    work::Units::new(0)
+                };
+                legacy
             }
         }
     }
@@ -669,6 +724,8 @@ pub struct Level {
     pub first: First,
     /// Whether near-proven levels request extra work beyond their share.
     pub run_on: RunOn,
+    /// Early root primal sprint enabled immediately after root LP and initial cuts when no incumbent is held.
+    pub root_sprint: propagate::Switch,
     /// Root feasibility pump settings.
     pub pump: pump::Settings,
     /// Sixty-fourths of a work unit charged to a lent job clock per unit of integral evaluation.

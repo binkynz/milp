@@ -41,6 +41,7 @@ use milp_simplex::row as engine_row;
 
 use crate::branch::pseudocost;
 use crate::conflict::clause;
+use crate::effort;
 use crate::node::{self, bound, path, pending, queue};
 use crate::tree::settings::tree as setting;
 use crate::tree::settings::tree_memory;
@@ -76,6 +77,14 @@ pub(crate) struct PendingStore {
     pub(crate) min_nodes: u64,
 }
 
+/// Action kind inside the post-(Root LP + Round-1 Cuts) early root primal sprint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SprintAction {
+    FirstPoint,
+    FastDive,
+    ShortJump,
+}
+
 // Whether a level has been begun on the search's engine.
 pub(crate) enum Begun {
     Idle,
@@ -107,6 +116,7 @@ where
                 vub_rows: holdout::Count::default(),
                 cuts: cut::PoolRef::new(0),
                 debt: tally::Debt::default(),
+                sprint: RootSprint::Pending { level: None },
             },
         }
     }
@@ -252,6 +262,93 @@ where
         Ok(asked.add(unpaid))
     }
 
+    /// Returns `(sprint_budget, vertex, relaxed)` when the level is ready for an early root
+    /// primal sprint (`root_sprint == On`, no incumbent held, not certified, and Root LP +
+    /// Round-1 Cuts finished).
+    pub(crate) fn sprint_seed(
+        &mut self,
+        shared: &mut impl shared::Shared,
+    ) -> Option<(work::Units, lp::vertex::Vertex, point::Relaxed)> {
+        if self.spec.constants.settings().level.root_sprint != crate::tree::propagate::Switch::On
+            || shared.incumbent().is_some()
+            || !shared.open()
+            || shared.record().sink().is_some()
+        {
+            return None;
+        }
+        let ready = self.stage.get()?;
+        let Begun::Level { opening, .. } = &self.begun else {
+            return None;
+        };
+        if opening.level() != shared.level().id() || !opening.root_cuts_settled() {
+            return None;
+        }
+        let (lp, _, _, _) = ready.parts();
+        let (vertex, relaxed) = opening.sprint_seed(lp)?;
+        let mut controller =
+            effort::EffortController::from_mode(self.spec.constants.settings().effort);
+        controller.record_root_lp(opening.root_lp_ticks());
+
+        Some((controller.root_sprint_budget(), vertex, relaxed))
+    }
+
+    /// Executes one primal-sprint step (`FirstPoint`, `FastDive`, or `ShortJump`) bounded by
+    /// `cap` and honoring the active job's work limit.
+    pub(crate) fn sprint_step(
+        &mut self,
+        shared: &mut impl shared::Shared<Witness = A::Witness>,
+        vertex: &lp::vertex::Vertex,
+        action: SprintAction,
+        cycle: u32,
+        cap: work::Units,
+    ) -> Result<work::Units, invariant::Error> {
+        if cap.get() == 0
+            || shared.incumbent().is_some()
+            || !shared.open()
+            || self.spec.constants.net().fired()
+        {
+            return Ok(work::Units::new(0));
+        }
+        let Some(ready) = self.stage.get() else {
+            return Ok(work::Units::new(0));
+        };
+        let Begun::Level { opening, .. } = &mut self.begun else {
+            return Ok(work::Units::new(0));
+        };
+        if opening.level() != shared.level().id() {
+            return Ok(work::Units::new(0));
+        }
+        let (lp, _, _, domain) = ready.parts();
+        let context = self.spec.constants.context(domain);
+        let objective = lp.formulation().objective(shared.level().id()).cloned();
+        let cutoff = objective.and_then(|obj| {
+            shared
+                .value()
+                .and_then(|val| obj.cutoff(val, shared.level().position()))
+        });
+        let chunk = opening.root_chunk();
+        let diver = diving::Dive::new(lp, shared, cutoff, context)
+            .with_pseudocosts(Some(&self.carry.pseudocosts))
+            .with_chunk(chunk);
+        let spent = match action {
+            SprintAction::FirstPoint => {
+                let mut diver = diver;
+                diver.run_sprint_first_point(vertex, cycle, cap)
+            }
+            SprintAction::FastDive => {
+                let (ran, work) = diver.run_sprint_dive(vertex, cycle, cap);
+                ran?;
+                work
+            }
+            SprintAction::ShortJump => diver.run_sprint_jump(vertex, cycle, cap),
+        };
+        if let opening::Phase::Open(tree) = opening.phase_mut() {
+            tree.observe_progress(shared.value());
+        }
+
+        Ok(spent)
+    }
+
     /// Runs a standalone feasibility-pump rescue pass on the active level's root LP up to `cap`
     /// work units, rewinding tree branch bounds so all global root cuts and fixings remain active.
     ///
@@ -280,9 +377,6 @@ where
             return Ok(work::Units::new(0));
         }
         let (lp, _, _, domain) = ready.parts();
-        if lp.formulation().nonzeros() > 400_000 {
-            return Ok(work::Units::new(0));
-        }
         let weights = self.spec.constants.weights();
         let before = lp.counters();
         let root_point = match opening.phase_mut() {
@@ -392,12 +486,193 @@ struct SearchSpec {
     constants: constants::Constants,
 }
 
+/// Stage cycling inside the post-(Root LP + Round-1 Cuts) early root primal sprint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SprintStage {
+    FirstPoint,
+    FastDive,
+    RootRens,
+    ShortJump,
+}
+
+impl SprintStage {
+    fn next(self) -> (SprintStage, bool) {
+        match self {
+            SprintStage::FirstPoint => (SprintStage::FastDive, false),
+            SprintStage::FastDive => (SprintStage::RootRens, false),
+            SprintStage::RootRens => (SprintStage::ShortJump, false),
+            SprintStage::ShortJump => (SprintStage::FirstPoint, true),
+        }
+    }
+}
+
+pub(crate) struct SprintCursor {
+    level: level::Id,
+    budget: work::Units,
+    spent: work::Units,
+    cycle: u32,
+    stage: SprintStage,
+    vertex: lp::vertex::Vertex,
+    relaxed: point::Relaxed,
+}
+
+pub(crate) enum RootSprint {
+    Pending { level: Option<level::Id> },
+    Active(Box<SprintCursor>),
+    Done { level: level::Id },
+}
+
+impl<F, A> Search<F, A>
+where
+    F: FnMut() -> Result<method::Formed<A>, invariant::Error>,
+    A: lowered::Lowered,
+{
+    pub(crate) fn try_sprint_act<'r, S>(
+        &mut self,
+        shared: &mut S,
+        mut rens: Option<
+            &mut (
+                     dyn FnMut(
+                &mut S,
+                level::Id,
+                &point::Relaxed,
+                work::Units,
+            ) -> Result<work::Units, invariant::Error>
+                         + 'r
+                 ),
+        >,
+    ) -> Result<Option<Acted>, invariant::Error>
+    where
+        S: shared::Shared<Witness = A::Witness>,
+    {
+        let level_id = shared.level().id();
+        match &self.carry.sprint {
+            RootSprint::Pending { level: Some(prev) } | RootSprint::Done { level: prev }
+                if *prev != level_id =>
+            {
+                self.carry.sprint = RootSprint::Pending {
+                    level: Some(level_id),
+                };
+            }
+            RootSprint::Active(cursor) if cursor.level != level_id => {
+                self.carry.sprint = RootSprint::Pending {
+                    level: Some(level_id),
+                };
+            }
+            _ => {}
+        }
+        if matches!(self.carry.sprint, RootSprint::Pending { .. })
+            && let Some((budget, vertex, relaxed)) = self.sprint_seed(shared)
+        {
+            if budget.get() > 0 {
+                self.carry.sprint = RootSprint::Active(Box::new(SprintCursor {
+                    level: level_id,
+                    budget,
+                    spent: work::Units::new(0),
+                    cycle: 0,
+                    stage: SprintStage::FirstPoint,
+                    vertex,
+                    relaxed,
+                }));
+            } else {
+                self.carry.sprint = RootSprint::Done { level: level_id };
+            }
+        }
+        if !matches!(self.carry.sprint, RootSprint::Active(_)) {
+            return Ok(None);
+        }
+        let RootSprint::Active(mut cursor) =
+            std::mem::replace(&mut self.carry.sprint, RootSprint::Pending { level: None })
+        else {
+            return Ok(None);
+        };
+        let halted = shared.job().is_some_and(|j| {
+            j.at(milp_core::control::Point::Heuristic) != milp_core::control::job::Verdict::Go
+        });
+        if shared.incumbent().is_some() || !shared.open() || cursor.spent >= cursor.budget || halted
+        {
+            self.carry.sprint = RootSprint::Done { level: level_id };
+            return Ok(None);
+        }
+
+        let mut stage_spent = work::Units::new(0);
+        for _ in 0..4 {
+            if shared.incumbent().is_some()
+                || !shared.open()
+                || cursor.spent >= cursor.budget
+                || cursor.cycle >= 4
+            {
+                self.carry.sprint = RootSprint::Done { level: level_id };
+                break;
+            }
+            let room = cursor.budget.less(cursor.spent);
+            let stage_cap = room.min(work::Units::new((cursor.budget.get() / 3).max(16_384)));
+            let step_spent = match (cursor.stage, cursor.cycle) {
+                (SprintStage::FirstPoint, 0) => self.sprint_step(
+                    shared,
+                    &cursor.vertex,
+                    SprintAction::FirstPoint,
+                    cursor.cycle,
+                    stage_cap,
+                )?,
+                (SprintStage::FastDive, _) => self.sprint_step(
+                    shared,
+                    &cursor.vertex,
+                    SprintAction::FastDive,
+                    cursor.cycle,
+                    stage_cap,
+                )?,
+                (SprintStage::RootRens, 0) => match rens.as_deref_mut() {
+                    Some(run_rens) => run_rens(shared, level_id, &cursor.relaxed, stage_cap)?,
+                    None => work::Units::new(0),
+                },
+                (SprintStage::ShortJump, _) => self.sprint_step(
+                    shared,
+                    &cursor.vertex,
+                    SprintAction::ShortJump,
+                    cursor.cycle,
+                    stage_cap,
+                )?,
+                _ => work::Units::new(0),
+            };
+            cursor.spent = cursor.spent.add(step_spent);
+            stage_spent = stage_spent.add(step_spent);
+            let (next_stage, wrapped) = cursor.stage.next();
+            cursor.stage = next_stage;
+            if wrapped {
+                cursor.cycle = cursor.cycle.saturating_add(1);
+            }
+            if stage_spent.get() > 0 || shared.incumbent().is_some() {
+                break;
+            }
+        }
+        if matches!(self.carry.sprint, RootSprint::Pending { .. }) {
+            if shared.incumbent().is_some()
+                || !shared.open()
+                || cursor.spent >= cursor.budget
+                || cursor.cycle >= 4
+                || stage_spent.get() == 0
+            {
+                self.carry.sprint = RootSprint::Done { level: level_id };
+            } else {
+                self.carry.sprint = RootSprint::Active(cursor);
+            }
+        }
+        if stage_spent.get() > 0 {
+            return Ok(Some(Acted::ran(stage_spent)));
+        }
+
+        Ok(None)
+    }
+}
+
 struct SearchCarry {
     applied: usize,
     pseudocosts: pseudocost::Pseudocosts,
     vub_rows: holdout::Count,
     cuts: cut::PoolRef,
     debt: tally::Debt,
+    sprint: RootSprint,
 }
 
 pub(crate) mod account {
@@ -812,6 +1087,19 @@ mod metrics {
         /// Takes the waiting lent optimum, leaving none behind.
         pub fn take(&mut self) -> Option<point::Relaxed> {
             self.lent.take()
+        }
+
+        pub(crate) fn lend_adaptive(&mut self, point: point::Relaxed) {
+            self.lent = Some(point);
+        }
+
+        pub(crate) fn rens_runs(&self) -> u32 {
+            self.rens_runs
+        }
+
+        pub(crate) fn lend_rens_adaptive(&mut self, point: point::Relaxed) {
+            self.lent = Some(point);
+            self.rens_runs = self.rens_runs.saturating_add(1);
         }
     }
 
@@ -1908,6 +2196,9 @@ struct TreeMetrics {
     account: account::Account,
     plunging: Plunging,
     diving: dive_cursor::DiveState,
+    effort: effort::EffortController,
+    last_incumbent: Option<value::Value>,
+    last_dual: Option<value::Value>,
 }
 
 impl Tree {
@@ -1958,6 +2249,9 @@ impl Tree {
                 account,
                 plunging: Plunging::default(),
                 diving: dive_cursor::DiveState::default(),
+                effort: effort::EffortController::default(),
+                last_incumbent: None,
+                last_dual: init.bound.known(),
             },
         }
     }
@@ -2175,11 +2469,19 @@ impl Tree {
         else {
             return Ok(false);
         };
+        let adaptive = matches!(self.metrics.effort.mode(), effort::EffortMode::Adaptive(_));
+        let cooldown_met = match adaptive {
+            true => self
+                .metrics
+                .effort
+                .heuristic_due(effort::HeuristicKind::Restart),
+            false => input.processed >= self.cuts.last_restart_node.saturating_add(cooldown_nodes),
+        };
         if !self.frontier.stuck.is_empty()
             || self.frontier.in_process.is_some()
             || (self.frontier.queue.len() == 0 && self.frontier.next.is_none())
             || self.cuts.restarts >= max_restarts
-            || input.processed < self.cuts.last_restart_node.saturating_add(cooldown_nodes)
+            || !cooldown_met
         {
             return Ok(false);
         }
@@ -2215,6 +2517,11 @@ impl Tree {
         self.frontier.queue.push(root_node);
         self.cuts.restarts = next_restarts;
         self.cuts.last_restart_node = input.processed;
+        self.metrics.effort.record_heuristic_work(
+            effort::HeuristicKind::Restart,
+            effort::HeurOutcome::GapImproved,
+            work::Units::new(0),
+        );
         pseudocosts.clear_restart_updates();
         tracing::debug!(
             restarts = self.cuts.restarts,
@@ -2235,16 +2542,73 @@ impl Tree {
         self.cuts.pump.take()
     }
 
+    pub(crate) fn init_effort(&mut self, mode: effort::EffortMode, root_lp: work::Units) {
+        let mut controller = effort::EffortController::from_mode(mode);
+        controller.record_root_lp(root_lp);
+        self.metrics.effort = controller;
+    }
+
+    pub(crate) fn effort(&self) -> &effort::EffortController {
+        &self.metrics.effort
+    }
+
+    pub(crate) fn effort_mut(&mut self) -> &mut effort::EffortController {
+        &mut self.metrics.effort
+    }
+
+    pub(crate) fn node_lp(&mut self, units: work::Units) {
+        self.metrics.effort.record_tree_lp(units);
+    }
+
+    pub(crate) fn observe_progress(&mut self, incumbent: Option<value::Value>) {
+        let incumbent_improved = match (self.metrics.last_incumbent, incumbent) {
+            (None, Some(_)) => true,
+            (Some(old), Some(new)) => new < old,
+            _ => false,
+        };
+        if incumbent_improved {
+            self.metrics.last_incumbent = incumbent;
+            self.metrics
+                .effort
+                .record_progress(effort::ProgressSignal::Incumbent);
+        }
+        if let Some(proof::Proven::Bound(dual)) = self.bound() {
+            let moved = match (self.metrics.last_dual, incumbent) {
+                (None, _) => true,
+                (Some(old), Some(inc)) => {
+                    let old_f = old.approximate();
+                    let new_f = dual.approximate();
+                    let inc_f = inc.approximate();
+                    let gap = (inc_f - old_f).max(0.0);
+                    gap > 0.0 && (new_f - old_f) >= gap / 4.0
+                }
+                (Some(old), None) => {
+                    let old_f = old.approximate();
+                    let new_f = dual.approximate();
+                    (new_f - old_f) >= old_f.abs().max(1.0) / 4.0
+                }
+            };
+            if moved {
+                self.metrics.last_dual = Some(dual);
+                self.metrics
+                    .effort
+                    .record_progress(effort::ProgressSignal::DualGap);
+            }
+        }
+    }
+
     pub(crate) fn acted(&mut self, units: work::Units) {
         self.metrics.spent = self.metrics.spent.acted(units);
     }
 
     pub(crate) fn probed(&mut self, units: work::Units) {
         self.metrics.spent = self.metrics.spent.probed(units);
+        self.metrics.effort.record_sb(units);
     }
 
     pub(crate) fn cut(&mut self, units: work::Units) {
         self.metrics.spent = self.metrics.spent.cut(units);
+        self.metrics.effort.record_cuts(units);
     }
 
     // Reads a node for the neighbourhood search beside the tree, lending its optimum where the
@@ -2258,6 +2622,24 @@ impl Tree {
         policy: DuePolicy,
         point: impl FnOnce() -> point::Relaxed,
     ) {
+        if matches!(self.metrics.effort.mode(), effort::EffortMode::Adaptive(_)) {
+            if let setting::Tree::Rins { allowance, .. } = settings
+                && value.is_some()
+                && lends == Lends::Yes
+                && self
+                    .metrics
+                    .effort
+                    .heuristic_due(effort::HeuristicKind::Rins)
+            {
+                self.metrics.due.lend_adaptive(point());
+                self.metrics.effort.record_heuristic_work(
+                    effort::HeuristicKind::Rins,
+                    effort::HeurOutcome::NoProgress,
+                    allowance.least.max(work::Units::new(131_072)),
+                );
+            }
+            return;
+        }
         self.metrics
             .due
             .read(settings, nodes, value, lends, policy, point);
@@ -2270,6 +2652,24 @@ impl Tree {
         lends: Lends,
         point: impl FnOnce() -> point::Relaxed,
     ) {
+        if matches!(self.metrics.effort.mode(), effort::EffortMode::Adaptive(_)) {
+            if let setting::TreeRens::Periodic { max_runs, .. } = settings
+                && lends == Lends::Yes
+                && self.metrics.due.rens_runs() < max_runs
+                && self
+                    .metrics
+                    .effort
+                    .heuristic_due(effort::HeuristicKind::TreeRens)
+            {
+                self.metrics.due.lend_rens_adaptive(point());
+                self.metrics.effort.record_heuristic_work(
+                    effort::HeuristicKind::TreeRens,
+                    effort::HeurOutcome::NoProgress,
+                    work::Units::new(0),
+                );
+            }
+            return;
+        }
         self.metrics.due.read_rens(settings, nodes, lends, point);
     }
 

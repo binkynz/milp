@@ -404,3 +404,15 @@ fn components_side_by_side_are_each_a_prefix_wherever_their_share_did_not_fall()
         "{lines}"
     );
 }
+
+#[test]
+fn adaptive_effort_first_level_is_a_strict_prefix_between_w_and_8w_budgets() {
+    for base in [1_u64 << 10, 1 << 12, 1 << 14] {
+        checked(
+            &small(),
+            &arms::calibrated(),
+            &[base, base.saturating_mul(8)],
+            &[],
+        );
+    }
+}

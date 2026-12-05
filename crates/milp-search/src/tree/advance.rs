@@ -24,10 +24,27 @@ where
 {
     // One action: the opening's next, or a node's once the tree is open; none before a level
     // begins or once no node is left to take.
-    fn act(
+    fn act<'r, S>(
         &mut self,
-        shared: &mut impl shared::Shared<Witness = A::Witness>,
-    ) -> Result<Option<super::Acted>, invariant::Error> {
+        shared: &mut S,
+        rens: Option<
+            &mut (
+                     dyn FnMut(
+                &mut S,
+                level::Id,
+                &milp_core::space::point::Relaxed,
+                work::Units,
+            ) -> Result<work::Units, invariant::Error>
+                         + 'r
+                 ),
+        >,
+    ) -> Result<Option<super::Acted>, invariant::Error>
+    where
+        S: shared::Shared<Witness = A::Witness>,
+    {
+        if let Some(sprinted) = self.try_sprint_act(shared, rens)? {
+            return Ok(Some(sprinted));
+        }
         let constants = self.spec.constants;
         let Some(ready) = self.stage.get() else {
             return Ok(None);
@@ -224,6 +241,34 @@ where
         shared: &mut impl shared::Shared<Witness = A::Witness>,
         slice: work::Units,
     ) -> Result<method::Progress, invariant::Error> {
+        self.advance_with(shared, slice, None)
+    }
+}
+
+impl<F, A> super::Search<F, A>
+where
+    F: FnMut() -> Result<method::Formed<A>, invariant::Error>,
+    A: lowered::Lowered,
+{
+    pub(crate) fn advance_with<'r, S>(
+        &mut self,
+        shared: &mut S,
+        slice: work::Units,
+        mut rens: Option<
+            &mut (
+                     dyn FnMut(
+                &mut S,
+                level::Id,
+                &milp_core::space::point::Relaxed,
+                work::Units,
+            ) -> Result<work::Units, invariant::Error>
+                         + 'r
+                 ),
+        >,
+    ) -> Result<method::Progress, invariant::Error>
+    where
+        S: shared::Shared<Witness = A::Witness>,
+    {
         let constants = self.spec.constants;
         let grained = constants.settings().level.opening == settings::Opening::Grained;
         if constants.net().fired() {
@@ -410,7 +455,10 @@ where
             let started = Instant::now();
             let since = shared.job().map(job::Job::mark);
             let span = tracing::trace_span!("action", work = tracing::field::Empty);
-            let Some(acted) = span.in_scope(|| self.act(shared))? else {
+            let Some(acted) = ({
+                let _entered = span.enter();
+                self.act(shared, rens.as_deref_mut())?
+            }) else {
                 break;
             };
             if let super::Acted::Stopped(cause) = acted {

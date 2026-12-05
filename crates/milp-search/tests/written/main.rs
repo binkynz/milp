@@ -404,6 +404,7 @@ fn a_form_written_before_a_key_existed_rebuilds_what_ran_then() {
                     run_on: calibrated.search.level.run_on,
                     ..early.search.level
                 },
+                effort: calibrated.search.effort,
             },
             ..early
         },

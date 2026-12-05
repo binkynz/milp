@@ -15,16 +15,19 @@ pub(crate) mod reliability {
     use milp_simplex::bound;
 
     use crate::branch::{self, pseudocost};
+    use crate::effort;
     use crate::tree::settings;
 
     // Reliability branching: candidates in descending pseudocost score, ties to the smaller column;
     // a candidate whose pseudocosts are not yet reliable is strong-branched instead, until so many
-    // in a row fail to improve the best score. A probe that finds a child with no better point fixes
-    // the column to the other side; two such children prune the node.
+    // in a row fail to improve the best score or `max_probes` candidates have been probed. A probe
+    // that finds a child with no better point fixes the column to the other side; two such
+    // children prune the node.
     pub struct Reliability<'r> {
         pseudocosts: &'r mut pseudocost::Pseudocosts,
         settings: settings::Settings,
         lookahead: settings::Candidates,
+        max_probes: u32,
     }
 
     impl<'r> Reliability<'r> {
@@ -36,19 +39,20 @@ pub(crate) mod reliability {
                 pseudocosts,
                 settings,
                 lookahead: settings.branching.lookahead,
+                max_probes: u32::MAX,
             }
         }
 
-        pub fn at(
+        pub fn from_decision(
             pseudocosts: &'r mut pseudocost::Pseudocosts,
             settings: settings::Settings,
-            depth: u32,
-            spent: crate::tree::Spent,
+            decision: effort::BranchDecision,
         ) -> Reliability<'r> {
             Reliability {
                 pseudocosts,
                 settings,
-                lookahead: settings.branching.effective_lookahead(depth, spent),
+                lookahead: settings::Candidates::new(decision.lookahead),
+                max_probes: decision.max_probes,
             }
         }
 
@@ -110,7 +114,13 @@ pub(crate) mod reliability {
                 .pseudocosts
                 .reliable(column, self.settings.branching.reliability);
             let probe = match strong.as_deref_mut() {
-                Some(strong) if scan.contested() && !reliable && scan.fails() < self.lookahead => {
+                Some(strong)
+                    if scan.contested()
+                        && !reliable
+                        && scan.fails() < self.lookahead
+                        && scan.probed_count() < self.max_probes =>
+                {
+                    scan.record_probe();
                     Some((
                         strong.probe(column, branch::Direction::Down, candidate.below())?,
                         strong.probe(column, branch::Direction::Up, candidate.below())?,
@@ -608,7 +618,7 @@ pub(crate) mod reliability {
 
 use milp_core::invariant;
 use milp_core::lp::{change, column, domain, formulation, vertex};
-use milp_core::model::{column as core_column, priority};
+use milp_core::model::{column as core_column, priority, ratio};
 
 use crate::node::bound;
 use crate::tree::settings;
@@ -846,6 +856,7 @@ pub struct Scan<K> {
     next: usize,
     best: Option<Scored<K>>,
     fails: settings::Candidates,
+    probes: u32,
     fixes: Vec<change::Change>,
 }
 
@@ -857,6 +868,7 @@ impl<K> Scan<K> {
             next: 0,
             best: None,
             fails: settings::Candidates::default(),
+            probes: 0,
             fixes: Vec::new(),
         }
     }
@@ -882,6 +894,39 @@ impl<K> Scan<K> {
     /// Consecutive probed candidates that failed to improve the current best score.
     pub fn fails(&self) -> settings::Candidates {
         self.fails
+    }
+
+    /// Number of candidates strong-branch probed so far in this node scan.
+    pub fn probed_count(&self) -> u32 {
+        self.probes
+    }
+
+    /// Records one candidate strong-branch evaluation in this node scan.
+    pub fn record_probe(&mut self) {
+        self.probes = self.probes.saturating_add(1);
+    }
+
+    /// Fraction of candidates in this scan whose pseudocosts are already reliable at `threshold`.
+    pub fn reliability_fraction(
+        &self,
+        pseudocosts: &pseudocost::Pseudocosts,
+        threshold: settings::Observations,
+    ) -> ratio::Ratio {
+        fraction_reliable(
+            self.ordered.iter().map(|(_, candidate)| candidate),
+            self.ordered.len(),
+            pseudocosts,
+            threshold,
+        )
+    }
+
+    /// Fraction of `candidates` whose pseudocosts already meet `threshold`.
+    pub(crate) fn candidates_reliability(
+        candidates: &[Candidate],
+        pseudocosts: &pseudocost::Pseudocosts,
+        threshold: settings::Observations,
+    ) -> ratio::Ratio {
+        fraction_reliable(candidates.iter(), candidates.len(), pseudocosts, threshold)
     }
 
     /// Records a bound fixing discovered when one side of a probed candidate closed.
@@ -931,6 +976,24 @@ impl<K> Scan<K> {
 
         better
     }
+}
+
+fn fraction_reliable<'a>(
+    candidates: impl Iterator<Item = &'a Candidate>,
+    len: usize,
+    pseudocosts: &pseudocost::Pseudocosts,
+    threshold: settings::Observations,
+) -> ratio::Ratio {
+    let total = u32::try_from(len).unwrap_or(u32::MAX).max(1);
+    let reliable = u32::try_from(
+        candidates
+            .filter(|candidate| pseudocosts.reliable(candidate.column(), threshold))
+            .count(),
+    )
+    .unwrap_or(u32::MAX)
+    .min(total);
+
+    ratio::Ratio::new(reliable, total).unwrap_or(ratio::Ratio::ZERO)
 }
 
 /// Progress outcome after advancing a [`Scan`] by one candidate.

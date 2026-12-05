@@ -116,6 +116,10 @@ where
                 settings.gomory,
                 settings.pool,
                 crate::tree::settings::Settings {
+                    level: crate::tree::settings::Level {
+                        root_sprint: crate::tree::propagate::Switch::Off,
+                        ..settings.search.level
+                    },
                     frontier: crate::tree::settings::Frontier {
                         rins: tree::Tree::Off,
                         ..settings.search.frontier
@@ -133,6 +137,10 @@ where
                 settings.gomory,
                 settings.pool,
                 crate::tree::settings::Settings {
+                    level: crate::tree::settings::Level {
+                        root_sprint: crate::tree::propagate::Switch::Off,
+                        ..settings.search.level
+                    },
                     frontier: crate::tree::settings::Frontier {
                         rins: tree::Tree::Off,
                         tree_rens: tree::TreeRens::Off,

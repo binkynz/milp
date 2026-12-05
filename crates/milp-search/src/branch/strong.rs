@@ -14,6 +14,7 @@ use milp_simplex::{bound as engine_bound, hot, outcome, solve};
 
 use crate::branch;
 use crate::branch::pseudocost;
+use crate::effort;
 use crate::node::bound;
 use crate::tree::closing;
 
@@ -55,8 +56,14 @@ impl<'s> Strong<'s> {
                 conflict_columns: Vec::new(),
                 work: work::Units::new(0),
                 analysed: 0,
+                stale: false,
             },
         }
+    }
+
+    // Whether a probe solved over a fallback slack basis invalidated the node's hot-start hold.
+    pub(crate) fn stale(&self) -> bool {
+        self.collector.stale
     }
 
     // The work the probes so far took.
@@ -72,6 +79,13 @@ impl<'s> Strong<'s> {
             for column in self.collector.conflict_columns.drain(..) {
                 pseudocosts.bump_conflict(column, 1.0);
             }
+        }
+    }
+
+    // Records each probe side's observation outcome into the deterministic effort controller.
+    pub(crate) fn record_effort(&self, controller: &mut effort::EffortController) {
+        for record in &self.collector.probes {
+            controller.record_probe_side(record.outcome);
         }
     }
 
@@ -212,15 +226,32 @@ impl branch::Prober for Strong<'_> {
             .lp
             .undo(self.spec.anchor.mark())
             .map_err(|error| invariant::Error::engine(at, &error))?;
-        self.hooks
-            .lp
-            .recover(self.spec.anchor.hold())
-            .map_err(|error| invariant::Error::engine(at, &error))?;
+        match self.hooks.lp.recover(self.spec.anchor.hold()) {
+            Ok(()) => {}
+            // If an engine fallback reset a crashed basis and cleared the hot-start slot, bounds at
+            // `anchor.mark()` are already restored by `undo`; mark stale so this node finishes its
+            // remaining scan by pseudocost estimates instead of abandoning the subtree.
+            Err(hot::Error::Stale) => {
+                self.collector.stale = true;
+            }
+            Err(error) => {
+                return Err(invariant::Error::engine(at, &error));
+            }
+        }
+
+        let outcome = match &probe {
+            branch::Probe::Solved { .. } => effort::ProbeOutcome::Observed,
+            branch::Probe::Unfinished { .. } => effort::ProbeOutcome::Unfinished,
+            branch::Probe::Empty | branch::Probe::Infeasible | branch::Probe::Cutoff => {
+                effort::ProbeOutcome::Closed
+            }
+        };
 
         self.collector.work = self.collector.work.add(spent.work());
         self.collector.probes.push(ProbeRecord {
             pivots: spent.pivots(),
             closed: closed.map(|(site, _)| site),
+            outcome,
         });
         Ok(probe)
     }
@@ -280,12 +311,14 @@ struct ProbeCollector {
     conflict_columns: Vec<column::Id>,
     work: work::Units,
     analysed: u64,
+    stale: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct ProbeRecord {
     pivots: u64,
     closed: Option<record::Site>,
+    outcome: effort::ProbeOutcome,
 }
 
 #[cfg(test)]

@@ -14,6 +14,8 @@
 //! - [`branch`]: reliability branching, pseudocost tables, and strong-branching probes.
 //! - [`conflict`]: exact conflict-clause learning, 1-UIP resolution, and watched-literal
 //!   propagation.
+//! - [`effort`]: prefix-deterministic adaptive strong branching and work-driven heuristic effort
+//!   control ([`effort::EffortController`]).
 //! - [`heur`]: deterministic primal heuristics ([`heur::Heuristic`]), feasibility jump,
 //!   shift-and-propagate, breakout repair, RENS/RINS neighbourhoods, exact completion, and
 //!   candidate evaluation.
@@ -51,6 +53,7 @@ pub mod branch;
 pub mod bundle;
 pub mod certificate;
 pub mod conflict;
+pub mod effort;
 pub mod formation;
 pub mod heur;
 pub mod ledger;

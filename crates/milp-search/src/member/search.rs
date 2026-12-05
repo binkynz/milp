@@ -113,7 +113,18 @@ where
                 setup: work::Units::new(0),
             });
         }
-        let progress = milp_core::space::method::Method::advance(&mut self.core, state, slice);
+        let progress = match self.tree.as_mut() {
+            Some(tree) => {
+                let mut run_rens = |state: &mut state::MipState<D>,
+                                    level: level::Id,
+                                    reference: &point::Relaxed,
+                                    cap: work::Units| {
+                    tree.advance_sprint_rens(state, level, reference, cap)
+                };
+                self.core.advance_with(state, slice, Some(&mut run_rens))
+            }
+            None => self.core.advance_with(state, slice, None),
+        };
         state.domain_mut().outstanding(self.core.outstanding());
         if let Ok(
             core_method::Progress::Working { spent, apart, .. }
@@ -264,6 +275,25 @@ impl<'p, A: lowered::Lowered> Tree<'p, A> {
         self.advance_rins(state, level)
     }
 
+    pub(crate) fn advance_sprint_rens<K>(
+        &mut self,
+        state: &mut state::MipState<K>,
+        level: level::Id,
+        reference: &point::Relaxed,
+        cap: work::Units,
+    ) -> Result<work::Units, invariant::Error>
+    where
+        K: state::Domain<Method = method::Kind, Witness = A::Witness>,
+    {
+        let max_rens =
+            work::Units::new(self.run.grain().get().saturating_mul(Self::RENS_MAX_GRAINS));
+        let capped = cap.min(max_rens);
+        self.cursor.rens = RensState::Done;
+        Ok(self
+            .advance_rens_within(state, level, reference, capped)?
+            .unwrap_or_else(|| work::Units::new(0)))
+    }
+
     fn advance_rens<K>(
         &mut self,
         state: &mut state::MipState<K>,
@@ -282,6 +312,20 @@ impl<'p, A: lowered::Lowered> Tree<'p, A> {
             .unwrap_or_else(|| self.run.settings().cap(self.cursor.core, self.run.grain()))
             .min(self.config.allowance.most)
             .min(max_rens);
+        self.advance_rens_within(state, level, &reference, cap)
+    }
+
+    fn advance_rens_within<K>(
+        &mut self,
+        state: &mut state::MipState<K>,
+        level: level::Id,
+        reference: &point::Relaxed,
+        cap: work::Units,
+    ) -> Result<Option<work::Units>, invariant::Error>
+    where
+        K: state::Domain<Method = method::Kind, Witness = A::Witness>,
+    {
+        self.at(level);
         if cap.get() == 0 {
             return Ok(None);
         }
@@ -298,7 +342,7 @@ impl<'p, A: lowered::Lowered> Tree<'p, A> {
             run::RensRequest {
                 mip: &formed_tree.mip,
                 acceptor: &formed_tree.acceptor,
-                reference: &reference,
+                reference,
                 cap,
                 mode: run::RunMode::Active,
             },

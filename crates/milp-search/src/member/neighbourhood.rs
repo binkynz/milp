@@ -1034,9 +1034,6 @@ pub mod run {
                 tally::Tally::read(read).add(tally::Tally::charged(formed)),
                 formed,
             );
-            if mip.columns().len() > 25_000 {
-                return Ok(polish::PassOutcome::Completed(spent));
-            }
             let remaining = beyond.less(spent);
             if remaining.get() == 0 {
                 return Ok(polish::PassOutcome::ExhaustedPast(spent));

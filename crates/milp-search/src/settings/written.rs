@@ -4651,6 +4651,18 @@ pub mod search {
             skip_serializing_if = "toggle::Toggle::is_off"
         )]
         pub extended_no_inc: toggle::Toggle,
+        /// Early root primal sprint enabled immediately after root LP and initial cuts.
+        #[serde(
+            default = "toggle::Toggle::off",
+            skip_serializing_if = "toggle::Toggle::is_off"
+        )]
+        pub root_sprint: toggle::Toggle,
+        /// Adaptive work-driven effort policy.
+        #[serde(
+            default = "search_modes::Effort::legacy",
+            skip_serializing_if = "search_modes::Effort::is_legacy"
+        )]
+        pub effort: search_modes::Effort,
         /// Root VUB holdout settings.
         #[serde(
             default = "link::Link::absent",
@@ -4883,9 +4895,11 @@ pub mod search {
                         lend,
                         first,
                         run_on,
+                        root_sprint,
                         pump,
                         submit_per_64,
                     },
+                effort,
             } = settings;
 
             Search {
@@ -4915,6 +4929,8 @@ pub mod search {
                 lp_jump: toggle::Toggle::of_propagate(lp_jump),
                 scaled_polish: toggle::Toggle::of_propagate(scaled_polish),
                 extended_no_inc: toggle::Toggle::of_propagate(extended_no_inc),
+                root_sprint: toggle::Toggle::of_propagate(root_sprint),
+                effort: search_modes::Effort::of(effort),
                 link: link::Link::of(holdout),
                 shadowing: toggle::Toggle::of_shadowing(shadowing),
                 plunging: plunging::Plunging::of(plunging),
@@ -5012,9 +5028,11 @@ pub mod search {
                     lend: self.lend.rebuild(),
                     first: self.first.rebuild(),
                     run_on: self.run_on.rebuild()?,
+                    root_sprint: self.root_sprint.propagate(),
                     pump: pump::Pump::rebuild(self.pump),
                     submit_per_64: self.submit_per_64,
                 },
+                effort: self.effort.rebuild()?,
             })
         }
 
@@ -5026,8 +5044,15 @@ pub mod search {
 pub mod search_modes {
     //! Written scalar threshold and scale wrappers (`DualRows`, `Scale`) for branch-and-bound search settings.
 
+    use std::num::NonZeroU32;
+
     use serde::{Deserialize, Serialize};
 
+    use milp_core::control::work;
+    use milp_core::model::ratio;
+
+    use crate::effort;
+    use crate::settings::written;
     use crate::tree::settings;
 
     /// Written minimum LP row count for Devex pricing and refactorization triggers.
@@ -5167,6 +5192,163 @@ pub mod search_modes {
             match self {
                 NodeProbeCap::Off => settings::NodeProbeCap::Off,
                 NodeProbeCap::DepthScaled => settings::NodeProbeCap::DepthScaled,
+            }
+        }
+    }
+
+    /// Serialized [`effort::EffortSpec`] configuration for adaptive work-driven effort control.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub struct EffortSpec {
+        /// Guaranteed minimum simplex pivots per strong-branching probe side.
+        pub min_probe_pivots: NonZeroU32,
+        /// Upper simplex pivot ceiling under observation-rate escalation.
+        pub max_probe_pivots: NonZeroU32,
+        /// Minimum unresolved probe sides before escalation triggers.
+        pub min_observation_samples: u64,
+        /// Target observed-to-unresolved ratio.
+        pub observation_target: written::Ratio,
+        /// Target strong-branching share of effective LP ticks.
+        pub sb_target_share: written::Ratio,
+        /// Minimum scale factor when depth, share, and reliability saturate.
+        pub min_sb_scale: written::Ratio,
+        /// Depth attenuation half-life.
+        pub depth_half_life: NonZeroU32,
+        /// LP tick floor in denominator.
+        pub lp_floor: u64,
+        /// Base two-sided probes targeted per node at full scale.
+        pub base_node_probes: NonZeroU32,
+        /// Base LP-tick cooldown for first-point heuristic.
+        pub first_point_cooldown: u64,
+        /// Base LP-tick cooldown for LP-guided dives.
+        pub dive_cooldown: u64,
+        /// Base LP-tick cooldown for rapid dives.
+        pub rapid_cooldown: u64,
+        /// Base LP-tick cooldown for LP jumps.
+        pub lp_jump_cooldown: u64,
+        /// Base LP-tick cooldown for RINS.
+        pub rins_cooldown: u64,
+        /// Base LP-tick cooldown for tree RENS.
+        pub tree_rens_cooldown: u64,
+        /// Base LP-tick cooldown for tail completion.
+        pub tail_cooldown: u64,
+        /// Base LP-tick cooldown for bounded restarts.
+        pub restart_cooldown: u64,
+        /// Exponential miss backoff cap shift.
+        pub backoff_cap_shift: u32,
+        /// Minimum root primal sprint budget.
+        pub base_root_sprint: u64,
+        /// Multiplier on `max(base_root_sprint, root_lp_ticks)`.
+        pub root_sprint_factor: NonZeroU32,
+    }
+
+    impl EffortSpec {
+        /// Converts runtime [`effort::EffortSpec`] to [`EffortSpec`].
+        pub fn of(spec: effort::EffortSpec) -> EffortSpec {
+            EffortSpec {
+                min_probe_pivots: spec.min_probe_pivots,
+                max_probe_pivots: spec.max_probe_pivots,
+                min_observation_samples: spec.min_observation_samples,
+                observation_target: ratio_of(spec.observation_target),
+                sb_target_share: ratio_of(spec.sb_target_share),
+                min_sb_scale: ratio_of(spec.min_sb_scale),
+                depth_half_life: spec.depth_half_life,
+                lp_floor: spec.lp_floor.get(),
+                base_node_probes: spec.base_node_probes,
+                first_point_cooldown: spec.first_point_cooldown.get(),
+                dive_cooldown: spec.dive_cooldown.get(),
+                rapid_cooldown: spec.rapid_cooldown.get(),
+                lp_jump_cooldown: spec.lp_jump_cooldown.get(),
+                rins_cooldown: spec.rins_cooldown.get(),
+                tree_rens_cooldown: spec.tree_rens_cooldown.get(),
+                tail_cooldown: spec.tail_cooldown.get(),
+                restart_cooldown: spec.restart_cooldown.get(),
+                backoff_cap_shift: spec.backoff_cap_shift,
+                base_root_sprint: spec.base_root_sprint.get(),
+                root_sprint_factor: spec.root_sprint_factor,
+            }
+        }
+
+        /// Rebuilds runtime [`effort::EffortSpec`] from [`EffortSpec`].
+        pub fn rebuild(self) -> Result<effort::EffortSpec, written::Error> {
+            Ok(effort::EffortSpec {
+                min_probe_pivots: self.min_probe_pivots,
+                max_probe_pivots: self.max_probe_pivots,
+                min_observation_samples: self.min_observation_samples,
+                observation_target: ratio::Ratio::new(
+                    self.observation_target.numerator,
+                    self.observation_target.denominator,
+                )?,
+                sb_target_share: ratio::Ratio::new(
+                    self.sb_target_share.numerator,
+                    self.sb_target_share.denominator,
+                )?,
+                min_sb_scale: ratio::Ratio::new(
+                    self.min_sb_scale.numerator,
+                    self.min_sb_scale.denominator,
+                )?,
+                depth_half_life: self.depth_half_life,
+                lp_floor: work::Units::new(self.lp_floor),
+                base_node_probes: self.base_node_probes,
+                first_point_cooldown: work::Units::new(self.first_point_cooldown),
+                dive_cooldown: work::Units::new(self.dive_cooldown),
+                rapid_cooldown: work::Units::new(self.rapid_cooldown),
+                lp_jump_cooldown: work::Units::new(self.lp_jump_cooldown),
+                rins_cooldown: work::Units::new(self.rins_cooldown),
+                tree_rens_cooldown: work::Units::new(self.tree_rens_cooldown),
+                tail_cooldown: work::Units::new(self.tail_cooldown),
+                restart_cooldown: work::Units::new(self.restart_cooldown),
+                backoff_cap_shift: self.backoff_cap_shift,
+                base_root_sprint: work::Units::new(self.base_root_sprint),
+                root_sprint_factor: self.root_sprint_factor,
+            })
+        }
+    }
+
+    fn ratio_of(r: ratio::Ratio) -> written::Ratio {
+        written::Ratio {
+            numerator: r.numerator(),
+            denominator: r.denominator().get(),
+        }
+    }
+
+    /// Written adaptive search effort policy.
+    ///
+    /// Omitted when equal to [`Effort::Legacy`] so older bundles replay unchanged.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Effort {
+        /// Legacy fixed thresholds.
+        #[default]
+        Legacy,
+        /// Adaptive work-driven effort control with serialized parameters.
+        Adaptive(EffortSpec),
+    }
+
+    impl Effort {
+        /// Returns the legacy baseline [`Effort`].
+        pub fn legacy() -> Effort {
+            Effort::Legacy
+        }
+
+        /// Returns `true` when `self` equals [`Effort::Legacy`].
+        pub fn is_legacy(&self) -> bool {
+            *self == Effort::Legacy
+        }
+
+        /// Converts runtime [`effort::EffortMode`] to [`Effort`].
+        pub fn of(mode: effort::EffortMode) -> Effort {
+            match mode {
+                effort::EffortMode::Legacy => Effort::Legacy,
+                effort::EffortMode::Adaptive(spec) => Effort::Adaptive(EffortSpec::of(spec)),
+            }
+        }
+
+        /// Rebuilds runtime [`effort::EffortMode`] from [`Effort`].
+        pub fn rebuild(self) -> Result<effort::EffortMode, written::Error> {
+            match self {
+                Effort::Legacy => Ok(effort::EffortMode::Legacy),
+                Effort::Adaptive(spec) => Ok(effort::EffortMode::Adaptive(spec.rebuild()?)),
             }
         }
     }

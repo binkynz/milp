@@ -9,7 +9,6 @@ pub mod written;
 use milp_core::control::{memory, schedule, work};
 use milp_core::cut::gomory::settings as gomory_settings;
 use milp_core::cut::settings as cut_settings;
-use milp_core::lp::pivots;
 use milp_core::model::ratio;
 
 use crate::member::{
@@ -130,6 +129,7 @@ impl Settings {
                     ..self.search.frontier
                 },
                 level: search_settings::Level {
+                    root_sprint: crate::tree::propagate::Switch::Off,
                     pump: crate::tree::pump::Settings::default(),
                     ..self.search.level
                 },
@@ -203,6 +203,10 @@ impl Settings {
                     },
                     ..self.search.propagation
                 },
+                level: search_settings::Level {
+                    root_sprint: crate::tree::propagate::Switch::Off,
+                    ..self.search.level
+                },
                 ..self.search
             },
             heuristics: Heuristics {
@@ -226,10 +230,6 @@ impl Settings {
 
     // A presolve kept only when it removes at least this many thousandths of the nonzeros.
     const PRESOLVE_LEAST: u32 = 100;
-    // The share of a level's node work its probes must have spent before each strong-branch child
-    // gets the thrift's pivots, and those pivots.
-    const THRIFT_SHARE: (u32, u32) = (7, 8);
-    const THRIFT_PIVOTS: u32 = 8;
     // The open-and-close move's reading limit, in readings of the problem's entries.
     const MOVE_READINGS: u64 = 32;
     // A level whose root LP finished and whose incumbent is within this many grid steps of its
@@ -291,15 +291,8 @@ impl Default for Settings {
                 },
                 branching: search_settings::Branching {
                     lookahead_schedule: search_settings::LookaheadSchedule::Fixed,
-                    thrift: search_settings::Thrift::Share {
-                        share: ratio::Ratio::new(
-                            Settings::THRIFT_SHARE.0,
-                            Settings::THRIFT_SHARE.1,
-                        )
-                        .unwrap_or(ratio::Ratio::ZERO),
-                        pivots: pivots::Pivots::new(Settings::THRIFT_PIVOTS),
-                    },
-                    node_probe_cap: search_settings::NodeProbeCap::DepthScaled,
+                    thrift: search_settings::Thrift::Off,
+                    node_probe_cap: search_settings::NodeProbeCap::Off,
                     hybrid: search_settings::HybridMode::UnobservedOnly,
                     ..search_settings::Branching::default()
                 },
@@ -364,6 +357,7 @@ impl Default for Settings {
                         most: None,
                         part: None,
                     },
+                    root_sprint: crate::tree::propagate::Switch::On,
                     pump: crate::tree::pump::Settings {
                         seat: crate::tree::pump::Seat::RootLp,
                         work: 2,
@@ -372,6 +366,7 @@ impl Default for Settings {
                     submit_per_64: 64,
                     ..search_settings::Level::default()
                 },
+                effort: crate::effort::EffortMode::Adaptive(crate::effort::EffortSpec::default()),
             },
             cuts: milp_core::cut::families::Families::of(milp_core::cut::families::Mode::On)
                 .with(milp_core::cut::Family::Gomory),

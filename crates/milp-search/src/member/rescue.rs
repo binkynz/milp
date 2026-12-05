@@ -30,10 +30,6 @@ pub(crate) mod cutoff {
     use crate::state;
     use crate::tree::lowered;
 
-    const CUTOFF_MAX_COLS: usize = 25_000;
-    const CUTOFF_MIXED_MAX_COLS: usize = 15_000;
-    const CUTOFF_MAX_NONZEROS: u64 = 400_000;
-    const CUTOFF_MIXED_MAX_NONZEROS: u64 = 250_000;
     const CUTOFF_MIN_ENTRIES: u64 = 2_000_000;
     const CUTOFF_MAX_ENTRIES: u64 = 48_000_000;
     const CUTOFF_READINGS: u64 = 2_048;
@@ -155,18 +151,12 @@ pub(crate) mod cutoff {
                 return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
             }
             let ncols = mip.columns().len();
-            if ncols == 0 || ncols > CUTOFF_MAX_COLS {
+            if ncols == 0 {
                 return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
             }
             let mix = VariableMix::of(mip);
-            if mix == VariableMix::Mixed && ncols > CUTOFF_MIXED_MAX_COLS {
-                return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
-            }
             let nonzeros = problem_nonzeros(mip);
-            if nonzeros == 0
-                || nonzeros > CUTOFF_MAX_NONZEROS
-                || (mix == VariableMix::Mixed && nonzeros > CUTOFF_MIXED_MAX_NONZEROS)
-            {
+            if nonzeros == 0 {
                 return Ok(polish::PassOutcome::Completed(work::Units::new(0)));
             }
 
@@ -855,11 +845,8 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
     const JUMP_READINGS: u64 = 4_096;
     const JUMP_IDLE_READINGS: u64 = 512;
     const JUMP_MAX_ENTRIES: u64 = 160_000_000;
-    const JUMP_MIXED_MAX_COLS: usize = 50_000;
     const JUMP_PURE_MAX_ENTRIES: u64 = 4_000_000;
     const JUMP_WEIGHT_CAP: u64 = 1 << 20;
-    const PURE_MAX_COLS: usize = 20_000;
-    const PURE_MAX_NONZEROS: u64 = 350_000;
 
     /// Creates a post-member rescue pass from its problem builder, pricing weights, grain, and
     /// safety net.
@@ -1003,11 +990,7 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
         let mix = cutoff::VariableMix::of(&problem);
         let rows = Arc::new(table::Rows::new(&problem, &caps, &[]));
         let nonzeros = rows.nonzeros().max(1);
-        // On huge mixed-integer models, continuous completion LP solves dominate wall time;
-        // restrict full-model rescue jump on mixed models to moderate column counts.
-        let allow_full_jump = mix == cutoff::VariableMix::PureInteger
-            || problem.columns().len() <= Rescue::<A>::JUMP_MIXED_MAX_COLS;
-        if allow_full_jump && !rows.emptied() {
+        if !rows.emptied() {
             let room_entries = cutoff::entries_for(room.less(spent), self.config.weights);
             let planned_cap = nonzeros
                 .saturating_mul(Rescue::<A>::JUMP_READINGS)
@@ -1106,8 +1089,6 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
         // On mixed-integer problems with an available LP steering point, try jumping over the
         // pure-integer rows from the LP rounding before submitting for exact continuous completion.
         if mix == cutoff::VariableMix::Mixed
-            && problem.columns().len() <= Rescue::<A>::PURE_MAX_COLS
-            && nonzeros <= Rescue::<A>::PURE_MAX_NONZEROS
             && let Some(steer) = steer
         {
             let pure_outcome = self.jump_pure_integer(
@@ -1123,8 +1104,6 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
             }
         } else if mix == cutoff::VariableMix::PureInteger
             && !rows.emptied()
-            && problem.columns().len() <= Rescue::<A>::PURE_MAX_COLS
-            && nonzeros <= Rescue::<A>::PURE_MAX_NONZEROS
             && let Some(steer) = steer
         {
             for (idx, &threshold) in [0.5_f64, 0.25_f64, 0.75_f64].iter().enumerate() {

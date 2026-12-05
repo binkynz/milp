@@ -9,7 +9,7 @@ pub(crate) mod choosing {
 
     use milp_core::control::{self, clock, job, work};
     use milp_core::invariant;
-    use milp_core::lp;
+    use milp_core::lp::{self, pivots};
     use milp_core::space::{record, shared};
 
     use crate::branch::reliability;
@@ -89,33 +89,42 @@ pub(crate) mod choosing {
                         none,
                     );
                 }
-                settle::Pending::Scan(candidates)
-                    if rounds.probes()
-                        && settings
-                            .branching
-                            .effective_lookahead(node.depth(), self.tree.spent())
-                            .get()
-                            > 0 =>
-                {
-                    let reliability = reliability::Reliability::at(
+                settle::Pending::Scan(candidates) => {
+                    let reliable = branch::Scan::<()>::candidates_reliability(
+                        &candidates,
                         self.pseudocosts,
-                        settings,
+                        settings.branching.reliability,
+                    );
+                    let decision = settings.branching.decision(
+                        self.tree.effort(),
                         node.depth(),
+                        reliable,
+                        self.context.grain().units(),
                         self.tree.spent(),
                     );
-                    let scan = reliability.scan(&candidates, optimum.vertex());
-                    let probing = process::Probing::new(optimum, scan, strong::Anchor::at(self.lp));
-                    let process = process::Process {
-                        node,
-                        domain,
-                        rounds,
-                        phase: process::Phase::Probing(Box::new(probing)),
-                        stretch,
-                        separating: process::Separating::Done,
-                    };
-                    return (Ok(process::Advanced::Continuing(process)), none);
-                }
-                settle::Pending::Scan(candidates) => {
+                    if rounds.probes()
+                        && decision.lookahead > 0
+                        && decision.max_probes > 0
+                        && decision.probe_pivots > 0
+                    {
+                        let reliability = reliability::Reliability::from_decision(
+                            self.pseudocosts,
+                            settings,
+                            decision,
+                        );
+                        let scan = reliability.scan(&candidates, optimum.vertex());
+                        let probing =
+                            process::Probing::new(optimum, scan, strong::Anchor::at(self.lp));
+                        let process = process::Process {
+                            node,
+                            domain,
+                            rounds,
+                            phase: process::Phase::Probing(Box::new(probing)),
+                            stretch,
+                            separating: process::Separating::Done,
+                        };
+                        return (Ok(process::Advanced::Continuing(process)), none);
+                    }
                     let chosen = reliability::Reliability::new(self.pseudocosts, settings)
                         .choose::<strong::Strong<'_>>(
                         &candidates,
@@ -169,34 +178,34 @@ pub(crate) mod choosing {
                 .min(self.context.grain().units());
 
             let depth = process.node.depth();
-            let node_cap = settings.branching.node_probe_limit(
-                depth,
-                self.context.grain().units(),
-                self.tree.spent(),
-            );
             let prior_spent = probing.spent();
             let anchor = probing.anchor();
             let (optimum, scan) = probing.parts();
-            // A probe's pivots are the thrift's under a limit too: they decide the branching, which a
-            // limit that never stops the job leaves as it is with no limit.
+            let reliable =
+                scan.reliability_fraction(self.pseudocosts, settings.branching.reliability);
+            let decision = settings.branching.decision(
+                self.tree.effort(),
+                depth,
+                reliable,
+                self.context.grain().units(),
+                self.tree.spent(),
+            );
+            let node_cap =
+                (decision.node_probe_cap.get() < u64::MAX).then_some(decision.node_probe_cap);
             let mut strong = strong::Strong::new(
                 self.lp,
                 self.closing,
                 strong::Spec {
                     objective: &objective,
                     cutoff,
-                    pivots: settings
-                        .branching
-                        .thrift
-                        .pivots(settings.branching.strong_pivots, self.tree.spent())
-                        .into(),
+                    pivots: pivots::Pivots::new(decision.probe_pivots).into(),
                     weights: self.context.weights(),
                     anchor,
                     depth,
                 },
             );
             let mut reliability =
-                reliability::Reliability::at(self.pseudocosts, settings, depth, self.tree.spent());
+                reliability::Reliability::from_decision(self.pseudocosts, settings, decision);
             // Under a limit, the main view checks after each step with the probes' engine counts so
             // far, which the slice meters and counts after the action, read beside the job's reading:
             // a stop yields the node as the probe budget does, and the slice's check finds it.
@@ -206,7 +215,9 @@ pub(crate) mod choosing {
                 .filter(|job| job.limit() != work::Limit::Off && job.scope() == job::Scope::Main);
             let mut stopped = false;
             let scanned = loop {
-                if node_cap.is_some_and(|cap| prior_spent.add(strong.work()) >= cap) {
+                if strong.stale()
+                    || node_cap.is_some_and(|cap| prior_spent.add(strong.work()) >= cap)
+                {
                     break reliability
                         .finish_estimated(scan, Some(&mut strong))
                         .map(branch::Scanned::Done);
@@ -218,7 +229,9 @@ pub(crate) mod choosing {
                     Some(&mut strong),
                 ) {
                     Ok(branch::Scanned::Continuing)
-                        if node_cap.is_some_and(|cap| prior_spent.add(strong.work()) >= cap) =>
+                        if strong.stale()
+                            || node_cap
+                                .is_some_and(|cap| prior_spent.add(strong.work()) >= cap) =>
                     {
                         break reliability
                             .finish_estimated(scan, Some(&mut strong))
@@ -250,6 +263,7 @@ pub(crate) mod choosing {
                 false => process::Pause::Clock,
             };
             strong.apply_feedback(self.pseudocosts);
+            strong.record_effort(self.tree.effort_mut());
             if let Ok(branch::Scanned::Done(Some(branch::Choice::Fix(ref changes)))) = scanned {
                 for change in changes {
                     self.pseudocosts.record_inference(change.column(), 1.0);
@@ -899,6 +913,7 @@ pub(crate) mod guarding {
                 chunk: step.tree.chunk_mut(),
                 grain: step.context.grain(),
             });
+            step.tree.node_lp(work);
             let settled = |visited| Ok(super::Advanced::Settled(visited));
             let advanced = match solved {
                 settle::Solved::Continuing => Ok(super::Advanced::Continuing(super::Process {
