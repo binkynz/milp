@@ -420,6 +420,12 @@ pub(crate) enum CglpGate {
     Once,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoundReadingPolicy {
+    Full,
+    ThrottledOnStall,
+}
+
 pub(crate) struct Run<'a> {
     pub(crate) families: families::Families,
     pub(crate) settings: gomory::settings::Settings,
@@ -432,6 +438,7 @@ pub(crate) struct Run<'a> {
     pub(crate) at: control::Point,
     pub(crate) weights: work::Weights,
     pub(crate) cglp: CglpGate,
+    pub(crate) reading_policy: RoundReadingPolicy,
 }
 
 #[derive(Clone, Debug)]
@@ -745,6 +752,13 @@ impl Separation {
         {
             if !run.families.runs(family) || self.violation(family) == Violation::Impossible {
                 continue;
+            }
+            if run.reading_policy == RoundReadingPolicy::ThrottledOnStall
+                && !found.is_empty()
+                && self.touched > 0
+                && touched >= self.touched / 2
+            {
+                break;
             }
             if !found.is_empty() && run.weights.separation(touched) >= grain {
                 return (found, Some(family));
@@ -1219,6 +1233,7 @@ mod tests {
                     at: control::Point::RootRound,
                     weights: work::Weights::default(),
                     cglp: separation::CglpGate::Off,
+                    reading_policy: separation::RoundReadingPolicy::Full,
                 },
                 &mut lp,
                 &mut None,
@@ -1461,6 +1476,7 @@ mod tests {
                     at: control::Point::RootRound,
                     weights: work::Weights::default(),
                     cglp: separation::CglpGate::Off,
+                    reading_policy: separation::RoundReadingPolicy::Full,
                 },
                 &mut lp,
                 &mut None,

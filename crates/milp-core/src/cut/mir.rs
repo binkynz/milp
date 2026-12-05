@@ -699,7 +699,7 @@ pub(crate) struct Cmir<'a> {
 }
 
 impl<'a> Cmir<'a> {
-    const DIVISORS: usize = 8;
+    const DIVISORS: usize = 12;
     const COMPLEMENTS: usize = 8;
 
     pub(crate) fn new(
@@ -742,19 +742,40 @@ impl<'a> Cmir<'a> {
     }
 
     fn best(&self, transformed: &transformed::Transformed) -> Option<cut::Cut> {
-        let mut divisors: Vec<i128> = transformed
+        let mut raw_divs: Vec<i128> = transformed
             .integers()
             .iter()
             .filter(|integer| integer.interior())
             .filter_map(Integer::magnitude)
             .collect();
+        raw_divs.sort_unstable_by(|left, right| right.cmp(left));
+        raw_divs.dedup();
+        raw_divs.truncate(Cmir::DIVISORS);
+
+        let mut divisors = raw_divs.clone();
+        for (i, &left) in raw_divs.iter().enumerate() {
+            for &right in raw_divs.iter().skip(i + 1) {
+                let Ok(g) = i128::try_from(milp_exact::integer::gcd_i128(left, right)) else {
+                    continue;
+                };
+                if g > 1 {
+                    divisors.push(g);
+                    if left / g > 1 {
+                        divisors.push(left / g);
+                    }
+                    if right / g > 1 {
+                        divisors.push(right / g);
+                    }
+                }
+            }
+        }
         divisors.sort_unstable_by(|left, right| right.cmp(left));
         divisors.dedup();
 
         let (divisor, scale, cut) = divisors
             .into_iter()
             .take(Cmir::DIVISORS)
-            .flat_map(|divisor| [1, 2, 4, 8].map(|scale| (divisor, scale)))
+            .flat_map(|divisor| [1, 2, 3, 4, 8].map(|scale| (divisor, scale)))
             .filter_map(|(divisor, scale)| {
                 Some((divisor, scale, self.cut(transformed, divisor, scale)?))
             })

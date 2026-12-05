@@ -2589,10 +2589,19 @@ mod stepping {
             let tableau = self.tableau.tableau.as_ref().unwrap_or(&self.tableau.boxes);
             let cglp = match self.spec.place == batch::Place::Root
                 && context.gomory().room == gomory_settings::Room::Stall
+                && families.runs(cut::Family::Gomory)
                 && self.tableau.gomory_passes == 1
+                && self.tableau.cglp_pass == round::CglpPass::Pending
             {
                 true => separation::CglpGate::Once,
                 false => separation::CglpGate::Off,
+            };
+            let reading_policy = if lp.formulation().rows().len() > round::Round::LARGE_LP_ROWS
+                && self.cursor.standing.stalls() > 0
+            {
+                separation::RoundReadingPolicy::ThrottledOnStall
+            } else {
+                separation::RoundReadingPolicy::Full
             };
             let (more, after) = self.spec.separation.run(
                 separation::Run {
@@ -2607,10 +2616,14 @@ mod stepping {
                     at: self.spec.place.point(),
                     weights: context.weights(),
                     cglp,
+                    reading_policy,
                 },
                 lp,
                 &mut self.tableau.pass,
             );
+            if cglp == separation::CglpGate::Once && self.tableau.pass.is_none() {
+                self.tableau.cglp_pass = round::CglpPass::Ran;
+            }
             let taken = self.cursor.reading.add(&more, context, shared);
             let taken = round::Taken::new(taken.work().add(promoted_work), taken.apart());
             let found: Vec<separation::Separated> = found.into_iter().chain(more).collect();
@@ -3526,6 +3539,8 @@ pub struct Round {
 impl Round {
     const SLACK: u64 = 5;
     const SEPARATION_PER_NONZERO: u64 = 256;
+    pub(crate) const LARGE_LP_ROWS: usize = 10_000;
+    const LARGE_LP_STALLS: u64 = 2;
     pub(crate) const GOMORY_WORK_FLOOR: u64 = 65_536;
 
     /// Opens a root cutting-plane loop by preparing separation immediately from `start`.
@@ -3622,6 +3637,12 @@ impl Round {
         let limit = counters::Limit::new(lp.formulation());
         let ledger = ledger::Ledger::new(lp);
 
+        let standing = if lp.formulation().rows().len() > Round::LARGE_LP_ROWS {
+            standing::Standing::new(point, bound).stalling(Round::LARGE_LP_STALLS)
+        } else {
+            standing::Standing::new(point, bound)
+        };
+
         Round {
             spec: RoundSpec {
                 separation,
@@ -3636,6 +3657,7 @@ impl Round {
                 tableau: None,
                 gate: gate::Gate::Waiting,
                 gomory_passes: 0,
+                cglp_pass: CglpPass::Pending,
                 gomory_work: work::Units::new(0),
                 gomory_grid: GridProgress::Unstepped,
                 resolve_source: ResolveSource::Standard,
@@ -3643,7 +3665,7 @@ impl Round {
                 check: trial::Check::default(),
             },
             cursor: RoundCursor {
-                standing: standing::Standing::new(point, bound),
+                standing,
                 stage: Stage::fresh(),
                 reading,
                 spent: work::Units::new(0),
@@ -3906,12 +3928,19 @@ enum ResolveSource {
     Gomory,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CglpPass {
+    Pending,
+    Ran,
+}
+
 #[derive(Debug)]
 struct TableauState {
     boxes: boxes::Boxes,
     tableau: Option<boxes::Boxes>,
     gate: gate::Gate,
     gomory_passes: u32,
+    cglp_pass: CglpPass,
     gomory_work: work::Units,
     gomory_grid: GridProgress,
     resolve_source: ResolveSource,

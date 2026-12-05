@@ -1,18 +1,21 @@
 //! Compact localized lift-and-project disjunctive cutting planes.
 //!
-//! Separates split cuts over single binary variable disjunctions `x_k <= 0 \/ x_k >= 1` on
-//! bounded local submatrices around each fractional binary variable, rationalizing the dual
+//! Separates split cuts over single integer variable disjunctions `x_k <= floor \/ x_k >= ceil`
+//! on bounded local submatrices around each fractional integer variable, rationalizing the dual
 //! multiplier solution into exact `i128` split certificates.
 //!
 //! # References
 //!
 //! - Egon Balas, Sebastián Ceria, Gérard Cornuéjols (1993). A lift-and-project cutting plane
 //!   algorithm for mixed 0-1 programs. Mathematical Programming 58(1-3):295-324.
+//! - Egon Balas, Michael Perregaard (2003). A precise correspondence between lift-and-project cuts,
+//!   simple disjunctive cuts, and mixed integer Gomory cuts for 0-1 MIPs. Mathematical Programming
+//!   94(2-3):221-245.
 //! - Michael Perregaard, Egon Balas (2001). Generating cuts from multiple-term disjunctions.
 //!   In IPCO 2001, Lecture Notes in Computer Science 2081, Springer, pp. 348-360.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use milp_simplex::engine::settings as engine_settings;
@@ -29,12 +32,13 @@ use crate::lp::{self, boxes, column, formulation, map, vertex};
 use crate::model::column as core_column;
 use crate::space::validity;
 
-const MAX_DISJUNCTIONS: usize = 8;
+const MAX_DISJUNCTIONS: usize = 12;
 const MAX_CGLP_ROWS: usize = 64;
 const MAX_CGLP_COLS: usize = 128;
-const MAX_ROW_LEN: usize = 64;
+const MAX_CAND_ROW_LEN: usize = 256;
 const MAX_PIVOTS: u32 = 256;
 const MAX_SLACK: f64 = 0.5;
+const TIGHT_SLACK: f64 = 1e-4;
 const MIN_FRAC: f64 = 0.05;
 const MIN_EFFICACY: f64 = 1e-3;
 const MAX_DYNAMISM: u64 = 1_000_000;
@@ -42,11 +46,55 @@ const MAX_SUPPORT: usize = 250;
 const MAX_ROW_COEFF: i64 = 1_i64 << 30;
 const RELAXED_TARGET: i128 = 1_i128 << 24;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitDomain {
+    BinaryZeroOne,
+    IntegerFloorCeil { floor: i64, ceil: i64 },
+}
+
+impl SplitDomain {
+    fn bounds(self) -> (i64, i64) {
+        match self {
+            SplitDomain::BinaryZeroOne => (0, 1),
+            SplitDomain::IntegerFloorCeil { floor, ceil } => (floor, ceil),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Disjunction {
+    column: column::Id,
+    domain: SplitDomain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NormKind {
+    Structural,
+    AllMultipliers,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum TightBucket {
+    Tight,
+    Slack,
+}
+
+impl TightBucket {
+    fn of(slack: f64) -> TightBucket {
+        if slack <= TIGHT_SLACK {
+            TightBucket::Tight
+        } else {
+            TightBucket::Slack
+        }
+    }
+}
+
 /// Exact replayable proof trace for a lift-and-project split cut.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitTrace {
     validity: validity::Validity,
     disjunction: Vec<(column::Id, i128)>,
+    disjunction_rhs: i128,
     arms: [ArmTrace; 2],
     alpha: Vec<(column::Id, i128)>,
     beta: i128,
@@ -180,7 +228,7 @@ impl SplitTrace {
                     .filter(|(_, coeff)| *coeff != 0)
                     .map(|&(id, coeff)| (id.problem(), coeff))
                     .collect(),
-                0,
+                self.disjunction_rhs,
             ),
             [
                 derivation::Arm::new(1, first),
@@ -314,7 +362,7 @@ struct ColBounds {
     upper: Option<i64>,
 }
 
-/// Compact localized lift-and-project separator over single binary disjunctions.
+/// Compact localized lift-and-project separator over single integer disjunctions.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cglp<'a> {
     boxes: &'a boxes::Boxes,
@@ -353,15 +401,20 @@ impl<'a> Cglp<'a> {
         let mut touched = touched_prep;
         let mut engine_work = work::Units::new(0);
 
-        for binary in disjunctions {
+        for disjunction in disjunctions {
             let (local_rows, local_cols, local_touched) =
-                self.extract_submatrix(binary, &rows, &col_to_rows);
+                self.extract_submatrix(disjunction.column, &rows, &col_to_rows);
             touched = touched.saturating_add(local_touched);
             if local_rows.len() < 2 || local_cols.len() < 2 {
                 continue;
             }
-            let (cut_opt, sub_work, sub_touched) =
-                self.solve_disjunction(binary, &local_rows, &local_cols, formulation);
+            let (cut_opt, sub_work, sub_touched) = self.solve_disjunction(
+                disjunction,
+                &local_rows,
+                &local_cols,
+                formulation,
+                NormKind::Structural,
+            );
             touched = touched.saturating_add(sub_touched);
             engine_work = engine_work.add(sub_work);
             if let Some(cut) = cut_opt
@@ -385,7 +438,7 @@ impl<'a> Cglp<'a> {
 
         for row in formulation.rows() {
             let len = row.terms().len();
-            if len == 0 || len > MAX_ROW_LEN {
+            if len == 0 || len > MAX_CAND_ROW_LEN {
                 continue;
             }
             touched = touched.saturating_add(len as u64);
@@ -488,9 +541,9 @@ impl<'a> Cglp<'a> {
                 let l = rows.get(left);
                 let r = rows.get(right);
                 match (l, r) {
-                    (Some(l), Some(r)) => l
-                        .slack
-                        .total_cmp(&r.slack)
+                    (Some(l), Some(r)) => TightBucket::of(l.slack)
+                        .cmp(&TightBucket::of(r.slack))
+                        .then_with(|| l.slack.total_cmp(&r.slack))
                         .then_with(|| l.terms.len().cmp(&r.terms.len()))
                         .then_with(|| l.id.cmp(&r.id))
                         .then_with(|| left.cmp(&right)),
@@ -506,33 +559,66 @@ impl<'a> Cglp<'a> {
         &self,
         map: &map::Map,
         col_to_rows: &BTreeMap<column::Id, Vec<usize>>,
-    ) -> Vec<column::Id> {
-        let mut candidates: Vec<(column::Id, f64)> = map
+    ) -> Vec<Disjunction> {
+        let mut candidates: Vec<(Disjunction, f64)> = map
             .columns()
             .filter_map(|(col, integrality)| {
                 if integrality != core_column::Integrality::Integer {
                     return None;
                 }
-                let (lo, hi) = self.boxes.column_sides(col)?;
-                let steering = self.boxes.column_steering(col);
-                if steering.lower
-                    || steering.upper
-                    || lo != core_column::Side::Finite(0)
-                    || hi != core_column::Side::Finite(1)
+                let val = self.point.value(col);
+                if !val.is_finite() {
+                    return None;
+                }
+                let floor_f = val.floor();
+                let frac = val - floor_f;
+                if !(MIN_FRAC..=1.0 - MIN_FRAC).contains(&frac)
+                    || floor_f.abs() > MAX_ROW_COEFF as f64
                 {
                     return None;
                 }
-                let val = self.point.value(col);
-                let frac = val - val.floor();
-                if !(MIN_FRAC..=1.0 - MIN_FRAC).contains(&frac) {
+                let floor = floor_f as i64;
+                let ceil = floor.checked_add(1)?;
+                if ceil.saturating_abs() > MAX_ROW_COEFF {
                     return None;
                 }
+                let (lo, hi) = self.boxes.column_sides(col)?;
+                let steering = self.boxes.column_steering(col);
+                if !steering.lower
+                    && let core_column::Side::Finite(l) = lo
+                    && floor < l
+                {
+                    return None;
+                }
+                if !steering.upper
+                    && let core_column::Side::Finite(h) = hi
+                    && ceil > h
+                {
+                    return None;
+                }
+                let domain = if !steering.lower
+                    && !steering.upper
+                    && lo == core_column::Side::Finite(0)
+                    && hi == core_column::Side::Finite(1)
+                    && floor == 0
+                    && ceil == 1
+                {
+                    SplitDomain::BinaryZeroOne
+                } else {
+                    SplitDomain::IntegerFloorCeil { floor, ceil }
+                };
                 let deg = col_to_rows.get(&col).map_or(0, Vec::len);
                 if deg == 0 {
                     return None;
                 }
                 let score = frac * (1.0 - frac) * (1.0 + deg as f64);
-                Some((col, score))
+                Some((
+                    Disjunction {
+                        column: col,
+                        domain,
+                    },
+                    score,
+                ))
             })
             .collect();
 
@@ -540,97 +626,78 @@ impl<'a> Cglp<'a> {
             right
                 .1
                 .total_cmp(&left.1)
-                .then_with(|| left.0.cmp(&right.0))
+                .then_with(|| left.0.column.cmp(&right.0.column))
         });
         candidates
             .into_iter()
             .take(MAX_DISJUNCTIONS)
-            .map(|(col, _)| col)
+            .map(|(disjunction, _)| disjunction)
             .collect()
     }
 
     fn extract_submatrix(
         &self,
-        binary: column::Id,
+        disjunction_col: column::Id,
         rows: &[LocalRow],
         col_to_rows: &BTreeMap<column::Id, Vec<usize>>,
     ) -> (Vec<LocalRow>, Vec<column::Id>, u64) {
         let mut selected_rows: Vec<usize> = Vec::new();
         let mut seen_rows: BTreeSet<usize> = BTreeSet::new();
-        let mut local_cols: BTreeSet<column::Id> = BTreeSet::from([binary]);
+        let mut local_cols: BTreeSet<column::Id> = BTreeSet::from([disjunction_col]);
+        let mut visited_cols: BTreeSet<column::Id> = BTreeSet::from([disjunction_col]);
+        let mut queue: VecDeque<column::Id> = VecDeque::from([disjunction_col]);
         let mut touched = 0_u64;
 
-        let try_add_row = |row_idx: usize,
-                           selected_rows: &mut Vec<usize>,
-                           seen_rows: &mut BTreeSet<usize>,
-                           local_cols: &mut BTreeSet<column::Id>,
-                           touched: &mut u64| {
-            if selected_rows.len() >= MAX_CGLP_ROWS || seen_rows.contains(&row_idx) {
-                return;
-            }
-            let Some(row) = rows.get(row_idx) else {
-                return;
-            };
-            *touched = touched.saturating_add(row.terms.len() as u64);
-            let added = row
-                .terms
-                .iter()
-                .filter(|&&(col, _)| !local_cols.contains(&col))
-                .count();
-            if local_cols.len().saturating_add(added) > MAX_CGLP_COLS {
-                return;
-            }
-            for &(col, _) in &row.terms {
-                local_cols.insert(col);
-            }
-            seen_rows.insert(row_idx);
-            selected_rows.push(row_idx);
-        };
-
-        if let Some(seed_rows) = col_to_rows.get(&binary) {
-            for &row_idx in seed_rows {
-                try_add_row(
-                    row_idx,
-                    &mut selected_rows,
-                    &mut seen_rows,
-                    &mut local_cols,
-                    &mut touched,
-                );
-            }
-        }
-
-        let mut hop_cols: Vec<(column::Id, f64)> = local_cols
-            .iter()
-            .copied()
-            .filter(|&col| col != binary)
-            .map(|col| {
-                let val = self.point.value(col);
-                let frac = val - val.floor();
-                let score = frac * (1.0 - frac);
-                (col, score)
-            })
-            .collect();
-        hop_cols.sort_by(|left, right| {
-            right
-                .1
-                .total_cmp(&left.1)
-                .then_with(|| left.0.cmp(&right.0))
-        });
-
-        for (col, _) in hop_cols {
+        while let Some(col) = queue.pop_front() {
             if selected_rows.len() >= MAX_CGLP_ROWS {
                 break;
             }
-            if let Some(adj) = col_to_rows.get(&col) {
-                for &row_idx in adj {
-                    try_add_row(
-                        row_idx,
-                        &mut selected_rows,
-                        &mut seen_rows,
-                        &mut local_cols,
-                        &mut touched,
-                    );
+            let Some(adj) = col_to_rows.get(&col) else {
+                continue;
+            };
+            let mut newly_added: Vec<(column::Id, f64)> = Vec::new();
+            for &row_idx in adj {
+                if selected_rows.len() >= MAX_CGLP_ROWS {
+                    break;
                 }
+                if seen_rows.contains(&row_idx) {
+                    continue;
+                }
+                let Some(row) = rows.get(row_idx) else {
+                    continue;
+                };
+                touched = touched.saturating_add(row.terms.len() as u64);
+                let added = row
+                    .terms
+                    .iter()
+                    .filter(|&&(c, _)| !local_cols.contains(&c))
+                    .count();
+                if local_cols.len().saturating_add(added) > MAX_CGLP_COLS {
+                    continue;
+                }
+                for &(c, _) in &row.terms {
+                    if local_cols.insert(c) && visited_cols.insert(c) {
+                        let val = self.point.value(c);
+                        let frac = val - val.floor();
+                        let score = if frac.is_finite() {
+                            frac * (1.0 - frac)
+                        } else {
+                            0.0
+                        };
+                        newly_added.push((c, score));
+                    }
+                }
+                seen_rows.insert(row_idx);
+                selected_rows.push(row_idx);
+            }
+            newly_added.sort_by(|left, right| {
+                right
+                    .1
+                    .total_cmp(&left.1)
+                    .then_with(|| left.0.cmp(&right.0))
+            });
+            for (c, _) in newly_added {
+                queue.push_back(c);
             }
         }
 
@@ -665,10 +732,11 @@ impl<'a> Cglp<'a> {
 
     fn solve_disjunction(
         &self,
-        binary: column::Id,
+        disjunction: Disjunction,
         local_rows: &[LocalRow],
         local_cols: &[column::Id],
         formulation: &formulation::Formulation,
+        norm_kind: NormKind,
     ) -> (Option<cut::Cut>, work::Units, u64) {
         let Some(col_bounds) = local_cols
             .iter()
@@ -682,11 +750,12 @@ impl<'a> Cglp<'a> {
             .enumerate()
             .map(|(idx, &col)| (col, idx))
             .collect();
-        let Some(&k_idx) = col_index.get(&binary) else {
+        let Some(&k_idx) = col_index.get(&disjunction.column) else {
             return (None, work::Units::new(0), 0);
         };
 
-        let mut max_abs = 1_i64;
+        let (floor, ceil) = disjunction.domain.bounds();
+        let mut max_abs = 1_i64.max(floor.saturating_abs()).max(ceil.saturating_abs());
         for row in local_rows {
             max_abs = max_abs.max(row.max_abs);
         }
@@ -707,7 +776,7 @@ impl<'a> Cglp<'a> {
             .saturating_mul(
                 i64::try_from(local_rows.len())
                     .unwrap_or(64)
-                    .saturating_add(2),
+                    .saturating_add(3),
             )
             .min(engine_column::Bounds::LIMIT / 4);
         let Ok(beta_bounds) = engine_column::Bounds::new(-beta_lim, beta_lim) else {
@@ -859,7 +928,13 @@ impl<'a> Cglp<'a> {
                 }
             }
         }
-        arm1_terms.push((v0, -1));
+        let Some(neg_ceil) = ceil.checked_neg() else {
+            return (None, work::Units::new(0), 0);
+        };
+        if floor != 0 {
+            arm0_terms.push((u0, floor));
+        }
+        arm1_terms.push((v0, neg_ceil));
         arm0_terms.push((beta_var, -1));
         arm1_terms.push((beta_var, -1));
         let (Ok(t0), Ok(t1)) = (
@@ -874,7 +949,6 @@ impl<'a> Cglp<'a> {
             return (None, work::Units::new(0), 0);
         }
 
-        // L1 normalization: sum (u + v + u0 + v0 + s0 + s1) <= norm
         let mut norm_terms = Vec::new();
         for (&u_var, &v_var) in u_vars.iter().zip(&v_vars) {
             norm_terms.push((u_var, 1));
@@ -882,14 +956,16 @@ impl<'a> Cglp<'a> {
         }
         norm_terms.push((u0, 1));
         norm_terms.push((v0, 1));
-        for var in s0_lo
-            .iter()
-            .chain(&s0_hi)
-            .chain(&s1_lo)
-            .chain(&s1_hi)
-            .flatten()
-        {
-            norm_terms.push((*var, 1));
+        if norm_kind == NormKind::AllMultipliers {
+            for var in s0_lo
+                .iter()
+                .chain(&s0_hi)
+                .chain(&s1_lo)
+                .chain(&s1_hi)
+                .flatten()
+            {
+                norm_terms.push((*var, 1));
+            }
         }
         let Ok(norm_row) = term::Terms::from_values(norm_terms) else {
             return (None, work::Units::new(0), 0);
@@ -932,7 +1008,7 @@ impl<'a> Cglp<'a> {
                 }
             }
         }
-        let xk_cost = (-self.point.value(binary) * obj_scale).round();
+        let xk_cost = (-self.point.value(disjunction.column) * obj_scale).round();
         if xk_cost.is_finite()
             && let Some(c) = i64_within_limit(xk_cost)
             && c != 0
@@ -1026,7 +1102,7 @@ impl<'a> Cglp<'a> {
             scale: mult_scale,
         };
         let cut = self.rationalize_and_strengthen(
-            binary,
+            disjunction,
             local_rows,
             local_cols,
             &col_bounds,
@@ -1039,13 +1115,15 @@ impl<'a> Cglp<'a> {
 
     fn rationalize_and_strengthen(
         &self,
-        binary: column::Id,
+        disjunction: Disjunction,
         local_rows: &[LocalRow],
         local_cols: &[column::Id],
         col_bounds: &[ColBounds],
         mults: RawMultipliers<'_>,
         formulation: &formulation::Formulation,
     ) -> Option<cut::Cut> {
+        let binary = disjunction.column;
+        let (floor, ceil) = disjunction.domain.bounds();
         let RawMultipliers {
             u: u_f,
             v: v_f,
@@ -1069,8 +1147,8 @@ impl<'a> Cglp<'a> {
 
         let mut raw0: BTreeMap<column::Id, i128> = BTreeMap::new();
         let mut raw1: BTreeMap<column::Id, i128> = BTreeMap::new();
-        let mut beta_0 = 0_i128;
-        let mut beta_1 = v0_int.checked_neg()?;
+        let mut beta_0 = u0_int.checked_mul(i128::from(floor))?;
+        let mut beta_1 = v0_int.checked_mul(i128::from(ceil))?.checked_neg()?;
         let mut arm0_rows = Vec::new();
         let mut arm1_rows = Vec::new();
         let mut arm0_row_bounds = Vec::new();
@@ -1437,6 +1515,7 @@ impl<'a> Cglp<'a> {
         let trace = Arc::new(SplitTrace {
             validity: self.boxes.validity(),
             disjunction,
+            disjunction_rhs: i128::from(floor),
             arms: [
                 ArmTrace {
                     assumed: u0_int,
@@ -1703,8 +1782,146 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cglp_separates_general_integer_split_with_verified_arms() {
+        let simple = fixture::Mixed::new(
+            vec![
+                (0, 4, column::Integrality::Integer),
+                (0, 4, column::Integrality::Integer),
+            ],
+            vec![
+                (vec![2, 1], row::Range::AtMost(5)),
+                (vec![1, 2], row::Range::AtMost(5)),
+                (vec![1, 1], row::Range::AtLeast(3)),
+            ],
+        );
+        let simple_enum = fixture::Enumeration::new(&simple);
+        assert!(simple_enum.feasible());
+        let simple_lp = simple.lp();
+        let simple_boxes = fixture::Mixed::boxes(&simple_lp);
+        let point = vertex::Vertex::new(vec![5.0 / 3.0, 5.0 / 3.0]);
+        let cuts = cglp::Cglp::new(&simple_boxes, &point, work::Weights::default())
+            .separate(&simple_lp)
+            .into_cuts();
+        assert!(
+            !cuts.is_empty(),
+            "expected general-integer CGLP cut at (5/3, 5/3)"
+        );
+        for cut in &cuts {
+            simple_enum.cut(cut).unwrap();
+            let pool::Proof::Split(trace) = cut.proof() else {
+                panic!("expected Proof::Split, got {:?}", cut.proof());
+            };
+            let split = trace.stated(simple_lp.formulation()).unwrap();
+            assert_eq!(
+                arm_holds_split(&split, 0, simple_lp.formulation(), &simple_boxes),
+                Some(true)
+            );
+            assert_eq!(
+                arm_holds_split(&split, 1, simple_lp.formulation(), &simple_boxes),
+                Some(true)
+            );
+            assert!(trace.replay_matches(simple_lp.formulation(), &simple_boxes, cut));
+        }
+    }
+
+    #[test]
+    fn cglp_all_multipliers_norm_matches_split_replay() {
+        let simple = fixture::Mixed::new(
+            vec![
+                (0, 1, column::Integrality::Integer),
+                (0, 1, column::Integrality::Integer),
+            ],
+            vec![
+                (vec![2, 1], row::Range::AtLeast(2)),
+                (vec![1, 2], row::Range::AtLeast(2)),
+                (vec![1, 1], row::Range::AtMost(2)),
+            ],
+        );
+        let simple_enum = fixture::Enumeration::new(&simple);
+        let simple_lp = simple.lp();
+        let simple_boxes = fixture::Mixed::boxes(&simple_lp);
+        let point = vertex::Vertex::new(vec![2.0 / 3.0, 2.0 / 3.0]);
+        let sep = cglp::Cglp::new(&simple_boxes, &point, work::Weights::default());
+        let (rows, col_to_rows, _) = sep.collect_active_rows(&simple_lp);
+        let disjunctions = sep.select_disjunctions(simple_lp.formulation().map(), &col_to_rows);
+        for disjunction in disjunctions {
+            let (local_rows, local_cols, _) =
+                sep.extract_submatrix(disjunction.column, &rows, &col_to_rows);
+            let (cut_opt, _, _) = sep.solve_disjunction(
+                disjunction,
+                &local_rows,
+                &local_cols,
+                simple_lp.formulation(),
+                super::NormKind::AllMultipliers,
+            );
+            if let Some(cut) = cut_opt {
+                simple_enum.cut(&cut).unwrap();
+                let pool::Proof::Split(trace) = cut.proof() else {
+                    panic!("expected Proof::Split");
+                };
+                assert!(trace.replay_matches(simple_lp.formulation(), &simple_boxes, &cut));
+            }
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn every_general_integer_cglp_cut_replays_and_holds(
+            seed in 0_u64..5_000,
+            upper_scale in 2_i64..6,
+            frac_choice in 0_u8..4,
+        ) {
+            let drawn = drawn::Mixed::draw(seed);
+            if drawn.rows.is_empty() || drawn.integers.is_empty() {
+                return Ok(());
+            }
+            let columns: Vec<(i64, i64, column::Integrality)> = drawn
+                .integers
+                .iter()
+                .map(|(lo, hi)| (*lo, (*hi).max(*lo + upper_scale), column::Integrality::Integer))
+                .chain(
+                    drawn
+                        .continuous
+                        .iter()
+                        .map(|(lo, hi)| (*lo, *hi, column::Integrality::Continuous)),
+                )
+                .collect();
+            let mixed = fixture::Mixed::new(columns, drawn.rows.clone());
+            let enumeration = fixture::Enumeration::new(&mixed);
+            if !enumeration.feasible() {
+                return Ok(());
+            }
+            let lp = mixed.lp();
+            let boxes = fixture::Mixed::boxes(&lp);
+            let point_vals: Vec<f64> = mixed
+                .columns()
+                .iter()
+                .map(|(lo, hi, _)| {
+                    (*lo as f64) + ((hi - lo) as f64) * (f64::from(frac_choice) + 0.5) / 4.5
+                })
+                .collect();
+            let point = vertex::Vertex::new(point_vals);
+            let cuts = cglp::Cglp::new(&boxes, &point, work::Weights::default())
+                .separate(&lp)
+                .into_cuts();
+            for cut in &cuts {
+                prop_assert!(enumeration.cut(cut).is_ok());
+                let pool::Proof::Split(trace) = cut.proof() else {
+                    prop_assert!(false, "expected Proof::Split");
+                    return Ok(());
+                };
+                let Some(split) = trace.stated(lp.formulation()) else {
+                    prop_assert!(false, "CGLP trace must state a split");
+                    return Ok(());
+                };
+                prop_assert_eq!(arm_holds_split(&split, 0, lp.formulation(), &boxes), Some(true));
+                prop_assert_eq!(arm_holds_split(&split, 1, lp.formulation(), &boxes), Some(true));
+                prop_assert!(trace.replay_matches(lp.formulation(), &boxes, cut));
+            }
+        }
 
         #[test]
         fn every_cglp_cut_states_a_valid_split(seed in 0_u64..10_000, frac_choice in 0_u8..4) {

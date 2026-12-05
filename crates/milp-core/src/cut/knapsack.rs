@@ -17,6 +17,12 @@ enum CoverOrder {
     Value,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FixOrder {
+    AscendingWeight,
+    DescendingRatio,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cover<'a> {
     map: &'a map::Map,
@@ -57,15 +63,26 @@ impl<'a> Cover<'a> {
     }
 
     pub(crate) fn cover(&self, knapsack: &binary::Binary) -> Option<cut::Cut> {
-        let capacity = knapsack.capacity();
+        let mut capacity = knapsack.capacity();
         if capacity < 0 || knapsack.weights().len() < 2 {
             return None;
         }
+        let mut gcd = 0_i128;
+        for &(_, w) in knapsack.weights() {
+            gcd = i128::try_from(milp_exact::integer::gcd_i128(gcd, w)).ok()?;
+        }
+        let scale = if gcd > 1 {
+            capacity = capacity.div_euclid(gcd);
+            gcd
+        } else {
+            1
+        };
 
         let mut f0: Vec<(literal::Literal, i128)> = Vec::new();
         let mut f1_cand: Vec<(literal::Literal, i128)> = Vec::new();
         let mut frac: Vec<(literal::Literal, i128)> = Vec::new();
-        for &(lit, weight) in knapsack.weights() {
+        for &(lit, raw_weight) in knapsack.weights() {
+            let weight = raw_weight / scale;
             let val = lit.value(self.point);
             if val < Cover::FIX_TOL {
                 f0.push((lit, weight));
@@ -115,32 +132,46 @@ impl<'a> Cover<'a> {
         // Attempt 1: fix variables near 1 (`F_1`) when residual weights still exceed residual
         // capacity, find a cover over the residual variables, then up-lift and down-lift.
         if !f1_cand.is_empty() && !frac.is_empty() {
-            let mut f1_sorted = f1_cand.clone();
-            f1_sorted
-                .sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
-            let mut rem_sum: i128 = frac
-                .iter()
-                .chain(f1_sorted.iter())
-                .fold(0_i128, |acc, &(_, w)| acc.saturating_add(w));
-            let mut res_cap = capacity;
-            let mut f1: Vec<(literal::Literal, i128)> = Vec::new();
-            let mut cand = frac.clone();
-            for (lit, w) in f1_sorted {
-                if f1.len() < Cover::MAX_F1
-                    && w < res_cap
-                    && let Some(next_cap) = res_cap.checked_sub(w)
-                    && rem_sum.saturating_sub(w) > next_cap
-                {
-                    f1.push((lit, w));
-                    res_cap = next_cap;
-                    rem_sum = rem_sum.saturating_sub(w);
-                } else {
-                    cand.push((lit, w));
+            for fix_order in [FixOrder::AscendingWeight, FixOrder::DescendingRatio] {
+                let mut f1_sorted = f1_cand.clone();
+                match fix_order {
+                    FixOrder::AscendingWeight => f1_sorted.sort_by(|left, right| {
+                        left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0))
+                    }),
+                    FixOrder::DescendingRatio => f1_sorted.sort_by(|left, right| {
+                        let left_ratio = (1.0 - left.0.value(self.point)).max(0.0) / left.1 as f64;
+                        let right_ratio =
+                            (1.0 - right.0.value(self.point)).max(0.0) / right.1 as f64;
+                        right_ratio
+                            .total_cmp(&left_ratio)
+                            .then_with(|| left.1.cmp(&right.1))
+                            .then_with(|| left.0.cmp(&right.0))
+                    }),
                 }
-            }
-            if !f1.is_empty() {
-                for order in [CoverOrder::Density, CoverOrder::Value] {
-                    consider(self.lift_cover(&cand, &f0, &f1, res_cap, order));
+                let mut rem_sum: i128 = frac
+                    .iter()
+                    .chain(f1_sorted.iter())
+                    .fold(0_i128, |acc, &(_, w)| acc.saturating_add(w));
+                let mut res_cap = capacity;
+                let mut f1: Vec<(literal::Literal, i128)> = Vec::new();
+                let mut cand = frac.clone();
+                for (lit, w) in f1_sorted {
+                    if f1.len() < Cover::MAX_F1
+                        && w < res_cap
+                        && let Some(next_cap) = res_cap.checked_sub(w)
+                        && rem_sum.saturating_sub(w) > next_cap
+                    {
+                        f1.push((lit, w));
+                        res_cap = next_cap;
+                        rem_sum = rem_sum.saturating_sub(w);
+                    } else {
+                        cand.push((lit, w));
+                    }
+                }
+                if !f1.is_empty() {
+                    for order in [CoverOrder::Density, CoverOrder::Value] {
+                        consider(self.lift_cover(&cand, &f0, &f1, res_cap, order));
+                    }
                 }
             }
         }
@@ -526,6 +557,33 @@ mod tests {
                 fixture::Enumeration::new(&mixed).cut(&cut).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn gcd_prescaling_tightens_capacity_and_separates_valid_cover() {
+        let weights = [6_i64, 6, 6];
+        let capacity = 15_i64;
+        let mixed = fixture::Mixed::new(
+            vec![(0, 1, core_column::Integrality::Integer); 3],
+            vec![(weights.to_vec(), row::Range::AtMost(capacity))],
+        );
+        let lp = mixed.lp();
+        let boxes = fixture::Mixed::boxes(&lp);
+        let map = lp.formulation().map().clone();
+        let ids: Vec<column::Id> = map.columns().map(|(id, _)| id).collect();
+        let knapsack = binary::Binary::new(
+            ids.iter().copied().zip(weights.map(i128::from)),
+            i128::from(capacity),
+            &map,
+            &boxes,
+        )
+        .unwrap();
+        let point = vertex::Vertex::new(vec![0.8, 0.8, 0.8]);
+        let cut = knapsack::Cover::new(&map, &boxes, &point)
+            .cover(&knapsack)
+            .unwrap();
+        assert_eq!(cut.upper(), 2);
+        fixture::Enumeration::new(&mixed).cut(&cut).unwrap();
     }
 
     #[test]

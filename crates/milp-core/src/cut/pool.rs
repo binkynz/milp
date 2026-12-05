@@ -1603,7 +1603,7 @@ pub(crate) mod selection {
                     row.life() == row::Life::InLp
                         && row.validity().reach().holds_at(self.stamp.level())
                 })
-                .take(64)
+                .take(128)
                 .map(|row| (row.row(), row.row().efficacy(point)))
                 .collect();
             let kept = ranking.kept(
