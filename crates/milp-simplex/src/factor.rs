@@ -419,9 +419,17 @@ impl Factor {
                 .saturating_add(self.factors.lower.nonzeros()),
         )
         .unwrap_or(u64::MAX);
+        let rebuild_cost = if rows > 10_000 {
+            built
+                .saturating_add(scanned)
+                .saturating_add(rows as u64)
+                .saturating_add(matrix.nonzeros() as u64)
+        } else {
+            built.saturating_add(scanned)
+        };
         self.schedule.policy.restart(
             self.factors.upper.nonzeros().saturating_add(rows),
-            built.saturating_add(scanned),
+            rebuild_cost,
         );
         self.stats.tally.factorised(built, eliminated);
         Ok(completion)

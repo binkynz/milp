@@ -530,6 +530,7 @@ impl Working {
             }
             self.eliminate_free_col_singletons();
             self.eliminate_empty_cols();
+            self.dual_fix_cols();
             self.reduce_parallel_cols();
             if self.stats == before {
                 break;
@@ -975,7 +976,7 @@ impl Working {
             let Some(col) = self.cols.get(c_idx).copied() else {
                 continue;
             };
-            if !col.alive || !col.steering.lower || !col.steering.upper {
+            if !col.alive {
                 continue;
             }
             let Some(row_list) = self.col_rows.get(c_idx) else {
@@ -1015,6 +1016,92 @@ impl Working {
                 -1 => UnitSign::Minus,
                 _ => continue,
             };
+
+            if !col.steering.lower || !col.steering.upper {
+                let mut rest_min = 0_i128;
+                let mut rest_max = 0_i128;
+                let mut rest_free_lo = false;
+                let mut rest_free_hi = false;
+                let mut rest_ok = true;
+                for &(k, a_k) in &row.entries {
+                    if k == c_u32 {
+                        continue;
+                    }
+                    let Some(k_col) = self.cols.get(k as usize) else {
+                        rest_ok = false;
+                        break;
+                    };
+                    if !k_col.alive {
+                        continue;
+                    }
+                    if a_k > 0 {
+                        rest_free_lo |= k_col.steering.lower;
+                        rest_free_hi |= k_col.steering.upper;
+                        let (Some(lo_t), Some(hi_t)) = (
+                            i128::from(a_k).checked_mul(i128::from(k_col.lower)),
+                            i128::from(a_k).checked_mul(i128::from(k_col.upper)),
+                        ) else {
+                            rest_ok = false;
+                            break;
+                        };
+                        let (Some(n_min), Some(n_max)) =
+                            (rest_min.checked_add(lo_t), rest_max.checked_add(hi_t))
+                        else {
+                            rest_ok = false;
+                            break;
+                        };
+                        rest_min = n_min;
+                        rest_max = n_max;
+                    } else if a_k < 0 {
+                        rest_free_lo |= k_col.steering.upper;
+                        rest_free_hi |= k_col.steering.lower;
+                        let (Some(lo_t), Some(hi_t)) = (
+                            i128::from(a_k).checked_mul(i128::from(k_col.upper)),
+                            i128::from(a_k).checked_mul(i128::from(k_col.lower)),
+                        ) else {
+                            rest_ok = false;
+                            break;
+                        };
+                        let (Some(n_min), Some(n_max)) =
+                            (rest_min.checked_add(lo_t), rest_max.checked_add(hi_t))
+                        else {
+                            rest_ok = false;
+                            break;
+                        };
+                        rest_min = n_min;
+                        rest_max = n_max;
+                    }
+                }
+                if !rest_ok {
+                    continue;
+                }
+                let rhs_i128 = i128::from(row.lower);
+                let (implied_lo, implied_hi) = match a_col {
+                    1 => (
+                        !rest_free_hi
+                            && rhs_i128
+                                .checked_sub(rest_max)
+                                .is_some_and(|lb| lb >= i128::from(col.lower)),
+                        !rest_free_lo
+                            && rhs_i128
+                                .checked_sub(rest_min)
+                                .is_some_and(|ub| ub <= i128::from(col.upper)),
+                    ),
+                    _ => (
+                        !rest_free_lo
+                            && rest_min
+                                .checked_sub(rhs_i128)
+                                .is_some_and(|lb| lb >= i128::from(col.lower)),
+                        !rest_free_hi
+                            && rest_max
+                                .checked_sub(rhs_i128)
+                                .is_some_and(|ub| ub <= i128::from(col.upper)),
+                    ),
+                };
+                if (!col.steering.lower && !implied_lo) || (!col.steering.upper && !implied_hi) {
+                    continue;
+                }
+            }
 
             let rhs = row.lower;
             let Some(scale) = col.cost.checked_mul(i128::from(a_col)) else {
@@ -1130,6 +1217,56 @@ impl Working {
             };
             if let Some(val) = target {
                 let _ = self.try_fix_var(c_u32, val, None);
+            }
+        }
+    }
+
+    fn dual_fix_cols(&mut self) {
+        for c_idx in 0..self.cols.len() {
+            let Some(col) = self.cols.get(c_idx).copied() else {
+                continue;
+            };
+            if !col.alive {
+                continue;
+            }
+            let can_try_lower = !col.steering.lower && col.cost >= 0;
+            let can_try_upper = !col.steering.upper && col.cost <= 0;
+            if !can_try_lower && !can_try_upper {
+                continue;
+            }
+            let Ok(c_u32) = u32::try_from(c_idx) else {
+                continue;
+            };
+            let Some(row_list) = self.col_rows.get(c_idx) else {
+                continue;
+            };
+            let mut lock_lower = can_try_lower;
+            let mut lock_upper = can_try_upper;
+            for &r_u32 in row_list {
+                let Some(row) = self.rows.get(r_u32 as usize) else {
+                    continue;
+                };
+                if !row.alive {
+                    continue;
+                }
+                let Some(&(_, a)) = row.entries.iter().find(|&&(c, _)| c == c_u32) else {
+                    continue;
+                };
+                if a > 0 {
+                    lock_lower &= row.steering.lower;
+                    lock_upper &= row.steering.upper;
+                } else if a < 0 {
+                    lock_lower &= row.steering.upper;
+                    lock_upper &= row.steering.lower;
+                }
+                if !lock_lower && !lock_upper {
+                    break;
+                }
+            }
+            if lock_lower {
+                let _ = self.try_fix_var(c_u32, col.lower, None);
+            } else if lock_upper {
+                let _ = self.try_fix_var(c_u32, col.upper, None);
             }
         }
     }

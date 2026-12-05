@@ -71,11 +71,29 @@ pub fn read_tsv(path: &Path) -> Result<Vec<BenchRow>, String> {
     Ok(rows)
 }
 
-/// Executes `milp bench diff <base.tsv> <cand.tsv> [--gate-netlib|--gate-miplib]`.
-pub fn run_diff(args: DiffArgs) -> Result<ExitCode, String> {
-    let base_rows = read_tsv(&args.base)?;
-    let cand_rows = read_tsv(&args.cand)?;
+/// Summary of a paired ledger comparison.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiffSummary {
+    pub paired: usize,
+    pub base_counts: SummaryCounts,
+    pub cand_counts: SummaryCounts,
+    pub geomean_wall_ratio: f64,
+    pub common_exact_count: usize,
+    pub common_exact_base_ms: u128,
+    pub common_exact_cand_ms: u128,
+    pub common_exact_geomean_ratio: f64,
+    pub gains: Vec<String>,
+    pub losses: Vec<String>,
+    pub gate_failures: Vec<String>,
+}
 
+/// Evaluates paired benchmark rows and optional regression gate checks.
+pub fn evaluate_diff(
+    base_rows: &[BenchRow],
+    cand_rows: &[BenchRow],
+    gate_netlib: bool,
+    gate_miplib: bool,
+) -> Result<DiffSummary, String> {
     let base_map: BTreeMap<(String, String), &BenchRow> = base_rows
         .iter()
         .map(|r| ((r.suite.clone(), r.instance.clone()), r))
@@ -91,6 +109,10 @@ pub fn run_diff(args: DiffArgs) -> Result<ExitCode, String> {
     let mut losses = Vec::new();
     let mut wall_log_sum = 0.0_f64;
     let mut wall_pairs = 0_usize;
+    let mut common_exact_count = 0_usize;
+    let mut common_exact_base_ms = 0_u128;
+    let mut common_exact_cand_ms = 0_u128;
+    let mut common_exact_log_sum = 0.0_f64;
 
     for (key, b) in &base_map {
         let Some(c) = cand_map.get(key) else {
@@ -102,8 +124,16 @@ pub fn run_diff(args: DiffArgs) -> Result<ExitCode, String> {
 
         let b_ms = (b.wall_ms as f64) + 10.0;
         let c_ms = (c.wall_ms as f64) + 10.0;
-        wall_log_sum += (c_ms / b_ms).ln();
+        let ratio_ln = (c_ms / b_ms).ln();
+        wall_log_sum += ratio_ln;
         wall_pairs += 1;
+
+        if b.verdict == "exact" && c.verdict == "exact" {
+            common_exact_count += 1;
+            common_exact_base_ms = common_exact_base_ms.saturating_add(b.wall_ms);
+            common_exact_cand_ms = common_exact_cand_ms.saturating_add(c.wall_ms);
+            common_exact_log_sum += ratio_ln;
+        }
 
         let b_rank = row_rank(b);
         let c_rank = row_rank(c);
@@ -126,54 +156,20 @@ pub fn run_diff(args: DiffArgs) -> Result<ExitCode, String> {
 
     let base_counts = SummaryCounts::tally(&paired_base);
     let cand_counts = SummaryCounts::tally(&paired_cand);
-    let geomean_wall = if wall_pairs > 0 {
+    let geomean_wall_ratio = if wall_pairs > 0 {
         (wall_log_sum / (wall_pairs as f64)).exp()
     } else {
         1.0
     };
-
-    println!(
-        "paired: {} instances (base={}, cand={})",
-        base_counts.total,
-        base_rows.len(),
-        cand_rows.len()
-    );
-    println!(
-        "base: exact={} proven={} inc={} bnd={} wrong={} timeout={}",
-        base_counts.exact,
-        base_counts.proven,
-        base_counts.inc,
-        base_counts.bnd,
-        base_counts.wrong,
-        base_counts.timeout
-    );
-    println!(
-        "cand: exact={} proven={} inc={} bnd={} wrong={} timeout={}",
-        cand_counts.exact,
-        cand_counts.proven,
-        cand_counts.inc,
-        cand_counts.bnd,
-        cand_counts.wrong,
-        cand_counts.timeout
-    );
-    println!("geomean_wall_ratio (shifted +10ms): {geomean_wall:.4}x");
-
-    if !gains.is_empty() {
-        println!("gains ({}):", gains.len());
-        for line in &gains {
-            println!("{line}");
-        }
-    }
-    if !losses.is_empty() {
-        println!("losses ({}):", losses.len());
-        for line in &losses {
-            println!("{line}");
-        }
-    }
+    let common_exact_geomean_ratio = if common_exact_count > 0 {
+        (common_exact_log_sum / (common_exact_count as f64)).exp()
+    } else {
+        1.0
+    };
 
     let all_cand_wrong = cand_rows.iter().filter(|r| r.is_wrong()).count();
     let mut gate_failures = Vec::new();
-    if args.gate_netlib {
+    if gate_netlib {
         if all_cand_wrong > 0 {
             gate_failures.push(format!(
                 "netlib gate: candidate has {all_cand_wrong} wrong/error rows"
@@ -191,14 +187,16 @@ pub fn run_diff(args: DiffArgs) -> Result<ExitCode, String> {
                     "netlib gate: {}/{} lost exact verdict ({} -> {})",
                     b.suite, b.instance, b.verdict, c.verdict
                 ));
-            } else if b.verdict != "unsolved" && c.verdict == "unsolved" {
+            } else if !matches!(b.verdict.as_str(), "unsolved" | "unrepresentable")
+                && c.verdict == "unsolved"
+            {
                 gate_failures.push(format!(
                     "netlib gate: {}/{} regressed to unsolved ({} -> {})",
                     b.suite, b.instance, b.verdict, c.verdict
                 ));
             }
         }
-    } else if args.gate_miplib {
+    } else if gate_miplib {
         if all_cand_wrong > 0 {
             gate_failures.push(format!(
                 "miplib gate: candidate has {all_cand_wrong} wrong/error rows"
@@ -224,8 +222,84 @@ pub fn run_diff(args: DiffArgs) -> Result<ExitCode, String> {
         }
     }
 
-    if !gate_failures.is_empty() {
-        for reason in &gate_failures {
+    Ok(DiffSummary {
+        paired: base_counts.total,
+        base_counts,
+        cand_counts,
+        geomean_wall_ratio,
+        common_exact_count,
+        common_exact_base_ms,
+        common_exact_cand_ms,
+        common_exact_geomean_ratio,
+        gains,
+        losses,
+        gate_failures,
+    })
+}
+
+/// Executes `milp bench diff <base.tsv> <cand.tsv> [--gate-netlib|--gate-miplib]`.
+pub fn run_diff(args: DiffArgs) -> Result<ExitCode, String> {
+    let base_rows = read_tsv(&args.base)?;
+    let cand_rows = read_tsv(&args.cand)?;
+    let summary = evaluate_diff(&base_rows, &cand_rows, args.gate_netlib, args.gate_miplib)?;
+
+    println!(
+        "paired: {} instances (base={}, cand={})",
+        summary.paired,
+        base_rows.len(),
+        cand_rows.len()
+    );
+    println!(
+        "base: exact={} proven={} inc={} bnd={} wrong={} timeout={}",
+        summary.base_counts.exact,
+        summary.base_counts.proven,
+        summary.base_counts.inc,
+        summary.base_counts.bnd,
+        summary.base_counts.wrong,
+        summary.base_counts.timeout
+    );
+    println!(
+        "cand: exact={} proven={} inc={} bnd={} wrong={} timeout={}",
+        summary.cand_counts.exact,
+        summary.cand_counts.proven,
+        summary.cand_counts.inc,
+        summary.cand_counts.bnd,
+        summary.cand_counts.wrong,
+        summary.cand_counts.timeout
+    );
+    println!(
+        "geomean_wall_ratio (shifted +10ms): {:.4}x",
+        summary.geomean_wall_ratio
+    );
+    let common_ratio = if summary.common_exact_base_ms > 0 {
+        (summary.common_exact_cand_ms as f64) / (summary.common_exact_base_ms as f64)
+    } else {
+        1.0
+    };
+    println!(
+        "common_exact_ms: n={} base={}ms cand={}ms ratio={:.4}x geomean_ratio={:.4}x",
+        summary.common_exact_count,
+        summary.common_exact_base_ms,
+        summary.common_exact_cand_ms,
+        common_ratio,
+        summary.common_exact_geomean_ratio
+    );
+
+    if !summary.gains.is_empty() {
+        println!("gains ({}):", summary.gains.len());
+        for line in &summary.gains {
+            println!("{line}");
+        }
+    }
+    if !summary.losses.is_empty() {
+        println!("losses ({}):", summary.losses.len());
+        for line in &summary.losses {
+            println!("{line}");
+        }
+    }
+
+    if !summary.gate_failures.is_empty() {
+        for reason in &summary.gate_failures {
             eprintln!("REGRESSION: {reason}");
         }
         return Ok(ExitCode::FAILURE);
@@ -252,5 +326,61 @@ fn row_rank(row: &BenchRow) -> i32 {
         }
         "timeout" => -1,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::bench_cmd::BenchRow;
+    use crate::bench_cmd::diff::evaluate_diff;
+
+    fn row(name: &str, status: &str, verdict: &str, wall_ms: u128) -> BenchRow {
+        BenchRow {
+            suite: "netlib".to_owned(),
+            instance: name.to_owned(),
+            group: "netlib".to_owned(),
+            rows: 10,
+            cols: 10,
+            status: status.to_owned(),
+            verdict: verdict.to_owned(),
+            objective: "-".to_owned(),
+            bound: "-".to_owned(),
+            published: "-".to_owned(),
+            check: "none".to_owned(),
+            work: 0,
+            nodes: 0,
+            pivots: 0,
+            wall_ms,
+            detail: "-".to_owned(),
+        }
+    }
+
+    #[test]
+    fn netlib_gate_tracks_common_exact_and_allows_unrepresentable_to_unsolved() {
+        let base = vec![
+            row("afiro", "optimal", "exact", 100),
+            row("ken-18", "unrepresentable", "unrepresentable", 500),
+        ];
+        let cand = vec![
+            row("afiro", "optimal", "exact", 50),
+            row("ken-18", "unsolved", "unsolved", 2000),
+        ];
+        let summary = evaluate_diff(&base, &cand, true, false).unwrap();
+        assert_eq!(summary.common_exact_count, 1);
+        assert_eq!(summary.common_exact_base_ms, 100);
+        assert_eq!(summary.common_exact_cand_ms, 50);
+        assert!(summary.gate_failures.is_empty());
+    }
+
+    #[test]
+    fn netlib_gate_rejects_lost_exact_and_wrong() {
+        let base = vec![row("afiro", "optimal", "exact", 10)];
+        let cand_lost = vec![row("afiro", "unsolved", "unsolved", 10)];
+        let summary_lost = evaluate_diff(&base, &cand_lost, true, false).unwrap();
+        assert!(!summary_lost.gate_failures.is_empty());
+
+        let cand_wrong = vec![row("afiro", "optimal", "wrong", 10)];
+        let summary_wrong = evaluate_diff(&base, &cand_wrong, true, false).unwrap();
+        assert!(!summary_wrong.gate_failures.is_empty());
     }
 }

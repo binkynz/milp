@@ -5,12 +5,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use num_bigint::BigInt;
 use num_rational::BigRational;
+use num_traits::{One as _, Zero as _};
 
 use milp_format::{instance, mps};
 use milp_simplex::engine::{self, settings};
 use milp_simplex::model::builder;
-use milp_simplex::{bound, column, outcome, row, solve, term};
+use milp_simplex::{basis, bound, column, outcome, presolve, row, solve, term, tolerance};
 use milp_testkit::{checker, manifest};
 
 use crate::ScaleMode;
@@ -154,11 +156,49 @@ pub fn run_instance(
         ..settings::Settings::default()
     };
 
-    let mut eng = engine::Engine::new(Arc::clone(&model), eng_settings);
-    let solve_res = solve_with_optional_timeout(&mut eng, &cols, &rows, timeout, started);
-    let pivots = eng.counters().pivots;
     let koch = entry.koch_reference();
     let koch_val = koch.as_ref().map(manifest::KochReference::value);
+
+    let mut presolved_pivots = 0_u64;
+    match presolve::presolve(&model) {
+        presolve::Outcome::Infeasible => {
+            return infeasible_row(
+                entry,
+                (orig_rows, orig_cols),
+                &published_str,
+                koch.as_ref(),
+                0,
+                started,
+            );
+        }
+        presolve::Outcome::Presolved(presolved)
+            if presolved.model().rows() < model.rows()
+                || presolved.model().columns() < model.columns() =>
+        {
+            match try_presolved_netlib(
+                PresolvedNetlibCtx {
+                    entry,
+                    shape: (orig_rows, orig_cols),
+                    lowered: &lowered,
+                    koch: koch.as_ref(),
+                    published_str: &published_str,
+                    eng_settings,
+                    timeout,
+                    started,
+                },
+                &presolved,
+            ) {
+                PresolvedRun::Done(row) => return *row,
+                PresolvedRun::Fallback(pivs) => presolved_pivots = pivs,
+            }
+        }
+        _ => {}
+    }
+
+    let mut eng = engine::Engine::new(Arc::clone(&model), eng_settings);
+    let solve_res =
+        solve_with_optional_timeout(&mut eng, &cols, &rows, timeout, started, solve::Bound::Each);
+    let mut pivots = presolved_pivots.saturating_add(eng.counters().pivots);
 
     match solve_res {
         SolveStep::TimedOut => BenchRow {
@@ -187,45 +227,40 @@ pub fn run_instance(
             started,
             msg,
         ),
-        SolveStep::Optimal(claim) => evaluate_optimal(
-            OptimalEvalContext {
-                entry,
-                shape: (orig_rows, orig_cols),
-                lowered: &lowered,
-                checker: &checker,
-                koch: koch.as_ref(),
-                koch_val: koch_val.as_ref(),
-                published_str: &published_str,
-            },
-            &claim,
+        SolveStep::Optimal(mut claim) => {
+            let mut optimum = checker.optimum(&claim);
+            if matches!(optimum, Ok(None))
+                && let Some((polished, polish_pivs)) =
+                    polish_basis(&model, &eng, eng_settings, &cols, &rows)
+            {
+                claim = polished;
+                pivots = pivots.saturating_add(polish_pivs);
+                optimum = checker.optimum(&claim);
+            }
+            evaluate_optimal(
+                OptimalEvalContext {
+                    entry,
+                    shape: (orig_rows, orig_cols),
+                    lowered: &lowered,
+                    checker: &checker,
+                    koch: koch.as_ref(),
+                    koch_val: koch_val.as_ref(),
+                    published_str: &published_str,
+                },
+                &claim,
+                optimum,
+                pivots,
+                started,
+            )
+        }
+        SolveStep::Infeasible => infeasible_row(
+            entry,
+            (orig_rows, orig_cols),
+            &published_str,
+            koch.as_ref(),
             pivots,
             started,
         ),
-        SolveStep::Infeasible => {
-            let (verdict, detail) = if koch.is_some() {
-                ("wrong", "infeasible claimed where published optimum exists")
-            } else {
-                ("unproven", "infeasible with no published reference")
-            };
-            BenchRow {
-                suite: "netlib".to_owned(),
-                instance: entry.name.clone(),
-                group: entry.group.clone(),
-                rows: orig_rows,
-                cols: orig_cols,
-                status: "infeasible".to_owned(),
-                verdict: verdict.to_owned(),
-                objective: "-".to_owned(),
-                bound: "-".to_owned(),
-                published: published_str,
-                check: "none".to_owned(),
-                work: 0,
-                nodes: 0,
-                pivots,
-                wall_ms: started.elapsed().as_millis(),
-                detail: detail.to_owned(),
-            }
-        }
         SolveStep::Unsolved { cause, bound } => {
             let safe_bound = bound.map(|b| lowered.unscale_objective(&b));
             let mut verdict = "unsolved".to_owned();
@@ -278,6 +313,7 @@ fn solve_with_optional_timeout(
     rows: &[row::Id],
     timeout: Option<Duration>,
     started: Instant,
+    bound: solve::Bound,
 ) -> SolveStep {
     if timeout.is_none() {
         let req = solve::Request {
@@ -285,7 +321,7 @@ fn solve_with_optional_timeout(
                 pivots: solve::Pivots::new(NETLIB_PIVOT_BUDGET),
             },
             cutoff: None,
-            bound: solve::Bound::Each,
+            bound,
         };
         return match eng.solve(req) {
             Ok(outcome::Outcome::Optimal(view)) => {
@@ -320,7 +356,7 @@ fn solve_with_optional_timeout(
                 pivots: solve::Pivots::new(chunk),
             },
             cutoff: None,
-            bound: solve::Bound::Each,
+            bound,
         };
         match eng.solve(req) {
             Ok(outcome::Outcome::Optimal(view)) => {
@@ -364,6 +400,7 @@ struct OptimalEvalContext<'a> {
 fn evaluate_optimal(
     ctx: OptimalEvalContext<'_>,
     claim: &milp_testkit::checker::Claim,
+    optimum: Result<Option<BigRational>, checker::Failure>,
     pivots: u64,
     started: Instant,
 ) -> BenchRow {
@@ -377,7 +414,6 @@ fn evaluate_optimal(
         published_str,
     } = ctx;
     let tol_err = checker.optimal(claim).err().map(|e| e.to_string());
-    let optimum = checker.optimum(claim);
     let integral = match &optimum {
         Ok(Some(v)) => Some(v.clone()),
         _ => None,
@@ -537,7 +573,7 @@ fn build_steered_model(
             .filter_map(|t| cols.get(t.column as usize).map(|&id| (id, t.value))),
     )
     .map_err(|e| BuildFail::Refused(e.to_string()))?;
-    let (b, _) = b.objective(obj_terms).map_err(|e| match e.error() {
+    let (b, _) = b.lp_objective(obj_terms).map_err(|e| match e.error() {
         builder::Error::ObjectiveNotRepresentable { .. } => {
             BuildFail::Unrepresentable(e.error().to_string())
         }
@@ -545,6 +581,415 @@ fn build_steered_model(
     })?;
 
     Ok((b.build(), cols, rows))
+}
+
+#[derive(Clone, Copy)]
+struct PresolvedNetlibCtx<'a> {
+    entry: &'a manifest::NetlibEntry,
+    shape: (usize, usize),
+    lowered: &'a manifest::PublishedMps,
+    koch: Option<&'a manifest::KochReference>,
+    published_str: &'a str,
+    eng_settings: settings::Settings,
+    timeout: Option<Duration>,
+    started: Instant,
+}
+
+enum PresolvedRun {
+    Done(Box<BenchRow>),
+    Fallback(u64),
+}
+
+fn try_presolved_netlib(
+    ctx: PresolvedNetlibCtx<'_>,
+    presolved: &presolve::Presolved,
+) -> PresolvedRun {
+    let PresolvedNetlibCtx {
+        entry,
+        shape: (orig_rows, orig_cols),
+        lowered,
+        koch,
+        published_str,
+        eng_settings,
+        timeout,
+        started,
+    } = ctx;
+
+    if presolved.model().columns() == 0 && presolved.model().rows() == 0 {
+        let Some(orig_obj) = postsolve_and_verify(
+            &lowered.instance,
+            &lowered.free,
+            presolved.stack(),
+            &[],
+            &BigInt::zero(),
+            &BigInt::one(),
+        ) else {
+            return PresolvedRun::Fallback(0);
+        };
+        return PresolvedRun::Done(Box::new(finish_exact_row(&ctx, &orig_obj, 0)));
+    }
+
+    let mut red_inst = instance::Instance::new(lowered.instance.name.clone());
+    let mut red_free = Vec::with_capacity(presolved.reduced_columns().len());
+    let mut red_cols = Vec::with_capacity(presolved.reduced_columns().len());
+    let mut obj_terms = Vec::new();
+    for (slot, col) in presolved.reduced_columns().iter().enumerate() {
+        if col.id.get() as usize != slot {
+            return PresolvedRun::Fallback(0);
+        }
+        red_inst.column(
+            format!("c{slot}"),
+            col.bounds.lower(),
+            col.bounds.upper(),
+            instance::Kind::Continuous,
+        );
+        red_free.push((col.steering.lower, col.steering.upper));
+        red_cols.push(col.id);
+        if let Some(cost) = col.cost
+            && let Ok(col_u32) = u32::try_from(slot)
+        {
+            obj_terms.push(instance::Term {
+                column: col_u32,
+                value: cost.get(),
+            });
+        }
+    }
+    red_inst.objective("obj".to_owned(), obj_terms);
+
+    let mut red_rows = Vec::with_capacity(presolved.reduced_rows().len());
+    for (slot, r) in presolved.reduced_rows().iter().enumerate() {
+        let terms: Vec<instance::Term> = r
+            .terms
+            .iter()
+            .map(|&(cid, coeff)| instance::Term {
+                column: cid.get(),
+                value: coeff.get(),
+            })
+            .collect();
+        let range = match r.range {
+            row::Range::Equal(v) => instance::Range::Equal(v),
+            row::Range::AtLeast(v) => instance::Range::AtLeast(v),
+            row::Range::AtMost(v) => instance::Range::AtMost(v),
+            row::Range::Between(b) => instance::Range::Between {
+                lower: b.lower(),
+                upper: b.upper(),
+            },
+        };
+        red_inst.row(format!("r{slot}"), terms, range);
+        red_rows.push(r.id);
+    }
+
+    let Ok(red_checker) = checker::LpChecker::steered(&red_inst, 0, &red_free) else {
+        return PresolvedRun::Fallback(0);
+    };
+    let red_model = Arc::new(presolved.model().clone());
+    let mut red_settings = eng_settings;
+    if red_model.rows() > 10_000 {
+        red_settings.dual.refactor = settings::Trigger::Amortised;
+    }
+    let mut red_eng = engine::Engine::new(Arc::clone(&red_model), red_settings);
+    let step = solve_with_optional_timeout(
+        &mut red_eng,
+        &red_cols,
+        &red_rows,
+        timeout,
+        started,
+        solve::Bound::Asked,
+    );
+    let mut pivots = red_eng.counters().pivots;
+
+    match step {
+        SolveStep::TimedOut => PresolvedRun::Done(Box::new(BenchRow {
+            suite: "netlib".to_owned(),
+            instance: entry.name.clone(),
+            group: entry.group.clone(),
+            rows: orig_rows,
+            cols: orig_cols,
+            status: "timeout".to_owned(),
+            verdict: "timeout".to_owned(),
+            objective: "-".to_owned(),
+            bound: "-".to_owned(),
+            published: published_str.to_owned(),
+            check: "none".to_owned(),
+            work: 0,
+            nodes: 0,
+            pivots,
+            wall_ms: started.elapsed().as_millis(),
+            detail: "wall-clock timeout".to_owned(),
+        })),
+        SolveStep::Infeasible => PresolvedRun::Done(Box::new(infeasible_row(
+            entry,
+            (orig_rows, orig_cols),
+            published_str,
+            koch,
+            pivots,
+            started,
+        ))),
+        SolveStep::Optimal(mut claim) => {
+            let mut opt_res = red_checker.optimum_scaled_with_primals(&claim);
+            if matches!(opt_res, Ok(None))
+                && let Some((polished, polish_pivs)) =
+                    polish_basis(&red_model, &red_eng, eng_settings, &red_cols, &red_rows)
+            {
+                claim = polished;
+                pivots = pivots.saturating_add(polish_pivs);
+                opt_res = red_checker.optimum_scaled_with_primals(&claim);
+            }
+            let Ok(Some((red_obj_num, red_primal_nums, common_den))) = opt_res else {
+                return PresolvedRun::Fallback(pivots);
+            };
+            let Some(orig_obj) = postsolve_and_verify(
+                &lowered.instance,
+                &lowered.free,
+                presolved.stack(),
+                &red_primal_nums,
+                &red_obj_num,
+                &common_den,
+            ) else {
+                return PresolvedRun::Fallback(pivots);
+            };
+            PresolvedRun::Done(Box::new(finish_exact_row(&ctx, &orig_obj, pivots)))
+        }
+        SolveStep::Unsolved { .. } | SolveStep::Error(_) => PresolvedRun::Fallback(pivots),
+    }
+}
+
+fn polish_basis(
+    model: &Arc<milp_simplex::model::Model>,
+    eng: &engine::Engine,
+    base_settings: settings::Settings,
+    cols: &[column::Id],
+    rows: &[row::Id],
+) -> Option<(checker::Claim, u64)> {
+    let snap = eng.basis(basis::Weights::Keep);
+    let mut tight = base_settings;
+    tight.perturbation = settings::Perturbation::Off;
+    tight.tolerances.feasibility = tolerance::Feasibility {
+        primal: 1.0e-12,
+        dual: 1.0e-12,
+    };
+    let mut polish_eng = engine::Engine::new(Arc::clone(model), tight);
+    polish_eng.load(&snap).ok()?;
+    let req = solve::Request {
+        budget: solve::Budget {
+            pivots: solve::Pivots::new(20_000),
+        },
+        cutoff: None,
+        bound: solve::Bound::Each,
+    };
+    let res = polish_eng.solve(req).ok()?;
+    let outcome::Outcome::Optimal(view) = res else {
+        return None;
+    };
+    let claim = checker::claim_from_view(cols, rows, &view).ok()?;
+    let pivs = polish_eng.counters().pivots;
+    Some((claim, pivs))
+}
+
+fn postsolve_and_verify(
+    orig: &instance::Instance,
+    free: &[(bool, bool)],
+    stack: &presolve::PostsolveStack,
+    red_primal_nums: &[BigInt],
+    red_obj_num: &BigInt,
+    common_den: &BigInt,
+) -> Option<BigRational> {
+    let n_orig = usize::try_from(stack.orig_columns()).ok()?;
+    if orig.columns.len() != n_orig || free.len() != n_orig {
+        return None;
+    }
+    let expected_red = stack.col_map().iter().filter(|m| m.is_some()).count();
+    if red_primal_nums.len() != expected_red {
+        return None;
+    }
+
+    let mut primals = vec![BigInt::zero(); n_orig];
+    for (orig_slot, mapped) in stack.col_map().iter().enumerate() {
+        if let Some(red_col) = mapped
+            && let Ok(red_slot) = usize::try_from(red_col.get())
+            && let Some(val) = red_primal_nums.get(red_slot)
+            && let Some(dst) = primals.get_mut(orig_slot)
+        {
+            *dst = val.clone();
+        }
+    }
+
+    let scaled_i64 = |v: i64| -> BigInt {
+        if v == 0 {
+            BigInt::zero()
+        } else {
+            BigInt::from(v) * common_den
+        }
+    };
+
+    for step in stack.steps().iter().rev() {
+        match step {
+            presolve::Reduction::FixedVar { col, value }
+            | presolve::Reduction::ParallelFixed { col, value, .. } => {
+                let slot = usize::try_from(col.get()).ok()?;
+                *primals.get_mut(slot)? = scaled_i64(*value);
+            }
+            presolve::Reduction::SubstitutedCol {
+                col,
+                coeff,
+                rhs,
+                terms,
+            } => {
+                let mut acc = scaled_i64(*rhs);
+                for &(other, a) in terms {
+                    let other_slot = usize::try_from(other.get()).ok()?;
+                    let x_other = primals.get(other_slot)?;
+                    if !x_other.is_zero() {
+                        acc -= x_other * a.get();
+                    }
+                }
+                let slot = usize::try_from(col.get()).ok()?;
+                *primals.get_mut(slot)? = acc * coeff.as_i64();
+            }
+            presolve::Reduction::ParallelMerged {
+                col,
+                partner,
+                partner_bounds,
+                col_bounds,
+            } => {
+                let partner_slot = usize::try_from(partner.get()).ok()?;
+                let col_slot = usize::try_from(col.get()).ok()?;
+                let sum_val = primals.get(partner_slot)?.clone();
+                let col_lo = scaled_i64(col_bounds.lower());
+                let part_hi = scaled_i64(partner_bounds.upper());
+                let cand = &sum_val - &col_lo;
+                let x_partner = if cand <= part_hi { cand } else { part_hi };
+                let x_col = &sum_val - &x_partner;
+                *primals.get_mut(partner_slot)? = x_partner;
+                *primals.get_mut(col_slot)? = x_col;
+            }
+            _ => return None,
+        }
+    }
+
+    for ((col, &(free_lo, free_hi)), val) in orig.columns.iter().zip(free).zip(&primals) {
+        if !free_lo && *val < scaled_i64(col.lower) {
+            return None;
+        }
+        if !free_hi && *val > scaled_i64(col.upper) {
+            return None;
+        }
+    }
+    for r in &orig.rows {
+        let mut act = BigInt::zero();
+        for term in &r.terms {
+            let v = primals.get(term.column as usize)?;
+            if !v.is_zero() {
+                act += v * term.value;
+            }
+        }
+        let ok = match r.range {
+            instance::Range::Equal(v) => act == scaled_i64(v),
+            instance::Range::AtLeast(v) => act >= scaled_i64(v),
+            instance::Range::AtMost(v) => act <= scaled_i64(v),
+            instance::Range::Between { lower, upper } => {
+                act >= scaled_i64(lower) && act <= scaled_i64(upper)
+            }
+        };
+        if !ok {
+            return None;
+        }
+    }
+
+    let mut orig_obj_num = BigInt::zero();
+    if let Some(obj) = orig.objectives.first() {
+        for term in &obj.terms {
+            let v = primals.get(term.column as usize)?;
+            if !v.is_zero() {
+                orig_obj_num += v * term.value;
+            }
+        }
+    }
+    let expected = red_obj_num * BigInt::from(stack.objective_gcd())
+        + BigInt::from(stack.objective_offset()) * common_den;
+    if orig_obj_num != expected {
+        return None;
+    }
+
+    Some(BigRational::new(orig_obj_num, common_den.clone()))
+}
+
+fn finish_exact_row(ctx: &PresolvedNetlibCtx<'_>, orig_obj: &BigRational, pivots: u64) -> BenchRow {
+    let PresolvedNetlibCtx {
+        entry,
+        shape: (orig_rows, orig_cols),
+        lowered,
+        koch,
+        published_str,
+        started,
+        ..
+    } = *ctx;
+    let exact_obj = lowered.unscale_objective(orig_obj);
+    let (verdict, check, detail) = match koch {
+        Some(k) => match k.compare(&exact_obj) {
+            manifest::KochVerdict::Exact { digits } => (
+                "exact".to_owned(),
+                "exact".to_owned(),
+                format!("digits={digits}"),
+            ),
+            manifest::KochVerdict::Wrong { reason, .. } => {
+                ("wrong".to_owned(), "rejected".to_owned(), reason)
+            }
+        },
+        None => ("exact".to_owned(), "exact".to_owned(), "-".to_owned()),
+    };
+
+    BenchRow {
+        suite: "netlib".to_owned(),
+        instance: entry.name.clone(),
+        group: entry.group.clone(),
+        rows: orig_rows,
+        cols: orig_cols,
+        status: "optimal".to_owned(),
+        verdict,
+        objective: manifest::format_significant_decimal(&exact_obj, 20),
+        bound: "-".to_owned(),
+        published: published_str.to_owned(),
+        check,
+        work: 0,
+        nodes: 0,
+        pivots,
+        wall_ms: started.elapsed().as_millis(),
+        detail,
+    }
+}
+
+fn infeasible_row(
+    entry: &manifest::NetlibEntry,
+    (orig_rows, orig_cols): (usize, usize),
+    published_str: &str,
+    koch: Option<&manifest::KochReference>,
+    pivots: u64,
+    started: Instant,
+) -> BenchRow {
+    let (verdict, detail) = if koch.is_some() {
+        ("wrong", "infeasible claimed where published optimum exists")
+    } else {
+        ("unproven", "infeasible with no published reference")
+    };
+    BenchRow {
+        suite: "netlib".to_owned(),
+        instance: entry.name.clone(),
+        group: entry.group.clone(),
+        rows: orig_rows,
+        cols: orig_cols,
+        status: "infeasible".to_owned(),
+        verdict: verdict.to_owned(),
+        objective: "-".to_owned(),
+        bound: "-".to_owned(),
+        published: published_str.to_owned(),
+        check: "none".to_owned(),
+        work: 0,
+        nodes: 0,
+        pivots,
+        wall_ms: started.elapsed().as_millis(),
+        detail: detail.to_owned(),
+    }
 }
 
 fn make_error_row(

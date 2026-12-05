@@ -404,6 +404,34 @@ impl<'i> LpChecker<'i> {
         .optimum(claim)
     }
 
+    /// Solves the claimed basis `(B x_B = b, B^T y = c_B)` in exact rationals and returns
+    /// `Ok(Some((exact_objective, primals)))` when the basis is exactly primal and dual feasible.
+    pub fn optimum_with_primals(
+        &self,
+        claim: &Claim,
+    ) -> Result<Option<(BigRational, Vec<BigRational>)>, Failure> {
+        Vertex {
+            instance: self.instance,
+            costs: &self.costs,
+            boxes: &self.boxes,
+        }
+        .optimum_with_primals(claim)
+    }
+
+    /// Like [`LpChecker::optimum_with_primals`], returning common-denominator integer numerators
+    /// `(obj_num, primal_nums, common_den)` without per-coordinate rational reductions.
+    pub fn optimum_scaled_with_primals(
+        &self,
+        claim: &Claim,
+    ) -> Result<Option<(BigInt, Vec<BigInt>, BigInt)>, Failure> {
+        Vertex {
+            instance: self.instance,
+            costs: &self.costs,
+            boxes: &self.boxes,
+        }
+        .optimum_scaled_with_primals(claim)
+    }
+
     /// Evaluates a safe dual lower bound from exact dyadic row multipliers.
     pub fn evaluate(&self, multipliers: &[Multiplier]) -> Result<BigRational, Failure> {
         let y = self.expand_multipliers(multipliers)?;
@@ -1587,8 +1615,61 @@ struct BasisLayout {
     basic: Vec<usize>,
 }
 
+#[derive(Clone, Copy)]
+enum ReturnPrimals {
+    No,
+    Yes,
+}
+
 impl<'c, 'i> Vertex<'c, 'i> {
     fn optimum(&self, claim: &Claim) -> Result<Option<BigRational>, Failure> {
+        Ok(self
+            .solve_optimum(claim, ReturnPrimals::No)?
+            .map(|(obj, _, _)| obj))
+    }
+
+    fn optimum_with_primals(
+        &self,
+        claim: &Claim,
+    ) -> Result<Option<(BigRational, Vec<BigRational>)>, Failure> {
+        Ok(self
+            .solve_optimum(claim, ReturnPrimals::Yes)?
+            .map(|(obj, nums, den)| {
+                let primals = nums
+                    .into_iter()
+                    .map(|n| BigRational::new(n, den.clone()))
+                    .collect();
+                (obj, primals)
+            }))
+    }
+
+    fn optimum_scaled_with_primals(
+        &self,
+        claim: &Claim,
+    ) -> Result<Option<(BigInt, Vec<BigInt>, BigInt)>, Failure> {
+        let Some((obj, nums, den)) = self.solve_optimum(claim, ReturnPrimals::Yes)? else {
+            return Ok(None);
+        };
+        if !obj.denom().is_one() && *obj.denom() != den {
+            // Rational-cost fallback: rescale to a common denominator.
+            let combined = obj.denom() * &den;
+            let obj_num = obj.numer() * &den;
+            let scaled_nums = nums.into_iter().map(|n| n * obj.denom()).collect();
+            return Ok(Some((obj_num, scaled_nums, combined)));
+        }
+        let obj_num = if obj.denom().is_one() {
+            obj.numer() * &den
+        } else {
+            obj.numer().clone()
+        };
+        Ok(Some((obj_num, nums, den)))
+    }
+
+    fn solve_optimum(
+        &self,
+        claim: &Claim,
+        return_primals: ReturnPrimals,
+    ) -> Result<Option<(BigRational, Vec<BigInt>, BigInt)>, Failure> {
         let layout = self.layout(claim)?;
         let (x_basic, y_scaled) = match self.solve_pair_fast(&layout)? {
             Some(pair) => pair,
@@ -1600,7 +1681,7 @@ impl<'c, 'i> Vertex<'c, 'i> {
             }
         };
 
-        self.finish_optimum(&layout, x_basic, y_scaled)
+        self.finish_optimum(&layout, x_basic, y_scaled, return_primals)
     }
 
     fn finish_optimum(
@@ -1608,7 +1689,8 @@ impl<'c, 'i> Vertex<'c, 'i> {
         layout: &BasisLayout,
         (x_nums_basic, x_den): (Vec<BigInt>, BigInt),
         (y_nums, y_den): (Vec<BigInt>, BigInt),
-    ) -> Result<Option<BigRational>, Failure> {
+        return_primals: ReturnPrimals,
+    ) -> Result<Option<(BigRational, Vec<BigInt>, BigInt)>, Failure> {
         let zero = BigInt::zero();
         let d_signs = self
             .reduced_signs_scaled(&y_nums, &y_den)
@@ -1641,6 +1723,21 @@ impl<'c, 'i> Vertex<'c, 'i> {
         if !feasible || !optimal {
             return Ok(None);
         }
+
+        let build_primals = |x_den: &BigInt| -> Vec<BigInt> {
+            if matches!(return_primals, ReturnPrimals::No) {
+                return Vec::new();
+            }
+            (0..layout.n)
+                .map(|var| match layout.unknown.get(var).copied().flatten() {
+                    Some(slot) => x_nums_basic.get(slot).cloned().unwrap_or_else(BigInt::zero),
+                    None => Self::scaled_bound(
+                        Self::nonbasic_value(var, &layout.statuses, &layout.boxes),
+                        x_den,
+                    ),
+                })
+                .collect()
+        };
 
         if self.costs.iter().all(BigRational::is_integer) {
             let mut obj_num_i128 = 0_i128;
@@ -1691,7 +1788,12 @@ impl<'c, 'i> Vertex<'c, 'i> {
                 }
             }
             let total_num = obj_num_big.unwrap_or_else(|| BigInt::from(obj_num_i128));
-            return Ok(Some(BigRational::new(total_num, x_den)));
+            let primals = build_primals(&x_den);
+            return Ok(Some((
+                BigRational::new(total_num, x_den.clone()),
+                primals,
+                x_den,
+            )));
         }
 
         let mut objective = BigRational::zero();
@@ -1712,7 +1814,8 @@ impl<'c, 'i> Vertex<'c, 'i> {
             };
             objective += cost * x_var;
         }
-        Ok(Some(objective))
+        let primals = build_primals(&x_den);
+        Ok(Some((objective, primals, x_den)))
     }
 
     fn reduced_signs_scaled(&self, y_nums: &[BigInt], y_den: &BigInt) -> Option<Vec<Ordering>> {

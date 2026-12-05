@@ -57,12 +57,14 @@ mod breakpoint {
                         return Ok(false);
                     }
                     let zero_bits = tolerance::ZERO.to_bits();
-                    if !row.samples_at_least(zero_bits, 384) {
+                    if !row.samples_at_least(zero_bits, 192) {
                         return Ok(false);
                     }
                     let fixed = state.domain().fixed_bitmap();
                     let fast_lower = state.partition().upper_structurals() == 0 && fixed.1 == 0;
-                    breakpoint::Breakpoints::probe(row, state, (direction, limits), filter);
+                    if !filter.fixed_thresh {
+                        breakpoint::Breakpoints::probe(row, state, (direction, limits), filter);
+                    }
                     let values = row.begin_dense_only_tidy();
                     let missing = invariant::Error {
                         at: "breakpoint::collect",
@@ -913,15 +915,31 @@ mod breakpoint {
             }
 
             // Same bounded scan, fusing dense row tidying with scanning when `row` is untidy dense.
+            // When `window_slope` is provided on a large row, seeds the scan directly from a
+            // sampled BFRT window so flipping pivots avoid a second full scan.
             pub(crate) fn collect_bounded_mut(
                 &mut self,
                 row: &mut scattered::Scattered<index::Var>,
                 state: &state::State,
                 direction: f64,
                 limits: ratio::Limits,
+                window_slope: Option<f64>,
             ) -> Result<breakpoint::Scan, invariant::Error> {
                 self.clear();
                 let mut filter = Filter::new();
+                if let Some(slope) = window_slope {
+                    let window = breakpoint::Breakpoints::probe_window(
+                        row,
+                        state,
+                        (direction, limits),
+                        slope,
+                    );
+                    if window.is_finite() {
+                        filter.min_relaxed = window;
+                        filter.thresh = breakpoint::Breakpoints::threshold(window);
+                        filter.fixed_thresh = true;
+                    }
+                }
                 if row.is_dense_dirty() {
                     if self.try_scan_dense_fused(row, state, (direction, limits), &mut filter)? {
                         return Ok(self.finish_bounded(filter));
@@ -931,7 +949,14 @@ mod breakpoint {
                 let bounded = row.is_dense_tidy()
                     || row.keys_slice().len() >= breakpoint::Breakpoints::BOUNDED_MIN_KEYS;
                 if bounded {
-                    breakpoint::Breakpoints::probe(row, state, (direction, limits), &mut filter);
+                    if !filter.fixed_thresh {
+                        breakpoint::Breakpoints::probe(
+                            row,
+                            state,
+                            (direction, limits),
+                            &mut filter,
+                        );
+                    }
                     self.scan::<true>(row, state, (direction, limits), &mut filter)?;
                 } else {
                     self.scan::<false>(row, state, (direction, limits), &mut filter)?;
@@ -945,6 +970,13 @@ mod breakpoint {
                         hidden: filter.hidden,
                         eligible: filter.eligible,
                         mode: breakpoint::ScanMode::Complete,
+                    };
+                }
+                if filter.fixed_thresh {
+                    return breakpoint::Scan {
+                        hidden: filter.hidden,
+                        eligible: filter.eligible,
+                        mode: breakpoint::ScanMode::Window(filter.min_relaxed),
                     };
                 }
                 let cutoff = filter.min_relaxed.max(0.0);
@@ -2377,7 +2409,7 @@ mod breakpoint {
                 assert!(row_fused.is_dense_dirty());
 
                 let scan_fused = bp_fast
-                    .collect_bounded_mut(&mut row_fused, &state, direction, limits)
+                    .collect_bounded_mut(&mut row_fused, &state, direction, limits, None)
                     .unwrap();
                 let scan_ref = bp_ref
                     .collect_bounded(&row_ref, &state, direction, limits)
@@ -2407,7 +2439,7 @@ mod breakpoint {
                 .add(index::Var::from_slot(5), -2.5, scattered::Mode::Dense)
                 .unwrap();
             let scan = bp_fast
-                .collect_bounded_mut(&mut sparse_dirty, &state, 1.0, limits)
+                .collect_bounded_mut(&mut sparse_dirty, &state, 1.0, limits, None)
                 .unwrap();
             assert_eq!(sparse_dirty.tracking(), scattered::Index::Listed);
             assert_eq!(sparse_dirty.count(), 2);
@@ -2433,6 +2465,8 @@ pub(crate) struct Ratio {
     hidden: f64,
     // The dual objective's gain over the last step chosen, Σ (t_g − t_{g−1})·slope_g up to it.
     gain: f64,
+    // Remaining pivots in a burst where BFRT flips were recently seen; seeds Pass-1 window.
+    flip_window: u8,
     tally: Tally,
 }
 
@@ -2516,10 +2550,22 @@ impl Ratio {
         scaling: &scale::Scaling,
         excluded: impl Fn(index::Var) -> bool,
     ) -> Result<Choice, invariant::Error> {
-        let scan =
-            self.breakpoints
-                .collect_bounded_mut(row, state, params.direction, params.limits)?;
-        self.finish_choose(row, scan, params, state, scaling, excluded)
+        let window_slope =
+            (self.flip_window > 0 && row.values().len() >= 4096).then_some(params.slope);
+        let scan = self.breakpoints.collect_bounded_mut(
+            row,
+            state,
+            params.direction,
+            params.limits,
+            window_slope,
+        )?;
+        let choice = self.finish_choose(row, scan, params, state, scaling, excluded)?;
+        if !self.flips.is_empty() {
+            self.flip_window = 8;
+        } else {
+            self.flip_window = self.flip_window.saturating_sub(1);
+        }
+        Ok(choice)
     }
 
     fn finish_choose(
@@ -2591,6 +2637,19 @@ impl Ratio {
                         }
                     }
                 } else {
+                    self.hidden =
+                        self.breakpoints
+                            .collect(row, state, params.direction, params.limits)?;
+                    self.walk(scaling, params.slope, params.limits, excluded)
+                }
+            }
+            breakpoint::ScanMode::Window(limit) => {
+                if let Some(found) =
+                    self.walk_within(limit, scaling, params.slope, params.limits, &excluded)
+                {
+                    found
+                } else {
+                    self.flips.clear();
                     self.hidden =
                         self.breakpoints
                             .collect(row, state, params.direction, params.limits)?;

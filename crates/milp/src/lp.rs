@@ -3048,23 +3048,51 @@ pub(crate) fn postsolve_and_verify_presolved(
         return None;
     }
 
-    let mut primals = vec![BigRational::zero(); n_orig];
+    let mut common_den = BigInt::one();
+    let mut red_rats = Vec::with_capacity(red_primals.len());
+    for val in red_primals {
+        let r = val.to_big();
+        let d = r.denom();
+        if !d.is_one() && !(&common_den % d).is_zero() {
+            let mut a = common_den.clone();
+            let mut b = d.clone();
+            while !b.is_zero() {
+                let rem = &a % &b;
+                a = b;
+                b = rem;
+            }
+            common_den = (&common_den / a) * d;
+        }
+        red_rats.push(r);
+    }
+
+    let mut primals = vec![BigInt::zero(); n_orig];
     for (orig_slot, mapped) in stack.col_map().iter().enumerate() {
         if let Some(red_col) = mapped
             && let Ok(red_slot) = usize::try_from(red_col.get())
-            && let Some(val) = red_primals.get(red_slot)
+            && let Some(val) = red_rats.get(red_slot)
             && let Some(dst) = primals.get_mut(orig_slot)
+            && !val.is_zero()
         {
-            *dst = val.to_big();
+            let factor = &common_den / val.denom();
+            *dst = val.numer() * factor;
         }
     }
+
+    let scaled_i64 = |v: i64| -> BigInt {
+        if v == 0 {
+            BigInt::zero()
+        } else {
+            BigInt::from(v) * &common_den
+        }
+    };
 
     for step in stack.steps().iter().rev() {
         match step {
             simplex_presolve::Reduction::FixedVar { col, value }
             | simplex_presolve::Reduction::ParallelFixed { col, value, .. } => {
                 let col_slot = usize::try_from(col.get()).ok()?;
-                *primals.get_mut(col_slot)? = BigRational::from_integer(BigInt::from(*value));
+                *primals.get_mut(col_slot)? = scaled_i64(*value);
             }
             simplex_presolve::Reduction::SubstitutedCol {
                 col,
@@ -3072,14 +3100,16 @@ pub(crate) fn postsolve_and_verify_presolved(
                 rhs,
                 terms,
             } => {
-                let mut acc = BigRational::from_integer(BigInt::from(*rhs));
+                let mut acc = scaled_i64(*rhs);
                 for &(other, a) in terms {
                     let other_slot = usize::try_from(other.get()).ok()?;
                     let x_other = primals.get(other_slot)?;
-                    acc -= x_other * BigInt::from(a.get());
+                    if !x_other.is_zero() {
+                        acc -= x_other * a.get();
+                    }
                 }
                 let col_slot = usize::try_from(col.get()).ok()?;
-                *primals.get_mut(col_slot)? = acc * BigInt::from(coeff.as_i64());
+                *primals.get_mut(col_slot)? = acc * coeff.as_i64();
             }
             simplex_presolve::Reduction::ParallelMerged {
                 col,
@@ -3090,8 +3120,8 @@ pub(crate) fn postsolve_and_verify_presolved(
                 let partner_slot = usize::try_from(partner.get()).ok()?;
                 let col_slot = usize::try_from(col.get()).ok()?;
                 let sum_val = primals.get(partner_slot)?.clone();
-                let col_lo = BigRational::from_integer(BigInt::from(col_bounds.lower()));
-                let part_hi = BigRational::from_integer(BigInt::from(partner_bounds.upper()));
+                let col_lo = scaled_i64(col_bounds.lower());
+                let part_hi = scaled_i64(partner_bounds.upper());
                 let cand = &sum_val - &col_lo;
                 let x_partner = if cand <= part_hi { cand } else { part_hi };
                 let x_col = &sum_val - &x_partner;
@@ -3103,26 +3133,27 @@ pub(crate) fn postsolve_and_verify_presolved(
     }
 
     for (col, val) in orig_cols.iter().zip(&primals) {
-        if !col.free_lower && *val < BigRational::from_integer(BigInt::from(col.lower)) {
+        if !col.free_lower && *val < scaled_i64(col.lower) {
             return None;
         }
-        if !col.free_upper && *val > BigRational::from_integer(BigInt::from(col.upper)) {
+        if !col.free_upper && *val > scaled_i64(col.upper) {
             return None;
         }
     }
     for row in orig_rows {
-        let mut act = BigRational::zero();
+        let mut act = BigInt::zero();
         for (slot, coeff) in row.terms.iter() {
             let v = primals.get(slot as usize)?;
-            act += v * BigInt::from(coeff);
+            if !v.is_zero() {
+                act += v * coeff;
+            }
         }
-        let rat_i64 = |v: i64| BigRational::from_integer(BigInt::from(v));
         let ok = match row.range {
-            simplex_row::Range::Equal(v) => act == rat_i64(v),
-            simplex_row::Range::AtLeast(v) => act >= rat_i64(v),
-            simplex_row::Range::AtMost(v) => act <= rat_i64(v),
+            simplex_row::Range::Equal(v) => act == scaled_i64(v),
+            simplex_row::Range::AtLeast(v) => act >= scaled_i64(v),
+            simplex_row::Range::AtMost(v) => act <= scaled_i64(v),
             simplex_row::Range::Between(b) => {
-                act >= rat_i64(b.lower()) && act <= rat_i64(b.upper())
+                act >= scaled_i64(b.lower()) && act <= scaled_i64(b.upper())
             }
         };
         if !ok {
@@ -3130,12 +3161,16 @@ pub(crate) fn postsolve_and_verify_presolved(
         }
     }
 
-    let mut obj_min = BigRational::from_integer(BigInt::from(offset_min));
+    let mut obj_num = scaled_i64(0);
+    if offset_min != 0 {
+        obj_num = BigInt::from(offset_min) * &common_den;
+    }
     for (&c, x) in orig_costs_min.iter().zip(&primals) {
-        if c != 0 {
-            obj_min += x * BigInt::from(c);
+        if c != 0 && !x.is_zero() {
+            obj_num += x * c;
         }
     }
+    let obj_min = BigRational::new(obj_num, common_den.clone());
     let expected_obj_min = BigRational::from_integer(
         BigInt::from(offset_min) + BigInt::from(stack.objective_offset()),
     ) + red_obj_min.to_big() * BigInt::from(stack.objective_gcd());
@@ -3147,7 +3182,10 @@ pub(crate) fn postsolve_and_verify_presolved(
         model::Sense::Minimize => exact::Rational::from_big(obj_min),
         model::Sense::Maximize => exact::Rational::from_big(-obj_min),
     };
-    let primal_vals = primals.into_iter().map(exact::Rational::from_big).collect();
+    let primal_vals = primals
+        .into_iter()
+        .map(|num| exact::Rational::from_big(BigRational::new(num, common_den.clone())))
+        .collect();
     Some(VerifiedOptimal {
         objective: oriented.clone(),
         bound: oriented,

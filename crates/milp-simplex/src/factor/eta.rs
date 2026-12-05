@@ -18,9 +18,9 @@ pub(crate) struct Etas {
     start: Vec<u32>,
     index: Vec<index::Row>,
     value: Vec<f64>,
-    // Lazy bitset index mapping each row slot to the mask of row-eta indices `< 128` that
+    // Lazy bitset index mapping each row slot to the mask of row-eta indices `< 512` that
     // reference it, used by `ftran_row` in hypersparse/sparse mode to skip disjoint etas.
-    row_mask: Vec<u128>,
+    row_mask: Vec<[u128; 4]>,
     dirty_rows: Vec<index::Row>,
     indexed_etas: usize,
 }
@@ -48,7 +48,7 @@ impl Etas {
         self.value.clear();
         for row in self.dirty_rows.drain(..) {
             if let Some(mask) = self.row_mask.get_mut(row.slot()) {
-                *mask = 0;
+                *mask = [0; 4];
             }
         }
         self.indexed_etas = 0;
@@ -391,21 +391,24 @@ impl Etas {
         missing: invariant::Error,
     ) -> Result<(), invariant::Error> {
         if self.row_mask.len() < rows_len {
-            self.row_mask.resize(rows_len, 0);
+            self.row_mask.resize(rows_len, [0; 4]);
         }
-        let target = self.pivot.len().min(128);
+        let target = self.pivot.len().min(512);
         while self.indexed_etas < target {
             let k = self.indexed_etas;
-            let k_u32 = u32::try_from(k).unwrap_or(127);
-            let bit = 1_u128 << k_u32;
+            let word = k >> 7;
+            let bit_idx = u32::try_from(k & 127).unwrap_or(127);
+            let bit = 1_u128 << bit_idx;
             let begin = *self.start.get(k).ok_or(missing)? as usize;
             let end = *self.start.get(k + 1).ok_or(missing)? as usize;
             for &row in self.index.get(begin..end).ok_or(missing)? {
                 let mask = self.row_mask.get_mut(row.slot()).ok_or(missing)?;
-                if *mask == 0 {
+                if *mask == [0; 4] {
                     self.dirty_rows.push(row);
                 }
-                *mask |= bit;
+                if let Some(slot) = mask.get_mut(word) {
+                    *slot |= bit;
+                }
             }
             self.indexed_etas += 1;
         }
@@ -427,47 +430,95 @@ impl Etas {
         let mut touched: u64 = 0;
 
         match mode {
-            scattered::Mode::Sparse
-                if x.tracking() == scattered::Index::Exact && self.pivot.len() <= 128 =>
-            {
+            scattered::Mode::Sparse if x.tracking() == scattered::Index::Exact => {
                 self.sync_row_mask(x.values().len(), missing)?;
                 let (x_values, x_member, x_index) = x.sparse_parts_mut();
-                let mut active: u128 = 0;
+                let (mut a0, mut a1, mut a2, mut a3) = (0_u128, 0_u128, 0_u128, 0_u128);
                 for &row in x_index.iter() {
-                    if let Some(&mask) = self.row_mask.get(row.slot()) {
-                        active |= mask;
+                    if let Some(&[m0, m1, m2, m3]) = self.row_mask.get(row.slot()) {
+                        a0 |= m0;
+                        a1 |= m1;
+                        a2 |= m2;
+                        a3 |= m3;
                     }
                 }
-                while active != 0 {
-                    let k_u32 = active.trailing_zeros();
-                    let bit = 1_u128 << k_u32;
-                    active &= !bit;
-                    let k = usize::try_from(k_u32).map_err(|_| missing)?;
-                    let pivot = *self.pivot.get(k).ok_or(missing)?;
-                    let begin = *self.start.get(k).ok_or(missing)? as usize;
-                    let end = *self.start.get(k + 1).ok_or(missing)? as usize;
-                    let rows = self.index.get(begin..end).ok_or(missing)?;
-                    let multipliers = self.value.get(begin..end).ok_or(missing)?;
-                    let mut sum = 0.0;
-                    for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                        if let Some(&v) = x_values.get(row.slot()) {
-                            sum += multiplier * v;
+                let mut active = [a0, a1, a2, a3];
+                for word in 0..4_usize {
+                    let word_base = word << 7;
+                    loop {
+                        let bits = active.get(word).copied().unwrap_or(0);
+                        if bits == 0 {
+                            break;
+                        }
+                        let bit_idx = bits.trailing_zeros();
+                        if let Some(slot) = active.get_mut(word) {
+                            *slot &= !(1_u128 << bit_idx);
+                        }
+                        let k = word_base + usize::try_from(bit_idx).map_err(|_| missing)?;
+                        let pivot = *self.pivot.get(k).ok_or(missing)?;
+                        let begin = *self.start.get(k).ok_or(missing)? as usize;
+                        let end = *self.start.get(k + 1).ok_or(missing)? as usize;
+                        let rows = self.index.get(begin..end).ok_or(missing)?;
+                        let multipliers = self.value.get(begin..end).ok_or(missing)?;
+                        let mut sum = 0.0;
+                        for (&row, &multiplier) in rows.iter().zip(multipliers) {
+                            if let Some(&v) = x_values.get(row.slot()) {
+                                sum += multiplier * v;
+                            }
+                        }
+                        touched += 1 + rows.len() as u64;
+
+                        if sum != 0.0 {
+                            let pivot_slot = pivot.slot();
+                            if x_member.insert(u32::try_from(pivot_slot).unwrap_or(u32::MAX)) {
+                                x_index.push(pivot);
+                            }
+                            *x_values.get_mut(pivot_slot).ok_or(missing)? += -sum;
+                            if let Some(&mask) = self.row_mask.get(pivot_slot) {
+                                let after = bit_idx
+                                    .checked_add(1)
+                                    .and_then(|shift| 1_u128.checked_shl(shift))
+                                    .map_or(0, |b| !(b - 1));
+                                if let Some((dst, m)) = active.get_mut(word).zip(mask.get(word)) {
+                                    *dst |= m & after;
+                                }
+                                for (dst, &m) in active
+                                    .get_mut((word + 1)..4)
+                                    .unwrap_or_default()
+                                    .iter_mut()
+                                    .zip(mask.get((word + 1)..4).unwrap_or_default())
+                                {
+                                    *dst |= m;
+                                }
+                            }
                         }
                     }
-                    touched += 1 + rows.len() as u64;
-
-                    if sum != 0.0 {
-                        let pivot_slot = pivot.slot();
-                        if x_member.insert(u32::try_from(pivot_slot).unwrap_or(u32::MAX)) {
-                            x_index.push(pivot);
+                }
+                if self.pivot.len() > 512
+                    && let (Some(tail_pivots), Some(tail_starts)) =
+                        (self.pivot.get(512..), self.start.get(512..))
+                {
+                    for (&pivot, span) in tail_pivots.iter().zip(tail_starts.windows(2)) {
+                        let &[begin, end] = span else {
+                            return Err(missing);
+                        };
+                        let (begin, end) = (begin as usize, end as usize);
+                        let rows = self.index.get(begin..end).ok_or(missing)?;
+                        let multipliers = self.value.get(begin..end).ok_or(missing)?;
+                        let mut sum = 0.0;
+                        for (&row, &multiplier) in rows.iter().zip(multipliers) {
+                            if let Some(&v) = x_values.get(row.slot()) {
+                                sum += multiplier * v;
+                            }
                         }
-                        *x_values.get_mut(pivot_slot).ok_or(missing)? += -sum;
-                        if let Some(&mask) = self.row_mask.get(pivot_slot) {
-                            let after = k_u32
-                                .checked_add(1)
-                                .and_then(|shift| 1_u128.checked_shl(shift))
-                                .map_or(0, |b| !(b - 1));
-                            active |= mask & after;
+                        touched += 1 + rows.len() as u64;
+
+                        if sum != 0.0 {
+                            let pivot_slot = pivot.slot();
+                            if x_member.insert(u32::try_from(pivot_slot).unwrap_or(u32::MAX)) {
+                                x_index.push(pivot);
+                            }
+                            *x_values.get_mut(pivot_slot).ok_or(missing)? += -sum;
                         }
                     }
                 }
