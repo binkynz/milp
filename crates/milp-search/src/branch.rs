@@ -157,8 +157,14 @@ pub(crate) mod reliability {
                         .pseudocosts
                         .estimate(column, branch::Direction::Up, dist_up);
                     (
-                        self.pseudocosts
-                            .hybrid_score(column, down, up, dist_down, dist_up),
+                        self.pseudocosts.hybrid_score_with_mode(
+                            column,
+                            down,
+                            up,
+                            dist_down,
+                            dist_up,
+                            self.settings.branching.hybrid,
+                        ),
                         *candidate,
                     )
                 })

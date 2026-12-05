@@ -19,11 +19,20 @@ pub(crate) mod child {
     use crate::state;
     use crate::tree::{constants, lowered};
 
+    /// Whether a neighbourhood child runs for the best incumbent or stops on its first feasible point.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) enum ChildStop {
+        #[default]
+        Best,
+        FirstIncumbent,
+    }
+
     pub(crate) struct ChildSpec<'a, K: state::Domain> {
         pub(crate) parent: &'a K,
         pub(crate) level: level::View,
         pub(crate) held: Vec<hold::Hold>,
         pub(crate) cutoff: Option<point::Point>,
+        pub(crate) stop: ChildStop,
         pub(crate) running: K::Method,
     }
 
@@ -252,7 +261,9 @@ pub(crate) mod child {
                         break false;
                     }
                 }
-                if !milp_core::space::shared::Shared::open(&state) {
+                if !milp_core::space::shared::Shared::open(&state)
+                    || (self.spec.stop == ChildStop::FirstIncumbent && state.incumbent().is_some())
+                {
                     break true;
                 }
             };
@@ -321,7 +332,7 @@ pub mod run {
     use milp_core::certificate::proof;
     use milp_core::control::{self, tally, work};
     use milp_core::invariant;
-    use milp_core::model::{level, problem};
+    use milp_core::model::{column, level, problem};
     use milp_core::space::method as core_method;
     use milp_core::space::{self, point, record};
 
@@ -330,7 +341,7 @@ pub mod run {
     use crate::member::neighbourhood::{self, child, searched};
     use crate::portfolio::method;
     use crate::state;
-    use crate::tree::{constants, lowered};
+    use crate::tree::{constants, lowered, propagate};
 
     /// Shared neighbourhood runner used by post-member polish, root RENS, and tree-node RINS.
     pub struct Run<'p, A: lowered::Lowered> {
@@ -408,8 +419,123 @@ pub mod run {
                     acceptor: request.acceptor,
                     child_mip,
                     cutoff: Some(inward),
+                    stop: child::ChildStop::Best,
                     integers,
                     fixed,
+                    cap: request.cap,
+                    mode: request.mode,
+                },
+            )
+        }
+
+        pub(crate) fn search_soft<K>(
+            &mut self,
+            state: &state::MipState<K>,
+            request: SearchRequest<'_, A>,
+        ) -> Result<searched::Searched<A::Witness>, invariant::Error>
+        where
+            K: state::Domain<Method = method::Kind, Witness = A::Witness>,
+        {
+            let inward = request.acceptor.exact_inward(request.kept.clone());
+            let near = inward.as_ref().and_then(|point| {
+                heur_neighbourhood::Neighbourhood::soft_of(
+                    request.mip,
+                    point,
+                    request.reference,
+                    self.settings.floor,
+                )
+            });
+            let (Some(inward), Some(near)) = (inward, near) else {
+                return Ok(searched::Searched::skipped("foreign", 0, 0));
+            };
+            let (integers, fixed) = (near.integers(), near.fixed().len());
+            let child_mip = match near.reaches(self.settings.floor) {
+                true => near.child(request.mip),
+                false => None,
+            };
+            let Some(child_mip) = child_mip else {
+                return Ok(searched::Searched::skipped("floor", integers, fixed));
+            };
+
+            self.run_child(
+                state,
+                ChildCall {
+                    mip: request.mip,
+                    acceptor: request.acceptor,
+                    child_mip,
+                    cutoff: Some(inward),
+                    stop: child::ChildStop::Best,
+                    integers,
+                    fixed,
+                    cap: request.cap,
+                    mode: request.mode,
+                },
+            )
+        }
+
+        pub(crate) fn search_local_branching<K>(
+            &mut self,
+            state: &state::MipState<K>,
+            request: LocalBranchingRequest<'_, A>,
+        ) -> Result<searched::Searched<A::Witness>, invariant::Error>
+        where
+            K: state::Domain<Method = method::Kind, Witness = A::Witness>,
+        {
+            let Some(inward) = request.acceptor.exact_inward(request.kept.clone()) else {
+                return Ok(searched::Searched::skipped("foreign", 0, 0));
+            };
+            let Some((child_mip, binaries)) =
+                heur_neighbourhood::LocalBranching::child(request.mip, &inward, request.k)
+            else {
+                return Ok(searched::Searched::skipped("floor", 0, 0));
+            };
+
+            self.run_child(
+                state,
+                ChildCall {
+                    mip: request.mip,
+                    acceptor: request.acceptor,
+                    child_mip,
+                    cutoff: Some(inward),
+                    stop: child::ChildStop::Best,
+                    integers: binaries,
+                    fixed: 0,
+                    cap: request.cap,
+                    mode: request.mode,
+                },
+            )
+        }
+
+        pub(crate) fn search_proximity<K>(
+            &mut self,
+            state: &state::MipState<K>,
+            request: ProximityRequest<'_, A>,
+        ) -> Result<searched::Searched<A::Witness>, invariant::Error>
+        where
+            K: state::Domain<Method = method::Kind, Witness = A::Witness>,
+        {
+            let Some(inward) = request.acceptor.exact_inward(request.kept.clone()) else {
+                return Ok(searched::Searched::skipped("foreign", 0, 0));
+            };
+            let Some((child_mip, binaries)) = heur_neighbourhood::Proximity::child(
+                request.mip,
+                &inward,
+                request.level,
+                request.target_linear,
+            ) else {
+                return Ok(searched::Searched::skipped("floor", 0, 0));
+            };
+
+            self.run_child(
+                state,
+                ChildCall {
+                    mip: request.mip,
+                    acceptor: request.acceptor,
+                    child_mip,
+                    cutoff: None,
+                    stop: child::ChildStop::FirstIncumbent,
+                    integers: binaries,
+                    fixed: 0,
                     cap: request.cap,
                     mode: request.mode,
                 },
@@ -447,6 +573,7 @@ pub mod run {
                     acceptor: request.acceptor,
                     child_mip,
                     cutoff: None,
+                    stop: child::ChildStop::Best,
                     integers,
                     fixed,
                     cap: request.cap,
@@ -482,6 +609,7 @@ pub mod run {
                     level: milp_core::space::shared::Shared::level(state),
                     held: state.held().to_vec(),
                     cutoff: call.cutoff,
+                    stop: call.stop,
                     running: method::Kind::Improvement,
                 },
                 child::ChildLimits {
@@ -653,7 +781,11 @@ pub mod run {
                 return Ok(spent);
             };
             let mut value = value;
-            let (mut ran_out, mut lowered) = (None, false);
+            let (mut ran_out, mut lowered, mut last_outcome) = (None, false, None);
+            let mode = match shadow {
+                true => RunMode::Shadow,
+                false => RunMode::Active,
+            };
             for _ in 0..left {
                 if milp_core::space::shared::Shared::bound(state)
                     .is_some_and(|bound| bound >= proof::Proven::Bound(value))
@@ -675,59 +807,156 @@ pub mod run {
                         reference: steer.point(),
                         kept: &kept,
                         cap,
-                        mode: match shadow {
-                            true => RunMode::Shadow,
-                            false => RunMode::Active,
-                        },
+                        mode,
                     },
                 )?;
-                searched.record(level.id(), shadow, value, cap);
-                if let Some(error) = searched.failed() {
-                    if !shadow {
-                        return Err(error);
-                    }
-                    tracing::warn!(
-                        target: "crate::neighbourhood",
-                        at = error.at(),
-                        "neighbourhood failed"
-                    );
-                }
-                if !shadow {
-                    milp_core::space::record::Recorder::time(
-                        state.domain_mut(),
-                        record::Span::Action(took.elapsed()),
-                    );
-                    spent = spent.add(
-                        self.charge(
-                            state,
-                            searched
-                                .counted()
-                                .counts()
-                                .add(tally::Tally::improved(searched.spent())),
-                            searched.spent(),
-                        ),
-                    );
-                }
+                last_outcome = Some(searched.outcome());
                 ran_out = (searched.outcome() == "open" && searched.spent() >= cap).then_some(cap);
-                let Some(found) = searched.into_found().filter(|found| found.worth < value) else {
+                let improved = self.finish_child(
+                    state,
+                    searched,
+                    level.id(),
+                    (mode, cap, took),
+                    (&mut spent, &mut kept, &mut value),
+                )?;
+                if !improved {
                     break;
-                };
-                lowered = true;
-                (kept, value) = (found.solution.point().clone(), found.worth);
-                if !shadow {
-                    let span = tracing::debug_span!(
-                        "heuristic",
-                        point = control::Point::Heuristic.name(),
-                        heuristic = "neighbourhood",
-                    );
-                    span.in_scope(|| {
-                        state.advancing(method::Kind::Improvement);
-                        milp_core::space::shared::Shared::offer(state, found.solution);
-                    });
                 }
+                lowered = true;
             }
             if carried == neighbourhood::Reference::Level {
                 self.cursor.ran_out = ran_out.filter(|_| !lowered);
+            }
+
+            if !lowered
+                && !shadow
+                && milp_core::space::shared::Shared::open(state)
+                && !net.fired()
+                && beyond.less(spent).get() > 0
+            {
+                let settings = self.run.settings();
+                if settings.soft_rins == propagate::Switch::On && last_outcome == Some("floor") {
+                    let soft_cap = work::Units::new(cap.get() / 2)
+                        .max(self.run.grain())
+                        .min(beyond.less(spent));
+                    if soft_cap.get() > 0 {
+                        let took = Instant::now();
+                        let searched = self.run.search_soft(
+                            state,
+                            SearchRequest {
+                                mip: &mip,
+                                acceptor: &acceptor,
+                                reference: steer.point(),
+                                kept: &kept,
+                                cap: soft_cap,
+                                mode,
+                            },
+                        )?;
+                        lowered = self.finish_child(
+                            state,
+                            searched,
+                            level.id(),
+                            (mode, soft_cap, took),
+                            (&mut spent, &mut kept, &mut value),
+                        )?;
+                    }
+                }
+                if !lowered
+                    && settings.proximity == propagate::Switch::On
+                    && beyond.less(spent).get() > 0
+                    && let Some(target_linear) = proximity_target(&mip, state, level.id(), value)
+                {
+                    let prox_cap = cap
+                        .min(work::Units::new(self.run.grain().get().saturating_mul(16)))
+                        .min(beyond.less(spent));
+                    if prox_cap.get() > 0 {
+                        let took = Instant::now();
+                        let searched = self.run.search_proximity(
+                            state,
+                            ProximityRequest {
+                                mip: &mip,
+                                acceptor: &acceptor,
+                                kept: &kept,
+                                level: level.id(),
+                                target_linear,
+                                cap: prox_cap,
+                                mode,
+                            },
+                        )?;
+                        lowered = self.finish_child(
+                            state,
+                            searched,
+                            level.id(),
+                            (mode, prox_cap, took),
+                            (&mut spent, &mut kept, &mut value),
+                        )?;
+                    }
+                }
+                if !lowered
+                    && settings.local_branching == propagate::Switch::On
+                    && beyond.less(spent).get() > 0
+                {
+                    let binaries = heur_neighbourhood::LocalBranching::binaries(&mip);
+                    let k = usize::try_from(settings.radius)
+                        .unwrap_or(20)
+                        .min(binaries / 4)
+                        .max(4);
+                    let lb_cap = cap
+                        .min(work::Units::new(self.run.grain().get().saturating_mul(16)))
+                        .min(beyond.less(spent));
+                    if binaries > k && lb_cap.get() > 0 {
+                        let took = Instant::now();
+                        let searched = self.run.search_local_branching(
+                            state,
+                            LocalBranchingRequest {
+                                mip: &mip,
+                                acceptor: &acceptor,
+                                kept: &kept,
+                                k,
+                                cap: lb_cap,
+                                mode,
+                            },
+                        )?;
+                        let outcome = searched.outcome();
+                        lowered = self.finish_child(
+                            state,
+                            searched,
+                            level.id(),
+                            (mode, lb_cap, took),
+                            (&mut spent, &mut kept, &mut value),
+                        )?;
+                        if !lowered
+                            && outcome == "none"
+                            && let Some(wide_k) = k.checked_mul(2).filter(|wide| *wide < binaries)
+                            && beyond.less(spent) >= self.run.grain()
+                        {
+                            let wide_cap = cap
+                                .min(work::Units::new(self.run.grain().get().saturating_mul(16)))
+                                .min(beyond.less(spent));
+                            if wide_cap.get() > 0 {
+                                let took = Instant::now();
+                                let searched = self.run.search_local_branching(
+                                    state,
+                                    LocalBranchingRequest {
+                                        mip: &mip,
+                                        acceptor: &acceptor,
+                                        kept: &kept,
+                                        k: wide_k,
+                                        cap: wide_cap,
+                                        mode,
+                                    },
+                                )?;
+                                let _ = self.finish_child(
+                                    state,
+                                    searched,
+                                    level.id(),
+                                    (mode, wide_cap, took),
+                                    (&mut spent, &mut kept, &mut value),
+                                )?;
+                            }
+                        }
+                    }
+                }
             }
 
             Ok(spent)
@@ -850,10 +1079,138 @@ pub mod run {
         acceptor: &'a A,
         child_mip: problem::MipProblem,
         cutoff: Option<point::Point>,
+        stop: child::ChildStop,
         integers: usize,
         fixed: usize,
         cap: work::Units,
         mode: RunMode,
+    }
+
+    pub(crate) struct LocalBranchingRequest<'a, A> {
+        pub(crate) mip: &'a problem::MipProblem,
+        pub(crate) acceptor: &'a A,
+        pub(crate) kept: &'a point::Point,
+        pub(crate) k: usize,
+        pub(crate) cap: work::Units,
+        pub(crate) mode: RunMode,
+    }
+
+    pub(crate) struct ProximityRequest<'a, A> {
+        pub(crate) mip: &'a problem::MipProblem,
+        pub(crate) acceptor: &'a A,
+        pub(crate) kept: &'a point::Point,
+        pub(crate) level: level::Id,
+        pub(crate) target_linear: i128,
+        pub(crate) cap: work::Units,
+        pub(crate) mode: RunMode,
+    }
+
+    impl<'p, A: lowered::Lowered> neighbourhood::Neighbourhood<'p, A> {
+        fn finish_child<K>(
+            &self,
+            state: &mut state::MipState<K>,
+            searched: searched::Searched<A::Witness>,
+            level_id: level::Id,
+            (mode, cap, took): (RunMode, work::Units, Instant),
+            (spent, kept, value): (
+                &mut work::Units,
+                &mut point::Point,
+                &mut milp_core::model::value::Value,
+            ),
+        ) -> Result<bool, invariant::Error>
+        where
+            K: state::Domain<Method = method::Kind, Witness = A::Witness>,
+        {
+            let shadow = mode == RunMode::Shadow;
+            searched.record(level_id, shadow, *value, cap);
+            if let Some(error) = searched.failed() {
+                if !shadow {
+                    return Err(error);
+                }
+                tracing::warn!(
+                    target: "crate::neighbourhood",
+                    at = error.at(),
+                    "neighbourhood failed"
+                );
+            }
+            if !shadow {
+                milp_core::space::record::Recorder::time(
+                    state.domain_mut(),
+                    record::Span::Action(took.elapsed()),
+                );
+                *spent = spent.add(
+                    self.charge(
+                        state,
+                        searched
+                            .counted()
+                            .counts()
+                            .add(tally::Tally::improved(searched.spent())),
+                        searched.spent(),
+                    ),
+                );
+            }
+            let Some(found) = searched.into_found().filter(|found| found.worth < *value) else {
+                return Ok(false);
+            };
+            (*kept, *value) = (found.solution.point().clone(), found.worth);
+            if !shadow {
+                let span = tracing::debug_span!(
+                    "heuristic",
+                    point = control::Point::Heuristic.name(),
+                    heuristic = "neighbourhood",
+                );
+                span.in_scope(|| {
+                    state.advancing(method::Kind::Improvement);
+                    milp_core::space::shared::Shared::offer(state, found.solution);
+                });
+            }
+
+            Ok(true)
+        }
+    }
+
+    fn proximity_target<K: state::Domain>(
+        mip: &problem::MipProblem,
+        state: &state::MipState<K>,
+        level_id: level::Id,
+        value: milp_core::model::value::Value,
+    ) -> Option<i128> {
+        let listed = mip.objectives().level(level_id)?;
+        let offset = listed.offset();
+        let has_continuous = mip
+            .columns()
+            .iter()
+            .any(|(_, c)| c.integrality() == column::Integrality::Continuous);
+        let cur_lin = if has_continuous {
+            value.ceil().checked_sub(offset)?
+        } else {
+            value.integral()?.checked_sub(offset)?
+        };
+        let bnd_lin = match milp_core::space::shared::Shared::bound(state) {
+            Some(proof::Proven::Bound(bnd)) => {
+                let raw = if has_continuous {
+                    bnd.floor()
+                } else {
+                    bnd.ceil()
+                };
+                raw.checked_sub(offset)?
+            }
+            _ => return None,
+        };
+        if cur_lin <= bnd_lin {
+            return None;
+        }
+        let gap = cur_lin.saturating_sub(bnd_lin);
+        let scale = cur_lin
+            .saturating_abs()
+            .max(bnd_lin.saturating_abs())
+            .max(1);
+        if gap > 4 && gap.saturating_mul(5) > scale {
+            return None;
+        }
+        let step = if gap <= 4 { 1 } else { (gap / 4).max(1) };
+
+        Some(cur_lin.saturating_sub(step))
     }
 }
 pub mod searched {
@@ -1171,6 +1528,14 @@ pub struct Settings {
     pub stall: Stall,
     /// Rule for skipping carried references that previously ran out of budget.
     pub spent: Spent,
+    /// Allow soft RINS ranking fallback when strict agreement falls short of `floor`.
+    pub soft_rins: crate::tree::propagate::Switch,
+    /// Run a local-branching Hamming-ball child MIP when RINS fails to improve.
+    pub local_branching: crate::tree::propagate::Switch,
+    /// Run a proximity-search feasibility child MIP when RINS fails to improve on tight gaps.
+    pub proximity: crate::tree::propagate::Switch,
+    /// Hamming-ball radius `k` used for local branching.
+    pub radius: u32,
 }
 
 impl Default for Settings {
@@ -1187,6 +1552,10 @@ impl Default for Settings {
             start: Start::Any,
             stall: Stall::Off,
             spent: Spent::Off,
+            soft_rins: crate::tree::propagate::Switch::Off,
+            local_branching: crate::tree::propagate::Switch::Off,
+            proximity: crate::tree::propagate::Switch::Off,
+            radius: 20,
         }
     }
 }

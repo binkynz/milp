@@ -89,12 +89,13 @@ mod clause {
             depth: u32,
             mut work: work::Units,
             fixpoint: &mut Option<root::Fixpoint>,
-        ) -> Result<(Option<domain::Domain>, work::Units), invariant::Error> {
+        ) -> Result<(Option<(domain::Domain, u64)>, work::Units), invariant::Error> {
             const MAX_ROUNDS: usize = 4;
             let settings = self.context.settings().propagation.conflict;
             let weights = self.context.weights();
             let level = self.shared.level().id();
             let mut remaining = settings.sweep;
+            let mut clause_tightenings: u64 = 0;
 
             for _ in 0..MAX_ROUNDS {
                 if remaining == 0 || self.tree.clauses().is_empty() {
@@ -130,6 +131,7 @@ mod clause {
                 if changes.is_empty() {
                     break;
                 }
+                clause_tightenings = clause_tightenings.saturating_add(changes.len() as u64);
                 let entries = domain.entries(&changes);
                 self.shared.count(tally::Tally::narrowing(entries));
                 work = work.add(weights.narrowed(entries));
@@ -168,6 +170,8 @@ mod clause {
                     } => {
                         let row_changed = !prop_changes.is_empty();
                         if row_changed {
+                            clause_tightenings =
+                                clause_tightenings.saturating_add(prop_changes.len() as u64);
                             match self.lp.propagate(&prop_changes, &log, depth)? {
                                 lp::Arrival::Ready => domain = next,
                                 lp::Arrival::Empty => {
@@ -186,9 +190,12 @@ mod clause {
                                 domain: after_store,
                                 tightened,
                                 fixpoint: next_fixpoint,
+                                tightenings: stored_tightenings,
                             } => {
                                 domain = after_store;
                                 *fixpoint = next_fixpoint;
+                                clause_tightenings =
+                                    clause_tightenings.saturating_add(stored_tightenings);
                                 if !row_changed && tightened == stored::Tightened::No {
                                     break;
                                 }
@@ -198,7 +205,7 @@ mod clause {
                 }
             }
 
-            Ok((Some(domain), work))
+            Ok((Some((domain, clause_tightenings)), work))
         }
 
         // Runs exact first-UIP conflict resolution over the trail when `Learning::On` and `depth > 0`,
@@ -324,6 +331,7 @@ mod stored {
             domain: domain::Domain,
             tightened: Tightened,
             fixpoint: Option<root::Fixpoint>,
+            tightenings: u64,
         },
     }
 
@@ -366,6 +374,7 @@ mod stored {
             let mut row_complete = initial_completion == propagation::Completion::Complete;
             let mut store_complete = true;
             let mut tightened = Tightened::No;
+            let mut tightenings: u64 = 0;
             let mut next_seed = initial_seed;
 
             for round in 0..MAX_ROUNDS {
@@ -389,6 +398,7 @@ mod stored {
                     break;
                 }
                 tightened = Tightened::Yes;
+                tightenings = tightenings.saturating_add(stored_changed.len() as u64);
 
                 let steering = self.lp.trail().steering();
                 let (formulation, engine) = self.lp.parts();
@@ -426,6 +436,7 @@ mod stored {
                         if row_changes.is_empty() {
                             break;
                         }
+                        tightenings = tightenings.saturating_add(row_changes.len() as u64);
                         match self.lp.propagate(&row_changes, &log, depth)? {
                             lp::Arrival::Ready => {
                                 debug_assert!(
@@ -461,6 +472,7 @@ mod stored {
                     domain,
                     tightened,
                     fixpoint,
+                    tightenings,
                 },
                 work,
             ))
@@ -567,6 +579,7 @@ where
         let node = next.into_node();
         let depth = node.depth();
         let value = self.shared.value();
+        self.tree.set_last_inference(0);
         self.tree.clear_current_fixpoint();
         let parent_fixpoint = self.tree.take_arriving_fixpoint();
         if self.tree.dominated(node.bound(), value) {
@@ -645,7 +658,7 @@ where
                     tally::Priced::visit(propagated.touched()),
                 )),
             );
-        let (domain, touched, completion, store_seed) = match propagated {
+        let (domain, touched, completion, store_seed, row_tightenings) = match propagated {
             propagation::Propagated::Empty {
                 touched,
                 source,
@@ -678,7 +691,13 @@ where
                         "the trail holds the engine's boxes after propagation"
                     );
                     let store_seed = stored::merge_changed(seed, &changes);
-                    (domain, touched, completion, store_seed)
+                    (
+                        domain,
+                        touched,
+                        completion,
+                        store_seed,
+                        changes.len() as u64,
+                    )
                 }
                 Ok(lp::Arrival::Empty) => {
                     self.closed(record::Site::BoxEmpty, depth);
@@ -687,14 +706,17 @@ where
                 Err(error) => return (Err(error), pre_work.add(weights.visit(touched))),
             },
         };
-        let (domain, stored_work, mut node_fixpoint) =
+        let (domain, stored_work, mut node_fixpoint, stored_tightenings) =
             match self.propagate_stored(domain, store_seed, depth, completion) {
                 Ok((
                     stored::StoredOutcome::Open {
-                        domain, fixpoint, ..
+                        domain,
+                        fixpoint,
+                        tightenings,
+                        ..
                     },
                     work,
-                )) => (domain, work, fixpoint),
+                )) => (domain, work, fixpoint, tightenings),
                 Ok((stored::StoredOutcome::Empty, work)) => {
                     return (pruned(), pre_work.add(weights.visit(touched)).add(work));
                 }
@@ -708,11 +730,20 @@ where
             self.tree.record_root_fixpoint(root_fixpoint);
         }
         let work = pre_work.add(weights.visit(touched)).add(stored_work);
-        let (domain, work) = match self.learned(&node, domain, work, &mut node_fixpoint) {
-            Ok((Some(domain), work)) => (domain, work),
-            Ok((None, work)) => return (pruned(), work),
-            Err(error) => return (Err(error), pre_work.add(weights.visit(touched))),
-        };
+        let (domain, clause_tightenings, work) =
+            match self.learned(&node, domain, work, &mut node_fixpoint) {
+                Ok((Some((domain, clause_tightenings)), work)) => {
+                    (domain, clause_tightenings, work)
+                }
+                Ok((None, work)) => return (pruned(), work),
+                Err(error) => return (Err(error), pre_work.add(weights.visit(touched))),
+            };
+        if node.origin().is_some() {
+            let inferred = row_tightenings
+                .saturating_add(stored_tightenings)
+                .saturating_add(clause_tightenings);
+            self.tree.set_last_inference(inferred);
+        }
         self.shared.count(
             tally::Tally::trail(self.lp.take_trailed()).add(tally::Tally::apart(
                 tally::Apart::undo(self.lp.take_untrailed()),
@@ -746,7 +777,7 @@ where
         domain: domain::Domain,
         work: work::Units,
         fixpoint: &mut Option<root::Fixpoint>,
-    ) -> Result<(Option<domain::Domain>, work::Units), invariant::Error> {
+    ) -> Result<(Option<(domain::Domain, u64)>, work::Units), invariant::Error> {
         let at = || invariant::Error::new(&"search::visit::learned");
         let depth = node.depth();
         let settings = self.context.settings().propagation.conflict;
@@ -754,6 +785,7 @@ where
         let level = self.shared.level().id();
         let mut domain = domain;
         let mut work = work;
+        let mut tightenings: u64 = 0;
 
         if settings.proofs == conflict::Switch::On {
             let swept = propagator::Propagator::new(
@@ -824,8 +856,9 @@ where
 
         if settings.clauses == conflict::Learning::On {
             match self.propagate_clauses(domain, depth, work, fixpoint)? {
-                (Some(left), spent) => {
+                (Some((left, clause_tightenings)), spent) => {
                     domain = left;
+                    tightenings = tightenings.saturating_add(clause_tightenings);
                     work = spent;
                 }
                 (None, spent) => return Ok((None, spent)),
@@ -885,7 +918,7 @@ where
             "the trail holds the engine's boxes after what was learned is read"
         );
 
-        Ok((Some(domain), work))
+        Ok((Some((domain, tightenings)), work))
     }
 
     fn emptied(

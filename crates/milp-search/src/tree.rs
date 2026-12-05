@@ -711,17 +711,17 @@ mod metrics {
     use milp_core::space::point;
 
     use crate::tree::settings::tree as setting;
-    use crate::tree::{self, approach};
+    use crate::tree::{self, DuePolicy, RinsCadence, RinsGate, approach};
 
     impl tree::Due {
         /// Observes node `nodes` at incumbent `value`, lending `point()` when `settings`' gate opens.
-        pub fn read(
+        pub(crate) fn read(
             &mut self,
             settings: setting::Tree,
             nodes: u64,
             value: Option<value::Value>,
             lends: tree::Lends,
-            tight_gap: bool,
+            policy: DuePolicy,
             point: impl FnOnce() -> point::Relaxed,
         ) {
             let setting::Tree::Rins {
@@ -743,8 +743,16 @@ mod metrics {
             }
             let counted = nodes.saturating_sub(opened);
             let since = nodes.saturating_sub(self.changed);
-            let min_req = min_nodes.get().map_or(0, u64::from);
-            let wait_req = wait.get().map_or(0, u64::from);
+            let (min_req, wait_req) = match policy.gate {
+                RinsGate::Early => (
+                    min_nodes.get().map_or(0, u64::from).min(2),
+                    wait.get().map_or(0, u64::from).min(1),
+                ),
+                RinsGate::Standard => (
+                    min_nodes.get().map_or(0, u64::from),
+                    wait.get().map_or(0, u64::from),
+                ),
+            };
             if counted < min_req || since < wait_req {
                 return;
             }
@@ -753,9 +761,9 @@ mod metrics {
             self.next = match period.get() {
                 None | Some(0) => u64::MAX,
                 Some(period) => {
-                    let step = match tight_gap {
-                        true => u64::from(period / 2).max(1),
-                        false => u64::from(period),
+                    let step = match policy.cadence {
+                        RinsCadence::TightGap => u64::from(period / 2).max(1),
+                        RinsCadence::Standard => u64::from(period),
                     };
                     nodes.saturating_add(step)
                 }
@@ -877,6 +885,11 @@ mod metrics {
             }
         }
 
+        /// Returns total node-action work recorded so far.
+        pub fn node_work(self) -> work::Units {
+            self.nodes
+        }
+
         /// Returns whether probe work has reached `share` of total node-action work.
         pub fn probes_reach(self, share: ratio::Ratio) -> bool {
             let probes = u128::from(self.probes.get());
@@ -975,7 +988,7 @@ mod storage {
 
     use milp_core::certificate::proof;
     use milp_core::control::{job, memory};
-    use milp_core::model::value;
+    use milp_core::model::{ratio, value};
 
     use crate::node::{self, bound, fork, queue};
     #[cfg(any(test, feature = "testing"))]
@@ -1286,6 +1299,45 @@ mod storage {
             (v - b) <= 0.05 * scale
         }
 
+        /// Returns whether `gate` admits per-node cutting planes at `current` bound and incumbent `value`.
+        pub fn admits_node_cuts(
+            &self,
+            current: bound::Bound,
+            value: Option<value::Value>,
+            gate: crate::tree::settings::NodeCutGate,
+        ) -> bool {
+            match gate {
+                crate::tree::settings::NodeCutGate::Always => true,
+                crate::tree::settings::NodeCutGate::GapOrRootStall { max_gap } => {
+                    self.cuts.root_cut_progress == super::RootCutProgress::Stalled
+                        || self.within_gap(current, value, max_gap)
+                }
+            }
+        }
+
+        fn within_gap(
+            &self,
+            current: bound::Bound,
+            value: Option<value::Value>,
+            max_gap: ratio::Ratio,
+        ) -> bool {
+            let floor = self
+                .least()
+                .into_iter()
+                .chain(self.frontier.stuck.iter().copied())
+                .chain([current])
+                .min()
+                .and_then(bound::Bound::known);
+            let (Some(value), Some(floor)) = (value, floor) else {
+                return false;
+            };
+            let v = value.approximate();
+            let b = floor.approximate();
+            let scale = v.abs().max(b.abs()).max(1.0);
+            let limit = f64::from(max_gap.numerator()) / f64::from(max_gap.denominator().get());
+            (v - b) <= limit * scale
+        }
+
         /// Returns the proven lower bound across every open, in-process, and stuck node.
         pub fn bound(&self) -> Option<proof::Proven> {
             let known = self
@@ -1591,9 +1643,9 @@ mod storage {
             use milp_core::space::point;
 
             use crate::heur::allowance;
-            use crate::tree;
             use crate::tree::settings;
             use crate::tree::settings::tree as setting;
+            use crate::tree::{self, DuePolicy, RinsCadence, RinsGate};
 
             fn rins(period: u32, min_nodes: u32, wait: u32) -> setting::Tree {
                 setting::Tree::Rins {
@@ -1633,7 +1685,10 @@ mod storage {
                             *node,
                             value(*node).map(value::Value::from),
                             lends(*node),
-                            false,
+                            DuePolicy {
+                                cadence: RinsCadence::Standard,
+                                gate: RinsGate::Standard,
+                            },
                             point,
                         );
                         due.take().is_some()
@@ -1691,7 +1746,10 @@ mod storage {
                             node,
                             Some(value::Value::from(10)),
                             tree::Lends::Yes,
-                            true,
+                            DuePolicy {
+                                cadence: RinsCadence::TightGap,
+                                gate: RinsGate::Standard,
+                            },
                             point,
                         );
                         due.take().is_some()
@@ -1765,6 +1823,27 @@ pub struct Plunging {
     current: u64,
 }
 
+/// RINS lending cadence mode for period sizing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RinsCadence {
+    Standard,
+    TightGap,
+}
+
+/// RINS lending gate policy controlling minimum-node and wait requirements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RinsGate {
+    Standard,
+    Early,
+}
+
+/// Combined RINS lending cadence and early-bypass policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DuePolicy {
+    pub(crate) cadence: RinsCadence,
+    pub(crate) gate: RinsGate,
+}
+
 /// Work spent in node actions that reached node processing, split by probes and node cuts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Spent {
@@ -1795,6 +1874,14 @@ struct Frontier {
     propagation: propagation::PropagationState,
 }
 
+/// Whether the level's root cutting-plane loop strictly improved the dual bound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RootCutProgress {
+    #[default]
+    Improved,
+    Stalled,
+}
+
 #[derive(Debug)]
 struct CutState {
     chunk: chunk::Chunk,
@@ -1807,6 +1894,8 @@ struct CutState {
     last_restart_node: u64,
     root_epoch: u32,
     pending_conflict_columns: Vec<column::Id>,
+    last_inference_count: u64,
+    root_cut_progress: RootCutProgress,
 }
 
 #[derive(Debug)]
@@ -1857,6 +1946,8 @@ impl Tree {
                 last_restart_node: 0,
                 root_epoch: init.epoch,
                 pending_conflict_columns: Vec::new(),
+                last_inference_count: 0,
+                root_cut_progress: RootCutProgress::Improved,
             },
             metrics: TreeMetrics {
                 spent: Spent::default(),
@@ -2050,6 +2141,18 @@ impl Tree {
         std::mem::take(&mut self.cuts.pending_conflict_columns)
     }
 
+    pub(crate) fn set_last_inference(&mut self, count: u64) {
+        self.cuts.last_inference_count = count;
+    }
+
+    pub(crate) fn take_last_inference(&mut self) -> u64 {
+        std::mem::take(&mut self.cuts.last_inference_count)
+    }
+
+    pub(crate) fn set_root_cut_progress(&mut self, progress: RootCutProgress) {
+        self.cuts.root_cut_progress = progress;
+    }
+
     // Restarts the open frontier back to a fresh root node carrying the global dual bound, global
     // fixings, learned cuts/clauses, and updated pseudocosts when bounded restart triggers fire
     // cleanly without any stuck bounds or active VIPR proof sink.
@@ -2155,12 +2258,12 @@ impl Tree {
         nodes: u64,
         value: Option<value::Value>,
         lends: Lends,
-        tight_gap: bool,
+        policy: DuePolicy,
         point: impl FnOnce() -> point::Relaxed,
     ) {
         self.metrics
             .due
-            .read(settings, nodes, value, lends, tight_gap, point);
+            .read(settings, nodes, value, lends, policy, point);
     }
 
     pub(crate) fn due_rens(

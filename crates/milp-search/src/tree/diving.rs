@@ -892,7 +892,7 @@ pub(crate) mod lp_jump {
 
     use crate::heur::{self, draw, first, jump};
     use crate::node::bound;
-    use crate::tree::lowered;
+    use crate::tree::{lowered, propagate};
 
     const MAX_COLS: usize = 20_000;
     const MAX_NONZEROS: u64 = 350_000;
@@ -983,8 +983,14 @@ pub(crate) mod lp_jump {
                 _ => (base_total / 2).max(128_000),
             };
 
-            let seeds: &[f64] = match (node_index, ncols <= 12_000) {
-                (0, true) => &[0.5, 0.25],
+            let extended = self.context.settings().diving.extended_no_inc == propagate::Switch::On;
+            let seed_limit = match extended {
+                true => 16_384_usize,
+                false => 12_000_usize,
+            };
+            let seeds: &[f64] = match (node_index, ncols <= seed_limit, extended) {
+                (0, true, true) => &[0.5, 0.25, 0.75],
+                (0, true, false) => &[0.5, 0.25],
                 _ => &[0.5],
             };
             for (attempt, &threshold) in seeds.iter().enumerate() {
@@ -1017,9 +1023,13 @@ pub(crate) mod lp_jump {
                     self.shared.count(tally::Tally::polished(read));
                 }
                 total_work = total_work.add(polish_work);
+                let mixed_cap = match extended {
+                    true => 12_000_usize,
+                    false => 8_000_usize,
+                };
                 let submit_ok = broken == 0
                     || (has_continuous
-                        && ncols <= 8_000
+                        && ncols <= mixed_cap
                         && attempt == 0
                         && broken <= (row_count / 2).max(4));
                 if let Some(found) = point
@@ -1061,7 +1071,19 @@ pub(crate) mod lp_jump {
             if !has_continuous && ncols < 500 {
                 return work::Units::new(0);
             }
-            if has_continuous && (node_index > 0 || ncols > 10_000 || nonzeros > 200_000) {
+            let scaled_polish =
+                self.context.settings().diving.scaled_polish == propagate::Switch::On;
+            if has_continuous
+                && match scaled_polish {
+                    true => {
+                        !matches!(node_index, 0 | 48)
+                            || (node_index == 48 && (ncols > 5_000 || nonzeros > 100_000))
+                            || ncols > 10_000
+                            || nonzeros > 200_000
+                    }
+                    false => node_index > 0 || ncols > 10_000 || nonzeros > 200_000,
+                }
+            {
                 return work::Units::new(0);
             }
             let level_id = self.shared.level().id();
@@ -1108,12 +1130,23 @@ pub(crate) mod lp_jump {
             if bnd_linear.is_some_and(|b| cur_linear <= b) {
                 return work::Units::new(0);
             }
-            if has_continuous && bnd_linear.is_none_or(|b| cur_linear.saturating_sub(b) > 20) {
+            let close_enough = |b: i128| {
+                let gap = cur_linear.saturating_sub(b);
+                if gap <= 20 {
+                    return true;
+                }
+                if !scaled_polish {
+                    return false;
+                }
+                let scale = cur_linear.saturating_abs().max(b.saturating_abs()).max(1);
+                gap.saturating_mul(20) <= scale
+            };
+            if has_continuous && !bnd_linear.is_some_and(close_enough) {
                 return work::Units::new(0);
             }
             // At mid-tree nodes (`node_index > 0`), only run polish jump when the integer gap is very
-            // small (`<= 20`) to focus on near-proven pure-integer subproblems.
-            if node_index > 0 && bnd_linear.is_none_or(|b| cur_linear.saturating_sub(b) > 20) {
+            // small (`<= 20`, or `<= 5%` when scaled_polish is on) to focus on near-proven subproblems.
+            if node_index > 0 && !bnd_linear.is_some_and(close_enough) {
                 return work::Units::new(0);
             }
 
@@ -1154,6 +1187,44 @@ pub(crate) mod lp_jump {
                     }
                     cur_linear = new_lin;
                     inc_seed = new_vec;
+                } else if scaled_polish
+                    && !improved
+                    && self.shared.open()
+                    && budget_entries >= init_est.saturating_add(64_000)
+                {
+                    let mid_target =
+                        cur_linear.saturating_sub((cur_linear.saturating_sub(bnd) / 2).max(1));
+                    if mid_target > bnd {
+                        let mid_cap = (budget_entries / 2)
+                            .max(init_est.saturating_add(128_000))
+                            .min(budget_entries);
+                        let (mw, mr, mimp) = self.jump_with_target(
+                            &bounds,
+                            &lp_seed,
+                            (&obj_terms, mid_target),
+                            (mid_cap, pass_idx, has_continuous),
+                        );
+                        total_work = total_work.add(mw);
+                        budget_entries = budget_entries.saturating_sub(mr);
+                        pass_idx = pass_idx.saturating_add(1);
+                        if mimp
+                            && let Some((new_lin, mut new_vec)) = self.current_incumbent_linear(
+                                &obj_terms,
+                                obj_offset,
+                                has_continuous,
+                            )
+                        {
+                            if has_continuous {
+                                merge_continuous(
+                                    self.lp.formulation().problem(),
+                                    &lp_seed,
+                                    &mut new_vec,
+                                );
+                            }
+                            cur_linear = new_lin;
+                            inc_seed = new_vec;
+                        }
+                    }
                 }
             }
 
@@ -1792,9 +1863,24 @@ pub(crate) mod restore {
         }
 
         fn no_incumbent_boost(&self) -> bool {
-            self.shared.incumbent().is_none()
-                && self.context.settings().diving.rapid == crate::tree::propagate::Switch::On
-                && self.lp.formulation().problem().columns().len() <= 8_192
+            let settings = &self.context.settings().diving;
+            if self.shared.incumbent().is_some()
+                || settings.rapid != crate::tree::propagate::Switch::On
+            {
+                return false;
+            }
+            let problem = self.lp.formulation().problem();
+            let ncols = problem.columns().len();
+            if settings.extended_no_inc == crate::tree::propagate::Switch::On {
+                let nonzeros: u64 = problem
+                    .rows()
+                    .iter()
+                    .map(|(_, r)| r.terms().len() as u64)
+                    .fold(0, u64::saturating_add);
+                ncols <= 16_384 && nonzeros <= 250_000
+            } else {
+                ncols <= 8_192
+            }
         }
 
         // The pivots the next LP may take: the per-solve cap, within the work the dive has left at
@@ -2395,9 +2481,12 @@ where
         if self.context.settings().diving.lp_jump == propagate::Switch::On
             && pass == settle::Pass::First
         {
-            if self.shared.incumbent().is_none()
-                && (is_root || matches!(tree.nodes_processed(), 4 | 16 | 48))
-            {
+            let extended = self.context.settings().diving.extended_no_inc == propagate::Switch::On;
+            let lp_jump_due = match extended {
+                true => is_root || matches!(tree.nodes_processed(), 4 | 16 | 48 | 128 | 320),
+                false => is_root || matches!(tree.nodes_processed(), 4 | 16 | 48),
+            };
+            if self.shared.incumbent().is_none() && lp_jump_due {
                 let jump_idx = match is_root {
                     true => 0,
                     false => tree.nodes_processed(),
@@ -2423,9 +2512,25 @@ where
             }
         }
         let nodes = self.shared.counters().nodes();
-        let no_inc_boost = self.shared.incumbent().is_none()
-            && self.context.settings().diving.rapid == propagate::Switch::On
-            && self.lp.formulation().problem().columns().len() <= 8_192;
+        let no_inc_boost = {
+            let settings = &self.context.settings().diving;
+            if self.shared.incumbent().is_some() || settings.rapid != propagate::Switch::On {
+                false
+            } else {
+                let problem = self.lp.formulation().problem();
+                let ncols = problem.columns().len();
+                if settings.extended_no_inc == propagate::Switch::On {
+                    let nonzeros: u64 = problem
+                        .rows()
+                        .iter()
+                        .map(|(_, r)| r.terms().len() as u64)
+                        .fold(0, u64::saturating_add);
+                    ncols <= 16_384 && nonzeros <= 250_000
+                } else {
+                    ncols <= 8_192
+                }
+            }
+        };
         let due = match no_inc_boost {
             true => {
                 node.place() == node::Place::Root
@@ -2520,11 +2625,22 @@ where
     }
 
     fn run_rapid(&mut self, vertex: &vertex::Vertex) -> work::Units {
-        const MAX_COLS: usize = 8_192;
-        const MAX_NONZEROS: u64 = 150_000;
+        let extended = self.context.settings().diving.extended_no_inc == propagate::Switch::On;
+        let (max_cols, max_nonzeros, starts) = match extended {
+            true => (
+                16_384_usize,
+                250_000_u64,
+                shift_propagate::StartSet::Extended,
+            ),
+            false => (
+                8_192_usize,
+                150_000_u64,
+                shift_propagate::StartSet::Standard,
+            ),
+        };
         let problem = self.lp.formulation().problem();
         let ncols = problem.columns().len();
-        if ncols > MAX_COLS {
+        if ncols > max_cols {
             return work::Units::new(0);
         }
         let nonzeros: u64 = problem
@@ -2532,13 +2648,13 @@ where
             .iter()
             .map(|(_, r)| r.terms().len() as u64)
             .fold(0, u64::saturating_add);
-        if nonzeros > MAX_NONZEROS {
+        if nonzeros > max_nonzeros {
             return work::Units::new(0);
         }
         let (bounds, lp_values) = self.read_rapid_state(vertex);
         let limit = nonzeros.saturating_mul(8).clamp(128_000, 2_000_000);
         let outcome = shift_propagate::ShiftPropagate::new(problem, self.shared.level().id())
-            .run(&bounds, &lp_values, limit);
+            .run_with_set(&bounds, &lp_values, limit, starts);
         let polish_work = self.context.weights().polish(outcome.touched);
         if outcome.touched > 0 {
             self.shared.count(tally::Tally::polished(outcome.touched));

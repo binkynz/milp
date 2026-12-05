@@ -288,7 +288,15 @@ pub(crate) mod asking {
         pub(super) fn finish(
             self,
             finished: Finished<'_>,
-        ) -> Result<(super::Phase, work::Units, Option<point::Relaxed>), invariant::Error> {
+        ) -> Result<
+            (
+                super::Phase,
+                work::Units,
+                Option<point::Relaxed>,
+                Option<value::Value>,
+            ),
+            invariant::Error,
+        > {
             let Finished {
                 objective,
                 position,
@@ -337,6 +345,7 @@ pub(crate) mod asking {
                 classed,
             });
             self.shared.record().event(record::Event::Solved);
+            let pre_cut_bound = objective.bound(&bound);
             let next = match context.families().is_empty() || context.net().fired() {
                 true => super::Phase::Open(super::Opening::open(
                     self.lp,
@@ -344,7 +353,7 @@ pub(crate) mod asking {
                         level,
                         position,
                         objective,
-                        reached: objective.bound(&bound),
+                        reached: pre_cut_bound,
                         chunk: *chunk,
                         separators: None,
                         local: local::Local::default(),
@@ -355,7 +364,7 @@ pub(crate) mod asking {
                 ))),
             };
 
-            Ok((next, work, lent))
+            Ok((next, work, lent, pre_cut_bound))
         }
 
         // The rounding dive from the root's first optimum. It runs in the action that finished the
@@ -522,6 +531,7 @@ pub(crate) mod rooting {
         pub(crate) work: work::Units,
         pub(crate) held: Option<lp::Mark>,
         pub(crate) lent: Option<point::Relaxed>,
+        pub(crate) pre_cut_bound: Option<value::Value>,
     }
 
     impl<'v, 'c, S, A> Rooting<'v, 'c, S, A>
@@ -589,7 +599,7 @@ pub(crate) mod rooting {
             let arrival = approach::Approach::replay(self.lp, decisions.iter().copied())?;
             let left = cap.saturating_sub(effort.pivots());
 
-            let (phase, work, held, lent) = match (arrival, left) {
+            let (phase, work, held, lent, pre_cut_bound) = match (arrival, left) {
                 (lp::Arrival::Empty, _) => {
                     let (_, _, work) =
                         Rooting::<S, A>::restore(self.lp, *holdout, boxes, self.context)?;
@@ -598,6 +608,7 @@ pub(crate) mod rooting {
                             level, position, self.lp, *chunk,
                         )),
                         work,
+                        None,
                         None,
                         None,
                     )
@@ -619,6 +630,7 @@ pub(crate) mod rooting {
                             },
                         )),
                         work,
+                        None,
                         None,
                         None,
                     )
@@ -652,7 +664,7 @@ pub(crate) mod rooting {
                         holdout: Box::new(holdout),
                         pending,
                     };
-                    (phase, work, held, None)
+                    (phase, work, held, None, None)
                 }
                 _ => {
                     let mut stretch = stretch.begun(|| {
@@ -675,7 +687,7 @@ pub(crate) mod rooting {
                         earlier,
                         analyzer,
                     } = self;
-                    let (phase, work, lent) = span.in_scope(|| {
+                    let (phase, work, lent, pre_cut_bound) = span.in_scope(|| {
                         Rooting::new(&mut *lp, &mut *shared, context, analyzer, earlier).solve(
                             SolveInput {
                                 objective,
@@ -691,7 +703,13 @@ pub(crate) mod rooting {
                     })?;
                     stretch.charge(work);
                     Rooting::<S, A>::engine(&mut stretch, lp, context, before);
-                    (Self::carried(phase, stretch), work, None, lent)
+                    (
+                        Self::carried(phase, stretch),
+                        work,
+                        None,
+                        lent,
+                        pre_cut_bound,
+                    )
                 }
             };
             Ok(Advanced {
@@ -700,6 +718,7 @@ pub(crate) mod rooting {
                 work,
                 held,
                 lent,
+                pre_cut_bound,
             })
         }
 
@@ -768,8 +787,15 @@ pub(crate) mod rooting {
         fn solve(
             mut self,
             input: SolveInput<'_>,
-        ) -> Result<(opening::Phase, work::Units, Option<point::Relaxed>), invariant::Error>
-        {
+        ) -> Result<
+            (
+                opening::Phase,
+                work::Units,
+                Option<point::Relaxed>,
+                Option<value::Value>,
+            ),
+            invariant::Error,
+        > {
             let SolveInput {
                 objective,
                 position,
@@ -874,6 +900,7 @@ pub(crate) mod rooting {
                         },
                         spent.work().add(asked).add(reading).add(restored),
                         None,
+                        None,
                     ))
                 }
                 chunk::Chunked::Optimal { vertex, bound } if scans => {
@@ -902,6 +929,7 @@ pub(crate) mod rooting {
                             },
                             spent.work(),
                             None,
+                            None,
                         ));
                     }
                     // No switch holds a row, so this is the LP of the problem less the rows it was
@@ -923,9 +951,10 @@ pub(crate) mod rooting {
                             },
                             spent.work().add(read),
                             None,
+                            None,
                         ));
                     }
-                    let (next, work, lent) = self.finish(asking::Finished {
+                    let (next, work, lent, pre_cut_bound) = self.finish(asking::Finished {
                         objective,
                         position,
                         chunk,
@@ -935,7 +964,7 @@ pub(crate) mod rooting {
                         bound,
                         left,
                     })?;
-                    Ok((next, spent.work().add(read).add(work), lent))
+                    Ok((next, spent.work().add(read).add(work), lent, pre_cut_bound))
                 }
                 chunk::Chunked::Faulted if carried == holdout::Carried::Held => {
                     let (holdout, boxes, work) =
@@ -951,10 +980,11 @@ pub(crate) mod rooting {
                         },
                         spent.work().add(work),
                         None,
+                        None,
                     ))
                 }
                 chunk::Chunked::Optimal { vertex, bound } => {
-                    let (next, work, lent) = self.finish(asking::Finished {
+                    let (next, work, lent, pre_cut_bound) = self.finish(asking::Finished {
                         objective,
                         position,
                         chunk,
@@ -964,7 +994,7 @@ pub(crate) mod rooting {
                         bound,
                         left,
                     })?;
-                    Ok((next, spent.work().add(work), lent))
+                    Ok((next, spent.work().add(work), lent, pre_cut_bound))
                 }
                 chunk::Chunked::Unfinished(_) | chunk::Chunked::Ended | chunk::Chunked::Faulted => {
                     let (_, _, work) =
@@ -983,6 +1013,7 @@ pub(crate) mod rooting {
                             },
                         )),
                         spent.work().add(asked).add(work).add(learnt),
+                        None,
                         None,
                     ))
                 }
@@ -1119,6 +1150,7 @@ impl Opening {
                     pending: pending::Pending::No,
                 },
                 classified: classified::Classified::default(),
+                pre_cut_bound: None,
             },
             pump: PumpState {
                 before: work::Units::new(0),
@@ -1263,6 +1295,7 @@ impl Opening {
                 }
                 artifacts.held = advanced.held.or(artifacts.held);
                 artifacts.lent = advanced.lent.or(artifacts.lent);
+                state.pre_cut_bound = advanced.pre_cut_bound.or(state.pre_cut_bound);
                 (
                     advanced.fixed,
                     advanced.phase,
@@ -1351,8 +1384,15 @@ impl Opening {
                             &lp.formulation().shared(),
                             shared.held(),
                         );
+                        let root_cut_progress = match (state.pre_cut_bound, harvest.bound()) {
+                            (Some(pre), Some(post)) if post > pre => {
+                                tree::RootCutProgress::Improved
+                            }
+                            (None, Some(_)) => tree::RootCutProgress::Improved,
+                            _ => tree::RootCutProgress::Stalled,
+                        };
                         let local = Opening::local(lp, context.cuts().settings());
-                        let tree = Opening::open(
+                        let mut tree = Opening::open(
                             lp,
                             asking::Open {
                                 level: spec.level,
@@ -1364,6 +1404,7 @@ impl Opening {
                                 local,
                             },
                         );
+                        tree.set_root_cut_progress(root_cut_progress);
                         Phase::Open(tree)
                     }
                 };
@@ -1423,6 +1464,7 @@ struct OpeningState {
     fixed: usize,
     phase: Phase,
     classified: classified::Classified,
+    pre_cut_bound: Option<value::Value>,
 }
 
 struct PumpState {

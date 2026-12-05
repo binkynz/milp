@@ -1,14 +1,17 @@
-//! Relaxation-induced (RINS) and relaxation-enforced (RENS) neighborhood sub-problem construction.
+//! Relaxation-induced (RINS), relaxation-enforced (RENS), local branching, and proximity
+//! search sub-problem constructions.
 //!
 //! # References
 //!
 //! - Timo Berthold (2014). RENS: the optimal rounding. Mathematical Programming Computation 6(1):33-54.
+//! - Matteo Fischetti, Andrea Lodi (2003). Local branching. Mathematical Programming 98(1-3):23-47.
+//! - Matteo Fischetti, Michele Monaci (2014). Proximity search for 0-1 mixed-integer convex programming. Journal of Heuristics 20(6):709-731.
 
 use std::cmp::Reverse;
 
-use milp_core::model::{column, level, problem, ratio};
+use milp_core::model::{column, key, level, objective, problem, ratio, row};
 use milp_core::space::point;
-use milp_simplex::column as engine_column;
+use milp_simplex::{column as engine_column, row as engine_row};
 
 /// Set of integer-column fixings where an incumbent point and a relaxed reference point agree.
 ///
@@ -55,6 +58,107 @@ impl Neighbourhood {
             if (relaxed - held).abs() <= Self::AGREE {
                 fixed.push((id, value));
             }
+        }
+
+        Some(Neighbourhood { fixed, integers })
+    }
+
+    /// Builds a neighborhood by fixing non-singleton integer columns where `point` agrees within
+    /// `1e-6` with every relaxed point in `references`; returns `None` if `references` is empty,
+    /// any point is missing a column, or `point` lies outside an integer column's bounds.
+    pub fn of_many(
+        problem: &problem::MipProblem,
+        point: &point::Point,
+        references: &[&point::Relaxed],
+    ) -> Option<Neighbourhood> {
+        if references.is_empty() {
+            return None;
+        }
+        let mut fixed = Vec::new();
+        let mut integers = 0_usize;
+        for (id, listed) in problem.columns().iter() {
+            if listed.integrality() != column::Integrality::Integer {
+                continue;
+            }
+            let value = point.value(id)?;
+            let lower = listed.bounds().lower();
+            let upper = listed.bounds().upper();
+            if value < lower || value > upper {
+                return None;
+            }
+            if lower == upper {
+                continue;
+            }
+            integers = integers.saturating_add(1);
+            let held = value as f64;
+            let mut agrees = true;
+            for reference in references {
+                let relaxed = reference.value(id)?;
+                if !relaxed.is_finite() || (relaxed - held).abs() > Self::AGREE {
+                    agrees = false;
+                    break;
+                }
+            }
+            if agrees {
+                fixed.push((id, value));
+            }
+        }
+
+        Some(Neighbourhood { fixed, integers })
+    }
+
+    /// Builds a neighborhood like [`Neighbourhood::of`], greedily fixing additional disagreed
+    /// integer columns in ascending `|x_lp - x_inc|` order (ties by canonical column id) up to
+    /// `min(ceil(floor * integers), integers - 1)` when strict agreement falls below `floor`.
+    pub fn soft_of(
+        problem: &problem::MipProblem,
+        point: &point::Point,
+        reference: &point::Relaxed,
+        floor: ratio::Ratio,
+    ) -> Option<Neighbourhood> {
+        let mut fixed = Vec::new();
+        let mut disagreed = Vec::new();
+        let mut integers = 0_usize;
+        for (id, listed) in problem.columns().iter() {
+            if listed.integrality() != column::Integrality::Integer {
+                continue;
+            }
+            let value = point.value(id)?;
+            let lower = listed.bounds().lower();
+            let upper = listed.bounds().upper();
+            if value < lower || value > upper {
+                return None;
+            }
+            if lower == upper {
+                continue;
+            }
+            integers = integers.saturating_add(1);
+            let relaxed = reference.value(id)?;
+            if !relaxed.is_finite() {
+                return None;
+            }
+            let held = value as f64;
+            let distance = (relaxed - held).abs();
+            if distance <= Self::AGREE {
+                fixed.push((id, value));
+            } else {
+                disagreed.push((distance, id, value));
+            }
+        }
+
+        let target = usize::try_from(
+            u128::from(floor.numerator())
+                .saturating_mul(u128::try_from(integers).unwrap_or(u128::MAX))
+                .div_ceil(u128::from(floor.denominator().get())),
+        )
+        .unwrap_or(usize::MAX)
+        .min(integers.saturating_sub(1));
+        if fixed.len() < target && !disagreed.is_empty() {
+            disagreed
+                .sort_by(|(ld, lid, _), (rd, rid, _)| ld.total_cmp(rd).then_with(|| lid.cmp(rid)));
+            let take = target.saturating_sub(fixed.len());
+            fixed.extend(disagreed.into_iter().take(take).map(|(_, id, v)| (id, v)));
+            fixed.sort_by_key(|(id, _)| *id);
         }
 
         Some(Neighbourhood { fixed, integers })
@@ -423,6 +527,180 @@ struct RelaxedCandidate {
     coupling: Coupling,
     cost_abs: u64,
     narrowed_slot: Option<usize>,
+}
+
+/// Local-branching neighborhood child MIP constrained by a binary Hamming ball (Fischetti & Lodi 2003).
+pub struct LocalBranching;
+
+impl LocalBranching {
+    /// Counts non-singleton binary columns in `problem`.
+    pub fn binaries(problem: &problem::MipProblem) -> usize {
+        problem
+            .columns()
+            .iter()
+            .filter(|(_, col)| {
+                col.integrality() == column::Integrality::Integer
+                    && col.bounds().lower() == 0
+                    && col.bounds().upper() == 1
+            })
+            .count()
+    }
+
+    /// Builds a copy of `problem` appending the single exact local-branching constraint
+    /// `sum_{j in B, x*_j == 1} (-x_j) + sum_{j in B, x*_j == 0} x_j <= k - |{j in B : x*_j == 1}|`
+    /// around `point`, returning `(child_mip, binary_count)` or `None` if no non-singleton binary
+    /// columns exist, `k == 0 || k >= |B|`, or `point` is invalid on `B`.
+    pub fn child(
+        problem: &problem::MipProblem,
+        point: &point::Point,
+        k: usize,
+    ) -> Option<(problem::MipProblem, usize)> {
+        if k == 0 {
+            return None;
+        }
+        let mut terms = Vec::new();
+        let mut ones = 0_usize;
+        for (id, col) in problem.columns().iter() {
+            if col.integrality() != column::Integrality::Integer
+                || col.bounds().lower() != 0
+                || col.bounds().upper() != 1
+            {
+                continue;
+            }
+            let value = point.value(id)?;
+            match value {
+                0 => terms.push((id, 1_i64)),
+                1 => {
+                    terms.push((id, -1_i64));
+                    ones = ones.saturating_add(1);
+                }
+                _ => return None,
+            }
+        }
+        let binaries = terms.len();
+        if binaries == 0 || k >= binaries {
+            return None;
+        }
+        let rhs = i64::try_from(k)
+            .ok()?
+            .checked_sub(i64::try_from(ones).ok()?)?;
+        let tag = row::Tag::new(u32::try_from(problem.rows().len()).unwrap_or(u32::MAX));
+        let cut = row::Row::new(
+            terms,
+            engine_row::Range::AtMost(rhs),
+            row::Origin::Model(tag),
+        );
+        let child = append_row(problem, cut, problem.objectives().clone())?;
+
+        Some((child, binaries))
+    }
+}
+
+/// Proximity-search sub-MIP replacing the active level's objective with Hamming distance to a
+/// reference point under an explicit exact objective-cutoff row (Fischetti & Monaci 2014).
+pub struct Proximity;
+
+impl Proximity {
+    /// Builds a proximity-search child MIP over `problem` at `level` around binary reference
+    /// `point` enforcing `c^T x <= target_linear`, returning `(child_mip, binary_count)`.
+    pub fn child(
+        problem: &problem::MipProblem,
+        point: &point::Point,
+        level: level::Id,
+        target_linear: i128,
+    ) -> Option<(problem::MipProblem, usize)> {
+        let listed = problem.objectives().level(level)?;
+        let obj = problem.objectives().objective(listed.objective())?;
+        if obj.terms().is_empty() {
+            return None;
+        }
+        let cutoff_rhs = i64::try_from(target_linear).ok()?;
+        let cutoff_row = row::Row::new(
+            obj.terms().to_vec(),
+            engine_row::Range::AtMost(cutoff_rhs),
+            row::Origin::Level(level),
+        );
+
+        let mut hamming_terms = Vec::new();
+        let mut ones = 0_usize;
+        for (id, col) in problem.columns().iter() {
+            if col.integrality() != column::Integrality::Integer
+                || col.bounds().lower() != 0
+                || col.bounds().upper() != 1
+            {
+                continue;
+            }
+            let value = point.value(id)?;
+            match value {
+                0 => hamming_terms.push((id, 1_i64)),
+                1 => {
+                    hamming_terms.push((id, -1_i64));
+                    ones = ones.saturating_add(1);
+                }
+                _ => return None,
+            }
+        }
+        let binaries = hamming_terms.len();
+        if binaries == 0 {
+            return None;
+        }
+        let ones_i128 = i128::try_from(ones).ok()?;
+        let mut objectives = problem.objectives().objectives().to_vec();
+        let new_obj_id = objective::Id::new(u32::try_from(objectives.len()).ok()?);
+        objectives.push(objective::Objective::new(hamming_terms));
+        let mut levels: Vec<level::Level> =
+            problem.objectives().levels().map(|(_, lvl)| *lvl).collect();
+        let slot = levels.get_mut(level.slot())?;
+        *slot = level::Level::new(
+            new_obj_id,
+            ones_i128,
+            Some(1),
+            level::Rule::Exact,
+            None,
+            listed.position(),
+        );
+        let child = append_row(
+            problem,
+            cutoff_row,
+            objective::Objectives::new(objectives, levels),
+        )?;
+
+        Some((child, binaries))
+    }
+}
+
+fn append_row(
+    problem: &problem::MipProblem,
+    added: row::Row,
+    objectives: objective::Objectives,
+) -> Option<problem::MipProblem> {
+    let rows = row::Rows::new(
+        problem
+            .rows()
+            .iter()
+            .map(|(_, listed)| listed.clone())
+            .chain([added])
+            .collect(),
+    );
+    let keys = if problem.keys().is_empty() {
+        key::Keys::default()
+    } else {
+        let mut row_keys = problem.keys().rows().to_vec();
+        row_keys.push(None);
+        key::Keys::new(problem.keys().columns().to_vec(), row_keys)
+    };
+
+    problem::MipProblem::new(
+        problem.columns().clone(),
+        rows,
+        problem.indicators().clone(),
+        objectives,
+        problem.tie().clone(),
+        problem.priorities().clone(),
+        problem.annotations().clone(),
+    )
+    .keyed(keys)
+    .ok()
 }
 
 #[cfg(test)]
@@ -975,5 +1253,80 @@ mod tests {
             child.columns().get(pricey).unwrap().bounds(),
             engine_column::Bounds::new(0, 0).unwrap()
         );
+    }
+
+    #[test]
+    fn soft_rins_local_branching_and_proximity_build_valid_child_mips() {
+        let mut b = builder::Builder::new();
+        let x0 = b
+            .column(
+                engine_column::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let x1 = b
+            .column(
+                engine_column::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let x2 = b
+            .column(
+                engine_column::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let x3 = b
+            .column(
+                engine_column::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        b.row(
+            vec![(x0, 1), (x1, 1), (x2, 1), (x3, 1)],
+            engine_row::Range::AtLeast(1),
+            row::Origin::Model(row::Tag::new(0)),
+        )
+        .unwrap();
+        let obj = b
+            .objective(vec![(x0, 5), (x1, 4), (x2, 3), (x3, 2)])
+            .unwrap();
+        b.level(level::Level::new(
+            obj,
+            0,
+            Some(1),
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let problem = b.build();
+
+        let incumbent = point::Point::new(vec![1, 0, 0, 0]);
+        let relaxed = point::Relaxed::new(vec![0.1, 0.25, 0.4, 0.8]);
+        let floor = ratio::Ratio::new(1, 2).unwrap();
+
+        let soft =
+            neighbourhood::Neighbourhood::soft_of(&problem, &incumbent, &relaxed, floor).unwrap();
+        assert_eq!(soft.fixed(), &[(x1, 0), (x2, 0)]);
+        assert!(soft.reaches(floor));
+
+        let (lb_mip, binaries) =
+            neighbourhood::LocalBranching::child(&problem, &incumbent, 2).unwrap();
+        assert_eq!(binaries, 4);
+        assert_eq!(lb_mip.rows().len(), 2);
+        let lb_row = lb_mip.rows().get(row::Id::new(1)).unwrap();
+        assert_eq!(lb_row.range(), engine_row::Range::AtMost(1));
+
+        let (prox_mip, prox_bins) =
+            neighbourhood::Proximity::child(&problem, &incumbent, level::Id::new(0), 4).unwrap();
+        assert_eq!(prox_bins, 4);
+        assert_eq!(prox_mip.rows().len(), 2);
+        assert_eq!(
+            prox_mip.rows().get(row::Id::new(1)).unwrap().range(),
+            engine_row::Range::AtMost(4)
+        );
+        let prox_level = prox_mip.objectives().level(level::Id::new(0)).unwrap();
+        assert_eq!(prox_level.offset(), 1);
     }
 }

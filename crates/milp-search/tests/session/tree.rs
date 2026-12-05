@@ -166,28 +166,22 @@ fn certified_settings_disable_tree_rens_and_rins() {
 // the exact same lexicographic optima as `Restarts::Off`.
 #[test]
 fn bounded_restarts_preserve_prefix_determinism_and_exact_optimum() {
-    let calibrated = arms::calibrated();
+    let bounding = arms::bounding();
     let base = settings::Settings {
-        heuristics: settings::Heuristics {
-            blocks: blocks::Settings {
-                switch: blocks::Switch::Off,
-                ..calibrated.heuristics.blocks
-            },
-            first_point: first_point::Settings::default(),
-            ..calibrated.heuristics
-        },
         search: milp_search::tree::settings::Settings {
             diving: milp_search::tree::settings::Diving {
                 budget: work::Units::new(0),
-                ..calibrated.search.diving
+                rapid: milp_search::tree::propagate::Switch::Off,
+                lp_jump: milp_search::tree::propagate::Switch::Off,
+                ..bounding.search.diving
             },
             frontier: milp_search::tree::settings::Frontier {
                 restarts: search_settings::Restarts::Off,
-                ..calibrated.search.frontier
+                ..bounding.search.frontier
             },
-            ..calibrated.search
+            ..bounding.search
         },
-        ..calibrated
+        ..bounding
     };
     let with_restarts = settings::Settings {
         search: milp_search::tree::settings::Settings {

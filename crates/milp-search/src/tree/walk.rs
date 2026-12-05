@@ -80,17 +80,28 @@ where
                         self.driver.pseudocosts.bump_conflict(col, 1.0);
                     }
                 }
+                let inferred = self.engine.tree.take_last_inference();
                 self.driver.shared.count(tally::Tally::settled(units));
                 stretch.charge(units);
                 let readied = match prepared {
-                    Ok(visit::Prepared::Ready { node, domain }) => process::Process::new(
-                        node,
-                        domain,
-                        self.engine.lp,
-                        self.driver.shared,
-                        self.driver.context.settings(),
-                        stretch,
-                    ),
+                    Ok(visit::Prepared::Ready { node, domain }) => {
+                        if inferred > 0
+                            && let Some(origin) = node.origin()
+                        {
+                            let count = f64::from(u32::try_from(inferred).unwrap_or(u32::MAX));
+                            self.driver
+                                .pseudocosts
+                                .record_inference(origin.column(), count);
+                        }
+                        process::Process::new(
+                            node,
+                            domain,
+                            self.engine.lp,
+                            self.driver.shared,
+                            self.driver.context.settings(),
+                            stretch,
+                        )
+                    }
                     Ok(visit::Prepared::Settled(visited)) => {
                         self.settled(Ok(visited), bound);
                         return Ok(Some(tree::Acted::ran(units)));

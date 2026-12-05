@@ -174,8 +174,9 @@ pub(crate) mod cutoff {
                     return Ok(work::Units::new(0));
                 };
                 let gap = cur_linear.saturating_sub(bnd);
-                // Restrict mixed cutoff-jump to near-proven instances (`<= 20` units).
-                if gap > 20 {
+                let scale = cur_linear.saturating_abs().max(bnd.saturating_abs()).max(1);
+                // Restrict mixed cutoff-jump to near-proven instances (`<= 20` units or `<= 5%` gap).
+                if gap > 20 && gap.saturating_mul(20) > scale {
                     return Ok(work::Units::new(0));
                 }
             }
@@ -281,6 +282,45 @@ pub(crate) mod cutoff {
                             merge_continuous_steer(mip, &bounds, steer.point(), &mut new_vec);
                         }
                         (cur_linear, inc_seed) = (new_lin, new_vec);
+                    } else if !imp2 && cur_linear > bnd && budget.planned >= min_shot {
+                        let mid_target =
+                            cur_linear.saturating_sub((cur_linear.saturating_sub(bnd) / 2).max(1));
+                        if mid_target > bnd {
+                            let cap_mid = budget.cap(3, min_shot);
+                            let (wm, rm, imp_mid) = self.jump_target(
+                                state,
+                                (&problem, mip, acceptor, has_continuous),
+                                (&bounds, &lp_seed),
+                                (&obj_terms, mid_target),
+                                (cap_mid, budget.pass),
+                            );
+                            spent = spent.add(wm);
+                            if budget.record(cap_mid, rm)
+                                || !milp_core::space::shared::Shared::open(state)
+                                || self.stopped(state)
+                            {
+                                return Ok(spent);
+                            }
+                            if imp_mid
+                                && let Some((new_lin, mut new_vec)) = current_incumbent_linear(
+                                    state,
+                                    acceptor,
+                                    &obj_terms,
+                                    obj_offset,
+                                    has_continuous,
+                                )
+                            {
+                                if has_continuous {
+                                    merge_continuous_steer(
+                                        mip,
+                                        &bounds,
+                                        steer.point(),
+                                        &mut new_vec,
+                                    );
+                                }
+                                (cur_linear, inc_seed) = (new_lin, new_vec);
+                            }
+                        }
                     }
                 }
             }

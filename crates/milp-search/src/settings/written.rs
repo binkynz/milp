@@ -2111,7 +2111,7 @@ pub mod neighbourhood {
     use milp_core::model::ratio;
 
     use crate::member::neighbourhood;
-    use crate::settings::written;
+    use crate::settings::written::{self, toggle};
 
     /// Serialized form of [`neighbourhood::Settings`].
     ///
@@ -2157,6 +2157,10 @@ pub mod neighbourhood {
                 start: Start::of(settings.start),
                 stall: Stall::of(settings.stall),
                 spent: Spent::of(settings.spent),
+                soft_rins: toggle::Toggle::of_propagate(settings.soft_rins),
+                local_branching: toggle::Toggle::of_propagate(settings.local_branching),
+                proximity: toggle::Toggle::of_propagate(settings.proximity),
+                radius: settings.radius,
             };
 
             match settings.switch {
@@ -2191,6 +2195,10 @@ pub mod neighbourhood {
                 start: run.start.rebuild(),
                 stall: run.stall.rebuild()?,
                 spent: run.spent.rebuild(),
+                soft_rins: run.soft_rins.propagate(),
+                local_branching: run.local_branching.propagate(),
+                proximity: run.proximity.propagate(),
+                radius: run.radius,
             })
         }
     }
@@ -2220,6 +2228,40 @@ pub mod neighbourhood {
         /// Policy for skipping carried references that exhausted a larger budget.
         #[serde(default, skip_serializing_if = "Spent::is_off")]
         pub spent: Spent,
+        /// Allow soft RINS ranking fallback when strict agreement falls short of `floor`.
+        #[serde(
+            default = "toggle::Toggle::off",
+            skip_serializing_if = "toggle::Toggle::is_off"
+        )]
+        pub soft_rins: toggle::Toggle,
+        /// Run local-branching child MIP when RINS fails to improve.
+        #[serde(
+            default = "toggle::Toggle::off",
+            skip_serializing_if = "toggle::Toggle::is_off"
+        )]
+        pub local_branching: toggle::Toggle,
+        /// Run proximity-search child MIP when RINS fails to improve on tight gaps.
+        #[serde(
+            default = "toggle::Toggle::off",
+            skip_serializing_if = "toggle::Toggle::is_off"
+        )]
+        pub proximity: toggle::Toggle,
+        /// Hamming-ball radius `k` used for local branching.
+        #[serde(
+            default = "Run::default_radius",
+            skip_serializing_if = "Run::is_default_radius"
+        )]
+        pub radius: u32,
+    }
+
+    impl Run {
+        fn default_radius() -> u32 {
+            20
+        }
+
+        fn is_default_radius(radius: &u32) -> bool {
+            *radius == 20
+        }
     }
 
     /// Written form of [`neighbourhood::Levels`].
@@ -4490,6 +4532,12 @@ pub mod search {
             skip_serializing_if = "thrift::Thrift::is_off"
         )]
         pub thrift: thrift::Thrift,
+        /// Hybrid branching scoring policy.
+        #[serde(
+            default = "search_modes::HybridMode::unobserved_only",
+            skip_serializing_if = "search_modes::HybridMode::is_unobserved_only"
+        )]
+        pub hybrid: search_modes::HybridMode,
         /// Work budget for strong-branching probes.
         pub probe_budget: u64,
         /// Node interval between rounding dives.
@@ -4522,6 +4570,18 @@ pub mod search {
             skip_serializing_if = "toggle::Toggle::is_off"
         )]
         pub lp_jump: toggle::Toggle,
+        /// Relative-gap scaling and intermediate-target polish retries on jump polish.
+        #[serde(
+            default = "toggle::Toggle::off",
+            skip_serializing_if = "toggle::Toggle::is_off"
+        )]
+        pub scaled_polish: toggle::Toggle,
+        /// Extended no-incumbent starts (`LpFloor`, `Lock`), wider repair shifts, and 16k-column caps.
+        #[serde(
+            default = "toggle::Toggle::off",
+            skip_serializing_if = "toggle::Toggle::is_off"
+        )]
+        pub extended_no_inc: toggle::Toggle,
         /// Root VUB holdout settings.
         #[serde(
             default = "link::Link::absent",
@@ -4651,12 +4711,24 @@ pub mod search {
             skip_serializing_if = "toggle::Toggle::is_off"
         )]
         pub polish_gap: toggle::Toggle,
+        /// Allow early RINS lending after 2 nodes on tight-gap or heavy-node trees.
+        #[serde(
+            default = "toggle::Toggle::off",
+            skip_serializing_if = "toggle::Toggle::is_off"
+        )]
+        pub early_rins: toggle::Toggle,
         /// Deterministic bounded root-restart policy.
         #[serde(
             default = "plunging::Restarts::off",
             skip_serializing_if = "plunging::Restarts::is_off"
         )]
         pub restarts: plunging::Restarts,
+        /// Per-node cutting-plane admission gate below the root.
+        #[serde(
+            default = "search_modes::NodeCutGate::always",
+            skip_serializing_if = "search_modes::NodeCutGate::is_always"
+        )]
+        pub node_cut_gate: search_modes::NodeCutGate,
         /// Open-node tree memory budget policy.
         #[serde(
             default = "tree_memory::TreeMemory::standing",
@@ -4696,6 +4768,7 @@ pub mod search {
                         strong_pivots,
                         thrift,
                         probe_budget,
+                        hybrid,
                     },
                 diving:
                     search_settings::Diving {
@@ -4707,6 +4780,8 @@ pub mod search {
                         grains: dive_grains,
                         rapid,
                         lp_jump,
+                        scaled_polish,
+                        extended_no_inc,
                     },
                 frontier:
                     search_settings::Frontier {
@@ -4716,7 +4791,9 @@ pub mod search {
                         rins: tree,
                         tree_rens,
                         polish_gap,
+                        early_rins,
                         restarts,
+                        node_cut_gate,
                         memory: tree_memory,
                     },
                 propagation:
@@ -4751,6 +4828,7 @@ pub mod search {
                 lookahead: lookahead.get(),
                 strong_pivots: strong_pivots.get(),
                 thrift: thrift::Thrift::of(thrift),
+                hybrid: search_modes::HybridMode::of(hybrid),
                 probe_budget: probe_budget.get(),
                 dive_period: dive_period.get().unwrap_or(0),
                 dive_early: dive_early.get().unwrap_or(0),
@@ -4760,6 +4838,8 @@ pub mod search {
                 dive_grains: search_modes::Scale::of(dive_grains),
                 rapid: toggle::Toggle::of_propagate(rapid),
                 lp_jump: toggle::Toggle::of_propagate(lp_jump),
+                scaled_polish: toggle::Toggle::of_propagate(scaled_polish),
+                extended_no_inc: toggle::Toggle::of_propagate(extended_no_inc),
                 link: link::Link::of(holdout),
                 shadowing: toggle::Toggle::of_shadowing(shadowing),
                 plunging: plunging::Plunging::of(plunging),
@@ -4782,7 +4862,9 @@ pub mod search {
                 tree: tree::Tree::of(tree),
                 tree_rens: tree::TreeRens::of(tree_rens),
                 polish_gap: toggle::Toggle::of_propagate(polish_gap),
+                early_rins: toggle::Toggle::of_propagate(early_rins),
                 restarts: plunging::Restarts::of(restarts),
+                node_cut_gate: search_modes::NodeCutGate::of(node_cut_gate),
                 tree_memory: tree_memory::TreeMemory::of(tree_memory),
                 pump: pump::Pump::of(pump),
                 submit_per_64,
@@ -4811,6 +4893,7 @@ pub mod search {
                     strong_pivots: self.strong_pivots.into(),
                     thrift: self.thrift.rebuild()?,
                     probe_budget: work::Units::new(self.probe_budget),
+                    hybrid: self.hybrid.rebuild(),
                 },
                 diving: search_settings::Diving {
                     period: search_settings::Nodes::new(self.dive_period),
@@ -4821,6 +4904,8 @@ pub mod search {
                     grains: self.dive_grains.rebuild(),
                     rapid: self.rapid.propagate(),
                     lp_jump: self.lp_jump.propagate(),
+                    scaled_polish: self.scaled_polish.propagate(),
+                    extended_no_inc: self.extended_no_inc.propagate(),
                 },
                 frontier: search_settings::Frontier {
                     open_nodes: self
@@ -4831,7 +4916,9 @@ pub mod search {
                     rins: self.tree.rebuild()?,
                     tree_rens: self.tree_rens.rebuild(),
                     polish_gap: self.polish_gap.propagate(),
+                    early_rins: self.early_rins.propagate(),
                     restarts: self.restarts.rebuild(),
+                    node_cut_gate: self.node_cut_gate.rebuild()?,
                     memory: self.tree_memory.rebuild()?,
                 },
                 propagation: search_settings::Propagation {
@@ -4920,6 +5007,103 @@ pub mod search_modes {
         /// Rebuilds a runtime scale from its written form.
         pub fn rebuild(self) -> settings::Scale {
             settings::Scale::new(self.0)
+        }
+    }
+
+    /// Written hybrid branching scoring policy.
+    ///
+    /// Omitted when equal to [`HybridMode::UnobservedOnly`] so older bundles replay unchanged.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum HybridMode {
+        /// Blend secondary signals only until both sides are observed.
+        #[default]
+        UnobservedOnly,
+        /// Always blend secondary signals and break degenerate zero-gain ties deterministically.
+        Always,
+    }
+
+    impl HybridMode {
+        /// Returns the legacy `unobserved_only` baseline [`HybridMode`].
+        pub fn unobserved_only() -> HybridMode {
+            HybridMode::UnobservedOnly
+        }
+
+        /// Returns `true` when `self` equals the legacy `unobserved_only` baseline.
+        pub fn is_unobserved_only(&self) -> bool {
+            *self == HybridMode::UnobservedOnly
+        }
+
+        /// Converts runtime [`settings::HybridMode`] to its written form.
+        pub fn of(mode: settings::HybridMode) -> HybridMode {
+            match mode {
+                settings::HybridMode::UnobservedOnly => HybridMode::UnobservedOnly,
+                settings::HybridMode::Always => HybridMode::Always,
+            }
+        }
+
+        /// Rebuilds runtime [`settings::HybridMode`] from its written form.
+        pub fn rebuild(self) -> settings::HybridMode {
+            match self {
+                HybridMode::UnobservedOnly => settings::HybridMode::UnobservedOnly,
+                HybridMode::Always => settings::HybridMode::Always,
+            }
+        }
+    }
+
+    /// Written per-node cutting-plane admission gate.
+    ///
+    /// Omitted when equal to [`NodeCutGate::Always`] so older bundles replay unchanged.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum NodeCutGate {
+        /// Always admit node cuts when `pool.node.separation` is enabled.
+        #[default]
+        Always,
+        /// Admit node cuts only when relative gap `<= max_gap` or root cuts made no progress.
+        GapOrRootStall {
+            /// Maximum relative gap admitting node cuts regardless of root cut progress.
+            max_gap: crate::settings::written::Ratio,
+        },
+    }
+
+    impl NodeCutGate {
+        /// Returns the legacy `always` baseline [`NodeCutGate`].
+        pub fn always() -> NodeCutGate {
+            NodeCutGate::Always
+        }
+
+        /// Returns `true` when `self` equals [`NodeCutGate::Always`].
+        pub fn is_always(&self) -> bool {
+            *self == NodeCutGate::Always
+        }
+
+        /// Converts runtime [`settings::NodeCutGate`] to its written form.
+        pub fn of(gate: settings::NodeCutGate) -> NodeCutGate {
+            match gate {
+                settings::NodeCutGate::Always => NodeCutGate::Always,
+                settings::NodeCutGate::GapOrRootStall { max_gap } => NodeCutGate::GapOrRootStall {
+                    max_gap: crate::settings::written::Ratio {
+                        numerator: max_gap.numerator(),
+                        denominator: max_gap.denominator().get(),
+                    },
+                },
+            }
+        }
+
+        /// Rebuilds runtime [`settings::NodeCutGate`] from its written form.
+        pub fn rebuild(self) -> Result<settings::NodeCutGate, crate::settings::written::Error> {
+            match self {
+                NodeCutGate::Always => Ok(settings::NodeCutGate::Always),
+                NodeCutGate::GapOrRootStall { max_gap } => {
+                    Ok(settings::NodeCutGate::GapOrRootStall {
+                        max_gap: milp_core::model::ratio::Ratio::new(
+                            max_gap.numerator,
+                            max_gap.denominator,
+                        )?,
+                    })
+                }
+            }
         }
     }
 }

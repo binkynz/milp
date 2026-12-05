@@ -381,6 +381,7 @@ fn a_form_written_before_a_key_existed_rebuilds_what_ran_then() {
                 },
                 branching: search_settings::Branching {
                     thrift: calibrated.search.branching.thrift,
+                    hybrid: calibrated.search.branching.hybrid,
                     ..early.search.branching
                 },
                 frontier: search_settings::Frontier {
@@ -449,6 +450,7 @@ fn a_form_written_before_a_key_existed_rebuilds_what_ran_then() {
         milp_search::tree::settings::Settings {
             branching: search_settings::Branching {
                 thrift: milp_search::tree::settings::Thrift::Off,
+                hybrid: milp_search::tree::settings::HybridMode::UnobservedOnly,
                 ..calibrated.search.branching
             },
             diving: search_settings::Diving {
@@ -515,6 +517,10 @@ fn the_neighbourhoods_form_rebuilds_each_of_its_values() {
             start: neighbourhood::Start::Inherited,
             stall: neighbourhood::Stall::Off,
             spent: neighbourhood::Spent::Off,
+            soft_rins: milp_search::tree::propagate::Switch::Off,
+            local_branching: milp_search::tree::propagate::Switch::Off,
+            proximity: milp_search::tree::propagate::Switch::Off,
+            radius: 20,
         }
     );
     let spent = edited_base(
@@ -559,6 +565,10 @@ fn the_neighbourhoods_form_rebuilds_each_of_its_values() {
                 free: 1_000,
             },
             spent: neighbourhood::Spent::Smaller,
+            soft_rins: milp_search::tree::propagate::Switch::On,
+            local_branching: milp_search::tree::propagate::Switch::On,
+            proximity: milp_search::tree::propagate::Switch::On,
+            radius: 20,
             ..neighbourhood::Settings::default()
         }
     );

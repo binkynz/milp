@@ -95,6 +95,7 @@ fn the_calibrated_settings_are_the_measured_ones() {
                 grains: milp_search::tree::settings::Scale::new(4),
                 rapid: milp_search::tree::propagate::Switch::On,
                 lp_jump: milp_search::tree::propagate::Switch::On,
+                scaled_polish: milp_search::tree::propagate::Switch::On,
                 ..milp_search::tree::settings::Diving::default()
             },
             frontier: milp_search::tree::settings::Frontier {
@@ -112,6 +113,7 @@ fn the_calibrated_settings_are_the_measured_ones() {
                     grains: 32,
                 },
                 polish_gap: milp_search::tree::propagate::Switch::On,
+                early_rins: milp_search::tree::propagate::Switch::On,
                 ..milp_search::tree::settings::Frontier::default()
             },
             propagation: milp_search::tree::settings::Propagation {
@@ -188,6 +190,10 @@ fn the_calibrated_settings_are_the_measured_ones() {
                 free: 1_000,
             },
             spent: milp_search::member::neighbourhood::Spent::Smaller,
+            soft_rins: milp_search::tree::propagate::Switch::On,
+            local_branching: milp_search::tree::propagate::Switch::On,
+            proximity: milp_search::tree::propagate::Switch::On,
+            radius: 20,
             ..milp_search::member::neighbourhood::Settings::default()
         }
     );

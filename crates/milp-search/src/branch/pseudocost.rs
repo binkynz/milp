@@ -269,11 +269,7 @@ impl Pseudocosts {
     }
 
     /// Hybrid branching score combining pseudocost product with conflict activity, closed-probe
-    /// frequency, inference signal, and balanced fractionality.
-    ///
-    /// Unobserved columns break ties by conflict activity, closure hits, inference, and balanced
-    /// fractionality; once both sides have been directly observed, ties preserve canonical column
-    /// order.
+    /// frequency, inference signal, and balanced fractionality under [`settings::HybridMode::UnobservedOnly`].
     pub fn hybrid_score(
         &self,
         column: column::Id,
@@ -282,26 +278,59 @@ impl Pseudocosts {
         dist_down: f64,
         dist_up: f64,
     ) -> f64 {
+        self.hybrid_score_with_mode(
+            column,
+            down,
+            up,
+            dist_down,
+            dist_up,
+            settings::HybridMode::UnobservedOnly,
+        )
+    }
+
+    /// Hybrid branching score combining pseudocost product with conflict activity, closed-probe
+    /// frequency, inference signal, and balanced fractionality under `mode`.
+    pub fn hybrid_score_with_mode(
+        &self,
+        column: column::Id,
+        down: f64,
+        up: f64,
+        dist_down: f64,
+        dist_up: f64,
+        mode: settings::HybridMode,
+    ) -> f64 {
         let base = Pseudocosts::score(down, up);
-        let observed_both = self
-            .down
-            .get(column.slot())
-            .is_some_and(|r| r.count().get() > 0)
-            && self
-                .up
-                .get(column.slot())
-                .is_some_and(|r| r.count().get() > 0);
-        if observed_both {
-            return base;
-        }
         let frac = dist_down.min(dist_up).clamp(Pseudocosts::FLOOR, 0.5);
         let conflict = self.conflict_norm(column);
         let closure = f64::from(self.closure_hits(column));
         let closure_bonus = closure / (1.0 + closure);
         let inference = self.inference_norm(column);
-        let factor = 1.0 + 1e-6 * conflict + 1e-6 * closure_bonus;
-        let aux = 1e-13 * (conflict + 0.2 * closure_bonus + 0.1 * inference + 0.01 * frac);
-        base * factor + aux
+        match mode {
+            settings::HybridMode::UnobservedOnly => {
+                let observed_both = self
+                    .down
+                    .get(column.slot())
+                    .is_some_and(|r| r.count().get() > 0)
+                    && self
+                        .up
+                        .get(column.slot())
+                        .is_some_and(|r| r.count().get() > 0);
+                if observed_both {
+                    return base;
+                }
+                let factor = 1.0 + 1e-6 * conflict + 1e-6 * closure_bonus;
+                let aux = 1e-13 * (conflict + 0.2 * closure_bonus + 0.1 * inference + 0.01 * frac);
+                base * factor + aux
+            }
+            settings::HybridMode::Always => {
+                if base > 1e-9 {
+                    base
+                } else {
+                    base + 1e-9
+                        * (0.45 * conflict + 0.25 * closure_bonus + 0.20 * inference + 0.10 * frac)
+                }
+            }
+        }
     }
 
     fn rescale_conflicts(&mut self) {

@@ -662,6 +662,13 @@ mod closing {
                             ..
                         } => {
                             if prop_changes.is_empty() {
+                                if let Some(origin) = node.origin()
+                                    && let Some(pseudocosts) = self.pseudocosts.as_deref_mut()
+                                {
+                                    let count =
+                                        f64::from(u32::try_from(changes.len()).unwrap_or(u32::MAX));
+                                    pseudocosts.record_inference(origin.column(), count);
+                                }
                                 return (Ok(Some((node, prop_domain))), total);
                             }
                             if node.place() == node::Place::Root {
@@ -676,10 +683,26 @@ mod closing {
                                 }
                             }
                             match self.lp.propagate(&prop_changes, &log, node.depth()) {
-                                Ok(lp::Arrival::Ready) => (
-                                    Ok(Some((node.narrowed(&prop_changes, reason), prop_domain))),
-                                    total,
-                                ),
+                                Ok(lp::Arrival::Ready) => {
+                                    if let Some(origin) = node.origin()
+                                        && let Some(pseudocosts) = self.pseudocosts.as_deref_mut()
+                                    {
+                                        let count = f64::from(
+                                            u32::try_from(
+                                                changes.len().saturating_add(prop_changes.len()),
+                                            )
+                                            .unwrap_or(u32::MAX),
+                                        );
+                                        pseudocosts.record_inference(origin.column(), count);
+                                    }
+                                    (
+                                        Ok(Some((
+                                            node.narrowed(&prop_changes, reason),
+                                            prop_domain,
+                                        ))),
+                                        total,
+                                    )
+                                }
                                 Ok(lp::Arrival::Empty) => (Ok(None), total),
                                 Err(error) => (Err(error), total),
                             }
@@ -753,6 +776,20 @@ mod closing {
                     .wide(node.bound(), value.and_then(value::Value::integral), grid),
             };
             let tight = polish_gap && self.tree.tight_gap(node.bound(), value);
+            let nodes = self.shared.counters().nodes();
+            let heavy_nodes =
+                nodes >= 2 && self.tree.spent().node_work().get() >= nodes.saturating_mul(256_000);
+            let early = frontier.early_rins == propagate::Switch::On && (tight || heavy_nodes);
+            let policy = tree::DuePolicy {
+                cadence: match tight {
+                    true => tree::RinsCadence::TightGap,
+                    false => tree::RinsCadence::Standard,
+                },
+                gate: match early {
+                    true => tree::RinsGate::Early,
+                    false => tree::RinsGate::Standard,
+                },
+            };
             let lends = match pass == settle::Pass::First
                 && !dominated
                 && !vertex.integral(map)
@@ -762,20 +799,13 @@ mod closing {
                 false => tree::Lends::No,
             };
 
-            self.tree.due(
-                settings,
-                self.shared.counters().nodes(),
-                value,
-                lends,
-                tight,
-                || {
-                    point::Relaxed::new(
-                        map.columns()
-                            .map(|(column, _)| vertex.value(column))
-                            .collect(),
-                    )
-                },
-            );
+            self.tree.due(settings, nodes, value, lends, policy, || {
+                point::Relaxed::new(
+                    map.columns()
+                        .map(|(column, _)| vertex.value(column))
+                        .collect(),
+                )
+            });
         }
     }
 }
@@ -800,7 +830,7 @@ pub struct Settle<'v, 'c, S, A> {
     tree: &'v mut tree::Tree,
     shared: &'v mut S,
     context: context::Context<'c, A>,
-    pseudocosts: Option<&'v pseudocost::Pseudocosts>,
+    pseudocosts: Option<&'v mut pseudocost::Pseudocosts>,
 }
 
 impl<'v, 'c, S, A> Settle<'v, 'c, S, A>
@@ -824,10 +854,10 @@ where
         }
     }
 
-    /// Attaches cross-level `pseudocosts` to guide unheld diving attempts.
+    /// Attaches cross-level `pseudocosts` to guide unheld diving attempts and record inference.
     pub fn with_pseudocosts(
         mut self,
-        pseudocosts: &'v pseudocost::Pseudocosts,
+        pseudocosts: &'v mut pseudocost::Pseudocosts,
     ) -> Settle<'v, 'c, S, A> {
         self.pseudocosts = Some(pseudocosts);
         self
@@ -866,7 +896,7 @@ where
             pumped = work;
         }
         let (dived, spent) = heuristic::Dive::new(self.lp, self.shared, cutoff, self.context)
-            .with_pseudocosts(self.pseudocosts)
+            .with_pseudocosts(self.pseudocosts.as_deref())
             .with_fixpoint(self.tree.current_fixpoint())
             .attempt(
                 &node,

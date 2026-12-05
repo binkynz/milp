@@ -439,6 +439,7 @@ pub(crate) mod spawn {
                     level: milp_core::space::shared::Shared::level(state),
                     held: state.held().to_vec(),
                     cutoff: None,
+                    stop: crate::member::neighbourhood::child::ChildStop::Best,
                     running: method::Kind::FirstPoint,
                 },
                 child::ChildLimits {

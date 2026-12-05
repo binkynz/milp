@@ -19,9 +19,45 @@ mod state {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum Start {
         LpNearest,
+        LpFloor,
+        Lock,
         Zero,
         LpConfidence,
         LpCeil,
+    }
+
+    fn compute_locks(problem: &problem::MipProblem) -> Vec<(u32, u32)> {
+        let mut locks = vec![(0_u32, 0_u32); problem.columns().len()];
+        for (_, row) in problem.rows().iter() {
+            let (has_lower, has_upper) = match row.range() {
+                engine_row::Range::Equal(_) | engine_row::Range::Between(_) => (true, true),
+                engine_row::Range::AtLeast(_) => (true, false),
+                engine_row::Range::AtMost(_) => (false, true),
+            };
+            for (col, coeff) in row.terms() {
+                if *coeff == 0 {
+                    continue;
+                }
+                if let Some((down, up)) = locks.get_mut(col.slot()) {
+                    if *coeff > 0 {
+                        if has_lower {
+                            *down = down.saturating_add(1);
+                        }
+                        if has_upper {
+                            *up = up.saturating_add(1);
+                        }
+                    } else {
+                        if has_upper {
+                            *down = down.saturating_add(1);
+                        }
+                        if has_lower {
+                            *up = up.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+        locks
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -51,6 +87,7 @@ mod state {
         rows: Vec<RowInfo>,
         col_violated: Vec<u32>,
         start: Start,
+        starts: super::StartSet,
     }
 
     impl WorkState {
@@ -60,9 +97,12 @@ mod state {
             problem: &problem::MipProblem,
             activities: &activity::Activities<'_>,
             lp_values: &[f64],
+            costs: &[i64],
             start: Start,
+            starts: super::StartSet,
         ) -> Option<WorkState> {
             let ncols = problem.columns().len();
+            let locks = (start == Start::Lock).then(|| compute_locks(problem));
             let mut values = Vec::with_capacity(ncols);
             let mut integers = Vec::new();
             for (id, col) in problem.columns().iter() {
@@ -71,6 +111,38 @@ mod state {
                     Start::LpNearest | Start::LpConfidence => {
                         let v = lp_values.get(id.slot()).copied().unwrap_or(0.0);
                         WorkState::round_f64(v, lo, hi)
+                    }
+                    Start::LpFloor => {
+                        let v = lp_values.get(id.slot()).copied().unwrap_or(0.0);
+                        WorkState::round_f64(v.floor(), lo, hi)
+                    }
+                    Start::Lock => {
+                        let (down_locks, up_locks) = locks
+                            .as_ref()
+                            .and_then(|table| table.get(id.slot()).copied())
+                            .unwrap_or((0, 0));
+                        let cost = costs.get(id.slot()).copied().unwrap_or(0);
+                        let v = lp_values.get(id.slot()).copied().unwrap_or(0.0);
+                        let wide = hi.saturating_sub(lo) > 1_000_000;
+                        if down_locks < up_locks {
+                            if wide {
+                                WorkState::round_f64(v.floor(), lo, hi)
+                            } else {
+                                lo.clamp(-WorkState::SAFE_BOUND, WorkState::SAFE_BOUND)
+                            }
+                        } else if up_locks < down_locks {
+                            if wide {
+                                WorkState::round_f64(v.ceil(), lo, hi)
+                            } else {
+                                hi.clamp(-WorkState::SAFE_BOUND, WorkState::SAFE_BOUND)
+                            }
+                        } else if cost > 0 && !wide {
+                            lo.clamp(-WorkState::SAFE_BOUND, WorkState::SAFE_BOUND)
+                        } else if cost < 0 && !wide {
+                            hi.clamp(-WorkState::SAFE_BOUND, WorkState::SAFE_BOUND)
+                        } else {
+                            WorkState::round_f64(v, lo, hi)
+                        }
                     }
                     Start::Zero => 0_i128.clamp(lo, hi),
                     Start::LpCeil => {
@@ -136,6 +208,7 @@ mod state {
                 rows,
                 col_violated,
                 start,
+                starts,
             })
         }
 
@@ -223,9 +296,13 @@ mod state {
             push(lo);
             push(hi);
 
+            let max_repaired = match self.starts {
+                super::StartSet::Standard => 2_usize,
+                super::StartSet::Extended => 6_usize,
+            };
             let mut repaired = 0_usize;
             for &(row_slot, coeff) in activities.column(id) {
-                if repaired >= 2 || coeff == 0 {
+                if repaired >= max_repaired || coeff == 0 {
                     break;
                 }
                 let Some(row) = self.rows.get(row_slot) else {
@@ -437,6 +514,16 @@ use milp_core::lp::propagation::activity;
 use milp_core::model::{column, level, problem};
 use milp_core::space::point;
 
+/// Which start set and candidate-repair width [`ShiftPropagate`] runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StartSet {
+    /// Standard four-start pass (`LpNearest`, `Zero`, `LpConfidence`, `LpCeil`).
+    #[default]
+    Standard,
+    /// Extended six-start pass adding `Lock` and `LpFloor` with wider repair shifts.
+    Extended,
+}
+
 /// Result of running [`ShiftPropagate::run`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outcome {
@@ -476,31 +563,64 @@ impl<'a> ShiftPropagate<'a> {
     }
 
     /// Runs shift-and-propagate over active `bounds` and LP relaxation `lp_values` within `limit`
-    /// touched entries.
+    /// touched entries using [`StartSet::Standard`].
     ///
-    /// Attempts LP-nearest, zero/bound-clamped, and LP-ceil starts in sequence within `limit`.
     /// Returns the first candidate integer point whose pure-integer constraints hold.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "convenience entry point exercised in unit tests and standard callers"
+        )
+    )]
     pub fn run(&self, bounds: &[(i64, i64)], lp_values: &[f64], limit: u64) -> Outcome {
+        self.run_with_set(bounds, lp_values, limit, StartSet::Standard)
+    }
+
+    /// Runs shift-and-propagate over active `bounds` and LP relaxation `lp_values` within `limit`
+    /// touched entries using the configured `starts` set.
+    ///
+    /// Returns the first candidate integer point whose pure-integer constraints hold.
+    pub fn run_with_set(
+        &self,
+        bounds: &[(i64, i64)],
+        lp_values: &[f64],
+        limit: u64,
+        starts: StartSet,
+    ) -> Outcome {
         let ncols = self.problem.columns().len();
         if bounds.len() != ncols || lp_values.len() != ncols || limit == 0 {
             return Outcome::none(0);
         }
         let costs = self.costs();
         let mut total_touched = 0_u64;
+        let share_1_4 = (limit / 4).max(1);
         let share_2_5 = u64::try_from(u128::from(limit) * 2 / 5)
             .unwrap_or(limit)
             .max(1);
         let share_3_5 = u64::try_from(u128::from(limit) * 3 / 5)
             .unwrap_or(limit)
             .max(1);
-        let plan = [
+        let standard = [
             (state::Start::LpNearest, share_2_5, 0_usize),
             (state::Start::Zero, share_3_5, 4_usize),
             (state::Start::LpConfidence, share_2_5, 4_usize),
             (state::Start::LpCeil, limit, 0_usize),
         ];
+        let extended = [
+            (state::Start::LpNearest, share_1_4, 0_usize),
+            (state::Start::Lock, share_1_4, 2_usize),
+            (state::Start::LpFloor, share_1_4, 2_usize),
+            (state::Start::Zero, share_1_4, 4_usize),
+            (state::Start::LpConfidence, share_1_4, 4_usize),
+            (state::Start::LpCeil, limit, 0_usize),
+        ];
+        let plan: &[(state::Start, u64, usize)] = match starts {
+            StartSet::Standard => &standard,
+            StartSet::Extended => &extended,
+        };
         let mut best_viols: Option<usize> = None;
-        for (start, share, max_stack) in plan {
+        for &(start, share, max_stack) in plan {
             let left = limit.saturating_sub(total_touched);
             if left == 0 {
                 break;
@@ -515,6 +635,7 @@ impl<'a> ShiftPropagate<'a> {
                 PassConfig {
                     max_stack,
                     best_viols,
+                    starts,
                 },
             );
             if let Some(viols) = initial_viols {
@@ -570,15 +691,29 @@ impl<'a> ShiftPropagate<'a> {
         if activities.propagate(limit) != activity::Verdict::Holds {
             return (Outcome::none(activities.touched()), None);
         }
-        let Some(mut work) = state::WorkState::new(self.problem, &activities, lp_values, start)
-        else {
+        let Some(mut work) = state::WorkState::new(
+            self.problem,
+            &activities,
+            lp_values,
+            costs,
+            start,
+            config.starts,
+        ) else {
             return (Outcome::none(activities.touched()), None);
         };
         let initial_viols = work.violated_rows();
+        let slack_mult = match config.starts {
+            StartSet::Standard => 2_usize,
+            StartSet::Extended => 4_usize,
+        };
+        let protected = matches!(
+            start,
+            state::Start::LpConfidence | state::Start::LpFloor | state::Start::Lock
+        );
         if let Some(best) = config.best_viols
-            && start != state::Start::LpConfidence
+            && !protected
             && best > 0
-            && initial_viols > best.saturating_mul(2)
+            && initial_viols > best.saturating_mul(slack_mult)
         {
             return (Outcome::none(activities.touched()), Some(initial_viols));
         }
@@ -686,6 +821,7 @@ impl<'a> ShiftPropagate<'a> {
 struct PassConfig {
     max_stack: usize,
     best_viols: Option<usize>,
+    starts: StartSet,
 }
 
 struct Frame {

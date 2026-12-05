@@ -356,6 +356,7 @@ mod defaults {
                 strong_pivots: pivots::Pivots::new(32),
                 thrift: super::Thrift::Off,
                 probe_budget: work::Units::new(4_096),
+                hybrid: super::HybridMode::UnobservedOnly,
             }
         }
     }
@@ -371,6 +372,8 @@ mod defaults {
                 grains: super::Scale::new(1),
                 rapid: propagate::Switch::Off,
                 lp_jump: propagate::Switch::Off,
+                scaled_polish: propagate::Switch::Off,
+                extended_no_inc: propagate::Switch::Off,
             }
         }
     }
@@ -384,7 +387,9 @@ mod defaults {
                 rins: tree::Tree::Off,
                 tree_rens: tree::TreeRens::Off,
                 polish_gap: propagate::Switch::Off,
+                early_rins: propagate::Switch::Off,
                 restarts: super::Restarts::Off,
+                node_cut_gate: super::NodeCutGate::Always,
                 memory: tree_memory::TreeMemory::default(),
             }
         }
@@ -487,6 +492,8 @@ pub struct Branching {
     pub thrift: Thrift,
     /// Probe work budget per slice before yielding control back to the portfolio.
     pub probe_budget: work::Units,
+    /// Policy for blending conflict, closure, inference, and fractionality into branching scores.
+    pub hybrid: HybridMode,
 }
 
 /// Rounding-dive schedule, pivot cap, and deterministic work budget settings.
@@ -509,6 +516,11 @@ pub struct Diving {
     /// Whether LP-seeded and objective-targeted feasibility jump runs at the root LP and
     /// periodic no-incumbent tree nodes.
     pub lp_jump: propagate::Switch,
+    /// Whether relative-gap scaling and intermediate-target polish retries are enabled on jump polish.
+    pub scaled_polish: propagate::Switch,
+    /// Whether extended no-incumbent starts (`LpFloor`, `Lock`), wider repair shifts, and
+    /// `16_384`-column heuristic caps are enabled.
+    pub extended_no_inc: propagate::Switch,
 }
 
 /// Branch-and-bound tree plunging, open-node limits, RINS lending, and tree memory settings.
@@ -526,8 +538,12 @@ pub struct Frontier {
     pub tree_rens: tree::TreeRens,
     /// Allow in-tree neighbourhood lending down to any positive gap and relax early node gates when gap <= 5%.
     pub polish_gap: propagate::Switch,
+    /// Allow early RINS lending after 2 nodes when tight-gap or heavy per-node work is observed.
+    pub early_rins: propagate::Switch,
     /// Deterministic bounded root-restart policy when conflict/closure updates accumulate.
     pub restarts: Restarts,
+    /// Admission gate for per-node cutting planes below the root.
+    pub node_cut_gate: NodeCutGate,
     /// Tree byte budgets, depth-first switch, and warm-start weight policy.
     pub memory: tree_memory::TreeMemory,
 }
@@ -761,6 +777,31 @@ pub enum Plunging {
     Never,
     /// Always plunge while the level holds no incumbent, then follow [`Plunging::Rule`].
     Unheld,
+}
+
+/// Hybrid branching candidate scoring policy combining LP pseudocosts with secondary signals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HybridMode {
+    /// Blend conflict, closure, inference, and fractionality only until both sides are observed.
+    #[default]
+    UnobservedOnly,
+    /// Always blend conflict, closure, inference, and fractionality, breaking degenerate
+    /// zero-gain ties deterministically instead of falling back to static column order.
+    Always,
+}
+
+/// Admission gate for per-node cutting planes below the root.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NodeCutGate {
+    /// Always admit node cuts when `pool.node.separation` is enabled.
+    #[default]
+    Always,
+    /// Admit node cuts only when the relative primal-dual gap is within `max_gap` or root
+    /// cutting planes made no dual-bound progress.
+    GapOrRootStall {
+        /// Maximum relative primal-dual gap admitting node cuts regardless of root progress.
+        max_gap: ratio::Ratio,
+    },
 }
 
 /// Deterministic bounded root-restart policy when conflict/closure updates accumulate.

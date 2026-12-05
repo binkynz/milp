@@ -571,6 +571,11 @@ pub(crate) mod deciding {
                         .spent()
                         .cuts_reach(share.numerator(), share.denominator())
                 })
+                || !self.step.tree.admits_node_cuts(
+                    bound,
+                    self.step.shared.value(),
+                    self.step.context.settings().frontier.node_cut_gate,
+                )
             {
                 return None;
             }
@@ -827,9 +832,14 @@ pub(crate) mod guarding {
                 .shared
                 .value()
                 .and_then(|value| objective.cutoff(value, step.tree.position()));
+            let shallow_rc = self.node.depth() <= 4
+                && step.context.settings().propagation.rc_propagate
+                    == crate::tree::propagate::Switch::On;
             let reading = match (cutoff, self.node.place()) {
-                (None, node::Place::Child) => settle::Reading::Point,
-                (Some(_), _) | (None, node::Place::Root) => settle::Reading::Costs,
+                (None, node::Place::Child) if !shallow_rc => settle::Reading::Point,
+                (Some(_), _) | (None, node::Place::Root) | (None, node::Place::Child) => {
+                    settle::Reading::Costs
+                }
             };
 
             let (solved, effort, work) = solving::Solving::new(

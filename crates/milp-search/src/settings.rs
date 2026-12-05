@@ -111,13 +111,17 @@ impl Settings {
                     budget: work::Units::new(0),
                     rapid: crate::tree::propagate::Switch::Off,
                     lp_jump: crate::tree::propagate::Switch::Off,
+                    scaled_polish: crate::tree::propagate::Switch::Off,
+                    extended_no_inc: crate::tree::propagate::Switch::Off,
                     ..self.search.diving
                 },
                 frontier: search_settings::Frontier {
                     rins: search_settings::tree::Tree::Off,
                     tree_rens: search_settings::tree::TreeRens::Off,
                     polish_gap: crate::tree::propagate::Switch::Off,
+                    early_rins: crate::tree::propagate::Switch::Off,
                     restarts: search_settings::Restarts::Off,
+                    node_cut_gate: search_settings::NodeCutGate::Always,
                     ..self.search.frontier
                 },
                 level: search_settings::Level {
@@ -155,18 +159,23 @@ impl Settings {
             search: crate::tree::settings::Settings {
                 branching: search_settings::Branching {
                     lookahead: crate::tree::settings::Candidates::new(0),
+                    hybrid: search_settings::HybridMode::UnobservedOnly,
                     ..self.search.branching
                 },
                 diving: search_settings::Diving {
                     rapid: crate::tree::propagate::Switch::Off,
                     lp_jump: crate::tree::propagate::Switch::Off,
+                    scaled_polish: crate::tree::propagate::Switch::Off,
+                    extended_no_inc: crate::tree::propagate::Switch::Off,
                     ..self.search.diving
                 },
                 frontier: search_settings::Frontier {
                     rins: search_settings::tree::Tree::Off,
                     tree_rens: search_settings::tree::TreeRens::Off,
                     polish_gap: crate::tree::propagate::Switch::Off,
+                    early_rins: crate::tree::propagate::Switch::Off,
                     restarts: search_settings::Restarts::Off,
+                    node_cut_gate: search_settings::NodeCutGate::Always,
                     ..self.search.frontier
                 },
                 propagation: search_settings::Propagation {
@@ -193,6 +202,12 @@ impl Settings {
                     guided_repair: guided_repair::Switch::Off,
                     rescue: rescue::Switch::Off,
                     ..self.heuristics.polish
+                },
+                neighbourhood: neighbourhood::Settings {
+                    soft_rins: crate::tree::propagate::Switch::Off,
+                    local_branching: crate::tree::propagate::Switch::Off,
+                    proximity: crate::tree::propagate::Switch::Off,
+                    ..self.heuristics.neighbourhood
                 },
                 ..self.heuristics
             },
@@ -277,6 +292,7 @@ impl Default for Settings {
                         .unwrap_or(ratio::Ratio::ZERO),
                         pivots: pivots::Pivots::new(Settings::THRIFT_PIVOTS),
                     },
+                    hybrid: search_settings::HybridMode::UnobservedOnly,
                     ..search_settings::Branching::default()
                 },
                 diving: search_settings::Diving {
@@ -286,6 +302,8 @@ impl Default for Settings {
                     grains: search_settings::Scale::new(4),
                     rapid: crate::tree::propagate::Switch::On,
                     lp_jump: crate::tree::propagate::Switch::On,
+                    scaled_polish: crate::tree::propagate::Switch::On,
+                    extended_no_inc: crate::tree::propagate::Switch::Off,
                     ..search_settings::Diving::default()
                 },
                 frontier: search_settings::Frontier {
@@ -303,6 +321,7 @@ impl Default for Settings {
                         grains: 32,
                     },
                     polish_gap: crate::tree::propagate::Switch::On,
+                    early_rins: crate::tree::propagate::Switch::On,
                     ..search_settings::Frontier::default()
                 },
                 propagation: search_settings::Propagation {
@@ -437,6 +456,10 @@ impl Default for Settings {
                         free: Settings::STALL_FREE,
                     },
                     spent: neighbourhood::Spent::Smaller,
+                    soft_rins: crate::tree::propagate::Switch::On,
+                    local_branching: crate::tree::propagate::Switch::On,
+                    proximity: crate::tree::propagate::Switch::On,
+                    radius: 20,
                     ..neighbourhood::Settings::default()
                 },
             },
