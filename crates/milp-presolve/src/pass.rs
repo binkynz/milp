@@ -1,0 +1,618 @@
+//! Presolve reduction passes operating on exact working state under scheduler control.
+//!
+//! # References
+//!
+//! - A. L. Brearley, G. Mitra, H. P. Williams (1975). Analysis of mathematical programming
+//!   problems prior to applying the simplex algorithm. Mathematical Programming 8(1):54-83.
+//! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020).
+//!   Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
+
+pub(crate) mod coefficient;
+pub(crate) mod dominated;
+pub(crate) mod dual_fix;
+pub(crate) mod parallel;
+pub(crate) mod parallel_row;
+pub(crate) mod probe;
+pub(crate) mod substitute;
+
+use std::collections::BTreeSet;
+use std::sync::atomic::AtomicBool;
+
+use milp_core::domain;
+use milp_core::model::{column, row};
+
+use crate::implied;
+use crate::outcome;
+use crate::protected;
+use crate::record;
+use crate::scheduler;
+use crate::working;
+use crate::working::{objective, rewrite, row as working_row, strengthen};
+
+/// Cleans fixed columns out of live rows, solves singleton rows, and removes empty rows.
+pub(crate) struct Clean;
+
+impl Clean {
+    pub(crate) fn run(
+        working: &mut working::Working,
+        dirty: &BTreeSet<u32>,
+        scheduler: &mut scheduler::PresolveScheduler<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, outcome::Contradiction> {
+        let mut sorted_rows: Vec<u32> = dirty.iter().copied().collect();
+        sorted_rows.sort_unstable();
+        for row_slot in sorted_rows {
+            if scheduler::PresolveScheduler::flag_cancelled(cancel)
+                || !scheduler.record_work(1).is_running()
+            {
+                return Ok(false);
+            }
+            let Ok(row_idx) = usize::try_from(row_slot) else {
+                continue;
+            };
+            let Some(listed) = working.matrix.rows.get(row_idx) else {
+                continue;
+            };
+            if listed.liveness() != working_row::Liveness::Live {
+                continue;
+            }
+            let row_id = row::Id::new(row_slot);
+            let row_guard = listed.guard();
+            let orig_terms = listed.terms().to_vec();
+            let orig_lower = listed.lower();
+            let orig_upper = listed.upper();
+            working.charge(u64::try_from(orig_terms.len()).unwrap_or(u64::MAX));
+
+            let mut fixed_sum = 0_i128;
+            let mut live_terms: Vec<(u32, i64)> = Vec::with_capacity(orig_terms.len());
+            let mut any_fixed = false;
+            for &(col_slot, a) in &orig_terms {
+                if a == 0 {
+                    any_fixed = true;
+                    continue;
+                }
+                let Ok(col_idx) = usize::try_from(col_slot) else {
+                    continue;
+                };
+                let (Some(&b), Some(&open)) = (
+                    working.columns.boxes.get(col_idx),
+                    working.columns.opens.get(col_idx),
+                ) else {
+                    continue;
+                };
+                if open.both_bounded()
+                    && b.is_fixed()
+                    && let Some(term) = i128::from(a).checked_mul(i128::from(b.lower()))
+                    && let Some(next_sum) = fixed_sum.checked_add(term)
+                {
+                    fixed_sum = next_sum;
+                    any_fixed = true;
+                    continue;
+                }
+                live_terms.push((col_slot, a));
+            }
+            if live_terms.is_empty() {
+                let lo_ok = orig_lower.is_none_or(|l| fixed_sum >= l);
+                let hi_ok = orig_upper.is_none_or(|u| fixed_sum <= u);
+                if !lo_ok || !hi_ok {
+                    let c = outcome::Contradiction::Row(row_id);
+                    working.record_contradiction(c);
+                    return Err(c);
+                }
+                if row_guard == working_row::Guard::Open
+                    && working.remove_row(row_id, record::Record::RowRemoved { row: row_id })
+                {
+                    scheduler.record_yield(scheduler::ReductionYield::RowElim, 1);
+                }
+                continue;
+            }
+            if row_guard != working_row::Guard::Open {
+                continue;
+            }
+            if live_terms.len() == 1 {
+                let Some(&(col_slot, a)) = live_terms.first() else {
+                    continue;
+                };
+                if let Ok(col_idx) = usize::try_from(col_slot)
+                    && let Some(&kind) = working.columns.kinds.get(col_idx)
+                {
+                    let adj_lo = orig_lower.and_then(|l| l.checked_sub(fixed_sum));
+                    let adj_hi = orig_upper.and_then(|u| u.checked_sub(fixed_sum));
+                    if adj_lo.is_some() || adj_hi.is_some() {
+                        let ded = implied::Implied::from_rest(
+                            (Some(0), Some(0)),
+                            (adj_lo, adj_hi),
+                            a,
+                            kind,
+                        );
+                        for item in ded.into_iter().flatten() {
+                            let (side, val_i128) = item;
+                            if let Ok(val) = i64::try_from(val_i128) {
+                                let rec = record::Record::Tightened {
+                                    column: column::Id::new(col_slot),
+                                    side,
+                                    value: val,
+                                    row: row_id,
+                                };
+                                if working.apply_bound(col_slot, side, val, Some(rec), Some(row_id))
+                                    == rewrite::BoundUpdate::Infeasible
+                                {
+                                    return Err(working
+                                        .journal
+                                        .contradiction
+                                        .unwrap_or(outcome::Contradiction::Row(row_id)));
+                                }
+                                scheduler.record_yield(scheduler::ReductionYield::Bound, 1);
+                            } else {
+                                let c = outcome::Contradiction::Row(row_id);
+                                working.record_contradiction(c);
+                                return Err(c);
+                            }
+                        }
+                        // Re-verify singleton row feasibility & remove if satisfied.
+                        let Some(&cur_b) = working.columns.boxes.get(col_idx) else {
+                            continue;
+                        };
+                        let Some(&cur_o) = working.columns.opens.get(col_idx) else {
+                            continue;
+                        };
+                        let (min_c, max_c) = working_row::Span::reach(a, cur_b, cur_o);
+                        let lo_sat = adj_lo.is_none_or(|l| min_c.is_some_and(|v| v >= l));
+                        let hi_sat = adj_hi.is_none_or(|u| max_c.is_some_and(|v| v <= u));
+                        if lo_sat && hi_sat {
+                            if working
+                                .remove_row(row_id, record::Record::RowRemoved { row: row_id })
+                            {
+                                scheduler.record_yield(scheduler::ReductionYield::RowElim, 1);
+                            }
+                            continue;
+                        }
+                        if adj_lo.is_some_and(|l| max_c.is_some_and(|v| v < l))
+                            || adj_hi.is_some_and(|u| min_c.is_some_and(|v| v > u))
+                        {
+                            let c = outcome::Contradiction::Row(row_id);
+                            working.record_contradiction(c);
+                            return Err(c);
+                        }
+                    }
+                }
+            }
+            if any_fixed {
+                let adj_lo = orig_lower.and_then(|l| l.checked_sub(fixed_sum));
+                let adj_hi = orig_upper.and_then(|u| u.checked_sub(fixed_sum));
+                let lo_ok = orig_lower.is_none() || adj_lo.is_some_and(strengthen::side_fits);
+                let hi_ok = orig_upper.is_none() || adj_hi.is_some_and(strengthen::side_fits);
+                if lo_ok && hi_ok {
+                    working.rewrite_row(row_id, live_terms, adj_lo, adj_hi);
+                }
+            }
+        }
+
+        Ok(true)
+    }
+}
+
+/// Propagates exact `i128` row activity bounds to remove redundant rows, drop redundant sides,
+/// and tighten column bounds.
+pub(crate) struct Activity;
+
+impl Activity {
+    pub(crate) fn run(
+        working: &mut working::Working,
+        dirty: &BTreeSet<u32>,
+        scheduler: &mut scheduler::PresolveScheduler<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, outcome::Contradiction> {
+        let mut sorted_rows: Vec<u32> = dirty.iter().copied().collect();
+        sorted_rows.sort_unstable();
+        for row_slot in sorted_rows {
+            if scheduler::PresolveScheduler::flag_cancelled(cancel)
+                || !scheduler.record_work(1).is_running()
+            {
+                return Ok(false);
+            }
+            let Ok(row_idx) = usize::try_from(row_slot) else {
+                continue;
+            };
+            let Some(listed) = working.matrix.rows.get(row_idx) else {
+                continue;
+            };
+            if listed.liveness() != working_row::Liveness::Live {
+                continue;
+            }
+            let row_id = row::Id::new(row_slot);
+            let row_guard = listed.guard();
+            let terms = listed.terms().to_vec();
+            let lower = listed.lower();
+            let upper = listed.upper();
+            working.charge(u64::try_from(terms.len()).unwrap_or(u64::MAX));
+
+            let Some(span) =
+                working_row::Span::over(&terms, &working.columns.boxes, &working.columns.opens)
+            else {
+                continue;
+            };
+            let (open_least, open_most) = span.open();
+            if let Some(lo) = lower
+                && open_most == 0
+                && span.most() < lo
+            {
+                let c = outcome::Contradiction::Row(row_id);
+                working.record_contradiction(c);
+                return Err(c);
+            }
+            if let Some(hi) = upper
+                && open_least == 0
+                && span.least() > hi
+            {
+                let c = outcome::Contradiction::Row(row_id);
+                working.record_contradiction(c);
+                return Err(c);
+            }
+            if row_guard != working_row::Guard::Open {
+                continue;
+            }
+            let lo_sat = lower.is_none_or(|lo| open_least == 0 && span.least() >= lo);
+            let hi_sat = upper.is_none_or(|hi| open_most == 0 && span.most() <= hi);
+            if lo_sat && hi_sat {
+                if working.remove_row(row_id, record::Record::RowRemoved { row: row_id }) {
+                    scheduler.record_yield(scheduler::ReductionYield::RowElim, 1);
+                }
+                continue;
+            }
+            if lo_sat && lower.is_some() && upper.is_some() {
+                working.drop_row_side(
+                    row_id,
+                    domain::Side::Lower,
+                    record::Record::SideDropped {
+                        row: row_id,
+                        side: domain::Side::Lower,
+                    },
+                );
+            } else if hi_sat && lower.is_some() && upper.is_some() {
+                working.drop_row_side(
+                    row_id,
+                    domain::Side::Upper,
+                    record::Record::SideDropped {
+                        row: row_id,
+                        side: domain::Side::Upper,
+                    },
+                );
+            }
+            let Some(updated_row) = working.matrix.rows.get(row_idx) else {
+                continue;
+            };
+            let cur_sides = (updated_row.lower(), updated_row.upper());
+            for &(col_slot, coeff) in &terms {
+                if coeff == 0 {
+                    continue;
+                }
+                let Ok(col_idx) = usize::try_from(col_slot) else {
+                    continue;
+                };
+                let (Some(&col_bounds), Some(&col_open), Some(&col_kind)) = (
+                    working.columns.boxes.get(col_idx),
+                    working.columns.opens.get(col_idx),
+                    working.columns.kinds.get(col_idx),
+                ) else {
+                    continue;
+                };
+                let Some(fresh_span) =
+                    working_row::Span::over(&terms, &working.columns.boxes, &working.columns.opens)
+                else {
+                    continue;
+                };
+                let ded = implied::Implied::of(
+                    &fresh_span,
+                    cur_sides,
+                    coeff,
+                    (col_bounds, col_open),
+                    col_kind,
+                );
+                for item in ded.into_iter().flatten() {
+                    let (side, bound_val) = item;
+                    let Ok(val) = i64::try_from(bound_val) else {
+                        continue;
+                    };
+                    let rec = record::Record::Tightened {
+                        column: column::Id::new(col_slot),
+                        side,
+                        value: val,
+                        row: row_id,
+                    };
+                    match working.apply_bound(col_slot, side, val, Some(rec), Some(row_id)) {
+                        rewrite::BoundUpdate::Updated => {
+                            scheduler.record_yield(scheduler::ReductionYield::Bound, 1);
+                        }
+                        rewrite::BoundUpdate::Infeasible => {
+                            return Err(working
+                                .journal
+                                .contradiction
+                                .unwrap_or(outcome::Contradiction::Row(row_id)));
+                        }
+                        rewrite::BoundUpdate::Unchanged => {}
+                    }
+                }
+            }
+        }
+
+        Ok(true)
+    }
+}
+
+/// Fixes unprotected columns with zero live constraint occurrences at a bounded optimal extreme.
+pub(crate) struct Empty;
+
+impl Empty {
+    pub(crate) fn run(
+        working: &mut working::Working,
+        scheduler: &mut scheduler::PresolveScheduler<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, outcome::Contradiction> {
+        for col_idx in 0..working.columns.boxes.len() {
+            if scheduler::PresolveScheduler::flag_cancelled(cancel)
+                || !scheduler.record_work(1).is_running()
+            {
+                return Ok(false);
+            }
+            let Ok(col_slot) = u32::try_from(col_idx) else {
+                break;
+            };
+            if working.is_eliminated(col_slot)
+                || working.guards.protected.column(col_idx) != protected::Guard::Open
+                || working.live_column_degree(col_slot) != 0
+            {
+                continue;
+            }
+            let (Some(&bounds), Some(&open), Some(&cost)) = (
+                working.columns.boxes.get(col_idx),
+                working.columns.opens.get(col_idx),
+                working.columns.costs.get(col_idx),
+            ) else {
+                continue;
+            };
+            if working
+                .guards
+                .steered
+                .get(col_idx)
+                .copied()
+                .unwrap_or(false)
+                && (open.is_lower_open() || open.is_upper_open())
+            {
+                // Avoid guessing unbounded direction if primary objective cost drives an open side.
+                if matches!(cost, objective::Cost::Named) {
+                    continue;
+                }
+            }
+            let target = match cost {
+                objective::Cost::Fixed(c) if c > 0 => {
+                    if open.is_lower_open() {
+                        continue;
+                    }
+                    bounds.lower()
+                }
+                objective::Cost::Fixed(c) if c < 0 => {
+                    if open.is_upper_open() {
+                        continue;
+                    }
+                    bounds.upper()
+                }
+                objective::Cost::Unset | objective::Cost::Fixed(_) => {
+                    if !open.is_lower_open() {
+                        bounds.lower()
+                    } else if !open.is_upper_open() {
+                        bounds.upper()
+                    } else {
+                        0
+                    }
+                }
+                objective::Cost::Named => continue,
+            };
+            let reason = if open.both_bounded() && bounds.is_fixed() {
+                record::Fixing::Forced
+            } else {
+                record::Fixing::Chosen
+            };
+            if working.fix_column(col_slot, target, reason, None) == rewrite::BoundUpdate::Updated {
+                scheduler.record_yield(scheduler::ReductionYield::Fix, 1);
+            }
+        }
+
+        Ok(true)
+    }
+}
+
+/// Divides each live integer row (or exact mixed row) by `gcd(|a_j|) > 1`.
+pub(crate) struct Gcd;
+
+impl Gcd {
+    pub(crate) fn run(
+        working: &mut working::Working,
+        scheduler: &mut scheduler::PresolveScheduler<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, outcome::Contradiction> {
+        for row_idx in 0..working.matrix.rows.len() {
+            if scheduler::PresolveScheduler::flag_cancelled(cancel)
+                || !scheduler.record_work(1).is_running()
+            {
+                return Ok(false);
+            }
+            let Ok(row_slot) = u32::try_from(row_idx) else {
+                break;
+            };
+            let Some(listed) = working.matrix.rows.get(row_idx) else {
+                continue;
+            };
+            if listed.liveness() != working_row::Liveness::Live
+                || listed.guard() != working_row::Guard::Open
+            {
+                continue;
+            }
+            let row_id = row::Id::new(row_slot);
+            let terms = listed.terms().to_vec();
+            let lower = listed.lower();
+            let upper = listed.upper();
+            working.charge(u64::try_from(terms.len()).unwrap_or(u64::MAX));
+            match strengthen::RowMath::scale_row(&terms, lower, upper, working.column_view()) {
+                strengthen::ScaleResult::Unchanged | strengthen::ScaleResult::Invalid => {}
+                strengthen::ScaleResult::Infeasible => {
+                    let c = outcome::Contradiction::Row(row_id);
+                    working.record_contradiction(c);
+                    return Err(c);
+                }
+                strengthen::ScaleResult::Tautological => {
+                    if working.remove_row(row_id, record::Record::RowRemoved { row: row_id }) {
+                        scheduler.record_yield(scheduler::ReductionYield::RowElim, 1);
+                    }
+                }
+                strengthen::ScaleResult::Scaled {
+                    terms: scaled,
+                    lower: new_lo,
+                    upper: new_hi,
+                } => {
+                    let first_old = terms
+                        .iter()
+                        .find(|&&(slot, a)| {
+                            a != 0
+                                && usize::try_from(slot).ok().is_some_and(|ci| {
+                                    working
+                                        .columns
+                                        .opens
+                                        .get(ci)
+                                        .zip(working.columns.boxes.get(ci))
+                                        .is_some_and(|(o, b)| !(o.both_bounded() && b.is_fixed()))
+                                })
+                        })
+                        .map(|&(slot, a)| (slot, a));
+                    let divisor = first_old
+                        .and_then(|(slot, old_a)| {
+                            scaled
+                                .iter()
+                                .find(|&&(s, _)| s == slot)
+                                .and_then(|&(_, new_a)| {
+                                    u64::try_from((i128::from(old_a) / i128::from(new_a)).abs())
+                                        .ok()
+                                })
+                        })
+                        .unwrap_or(1);
+                    if divisor > 1 {
+                        working.rewrite_row(row_id, scaled, new_lo, new_hi);
+                        working.journal.records.push(record::Record::RowScaled {
+                            row: row_id,
+                            divisor,
+                        });
+                        scheduler.record_yield(scheduler::ReductionYield::Bound, 1);
+                    }
+                }
+            }
+        }
+
+        Ok(true)
+    }
+}
+
+/// Upgrades a continuous column to implied-integer when an equality defines it as an integer
+/// linear combination of integral columns and an integer right-hand side.
+pub(crate) struct ImpliedInt;
+
+impl ImpliedInt {
+    pub(crate) fn run(
+        working: &mut working::Working,
+        scheduler: &mut scheduler::PresolveScheduler<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, outcome::Contradiction> {
+        for row_idx in 0..working.matrix.rows.len() {
+            if scheduler::PresolveScheduler::flag_cancelled(cancel)
+                || !scheduler.record_work(1).is_running()
+            {
+                return Ok(false);
+            }
+            let Ok(row_slot) = u32::try_from(row_idx) else {
+                break;
+            };
+            let Some(listed) = working.matrix.rows.get(row_idx) else {
+                continue;
+            };
+            if listed.liveness() != working_row::Liveness::Live {
+                continue;
+            }
+            let (Some(lo), Some(hi)) = (listed.lower(), listed.upper()) else {
+                continue;
+            };
+            if lo != hi {
+                continue;
+            }
+            let row_entries = listed.entries();
+            let row_terms = listed.terms().to_vec();
+            working.charge(row_entries);
+            let mut candidate: Option<(u32, i64)> = None;
+            let mut multiple_continuous = false;
+            for &(col_slot, a) in &row_terms {
+                if a == 0 {
+                    continue;
+                }
+                let Ok(col_idx) = usize::try_from(col_slot) else {
+                    multiple_continuous = true;
+                    break;
+                };
+                let (Some(&b), Some(&open), Some(&kind)) = (
+                    working.columns.boxes.get(col_idx),
+                    working.columns.opens.get(col_idx),
+                    working.columns.kinds.get(col_idx),
+                ) else {
+                    multiple_continuous = true;
+                    break;
+                };
+                if open.both_bounded() && b.is_fixed() {
+                    continue;
+                }
+                if kind == column::Integrality::Continuous {
+                    if candidate.is_some() {
+                        multiple_continuous = true;
+                        break;
+                    }
+                    candidate = Some((col_slot, a));
+                }
+            }
+            let Some((cont_slot, a_cont)) = candidate else {
+                continue;
+            };
+            if multiple_continuous || a_cont == 0 {
+                continue;
+            }
+            let a_abs = i128::from(a_cont).abs();
+            let exact_div = lo % a_abs == 0
+                && row_terms.iter().all(|&(col_slot, a)| {
+                    if col_slot == cont_slot || a == 0 {
+                        return true;
+                    }
+                    let Ok(ci) = usize::try_from(col_slot) else {
+                        return false;
+                    };
+                    let fixed_int = working
+                        .columns
+                        .boxes
+                        .get(ci)
+                        .zip(working.columns.opens.get(ci))
+                        .is_some_and(|(b, o)| o.both_bounded() && b.is_fixed());
+                    if fixed_int {
+                        i128::from(a).saturating_mul(i128::from(
+                            working.columns.boxes.get(ci).map_or(0, |b| b.lower()),
+                        )) % a_abs
+                            == 0
+                    } else {
+                        i128::from(a) % a_abs == 0
+                    }
+                });
+            if exact_div {
+                let col_id = column::Id::new(cont_slot);
+                let row_id = row::Id::new(row_slot);
+                if working.upgrade_implied_integer(col_id, row_id) {
+                    scheduler.record_yield(scheduler::ReductionYield::Bound, 1);
+                }
+            }
+        }
+
+        Ok(true)
+    }
+}

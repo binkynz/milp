@@ -1,0 +1,663 @@
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
+
+use milp_core::domain;
+use milp_core::model::{column, row};
+
+use crate::clique;
+use crate::clique::{bounds, graph};
+use crate::implied;
+use crate::outcome;
+use crate::protected;
+use crate::record;
+use crate::scheduler;
+use crate::working;
+use crate::working::{probe, row as working_row, strengthen, substitute};
+
+const MAX_CLIQUE_TIGHTEN_LEN: usize = 256;
+
+/// Applies clique-table subsumption removal, clique-partitioned bound/coefficient tightening, and
+/// 2-SAT implication harvesting inside [`working::Working`].
+pub(crate) struct CliquePass;
+
+impl CliquePass {
+    pub(crate) fn remove_subsumed(
+        working: &mut working::Working,
+        cliques: &clique::CliqueTable,
+        scheduler: &mut scheduler::PresolveScheduler<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, outcome::Contradiction> {
+        let mut candidates: Vec<(usize, u32)> = Vec::new();
+        for (row_idx, listed) in working.matrix.rows.iter().enumerate() {
+            if scheduler::PresolveScheduler::flag_cancelled(cancel) {
+                return Ok(false);
+            }
+            if listed.liveness() != working_row::Liveness::Live
+                || listed.guard() != working_row::Guard::Open
+            {
+                continue;
+            }
+            if let Ok(slot) = u32::try_from(row_idx) {
+                candidates.push((listed.terms().len(), slot));
+            }
+        }
+        candidates.sort_unstable();
+
+        let mut retired_rows: BTreeMap<u32, bool> = BTreeMap::new();
+        for (_, row_slot) in candidates {
+            if scheduler::PresolveScheduler::flag_cancelled(cancel)
+                || !scheduler.record_work(1).is_running()
+            {
+                return Ok(false);
+            }
+            if retired_rows.contains_key(&row_slot) {
+                continue;
+            }
+            let Ok(row_idx) = usize::try_from(row_slot) else {
+                continue;
+            };
+            let Some(listed) = working.matrix.rows.get(row_idx) else {
+                continue;
+            };
+            if listed.liveness() != working_row::Liveness::Live
+                || listed.guard() != working_row::Guard::Open
+            {
+                continue;
+            }
+            let slice = clique::RowSlice {
+                id: row::Id::new(row_slot),
+                terms: listed.terms(),
+                lower: listed.lower(),
+                upper: listed.upper(),
+                aside: false,
+            };
+            let Some(lits) = clique::pure_at_most_one_literals(slice, working.column_view()) else {
+                continue;
+            };
+            // Find any non-retired witness row with strictly larger literal set (or smaller ID on tie).
+            let witness = lits.first().and_then(|first| {
+                cliques
+                    .by_literal(*first)
+                    .iter()
+                    .filter_map(|&c_idx| cliques.get(c_idx))
+                    .find(|c| {
+                        c.row.get() != row_slot
+                            && !retired_rows.contains_key(&c.row.get())
+                            && (c.literals.len() > lits.len()
+                                || (c.literals.len() == lits.len() && c.row.get() < row_slot))
+                            && working
+                                .matrix
+                                .rows
+                                .get(c.row.slot())
+                                .is_some_and(|r| r.liveness() == working_row::Liveness::Live)
+                            && lits.iter().all(|lit| c.literals.binary_search(lit).is_ok())
+                    })
+                    .map(|c| c.row)
+            });
+            if let Some(by) = witness {
+                let target = row::Id::new(row_slot);
+                if working.remove_row(
+                    target,
+                    record::Record::CliqueSubsumedRemoved { row: target, by },
+                ) {
+                    retired_rows.insert(row_slot, true);
+                    scheduler.record_yield(scheduler::ReductionYield::RowElim, 1);
+                }
+            }
+        }
+
+        Ok(true)
+    }
+
+    pub(crate) fn tighten_bounds(
+        working: &mut working::Working,
+        cliques: &clique::CliqueTable,
+        scheduler: &mut scheduler::PresolveScheduler<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, outcome::Contradiction> {
+        if cliques.cliques().is_empty() {
+            return Ok(true);
+        }
+        let num_cols = working.columns.boxes.len();
+        let in_clique: Vec<bool> = (0..num_cols)
+            .map(|idx| {
+                u32::try_from(idx)
+                    .ok()
+                    .is_some_and(|slot| cliques.has_column(slot))
+            })
+            .collect();
+        let mut ordered_rows: Vec<(usize, Reverse<usize>, usize)> = (0..working.matrix.rows.len())
+            .filter_map(|row_idx| {
+                let listed = working.matrix.rows.get(row_idx)?;
+                if listed.liveness() != working_row::Liveness::Live
+                    || listed.guard() == working_row::Guard::Protected
+                    || listed.terms().len() < 2
+                    || listed.terms().len() > MAX_CLIQUE_TIGHTEN_LEN
+                    || (listed.lower().is_none() && listed.upper().is_none())
+                {
+                    return None;
+                }
+                let count = listed
+                    .terms()
+                    .iter()
+                    .filter(|&&(col, a)| {
+                        a != 0
+                            && usize::try_from(col)
+                                .ok()
+                                .is_some_and(|idx| in_clique.get(idx).copied().unwrap_or(false))
+                    })
+                    .count();
+                (count >= 2).then_some((listed.terms().len(), Reverse(count), row_idx))
+            })
+            .collect();
+        ordered_rows.sort_unstable();
+
+        for (_, _, row_idx) in ordered_rows {
+            if scheduler::PresolveScheduler::flag_cancelled(cancel)
+                || !scheduler.poll().is_continue()
+            {
+                return Ok(true);
+            }
+            let Ok(row_slot) = u32::try_from(row_idx) else {
+                break;
+            };
+            let Some(listed) = working.matrix.rows.get(row_idx) else {
+                continue;
+            };
+            if listed.liveness() != working_row::Liveness::Live
+                || listed.guard() == working_row::Guard::Protected
+            {
+                continue;
+            }
+            let terms = listed.terms().to_vec();
+            let lower = listed.lower();
+            let upper = listed.upper();
+            let entries = listed.entries();
+            working.charge(entries);
+            if !scheduler.record_work(entries.max(1)).is_running() {
+                return Ok(false);
+            }
+            let row_id = row::Id::new(row_slot);
+            let rows_ref = &working.matrix.rows;
+            let allow_clique = |_c_idx: usize, witness_row: u32| -> bool {
+                witness_row != row_slot
+                    && usize::try_from(witness_row)
+                        .ok()
+                        .and_then(|idx| rows_ref.get(idx))
+                        .is_some_and(|r| r.liveness() == working_row::Liveness::Live)
+            };
+            let (least, most, lo_wit, hi_wit) = bounds::row_clique_bounds_filtered(
+                cliques,
+                &terms,
+                working.column_view(),
+                bounds::EvalColumnMode::All,
+                &allow_clique,
+            );
+            if let (Some(lo), Some(hi_act)) = (lower, most)
+                && hi_act < lo
+            {
+                let contradiction = match hi_wit.single_row() {
+                    Some(w) => outcome::Contradiction::CliqueRow {
+                        row: row_id,
+                        witness: Some(w),
+                    },
+                    None => outcome::Contradiction::Row(row_id),
+                };
+                working.record_contradiction(contradiction);
+                return Err(contradiction);
+            }
+            if let (Some(hi), Some(lo_act)) = (upper, least)
+                && lo_act > hi
+            {
+                let contradiction = match lo_wit.single_row() {
+                    Some(w) => outcome::Contradiction::CliqueRow {
+                        row: row_id,
+                        witness: Some(w),
+                    },
+                    None => outcome::Contradiction::Row(row_id),
+                };
+                working.record_contradiction(contradiction);
+                return Err(contradiction);
+            }
+            let lo_sat = match (lower, least) {
+                (None, _) => true,
+                (Some(lo), Some(act)) => act >= lo,
+                (Some(_), None) => false,
+            };
+            let hi_sat = match (upper, most) {
+                (None, _) => true,
+                (Some(hi), Some(act)) => act <= hi,
+                (Some(_), None) => false,
+            };
+            if lo_sat && hi_sat {
+                if working.remove_row(row_id, record::Record::CliqueRowRemoved { row: row_id }) {
+                    scheduler.record_yield(scheduler::ReductionYield::RowElim, 1);
+                }
+                continue;
+            }
+            if lo_sat && lower.is_some() && upper.is_some() {
+                working.drop_row_side(
+                    row_id,
+                    domain::Side::Lower,
+                    record::Record::CliqueSideDropped {
+                        row: row_id,
+                        side: domain::Side::Lower,
+                    },
+                );
+            } else if hi_sat && lower.is_some() && upper.is_some() {
+                working.drop_row_side(
+                    row_id,
+                    domain::Side::Upper,
+                    record::Record::CliqueSideDropped {
+                        row: row_id,
+                        side: domain::Side::Upper,
+                    },
+                );
+            }
+
+            // Re-read current sides after optional side drop for per-term tightening and coeffs.
+            let Some(cur_row) = working.matrix.rows.get(row_idx) else {
+                continue;
+            };
+            let cur_lower = cur_row.lower();
+            let cur_upper = cur_row.upper();
+            for &(col_slot, coeff) in &terms {
+                if coeff == 0 {
+                    continue;
+                }
+                let Ok(col_idx) = usize::try_from(col_slot) else {
+                    continue;
+                };
+                let (Some(&col_bounds), Some(&col_open), Some(&col_kind)) = (
+                    working.columns.boxes.get(col_idx),
+                    working.columns.opens.get(col_idx),
+                    working.columns.kinds.get(col_idx),
+                ) else {
+                    continue;
+                };
+                if col_open.both_bounded() && col_bounds.is_fixed() {
+                    continue;
+                }
+                let rows_ref = &working.matrix.rows;
+                let allow_c = |_c_idx: usize, witness_row: u32| -> bool {
+                    witness_row != row_slot
+                        && usize::try_from(witness_row)
+                            .ok()
+                            .and_then(|idx| rows_ref.get(idx))
+                            .is_some_and(|r| r.liveness() == working_row::Liveness::Live)
+                };
+                let (rest_least, rest_most, r_lo_wit, r_hi_wit) =
+                    bounds::row_clique_bounds_filtered(
+                        cliques,
+                        &terms,
+                        working.column_view(),
+                        bounds::EvalColumnMode::Excluding(col_slot),
+                        &allow_c,
+                    );
+                let ded = implied::Implied::from_rest(
+                    (rest_least, rest_most),
+                    (cur_lower, cur_upper),
+                    coeff,
+                    col_kind,
+                );
+                for (slot_idx, item) in ded.into_iter().enumerate() {
+                    let Some((side, bound_val)) = item else {
+                        continue;
+                    };
+                    let Ok(val) = i64::try_from(bound_val) else {
+                        continue;
+                    };
+                    let wit = if slot_idx == 0 { r_lo_wit } else { r_hi_wit };
+                    let rec = record::Record::CliqueTightened {
+                        column: column::Id::new(col_slot),
+                        side,
+                        value: val,
+                        row: row_id,
+                        witness: wit.single_row(),
+                    };
+                    match working.apply_bound(col_slot, side, val, Some(rec), Some(row_id)) {
+                        crate::working::rewrite::BoundUpdate::Updated => {
+                            scheduler.record_yield(scheduler::ReductionYield::Bound, 1);
+                        }
+                        crate::working::rewrite::BoundUpdate::Infeasible => {
+                            return Err(working
+                                .journal
+                                .contradiction
+                                .unwrap_or(outcome::Contradiction::Row(row_id)));
+                        }
+                        crate::working::rewrite::BoundUpdate::Unchanged => {}
+                    }
+                }
+            }
+            Self::tighten_row_coefficients(working, cliques, row_id, scheduler, cancel);
+        }
+
+        Ok(true)
+    }
+
+    fn tighten_row_coefficients(
+        working: &mut working::Working,
+        cliques: &clique::CliqueTable,
+        row_id: row::Id,
+        scheduler: &mut scheduler::PresolveScheduler<'_>,
+        cancel: Option<&AtomicBool>,
+    ) {
+        loop {
+            if scheduler::PresolveScheduler::flag_cancelled(cancel) {
+                return;
+            }
+            let Some(cur) = working.matrix.rows.get(row_id.slot()) else {
+                return;
+            };
+            if cur.liveness() != working_row::Liveness::Live
+                || cur.guard() != working_row::Guard::Open
+            {
+                return;
+            }
+            let (cur_lo, cur_hi) = (cur.lower(), cur.upper());
+            if !matches!((cur_lo, cur_hi), (None, Some(_)) | (Some(_), None)) {
+                return;
+            }
+            let terms = cur.terms().to_vec();
+            let mut applied = false;
+            for &(col_slot, a) in &terms {
+                if a.unsigned_abs() <= 1 {
+                    continue;
+                }
+                let Some(slack_val) = strengthen::RowMath::unit_span_slack_value(
+                    &terms,
+                    cur_lo,
+                    cur_hi,
+                    working.column_view(),
+                    col_slot,
+                ) else {
+                    continue;
+                };
+                let rows_ref = &working.matrix.rows;
+                let allow_c = |_c_idx: usize, witness_row: u32| -> bool {
+                    witness_row != row_id.get()
+                        && usize::try_from(witness_row)
+                            .ok()
+                            .and_then(|idx| rows_ref.get(idx))
+                            .is_some_and(|r| r.liveness() == working_row::Liveness::Live)
+                };
+                let (c_least, c_most, lo_wit, hi_wit) = bounds::row_clique_bounds_filtered(
+                    cliques,
+                    &terms,
+                    working.column_view(),
+                    bounds::EvalColumnMode::Pinned {
+                        column: col_slot,
+                        value: slack_val,
+                    },
+                    &allow_c,
+                );
+                let (m_slack, delta, wit) = match (cur_lo, cur_hi) {
+                    (None, Some(u)) => {
+                        let Some(m_s) = c_most else {
+                            continue;
+                        };
+                        let Some(d) = strengthen::RowMath::max_delta_from_slack_at_most(m_s, u, a)
+                        else {
+                            continue;
+                        };
+                        (m_s, d, hi_wit)
+                    }
+                    (Some(lo), None) => {
+                        let Some(m_s) = c_least else {
+                            continue;
+                        };
+                        let Some(d) =
+                            strengthen::RowMath::max_delta_from_slack_at_least(m_s, lo, a)
+                        else {
+                            continue;
+                        };
+                        (m_s, d, lo_wit)
+                    }
+                    _ => continue,
+                };
+                let Some(step) = strengthen::RowMath::apply_coefficient_tighten_with_bound(
+                    &terms,
+                    cur_lo,
+                    cur_hi,
+                    working.column_view(),
+                    col_slot,
+                    delta,
+                    m_slack,
+                ) else {
+                    continue;
+                };
+                if let Some(row_mut) = working.matrix.rows.get_mut(row_id.slot()) {
+                    row_mut.set_coeff_at(step.pos, step.coeff);
+                    row_mut.set_sides(step.lower, step.upper);
+                }
+                if let Ok(c_idx) = usize::try_from(col_slot)
+                    && let Some(inc) = working.matrix.by_column.get_mut(c_idx)
+                    && let Ok(pos) = inc.binary_search_by_key(&row_id.get(), |&(r, _)| r)
+                    && let Some(entry) = inc.get_mut(pos)
+                {
+                    entry.1 = step.coeff;
+                }
+                working
+                    .journal
+                    .records
+                    .push(record::Record::CliqueCoefficientTightened {
+                        row: row_id,
+                        column: column::Id::new(col_slot),
+                        delta,
+                        witness: wit.single_row(),
+                    });
+                working.journal.dirty_rows.insert(row_id.get());
+                scheduler.record_yield(scheduler::ReductionYield::Bound, 1);
+                applied = true;
+                break;
+            }
+            if !applied {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn harvest_scc(
+        working: &mut working::Working,
+        implications: &graph::ImplicationGraph,
+        scheduler: &mut scheduler::PresolveScheduler<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, outcome::Contradiction> {
+        if implications.is_empty() {
+            return Ok(true);
+        }
+        let can_sub = |col_slot: u32| -> bool {
+            let Ok(idx) = usize::try_from(col_slot) else {
+                return false;
+            };
+            if working.is_eliminated(col_slot)
+                || working.guards.protected.column(idx) != protected::Guard::Open
+                || !strengthen::RowMath::is_unit_span_integer(
+                    idx,
+                    &working.columns.boxes,
+                    &working.columns.opens,
+                    &working.columns.kinds,
+                )
+            {
+                return false;
+            }
+            let col_id = column::Id::new(col_slot);
+            if crate::working::objective::touches_pinned(&working.matrix.objectives, col_id) {
+                return false;
+            }
+
+            working.matrix.by_column.get(idx).is_some_and(|rows| {
+                rows.iter().all(|&(r, _)| {
+                    usize::try_from(r)
+                        .ok()
+                        .and_then(|r_idx| working.matrix.rows.get(r_idx))
+                        .is_none_or(|listed| {
+                            listed.liveness() == working_row::Liveness::Removed
+                                || listed.guard() == working_row::Guard::Open
+                        })
+                })
+            })
+        };
+        let Some(analysis) = implications.analyze(can_sub, cancel) else {
+            return Ok(false);
+        };
+        if let Some(conflict_col) = analysis.conflict_col {
+            if let Ok(idx) = usize::try_from(conflict_col)
+                && let Some(&bounds) = working.columns.boxes.get(idx)
+                && working
+                    .columns
+                    .opens
+                    .get(idx)
+                    .is_some_and(|o| o.both_bounded())
+                && bounds.lower() + 1 == bounds.upper()
+            {
+                let engine = probe::ProbeEngine::new(
+                    &working.matrix.rows,
+                    &working.matrix.by_column,
+                    &working.columns.boxes,
+                    &working.columns.opens,
+                    &working.columns.kinds,
+                );
+                let out0 =
+                    engine.probe_branch(conflict_col, bounds.lower(), 1_024, scheduler, cancel);
+                let out1 =
+                    engine.probe_branch(conflict_col, bounds.upper(), 1_024, scheduler, cancel);
+                match (out0, out1) {
+                    (probe::BranchOutcome::Interrupted, _)
+                    | (_, probe::BranchOutcome::Interrupted) => {
+                        return Ok(false);
+                    }
+                    (
+                        probe::BranchOutcome::Infeasible { witness_row },
+                        probe::BranchOutcome::Infeasible { .. },
+                    ) => {
+                        let c = outcome::Contradiction::CliqueColumn {
+                            column: column::Id::new(conflict_col),
+                            row: witness_row.unwrap_or_else(|| row::Id::new(0)),
+                            witness: None,
+                        };
+                        working.record_contradiction(c);
+                        return Err(c);
+                    }
+                    (probe::BranchOutcome::Infeasible { witness_row }, _) => {
+                        if working.fix_column(
+                            conflict_col,
+                            bounds.upper(),
+                            record::Fixing::Probed,
+                            witness_row,
+                        ) == crate::working::rewrite::BoundUpdate::Infeasible
+                        {
+                            return Err(working.journal.contradiction.unwrap_or(
+                                outcome::Contradiction::Column {
+                                    column: column::Id::new(conflict_col),
+                                    row: witness_row.unwrap_or_else(|| row::Id::new(0)),
+                                },
+                            ));
+                        }
+                        scheduler.record_yield(scheduler::ReductionYield::Fix, 1);
+                    }
+                    (_, probe::BranchOutcome::Infeasible { witness_row }) => {
+                        if working.fix_column(
+                            conflict_col,
+                            bounds.lower(),
+                            record::Fixing::Probed,
+                            witness_row,
+                        ) == crate::working::rewrite::BoundUpdate::Infeasible
+                        {
+                            return Err(working.journal.contradiction.unwrap_or(
+                                outcome::Contradiction::Column {
+                                    column: column::Id::new(conflict_col),
+                                    row: witness_row.unwrap_or_else(|| row::Id::new(0)),
+                                },
+                            ));
+                        }
+                        scheduler.record_yield(scheduler::ReductionYield::Fix, 1);
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(true);
+        }
+
+        for (col_u32, pol) in analysis.forced {
+            if scheduler::PresolveScheduler::flag_cancelled(cancel)
+                || !scheduler.record_work(1).is_running()
+            {
+                return Ok(false);
+            }
+            let Ok(idx) = usize::try_from(col_u32) else {
+                continue;
+            };
+            let Some(&bounds) = working.columns.boxes.get(idx) else {
+                continue;
+            };
+            let forced_val = match pol {
+                clique::Polarity::Positive => bounds.upper(),
+                clique::Polarity::Negated => bounds.lower(),
+            };
+            match working.fix_column(col_u32, forced_val, record::Fixing::Probed, None) {
+                crate::working::rewrite::BoundUpdate::Updated => {
+                    scheduler.record_yield(scheduler::ReductionYield::Fix, 1);
+                }
+                crate::working::rewrite::BoundUpdate::Infeasible => {
+                    return Err(working.journal.contradiction.unwrap_or(
+                        outcome::Contradiction::Column {
+                            column: column::Id::new(col_u32),
+                            row: row::Id::new(0),
+                        },
+                    ));
+                }
+                crate::working::rewrite::BoundUpdate::Unchanged => {}
+            }
+        }
+
+        for (col_u32, rep_u32, pol) in analysis.equivalences {
+            if scheduler::PresolveScheduler::flag_cancelled(cancel)
+                || !scheduler.record_work(1).is_running()
+            {
+                return Ok(false);
+            }
+            let (Some(c_idx), Some(r_idx)) =
+                (usize::try_from(col_u32).ok(), usize::try_from(rep_u32).ok())
+            else {
+                continue;
+            };
+            let (Some(&cb), Some(&rb)) = (
+                working.columns.boxes.get(c_idx),
+                working.columns.boxes.get(r_idx),
+            ) else {
+                continue;
+            };
+            if cb.is_fixed() || rb.is_fixed() {
+                continue;
+            }
+            let Some((relation, rhs, coeff)) = (match pol {
+                clique::Polarity::Positive => i128::from(cb.lower())
+                    .checked_sub(i128::from(rb.lower()))
+                    .map(|rhs| (record::Relation::Direct, rhs, 1_i64)),
+                clique::Polarity::Negated => i128::from(cb.lower())
+                    .checked_add(i128::from(rb.upper()))
+                    .map(|rhs| (record::Relation::Complemented, rhs, -1_i64)),
+            }) else {
+                continue;
+            };
+            let _ = clique::unit_literal_value;
+            let formula = substitute::Formula {
+                column: col_u32,
+                rhs,
+                terms: vec![(rep_u32, coeff)],
+            };
+            let rec = record::Record::ProbedSubstituted {
+                column: column::Id::new(col_u32),
+                target: column::Id::new(rep_u32),
+                relation,
+            };
+            if working.commit_substitution(column::Id::new(col_u32), None, formula, rec, 64, 64) {
+                scheduler.record_yield(scheduler::ReductionYield::Fix, 1);
+            }
+        }
+
+        Ok(true)
+    }
+}

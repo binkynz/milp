@@ -8,6 +8,14 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
+- `feat(presolve)`: added the standalone `milp-presolve` crate with zero `milp-simplex`
+  dependency, implementing exact `i128`/rational MILP reductions (activity tightening, implied
+  integers, GCD scaling, binary coefficient tightening, parallel rows, equality/singleton
+  substitutions, clique extraction/subsumption, probing and 2-SAT SCCs, parallel column
+  merging, dominance, and dual fixing), `Postsolve` uncrushing (integral, scaled, and exact
+  rational), independent infeasibility `Replay` verification, deterministic `PresolveScheduler`
+  work-clock and cooperative cancellation control, and `Validity`-tagged `milp_lp::structure::Structure`
+  population.
 - `feat(format,lp)`: added direct `milp_core::raw::RawModel` conversion and deterministic permutation
   (`milp_lp::mps::{to_raw, to_raw_permuted, from_raw}` behind the `mps` feature), `OBJNAME`
   parsing and writing in `milp_format::mps`, and `#[non_exhaustive]` on `mps::Error`.

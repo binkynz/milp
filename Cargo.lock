@@ -737,6 +737,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "milp-presolve"
+version = "0.1.0-dev"
+dependencies = [
+ "milp-core",
+ "milp-exact",
+ "milp-lp",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
+ "proptest",
+ "thiserror",
+]
+
+[[package]]
 name = "milp-search"
 version = "0.1.0-dev"
 dependencies = [

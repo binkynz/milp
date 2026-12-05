@@ -1,0 +1,311 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicBool;
+
+use milp_core::domain;
+use milp_core::model::{column, row};
+
+use crate::implied;
+use crate::scheduler;
+use crate::working::row as working_row;
+
+/// Result of propagating one fixed trial branch `(column = value)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BranchOutcome {
+    Infeasible {
+        witness_row: Option<row::Id>,
+    },
+    Feasible {
+        changes: Vec<(u32, domain::Bounds, working_row::Open)>,
+        propagated_rows: u64,
+    },
+    Interrupted,
+}
+
+/// Lightweight domain propagation scratchpad for probing without mutating the matrix.
+pub(crate) struct ProbeEngine<'a> {
+    rows: &'a [working_row::Row],
+    by_column: &'a [Vec<(u32, i64)>],
+    base_boxes: &'a [domain::Bounds],
+    base_opens: &'a [working_row::Open],
+    kinds: &'a [column::Integrality],
+}
+
+impl<'a> ProbeEngine<'a> {
+    pub(crate) const fn new(
+        rows: &'a [working_row::Row],
+        by_column: &'a [Vec<(u32, i64)>],
+        base_boxes: &'a [domain::Bounds],
+        base_opens: &'a [working_row::Open],
+        kinds: &'a [column::Integrality],
+    ) -> Self {
+        Self {
+            rows,
+            by_column,
+            base_boxes,
+            base_opens,
+            kinds,
+        }
+    }
+
+    pub(crate) fn probe_branch(
+        &self,
+        target: u32,
+        value: i64,
+        step_cap: u64,
+        scheduler: &mut scheduler::PresolveScheduler<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> BranchOutcome {
+        let Ok(target_idx) = usize::try_from(target) else {
+            return BranchOutcome::Feasible {
+                changes: Vec::new(),
+                propagated_rows: 0,
+            };
+        };
+        let Some(&orig_target_bounds) = self.base_boxes.get(target_idx) else {
+            return BranchOutcome::Feasible {
+                changes: Vec::new(),
+                propagated_rows: 0,
+            };
+        };
+        if !orig_target_bounds.contains(value) {
+            return BranchOutcome::Infeasible { witness_row: None };
+        }
+        let Ok(fixed_bounds) = domain::Bounds::fixed(value) else {
+            return BranchOutcome::Infeasible { witness_row: None };
+        };
+
+        let mut boxes = self.base_boxes.to_vec();
+        let mut opens = self.base_opens.to_vec();
+        let mut changed_set = BTreeSet::new();
+        let mut dirty_rows = BTreeSet::new();
+        if let Some(b) = boxes.get_mut(target_idx) {
+            *b = fixed_bounds;
+        }
+        if let Some(o) = opens.get_mut(target_idx) {
+            o.close(domain::Side::Lower);
+            o.close(domain::Side::Upper);
+        }
+        changed_set.insert(target);
+        if let Some(inc) = self.by_column.get(target_idx) {
+            for &(row_slot, _) in inc {
+                dirty_rows.insert(row_slot);
+            }
+        }
+
+        let mut steps = 0_u64;
+        while let Some(row_slot) = dirty_rows.pop_first() {
+            if scheduler::PresolveScheduler::flag_cancelled(cancel)
+                || !scheduler.record_work(1).is_running()
+            {
+                return BranchOutcome::Interrupted;
+            }
+            if steps >= step_cap {
+                break;
+            }
+            steps = steps.saturating_add(1);
+            let Ok(row_idx) = usize::try_from(row_slot) else {
+                continue;
+            };
+            let Some(listed) = self.rows.get(row_idx) else {
+                continue;
+            };
+            if listed.liveness() != working_row::Liveness::Live
+                || listed.guard() == working_row::Guard::Protected
+            {
+                continue;
+            }
+            let Some(span) = working_row::Span::over(listed.terms(), &boxes, &opens) else {
+                continue;
+            };
+            let (open_least, open_most) = span.open();
+            if let Some(lo) = listed.lower()
+                && open_most == 0
+                && span.most() < lo
+            {
+                return BranchOutcome::Infeasible {
+                    witness_row: Some(row::Id::new(row_slot)),
+                };
+            }
+            if let Some(hi) = listed.upper()
+                && open_least == 0
+                && span.least() > hi
+            {
+                return BranchOutcome::Infeasible {
+                    witness_row: Some(row::Id::new(row_slot)),
+                };
+            }
+            for &(col_slot, coeff) in listed.terms() {
+                if coeff == 0 {
+                    continue;
+                }
+                let Ok(col_idx) = usize::try_from(col_slot) else {
+                    continue;
+                };
+                let (Some(&col_bounds), Some(&col_open), Some(&col_kind)) = (
+                    boxes.get(col_idx),
+                    opens.get(col_idx),
+                    self.kinds.get(col_idx),
+                ) else {
+                    continue;
+                };
+                let sides = implied::Implied::of(
+                    &span,
+                    (listed.lower(), listed.upper()),
+                    coeff,
+                    (col_bounds, col_open),
+                    col_kind,
+                );
+                let mut lo = col_bounds.lower();
+                let mut hi = col_bounds.upper();
+                let mut lo_open = col_open.is_lower_open();
+                let mut hi_open = col_open.is_upper_open();
+                let mut updated = false;
+                for implied_side in sides.into_iter().flatten() {
+                    let (side, val) = implied_side;
+                    let Ok(v) = i64::try_from(val) else {
+                        continue;
+                    };
+                    match side {
+                        domain::Side::Lower => {
+                            if v > domain::Bounds::LIMIT {
+                                return BranchOutcome::Infeasible {
+                                    witness_row: Some(row::Id::new(row_slot)),
+                                };
+                            }
+                            if lo_open || v > lo {
+                                lo = lo.max(v);
+                                lo_open = false;
+                                updated = true;
+                            }
+                        }
+                        domain::Side::Upper => {
+                            if v < -domain::Bounds::LIMIT {
+                                return BranchOutcome::Infeasible {
+                                    witness_row: Some(row::Id::new(row_slot)),
+                                };
+                            }
+                            if hi_open || v < hi {
+                                hi = hi.min(v);
+                                hi_open = false;
+                                updated = true;
+                            }
+                        }
+                    }
+                }
+                if updated {
+                    if lo > hi {
+                        return BranchOutcome::Infeasible {
+                            witness_row: Some(row::Id::new(row_slot)),
+                        };
+                    }
+                    let Ok(new_bounds) = domain::Bounds::new(lo, hi) else {
+                        return BranchOutcome::Infeasible {
+                            witness_row: Some(row::Id::new(row_slot)),
+                        };
+                    };
+                    if let Some(b) = boxes.get_mut(col_idx) {
+                        *b = new_bounds;
+                    }
+                    if let Some(o) = opens.get_mut(col_idx) {
+                        *o = working_row::Open::new(lo_open, hi_open);
+                    }
+                    changed_set.insert(col_slot);
+                    if let Some(inc) = self.by_column.get(col_idx) {
+                        for &(r, _) in inc {
+                            if r != row_slot {
+                                dirty_rows.insert(r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let changes = changed_set
+            .into_iter()
+            .filter_map(|slot| {
+                let idx = usize::try_from(slot).ok()?;
+                let new_b = *boxes.get(idx)?;
+                let new_o = *opens.get(idx)?;
+                let orig_b = *self.base_boxes.get(idx)?;
+                let orig_o = *self.base_opens.get(idx)?;
+                (new_b != orig_b || new_o != orig_o || slot == target)
+                    .then_some((slot, new_b, new_o))
+            })
+            .collect();
+
+        BranchOutcome::Feasible {
+            changes,
+            propagated_rows: steps,
+        }
+    }
+}
+
+/// Computes the combined feasible `(bounds, open)` across two feasible probe branches for each
+/// column touched by both branches, relative to `base_boxes` / `base_opens`.
+pub(crate) fn common_branch_tightenings(
+    probe_col: u32,
+    b0: &[(u32, domain::Bounds, working_row::Open)],
+    b1: &[(u32, domain::Bounds, working_row::Open)],
+    base_boxes: &[domain::Bounds],
+    base_opens: &[working_row::Open],
+) -> Vec<(u32, domain::Bounds, working_row::Open)> {
+    let mut map0: BTreeMap<u32, (domain::Bounds, working_row::Open)> = b0
+        .iter()
+        .map(|&(slot, bounds, open)| (slot, (bounds, open)))
+        .collect();
+    let mut out = Vec::new();
+    for &(slot, bounds1, open1) in b1 {
+        if slot == probe_col {
+            continue;
+        }
+        let Some((bounds0, open0)) = map0.remove(&slot) else {
+            continue;
+        };
+        let Ok(idx) = usize::try_from(slot) else {
+            continue;
+        };
+        let Some(&orig_b) = base_boxes.get(idx) else {
+            continue;
+        };
+        let Some(&orig_o) = base_opens.get(idx) else {
+            continue;
+        };
+        let both_lo_closed = !open0.is_lower_open() && !open1.is_lower_open();
+        let both_hi_closed = !open0.is_upper_open() && !open1.is_upper_open();
+        let mut next_lo = orig_b.lower();
+        let mut next_hi = orig_b.upper();
+        let mut next_lo_open = orig_o.is_lower_open();
+        let mut next_hi_open = orig_o.is_upper_open();
+        if both_lo_closed {
+            let union_lo = bounds0.lower().min(bounds1.lower());
+            if next_lo_open || union_lo > next_lo {
+                next_lo = if next_lo_open {
+                    union_lo
+                } else {
+                    next_lo.max(union_lo)
+                };
+                next_lo_open = false;
+            }
+        }
+        if both_hi_closed {
+            let union_hi = bounds0.upper().max(bounds1.upper());
+            if next_hi_open || union_hi < next_hi {
+                next_hi = if next_hi_open {
+                    union_hi
+                } else {
+                    next_hi.min(union_hi)
+                };
+                next_hi_open = false;
+            }
+        }
+        let next_open = working_row::Open::new(next_lo_open, next_hi_open);
+        if let Ok(tightened) = domain::Bounds::new(next_lo, next_hi)
+            && (tightened != orig_b || next_open != orig_o)
+        {
+            out.push((slot, tightened, next_open));
+        }
+    }
+
+    out
+}
