@@ -2016,7 +2016,10 @@ mod gate {
         }
 
         pub(crate) fn kept(&self, candidates: Vec<cut::Cut>) -> Vec<cut::Cut> {
-            let rows = gomory::RowMap::from_rows(self.formulation.rows());
+            let rows = gomory::RowMap::from_formulation(
+                self.formulation,
+                std::collections::BTreeMap::new(),
+            );
             let replay = replay::Replay::new(&rows, self.boxes, self.formulation.map());
             let (kept, dropped): (Vec<cut::Cut>, Vec<cut::Cut>) =
                 candidates.into_iter().partition(|cut| {
@@ -4578,7 +4581,7 @@ mod tests {
                 let arms = arms();
                 let mut changed = vec![0_usize; arms.len()];
                 let mut runs = 0;
-                for _ in 0..tests::PROGRAMS / 10 {
+                for _ in 0..tests::PROGRAMS / 4 {
                     let mixed = purged::integral(&program::program(&mut rng));
                     for (families, settings) in [
                         (tests::standard(), gomory_settings::Settings::default()),
@@ -4624,6 +4627,7 @@ mod tests {
                     "cumulative",
                     "proven",
                     "scaled",
+                    "stepped",
                 ];
                 let unchanged: Vec<&str> = arms
                     .iter()
@@ -5061,7 +5065,7 @@ mod tests {
             fn a_stall_gate_runs_the_pass_where_the_loop_would_end() {
                 let mut rng = rng::Rng::new(107, 0);
                 let (mut tried, mut kept) = (0, 0);
-                for _ in 0..tests::PROGRAMS {
+                for _ in 0..tests::PROGRAMS * 2 {
                     let mixed = program::program(&mut rng);
                     let Some(default) = driven::Driven::run(
                         &mixed,

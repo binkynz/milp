@@ -24,14 +24,21 @@ mod lifting {
         InflowOnly,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum CoverSeed {
+        Fraction,
+        Violation,
+    }
+
     pub(super) fn separate_cover(
         row: &flow::RelaxedRow,
         mode: CoverMode,
+        seed: CoverSeed,
         map: &map::Map,
         boxes: &boxes::Boxes,
         point: &vertex::Vertex,
     ) -> Option<cut::Cut> {
-        let cover = build_cover(row, mode)?;
+        let cover = build_cover(row, mode, seed)?;
         let mut l_minus: Vec<usize> = Vec::new();
         let mut l_minus_minus: Vec<usize> = Vec::new();
         let lambda_f = cover.lambda as f64;
@@ -52,9 +59,6 @@ mod lifting {
             if group.capacity > cover.lambda {
                 capacities.push(group.capacity);
             }
-        }
-        if capacities.is_empty() {
-            return None;
         }
         for &idx in &l_minus {
             let group = row.outflows.get(idx)?;
@@ -152,20 +156,29 @@ mod lifting {
         ratio: f64,
     }
 
-    fn build_cover(row: &flow::RelaxedRow, mode: CoverMode) -> Option<Cover> {
+    fn build_cover(row: &flow::RelaxedRow, mode: CoverMode, seed: CoverSeed) -> Option<Cover> {
         let mut items: Vec<Candidate> = row
             .inflows
             .iter()
             .enumerate()
             .map(|(index, group)| {
-                let cost = 1.0 - group.y_star.clamp(0.0, 1.0);
+                let cap_f = group.capacity as f64;
+                let y = group.y_star.clamp(0.0, 1.0);
+                let cost = match seed {
+                    CoverSeed::Fraction => 1.0 - y,
+                    CoverSeed::Violation => {
+                        let w_frac = (group.w_star / cap_f).clamp(0.0, 1.0);
+                        let vub_slack = (cap_f * y - group.w_star).max(0.0) / cap_f;
+                        (1.0 - w_frac) + vub_slack
+                    }
+                };
                 Candidate {
                     side: ItemSide::Inflow,
                     index,
                     binary: group.binary,
                     capacity: group.capacity,
                     cost,
-                    ratio: cost / group.capacity as f64,
+                    ratio: cost / cap_f,
                 }
             })
             .collect();
@@ -174,14 +187,18 @@ mod lifting {
         if mode == CoverMode::Joint {
             for (index, group) in row.outflows.iter().enumerate() {
                 target = target.checked_add(group.capacity)?;
-                let cost = group.y_star.clamp(0.0, 1.0);
+                let cap_f = group.capacity as f64;
+                let cost = match seed {
+                    CoverSeed::Fraction => group.y_star.clamp(0.0, 1.0),
+                    CoverSeed::Violation => (group.w_star / cap_f).clamp(0.0, 1.0),
+                };
                 items.push(Candidate {
                     side: ItemSide::Outflow,
                     index,
                     binary: group.binary,
                     capacity: group.capacity,
                     cost,
-                    ratio: cost / group.capacity as f64,
+                    ratio: cost / cap_f,
                 });
             }
         }
@@ -300,14 +317,14 @@ mod lifting {
         }
     }
 
-    struct Lifting {
+    pub(super) struct Lifting {
         prefix: Vec<i128>,
         lambda: i128,
     }
 
     impl Lifting {
-        fn new(mut capacities: Vec<i128>, lambda: i128) -> Option<Lifting> {
-            if capacities.is_empty() || lambda <= 0 {
+        pub(super) fn new(mut capacities: Vec<i128>, lambda: i128) -> Option<Lifting> {
+            if lambda <= 0 {
                 return None;
             }
             capacities.sort_unstable_by(|left, right| right.cmp(left));
@@ -325,8 +342,8 @@ mod lifting {
             Some(Lifting { prefix, lambda })
         }
 
-        fn phi(&self, z: i128) -> Option<i128> {
-            if z <= 0 {
+        pub(super) fn phi(&self, z: i128) -> Option<i128> {
+            if z <= 0 || self.prefix.len() <= 1 {
                 return Some(0);
             }
             let idx = self.prefix.partition_point(|sum| *sum <= z);
@@ -444,37 +461,44 @@ impl<'a> Flow<'a> {
             return None;
         }
 
-        let joint = lifting::separate_cover(
-            &row,
-            lifting::CoverMode::Joint,
-            self.map,
-            self.boxes,
-            self.point,
-        );
-        let pure_inflow = match row.rhs > 0 && !row.outflows.is_empty() {
-            true => lifting::separate_cover(
+        let mut best: Option<cut::Cut> = None;
+        for seed in [lifting::CoverSeed::Fraction, lifting::CoverSeed::Violation] {
+            let joint = lifting::separate_cover(
                 &row,
-                lifting::CoverMode::InflowOnly,
+                lifting::CoverMode::Joint,
+                seed,
                 self.map,
                 self.boxes,
                 self.point,
-            ),
-            false => None,
-        };
-
-        match (joint, pure_inflow) {
-            (Some(left), Some(right)) => {
-                match right
-                    .efficacy(self.point)
-                    .total_cmp(&left.efficacy(self.point))
-                {
-                    Ordering::Greater => Some(right),
-                    Ordering::Less | Ordering::Equal => Some(left),
+            );
+            let pure_inflow = match row.rhs > 0 && !row.outflows.is_empty() {
+                true => lifting::separate_cover(
+                    &row,
+                    lifting::CoverMode::InflowOnly,
+                    seed,
+                    self.map,
+                    self.boxes,
+                    self.point,
+                ),
+                false => None,
+            };
+            for candidate in [joint, pure_inflow].into_iter().flatten() {
+                let replace = match &best {
+                    None => true,
+                    Some(prev) => {
+                        candidate
+                            .efficacy(self.point)
+                            .total_cmp(&prev.efficacy(self.point))
+                            == Ordering::Greater
+                    }
+                };
+                if replace {
+                    best = Some(candidate);
                 }
             }
-            (Some(cut), None) | (None, Some(cut)) => Some(cut),
-            (None, None) => None,
         }
+
+        best
     }
 
     fn extract(&self, base: &exact::Derivation) -> Option<RelaxedRow> {
@@ -1300,6 +1324,56 @@ mod tests {
         assert!(
             cuts.iter().any(|cut| cut.family() == cut::Family::Flow),
             "expected Family::Flow cut from separation, got {cuts:?}"
+        );
+        let enumeration = fixture::Enumeration::new(&mixed);
+        for cut in &cuts {
+            enumeration.cut(cut).unwrap();
+        }
+    }
+
+    #[test]
+    fn empty_super_capacity_cover_lifts_soundly() {
+        let lifting = super::lifting::Lifting::new(Vec::new(), 3).unwrap();
+        assert_eq!(lifting.phi(0), Some(0));
+        assert_eq!(lifting.phi(2), Some(0));
+        assert_eq!(lifting.phi(5), Some(0));
+
+        // C+ = {0, 1} with caps (3, 3) and rhs 2 -> lambda = 4 >= max cap (C++ = empty), plus L-- outflow.
+        let mixed = fixture::Mixed::new(
+            vec![
+                continuous(3),
+                continuous(3),
+                (0, 4, crate::model::column::Integrality::Integer),
+                BINARY,
+                BINARY,
+                BINARY,
+            ],
+            vec![
+                (vec![1, 1, -1, 0, 0, 0], row::Range::AtMost(2)),
+                (vec![1, 0, 0, -3, 0, 0], row::Range::AtMost(0)),
+                (vec![0, 1, 0, 0, -3, 0], row::Range::AtMost(0)),
+                (vec![0, 0, 1, 0, 0, -4], row::Range::AtMost(0)),
+            ],
+        );
+        let point = vertex::Vertex::new(vec![1.0, 1.0, 0.0, 1.0, 1.0, 0.0]);
+        let proposed = fixture::Proposed::new(BTreeMap::from([
+            (
+                base::BasePurpose::VubOrder,
+                vec![
+                    base::BaseRecipe::row(core_row::Id::new(1), 1),
+                    base::BaseRecipe::row(core_row::Id::new(2), 1),
+                    base::BaseRecipe::row(core_row::Id::new(3), 1),
+                ],
+            ),
+            (
+                base::BasePurpose::Flow,
+                vec![base::BaseRecipe::row(core_row::Id::new(0), 1)],
+            ),
+        ]));
+        let cuts = proposed.cuts_with(
+            &mixed,
+            &point,
+            families::Families::of(families::Mode::On).with(cut::Family::Flow),
         );
         let enumeration = fixture::Enumeration::new(&mixed);
         for cut in &cuts {

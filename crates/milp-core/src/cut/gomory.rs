@@ -314,6 +314,8 @@ pub mod trace {
 
     use crate::certificate;
     use crate::certificate::derivation;
+    use crate::cut;
+    use crate::cut::exact;
     use crate::cut::gomory::{self, base};
     use crate::cut::mir::{self, gmi};
     use crate::lp::row as lp_row;
@@ -329,6 +331,7 @@ pub mod trace {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct MirTrace {
         rows: Vec<(row::Id, i64)>,
+        records: Vec<(row::Id, cut::RowRef)>,
         boxes: Vec<(row::Id, domain::Interval, Source)>,
         integral: Vec<(row::Id, i64)>,
         complement: Vec<(gomory::Var, mir::Shift)>,
@@ -336,6 +339,7 @@ pub mod trace {
         divisor: i128,
         k: i64,
         right: Right,
+        relaxed: Option<exact::RelaxedTrace>,
     }
 
     impl MirTrace {
@@ -364,6 +368,7 @@ pub mod trace {
         pub(crate) fn new(inputs: TraceInputs, rounding: TraceRounding) -> MirTrace {
             MirTrace {
                 rows: inputs.rows,
+                records: inputs.records,
                 boxes: inputs.boxes,
                 integral: inputs.integral,
                 complement: inputs.complement,
@@ -371,11 +376,20 @@ pub mod trace {
                 divisor: rounding.divisor,
                 k: rounding.k,
                 right: rounding.right,
+                relaxed: rounding.relaxed,
             }
         }
 
         pub(crate) fn multipliers(&self) -> &[(row::Id, i64)] {
             &self.rows
+        }
+
+        pub(crate) fn record_for(&self, id: row::Id) -> Option<cut::RowRef> {
+            let pos = self
+                .records
+                .binary_search_by_key(&id, |(listed, _)| *listed)
+                .ok()?;
+            self.records.get(pos).map(|(_, record)| *record)
         }
 
         pub(crate) fn boxes(&self) -> &[(row::Id, domain::Interval, Source)] {
@@ -400,6 +414,10 @@ pub mod trace {
 
         pub(crate) fn k(&self) -> i64 {
             self.k
+        }
+
+        pub(crate) fn relaxed(&self) -> Option<&exact::RelaxedTrace> {
+            self.relaxed.as_ref()
         }
 
         // Translates this trace into a certificate split disjunction over problem columns and rows.
@@ -461,8 +479,16 @@ pub mod trace {
                         vec![(id.problem(), 1_i128)],
                     ),
                     gomory::Var::Activity(id) => {
-                        let lp_row::Origin::Problem(problem) = rows.get(id)?.origin() else {
-                            return None;
+                        let named = match rows.get(id)?.origin() {
+                            lp_row::Origin::Problem(problem) => {
+                                certificate::Named::Problem(problem)
+                            }
+                            lp_row::Origin::Cut => {
+                                if side != bound::Side::Upper {
+                                    return None;
+                                }
+                                certificate::Named::Record(self.record_for(*id)?)
+                            }
                         };
                         let activity = base.activity(*id)?;
                         let gcd = activity.divisor();
@@ -476,7 +502,7 @@ pub mod trace {
                             .collect::<Option<Vec<_>>>()?;
                         (
                             derivation::Premised::Row {
-                                row: certificate::Named::Problem(problem),
+                                row: named,
                                 side,
                                 divisor: gcd,
                                 value: bound,
@@ -508,6 +534,64 @@ pub mod trace {
                 }
             }
 
+            let implied = match &self.relaxed {
+                None => derivation::Halfspace::new(
+                    row.terms()
+                        .map(|(id, value)| (id.problem(), value))
+                        .collect(),
+                    row.upper(),
+                ),
+                Some(relaxed) => {
+                    let d = relaxed.divisor();
+                    if d <= 1 {
+                        return None;
+                    }
+                    let mut final_terms = Vec::new();
+                    let mut final_upper = row.upper();
+                    for (col, coeff) in row.terms() {
+                        let q_lo = coeff.div_euclid(d);
+                        let r_lo = coeff.checked_sub(q_lo.checked_mul(d)?)?;
+                        if r_lo == 0 {
+                            if q_lo != 0 {
+                                final_terms.push((col.problem(), coeff));
+                            }
+                            continue;
+                        }
+                        let pos = relaxed
+                            .bounds()
+                            .binary_search_by_key(&col, |(id, ..)| *id)
+                            .ok()?;
+                        let &(_, side, bound_val) = relaxed.bounds().get(pos)?;
+                        let (q, r, weight) = match side {
+                            bound::Side::Lower => (q_lo, r_lo, r_lo),
+                            bound::Side::Upper => {
+                                let r = r_lo.checked_sub(d)?;
+                                (q_lo.checked_add(1)?, r, r.checked_neg()?)
+                            }
+                        };
+                        if weight <= 0 {
+                            return None;
+                        }
+                        let premise = derivation::Premised::Column {
+                            column: col.problem(),
+                            side,
+                            value: bound_val,
+                        };
+                        first.push((premise, weight));
+                        second.push((premise, weight));
+                        final_upper =
+                            final_upper.checked_sub(r.checked_mul(i128::from(bound_val))?)?;
+                        if q != 0 {
+                            final_terms.push((col.problem(), d.checked_mul(q)?));
+                        }
+                    }
+                    if final_terms.is_empty() {
+                        return None;
+                    }
+                    derivation::Halfspace::new(final_terms, final_upper)
+                }
+            };
+
             Some(derivation::Split::new(
                 derivation::Halfspace::new(
                     disjunction
@@ -520,12 +604,7 @@ pub mod trace {
                     derivation::Arm::new(1, first),
                     derivation::Arm::new(1, second),
                 ],
-                derivation::Halfspace::new(
-                    row.terms()
-                        .map(|(id, value)| (id.problem(), value))
-                        .collect(),
-                    row.upper(),
-                ),
+                implied,
             ))
         }
     }
@@ -557,6 +636,7 @@ pub mod trace {
 
     pub(crate) struct TraceInputs {
         pub(crate) rows: Vec<(row::Id, i64)>,
+        pub(crate) records: Vec<(row::Id, cut::RowRef)>,
         pub(crate) boxes: Vec<(row::Id, domain::Interval, Source)>,
         pub(crate) integral: Vec<(row::Id, i64)>,
         pub(crate) complement: Vec<(gomory::Var, mir::Shift)>,
@@ -567,6 +647,7 @@ pub mod trace {
         pub(crate) divisor: i128,
         pub(crate) k: i64,
         pub(crate) right: Right,
+        pub(crate) relaxed: Option<exact::RelaxedTrace>,
     }
 }
 
@@ -660,6 +741,7 @@ pub(crate) mod attempt {
                 candidate.own(),
                 self.rows,
                 self.reading.basic(),
+                self.boxes,
                 self.settings,
             )
             .map_err(|skip| (skip, gomory::Zeroed::default(), 0))?;
@@ -670,6 +752,7 @@ pub(crate) mod attempt {
             let read = base.read();
             let complements = base::Measure::new(
                 self.boxes,
+                self.rows,
                 self.reading.sittings(),
                 self.point,
                 self.settings.bound_limit.power(),
@@ -687,6 +770,7 @@ pub(crate) mod attempt {
             })
         }
 
+        #[cfg(test)]
         pub(crate) fn trace(
             &self,
             candidate: &multipliers::Candidate,
@@ -696,6 +780,27 @@ pub(crate) mod attempt {
             divisor: i128,
             row: &exact::Derivation,
         ) -> trace::MirTrace {
+            self.trace_with(
+                candidate,
+                (multipliers, base, complements),
+                (divisor, 1),
+                row,
+                None,
+            )
+        }
+
+        fn trace_with(
+            &self,
+            candidate: &multipliers::Candidate,
+            (multipliers, base, complements): (
+                &multipliers::Multipliers,
+                &base::ActivityBase,
+                &BTreeMap<gomory::Var, mir::Shift>,
+            ),
+            (divisor, k): (i128, i64),
+            row: &exact::Derivation,
+            relaxed: Option<exact::RelaxedTrace>,
+        ) -> trace::MirTrace {
             let integral = base
                 .activities()
                 .filter(|(_, activity)| activity.integrality() == column::Integrality::Integer)
@@ -704,10 +809,17 @@ pub(crate) mod attempt {
             let rounded = row
                 .terms()
                 .all(|(id, _)| self.map.integrality(id) == Some(column::Integrality::Integer));
+            let mut records: Vec<(row::Id, cut::RowRef)> = multipliers
+                .multipliers()
+                .iter()
+                .filter_map(|(id, _)| Some((*id, self.rows.record_of(id)?)))
+                .collect();
+            records.sort_by_key(|(id, _)| *id);
 
             trace::MirTrace::new(
                 trace::TraceInputs {
                     rows: multipliers.multipliers().to_vec(),
+                    records,
                     boxes: base
                         .activities()
                         .map(|(id, activity)| {
@@ -727,11 +839,12 @@ pub(crate) mod attempt {
                 trace::TraceRounding {
                     candidate: candidate.var(),
                     divisor,
-                    k: 1,
+                    k,
                     right: match rounded {
                         true => trace::Right::Rounded,
                         false => trace::Right::Kept,
                     },
+                    relaxed,
                 },
             )
         }
@@ -742,46 +855,88 @@ pub(crate) mod attempt {
             prepared: &Prepared,
         ) -> Result<cut::Cut, gomory::Skip> {
             let away = self.settings.away_rhs.approximate();
-            let fraction = prepared
-                .gmi
-                .fraction(1)
-                .ok_or(gomory::Skip::OverflowRound)?;
-            if !(fraction >= away && fraction <= 1.0 - away) {
-                return Err(gomory::Skip::Window);
-            }
-            let (measured, right, row) = prepared.gmi.round(&prepared.base, 1)?;
-            let exact_cut = row
-                .cut(cut::Family::Gomory, self.map, self.boxes)
-                .filter(|cut| gomory::Fit::new(self.boxes).admits(cut));
-            if let Some(cut) = exact_cut {
-                self.filter(&cut)?;
-                let trace = self.trace(
-                    candidate,
-                    &prepared.multipliers,
-                    &prepared.base,
-                    &prepared.complements,
-                    prepared.gmi.divisor(),
-                    &row,
-                );
-                #[cfg(any(test, feature = "testing"))]
-                self.check(&trace, (&measured, right, &row, &cut));
-                #[cfg(not(any(test, feature = "testing")))]
-                let _ = (measured, right);
-                return Ok(cut.proven(pool::Proof::Mir(std::sync::Arc::new(trace))));
-            }
-            let relaxed = row
-                .relaxed_cut(
-                    cut::Family::Gomory,
-                    self.map,
-                    self.boxes,
-                    self.point,
-                    1_i128 << 24,
-                )
-                .filter(|cut| gomory::Fit::new(self.boxes).admits(cut))
-                .ok_or(gomory::Skip::OverflowFit)?;
-            self.filter(&relaxed)?;
+            let mut last_skip: Option<gomory::Skip> = None;
+            let mut best: Option<(
+                i64,
+                Vec<(gomory::Var, i128)>,
+                i128,
+                exact::Derivation,
+                cut::Cut,
+                Option<exact::RelaxedTrace>,
+                f64,
+            )> = None;
 
-            Ok(relaxed)
+            for k in [1_i64, 2, 3] {
+                let k_wide = i128::from(k);
+                let Some(fraction) = prepared.gmi.fraction(k_wide) else {
+                    last_skip = Some(gomory::Skip::OverflowRound);
+                    continue;
+                };
+                if !(fraction >= away && fraction <= 1.0 - away) {
+                    last_skip.get_or_insert(gomory::Skip::Window);
+                    continue;
+                }
+                let (measured, right, row) = match prepared.gmi.round(&prepared.base, k_wide) {
+                    Ok(res) => res,
+                    Err(skip) => {
+                        last_skip = Some(skip);
+                        continue;
+                    }
+                };
+                let (cut, relaxed) = match row
+                    .cut(cut::Family::Gomory, self.map, self.boxes)
+                    .filter(|cut| gomory::Fit::new(self.boxes).admits(cut))
+                {
+                    Some(cut) => (cut, None),
+                    None => match row
+                        .relaxed_cut_traced(
+                            cut::Family::Gomory,
+                            self.map,
+                            self.boxes,
+                            self.point,
+                            1_i128 << 24,
+                        )
+                        .filter(|(cut, _)| gomory::Fit::new(self.boxes).admits(cut))
+                    {
+                        Some((cut, trace)) => (cut, Some(trace)),
+                        None => {
+                            last_skip = Some(gomory::Skip::OverflowFit);
+                            continue;
+                        }
+                    },
+                };
+                if let Err(skip) = self.filter(&cut) {
+                    last_skip = Some(skip);
+                    continue;
+                }
+                let efficacy = cut.efficacy(self.point);
+                let replace = match &best {
+                    None => true,
+                    Some((_, _, _, _, _, _, prev_eff)) => {
+                        efficacy.total_cmp(prev_eff) == std::cmp::Ordering::Greater
+                    }
+                };
+                if replace {
+                    best = Some((k, measured, right, row, cut, relaxed, efficacy));
+                    break;
+                }
+            }
+
+            let Some((k, measured, right, row, cut, relaxed, _)) = best else {
+                return Err(last_skip.unwrap_or(gomory::Skip::Window));
+            };
+            let trace = self.trace_with(
+                candidate,
+                (&prepared.multipliers, &prepared.base, &prepared.complements),
+                (prepared.gmi.divisor(), k),
+                &row,
+                relaxed,
+            );
+            #[cfg(any(test, feature = "testing"))]
+            self.check(&trace, (&measured, right, &row, &cut));
+            #[cfg(not(any(test, feature = "testing")))]
+            let _ = (measured, right);
+            Ok(cut.proven(pool::Proof::Mir(std::sync::Arc::new(trace))))
         }
 
         fn filter(&self, cut: &cut::Cut) -> Result<(), gomory::Skip> {
@@ -862,6 +1017,7 @@ pub(crate) mod base {
 
     use crate::cut::gomory::{self, pass};
     use crate::cut::mir;
+    use crate::lp::row as lp_row;
     use crate::lp::{boxes, column, domain, map, vertex};
     use crate::model::column as core_column;
 
@@ -1070,6 +1226,7 @@ pub(crate) mod base {
     #[derive(Clone, Copy, Debug)]
     pub(crate) struct Measure<'a> {
         boxes: &'a boxes::Boxes,
+        rows: &'a gomory::RowMap<'a>,
         sittings: &'a pass::Sittings,
         point: &'a vertex::Vertex,
         limit: i128,
@@ -1078,12 +1235,14 @@ pub(crate) mod base {
     impl<'a> Measure<'a> {
         pub(crate) fn new(
             boxes: &'a boxes::Boxes,
+            rows: &'a gomory::RowMap<'a>,
             sittings: &'a pass::Sittings,
             point: &'a vertex::Vertex,
             limit: i128,
         ) -> Measure<'a> {
             Measure {
                 boxes,
+                rows,
                 sittings,
                 point,
                 limit,
@@ -1102,14 +1261,26 @@ pub(crate) mod base {
         fn shift(&self, base: &ActivityBase, var: gomory::Var) -> Result<mir::Shift, gomory::Skip> {
             let ((lower, upper), steering) =
                 base.range(var, self.boxes).ok_or(gomory::Skip::Unbounded)?;
+            let is_cut = match var {
+                gomory::Var::Activity(row) => self
+                    .rows
+                    .get(&row)
+                    .is_some_and(|listed| listed.origin() == lp_row::Origin::Cut),
+                gomory::Var::Column(_) => false,
+            };
             // A nonbasic sitting at a side that only steers sits at no bound: the tableau row it is
             // in rests on nothing a proof may read there, so the base is refused.
             match self.sittings.of(var) {
-                gomory::Sitting::Lower(_) if steering.lower => return Err(gomory::Skip::Unbounded),
+                gomory::Sitting::Lower(_) if steering.lower || is_cut => {
+                    return Err(gomory::Skip::Unbounded);
+                }
                 gomory::Sitting::Upper(_) if steering.upper => return Err(gomory::Skip::Unbounded),
                 gomory::Sitting::Lower(_) | gomory::Sitting::Upper(_) | gomory::Sitting::Basic => {}
             }
-            let usable_lower = !steering.lower && i128::from(lower).abs() < self.limit;
+            if is_cut && !matches!(self.sittings.of(var), gomory::Sitting::Upper(_)) {
+                return Err(gomory::Skip::Unbounded);
+            }
+            let usable_lower = !is_cut && !steering.lower && i128::from(lower).abs() < self.limit;
             let usable_upper = !steering.upper && i128::from(upper).abs() < self.limit;
             let scale = match var {
                 gomory::Var::Activity(row) => {
@@ -1175,6 +1346,7 @@ pub(crate) mod multipliers {
             own: Option<row::Id>,
             rows: &gomory::RowMap<'_>,
             basic: &BTreeSet<row::Id>,
+            boxes: &boxes::Boxes,
             settings: &settings::Settings,
         ) -> Result<Multipliers, gomory::Skip> {
             if inverse.iter().any(|(_, value)| !value.is_finite()) {
@@ -1199,8 +1371,14 @@ pub(crate) mod multipliers {
                 .iter()
                 .copied()
                 .filter(|(id, ..)| {
-                    rows.get(id)
-                        .is_some_and(|row| matches!(row.origin(), lp_row::Origin::Problem(_)))
+                    rows.get(id).is_some_and(|row| match row.origin() {
+                        lp_row::Origin::Problem(_) => true,
+                        lp_row::Origin::Cut => {
+                            boxes.row(*id).is_some()
+                                && rows.record_of(id).is_some()
+                                && rows.compatible_with(row, boxes)
+                        }
+                    })
                 })
                 .collect();
             let cut_rows = (mapped.len() - problem.len()) as u64;
@@ -1221,8 +1399,8 @@ pub(crate) mod multipliers {
                 .filter(|(id, _, scaled)| Some(*id) == own || *scaled > floor)
                 .collect();
             let floored = (free.len() - kept.len()) as u64;
-            if kept.len() < 2 {
-                return Err(gomory::Skip::OneRow);
+            if kept.is_empty() {
+                return Err(gomory::Skip::Zero);
             }
             let smallest = kept
                 .iter()
@@ -1837,9 +2015,13 @@ pub(crate) mod replay {
 
         pub(crate) fn admitted(&self, trace: &trace::MirTrace) -> bool {
             let rows = trace.multipliers().iter().all(|(id, _)| {
-                self.rows
-                    .get(id)
-                    .is_some_and(|row| matches!(row.origin(), lp_row::Origin::Problem(_)))
+                self.rows.get(id).is_some_and(|row| match row.origin() {
+                    lp_row::Origin::Problem(_) => true,
+                    lp_row::Origin::Cut => {
+                        trace.record_for(*id).is_some()
+                            && self.rows.compatible_with(row, self.boxes)
+                    }
+                })
             });
             let named: Vec<row::Id> = trace.multipliers().iter().map(|(id, _)| *id).collect();
             let boxed: Vec<row::Id> = trace.boxes().iter().map(|(id, ..)| *id).collect();
@@ -1868,6 +2050,16 @@ pub(crate) mod replay {
                 .map(|(id, activity)| (*id, activity.divisor()))
                 .collect();
             let bounds = trace.complement().iter().all(|(var, shift)| {
+                let is_cut = match var {
+                    gomory::Var::Activity(id) => self
+                        .rows
+                        .get(id)
+                        .is_some_and(|row| row.origin() == lp_row::Origin::Cut),
+                    gomory::Var::Column(_) => false,
+                };
+                if is_cut && matches!(shift, mir::Shift::Lower(_)) {
+                    return false;
+                }
                 let range = match var {
                     gomory::Var::Column(id) => self
                         .boxes
@@ -1883,8 +2075,25 @@ pub(crate) mod replay {
                     (None, _) => false,
                 }
             });
+            let relaxed = trace.relaxed().is_none_or(|relaxed| {
+                relaxed.divisor() > 1
+                    && relaxed.bounds().iter().all(|(col, side, val)| {
+                        let Some((lower, upper)) = self.boxes.column_sides(*col) else {
+                            return false;
+                        };
+                        let steering = self.boxes.column_steering(*col);
+                        match side {
+                            milp_simplex::bound::Side::Lower => {
+                                !steering.lower && lower == column::Side::Finite(*val)
+                            }
+                            milp_simplex::bound::Side::Upper => {
+                                !steering.upper && upper == column::Side::Finite(*val)
+                            }
+                        }
+                    })
+            });
 
-            rows && boxes && integral == trace.integral() && bounds
+            rows && boxes && integral == trace.integral() && bounds && relaxed
         }
 
         pub(crate) fn cut(&self, trace: &trace::MirTrace) -> Option<ReplayedCut> {
@@ -1898,7 +2107,12 @@ pub(crate) mod replay {
                 return None;
             }
             let (measured, right, row) = gmi.round(&base, i128::from(trace.k())).ok()?;
-            let cut = row.cut(cut::Family::Gomory, self.map, self.boxes);
+            let cut = match trace.relaxed() {
+                Some(relaxed) => {
+                    row.apply_relaxed_trace(cut::Family::Gomory, self.map, self.boxes, relaxed)
+                }
+                None => row.cut(cut::Family::Gomory, self.map, self.boxes),
+            };
 
             Some(ReplayedCut {
                 measured,
@@ -2023,19 +2237,26 @@ pub(crate) mod replay {
                 .complement()
                 .iter()
                 .try_fold(true, |holds, (var, shift)| {
-                    let (range, gcd, steering) = match var {
-                        gomory::Var::Column(id) => {
-                            (self.boxes.column(*id)?, 1, self.boxes.column_steering(*id))
-                        }
+                    let (range, gcd, steering, is_cut) = match var {
+                        gomory::Var::Column(id) => (
+                            self.boxes.column(*id)?,
+                            1,
+                            self.boxes.column_steering(*id),
+                            false,
+                        ),
                         gomory::Var::Activity(id) => (
                             self.boxes.row(*id)?,
                             i128::from(gcds.get(id).copied().unwrap_or(1)),
                             self.boxes.row_steering(*id),
+                            self.rows
+                                .get(id)
+                                .is_some_and(|row| row.origin() == lp_row::Origin::Cut),
                         ),
                     };
                     let within = match shift {
                         mir::Shift::Lower(lower) => {
-                            !steering.lower
+                            !is_cut
+                                && !steering.lower
                                 && i128::from(*lower).checked_sub(1)?.checked_mul(gcd)?
                                     < i128::from(range.lower())
                         }
@@ -2177,6 +2398,13 @@ impl<'a> Gomory<'a> {
         room: work::Units,
     ) -> Stepped {
         let before = lp.counters();
+        let cut_records: BTreeMap<row::Id, cut::RowRef> = lp
+            .formulation()
+            .rows()
+            .iter()
+            .filter(|row| row.origin() == crate::lp::row::Origin::Cut)
+            .filter_map(|row| Some((row.id(), lp.record_of(row.id())?)))
+            .collect();
         let (current, derived, rows, touched, estimate) = {
             let (formulation, engine) = lp.parts();
             let current = match pass.take() {
@@ -2194,7 +2422,7 @@ impl<'a> Gomory<'a> {
                     }
                 },
             };
-            let lines = RowMap::from_rows(formulation.rows());
+            let lines = RowMap::from_formulation(formulation, cut_records);
             let attempt = attempt::Attempt::new(
                 &lines,
                 self.boxes,
@@ -2432,14 +2660,33 @@ impl Zeroed {
 pub(crate) struct RowMap<'a> {
     dense: Vec<Option<&'a crate::lp::row::Row>>,
     sparse: BTreeMap<row::Id, &'a crate::lp::row::Row>,
+    records: BTreeMap<row::Id, cut::RowRef>,
+    lineage: Option<&'a crate::space::node::Lineage>,
 }
 
 impl<'a> RowMap<'a> {
     pub(crate) fn from_rows(rows: &'a [crate::lp::row::Row]) -> RowMap<'a> {
+        RowMap::build(rows, BTreeMap::new(), None)
+    }
+
+    pub(crate) fn from_formulation(
+        formulation: &'a crate::lp::formulation::Formulation,
+        records: BTreeMap<row::Id, cut::RowRef>,
+    ) -> RowMap<'a> {
+        RowMap::build(formulation.rows(), records, Some(formulation.lineage()))
+    }
+
+    fn build(
+        rows: &'a [crate::lp::row::Row],
+        records: BTreeMap<row::Id, cut::RowRef>,
+        lineage: Option<&'a crate::space::node::Lineage>,
+    ) -> RowMap<'a> {
         if rows.is_empty() {
             return RowMap {
                 dense: Vec::new(),
                 sparse: BTreeMap::new(),
+                records,
+                lineage,
             };
         }
         let max_slot = rows
@@ -2458,12 +2705,16 @@ impl<'a> RowMap<'a> {
             return RowMap {
                 dense,
                 sparse: BTreeMap::new(),
+                records,
+                lineage,
             };
         }
 
         RowMap {
             dense: Vec::new(),
             sparse: rows.iter().map(|row| (row.id(), row)).collect(),
+            records,
+            lineage,
         }
     }
 
@@ -2474,6 +2725,18 @@ impl<'a> RowMap<'a> {
         } else {
             self.sparse.get(id).copied()
         }
+    }
+
+    pub(crate) fn record_of(&self, id: &row::Id) -> Option<cut::RowRef> {
+        self.records.get(id).copied()
+    }
+
+    pub(crate) fn compatible_with(&self, row: &crate::lp::row::Row, boxes: &boxes::Boxes) -> bool {
+        let joined = match self.lineage {
+            Some(lineage) => boxes.validity().join_along(row.validity(), lineage),
+            None => boxes.validity().join(row.validity()),
+        };
+        joined == Some(boxes.validity())
     }
 }
 
@@ -3058,6 +3321,42 @@ pub(crate) mod tests {
 
                 assert!(cuts > 1_000 && stated == cuts, "{stated} of {cuts} stated");
             }
+
+            #[test]
+            fn larger_k_multiplier_and_replayed_cuts_state_valid_splits() {
+                let mixed = crate::cut::fixture::Mixed::costed(
+                    vec![
+                        (0, 1, column::Integrality::Integer),
+                        (0, 6, column::Integrality::Integer),
+                    ],
+                    vec![(vec![6, 1], milp_simplex::row::Range::AtLeast(1))],
+                    vec![1, 10],
+                );
+                let Some((mut lp, boxes, point)) = tests::solved(&mixed) else {
+                    panic!("expected optimal LP");
+                };
+                let settings = crate::cut::gomory::settings::Settings {
+                    away_rhs: crate::model::ratio::Ratio::new(1, 5).unwrap(),
+                    commit: crate::cut::gomory::settings::Commit::Replayed,
+                    ..crate::cut::gomory::settings::Settings::default()
+                };
+                let cuts = tests::separate(&mut lp, &boxes, &point, settings);
+                assert!(
+                    !cuts.is_empty(),
+                    "expected k > 1 fallback to separate when f0 = 1/6 < away_rhs = 1/5"
+                );
+                let enumeration = crate::cut::fixture::Enumeration::new(&mixed);
+                let formulation = lp.formulation();
+                for cut in &cuts {
+                    enumeration.cut(cut).unwrap();
+                    let pool::Proof::Mir(trace) = cut.proof() else {
+                        panic!("expected Mir proof: {cut:?}");
+                    };
+                    let split = trace.stated(formulation).expect("split must state");
+                    assert_eq!(arm_holds(&split, 0, (formulation, &boxes)), Some(true));
+                    assert_eq!(arm_holds(&split, 1, (formulation, &boxes)), Some(true));
+                }
+            }
         }
     }
 
@@ -3484,7 +3783,8 @@ pub(crate) mod tests {
                     [(first, gomory::Sitting::Upper(1))].into_iter().collect(),
                 );
                 let point = vertex::Vertex::new(vec![0.5, 0.5, 90.0]);
-                let measured = base::Measure::new(&boxes, &sittings, &point, 32).complements(&base);
+                let measured =
+                    base::Measure::new(&boxes, &rows, &sittings, &point, 32).complements(&base);
                 let column = gomory::Var::Column(formulation.map().columns().nth(2).unwrap().0);
                 match expected {
                     None => assert_eq!(measured, Err(gomory::Skip::Unbounded)),
@@ -3504,7 +3804,7 @@ pub(crate) mod tests {
                             formulation.map(),
                         )
                         .unwrap();
-                        let complements = base::Measure::new(&boxes, &sittings, &point, 32)
+                        let complements = base::Measure::new(&boxes, &rows, &sittings, &point, 32)
                             .complements(&without)
                             .unwrap();
                         let held =

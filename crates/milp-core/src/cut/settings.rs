@@ -120,6 +120,22 @@ pub mod node {
     }
 
     impl Node {
+        /// Returns a conservative tree-node cut separation and pool-scanning preset.
+        pub const fn tree_least() -> Node {
+            Node {
+                separation: Separation::On,
+                stall_rounds: 1,
+                max_rows: settings::Share::ONE_TENTH,
+                pool_scan: Scan::On,
+                pool_freq: 4,
+                gomory: Gomory::Local,
+                aside: Aside::Root,
+                work: Some(settings::Share::ONE_FIFTH),
+                min_nodes: 0,
+                max_depth: None,
+            }
+        }
+
         /// Computes the maximum number of local cut rows kept in the engine for `rows` problem rows.
         ///
         /// Always returns at least `1`.
@@ -208,6 +224,21 @@ pub mod purge {
     }
 
     impl Purge {
+        /// Returns a standard root-cleanup, LP-aging, dominance, and re-offering preset.
+        pub const fn standard() -> Purge {
+            Purge {
+                root: Root::Basic,
+                cleanup: Cleanup::Off,
+                lp_age: Some(Age::new(4)),
+                incumbent: Incumbent::Off,
+                dominated: Dominated::Deactivated,
+                reoffer: Reoffer::On,
+                pool_age: Some(Age::new(8)),
+                start: Age::new(0),
+                age_on: AgeOn::NotViolated,
+            }
+        }
+
         /// Returns whether any setting requires inspecting basis statuses at each round's optimum.
         pub fn reads(&self) -> bool {
             self.cleanup == Cleanup::New
@@ -223,7 +254,7 @@ pub mod purge {
 
     impl Age {
         /// Creates an age counter with initial value `count`.
-        pub fn new(count: u16) -> Age {
+        pub const fn new(count: u16) -> Age {
             Age(count)
         }
 
@@ -324,6 +355,18 @@ pub mod selection {
         pub per_column: PerColumn,
     }
 
+    impl Selection {
+        /// Returns an orthogonality-filtered integral-weighted selection preset.
+        pub const fn orthogonal() -> Selection {
+            Selection {
+                parallel: Parallel::Tight,
+                score: Score::Integral,
+                persistence: Persistence::On,
+                per_column: PerColumn::Off,
+            }
+        }
+    }
+
     /// Maximum cosine similarity between normals of a candidate cut and an already-kept cut.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
     pub enum Parallel {
@@ -389,7 +432,7 @@ pub mod selection {
         Efficacy,
         /// Rank by violation divided by the norm of terms whose columns are off their minimizing bound.
         Movable,
-        /// Rank by efficacy plus a fixed bonus proportional to the fraction of integer-column terms.
+        /// Rank by efficacy scaled by `1.0 + 0.25 * integral_fraction`.
         Integral,
     }
 }
@@ -430,6 +473,29 @@ pub struct Settings {
     pub work_cap: WorkCap,
     /// Whether the root cut loop applies reduced-cost fixing, implied-bound promotion, and propagation.
     pub root_fixing: RootFixing,
+}
+
+impl Settings {
+    /// Returns a balanced cutting-plane loop preset with purging, orthogonal selection, and node cuts.
+    pub fn balanced() -> Settings {
+        Settings {
+            gain: Gain::Float,
+            caps: Caps::EngineNonzeros,
+            purge: purge::Purge::standard(),
+            hold: Hold {
+                rebuild: Rebuild::Needed,
+                reset_ages: ResetAges::Off,
+            },
+            selection: selection::Selection::orthogonal(),
+            share: Share::ONE_THOUSANDTH,
+            reference: Reference::Size,
+            node: node::Node::tree_least(),
+            implied: implied::Implied::default(),
+            append: Append::Batch,
+            work_cap: WorkCap::Off,
+            root_fixing: RootFixing::On,
+        }
+    }
 }
 
 /// Whether the root cutting-plane loop tightens bounds from reduced costs and implied-bound probing.
@@ -667,6 +733,19 @@ impl Default for Share {
 }
 
 impl Share {
+    pub(crate) const ONE_TENTH: Share = Share {
+        numerator: 1,
+        denominator: 10,
+    };
+    pub(crate) const ONE_FIFTH: Share = Share {
+        numerator: 1,
+        denominator: 5,
+    };
+    pub(crate) const ONE_THOUSANDTH: Share = Share {
+        numerator: 1,
+        denominator: 1_000,
+    };
+
     /// Creates `numerator / denominator`, returning `None` if `denominator == 0`.
     pub fn new(numerator: u32, denominator: u32) -> Option<Share> {
         (denominator != 0).then_some(Share {

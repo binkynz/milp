@@ -169,6 +169,24 @@ impl Derivation {
         self.terms.is_empty()
     }
 
+    /// Computes `factor * self` exactly, returning `None` on `i128` overflow.
+    pub fn scale(&self, factor: i128) -> Option<Derivation> {
+        if factor == 0 {
+            return Some(Derivation {
+                terms: BTreeMap::new(),
+                upper: 0,
+            });
+        }
+        let terms = self
+            .terms
+            .iter()
+            .map(|(id, value)| Some((*id, value.checked_mul(factor)?)))
+            .collect::<Option<BTreeMap<column::Id, i128>>>()?;
+        let upper = self.upper.checked_mul(factor)?;
+
+        Some(Derivation { terms, upper })
+    }
+
     /// Computes `self + factor * other` exactly, returning `None` on overflow.
     pub fn plus(&self, other: &Derivation, factor: i128) -> Option<Derivation> {
         let mut terms = self.terms.clone();
@@ -289,6 +307,18 @@ impl Derivation {
         point: &vertex::Vertex,
         target_max: i128,
     ) -> Option<cut::Cut> {
+        self.relaxed_cut_traced(family, map, boxes, point, target_max)
+            .map(|(cut, _)| cut)
+    }
+
+    pub(crate) fn relaxed_cut_traced(
+        &self,
+        family: cut::Family,
+        map: &map::Map,
+        boxes: &boxes::Boxes,
+        point: &vertex::Vertex,
+        target_max: i128,
+    ) -> Option<(cut::Cut, RelaxedTrace)> {
         if target_max <= 0 || self.terms.is_empty() {
             return None;
         }
@@ -324,6 +354,7 @@ impl Derivation {
         }
 
         let mut scaled_terms: Vec<(column::Id, i128)> = Vec::with_capacity(self.terms.len());
+        let mut bounds: Vec<(column::Id, bound::Side, i64)> = Vec::new();
         let mut relaxed_upper = self.upper;
         for (&id, &coeff) in &self.terms {
             let (lower_side, upper_side) = boxes.column_sides(id)?;
@@ -359,16 +390,83 @@ impl Derivation {
                 (None, Some(_)) => false,
                 (None, None) => return None,
             };
-            let (q, r, bound_val) = match use_lower {
-                true => (q_lo, r_lo, i128::from(finite_lower?)),
-                false => (q_hi, r_hi, i128::from(finite_upper?)),
+            let (q, r, side, bound_val) = match use_lower {
+                true => (q_lo, r_lo, bound::Side::Lower, finite_lower?),
+                false => (q_hi, r_hi, bound::Side::Upper, finite_upper?),
             };
+            bounds.push((id, side, bound_val));
             // `d * q * x = coeff * x - r * x <= coeff * x - r * bound_val`.
-            relaxed_upper = relaxed_upper.checked_sub(r.checked_mul(bound_val)?)?;
+            relaxed_upper = relaxed_upper.checked_sub(r.checked_mul(i128::from(bound_val))?)?;
             if q != 0 {
                 scaled_terms.push((id, q));
             }
         }
+        let cut = Derivation::finalize_relaxed(scaled_terms, relaxed_upper, d, family, map, boxes)?;
+
+        Some((cut, RelaxedTrace { divisor: d, bounds }))
+    }
+
+    pub(crate) fn apply_relaxed_trace(
+        &self,
+        family: cut::Family,
+        map: &map::Map,
+        boxes: &boxes::Boxes,
+        trace: &RelaxedTrace,
+    ) -> Option<cut::Cut> {
+        let d = trace.divisor();
+        if d <= 1 || self.terms.is_empty() {
+            return None;
+        }
+        let mut scaled_terms: Vec<(column::Id, i128)> = Vec::with_capacity(self.terms.len());
+        let mut relaxed_upper = self.upper;
+        for (&id, &coeff) in &self.terms {
+            let q_lo = coeff.div_euclid(d);
+            let r_lo = coeff.checked_sub(q_lo.checked_mul(d)?)?;
+            if r_lo == 0 {
+                if q_lo != 0 {
+                    scaled_terms.push((id, q_lo));
+                }
+                continue;
+            }
+            let pos = trace
+                .bounds()
+                .binary_search_by_key(&id, |(col, ..)| *col)
+                .ok()?;
+            let &(_, side, bound_val) = trace.bounds().get(pos)?;
+            let (lower_side, upper_side) = boxes.column_sides(id)?;
+            let steering = boxes.column_steering(id);
+            let holds = match side {
+                bound::Side::Lower => {
+                    !steering.lower && lower_side == core_column::Side::Finite(bound_val)
+                }
+                bound::Side::Upper => {
+                    !steering.upper && upper_side == core_column::Side::Finite(bound_val)
+                }
+            };
+            if !holds {
+                return None;
+            }
+            let (q, r) = match side {
+                bound::Side::Lower => (q_lo, r_lo),
+                bound::Side::Upper => (q_lo.checked_add(1)?, r_lo.checked_sub(d)?),
+            };
+            relaxed_upper = relaxed_upper.checked_sub(r.checked_mul(i128::from(bound_val))?)?;
+            if q != 0 {
+                scaled_terms.push((id, q));
+            }
+        }
+
+        Derivation::finalize_relaxed(scaled_terms, relaxed_upper, d, family, map, boxes)
+    }
+
+    fn finalize_relaxed(
+        scaled_terms: Vec<(column::Id, i128)>,
+        relaxed_upper: i128,
+        d: i128,
+        family: cut::Family,
+        map: &map::Map,
+        boxes: &boxes::Boxes,
+    ) -> Option<cut::Cut> {
         if scaled_terms.is_empty() {
             return None;
         }
@@ -432,6 +530,22 @@ impl Derivation {
 
     fn gcd(left: i128, right: i128) -> i128 {
         i128::try_from(milp_exact::integer::gcd_i128(left, right)).unwrap_or(1)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RelaxedTrace {
+    divisor: i128,
+    bounds: Vec<(column::Id, bound::Side, i64)>,
+}
+
+impl RelaxedTrace {
+    pub(crate) fn divisor(&self) -> i128 {
+        self.divisor
+    }
+
+    pub(crate) fn bounds(&self) -> &[(column::Id, bound::Side, i64)] {
+        &self.bounds
     }
 }
 
@@ -658,5 +772,38 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn scale_and_relaxed_cut_traced_replay_exact_cut() {
+        let mixed = program();
+        let lp = mixed.lp();
+        let boxes = fixture::Mixed::boxes(&lp);
+        let map = lp.formulation().map();
+        let x0 = boxes.map().column(column::Id::new(0)).unwrap();
+        let x1 = boxes.map().column(column::Id::new(1)).unwrap();
+        let point = vertex::Vertex::new(vec![1.5, 1.5]);
+
+        let large_a = (1_i128 << 66) + 3;
+        let large_b = (1_i128 << 67) + 5;
+        let rhs = (1_i128 << 68) + 9;
+        let base = exact::Derivation::new([(x0, large_a), (x1, large_b)], rhs).unwrap();
+        let scaled = base.scale(3).unwrap();
+        assert_eq!(scaled.upper(), rhs * 3);
+        assert_eq!(scaled.cut(crate::cut::Family::Gomory, map, &boxes), None);
+
+        let (cut, trace) = scaled
+            .relaxed_cut_traced(
+                crate::cut::Family::Gomory,
+                map,
+                &boxes,
+                &point,
+                1_i128 << 16,
+            )
+            .unwrap();
+        let replayed = scaled
+            .apply_relaxed_trace(crate::cut::Family::Gomory, map, &boxes, &trace)
+            .unwrap();
+        assert_eq!(cut, replayed);
     }
 }

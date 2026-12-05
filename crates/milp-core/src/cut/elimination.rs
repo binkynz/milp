@@ -15,18 +15,31 @@ pub(crate) struct Elimination {
     system: Vec<parity::Parity>,
     slacks: Vec<f64>,
     distances: Vec<f64>,
+    uneliminated: Vec<f64>,
 }
 
 impl Elimination {
+    #[cfg(test)]
     pub(crate) fn new(
         system: Vec<parity::Parity>,
         slacks: Vec<f64>,
         distances: Vec<f64>,
     ) -> Elimination {
+        let len = system.len();
+        Elimination::with_uneliminated(system, slacks, distances, vec![0.0; len])
+    }
+
+    pub(crate) fn with_uneliminated(
+        system: Vec<parity::Parity>,
+        slacks: Vec<f64>,
+        distances: Vec<f64>,
+        uneliminated: Vec<f64>,
+    ) -> Elimination {
         Elimination {
             system,
             slacks,
             distances,
+            uneliminated,
         }
     }
 
@@ -44,26 +57,48 @@ impl Elimination {
             return (None, read);
         }
 
-        for column in (0..self.distances.len()).map(parity::Slot::new) {
+        let mut order: Vec<(usize, usize)> = (0..self.distances.len())
+            .map(|slot| {
+                let col = parity::Slot::new(slot);
+                let degree = system.iter().filter(|row| row.has(col)).count();
+                (slot, degree)
+            })
+            .collect();
+        order.sort_by(|&(left_slot, left_deg), &(right_slot, right_deg)| {
+            let left_dist = self.distances.get(left_slot).copied().unwrap_or(0.0);
+            let right_dist = self.distances.get(right_slot).copied().unwrap_or(0.0);
+            left_deg
+                .cmp(&right_deg)
+                .then_with(|| right_dist.total_cmp(&left_dist))
+                .then_with(|| left_slot.cmp(&right_slot))
+        });
+
+        for (slot, _) in order {
+            let column = parity::Slot::new(slot);
             read = read.saturating_add(rows);
-            let pivot = system
-                .iter()
-                .enumerate()
-                .filter(|(at, combination)| !pivoted.contains(at) && combination.has(column))
-                .min_by(|left, right| self.cost(left.1).total_cmp(&self.cost(right.1)))
-                .map(|(at, combination)| (at, combination.clone()));
-            if let Some((at, pivot)) = pivot {
+            let mut incident = 0_usize;
+            let mut best: Option<(usize, f64)> = None;
+            for (at, combination) in system.iter().enumerate() {
+                if !pivoted.contains(&at) && combination.has(column) {
+                    incident += 1;
+                    let cost = self.cost(combination);
+                    if best.is_none_or(|(_, best_cost)| {
+                        cost.total_cmp(&best_cost) == std::cmp::Ordering::Less
+                    }) {
+                        best = Some((at, cost));
+                    }
+                }
+            }
+            if incident >= 2
+                && let Some((at, _)) = best
+                && let Some(pivot) = system.get(at).cloned()
+            {
                 pivoted.insert(at);
-                system = system
-                    .into_iter()
-                    .enumerate()
-                    .map(
-                        |(other, combination)| match other != at && combination.has(column) {
-                            true => combination.plus(&pivot),
-                            false => combination,
-                        },
-                    )
-                    .collect();
+                for (other, combination) in system.iter_mut().enumerate() {
+                    if other != at && combination.has(column) {
+                        *combination = combination.plus(&pivot);
+                    }
+                }
                 found = self.violated(&system, found, limit);
             }
             if pace.step(tally::Tally::separation(rows), rows) != job::Verdict::Go {
@@ -97,7 +132,10 @@ impl Elimination {
     fn cost(&self, combination: &parity::Parity) -> f64 {
         let rows: f64 = combination
             .rows()
-            .filter_map(|row| self.slacks.get(row.get()))
+            .map(|row| {
+                self.slacks.get(row.get()).copied().unwrap_or(0.0)
+                    + self.uneliminated.get(row.get()).copied().unwrap_or(0.0)
+            })
             .sum();
         let columns: f64 = combination
             .columns()

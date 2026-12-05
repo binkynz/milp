@@ -294,6 +294,20 @@ pub(crate) mod transformed {
             &self.integers
         }
 
+        pub(crate) fn slacks(&self) -> &[mir::Slack] {
+            &self.slacks
+        }
+
+        pub(crate) fn upper(&self) -> i128 {
+            self.upper
+        }
+
+        pub(crate) fn shifted_upper(&self) -> Option<i128> {
+            self.integers.iter().try_fold(self.upper, |acc, integer| {
+                acc.checked_sub(integer.shifted()?.1)
+            })
+        }
+
         pub(crate) fn complemented(&self, column: column::Id) -> Option<Transformed> {
             let mut changed = false;
             let integers = self
@@ -352,9 +366,316 @@ pub(crate) mod transformed {
     }
 }
 
-use std::cmp::Ordering;
+pub(crate) mod aggregate {
+    //! LP-guided exact `i128` multi-row aggregation cancelling unbounded or slack continuous columns.
 
-use crate::cut::{self, exact, separation};
+    use std::cmp::Ordering;
+    use std::collections::BTreeMap;
+
+    use crate::cut::exact;
+    use crate::lp::structure::vub;
+    use crate::lp::{boxes, column, map, vertex};
+    use crate::model::column as core_column;
+
+    const MAX_AGGR_STEPS: usize = 3;
+    const MAX_AGGR_LEN: usize = 256;
+    const MAX_AGGR_PARTNERS: usize = 2;
+    const MAX_PER_COLUMN_PARTNERS: usize = 8;
+    const MAX_AGGR_DERIVED: usize = 64;
+    const MAX_BOUNDED_AGGR_LEN: usize = 32;
+    const TIGHT_SLACK: f64 = 1e-4;
+    const BOUND_DIST_EPS: f64 = 0.05;
+
+    #[derive(Clone, Copy, Debug)]
+    struct Partner {
+        index: usize,
+        coeff: i128,
+        slack: f64,
+        bad_continuous: usize,
+        len: usize,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Target {
+        column: column::Id,
+        coeff: i128,
+        penalty: f64,
+        unbounded: bool,
+    }
+
+    pub(crate) fn collect(
+        bases: &[exact::Derivation],
+        map: &map::Map,
+        boxes: &boxes::Boxes,
+        vubs: &vub::Vubs,
+        point: &vertex::Vertex,
+    ) -> (Vec<exact::Derivation>, u64) {
+        let mut index: BTreeMap<column::Id, Vec<Partner>> = BTreeMap::new();
+        let mut touched: u64 = 0;
+
+        for (base_idx, base) in bases.iter().enumerate() {
+            if base.is_empty() || base.len() > MAX_AGGR_LEN {
+                continue;
+            }
+            touched = touched.saturating_add(base.len() as u64);
+            let activity: f64 = base
+                .terms()
+                .map(|(id, value)| value as f64 * point.value(id))
+                .sum();
+            let slack = (base.upper() as f64 - activity).max(0.0);
+            if !slack.is_finite() || slack >= TIGHT_SLACK {
+                continue;
+            }
+            let bad_continuous = base
+                .terms()
+                .filter(|(id, coeff)| {
+                    map.integrality(*id) == Some(core_column::Integrality::Continuous)
+                        && target_penalty(*id, *coeff, boxes, vubs, point).is_some()
+                })
+                .count();
+            for (col, coeff) in base.terms() {
+                if map.integrality(col) == Some(core_column::Integrality::Continuous) {
+                    index.entry(col).or_default().push(Partner {
+                        index: base_idx,
+                        coeff,
+                        slack,
+                        bad_continuous,
+                        len: base.len(),
+                    });
+                }
+            }
+        }
+
+        for partners in index.values_mut() {
+            partners.sort_by(|left, right| {
+                left.bad_continuous
+                    .cmp(&right.bad_continuous)
+                    .then_with(|| left.slack.total_cmp(&right.slack))
+                    .then_with(|| left.len.cmp(&right.len))
+                    .then_with(|| left.index.cmp(&right.index))
+            });
+            partners.truncate(MAX_PER_COLUMN_PARTNERS);
+        }
+
+        let mut derived: Vec<exact::Derivation> = Vec::new();
+        for base in bases {
+            if derived.len() >= MAX_AGGR_DERIVED {
+                break;
+            }
+            if base.is_empty() || base.len() > MAX_AGGR_LEN {
+                continue;
+            }
+            let initial_unbounded = has_unbounded(base, map, boxes, vubs, point);
+            let initial_bad = count_bad(base, map, boxes, vubs, point);
+            if !initial_unbounded && (initial_bad == 0 || base.len() > MAX_BOUNDED_AGGR_LEN) {
+                continue;
+            }
+            let mut current = base.clone();
+            let mut best_overall: Option<(usize, exact::Derivation)> = None;
+            for _step in 0..MAX_AGGR_STEPS {
+                let Some(target) = pick_target(&current, map, boxes, vubs, point) else {
+                    break;
+                };
+                let Some(partners) = index.get(&target.column) else {
+                    break;
+                };
+                let mut best_next: Option<(usize, exact::Derivation)> = None;
+                let mut tried = 0_usize;
+                for partner in partners {
+                    if tried >= MAX_AGGR_PARTNERS {
+                        break;
+                    }
+                    // Only combine with opposite-sign coefficients so both multipliers are > 0.
+                    if partner.coeff.signum() == target.coeff.signum() {
+                        continue;
+                    }
+                    let Some(other) = bases.get(partner.index) else {
+                        continue;
+                    };
+                    let Some(next) =
+                        cancel(&current, other, target.column, target.coeff, partner.coeff)
+                    else {
+                        continue;
+                    };
+                    if next.is_empty() || next.len() > MAX_AGGR_LEN {
+                        continue;
+                    }
+                    tried += 1;
+                    touched = touched.saturating_add(next.len() as u64);
+                    let remaining_bad = count_bad(&next, map, boxes, vubs, point);
+                    let better = match &best_next {
+                        None => true,
+                        Some((best_bad, best_deriv)) => {
+                            (remaining_bad, next.len()) < (*best_bad, best_deriv.len())
+                        }
+                    };
+                    if better {
+                        best_next = Some((remaining_bad, next));
+                    }
+                }
+                let Some((remaining_bad, next)) = best_next else {
+                    break;
+                };
+                let unbounded_left = has_unbounded(&next, map, boxes, vubs, point);
+                if !unbounded_left
+                    && (initial_unbounded
+                        || (remaining_bad == 0 && next.len() <= MAX_BOUNDED_AGGR_LEN))
+                {
+                    let replace = match &best_overall {
+                        None => true,
+                        Some((prev_bad, prev_deriv)) => {
+                            (remaining_bad, next.len()) < (*prev_bad, prev_deriv.len())
+                        }
+                    };
+                    if replace {
+                        best_overall = Some((remaining_bad, next.clone()));
+                    }
+                }
+                current = next;
+                if remaining_bad == 0 && !unbounded_left {
+                    break;
+                }
+            }
+            if let Some((_, best_deriv)) = best_overall {
+                derived.push(best_deriv);
+            }
+        }
+
+        (derived, touched)
+    }
+
+    fn cancel(
+        current: &exact::Derivation,
+        partner: &exact::Derivation,
+        column: column::Id,
+        a_cur: i128,
+        a_part: i128,
+    ) -> Option<exact::Derivation> {
+        let g_u128 = milp_exact::integer::gcd_i128(a_cur, a_part);
+        let g = i128::try_from(g_u128).ok()?;
+        if g <= 0 {
+            return None;
+        }
+        let m_cur = a_part.checked_abs()? / g;
+        let m_part = a_cur.checked_abs()? / g;
+        if m_cur <= 0 || m_part <= 0 {
+            return None;
+        }
+        let next = current.scale(m_cur)?.plus(partner, m_part)?;
+        (next.coefficient(column) == 0).then_some(next)
+    }
+
+    fn target_penalty(
+        id: column::Id,
+        coefficient: i128,
+        boxes: &boxes::Boxes,
+        vubs: &vub::Vubs,
+        point: &vertex::Vertex,
+    ) -> Option<(f64, bool)> {
+        let range = boxes.column(id)?;
+        let (lower_side, upper_side) = boxes.column_sides(id)?;
+        let steering = boxes.column_steering(id);
+        let usable_lower = !steering.lower && matches!(lower_side, core_column::Side::Finite(_));
+        let usable_upper = !steering.upper && matches!(upper_side, core_column::Side::Finite(_));
+        let value = point.value(id);
+        let bound_room = match (usable_lower, usable_upper) {
+            (true, true) => (value - range.lower() as f64).min(range.upper() as f64 - value),
+            (true, false) => value - range.lower() as f64,
+            (false, true) => range.upper() as f64 - value,
+            (false, false) => f64::INFINITY,
+        };
+        if let Some(vub) = vubs.of(id) {
+            let room = vub.factor() as f64 * point.value(vub.binary()) - value;
+            if room < bound_room {
+                return None;
+            }
+        }
+        let mag = coefficient.unsigned_abs() as f64;
+        match (usable_lower, usable_upper) {
+            (false, false) => Some((mag * 1e18, true)),
+            _ => {
+                let dist = bound_room.max(0.0);
+                let shifted_neg = match (usable_lower, usable_upper) {
+                    (true, true) => {
+                        let nearer_lower =
+                            value - range.lower() as f64 <= range.upper() as f64 - value;
+                        (nearer_lower && coefficient < 0) || (!nearer_lower && coefficient > 0)
+                    }
+                    (true, false) => coefficient < 0,
+                    (false, true) => coefficient > 0,
+                    (false, false) => true,
+                };
+                (shifted_neg && dist > BOUND_DIST_EPS).then_some((mag * dist, false))
+            }
+        }
+    }
+
+    fn pick_target(
+        derivation: &exact::Derivation,
+        map: &map::Map,
+        boxes: &boxes::Boxes,
+        vubs: &vub::Vubs,
+        point: &vertex::Vertex,
+    ) -> Option<Target> {
+        derivation
+            .terms()
+            .filter_map(|(col, coeff)| {
+                if map.integrality(col) != Some(core_column::Integrality::Continuous) {
+                    return None;
+                }
+                let (penalty, unbounded) = target_penalty(col, coeff, boxes, vubs, point)?;
+                Some(Target {
+                    column: col,
+                    coeff,
+                    penalty,
+                    unbounded,
+                })
+            })
+            .max_by(|left, right| {
+                left.unbounded.cmp(&right.unbounded).then_with(|| {
+                    match left.penalty.total_cmp(&right.penalty) {
+                        Ordering::Equal => right.column.cmp(&left.column),
+                        other => other,
+                    }
+                })
+            })
+    }
+
+    fn count_bad(
+        derivation: &exact::Derivation,
+        map: &map::Map,
+        boxes: &boxes::Boxes,
+        vubs: &vub::Vubs,
+        point: &vertex::Vertex,
+    ) -> usize {
+        derivation
+            .terms()
+            .filter(|(col, coeff)| {
+                map.integrality(*col) == Some(core_column::Integrality::Continuous)
+                    && target_penalty(*col, *coeff, boxes, vubs, point).is_some()
+            })
+            .count()
+    }
+
+    fn has_unbounded(
+        derivation: &exact::Derivation,
+        map: &map::Map,
+        boxes: &boxes::Boxes,
+        vubs: &vub::Vubs,
+        point: &vertex::Vertex,
+    ) -> bool {
+        derivation.terms().any(|(col, coeff)| {
+            map.integrality(col) == Some(core_column::Integrality::Continuous)
+                && target_penalty(col, coeff, boxes, vubs, point)
+                    .is_some_and(|(_, unbounded)| unbounded)
+        })
+    }
+}
+
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+
+use crate::cut::{self, exact, separation, strong_cg};
 use crate::lp::structure::vub;
 use crate::lp::{boxes, column, map, vertex};
 
@@ -367,8 +688,13 @@ pub(crate) struct Cmir<'a> {
 }
 
 impl<'a> Cmir<'a> {
-    const DIVISORS: usize = 8;
-    const COMPLEMENTS: usize = 8;
+    pub(crate) const DIVISORS: usize = 24;
+    pub(crate) const COMPLEMENTS: usize = 16;
+    pub(crate) const MAX_DYNAMISM: u128 = 1_000_000;
+    const MIN_EFFICACY: f64 = 1e-6;
+    const FLIP_WINDOW_DENOM: i128 = 100;
+    const RECOVERY_FLIPS: usize = 4;
+    const COMPLEMENT_PASSES: usize = 2;
 
     pub(crate) fn new(
         map: &'a map::Map,
@@ -385,72 +711,112 @@ impl<'a> Cmir<'a> {
     }
 
     pub(crate) fn separate(&self, bases: &[exact::Derivation]) -> separation::Separated {
-        let touched = bases.iter().map(|base| base.len() as u64).sum::<u64>();
-        let found: Vec<(cut::Cut, u64)> = bases
-            .iter()
-            .filter_map(|base| {
-                let transformed = transformed::Transformed::new(
-                    base, self.map, self.boxes, self.vubs, self.point,
-                )?;
-                self.best(&transformed)
-                    .map(|cut| (cut, base.len() as u64 * 48))
-            })
-            .collect();
-        let touched = found
-            .iter()
-            .map(|(_, touched)| *touched)
-            .fold(touched, u64::saturating_add);
+        let mut touched = bases.iter().map(|base| base.len() as u64).sum::<u64>();
+        let (aggregated, aggr_touched) =
+            aggregate::collect(bases, self.map, self.boxes, self.vubs, self.point);
+        touched = touched.saturating_add(aggr_touched);
 
-        separation::Separated::new(found.into_iter().map(|(cut, _)| cut).collect(), touched)
+        let mut seen: BTreeSet<(Vec<(column::Id, i64)>, i64)> = BTreeSet::new();
+        let mut cuts: Vec<cut::Cut> = Vec::new();
+        for base in bases.iter().chain(aggregated.iter()) {
+            let Some(transformed) =
+                transformed::Transformed::new(base, self.map, self.boxes, self.vubs, self.point)
+            else {
+                continue;
+            };
+            if let Some(cut) = self.best(&transformed) {
+                touched = touched.saturating_add((base.len() as u64).saturating_mul(48));
+                if seen.insert((cut.terms().to_vec(), cut.upper())) {
+                    cuts.push(cut);
+                }
+            }
+        }
+
+        separation::Separated::new(cuts, touched)
     }
 
     fn best(&self, transformed: &transformed::Transformed) -> Option<cut::Cut> {
-        let mut divisors: Vec<i128> = transformed
-            .integers()
-            .iter()
-            .filter(|integer| integer.interior())
-            .filter_map(Integer::magnitude)
-            .collect();
-        divisors.sort_unstable_by(|left, right| right.cmp(left));
-        divisors.dedup();
+        let divisors = stratified_divisors(transformed.integers(), Cmir::DIVISORS);
+        let mut best: Option<(transformed::Transformed, i128, i128, cut::Cut)> = None;
+        let recovery_flips = ordered_recovery_flips(transformed.integers(), Cmir::RECOVERY_FLIPS);
 
-        let (divisor, scale, cut) = divisors
-            .into_iter()
-            .take(Cmir::DIVISORS)
-            .flat_map(|divisor| [1, 2, 4, 8].map(|scale| (divisor, scale)))
-            .filter_map(|(divisor, scale)| {
-                Some((divisor, scale, self.cut(transformed, divisor, scale)?))
-            })
-            .max_by(|left, right| self.compare(&left.2, &right.2))?;
-
-        let mut candidates: Vec<_> = transformed
-            .integers()
-            .iter()
-            .filter(|integer| integer.complementable() && integer.interior())
-            .collect();
-        candidates.sort_by(|left, right| {
-            let share = |integer: &&Integer| {
-                integer
-                    .range()
-                    .map_or(0.0, |range| integer.distance() / range)
-            };
-            share(right).total_cmp(&share(left))
-        });
-
-        let (_, cut) = candidates.into_iter().take(Cmir::COMPLEMENTS).fold(
-            (transformed.clone(), cut),
-            |(row, best), integer| {
-                let Some(flipped) = row.complemented(integer.column()) else {
-                    return (row, best);
-                };
-                match self.cut(&flipped, divisor, scale) {
-                    Some(cut) if self.compare(&cut, &best) == Ordering::Greater => (flipped, cut),
-                    _ => (row, best),
+        for divisor in divisors {
+            for scale in [1_i128, 2, 4, 8] {
+                if let Some(cut) = self.cut(transformed, divisor, scale) {
+                    let replace = match &best {
+                        None => true,
+                        Some((_, _, _, prev)) => self.compare(&cut, prev) == Ordering::Greater,
+                    };
+                    if replace {
+                        best = Some((transformed.clone(), divisor, scale, cut));
+                    }
                 }
-            },
-        );
+                if let Some(flipped) =
+                    self.recover_for_divisor(transformed, divisor, scale, &recovery_flips)
+                    && let Some(cut) = self.cut(&flipped, divisor, scale)
+                {
+                    let replace = match &best {
+                        None => true,
+                        Some((_, _, _, prev)) => self.compare(&cut, prev) == Ordering::Greater,
+                    };
+                    if replace {
+                        best = Some((flipped, divisor, scale, cut));
+                    }
+                }
+            }
+        }
 
-        (cut.efficacy(self.point) > 0.0).then_some(cut)
+        let (mut current, divisor, scale, mut best_cut) = best?;
+        let mut candidates: Vec<column::Id> =
+            ordered_complement_columns(current.integers(), Cmir::COMPLEMENTS);
+        for _pass in 0..Cmir::COMPLEMENT_PASSES {
+            let mut improved = false;
+            for &col in &candidates {
+                let Some(flipped) = current.complemented(col) else {
+                    continue;
+                };
+                if let Some(candidate) = self.cut(&flipped, divisor, scale)
+                    && self.compare(&candidate, &best_cut) == Ordering::Greater
+                {
+                    current = flipped;
+                    best_cut = candidate;
+                    improved = true;
+                }
+            }
+            if !improved {
+                break;
+            }
+            candidates = ordered_complement_columns(current.integers(), Cmir::COMPLEMENTS);
+        }
+
+        let efficacy = best_cut.efficacy(self.point);
+        (efficacy.is_finite() && efficacy >= Cmir::MIN_EFFICACY).then_some(best_cut)
+    }
+
+    fn recover_for_divisor(
+        &self,
+        transformed: &transformed::Transformed,
+        divisor: i128,
+        scale: i128,
+        recovery_flips: &[column::Id],
+    ) -> Option<transformed::Transformed> {
+        let upper = transformed.shifted_upper()?.checked_mul(scale)?;
+        if in_active_window(upper, divisor, Cmir::FLIP_WINDOW_DENOM) {
+            return None;
+        }
+        for &col in recovery_flips {
+            let Some(flipped) = transformed.complemented(col) else {
+                continue;
+            };
+            let Some(flipped_upper) = flipped.shifted_upper().and_then(|u| u.checked_mul(scale))
+            else {
+                continue;
+            };
+            if in_active_window(flipped_upper, divisor, Cmir::FLIP_WINDOW_DENOM) {
+                return Some(flipped);
+            }
+        }
+        None
     }
 
     fn cut(
@@ -459,24 +825,191 @@ impl<'a> Cmir<'a> {
         divisor: i128,
         scale: i128,
     ) -> Option<cut::Cut> {
-        let derived = transformed.rounded(divisor, scale)?;
-        derived
-            .cut(cut::Family::Mir, self.map, self.boxes)
-            .or_else(|| {
+        let mir_cut = transformed
+            .rounded(divisor, scale)
+            .and_then(|derived| self.finish_cut(derived, true));
+        let cg_cut = if transformed.slacks().is_empty() {
+            divisor
+                .checked_mul(scale)
+                .and_then(|eff_div| strong_cg::strengthen_transformed(transformed, eff_div))
+                .and_then(|derived| self.finish_cut(derived, false))
+        } else {
+            None
+        };
+
+        match (mir_cut, cg_cut) {
+            (Some(left), Some(right)) => match self.compare(&left, &right) {
+                Ordering::Less => Some(right),
+                _ => Some(left),
+            },
+            (Some(cut), None) | (None, Some(cut)) => Some(cut),
+            (None, None) => None,
+        }
+    }
+
+    fn finish_cut(&self, derived: exact::Derivation, allow_relaxed: bool) -> Option<cut::Cut> {
+        let (cut, relaxed) = match derived.cut(cut::Family::Mir, self.map, self.boxes) {
+            Some(cut) => (cut, false),
+            None if allow_relaxed => (
                 derived.relaxed_cut(
                     cut::Family::Mir,
                     self.map,
                     self.boxes,
                     self.point,
                     1_i128 << 24,
-                )
-            })
+                )?,
+                true,
+            ),
+            None => return None,
+        };
+        if relaxed && !admits_dynamism(&cut, Cmir::MAX_DYNAMISM) {
+            return None;
+        }
+        let efficacy = cut.efficacy(self.point);
+        (efficacy.is_finite() && efficacy > Cmir::MIN_EFFICACY).then_some(cut)
     }
 
     fn compare(&self, left: &cut::Cut, right: &cut::Cut) -> Ordering {
         left.efficacy(self.point)
             .total_cmp(&right.efficacy(self.point))
     }
+}
+
+pub(crate) fn in_active_window(upper: i128, divisor: i128, window_denom: i128) -> bool {
+    if divisor <= 1 {
+        return false;
+    }
+    let rem = upper.rem_euclid(divisor);
+    if rem <= 0 {
+        return false;
+    }
+    let keep = divisor - rem;
+    rem.checked_mul(window_denom)
+        .is_some_and(|lhs| lhs >= divisor)
+        && keep
+            .checked_mul(window_denom)
+            .is_some_and(|lhs| lhs >= divisor)
+}
+
+pub(crate) fn stratified_divisors(integers: &[Integer], max_count: usize) -> Vec<i128> {
+    let mut interior: Vec<i128> = integers
+        .iter()
+        .filter(|integer| integer.interior())
+        .filter_map(Integer::magnitude)
+        .filter(|mag| *mag > 1)
+        .collect();
+    interior.sort_unstable();
+    interior.dedup();
+
+    let mut all: Vec<i128> = if interior.is_empty() {
+        let mut boundary: Vec<i128> = integers
+            .iter()
+            .filter(|integer| integer.complementable())
+            .filter_map(Integer::magnitude)
+            .filter(|mag| *mag > 1)
+            .collect();
+        boundary.sort_unstable();
+        boundary.dedup();
+        boundary
+    } else {
+        interior
+    };
+
+    // Deduplicate magnitudes within 1% relative tolerance while keeping smallest and largest.
+    let mut deduped: Vec<i128> = Vec::with_capacity(all.len());
+    for value in all.drain(..) {
+        let keep = match deduped.last() {
+            None => true,
+            Some(&prev) => prev
+                .checked_mul(101)
+                .is_some_and(|bound| value.saturating_mul(100) > bound),
+        };
+        if keep {
+            deduped.push(value);
+        }
+    }
+    if deduped.len() <= max_count || max_count <= 1 {
+        deduped.truncate(max_count);
+        return deduped;
+    }
+
+    // Always retain the top-8 largest interior magnitudes alongside stratified smaller divisors.
+    let top_keep = 8.min(max_count).min(deduped.len());
+    let lower_len = deduped.len().saturating_sub(top_keep);
+    let lower_cap = max_count.saturating_sub(top_keep);
+    let mut selected = Vec::with_capacity(max_count);
+    if lower_cap > 0 && lower_len > 0 {
+        if lower_len <= lower_cap || lower_cap == 1 {
+            selected.extend(deduped.iter().take(lower_cap.min(lower_len)).copied());
+        } else {
+            for i in 0..lower_cap {
+                let idx = i * (lower_len - 1) / (lower_cap - 1);
+                if let Some(&val) = deduped.get(idx) {
+                    selected.push(val);
+                }
+            }
+        }
+    }
+    selected.extend(deduped.iter().skip(lower_len).copied());
+    selected.dedup();
+    selected
+}
+
+pub(crate) fn ordered_recovery_flips(integers: &[Integer], limit: usize) -> Vec<column::Id> {
+    let mut candidates: Vec<&Integer> = integers
+        .iter()
+        .filter(|integer| integer.complementable())
+        .collect();
+    candidates.sort_by(|left, right| {
+        let left_range = left.range().unwrap_or(f64::INFINITY);
+        let right_range = right.range().unwrap_or(f64::INFINITY);
+        left_range
+            .total_cmp(&right_range)
+            .then_with(|| right.distance().total_cmp(&left.distance()))
+            .then_with(|| left.column().cmp(&right.column()))
+    });
+    candidates
+        .into_iter()
+        .take(limit)
+        .map(Integer::column)
+        .collect()
+}
+
+pub(crate) fn ordered_complement_columns(integers: &[Integer], limit: usize) -> Vec<column::Id> {
+    let mut candidates: Vec<&Integer> = integers
+        .iter()
+        .filter(|integer| integer.complementable())
+        .collect();
+    candidates.sort_by(|left, right| {
+        let share = |integer: &&Integer| {
+            integer
+                .range()
+                .filter(|range| *range > 0.0)
+                .map_or(0.0, |range| integer.distance() / range)
+        };
+        right
+            .interior()
+            .cmp(&left.interior())
+            .then_with(|| share(right).total_cmp(&share(left)))
+            .then_with(|| left.column().cmp(&right.column()))
+    });
+    candidates
+        .into_iter()
+        .take(limit)
+        .map(Integer::column)
+        .collect()
+}
+
+pub(crate) fn admits_dynamism(cut: &cut::Cut, max_dynamism: u128) -> bool {
+    let (smallest, largest) = cut
+        .terms()
+        .iter()
+        .map(|(_, value)| u128::from(value.unsigned_abs()))
+        .fold((u128::MAX, 0_u128), |(small, large), value| {
+            (small.min(value), large.max(value))
+        });
+
+    smallest > 0 && smallest != u128::MAX && largest <= smallest.saturating_mul(max_dynamism)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -920,5 +1453,41 @@ mod tests {
         let shift = crate::cut::mir::Shift::Upper(0);
         assert_eq!(shift.apply(i128::MIN), None);
         assert_eq!(shift.restore(i128::MIN), None);
+    }
+
+    #[test]
+    fn aggregation_cancels_unbounded_continuous_column_and_separates_valid_cut() {
+        let base = fixture::Mixed::new(
+            vec![
+                (0, 1, INTEGER),
+                (0, 1, INTEGER),
+                (0, 4, CONTINUOUS),
+                (0, 1, INTEGER),
+            ],
+            vec![
+                (vec![2, 2, -1, 0], row::Range::AtLeast(3)),
+                (vec![0, 0, -1, 2], row::Range::AtMost(0)),
+            ],
+        );
+        let free_ub = base.freed(vec![(2, milp_simplex::bound::Side::Upper)]);
+        let enumeration = fixture::Enumeration::new(&free_ub);
+        assert!(enumeration.feasible());
+
+        // Base row 0 alone has continuous col 2 with free upper bound after negation, so single-row
+        // MIR skips it; combining row 0 (negated) and row 1 cancels col 2 and separates (0.5, 1, 0, 0).
+        let proposed = fixture::Proposed::new(BTreeMap::from([(
+            base::BasePurpose::Aggregation,
+            vec![
+                base::BaseRecipe::row(core_row::Id::new(0), -1),
+                base::BaseRecipe::row(core_row::Id::new(1), 1),
+            ],
+        )]));
+        let point = vertex::Vertex::new(vec![0.5, 1.0, 0.0, 0.0]);
+        let cuts = proposed.cuts(&free_ub, &point);
+        assert!(!cuts.is_empty(), "expected aggregated MIR cut, got none");
+        for cut in &cuts {
+            assert!(enumeration.cut(cut).is_ok());
+        }
+        assert!(cuts.iter().any(|cut| cut.efficacy(&point) > 1e-6));
     }
 }

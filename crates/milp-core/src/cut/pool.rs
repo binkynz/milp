@@ -881,30 +881,31 @@ pub(crate) mod purging {
                 return Offered::default();
             }
             let level = self.pool.stamp.level();
-            let (rows, scanned): (Vec<_>, Vec<_>) = (0_u32..)
-                .zip(self.pool.rows.iter())
-                .filter(|(_, record)| record.life().out())
-                .filter(|(_, record)| match record.validity().reach() {
+            let mut rows: Vec<(cut::PoolRef, cut::Cut)> = Vec::new();
+            let mut scanned: Vec<(cut::PoolRef, counters::Scan)> = Vec::new();
+            for (slot, record) in (0_u32..).zip(self.pool.rows.iter()) {
+                if !record.life().out() {
+                    continue;
+                }
+                let reaches = match record.validity().reach() {
                     validity::Reach::AllLevels => true,
                     validity::Reach::Level(at) => at == level,
                     validity::Reach::After(held) => level > held,
-                })
-                .filter_map(|(at, record)| {
-                    let at = cut::PoolRef::new(at);
-                    let cut = record.cut()?;
-                    let scan = match self.pool.efficacious(&cut, point) {
-                        true => counters::Scan::Violated,
-                        false => counters::Scan::Satisfied,
-                    };
-                    Some(((at, cut), (at, scan)))
-                })
-                .unzip();
-            let rows: Vec<(cut::PoolRef, cut::Cut)> = rows
-                .into_iter()
-                .zip(&scanned)
-                .filter(|(_, (_, scan))| *scan == counters::Scan::Violated)
-                .map(|(row, _)| row)
-                .collect();
+                };
+                if !reaches {
+                    continue;
+                }
+                let at = cut::PoolRef::new(slot);
+                let eff = record.row().efficacy(point);
+                if eff >= pool::CutPool::EFFICACY {
+                    if let Some(cut) = record.cut() {
+                        rows.push((at, cut));
+                        scanned.push((at, counters::Scan::Violated));
+                    }
+                } else {
+                    scanned.push((at, counters::Scan::Satisfied));
+                }
+            }
 
             Offered::new(rows, scanned)
         }
@@ -1068,7 +1069,7 @@ pub(crate) mod row {
     use crate::cut;
     use crate::cut::pool;
     use crate::cut::settings::purge;
-    use crate::lp::{self, column};
+    use crate::lp::{self, column, vertex};
     use crate::model::level;
     use crate::space::validity;
 
@@ -1347,6 +1348,80 @@ pub(crate) mod row {
             Some(own.cmp(&theirs))
         }
 
+        pub(crate) fn efficacy(&self, point: &vertex::Vertex) -> f64 {
+            let dot: f64 = self
+                .direction
+                .iter()
+                .map(|(id, value)| *value as f64 * point.value(*id))
+                .sum();
+            let norm = self
+                .direction
+                .iter()
+                .map(|(_, value)| (*value as f64).powi(2))
+                .sum::<f64>()
+                .sqrt()
+                .max(f64::MIN_POSITIVE);
+            let div = self.divisor as f64;
+
+            (div * dot - self.upper as f64) / (div * norm)
+        }
+
+        pub(crate) fn parallelism(&self, other: &cut::Cut) -> f64 {
+            let mut theirs = other.terms().iter().peekable();
+            let dot: f64 = self
+                .direction
+                .iter()
+                .map(|(id, value)| {
+                    while theirs.next_if(|(other, _)| other < id).is_some() {}
+                    match theirs.next_if(|(other, _)| other == id) {
+                        Some((_, other)) => *value as f64 * *other as f64,
+                        None => 0.0,
+                    }
+                })
+                .sum();
+            let self_norm = self
+                .direction
+                .iter()
+                .map(|(_, value)| (*value as f64).powi(2))
+                .sum::<f64>()
+                .sqrt()
+                .max(f64::MIN_POSITIVE);
+            let other_norm = other
+                .terms()
+                .iter()
+                .map(|(_, value)| (*value as f64).powi(2))
+                .sum::<f64>()
+                .sqrt()
+                .max(f64::MIN_POSITIVE);
+
+            dot.abs() / (self_norm * other_norm)
+        }
+
+        pub(crate) fn same_direction_cut(&self, other: &cut::Cut) -> bool {
+            let other_terms = other.terms();
+            if self.direction.len() != other_terms.len() {
+                return false;
+            }
+            let Some((first_col, first_self)) = self.direction.first() else {
+                return other_terms.is_empty();
+            };
+            let Some((other_col, first_other)) = other_terms.first() else {
+                return false;
+            };
+            if first_col != other_col || first_self.signum() != first_other.signum() {
+                return false;
+            }
+
+            self.direction
+                .iter()
+                .zip(other_terms)
+                .all(|((c1, v1), (c2, v2))| {
+                    c1 == c2
+                        && i128::from(*v1) * i128::from(*first_other)
+                            == i128::from(*v2) * i128::from(*first_self)
+                })
+        }
+
         fn gcd(left: u64, right: u64) -> u64 {
             milp_exact::integer::gcd_u64(left, right)
         }
@@ -1520,10 +1595,22 @@ pub(crate) mod selection {
             let (ranking, unpersisted) =
                 Ranking::new(ranked).persisted(count, persisted, settings.selection.persistence);
             counters.unpersisted(unpersisted);
+            let active: Vec<(&row::Primitive, f64)> = self
+                .rows
+                .iter()
+                .rev()
+                .filter(|row| {
+                    row.life() == row::Life::InLp
+                        && row.validity().reach().holds_at(self.stamp.level())
+                })
+                .take(64)
+                .map(|row| (row.row(), row.row().efficacy(point)))
+                .collect();
             let kept = ranking.kept(
                 limit.scan(),
                 settings.selection,
                 (point, boxes),
+                &active,
                 &mut counters,
             );
 
@@ -1594,10 +1681,13 @@ pub(crate) mod selection {
             scan: usize,
             selection: selection::Selection,
             (point, boxes): (&vertex::Vertex, &boxes::Boxes),
+            active: &[(&row::Primitive, f64)],
             counters: &mut counters::Counters,
         ) -> Vec<(usize, cut::Cut)> {
             match selection.per_column {
-                selection::PerColumn::Off => self.greedy(scan, selection.parallel, counters),
+                selection::PerColumn::Off => {
+                    self.greedy(scan, selection.parallel, active, counters)
+                }
                 selection::PerColumn::On => self.per_column(scan, point, boxes),
             }
         }
@@ -1606,29 +1696,37 @@ pub(crate) mod selection {
             self,
             scan: usize,
             parallel: selection::Parallel,
+            active: &[(&row::Primitive, f64)],
             counters: &mut counters::Counters,
         ) -> Vec<(usize, cut::Cut)> {
             let best = self.best();
             let (mut same, mut turned) = (0_u64, 0_u64);
-            let kept = self.ranked.into_iter().fold(
-                Vec::new(),
-                |kept: Vec<(usize, cut::Cut)>, (at, score, cut)| {
-                    let near = kept.iter().find(|(_, other)| {
-                        parallel.too_close(other.parallelism(&cut), score, best)
-                    });
-                    let distinct = near.is_none();
-                    if !distinct {
-                        turned += 1;
-                    }
-                    if near.is_some_and(|(_, other)| Ranking::same_direction(other, &cut)) {
-                        same += 1;
-                    }
-                    match distinct && kept.len() < scan {
-                        true => [kept, vec![(at, cut)]].concat(),
-                        false => kept,
-                    }
-                },
-            );
+            let mut kept: Vec<(usize, cut::Cut)> = Vec::with_capacity(scan.min(self.ranked.len()));
+            for (at, score, cut) in self.ranked {
+                let near_kept = kept
+                    .iter()
+                    .find(|(_, other)| parallel.too_close(other.parallelism(&cut), score, best));
+                let near_active = near_kept.is_none().then(|| {
+                    active.iter().find(|(prim, active_eff)| {
+                        if prim.same_direction_cut(&cut) || *active_eff <= 1e-6 {
+                            return false;
+                        }
+                        let cos = prim.parallelism(&cut);
+                        parallel.too_close(cos, score, best)
+                    })
+                });
+                let near_active = near_active.flatten();
+                let distinct = near_kept.is_none() && near_active.is_none();
+                if !distinct {
+                    turned += 1;
+                }
+                if near_kept.is_some_and(|(_, other)| Ranking::same_direction(other, &cut)) {
+                    same += 1;
+                }
+                if distinct && kept.len() < scan {
+                    kept.push((at, cut));
+                }
+            }
             counters.parallel(same);
             counters.turned(turned);
 
@@ -1685,7 +1783,7 @@ pub(crate) mod selection {
     }
 
     impl<'a> Scoring<'a> {
-        const INTEGRAL: f64 = 0.1;
+        const INTEGRAL: f64 = 0.25;
 
         pub(crate) fn new(
             point: &'a vertex::Vertex,
@@ -1703,7 +1801,9 @@ pub(crate) mod selection {
             match self.score {
                 selection::Score::Efficacy => efficacy,
                 selection::Score::Movable => self.movable(cut).unwrap_or(efficacy),
-                selection::Score::Integral => efficacy + Scoring::INTEGRAL * self.integral(cut),
+                selection::Score::Integral => {
+                    efficacy * (1.0 + Scoring::INTEGRAL * self.integral(cut))
+                }
             }
         }
 
@@ -2736,5 +2836,55 @@ mod tests {
             );
             assert_eq!(store.life(every), Some(pool_row::Life::InLp));
         }
+    }
+
+    #[test]
+    fn balanced_settings_integral_score_and_primitive_efficacy_work() {
+        let balanced = settings::Settings::balanced();
+        assert_eq!(
+            balanced.selection,
+            settings::selection::Selection::orthogonal()
+        );
+        assert_eq!(balanced.purge, purge::Purge::standard());
+        assert_eq!(balanced.node, settings::node::Node::tree_least());
+
+        let (mixed, [x, y]) = program();
+        let boxes_ref = boxes(&mixed);
+        let point = crate::lp::vertex::Vertex::new(vec![0.8, 0.8]);
+        let cut = cut::Cut::new(
+            vec![(x, 2), (y, 2)],
+            2,
+            cut::Family::Mir,
+            pool::Proof::Legacy {
+                boxes: boxes_ref.validity(),
+            },
+        );
+        let prim = pool_row::Primitive::of(&cut);
+        let cut_eff = cut.efficacy(&point);
+        let prim_eff = prim.efficacy(&point);
+        assert!(
+            (cut_eff - prim_eff).abs() < 1e-12,
+            "cut_eff={cut_eff}, prim_eff={prim_eff}"
+        );
+
+        let all_integral = cut::Cut::new(
+            vec![(x, 1), (y, 1)],
+            1,
+            cut::Family::Mir,
+            pool::Proof::Legacy {
+                boxes: boxes_ref.validity(),
+            },
+        );
+        let integral_scoring =
+            selection::Scoring::new(&point, &boxes_ref, settings::selection::Score::Integral);
+        let weighted = integral_scoring.of(&all_integral, 0.4);
+        assert!(
+            (weighted - 0.5).abs() < 1e-12,
+            "expected multiplicative 0.4 * 1.25 = 0.5, got {weighted}"
+        );
+
+        // Tight/orthogonal rejects cosine 0.6 at low relative score, keeping orthogonal candidates.
+        assert!(settings::selection::Parallel::Tight.too_close(0.6, 0.1, 1.0));
+        assert!(!settings::selection::Parallel::Tight.too_close(0.05, 0.1, 1.0));
     }
 }

@@ -21,10 +21,9 @@ pub(crate) struct StrongCg<'a> {
 }
 
 impl<'a> StrongCg<'a> {
-    const DIVISORS: usize = 8;
-    const COMPLEMENTS: usize = 8;
     const MIN_EFFICACY: f64 = 1e-2;
-    const MAX_DYNAMISM: u128 = 1_000_000;
+    const RECOVERY_FLIPS: usize = 4;
+    const COMPLEMENT_PASSES: usize = 2;
     const FRAC_WINDOW_DENOM: i128 = 20;
 
     pub(crate) fn new(
@@ -59,88 +58,123 @@ impl<'a> StrongCg<'a> {
     }
 
     fn best(&self, row: &PureRow) -> Option<cut::Cut> {
-        let mut divisors: Vec<i128> = row
-            .integers()
-            .iter()
-            .filter(|integer| integer.interior())
-            .filter_map(mir::Integer::magnitude)
-            .collect();
-        divisors.sort_unstable_by(|left, right| right.cmp(left));
-        divisors.dedup();
+        let divisors = mir::stratified_divisors(row.integers(), mir::Cmir::DIVISORS);
+        let recovery_flips = mir::ordered_recovery_flips(row.integers(), StrongCg::RECOVERY_FLIPS);
+        let mut best: Option<(PureRow, i128, cut::Cut)> = None;
 
-        let (divisor, cut) = divisors
-            .into_iter()
-            .take(StrongCg::DIVISORS)
-            .flat_map(|base_div| {
-                [1_i128, 2, 4, 8]
-                    .into_iter()
-                    .filter_map(move |m| base_div.checked_mul(m))
-            })
-            .filter_map(|divisor| Some((divisor, self.cut(row, divisor)?)))
-            .max_by(|left, right| self.compare(&left.1, &right.1))?;
-
-        let mut candidates: Vec<&mir::Integer> = row
-            .integers()
-            .iter()
-            .filter(|integer| integer.complementable() && integer.interior())
-            .collect();
-        candidates.sort_by(|left, right| {
-            let share = |integer: &&mir::Integer| {
-                integer
-                    .range()
-                    .map_or(0.0, |range| integer.distance() / range)
-            };
-            share(right).total_cmp(&share(left))
-        });
-
-        let (_, cut) = candidates.into_iter().take(StrongCg::COMPLEMENTS).fold(
-            (row.clone(), cut),
-            |(current, best), integer| {
-                let Some(flipped) = current.complemented(integer.column()) else {
-                    return (current, best);
+        for base_div in divisors {
+            for scale in [1_i128, 2, 4, 8] {
+                let Some(divisor) = base_div.checked_mul(scale) else {
+                    continue;
                 };
-                match self.cut(&flipped, divisor) {
-                    Some(candidate) if self.compare(&candidate, &best) == Ordering::Greater => {
-                        (flipped, candidate)
+                if let Some(cut) = self.cut(row, divisor) {
+                    let replace = match &best {
+                        None => true,
+                        Some((_, _, prev)) => self.compare(&cut, prev) == Ordering::Greater,
+                    };
+                    if replace {
+                        best = Some((row.clone(), divisor, cut));
                     }
-                    _ => (current, best),
                 }
-            },
-        );
+                if let Some(flipped) = self.recover_for_divisor(row, divisor, &recovery_flips)
+                    && let Some(cut) = self.cut(&flipped, divisor)
+                {
+                    let replace = match &best {
+                        None => true,
+                        Some((_, _, prev)) => self.compare(&cut, prev) == Ordering::Greater,
+                    };
+                    if replace {
+                        best = Some((flipped, divisor, cut));
+                    }
+                }
+            }
+        }
 
-        let efficacy = cut.efficacy(self.point);
-        (efficacy.is_finite() && efficacy > StrongCg::MIN_EFFICACY).then_some(cut)
+        let (mut current, divisor, mut best_cut) = best?;
+        let mut candidates =
+            mir::ordered_complement_columns(current.integers(), mir::Cmir::COMPLEMENTS);
+        for _pass in 0..StrongCg::COMPLEMENT_PASSES {
+            let mut improved = false;
+            for &col in &candidates {
+                let Some(flipped) = current.complemented(col) else {
+                    continue;
+                };
+                if let Some(candidate) = self.cut(&flipped, divisor)
+                    && self.compare(&candidate, &best_cut) == Ordering::Greater
+                {
+                    current = flipped;
+                    best_cut = candidate;
+                    improved = true;
+                }
+            }
+            if !improved {
+                break;
+            }
+            candidates =
+                mir::ordered_complement_columns(current.integers(), mir::Cmir::COMPLEMENTS);
+        }
+
+        let efficacy = best_cut.efficacy(self.point);
+        (efficacy.is_finite() && efficacy > StrongCg::MIN_EFFICACY).then_some(best_cut)
+    }
+
+    fn recover_for_divisor(
+        &self,
+        row: &PureRow,
+        divisor: i128,
+        recovery_flips: &[column::Id],
+    ) -> Option<PureRow> {
+        let upper = row.shifted_upper()?;
+        if mir::in_active_window(upper, divisor, StrongCg::FRAC_WINDOW_DENOM) {
+            return None;
+        }
+        for &col in recovery_flips {
+            let Some(flipped) = row.complemented(col) else {
+                continue;
+            };
+            let Some(flipped_upper) = flipped.shifted_upper() else {
+                continue;
+            };
+            if mir::in_active_window(flipped_upper, divisor, StrongCg::FRAC_WINDOW_DENOM) {
+                return Some(flipped);
+            }
+        }
+        None
     }
 
     fn cut(&self, row: &PureRow, divisor: i128) -> Option<cut::Cut> {
-        let cut = row
-            .strengthened(divisor)?
-            .cut(cut::Family::StrongCg, self.map, self.boxes)?;
-        if !StrongCg::admits_dynamism(&cut) {
+        let derived = row.strengthened(divisor)?;
+        let (cut, relaxed) = match derived.cut(cut::Family::StrongCg, self.map, self.boxes) {
+            Some(cut) => (cut, false),
+            None => (
+                derived.relaxed_cut(
+                    cut::Family::StrongCg,
+                    self.map,
+                    self.boxes,
+                    self.point,
+                    1_i128 << 24,
+                )?,
+                true,
+            ),
+        };
+        if relaxed && !mir::admits_dynamism(&cut, mir::Cmir::MAX_DYNAMISM) {
             return None;
         }
         let efficacy = cut.efficacy(self.point);
         (efficacy.is_finite() && efficacy > StrongCg::MIN_EFFICACY).then_some(cut)
     }
 
-    fn admits_dynamism(cut: &cut::Cut) -> bool {
-        let (smallest, largest) = cut
-            .terms()
-            .iter()
-            .map(|(_, value)| u128::from(value.unsigned_abs()))
-            .fold((u128::MAX, 0_u128), |(small, large), value| {
-                (small.min(value), large.max(value))
-            });
-
-        smallest > 0
-            && smallest != u128::MAX
-            && largest <= smallest.saturating_mul(StrongCg::MAX_DYNAMISM)
-    }
-
     fn compare(&self, left: &cut::Cut, right: &cut::Cut) -> Ordering {
         left.efficacy(self.point)
             .total_cmp(&right.efficacy(self.point))
     }
+}
+
+pub(crate) fn strengthen_transformed(
+    transformed: &mir::transformed::Transformed,
+    divisor: i128,
+) -> Option<exact::Derivation> {
+    strengthen_integers(transformed.integers(), transformed.upper(), divisor)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -244,73 +278,86 @@ impl PureRow {
         })
     }
 
-    // Exact Letchford-Lodi (2002) Strong Chvátal-Gomory strengthening in `i128`.
-    // For integer-shifted sum a_j' x_j' <= b' (x_j' >= 0) and divisor D > 0:
-    //   f_0 = r_0 / D in [1/20, 19/20], k = floor((D - 1) / r_0) >= 1, s = k + 1.
-    //   For each term a_j' = q_j * D + r_j (0 <= r_j < D):
-    //     p_j = 0 if r_j <= r_0 else ceil((r_j - r_0) * k / (D - r_0)).
-    //     c_j' = s * q_j + p_j, and rhs' = s * q_0.
-    fn strengthened(&self, divisor: i128) -> Option<exact::Derivation> {
-        if divisor <= 1 {
-            return None;
-        }
-        let shifted = self
-            .integers
-            .iter()
-            .map(|integer| Some((integer, integer.shifted()?)))
-            .collect::<Option<Vec<_>>>()?;
-        let upper = shifted
-            .iter()
-            .try_fold(self.upper, |acc, (_, (_, constant))| {
-                acc.checked_sub(*constant)
-            })?;
-
-        let remainder = upper.rem_euclid(divisor);
-        if remainder <= 0 {
-            return None;
-        }
-        let keep = divisor.checked_sub(remainder)?;
-        if remainder.checked_mul(StrongCg::FRAC_WINDOW_DENOM)? < divisor
-            || keep.checked_mul(StrongCg::FRAC_WINDOW_DENOM)? < divisor
-        {
-            return None;
-        }
-        let quotient = upper.div_euclid(divisor);
-        let k = divisor.checked_sub(1)?.checked_div(remainder)?;
-        // Require k >= 2 (f_0 < 1/2), the strict strong Chvátal-Gomory regime where k-split
-        // superadditive lifting strictly strengthens ordinary Chvátal-Gomory / MIR cuts.
-        if k < 2 {
-            return None;
-        }
-        let scale = k.checked_add(1)?;
-
-        let mut terms: Vec<(column::Id, i128)> = Vec::with_capacity(shifted.len());
-        let mut right = quotient.checked_mul(scale)?;
-        for (integer, (coefficient, _)) in &shifted {
-            let qj = coefficient.div_euclid(divisor);
-            let rj = coefficient.rem_euclid(divisor);
-            let pj = match rj > remainder {
-                true => rj
-                    .checked_sub(remainder)?
-                    .checked_mul(k)?
-                    .checked_add(keep.checked_sub(1)?)?
-                    .checked_div(keep)?,
-                false => 0,
-            };
-            let coeff = scale.checked_mul(qj)?.checked_add(pj)?;
-            let (restored, constant) = integer.shift().restore(coeff)?;
-            if restored != 0 {
-                terms.push((integer.column(), restored));
-            }
-            right = right.checked_sub(constant)?;
-        }
-
-        if terms.is_empty() {
-            return None;
-        }
-
-        exact::Derivation::new(terms, right)
+    fn shifted_upper(&self) -> Option<i128> {
+        self.integers.iter().try_fold(self.upper, |acc, integer| {
+            acc.checked_sub(integer.shifted()?.1)
+        })
     }
+
+    fn strengthened(&self, divisor: i128) -> Option<exact::Derivation> {
+        strengthen_integers(&self.integers, self.upper, divisor)
+    }
+}
+
+// Exact Letchford-Lodi (2002) Strong Chvátal-Gomory strengthening in `i128`.
+// For integer-shifted sum a_j' x_j' <= b' (x_j' >= 0) and divisor D > 0:
+//   f_0 = r_0 / D in [1/20, 19/20], k = floor((D - 1) / r_0) >= 2, s = k + 1.
+//   For each term a_j' = q_j * D + r_j (0 <= r_j < D):
+//     p_j = 0 if r_j <= r_0 else ceil((r_j - r_0) * k / (D - r_0)).
+//     c_j' = s * q_j + p_j, and rhs' = s * q_0.
+fn strengthen_integers(
+    integers: &[mir::Integer],
+    base_upper: i128,
+    divisor: i128,
+) -> Option<exact::Derivation> {
+    if divisor <= 1 {
+        return None;
+    }
+    let shifted = integers
+        .iter()
+        .map(|integer| Some((integer, integer.shifted()?)))
+        .collect::<Option<Vec<_>>>()?;
+    let upper = shifted
+        .iter()
+        .try_fold(base_upper, |acc, (_, (_, constant))| {
+            acc.checked_sub(*constant)
+        })?;
+
+    let remainder = upper.rem_euclid(divisor);
+    if remainder <= 0 {
+        return None;
+    }
+    let keep = divisor.checked_sub(remainder)?;
+    if remainder.checked_mul(StrongCg::FRAC_WINDOW_DENOM)? < divisor
+        || keep.checked_mul(StrongCg::FRAC_WINDOW_DENOM)? < divisor
+    {
+        return None;
+    }
+    let quotient = upper.div_euclid(divisor);
+    let k = divisor.checked_sub(1)?.checked_div(remainder)?;
+    // Require k >= 2 (f_0 < 1/2), the strict strong Chvátal-Gomory regime where k-split
+    // superadditive lifting strictly strengthens ordinary Chvátal-Gomory / MIR cuts.
+    if k < 2 {
+        return None;
+    }
+    let scale = k.checked_add(1)?;
+
+    let mut terms: Vec<(column::Id, i128)> = Vec::with_capacity(shifted.len());
+    let mut right = quotient.checked_mul(scale)?;
+    for (integer, (coefficient, _)) in &shifted {
+        let qj = coefficient.div_euclid(divisor);
+        let rj = coefficient.rem_euclid(divisor);
+        let pj = match rj > remainder {
+            true => rj
+                .checked_sub(remainder)?
+                .checked_mul(k)?
+                .checked_add(keep.checked_sub(1)?)?
+                .checked_div(keep)?,
+            false => 0,
+        };
+        let coeff = scale.checked_mul(qj)?.checked_add(pj)?;
+        let (restored, constant) = integer.shift().restore(coeff)?;
+        if restored != 0 {
+            terms.push((integer.column(), restored));
+        }
+        right = right.checked_sub(constant)?;
+    }
+
+    if terms.is_empty() {
+        return None;
+    }
+
+    exact::Derivation::new(terms, right)
 }
 
 #[cfg(test)]

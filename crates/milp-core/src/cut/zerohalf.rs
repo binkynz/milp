@@ -24,6 +24,7 @@ impl<'a> ZeroHalf<'a> {
     const ROWS: usize = 500;
     const COLUMNS: usize = 500;
     const FOUND: usize = 64;
+    const MIN_EFFICACY: f64 = 1e-5;
 
     pub(crate) fn new(
         map: &'a map::Map,
@@ -51,30 +52,94 @@ impl<'a> ZeroHalf<'a> {
             .iter()
             .flat_map(|(base, _)| base.terms())
             .filter_map(|(id, _)| {
-                let range = self.boxes.finite_column(id)?;
+                let (lower_side, upper_side) = self.boxes.column_sides(id)?;
+                let steering = self.boxes.column_steering(id);
+                let lower = (!steering.lower)
+                    .then_some(lower_side)
+                    .and_then(core_column::Side::finite);
+                let upper = (!steering.upper)
+                    .then_some(upper_side)
+                    .and_then(core_column::Side::finite);
                 let value = self.point.value(id);
-                let shift = mir::Shift::nearer(range.lower(), range.upper(), value);
+                let shift = match (lower, upper) {
+                    (Some(lo), Some(hi)) => mir::Shift::nearer(lo, hi, value),
+                    (Some(lo), None) => mir::Shift::Lower(lo),
+                    (None, Some(hi)) => mir::Shift::Upper(hi),
+                    (None, None) => return None,
+                };
                 Some((id, (shift, shift.distance(value).max(0.0))))
             })
             .collect();
-        let odd: Vec<column::Id> = shifts
+
+        // Filter bases to rows where every column has a valid shift and compute odd degrees.
+        let valid_bases: Vec<(exact::Derivation, f64)> = bases
+            .into_iter()
+            .filter(|(row, _)| row.terms().all(|(id, _)| shifts.contains_key(&id)))
+            .collect();
+        let mut degrees: BTreeMap<column::Id, usize> = BTreeMap::new();
+        for (row, _) in &valid_bases {
+            for (id, value) in row.terms() {
+                if value.rem_euclid(2) == 1 {
+                    *degrees.entry(id).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut odd: Vec<(column::Id, usize, f64)> = degrees
             .iter()
-            .filter(|(_, (_, distance))| *distance > 1e-6)
-            .map(|(id, _)| *id)
+            .filter_map(|(id, &degree)| {
+                let &(_, distance) = shifts.get(id)?;
+                (degree >= 2 && distance > 1e-6).then_some((*id, degree, distance))
+            })
+            .collect();
+        odd.sort_by(|left, right| {
+            left.1
+                .cmp(&right.1)
+                .then_with(|| right.2.total_cmp(&left.2))
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        let odd: Vec<column::Id> = odd
+            .into_iter()
             .take(ZeroHalf::COLUMNS)
+            .map(|(id, _, _)| id)
             .collect();
         let slots: BTreeMap<column::Id, parity::Slot> = odd
             .iter()
             .enumerate()
             .map(|(at, id)| (*id, parity::Slot::new(at)))
             .collect();
-        let distances = odd
+        let distances: Vec<f64> = odd
             .iter()
             .map(|id| shifts.get(id).map_or(1.0, |(_, distance)| *distance))
             .collect();
 
-        let shape = parity::Shape::new(bases.len(), odd.len());
-        let system: Vec<parity::Parity> = bases
+        // Drop rows whose slack plus excluded odd-column shift distances already reaches >= 1.0 - 1e-6,
+        // and pass exact degree-1 excluded column costs to Elimination::with_uneliminated.
+        let mut system_bases: Vec<(exact::Derivation, f64)> = Vec::with_capacity(valid_bases.len());
+        let mut uneliminated: Vec<f64> = Vec::with_capacity(valid_bases.len());
+        for (row, slack) in valid_bases {
+            let mut excluded_all = 0.0_f64;
+            let mut excluded_deg1 = 0.0_f64;
+            for (id, value) in row.terms() {
+                if value.rem_euclid(2) == 1 && !slots.contains_key(&id) {
+                    let dist = shifts.get(&id).map_or(0.0, |(_, d)| *d);
+                    if dist > 1e-6 {
+                        excluded_all += dist;
+                        if degrees.get(&id).copied().unwrap_or(0) == 1 {
+                            excluded_deg1 += dist;
+                        }
+                    }
+                }
+            }
+            if slack + excluded_all >= 1.0 - 1e-6 {
+                continue;
+            }
+            system_bases.push((row, slack));
+            uneliminated.push(excluded_deg1);
+        }
+
+        let shape = parity::Shape::new(system_bases.len(), odd.len());
+        let system: Vec<parity::Parity> = system_bases
             .iter()
             .enumerate()
             .filter_map(|(at, (row, _))| {
@@ -96,9 +161,10 @@ impl<'a> ZeroHalf<'a> {
             })
             .collect();
         let rows = system.len();
-        let slacks = bases.iter().map(|(_, slack)| *slack).collect();
+        let slacks = system_bases.iter().map(|(_, slack)| *slack).collect();
         let (found, touched) =
-            elimination::Elimination::new(system, slacks, distances).sets(ZeroHalf::FOUND, pace);
+            elimination::Elimination::with_uneliminated(system, slacks, distances, uneliminated)
+                .sets(ZeroHalf::FOUND, pace);
         let mut going = found.is_some() && pace.did() == job::Verdict::Go;
         let found = found.unwrap_or_default();
 
@@ -106,7 +172,7 @@ impl<'a> ZeroHalf<'a> {
             .iter()
             .map_while(|rows| {
                 going.then(|| {
-                    let (evened, built, verdict) = self.evened(&bases, &shifts, rows, pace);
+                    let (evened, built, verdict) = self.evened(&system_bases, &shifts, rows, pace);
                     going = verdict == job::Verdict::Go;
                     (evened.filter(|_| going), built)
                 })
@@ -127,7 +193,7 @@ impl<'a> ZeroHalf<'a> {
             touched,
             proposed = candidates.len(),
             integer = integer.len(),
-            slack = bases.len(),
+            slack = system_bases.len(),
             odd = odd.len(),
             system = rows,
             sets = found.len(),
@@ -243,11 +309,28 @@ impl<'a> ZeroHalf<'a> {
     }
 
     fn halved(&self, evened: &exact::Derivation) -> Option<cut::Cut> {
-        exact::Derivation::new(
+        let derived = exact::Derivation::new(
             evened.terms().map(|(id, value)| (id, value / 2)),
             evened.upper().div_euclid(2),
-        )?
-        .cut(cut::Family::ZeroHalf, self.map, self.boxes)
+        )?;
+        let (cut, relaxed) = match derived.cut(cut::Family::ZeroHalf, self.map, self.boxes) {
+            Some(cut) => (cut, false),
+            None => (
+                derived.relaxed_cut(
+                    cut::Family::ZeroHalf,
+                    self.map,
+                    self.boxes,
+                    self.point,
+                    1_i128 << 24,
+                )?,
+                true,
+            ),
+        };
+        if relaxed && !mir::admits_dynamism(&cut, mir::Cmir::MAX_DYNAMISM) {
+            return None;
+        }
+        let efficacy = cut.efficacy(self.point);
+        (efficacy.is_finite() && efficacy >= ZeroHalf::MIN_EFFICACY).then_some(cut)
     }
 }
 
@@ -348,6 +431,52 @@ mod tests {
             cuts.iter()
                 .any(|cut| cut.family() == cut::Family::ZeroHalf && cut.upper() == 0),
             "{cuts:?}"
+        );
+    }
+
+    #[test]
+    fn wide_system_uneliminated_cost_blocks_false_violation() {
+        let count = super::ZeroHalf::COLUMNS + 16;
+        let columns = vec![(0, 1, column::Integrality::Integer); count];
+        let mut row0 = vec![2_i64, 2];
+        row0.resize(count, 1);
+        let row1: Vec<i64> = (0..count).map(|idx| i64::from(idx >= count - 4)).collect();
+        let mixed = fixture::Mixed::new(
+            columns,
+            vec![(row0, row::Range::AtMost(1)), (row1, row::Range::AtMost(1))],
+        );
+        let proposed = fixture::Proposed::new(BTreeMap::from([(
+            base::BasePurpose::ZeroHalf,
+            vec![
+                base::BaseRecipe::row(core_row::Id::new(0), 1),
+                base::BaseRecipe::row(core_row::Id::new(1), 1),
+            ],
+        )]));
+
+        // Two truncated odd tail columns at 0.5 add uneliminated cost 1.0, suppressing spurious cuts.
+        let blocked_point: Vec<f64> = (0..count)
+            .map(|idx| {
+                if idx == 0 || idx >= count - 2 {
+                    0.5
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let blocked = proposed.cuts(&mixed, &vertex::Vertex::new(blocked_point));
+        assert!(blocked.is_empty(), "{blocked:?}");
+
+        let clean_point: Vec<f64> = std::iter::once(0.5)
+            .chain(std::iter::repeat_n(0.0, count - 1))
+            .collect();
+        let clean_vertex = vertex::Vertex::new(clean_point);
+        let separated = proposed.cuts(&mixed, &clean_vertex);
+        assert!(
+            separated
+                .iter()
+                .any(|cut| cut.family() == cut::Family::ZeroHalf
+                    && cut.efficacy(&clean_vertex) > 1e-5),
+            "{separated:?}"
         );
     }
 }
