@@ -139,7 +139,6 @@ impl Rebuilt {
                 model.columns().saturating_add(model.rows()),
                 model.rows(),
             )?;
-            let recompute_rows = old.spec.settings.tolerances.pricing.dse_recompute_rows;
             let carried = match weights {
                 basis::Weights::Keep => {
                     if fresh
@@ -148,7 +147,7 @@ impl Rebuilt {
                         .scaling()
                         .same_for_kept(old.spec.problem.scaling(), &kept)
                     {
-                        Rebuilt::carried(old, &dropped, &repair, model.rows(), recompute_rows)
+                        Rebuilt::carried(old, &dropped, &repair)
                     } else {
                         None
                     }
@@ -190,15 +189,12 @@ impl Rebuilt {
     // dropped nonbasic logicals brought in for them, so the same holds for every row the repair
     // leaves unchanged, and the rows it changes are listed for the load to weigh afresh.
     // Reference weights, and weights waiting to be weighed afresh, still steer but are no norms,
-    // so they carry as unweighed ones, as a load of a large basis leaves; on a basis of at most
-    // `recompute_rows` rows none carry, and the load weighs every position exactly, as a rebuild
-    // without weights does.
+    // so they carry as unweighed ones when the old factor's nonzeros exceed the initial reweigh
+    // work budget; within budget none carry, and the load weighs every position exactly.
     fn carried(
         old: &engine::Engine,
         dropped: &impl Fn(index::Var) -> bool,
         repair: &Repair,
-        rows: u32,
-        recompute_rows: u32,
     ) -> Option<basis::Carried> {
         let weights = old.dual.pricing().weights();
         let mut kept: Vec<(index::Var, f64, bool)> = old
@@ -212,7 +208,11 @@ impl Rebuilt {
         kept.sort_by_key(|&(var, _, _)| var);
         let provenance = match (weights.provenance(), weights.pending()) {
             (weight::Provenance::Exact, weight::Pending::Nothing) => weight::Provenance::Exact,
-            _ if rows <= recompute_rows => return None,
+            _ if old.dual.inverse().factor_nonzeros()
+                <= crate::tolerance::REWEIGH_FACTOR_NNZ_BUDGET =>
+            {
+                return None;
+            }
             _ => weight::Provenance::Unweighed,
         };
         let stale = match provenance {

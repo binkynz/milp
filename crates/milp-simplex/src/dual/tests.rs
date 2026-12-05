@@ -620,7 +620,7 @@ mod remedies {
 
         let weights = dual.basis.pricing_mut();
         weights.recall();
-        let _ = weights.load(None, 2_000);
+        let _ = weights.load(None);
         assert_eq!(
             dual.basis.pivoting().renew().unwrap(),
             iteration::Work::NONE
@@ -833,11 +833,17 @@ mod remedies {
         );
         assert_eq!(dual.take_diagnostics().devex_recalls, 1);
 
-        // Further dear windows stay barred from switching back to Devex.
-        let dear = pricing::account::Solved::of(400, 50, 100, (100, 0));
-        let tolerances = crate::tolerance::Tolerances::default().pricing;
-        for _ in 0..(4 * tolerances.devex_windows * tolerances.devex_window) {
-            dual.basis.pricing_mut().pivoted((dear, 1.0e6), tolerances);
+        // Further refactor boundaries stay barred from switching back to Devex.
+        for _ in 0..8 {
+            for _ in 0..50 {
+                dual.basis.pricing_mut().record_entering(100);
+                dual.basis
+                    .pricing_mut()
+                    .record_update_columns(2_000, 60, 0, 0);
+                dual.basis.pricing_mut().record_price(100, 10, 0);
+                dual.basis.pricing_mut().pivoted(20, 1.0e6);
+            }
+            dual.basis.pricing_mut().refactor_boundary();
         }
         assert_eq!(dual.basis.pricing().mode(), pricing::Mode::Dse);
 

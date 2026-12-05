@@ -356,6 +356,18 @@ impl Inverse {
         self.factor.rescan(scanned);
     }
 
+    pub(crate) fn record_cut_refactors(&mut self, count: u32) {
+        self.factor.record_cut_refactors(count);
+    }
+
+    pub(crate) fn last_touched(&self) -> u64 {
+        self.factor.last_touched()
+    }
+
+    pub(crate) fn factor_nonzeros(&self) -> usize {
+        self.factor.factor_nonzeros()
+    }
+
     pub(crate) fn take_touched(&mut self) -> counter::Touched {
         self.factor.take_touched()
     }

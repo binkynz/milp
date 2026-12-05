@@ -10,7 +10,7 @@
 use crate::factor::{eta, reach, route};
 use crate::index::Key as _;
 use crate::sparse::scattered;
-use crate::{index, invariant, tolerance};
+use crate::{index, invariant};
 
 // L as the column etas factorising produced, with the links that let a sparse right-hand side
 // find the etas it reaches and the search that follows them. The links always describe the etas:
@@ -172,7 +172,7 @@ impl Lower {
         Ok(touched + queue.close())
     }
 
-    // `rows` is what the walk's start rule measures L's rows by.
+    // A walk through L reads in links at most 1/8 of what sweeping L reads before it falls back.
     pub(crate) fn btran(
         &mut self,
         x: &mut scattered::Scattered<index::Row>,
@@ -222,19 +222,25 @@ impl Lower {
     // zeros, +0.0, which the sweep skips, so the walk gives the sweep's bits. An eta writes only
     // to its pivot row, whose other etas are all older, so each lands beyond the last one taken.
     // A pattern that meets most of L reads more links than the sweep reads entries. So the walk
-    // starts only where a row of the pattern, at L's mean of links per row, keeps the links
-    // within a share of the sweep's reads, and once the links read pass that share the rest of L
-    // is swept, which again changes no bit: the sweep from any eta down gives what the walk would.
+    // starts only where a row of the pattern, at L's mean of links per row, keeps the links within
+    // a share (1/8) of the sweep's reads, and once the links read pass that share the rest of L is
+    // swept, which again changes no bit: the sweep from any eta down gives what the walk would.
     fn btran_walked(
         &self,
         x: &mut scattered::Scattered<index::Row>,
         queue: &mut reach::Queue,
         rows: u32,
     ) -> Result<u64, invariant::Error> {
+        const LINK_VS_SWEEP_RATIO: u64 = 8;
+
+        if self.etas.count() == 0 {
+            return Ok(0);
+        }
         let swept = u64::from(self.etas.count()) + self.etas.nonzeros() as u64;
-        let budget = swept / tolerance::L_WALK_SHARE;
         let expected = (x.count() as u64).saturating_mul(self.etas.nonzeros() as u64);
-        if x.count() as u64 > budget || expected > budget.saturating_mul(u64::from(rows)) {
+        if (x.count() as u64).saturating_mul(LINK_VS_SWEEP_RATIO) > swept
+            || expected.saturating_mul(LINK_VS_SWEEP_RATIO) > swept.saturating_mul(u64::from(rows))
+        {
             return self.etas.btran_column(x, scattered::Mode::Sparse);
         }
         let mut touched = x.count() as u64;
@@ -245,7 +251,7 @@ impl Lower {
                 .containing(row)
                 .map_or(0, <[(index::Eta, index::Row)]>::len) as u64;
         }
-        if links > budget {
+        if links.saturating_mul(LINK_VS_SWEEP_RATIO) > swept {
             return Ok(touched + self.etas.btran_column(x, scattered::Mode::Sparse)?);
         }
 
@@ -287,7 +293,7 @@ impl Lower {
                     .links
                     .containing(pivot)
                     .map_or(0, <[(index::Eta, index::Row)]>::len) as u64;
-                if links + more > budget {
+                if (links + more).saturating_mul(LINK_VS_SWEEP_RATIO) > swept {
                     overflow_slot = Some(slot);
                     break;
                 }

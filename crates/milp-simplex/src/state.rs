@@ -39,7 +39,25 @@ impl State {
 
     pub(crate) fn crash(model: &model::Model, scaling: &scale::Scaling) -> State {
         let placed = crash::crash(model, scaling);
-        let partition = partition::Partition::crash(model.columns(), model.rows(), &placed);
+        State::from_placed(model, scaling, &placed)
+    }
+
+    pub(crate) fn crash_auto(model: &model::Model, scaling: &scale::Scaling) -> State {
+        let placed = crash::crash(model, scaling);
+        let placed_count = placed.iter().filter(|entry| entry.is_some()).count();
+        if placed_count > 0 && placed_count.saturating_mul(4) >= model.rows() as usize {
+            State::from_placed(model, scaling, &placed)
+        } else {
+            State::slack(model, scaling)
+        }
+    }
+
+    fn from_placed(
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        placed: &[Option<index::Var>],
+    ) -> State {
+        let partition = partition::Partition::crash(model.columns(), model.rows(), placed);
         let mut nonbasic = nonbasic::Nonbasic::new(scaling.by_row(), model.columns());
         if nonbasic.refill(&partition).is_err() {
             return State::slack(model, scaling);

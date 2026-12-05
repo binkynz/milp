@@ -1,78 +1,283 @@
-//! Solve route chosen by running density and leading-row extent.
+//! Solve route chosen by prefix-deterministic empirical crossover and leading-row extent.
 //!
-//! Densities kept per solve purpose, so dense recomputations never push hypersparse pivots to the sweep; every route gives the same bits; `Extent::Leading` lets a batch-appended factor count solves on its leading rows.
+//! Separate FTRAN and BTRAN [`crossover::Crossover`] controllers select among `Reach`, `Walk`, and
+//! `Sweep`, seeded by factor fill density and steered solely by measured `(touched +
+//! scanned_entries)` work on steering solves so diagnostic and tableau reads never alter future
+//! pivot routes.
 //!
 //! # References
 //!
-//! - J. A. J. Hall, K. I. M. McKinnon (2005). Hyper-sparsity in the revised simplex method and how to exploit it. Computational Optimization and Applications 32(3):259-283.
+//! - J. A. J. Hall, K. I. M. McKinnon (2005). Hyper-sparsity in the revised simplex method and
+//!   how to exploit it. Computational Optimization and Applications 32(3):259-283.
 
+use crate::crossover;
 use crate::engine::settings;
 use crate::sparse::scattered;
-use crate::tolerance;
 
-// Running averages of how dense recent solve results were, one per purpose, which pick the next
-// solve's mode among the routes the settings allow. A purpose's first solve takes the hypersparse
-// route, and its result alone is the average it starts from.
+const PIVOT_ROUTE_SPEC: crossover::Spec = crossover::Spec {
+    probe_steps: 4,
+    hold_steps: 64,
+    max_hold_steps: 16_384,
+    ewma_shift: 2,
+    margin_num: 85,
+    margin_den: 100,
+};
+
+const RECOMPUTE_ROUTE_SPEC: crossover::Spec = crossover::Spec {
+    probe_steps: 2,
+    hold_steps: 4,
+    max_hold_steps: 32,
+    ewma_shift: 1,
+    margin_num: 85,
+    margin_den: 100,
+};
+
+/// Candidate factor solve traversal arm selected by [`crossover::Crossover`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RouteArm {
+    Reach,
+    Walk,
+    Sweep,
+}
+
+impl crossover::Arm for RouteArm {
+    const ALL: &'static [Self] = &[RouteArm::Reach, RouteArm::Walk, RouteArm::Sweep];
+
+    fn slot(self) -> usize {
+        match self {
+            RouteArm::Reach => 0,
+            RouteArm::Walk => 1,
+            RouteArm::Sweep => 2,
+        }
+    }
+}
+
+/// Whether the latest solve for a route group filled enough rows to prefer dense scattered scans.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FillDensity {
+    #[default]
+    Sparse,
+    Dense,
+}
+
+impl FillDensity {
+    fn from_count(count: usize, rows: u32) -> FillDensity {
+        let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
+        if rows > 0 && count_u64.saturating_mul(2) >= u64::from(rows) {
+            FillDensity::Dense
+        } else {
+            FillDensity::Sparse
+        }
+    }
+
+    fn mode(self) -> scattered::Mode {
+        match self {
+            FillDensity::Sparse => scattered::Mode::Sparse,
+            FillDensity::Dense => scattered::Mode::Dense,
+        }
+    }
+}
+
+/// FTRAN and BTRAN empirical route controllers separated by solve kind (pivot vs. from-scratch).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Density {
     rows: u32,
-    averages: Averages,
     hypersparsity: settings::Hypersparsity,
+    ftran: crossover::Crossover<RouteArm>,
+    btran: crossover::Crossover<RouteArm>,
+    recompute_ftran: crossover::Crossover<RouteArm>,
+    recompute_btran: crossover::Crossover<RouteArm>,
+    ftran_fill: FillDensity,
+    btran_fill: FillDensity,
+    recompute_ftran_fill: FillDensity,
+    recompute_btran_fill: FillDensity,
+    seeded: Seeded,
+    #[cfg(test)]
+    forced: Option<ForcedRoute>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Seeded {
+    #[default]
+    Initial,
+    ByFactor,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForcedRoute {
+    Reach,
+    Walk,
+    DenseSweep,
 }
 
 impl Density {
     pub(crate) fn new(rows: u32, hypersparsity: settings::Hypersparsity) -> Density {
         Density {
             rows,
-            averages: Averages::default(),
             hypersparsity,
+            ftran: crossover::Crossover::new(PIVOT_ROUTE_SPEC, RouteArm::Walk),
+            btran: crossover::Crossover::new(PIVOT_ROUTE_SPEC, RouteArm::Walk),
+            recompute_ftran: crossover::Crossover::new(RECOMPUTE_ROUTE_SPEC, RouteArm::Sweep),
+            recompute_btran: crossover::Crossover::new(RECOMPUTE_ROUTE_SPEC, RouteArm::Sweep),
+            ftran_fill: FillDensity::Sparse,
+            btran_fill: FillDensity::Sparse,
+            recompute_ftran_fill: FillDensity::Dense,
+            recompute_btran_fill: FillDensity::Dense,
+            seeded: Seeded::Initial,
+            #[cfg(test)]
+            forced: None,
         }
     }
 
-    // The averages stay: a row more barely changes how dense the solves are.
     pub(crate) fn resize(&mut self, rows: u32) {
         self.rows = rows;
     }
 
-    // An engine rebuilt on fewer rows: the averages stay, as they do when rows are added.
     pub(crate) fn carry(&mut self, old: &Density) {
-        self.averages = old.averages;
+        self.ftran = old.ftran;
+        self.btran = old.btran;
+        self.recompute_ftran = old.recompute_ftran;
+        self.recompute_btran = old.recompute_btran;
+        self.ftran_fill = old.ftran_fill;
+        self.btran_fill = old.btran_fill;
+        self.recompute_ftran_fill = old.recompute_ftran_fill;
+        self.recompute_btran_fill = old.recompute_btran_fill;
+        self.seeded = old.seeded;
     }
 
-    pub(crate) fn route(&self, purpose: Purpose) -> Route {
-        let density = self.averages.of(purpose).unwrap_or(0.0);
-
-        const WALK_CROSSOVER_ROWS: u32 = 32_768;
-        let on = self.hypersparsity == settings::Hypersparsity::On;
-        if density < tolerance::REACH_DENSITY && on && self.rows > WALK_CROSSOVER_ROWS {
-            Route::Reach
-        } else if density < tolerance::SPARSE_DENSITY && on {
-            Route::Walk
-        } else if density < tolerance::SPARSE_DENSITY {
-            Route::Sweep(scattered::Mode::Sparse)
+    /// Seeds step-0 arms from the initial factor fill density before any solves run.
+    pub(crate) fn seed_from_factor(&mut self, factor_nonzeros: usize, rows: u32) {
+        if self.seeded == Seeded::ByFactor || rows == 0 {
+            return;
+        }
+        self.seeded = Seeded::ByFactor;
+        let nnz = u128::from(u64::try_from(factor_nonzeros).unwrap_or(u64::MAX));
+        let rows_u128 = u128::from(rows);
+        let rows_sq = rows_u128.saturating_mul(rows_u128);
+        if nnz.saturating_mul(4) >= rows_sq {
+            self.ftran.reseed(RouteArm::Sweep);
+            self.btran.reseed(RouteArm::Sweep);
+            self.recompute_ftran.reseed(RouteArm::Sweep);
+            self.recompute_btran.reseed(RouteArm::Sweep);
         } else {
-            Route::Sweep(scattered::Mode::Dense)
+            self.ftran.reseed(RouteArm::Walk);
+            self.btran.reseed(RouteArm::Walk);
+            if nnz < rows_u128.saturating_mul(8) {
+                self.recompute_ftran.reseed(RouteArm::Walk);
+                self.recompute_btran.reseed(RouteArm::Walk);
+                self.recompute_ftran_fill = FillDensity::Sparse;
+                self.recompute_btran_fill = FillDensity::Sparse;
+            }
         }
     }
 
-    pub(crate) fn solved(&mut self, purpose: Purpose, count: usize) {
-        self.solved_on(purpose, count, self.rows);
+    pub(crate) fn route(&self, purpose: Purpose) -> Route {
+        #[cfg(test)]
+        if let Some(forced) = self.forced {
+            return match (forced, self.hypersparsity) {
+                (ForcedRoute::Reach, settings::Hypersparsity::On) => Route::Reach,
+                (ForcedRoute::Walk, settings::Hypersparsity::On) => Route::Walk,
+                (ForcedRoute::Reach | ForcedRoute::Walk, settings::Hypersparsity::Off) => {
+                    Route::Sweep(scattered::Mode::Sparse)
+                }
+                (ForcedRoute::DenseSweep, _) => Route::Sweep(scattered::Mode::Dense),
+            };
+        }
+
+        let (arm, fill) = match purpose {
+            Purpose::Entering | Purpose::Edge | Purpose::Moved => {
+                (self.ftran.active(), self.ftran_fill)
+            }
+            Purpose::Unit | Purpose::Tableau | Purpose::Sample => {
+                (self.btran.active(), self.btran_fill)
+            }
+            Purpose::Primal => (self.recompute_ftran.active(), self.recompute_ftran_fill),
+            Purpose::Dual => (self.recompute_btran.active(), self.recompute_btran_fill),
+        };
+        if self.hypersparsity == settings::Hypersparsity::Off {
+            return Route::Sweep(fill.mode());
+        }
+        match arm {
+            RouteArm::Reach => Route::Reach,
+            RouteArm::Walk => Route::Walk,
+            RouteArm::Sweep => Route::Sweep(scattered::Mode::Dense),
+        }
     }
 
-    // A solve's result of `count` entries on a factor counted as `rows` rows.
-    pub(crate) fn solved_on(&mut self, purpose: Purpose, count: usize, rows: u32) {
-        let latest = count as f64 / f64::from(rows.max(1));
+    pub(crate) fn solved(
+        &mut self,
+        purpose: Purpose,
+        count: usize,
+        touched: u64,
+        exact_input: bool,
+    ) {
+        self.solved_on(purpose, count, touched, self.rows, exact_input);
+    }
 
-        let memory = purpose.memory();
-
-        let average = self.averages.of_mut(purpose);
-        *average =
-            Some(average.map_or(latest, |average| memory * average + (1.0 - memory) * latest));
+    pub(crate) fn solved_on(
+        &mut self,
+        purpose: Purpose,
+        count: usize,
+        touched: u64,
+        rows: u32,
+        exact_input: bool,
+    ) {
+        if !purpose.steers() {
+            return;
+        }
+        let fill = FillDensity::from_count(count, rows);
+        let (ctrl, fill_slot) = match purpose {
+            Purpose::Entering | Purpose::Edge | Purpose::Moved => {
+                (&mut self.ftran, &mut self.ftran_fill)
+            }
+            Purpose::Unit => (&mut self.btran, &mut self.btran_fill),
+            Purpose::Primal => (&mut self.recompute_ftran, &mut self.recompute_ftran_fill),
+            Purpose::Dual => (&mut self.recompute_btran, &mut self.recompute_btran_fill),
+            Purpose::Tableau | Purpose::Sample => return,
+        };
+        *fill_slot = fill;
+        if self.hypersparsity == settings::Hypersparsity::Off {
+            return;
+        }
+        let executed = match ctrl.active() {
+            RouteArm::Walk if !exact_input => RouteArm::Sweep,
+            active => active,
+        };
+        // Link-chasing (`Walk`) and reach DFS (`Reach`) carry ~2x and ~3x per-entry
+        // overhead vs contiguous `Sweep`, so scale work to compare true solve cost.
+        let scaled_work = match executed {
+            RouteArm::Sweep => touched,
+            RouteArm::Walk => touched.saturating_mul(2),
+            RouteArm::Reach => touched.saturating_mul(3),
+        };
+        let obs = crossover::Observation {
+            work: scaled_work,
+            steps: 1,
+        };
+        let next = ctrl.observe_arm(executed, obs);
+        let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
+        let rows_u64 = u64::from(rows.max(1));
+        match next {
+            RouteArm::Reach if count_u64.saturating_mul(64) >= rows_u64 => {
+                ctrl.defer_probe();
+            }
+            RouteArm::Sweep if count_u64.saturating_mul(8) < rows_u64 => {
+                ctrl.defer_probe();
+            }
+            _ => {}
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn force(&mut self, density: f64) {
-        self.averages = Averages::all(density);
+        self.forced = Some(if density < 0.05 {
+            ForcedRoute::Reach
+        } else if density < 0.50 {
+            ForcedRoute::Walk
+        } else {
+            ForcedRoute::DenseSweep
+        });
     }
 
     #[cfg(test)]
@@ -81,10 +286,7 @@ impl Density {
     }
 }
 
-// How one stage of a solve visits the factor: every pivot in order, recording its writes as the
-// mode says; in the same order but only the pivots the tracked pattern holds as it grows, which
-// skips the rows a sweep would only read zeros from; or only the pivots the right-hand side
-// reaches, found before any arithmetic.
+/// Traversal strategy for one stage of a factor solve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Route {
     Sweep(scattered::Mode),
@@ -101,34 +303,29 @@ impl Route {
     }
 }
 
-// What a solve is for. Each purpose keeps its own running density: the from-scratch
-// recomputations solve dense right-hand sides, and folding them into the average the pivots'
-// solves read would send hypersparse pivots down the sweep.
+/// Purpose of a factor solve; diagnostic/tableau purposes never steer future routes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Purpose {
-    // α_q = B⁻¹a_q, whose partially transformed spike the update takes.
+    /// `alpha_q = B^-1 a_q`, keeping the partially transformed spike for Forrest-Tomlin update.
     Entering,
-    // τ = B⁻¹ρ_r for the steepest-edge update.
+    /// `tau = B^-1 rho_r` for the steepest-edge weight update.
     Edge,
-    // B⁻¹ Σ a_j Δx_j over nonbasics that moved: a pivot's flips, or bounds changed between solves.
+    /// `B^-1 sum a_j dx_j` over moved nonbasics.
     Moved,
-    // ρ_r = B⁻ᵀe_r.
+    /// `rho_r = B^-T e_r`.
     Unit,
-    // ρ_p = B⁻ᵀe_p read through the tableau view. Folding these into the leaving row's average
-    // would move the routes, and so the work, of every later pivot.
+    /// `rho_p = B^-T e_p` read through the tableau view (non-steering).
     Tableau,
-    // x_B, and the solve-error test, from scratch.
+    /// From-scratch primal recomputation and solve-error test.
     Primal,
-    // y from scratch.
+    /// From-scratch dual recomputation.
     Dual,
-    // ρ_p = B⁻ᵀe_p for a position the weight-error sample picked. A measurement: its work is
-    // diagnostic, and its own average keeps it from moving any other solve's route.
+    /// Diagnostic weight-error sample solve (non-steering).
     Sample,
 }
 
 impl Purpose {
-    // Whether the solve is one of the path's own, which the amortised trigger counts. The
-    // tableau view's reads and the sample are not, so that reading them changes no later pivot.
+    /// Whether the solve belongs to the solver path and steers route/amortisation accounts.
     pub(crate) fn steers(self) -> bool {
         match self {
             Purpose::Entering
@@ -140,28 +337,9 @@ impl Purpose {
             Purpose::Tableau | Purpose::Sample => false,
         }
     }
-
-    // How much of its running density a solve keeps from before its latest result. Pivots
-    // solve thousands of times a node and average over many; a recomputation runs a few times a
-    // solve, so its last result says most about its next.
-    fn memory(self) -> f64 {
-        match self {
-            Purpose::Entering
-            | Purpose::Edge
-            | Purpose::Moved
-            | Purpose::Unit
-            | Purpose::Tableau
-            | Purpose::Sample => 0.9,
-            Purpose::Primal | Purpose::Dual => 0.5,
-        }
-    }
 }
 
-// The rows a factor's solves count themselves on. `Whole` is every row it has. `Leading(rows)`
-// is its first `rows` rows only, for a factor whose later rows are logicals pivoted on
-// themselves that no solve reads: a sweep over U skips them, a walk's queue and L's walk are
-// sized by `rows`, and the running densities divide by `rows`, so the work counted and the
-// routes chosen after are those of the factor of the leading rows.
+/// Row extent over which a factor counts its solves (`Whole` or `Leading(rows)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Extent {
     Whole,
@@ -169,7 +347,7 @@ pub(crate) enum Extent {
 }
 
 impl Extent {
-    // The rows counted on, of a factor of `rows` rows.
+    /// Clamped row count covered by this extent.
     pub(crate) fn rows(self, rows: u32) -> u32 {
         match self {
             Extent::Whole => rows,
@@ -178,57 +356,64 @@ impl Extent {
     }
 }
 
-// One running density per purpose, none until that purpose's first solve.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Averages {
-    entering: Option<f64>,
-    edge: Option<f64>,
-    moved: Option<f64>,
-    unit: Option<f64>,
-    tableau: Option<f64>,
-    primal: Option<f64>,
-    dual: Option<f64>,
-    sample: Option<f64>,
-}
+#[cfg(test)]
+mod tests {
+    use crate::engine::settings;
+    use crate::factor::route::{Density, Purpose, Route};
+    use crate::sparse::scattered;
 
-impl Averages {
-    fn of(&self, purpose: Purpose) -> Option<f64> {
-        match purpose {
-            Purpose::Entering => self.entering,
-            Purpose::Edge => self.edge,
-            Purpose::Moved => self.moved,
-            Purpose::Unit => self.unit,
-            Purpose::Tableau => self.tableau,
-            Purpose::Primal => self.primal,
-            Purpose::Dual => self.dual,
-            Purpose::Sample => self.sample,
-        }
-    }
+    #[test]
+    fn ftran_and_btran_crossover_arms_adapt_independently_and_defer() {
+        let rows = 10_000_u32;
+        let mut density = Density::new(rows, settings::Hypersparsity::On);
+        assert_eq!(density.route(Purpose::Entering), Route::Walk);
+        assert_eq!(density.route(Purpose::Unit), Route::Walk);
 
-    fn of_mut(&mut self, purpose: Purpose) -> &mut Option<f64> {
-        match purpose {
-            Purpose::Entering => &mut self.entering,
-            Purpose::Edge => &mut self.edge,
-            Purpose::Moved => &mut self.moved,
-            Purpose::Unit => &mut self.unit,
-            Purpose::Tableau => &mut self.tableau,
-            Purpose::Primal => &mut self.primal,
-            Purpose::Dual => &mut self.dual,
-            Purpose::Sample => &mut self.sample,
+        // Ultra-hypersparse BTRAN (`count * 64 < rows`, tiny work under `Reach`) switches BTRAN
+        // to `Reach` after `Walk` probes both `Sweep` (expensive full scan) and `Reach` (cheaper
+        // DFS), while leaving FTRAN on `Walk`.
+        for _ in 0..300 {
+            let btran_work = match density.route(Purpose::Unit) {
+                Route::Sweep(_) => 10_000,
+                Route::Walk => 40,
+                Route::Reach => 10,
+            };
+            density.solved(Purpose::Unit, 10, btran_work, true);
         }
-    }
+        assert_eq!(density.route(Purpose::Unit), Route::Reach);
+        assert_eq!(density.route(Purpose::Entering), Route::Walk);
 
-    #[cfg(test)]
-    fn all(density: f64) -> Averages {
-        Averages {
-            entering: Some(density),
-            edge: Some(density),
-            moved: Some(density),
-            unit: Some(density),
-            tableau: Some(density),
-            primal: Some(density),
-            dual: Some(density),
-            sample: Some(density),
+        // Dense FTRAN (`count * 8 >= rows`) transitions FTRAN to `Sweep(Dense)` while BTRAN
+        // independently keeps `Reach`.
+        for _ in 0..300 {
+            let ftran_work = match density.route(Purpose::Entering) {
+                Route::Sweep(_) => 8_000,
+                Route::Walk | Route::Reach => 12_000,
+            };
+            density.solved(Purpose::Entering, 6_000, ftran_work, true);
         }
+        assert_eq!(
+            density.route(Purpose::Entering),
+            Route::Sweep(scattered::Mode::Dense)
+        );
+        assert_eq!(density.route(Purpose::Unit), Route::Reach);
+
+        // `count * 64 >= rows` defers switching away from `Walk` to `Reach`.
+        let mut deferred = Density::new(rows, settings::Hypersparsity::On);
+        for _ in 0..160 {
+            deferred.solved(Purpose::Unit, 500, 500, true);
+        }
+        assert_ne!(deferred.route(Purpose::Unit), Route::Reach);
+
+        // `Hypersparsity::Off` always sweeps directly without using `Reach`/`Walk`.
+        let off = Density::new(rows, settings::Hypersparsity::Off);
+        assert_eq!(
+            off.route(Purpose::Entering),
+            Route::Sweep(scattered::Mode::Sparse)
+        );
+        assert_eq!(
+            off.route(Purpose::Unit),
+            Route::Sweep(scattered::Mode::Sparse)
+        );
     }
 }

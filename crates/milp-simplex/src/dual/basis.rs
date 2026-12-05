@@ -161,7 +161,7 @@ mod pivoting {
     //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 
     use super::fallback;
-    use crate::dual::pricing::{self, account, weight};
+    use crate::dual::pricing::{self, weight};
     use crate::dual::{inverse, iteration, pivot, trust, workspace};
     use crate::factor::policy;
     use crate::{index, invariant, scale, state, tolerance};
@@ -203,8 +203,9 @@ mod pivoting {
             position: index::Position,
         ) -> Result<weight::Refresh, invariant::Error> {
             self.workspace.btran_unit(self.inverse, position)?;
+            let touched = self.inverse.last_touched();
             self.pricing
-                .refresh(position, self.workspace.rho(), self.tolerances)
+                .refresh(position, self.workspace.rho(), touched, self.tolerances)
         }
 
         // PRICE for the pivot row α_r from the ρ_r of the last BTRAN, against which Devex weights
@@ -218,12 +219,12 @@ mod pivoting {
         ) -> Result<(), invariant::Error> {
             self.workspace.price(scaling, state)?;
             if self.pricing.mode() == pricing::Mode::Devex {
-                return self.pricing.check(
+                let _ = self.pricing.check(
                     position,
                     state.partition(),
                     self.workspace.row(),
                     self.tolerances.devex_reset,
-                );
+                )?;
             }
             Ok(())
         }
@@ -237,16 +238,23 @@ mod pivoting {
             state: &state::State,
             position: index::Position,
         ) -> Result<(), invariant::Error> {
-            if self.pricing.mode() == pricing::Mode::Devex {
+            let before = self.workspace.priced_total();
+            let reset_work = if self.pricing.mode() == pricing::Mode::Devex {
                 self.workspace.price(scaling, state)?;
-                return self.pricing.check(
+                self.pricing.check(
                     position,
                     state.partition(),
                     self.workspace.row(),
                     self.tolerances.devex_reset,
-                );
-            }
-            self.workspace.price_for_ratio(scaling, state)
+                )?
+            } else {
+                self.workspace.price_for_ratio(scaling, state)?;
+                0
+            };
+            let price_work = self.workspace.priced_total().saturating_sub(before);
+            let row_nnz = u64::try_from(self.workspace.row().count()).unwrap_or(u64::MAX);
+            self.pricing.record_price(price_work, row_nnz, reset_work);
+            Ok(())
         }
 
         // Weighs every position afresh where a recall left it due, before CHUZR reads the weights,
@@ -268,6 +276,7 @@ mod pivoting {
         ) -> Result<f64, invariant::Error> {
             self.workspace
                 .ftran_entering(self.inverse, scaling, entering)?;
+            self.pricing.record_entering(self.inverse.last_touched());
 
             self.workspace
                 .column()
@@ -285,11 +294,28 @@ mod pivoting {
             state: &state::State,
             flips: &[index::Var],
         ) -> Result<(), invariant::Error> {
-            if self.pricing.mode() == pricing::Mode::Dse {
+            let (tau_work, tau_nnz) = if self.pricing.mode() == pricing::Mode::Dse {
                 self.workspace.ftran_tau(self.inverse)?;
-            }
+                (
+                    self.inverse.last_touched(),
+                    u64::try_from(self.workspace.tau().count()).unwrap_or(u64::MAX),
+                )
+            } else {
+                (0, 0)
+            };
             self.workspace
-                .ftran_flips(self.inverse, scaling, state, flips)
+                .ftran_flips(self.inverse, scaling, state, flips)?;
+            let (flips_work, flips_nnz) = if flips.is_empty() {
+                (0, 0)
+            } else {
+                (
+                    self.inverse.last_touched(),
+                    u64::try_from(self.workspace.flip().count()).unwrap_or(u64::MAX),
+                )
+            };
+            self.pricing
+                .record_update_columns(tau_work, tau_nnz, flips_work, flips_nnz);
+            Ok(())
         }
 
         // The weights and the factor after `entering` takes `position` from `leaving`, with the dual
@@ -310,15 +336,6 @@ mod pivoting {
                     at: "pivoting::exchange",
                 })?;
 
-            let solved = account::Solved::of(
-                match self.pricing.mode() {
-                    pricing::Mode::Dse => self.workspace.tau().count(),
-                    pricing::Mode::Devex => 0,
-                },
-                self.workspace.rho().count(),
-                self.workspace.column().count(),
-                (self.workspace.flip().count(), self.workspace.row().count()),
-            );
             self.pricing.update(
                 weight::Update::new(position, alpha),
                 self.workspace.column(),
@@ -326,7 +343,7 @@ mod pivoting {
                 self.tolerances,
             )?;
             self.pricing.exchanged(leaving, entering)?;
-            self.pricing.pivoted((solved, gain), self.tolerances);
+            self.pricing.pivoted(self.workspace.column().count(), gain);
             self.pricing
                 .touch(&[self.workspace.column(), self.workspace.flip()])?;
             self.trust.updated();
@@ -399,19 +416,26 @@ mod verification {
             Ok(iteration::Work::refactor(scaling.rows()))
         }
 
-        // Factorise an unweighed starting (e.g. crashed) basis and weigh every row within
-        // `dse_recompute_rows` to match `Verification::load` without carried weights.
+        // Factorise an unweighed starting (e.g. crashed) basis and weigh every row when factor
+        // nonzeros fit inside the work budget to match `Verification::load` without carried weights.
         pub(crate) fn start_unweighed(
             &mut self,
             state: &mut state::State,
             scaling: &scale::Scaling,
             counters: &mut counter::Counters,
         ) -> Result<iteration::Work, invariant::Error> {
-            let recompute_rows = self.tolerances.pricing.dse_recompute_rows;
-            let coverage = self.pricing.load(None, recompute_rows);
+            let coverage = self.pricing.load(None);
             let refactored = self.refactor(state, scaling, counters, None)?;
+            let has_structurals = state.partition().has_structurals(scaling.structurals());
+            if coverage == pricing::Coverage::None && !has_structurals {
+                self.pricing.mark_exact();
+            }
             let reweighed = self.pricing.reweigh(
-                coverage.stale(scaling.rows(), recompute_rows),
+                coverage.stale(
+                    scaling.rows(),
+                    self.inverse.factor_nonzeros(),
+                    has_structurals,
+                ),
                 self.inverse,
                 self.workspace,
                 self.tolerances.pricing.dse_weight_floor,
@@ -430,12 +454,19 @@ mod verification {
             counters: &mut counter::Counters,
             carried: Option<&crate::basis::Carried>,
         ) -> Result<iteration::Work, invariant::Error> {
-            let recompute_rows = self.tolerances.pricing.dse_recompute_rows;
-            let coverage = self.pricing.load(carried, recompute_rows);
+            let coverage = self.pricing.load(carried);
             let refactored = self.refactor(state, scaling, counters, Some(policy::Reason::Load))?;
+            let has_structurals = state.partition().has_structurals(scaling.structurals());
+            if coverage == pricing::Coverage::None && !has_structurals {
+                self.pricing.mark_exact();
+            }
 
             let reweighed = self.pricing.reweigh(
-                coverage.stale(scaling.rows(), recompute_rows),
+                coverage.stale(
+                    scaling.rows(),
+                    self.inverse.factor_nonzeros(),
+                    has_structurals,
+                ),
                 self.inverse,
                 self.workspace,
                 self.tolerances.pricing.dse_weight_floor,
@@ -559,7 +590,8 @@ mod verification {
         }
 
         // A clean factorisation becomes the basis to fall back on. A logical that replaced a
-        // structural starts from the weight of the slack basis.
+        // structural starts from the weight of the slack basis. Pricing mode crossover is evaluated
+        // here so DSE/Devex transitions only align with refactorisation boundaries.
         fn factorise(
             &mut self,
             state: &mut state::State,
@@ -569,6 +601,9 @@ mod verification {
         ) -> Result<factor::Factorised, invariant::Error> {
             let factorised = self.inverse.refactor(state, scaling)?;
             counters.rebuilds.refactored(reason);
+            if reason != Some(policy::Reason::Cut) {
+                self.pricing.refactor_boundary();
+            }
 
             let factor::Factorised::Repaired { replacements } = &factorised else {
                 self.fallback
@@ -884,6 +919,7 @@ mod verification {
             verification
                 .inverse
                 .rescan(each.saturating_mul(u64::from(later)));
+            verification.inverse.record_cut_refactors(later);
             for _ in 0..later {
                 counters.rebuilds.refactored(Some(policy::Reason::Cut));
             }
@@ -947,16 +983,7 @@ impl Basis {
         Basis {
             inverse: inverse::Inverse::new(scaling, &tolerances.pivoting, factoring),
             workspace: workspace::Workspace::new(scaling),
-            pricing: pricing::Pricing::new(
-                (scaling.rows(), scaling.structurals()),
-                pricing::account::MatrixDensity::of(
-                    scaling.by_column().nonzeros(),
-                    scaling.rows(),
-                    scaling.structurals(),
-                ),
-                devex,
-                (tolerances.pricing.heap_rows, chuzr),
-            ),
+            pricing: pricing::Pricing::new((scaling.rows(), scaling.structurals()), devex, chuzr),
             recompute: recompute::Recompute::new(scaling.rows()),
             fallback: fallback::Fallback::Empty,
             trust: trust::Trust::new(tolerances.acceptance.drift),

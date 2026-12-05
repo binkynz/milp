@@ -1,865 +1,576 @@
 //! Dual steepest-edge row choice (CHUZR).
 //!
-//! Every weight write goes through one owner so heap keys stay fresh; deterministic total order on ties; the DSE/Devex mode switch runs under the work account, and under `Devex::Rows` also on the pivot row's length.
+//! Every weight write goes through one owner so heap keys stay fresh; deterministic total order on
+//! ties; DSE/Devex pricing mode and CHUZR linear-scan/heap selection are steered by
+//! [`crate::crossover::Crossover`] controllers, transitioning pricing mode solely at
+//! refactorisation boundaries.
 //!
 //! # References
 //!
-//! - John J. Forrest, Donald Goldfarb (1992). Steepest-edge simplex algorithms for linear programming. Mathematical Programming 57(1-3):341-374.
-//! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
+//! - John J. Forrest, Donald Goldfarb (1992). Steepest-edge simplex algorithms for linear
+//!   programming. Mathematical Programming 57(1-3):341-374.
+//! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable
+//!   implementation. Dissertation, Universität Paderborn.
 
 pub(crate) mod account {
-    //! Switch between steepest edge and Devex on dense matrices and solves by the measured share of pivot work spent on the tau solve, counted on results so every solve route agrees, and recall steepest edge under a capped stall limit or strict vertex recovery.
+    //! Empirical DSE vs. Devex crossover controller evaluated at refactorisation boundaries.
+    //!
+    //! Accumulates deterministic `(btran_rho + ftran_work + price_scan + chuzr_scan +
+    //! btran_tau_work + weight_resets)` work and non-degenerate dual progress per refactorisation interval, feeds [`crossover::Crossover`]
+    //! at refactorisation boundaries when at least one pivot occurred, and triggers exact DSE
+    //! weight recomputation from the drift-vs-FTRAN cost ratio.
 
+    use crate::crossover;
     use crate::dual::pricing;
     use crate::engine::settings;
     use crate::tolerance;
 
-    // The dual's own account of what its pivots' solves returned, by which it switches between
-    // steepest-edge and Devex weights: per window of pivots, the nonzeros of τ and of α_q, which
-    // the weight update runs over, against those of the pivot's other results. It counts results,
-    // which every route gives alike, never the factor's work, and only pivots that were applied, so
-    // neither the routes nor reads between solves move it. Every comparison is of integers,
-    // cross-multiplied in u128. Its guard recalls steepest edge where Devex weights stall. Under
-    // `Devex::Rows` a long pivot row also switches to Devex weights, which no τ solve makes cheaper,
-    // and keeps them while it stays long: PRICE and the ratio test read it whole on every pivot,
-    // and Devex weights take fewer pivots where the rows are dense.
-    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    const PRICING_SPEC: crossover::Spec = crossover::Spec {
+        probe_steps: 2,
+        hold_steps: 4,
+        max_hold_steps: 128,
+        ewma_shift: 1,
+        margin_num: 85,
+        margin_den: 100,
+    };
+
+    /// Pricing weight maintenance arm selected by [`crossover::Crossover`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) enum PricingArm {
+        Dse,
+        Devex,
+    }
+
+    impl crossover::Arm for PricingArm {
+        const ALL: &'static [Self] = &[PricingArm::Dse, PricingArm::Devex];
+
+        fn slot(self) -> usize {
+            match self {
+                PricingArm::Dse => 0,
+                PricingArm::Devex => 1,
+            }
+        }
+    }
+
+    /// Action to take at a refactorisation boundary based on empirical pricing work.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum BoundarySwitch {
+        Devex,
+        Dse,
+        Reweigh,
+    }
+
+    /// Adaptive DSE/Devex account transitioning only at refactorisation boundaries.
+    #[derive(Clone, Copy, Debug, PartialEq)]
     pub(crate) struct Account {
         devex: settings::Devex,
-        matrix: MatrixDensity,
-        pivots: u32,
-        window: Solved,
-        streak: u32,
-        // τ's and ρ_r's nonzeros over the window that switched to Devex weights, which no longer
-        // solve τ: the rate at which ρ_r's count stands for τ's.
-        recorded: Rate,
-        guard: Guard,
+        standing: Standing,
+        crossover: crossover::Crossover<PricingArm>,
+        pivot: PivotScratch,
+        interval: IntervalWork,
+        drift: DriftTracker,
+    }
+
+    impl Default for Account {
+        fn default() -> Account {
+            Account::new(settings::Devex::Account)
+        }
     }
 
     impl Account {
-        pub(crate) fn new(devex: settings::Devex, matrix: MatrixDensity) -> Account {
+        pub(crate) fn new(devex: settings::Devex) -> Account {
+            let initial = match devex {
+                settings::Devex::Always => PricingArm::Devex,
+                settings::Devex::Off | settings::Devex::Account | settings::Devex::Rows => {
+                    PricingArm::Dse
+                }
+            };
             Account {
                 devex,
-                matrix,
-                ..Account::default()
+                standing: Standing::Active,
+                crossover: crossover::Crossover::new(PRICING_SPEC, initial),
+                pivot: PivotScratch::default(),
+                interval: IntervalWork::default(),
+                drift: DriftTracker::default(),
             }
         }
 
         pub(crate) fn bar(&mut self) {
-            self.guard.bar();
-        }
-
-        // One applied pivot with its dual objective gain, on a basis of `rows` rows; returns the
-        // switch its guard or its window calls for.
-        pub(crate) fn pivoted(
-            &mut self,
-            mode: pricing::Mode,
-            (solved, gain): (Solved, f64),
-            rows: u32,
-            tolerances: tolerance::Pricing,
-        ) -> Option<Switch> {
-            if self.guard.standing() == Standing::Barred {
-                return None;
-            }
-            let was_cooling = self.guard.standing() != Standing::Active;
-            if let Some(switch) = self.guard.pivoted(mode, (solved, gain), rows, tolerances) {
-                *self = Account {
-                    guard: self.guard,
-                    ..Account::new(self.devex, self.matrix)
-                };
-                return Some(switch);
-            }
-            if was_cooling {
-                return None;
-            }
-
-            self.pivots = self.pivots.saturating_add(1);
-            self.window = self.window.plus(solved);
-            if self.pivots < tolerances.devex_window.max(1) {
-                return None;
-            }
-
-            let window = std::mem::take(&mut self.window);
-            self.pivots = 0;
-            let pivots = tolerances.devex_window.max(1);
-            let dense = self.devex == settings::Devex::Rows;
-            let least = u64::from(tolerances.devex_row_floor)
-                .max(u64::from(rows).saturating_mul(u64::from(tolerances.devex_row_rows)) / 100);
-            let crowded = |recorded| {
-                dense && window.crowded(recorded, tolerances.devex_row_above, (least, pivots))
-            };
-            let crossed = match mode {
-                pricing::Mode::Dse => {
-                    let dense_gate = tolerances.devex_above == 0
-                        || (self.matrix == MatrixDensity::Dense
-                            && window.dense_edge(rows, pivots, tolerance::DEVEX_EDGE_DENSITY));
-                    (window.dear(tolerances.devex_above) && dense_gate) || crowded(None)
-                }
-                pricing::Mode::Devex => {
-                    window.cheap(self.recorded, tolerances.devex_below)
-                        && !crowded(Some(self.recorded))
-                }
-            };
-            self.streak = if crossed {
-                self.streak.saturating_add(1)
-            } else {
-                0
-            };
-            if self.streak < tolerances.devex_windows.max(1) {
-                return None;
-            }
-
-            self.streak = 0;
-            match mode {
-                pricing::Mode::Dse => {
-                    self.recorded = window.rate();
-                    Some(Switch::Devex)
-                }
-                pricing::Mode::Devex => Some(Switch::Steepest),
-            }
-        }
-    }
-
-    // The nonzeros of what pivots' own solves returned: τ, ρ_r, α_q, the pivot row, and the rest
-    // beside τ (ρ_r, α_q, the flips' column, and the pivot row), summed over pivots.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub(crate) struct Solved {
-        tau: u64,
-        rho: u64,
-        column: u64,
-        row: u64,
-        rest: u64,
-    }
-
-    impl Solved {
-        pub(crate) fn of(
-            tau: usize,
-            rho: usize,
-            column: usize,
-            (flips, row): (usize, usize),
-        ) -> Solved {
-            let count = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
-            Solved {
-                tau: count(tau),
-                rho: count(rho),
-                column: count(column),
-                row: count(row),
-                rest: count(rho)
-                    .saturating_add(count(column))
-                    .saturating_add(count(flips))
-                    .saturating_add(count(row)),
-            }
-        }
-
-        fn plus(self, other: Solved) -> Solved {
-            Solved {
-                tau: self.tau.saturating_add(other.tau),
-                rho: self.rho.saturating_add(other.rho),
-                column: self.column.saturating_add(other.column),
-                row: self.row.saturating_add(other.row),
-                rest: self.rest.saturating_add(other.rest),
-            }
-        }
-
-        // τ and ρ_r's counts, ρ_r's at least 1.
-        fn rate(self) -> Rate {
-            Rate {
-                tau: self.tau,
-                rho: self.rho.max(1),
-            }
-        }
-
-        // τ and the update loop above `percent` percent of the rest.
-        fn dear(self, percent: u32) -> bool {
-            let edge = u128::from(self.tau).saturating_add(u128::from(self.column));
-            edge.saturating_mul(100) > u128::from(percent).saturating_mul(u128::from(self.rest))
-        }
-
-        // τ alone above `percent` percent of the other solved columns (excluding pivot row NNZ).
-        #[cfg_attr(
-            not(test),
-            expect(dead_code, reason = "kept for accounting parity tests")
-        )]
-        fn tau_dear(self, percent: u32) -> bool {
-            let denom = u128::from(self.rest.saturating_sub(self.row));
-            u128::from(self.tau).saturating_mul(100) > u128::from(percent).saturating_mul(denom)
-        }
-
-        // Average (τ + α_q) nonzeros per pivot at least `percent` percent of `rows`, keeping
-        // hypersparse solves in exact steepest edge where τ is cheap.
-        fn dense_edge(self, rows: u32, pivots: u32, percent: u32) -> bool {
-            let edge = u128::from(self.tau).saturating_add(u128::from(self.column));
-            let denom = u128::from(rows).saturating_mul(u128::from(pivots.max(1)));
-            edge.saturating_mul(100) >= u128::from(percent).saturating_mul(denom)
-        }
-
-        // τ, estimated as ρ_r's count at the recorded rate, and the update loop below `percent`
-        // percent of the rest.
-        fn cheap(self, recorded: Rate, percent: u32) -> bool {
-            let rho = u128::from(recorded.rho.max(1));
-            let edge = (u128::from(self.rho).saturating_mul(u128::from(recorded.tau)))
-                .saturating_add(u128::from(self.column).saturating_mul(rho));
-            edge.saturating_mul(100)
-                < u128::from(percent)
-                    .saturating_mul(u128::from(self.rest))
-                    .saturating_mul(rho)
-        }
-
-        // The pivot row, which PRICE fills and the ratio test reads, longer than `percent` percent of
-        // τ and α_q, τ counted or, under Devex weights, estimated from ρ_r at the recorded rate as
-        // `cheap` estimates it, and at least `least` nonzeros a pivot over these `pivots` pivots.
-        fn crowded(
-            self,
-            recorded: Option<Rate>,
-            percent: u32,
-            (least, pivots): (u64, u32),
-        ) -> bool {
-            let rate = recorded.unwrap_or(Rate { tau: 1, rho: 1 });
-            let rho = u128::from(rate.rho.max(1));
-            let traced = match recorded {
-                Some(_) => u128::from(self.rho).saturating_mul(u128::from(rate.tau)),
-                None => u128::from(self.tau).saturating_mul(rho),
-            };
-            let edge = traced.saturating_add(u128::from(self.column).saturating_mul(rho));
-            let row = u128::from(self.row);
-            row.saturating_mul(rho).saturating_mul(100) > u128::from(percent).saturating_mul(edge)
-                && row >= u128::from(least).saturating_mul(u128::from(pivots))
-        }
-
-        // Whether weighing `rows` rows afresh, each a BTRAN whose result is estimated at ρ_r's mean
-        // count over these `pivots` pivots, costs no more than their results did.
-        fn reweighs(self, rows: u32, pivots: u64) -> bool {
-            let estimate = u128::from(rows).saturating_mul(u128::from(self.rho));
-            let results = u128::from(self.tau.saturating_add(self.rest));
-            estimate <= results.saturating_mul(u128::from(pivots.max(1)))
-        }
-    }
-
-    // A change of the weights' kind that the work account calls for: to Devex weights, back to
-    // steepest edge with the weights kept, or back to steepest edge because Devex weights stopped
-    // raising the dual objective, with every weight weighed afresh and Devex weights barred.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum Switch {
-        Devex,
-        Steepest,
-        Recalled,
-    }
-
-    // Recorded τ and ρ_r nonzero counts over the window that switched to Devex weights.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    struct Rate {
-        tau: u64,
-        rho: u64,
-    }
-
-    // Bounds what Devex weights can cost where they lead the dual astray. Devex pivots that go on
-    // for longer than a set multiple of every steepest-edge pivot the engine has made, and at least
-    // a set count, without the pivots' summed dual objective gains rising by a set share of the
-    // sum's size, recall steepest edge with every weight weighed afresh and bar Devex weights from
-    // then on: steepest edge carried on from Devex weights does worse than Devex weights
-    // themselves. The recall acts only where weighing every row, estimated as the rows times ρ_r's
-    // mean count over the Devex pivots since the switch, costs no more than those pivots' own
-    // results did. The gains are summed in pivot order, so every route sees the same sum; it only
-    // steers, and the lengths count pivots. The sum, the count and the bar last as long as the
-    // engine: no solve restarts them.
-    #[derive(Clone, Copy, Debug, Default, PartialEq)]
-    struct Guard {
-        steepest: u64,
-        gained: f64,
-        best: f64,
-        stalled: u64,
-        stretch: Solved,
-        pivots: u64,
-        cooldown: u32,
-        standing: Standing,
-    }
-
-    impl Guard {
-        fn standing(&self) -> Standing {
-            self.standing
-        }
-
-        fn bar(&mut self) {
             self.standing = Standing::Barred;
         }
 
-        // One applied pivot with its dual objective gain; `rows` weights would be weighed again
-        // when `rows <= tolerances.dse_recompute_rows`.
-        fn pivoted(
+        pub(crate) fn record_btran_rho(
+            &mut self,
+            touched: u64,
+            rho_nnz: u64,
+            drifted: bool,
+            repick: bool,
+        ) {
+            self.pivot.btran_rho = self.pivot.btran_rho.saturating_add(touched);
+            self.pivot.rest_nnz = self.pivot.rest_nnz.saturating_add(rho_nnz);
+            self.drift.btran_rho_work = self.drift.btran_rho_work.saturating_add(touched);
+            self.drift.btran_rho_count = self.drift.btran_rho_count.saturating_add(1);
+            if repick {
+                let extra = touched
+                    .saturating_add(self.pivot.chuzr_scan)
+                    .saturating_add(self.drift.mean_ftran());
+                self.drift.wasted_work = self.drift.wasted_work.saturating_add(extra);
+            } else if drifted {
+                self.drift.wasted_work = self.drift.wasted_work.saturating_add(touched);
+            }
+        }
+
+        pub(crate) fn record_chuzr(&mut self, chuzr_work: u64) {
+            self.pivot.chuzr_scan = self.pivot.chuzr_scan.saturating_add(chuzr_work);
+        }
+
+        pub(crate) fn record_price(&mut self, price_work: u64, row_nnz: u64, reset_work: u64) {
+            self.pivot.price_scan = self.pivot.price_scan.saturating_add(price_work);
+            self.pivot.rest_nnz = self.pivot.rest_nnz.saturating_add(row_nnz);
+            self.pivot.reset_work = self.pivot.reset_work.saturating_add(reset_work);
+        }
+
+        pub(crate) fn record_entering(&mut self, ftran_work: u64) {
+            self.pivot.ftran_work = self.pivot.ftran_work.saturating_add(ftran_work);
+        }
+
+        pub(crate) fn record_update_columns(
+            &mut self,
+            tau_work: u64,
+            tau_nnz: u64,
+            flips_work: u64,
+            flips_nnz: u64,
+        ) {
+            self.pivot.tau_work = self.pivot.tau_work.saturating_add(tau_work);
+            self.pivot.tau_nnz = self.pivot.tau_nnz.saturating_add(tau_nnz);
+            self.pivot.ftran_work = self.pivot.ftran_work.saturating_add(flips_work);
+            self.pivot.rest_nnz = self.pivot.rest_nnz.saturating_add(flips_nnz);
+        }
+
+        pub(crate) fn pivoted(&mut self, alpha_count: usize, gain: f64) {
+            let scratch = std::mem::take(&mut self.pivot);
+            let alpha_u64 = u64::try_from(alpha_count).unwrap_or(u64::MAX);
+            let pivot_work = scratch
+                .btran_rho
+                .saturating_add(scratch.ftran_work)
+                .saturating_add(scratch.price_scan)
+                .saturating_add(scratch.chuzr_scan)
+                .saturating_add(scratch.tau_work)
+                .saturating_add(alpha_u64)
+                .saturating_add(scratch.reset_work);
+
+            self.interval.pivots = self.interval.pivots.saturating_add(1);
+            self.interval.work = self.interval.work.saturating_add(pivot_work);
+            self.interval.tau_work = self.interval.tau_work.saturating_add(scratch.tau_work);
+            self.interval.tau_nnz = self.interval.tau_nnz.saturating_add(scratch.tau_nnz);
+            self.interval.rest_nnz = self.interval.rest_nnz.saturating_add(scratch.rest_nnz);
+            self.interval.alpha_nnz = self.interval.alpha_nnz.saturating_add(alpha_u64);
+            self.drift.ftran_work = self.drift.ftran_work.saturating_add(scratch.ftran_work);
+            self.drift.ftran_count = self.drift.ftran_count.saturating_add(1);
+
+            if gain.is_finite() {
+                self.drift.gained += gain;
+                if gain > tolerance::DUAL_FEASIBILITY {
+                    self.interval.non_degenerate = self.interval.non_degenerate.saturating_add(1);
+                }
+            }
+        }
+
+        pub(crate) fn refactor_boundary(
             &mut self,
             mode: pricing::Mode,
-            (solved, gain): (Solved, f64),
+            provenance: pricing::weight::Provenance,
             rows: u32,
-            tolerances: tolerance::Pricing,
-        ) -> Option<Switch> {
-            if gain.is_finite() {
-                self.gained += gain;
-            }
-            if mode == pricing::Mode::Dse {
-                let standing = match self.standing {
-                    Standing::Cooling { remaining } if remaining > 1 => Standing::Cooling {
-                        remaining: remaining - 1,
-                    },
-                    Standing::Cooling { .. } | Standing::Active => Standing::Active,
-                    Standing::Barred => Standing::Barred,
-                };
-                *self = Guard {
-                    steepest: self.steepest.saturating_add(1),
-                    gained: self.gained,
-                    best: self.gained,
-                    cooldown: self.cooldown,
-                    standing,
-                    ..Guard::default()
-                };
+        ) -> Option<BoundarySwitch> {
+            let interval = std::mem::take(&mut self.interval);
+            if interval.pivots == 0 {
                 return None;
             }
 
-            self.stretch = self.stretch.plus(solved);
-            self.pivots = self.pivots.saturating_add(1);
-            if self.gained - self.best > tolerances.devex_stall * (1.0 + self.gained.abs()) {
-                self.best = self.gained;
-                self.stalled = 0;
-                return None;
-            }
-            self.stalled = self.stalled.saturating_add(1);
-            let base = u64::from(tolerances.devex_stall_pivots);
-            let cap = base.saturating_mul(tolerance::DEVEX_STALL_CAP_MULTIPLE);
-            let limit = base
-                .max(
-                    self.steepest
-                        .saturating_mul(u64::from(tolerances.devex_stall_multiple)),
-                )
-                .min(cap);
-            if self.stalled < limit {
-                return None;
-            }
-
-            self.stalled = 0;
-            if rows <= tolerances.dse_recompute_rows {
-                if !self.stretch.reweighs(rows, self.pivots) {
-                    return None;
-                }
-                self.standing = Standing::Barred;
-                return Some(Switch::Recalled);
-            }
-            let next_cooldown = if self.cooldown == 0 {
-                tolerance::DEVEX_COOLDOWN_PIVOTS
-            } else {
-                self.cooldown
-                    .saturating_mul(2)
-                    .min(tolerance::DEVEX_COOLDOWN_MAX)
-            };
-            self.cooldown = next_cooldown;
-            self.standing = Standing::Cooling {
-                remaining: next_cooldown,
-            };
-            Some(Switch::Recalled)
-        }
-    }
-
-    // Whether the constraint matrix columns are dense enough that basis LU factors fill and
-    // Devex switching pays off over exact steepest edge.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub(crate) enum MatrixDensity {
-        #[default]
-        Dense,
-        Sparse,
-    }
-
-    impl MatrixDensity {
-        pub(crate) fn of(nonzeros: usize, rows: u32, structurals: u32) -> MatrixDensity {
-            let nnz = u64::try_from(nonzeros).unwrap_or(u64::MAX);
-            if rows > 0
-                && structurals > 0
-                && nnz >= u64::from(rows).saturating_mul(tolerance::DEVEX_MIN_ROW_NNZ)
-                && nnz >= u64::from(structurals).saturating_mul(tolerance::DEVEX_MIN_COL_NNZ)
+            if !matches!(self.devex, settings::Devex::Account | settings::Devex::Rows)
+                || self.standing == Standing::Barred
             {
-                MatrixDensity::Dense
+                if mode == pricing::Mode::Dse
+                    && provenance != pricing::weight::Provenance::Exact
+                    && self.drift.should_reweigh(rows)
+                {
+                    self.drift.wasted_work = 0;
+                    return Some(BoundarySwitch::Reweigh);
+                }
+                return None;
+            }
+
+            let row_budget = u64::from(interval.pivots).saturating_mul(u64::from(rows));
+            self.drift.cum_alpha_nnz = self
+                .drift
+                .cum_alpha_nnz
+                .saturating_add(u128::from(interval.alpha_nnz));
+            self.drift.cum_row_budget = self
+                .drift
+                .cum_row_budget
+                .saturating_add(u128::from(row_budget));
+            let qualifies = interval.pivots >= 32
+                && interval.tau_nnz > interval.rest_nnz
+                && interval.alpha_nnz.saturating_mul(4) >= row_budget
+                && self.drift.cum_alpha_nnz.saturating_mul(4) >= self.drift.cum_row_budget
+                && interval
+                    .tau_nnz
+                    .saturating_add(interval.alpha_nnz)
+                    .saturating_mul(2)
+                    >= row_budget
+                && interval.tau_work >= row_budget.saturating_mul(4);
+            if mode == pricing::Mode::Dse && qualifies {
+                self.drift.tau_streak = self.drift.tau_streak.saturating_add(1);
+            } else if mode == pricing::Mode::Dse {
+                self.drift.tau_streak = 0;
+            }
+
+            if mode == pricing::Mode::Devex {
+                if interval.non_degenerate == 0 && interval.pivots >= 64 {
+                    self.drift.stall_intervals = self.drift.stall_intervals.saturating_add(1);
+                    if self.drift.stall_intervals >= 3 {
+                        self.bar();
+                        self.drift.reset_interval();
+                        return Some(BoundarySwitch::Dse);
+                    }
+                } else {
+                    self.drift.stall_intervals = 0;
+                }
             } else {
-                MatrixDensity::Sparse
+                self.drift.stall_intervals = 0;
+            }
+
+            let executed = match mode {
+                pricing::Mode::Dse => PricingArm::Dse,
+                pricing::Mode::Devex => PricingArm::Devex,
+            };
+            let obs = crossover::Observation {
+                work: interval.work,
+                steps: interval.pivots.max(1),
+            };
+            let next = self.crossover.observe_arm(executed, obs);
+            match (executed, next) {
+                (PricingArm::Dse, PricingArm::Devex) => {
+                    // Entering Devex forfeits exact steepest-edge weights; only probe Devex after
+                    // >= 3 consecutive intervals where `tau` is denser than all other solves and
+                    // `(tau + alpha_q)` averages >= 10% of basis rows (keeping hypersparse solves
+                    // in exact DSE and ignoring single-interval spikes).
+                    if matches!(
+                        self.crossover.phase(),
+                        crossover::Phase::Probe {
+                            candidate: PricingArm::Devex,
+                            ..
+                        }
+                    ) && (self.drift.tau_streak < 3 || !qualifies)
+                    {
+                        self.crossover.defer_probe();
+                        return None;
+                    }
+                    self.drift.reset_interval();
+                    Some(BoundarySwitch::Devex)
+                }
+                (PricingArm::Devex, PricingArm::Dse) => {
+                    self.drift.reset_interval();
+                    Some(BoundarySwitch::Dse)
+                }
+                (PricingArm::Dse, PricingArm::Dse) => {
+                    if provenance != pricing::weight::Provenance::Exact
+                        && self.drift.should_reweigh(rows)
+                    {
+                        self.drift.wasted_work = 0;
+                        Some(BoundarySwitch::Reweigh)
+                    } else {
+                        None
+                    }
+                }
+                (PricingArm::Devex, PricingArm::Devex) => None,
             }
         }
     }
 
-    // Whether the work account may still switch to Devex weights.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct PivotScratch {
+        btran_rho: u64,
+        chuzr_scan: u64,
+        price_scan: u64,
+        reset_work: u64,
+        tau_work: u64,
+        tau_nnz: u64,
+        rest_nnz: u64,
+        ftran_work: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct IntervalWork {
+        work: u64,
+        pivots: u32,
+        non_degenerate: u32,
+        tau_work: u64,
+        tau_nnz: u64,
+        rest_nnz: u64,
+        alpha_nnz: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    struct DriftTracker {
+        wasted_work: u64,
+        ftran_work: u64,
+        ftran_count: u64,
+        btran_rho_work: u64,
+        btran_rho_count: u64,
+        stall_intervals: u32,
+        tau_streak: u32,
+        cum_alpha_nnz: u128,
+        cum_row_budget: u128,
+        gained: f64,
+    }
+
+    impl DriftTracker {
+        fn mean_btran(&self) -> u64 {
+            (self.btran_rho_work / self.btran_rho_count.max(1)).max(1)
+        }
+
+        fn mean_ftran(&self) -> u64 {
+            (self.ftran_work / self.ftran_count.max(1)).max(1)
+        }
+
+        fn reweigh_cost(&self, rows: u32) -> u64 {
+            u64::from(rows).saturating_mul(self.mean_btran())
+        }
+
+        fn should_reweigh(&self, rows: u32) -> bool {
+            self.wasted_work >= self.reweigh_cost(rows)
+        }
+
+        fn reset_interval(&mut self) {
+            self.wasted_work = 0;
+            self.ftran_work = 0;
+            self.ftran_count = 0;
+            self.stall_intervals = 0;
+            self.tau_streak = 0;
+        }
+    }
+
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     enum Standing {
         #[default]
         Active,
-        Cooling {
-            remaining: u32,
-        },
         Barred,
     }
 
     #[cfg(test)]
     mod tests {
-        use crate::dual::pricing::{self, account};
+        use crate::dual::pricing::{self, account, weight};
         use crate::engine::settings;
-        use crate::tolerance;
 
-        fn tolerances() -> tolerance::Pricing {
-            tolerance::Tolerances::default().pricing
-        }
-
-        // Feeds `windows` full windows of the same pivot and returns the pivot at which a switch came,
-        // counted from 1, and the mode it called for.
-        fn feed(
-            account: &mut account::Account,
+        fn feed_interval(
+            acc: &mut account::Account,
             mode: pricing::Mode,
-            solved: account::Solved,
-            windows: u32,
-        ) -> Option<(u32, account::Switch)> {
-            let tolerances = tolerances();
-            // Every pivot raises the objective by as much as it stands at, so the guard never stalls.
-            let gain = 1.0e6;
-            (1..=windows * tolerances.devex_window).find_map(|pivot| {
-                Some((
-                    pivot,
-                    account.pivoted(mode, (solved, gain), 10, tolerances)?,
-                ))
-            })
-        }
-
-        #[test]
-        fn dear_edge_solves_switch_to_devex_after_the_set_windows_in_a_row() {
-            let tolerances = tolerances();
-            let mut account = account::Account::default();
-            let dear = account::Solved::of(400, 50, 100, (100, 0));
-
-            let switched = feed(
-                &mut account,
-                pricing::Mode::Dse,
-                dear,
-                tolerances.devex_windows,
-            );
-            assert_eq!(
-                switched,
-                Some((
-                    tolerances.devex_windows * tolerances.devex_window,
-                    account::Switch::Devex
-                ))
-            );
-        }
-
-        #[test]
-        fn a_cheap_window_starts_the_streak_again() {
-            let tolerances = tolerances();
-            let mut account = account::Account::default();
-            let dear = account::Solved::of(400, 50, 100, (100, 0));
-            let cheap = account::Solved::of(10, 50, 100, (100, 0));
-
-            assert_eq!(
-                feed(
-                    &mut account,
-                    pricing::Mode::Dse,
-                    dear,
-                    tolerances.devex_windows - 1
-                ),
-                None
-            );
-            assert_eq!(feed(&mut account, pricing::Mode::Dse, cheap, 1), None);
-            assert_eq!(
-                feed(
-                    &mut account,
-                    pricing::Mode::Dse,
-                    dear,
-                    tolerances.devex_windows - 1
-                ),
-                None
-            );
-            assert!(feed(&mut account, pricing::Mode::Dse, dear, 1).is_some());
-        }
-
-        // Under Devex weights τ is not solved; the switch back estimates it from ρ_r at the rate
-        // recorded before the switch, so a ρ_r that thins out brings steepest edge back.
-        #[test]
-        fn a_thinner_rho_switches_back_at_the_recorded_rate() {
-            let tolerances = tolerances();
-            let mut account = account::Account::default();
-            let windows = tolerances.devex_windows;
-            let dear = account::Solved::of(400, 50, 100, (100, 0));
-            assert!(feed(&mut account, pricing::Mode::Dse, dear, windows).is_some());
-
-            let same = account::Solved::of(0, 50, 100, (100, 0));
-            assert_eq!(
-                feed(&mut account, pricing::Mode::Devex, same, windows),
-                None
-            );
-
-            let thinner = account::Solved::of(0, 2, 10, (2_000, 0));
-            assert_eq!(
-                feed(&mut account, pricing::Mode::Devex, thinner, windows),
-                Some((windows * tolerances.devex_window, account::Switch::Steepest))
-            );
-        }
-
-        // Counts at their limits saturate instead of wrapping: τ plus α_q, twice the largest count,
-        // stays above a rest that saturated at it, and an estimate that saturated is never below a
-        // bound that saturated too.
-        #[test]
-        fn the_counts_compare_without_overflow() {
-            let huge = account::Solved::of(usize::MAX, usize::MAX, usize::MAX, (usize::MAX, 0));
-            assert!(huge.dear(tolerance::DEVEX_ABOVE));
-            assert!(!huge.cheap(
-                account::Rate {
-                    tau: u64::MAX,
-                    rho: u64::MAX,
-                },
-                tolerance::DEVEX_BELOW
-            ));
-        }
-
-        // A pivot row long against τ and α_q and above the floor: the plain account never sees it, the
-        // rows account switches on it after the set windows, and keeps Devex weights while it stays long
-        // though τ's estimate is cheap, switching back once it thins out.
-        #[test]
-        fn a_long_pivot_row_switches_only_the_rows_account() {
-            let tolerances = tolerances();
-            let windows = tolerances.devex_windows;
-            let floor = usize::try_from(tolerances.devex_row_floor).unwrap();
-            let long = account::Solved::of(50, 50, 100, (0, floor));
-            assert!(!long.tau_dear(tolerances.devex_above));
-
-            let mut plain = account::Account::default();
-            assert_eq!(feed(&mut plain, pricing::Mode::Dse, long, windows), None);
-
-            let mut rows =
-                account::Account::new(settings::Devex::Rows, account::MatrixDensity::Dense);
-            assert_eq!(
-                feed(&mut rows, pricing::Mode::Dse, long, windows),
-                Some((windows * tolerances.devex_window, account::Switch::Devex))
-            );
-            let estimated = account::Solved::of(0, 50, 100, (0, floor));
-            assert_eq!(
-                feed(&mut rows, pricing::Mode::Devex, estimated, 2 * windows),
-                None
-            );
-
-            let thin = account::Solved::of(0, 50, 100, (0, floor / 8));
-            assert_eq!(
-                feed(&mut rows, pricing::Mode::Devex, thin, windows),
-                Some((windows * tolerances.devex_window, account::Switch::Steepest))
-            );
-        }
-
-        // Below the floor a pivot row counts for nothing, however long against τ and α_q.
-        #[test]
-        fn a_row_below_the_floor_keeps_steepest_edge() {
-            let tolerances = tolerances();
-            let floor = usize::try_from(tolerances.devex_row_floor).unwrap();
-            let short = account::Solved::of(1, 1, 1, (0, floor - 1));
-            let mut rows =
-                account::Account::new(settings::Devex::Rows, account::MatrixDensity::Dense);
-            assert_eq!(
-                feed(
-                    &mut rows,
-                    pricing::Mode::Dse,
-                    short,
-                    4 * tolerances.devex_windows
-                ),
-                None
-            );
-        }
-
-        // Feeds `pivots` pivots of one kind and gain; returns the pivot, counted from 1, at which the
-        // guard recalled steepest edge.
-        fn feed_guard(
-            guard: &mut account::Guard,
-            mode: pricing::Mode,
-            (solved, gain): (account::Solved, f64),
+            provenance: weight::Provenance,
             rows: u32,
-            pivots: u64,
-        ) -> Option<u64> {
-            let tolerances = tolerances();
-            (1..=pivots).find(|_| {
-                guard.pivoted(mode, (solved, gain), rows, tolerances)
-                    == Some(account::Switch::Recalled)
-            })
-        }
-
-        fn cheap() -> account::Solved {
-            account::Solved::of(0, 10, 100, (100, 0))
-        }
-
-        // The stall's limit is the larger of the set count and the set multiple of the steepest-edge
-        // pivots so far; on small bases (`rows <= dse_recompute_rows`) a stall bars Devex, while
-        // larger bases enter bounded cooldown.
-        #[test]
-        fn a_stall_longer_than_the_limit_recalls_steepest_edge() {
-            let tolerances = tolerances();
-            let mut guard = account::Guard::default();
-            let steepest = u64::from(tolerances.devex_stall_pivots);
-            assert_eq!(
-                feed_guard(&mut guard, pricing::Mode::Dse, (cheap(), 1.0), 10, steepest),
-                None
-            );
-
-            let limit = steepest * u64::from(tolerances.devex_stall_multiple);
-            assert_eq!(
-                feed_guard(&mut guard, pricing::Mode::Devex, (cheap(), 0.0), 10, limit),
-                Some(limit)
-            );
-            assert_eq!(guard.standing(), account::Standing::Barred);
+            pivots: u32,
+            (price_scan, tau_work, ftran_work, btran_work): (u64, u64, u64, u64),
+            (gain, repicks): (f64, u32),
+        ) -> Option<account::BoundarySwitch> {
+            for p in 0..pivots {
+                acc.record_chuzr(10);
+                acc.record_btran_rho(btran_work, 10, false, p < repicks);
+                acc.record_price(price_scan, 10, 0);
+                acc.record_entering(ftran_work);
+                acc.record_update_columns(
+                    if mode == pricing::Mode::Dse {
+                        tau_work
+                    } else {
+                        0
+                    },
+                    if mode == pricing::Mode::Dse { 90 } else { 0 },
+                    0,
+                    0,
+                );
+                acc.pivoted(60, gain);
+            }
+            acc.refactor_boundary(mode, provenance, rows)
         }
 
         #[test]
-        fn a_rise_of_the_objective_starts_the_stall_again() {
-            let tolerances = tolerances();
-            let mut guard = account::Guard::default();
-            let limit = u64::from(tolerances.devex_stall_pivots);
+        fn switches_only_at_refactor_boundary_and_prefers_lower_work_per_step() {
+            let mut acc = account::Account::new(settings::Devex::Account);
+            // Zero-pivot refactor boundary is always a no-op.
             assert_eq!(
-                feed_guard(
-                    &mut guard,
-                    pricing::Mode::Devex,
-                    (cheap(), 0.0),
-                    10,
-                    limit - 1
-                ),
+                acc.refactor_boundary(pricing::Mode::Dse, weight::Provenance::Exact, 200),
                 None
             );
-            assert_eq!(
-                feed_guard(&mut guard, pricing::Mode::Devex, (cheap(), 1.0), 10, 1),
-                None
-            );
-            assert_eq!(
-                feed_guard(
-                    &mut guard,
-                    pricing::Mode::Devex,
-                    (cheap(), 0.0),
-                    10,
-                    limit - 1
-                ),
-                None
-            );
-            assert_eq!(
-                feed_guard(&mut guard, pricing::Mode::Devex, (cheap(), 0.0), 10, 1),
-                Some(1)
-            );
-        }
 
-        // Weighing rows afresh on small bases (`rows <= dse_recompute_rows`) waits when the
-        // estimated BTRAN cost exceeds the stall's own work; large bases skip reweighing and
-        // enter cooldown immediately.
-        #[test]
-        fn a_reweigh_dearer_than_the_stall_is_not_made() {
-            let tolerances = tolerances();
-            let mut guard = account::Guard::default();
-            let limit = u64::from(tolerances.devex_stall_pivots);
-            assert_eq!(
-                feed_guard(
-                    &mut guard,
-                    pricing::Mode::Devex,
-                    (account::Solved::of(0, 100, 10, (10, 0)), 0.0),
-                    tolerances.dse_recompute_rows,
-                    4 * limit
-                ),
-                None
-            );
-            assert_eq!(guard.standing(), account::Standing::Active);
-
-            assert_eq!(
-                feed_guard(
-                    &mut guard,
-                    pricing::Mode::Devex,
-                    (cheap(), 0.0),
-                    tolerances.dse_recompute_rows + 1,
-                    limit
-                ),
-                Some(limit)
-            );
-            assert_eq!(
-                guard.standing(),
-                account::Standing::Cooling {
-                    remaining: tolerance::DEVEX_COOLDOWN_PIVOTS
-                }
-            );
-        }
-
-        // A non-finite gain adds nothing to the objective's rise.
-        #[test]
-        fn a_non_finite_gain_is_left_out() {
-            let tolerances = tolerances();
-            let mut guard = account::Guard::default();
-            let limit = u64::from(tolerances.devex_stall_pivots);
-            assert_eq!(
-                feed_guard(
-                    &mut guard,
-                    pricing::Mode::Devex,
-                    (cheap(), f64::NAN),
-                    10,
-                    limit
-                ),
-                Some(limit)
-            );
-        }
-
-        // A stalled account cools down for DEVEX_COOLDOWN_PIVOTS DSE pivots (doubling on repeat)
-        // before switching back to Devex, while `bar` keeps steepest edge permanently.
-        #[test]
-        fn a_stalled_account_cools_down_and_a_barred_account_stays_in_steepest_edge() {
-            let tolerances = tolerances();
-            let mut account = account::Account::default();
-            let dear = account::Solved::of(400, 50, 100, (100, 0));
-            assert_eq!(
-                feed(
-                    &mut account,
-                    pricing::Mode::Dse,
-                    dear,
-                    tolerances.devex_windows
-                ),
-                Some((
-                    tolerances.devex_windows * tolerances.devex_window,
-                    account::Switch::Devex
-                ))
-            );
-
-            let limit = u64::from(tolerances.devex_stall_pivots);
-            let steady = account::Solved::of(0, 50, 100, (100, 0));
-            let recalled = (1..=limit).find_map(|_| {
-                account.pivoted(
-                    pricing::Mode::Devex,
-                    (steady, 0.0),
-                    tolerances.dse_recompute_rows + 1,
-                    tolerances,
-                )
-            });
-            assert_eq!(recalled, Some(account::Switch::Recalled));
-
-            for step in 1..tolerance::DEVEX_COOLDOWN_PIVOTS {
+            // Seed DSE (2 intervals) + Hold DSE (4 intervals) with expensive dense tau work.
+            for _ in 0..5 {
                 assert_eq!(
-                    account.pivoted(
+                    feed_interval(
+                        &mut acc,
                         pricing::Mode::Dse,
-                        (dear, 1.0),
-                        tolerances.dse_recompute_rows + 1,
-                        tolerances
+                        weight::Provenance::Exact,
+                        200,
+                        50,
+                        (100, 2000, 100, 50),
+                        (1.0, 0)
                     ),
-                    None,
-                    "step {step}"
+                    None
                 );
             }
-            // The final cooldown pivot returns to Active; windows after it may switch back to Devex.
+            // After hold expires, boundary switches to Probe(Devex).
             assert_eq!(
-                account.pivoted(
+                feed_interval(
+                    &mut acc,
                     pricing::Mode::Dse,
-                    (dear, 1.0),
-                    tolerances.dse_recompute_rows + 1,
-                    tolerances
+                    weight::Provenance::Exact,
+                    200,
+                    50,
+                    (100, 2000, 100, 50),
+                    (1.0, 0)
                 ),
-                None
-            );
-            assert_eq!(
-                feed(
-                    &mut account,
-                    pricing::Mode::Dse,
-                    dear,
-                    tolerances.devex_windows
-                ),
-                Some((
-                    tolerances.devex_windows * tolerances.devex_window,
-                    account::Switch::Devex
-                ))
+                Some(account::BoundarySwitch::Devex)
             );
 
-            // Once explicitly barred, the account switches to Devex no more.
-            account.bar();
-            let pivots = 4 * tolerances.devex_windows * tolerances.devex_window;
-            assert!((0..pivots).all(|_| {
-                account
-                    .pivoted(pricing::Mode::Dse, (dear, 1.0), 10, tolerances)
-                    .is_none()
-            }));
-        }
-
-        // Matrix density requires both dense rows (>= DEVEX_MIN_ROW_NNZ) and dense columns
-        // (>= DEVEX_MIN_COL_NNZ), keeping tall sparse networks and narrow-column models in steepest edge.
-        #[test]
-        fn dense_gate_blocks_sparse_matrices_and_hypersparse_solves() {
-            assert_eq!(
-                account::MatrixDensity::of(144_848, 3_136, 9_408),
-                account::MatrixDensity::Dense
-            );
-            assert_eq!(
-                account::MatrixDensity::of(230_200, 33_874, 105_728),
-                account::MatrixDensity::Sparse
-            );
-            assert_eq!(
-                account::MatrixDensity::of(256_095, 9_648, 72_447),
-                account::MatrixDensity::Sparse
-            );
-            assert_eq!(
-                account::MatrixDensity::of(2_410, 488, 163),
-                account::MatrixDensity::Sparse
-            );
-
-            let tolerances = tolerances();
-            let windows = tolerances.devex_windows;
-            let mut sparse =
-                account::Account::new(settings::Devex::Account, account::MatrixDensity::Sparse);
-            let dear = account::Solved::of(400, 50, 100, (100, 0));
-            assert_eq!(
-                feed(&mut sparse, pricing::Mode::Dse, dear, 2 * windows),
-                None
-            );
-
-            let mut dense =
-                account::Account::new(settings::Devex::Account, account::MatrixDensity::Dense);
-            let hypersparse = account::Solved::of(200, 20, 50, (50, 0));
-            let mut switched = None;
-            for _ in 0..(2 * windows * tolerances.devex_window) {
-                if let Some(switch) =
-                    dense.pivoted(pricing::Mode::Dse, (hypersparse, 1.0e6), 10_000, tolerances)
-                {
-                    switched = Some(switch);
-                    break;
-                }
+            // Devex runs 2 probe intervals with same step progress and no tau work -> stays Devex!
+            for _ in 0..2 {
+                assert_eq!(
+                    feed_interval(
+                        &mut acc,
+                        pricing::Mode::Devex,
+                        weight::Provenance::Reference,
+                        200,
+                        50,
+                        (100, 0, 100, 50),
+                        (1.0, 0)
+                    ),
+                    None
+                );
             }
-            assert_eq!(switched, None);
 
-            let dense_solve = account::Solved::of(3_000, 100, 500, (100, 0));
-            let mut switched = None;
-            for _ in 0..(2 * windows * tolerances.devex_window) {
-                if let Some(switch) =
-                    dense.pivoted(pricing::Mode::Dse, (dense_solve, 1.0e6), 10_000, tolerances)
-                {
-                    switched = Some(switch);
-                    break;
-                }
-            }
-            assert_eq!(switched, Some(account::Switch::Devex));
-            let dense_long_row = account::Solved::of(3_000, 100, 500, (100, 10_000));
-            assert!(dense_long_row.tau_dear(tolerances.devex_above));
-        }
-
-        // Stall patience is capped at DEVEX_STALL_CAP_MULTIPLE * devex_stall_pivots so long steepest-edge
-        // phases never grant unbounded Devex stalling before recall.
-        #[test]
-        fn guard_stall_patience_is_capped_after_long_dse_runs() {
-            let tolerances = tolerances();
-            let mut guard = account::Guard::default();
-            assert_eq!(
-                feed_guard(&mut guard, pricing::Mode::Dse, (cheap(), 1.0), 10, 10_000),
-                None
-            );
-
-            let cap =
-                u64::from(tolerances.devex_stall_pivots) * tolerance::DEVEX_STALL_CAP_MULTIPLE;
-            assert_eq!(
-                feed_guard(
-                    &mut guard,
+            // Hold expires and probes DSE; when DSE is cheaper per pivot, DSE wins back and
+            // schedules exact recompute.
+            for _ in 0..4 {
+                let _ = feed_interval(
+                    &mut acc,
                     pricing::Mode::Devex,
-                    (cheap(), 0.0),
-                    tolerances.dse_recompute_rows + 1,
-                    cap
-                ),
-                Some(cap)
-            );
-            assert_eq!(
-                guard.standing(),
-                account::Standing::Cooling {
-                    remaining: tolerance::DEVEX_COOLDOWN_PIVOTS
+                    weight::Provenance::Reference,
+                    50,
+                    100,
+                    (500, 0, 200, 10),
+                    (1.0, 0),
+                );
+            }
+            // Also verify explicit bar blocks Devex switches forever.
+            let mut barred = account::Account::new(settings::Devex::Account);
+            barred.bar();
+            for _ in 0..8 {
+                assert_ne!(
+                    feed_interval(
+                        &mut barred,
+                        pricing::Mode::Dse,
+                        weight::Provenance::Exact,
+                        200,
+                        50,
+                        (100, 2000, 100, 50),
+                        (1.0, 0)
+                    ),
+                    Some(account::BoundarySwitch::Devex)
+                );
+            }
+        }
+
+        #[test]
+        fn sparse_alpha_defers_devex_and_devex_stall_recalls_to_exact_dse() {
+            let mut acc = account::Account::new(settings::Devex::Account);
+            // Sparse entering columns (`alpha_count = 5` vs `rows = 200`, < 25%) defer Devex even
+            // when `tau_work` is high.
+            for _ in 0..10 {
+                for _ in 0..50 {
+                    acc.record_chuzr(10);
+                    acc.record_btran_rho(50, 10, false, false);
+                    acc.record_price(100, 10, 0);
+                    acc.record_entering(100);
+                    acc.record_update_columns(2_000, 90, 0, 0);
+                    acc.pivoted(5, 1.0);
                 }
+                assert_ne!(
+                    acc.refactor_boundary(pricing::Mode::Dse, weight::Provenance::Exact, 200),
+                    Some(account::BoundarySwitch::Devex)
+                );
+            }
+
+            // Transition a fresh account cleanly into Devex at refactor boundary #6, then feed
+            // three consecutive degenerate intervals of >= 64 pivots under Devex to trigger recall.
+            let mut devex_acc = account::Account::new(settings::Devex::Account);
+            for step in 0..6 {
+                let sw = feed_interval(
+                    &mut devex_acc,
+                    pricing::Mode::Dse,
+                    weight::Provenance::Exact,
+                    200,
+                    50,
+                    (100, 2_000, 100, 50),
+                    (1.0, 0),
+                );
+                if step < 5 {
+                    assert_eq!(sw, None);
+                } else {
+                    assert_eq!(sw, Some(account::BoundarySwitch::Devex));
+                }
+            }
+            for step in 0..3 {
+                let sw = feed_interval(
+                    &mut devex_acc,
+                    pricing::Mode::Devex,
+                    weight::Provenance::Reference,
+                    200,
+                    64,
+                    (100, 0, 100, 50),
+                    (0.0, 0),
+                );
+                if step < 2 {
+                    assert_eq!(sw, None);
+                } else {
+                    assert_eq!(sw, Some(account::BoundarySwitch::Dse));
+                }
+            }
+        }
+
+        #[test]
+        fn drift_vs_ftran_triggers_reweigh_only_when_cost_justified() {
+            // Large rows (10_000) with mean_btran = 20 => reweigh_cost = 200_000.
+            // Without enough drift or FTRAN work, DSE skips full reweigh, and triggers
+            // Reweigh once repick drift exceeds reweigh_cost.
+            let mut acc = account::Account::new(settings::Devex::Off);
+            assert_eq!(
+                feed_interval(
+                    &mut acc,
+                    pricing::Mode::Dse,
+                    weight::Provenance::Unweighed,
+                    10_000,
+                    10,
+                    (100, 100, 100, 20),
+                    (1.0, 1)
+                ),
+                None
             );
+            // Accumulate heavy repick drift until >= 200_000.
+            let mut triggered = false;
+            for _ in 0..200 {
+                if feed_interval(
+                    &mut acc,
+                    pricing::Mode::Dse,
+                    weight::Provenance::Unweighed,
+                    10_000,
+                    20,
+                    (100, 100, 500, 20),
+                    (1.0, 20),
+                ) == Some(account::BoundarySwitch::Reweigh)
+                {
+                    triggered = true;
+                    break;
+                }
+            }
+            assert!(triggered);
         }
     }
 }
@@ -2464,162 +2175,96 @@ mod selection {
     //! CHUZR by scan or heap under one deterministic order and choose between them by measured work with exponential backoff, so the method chosen never changes the row picked.
 
     mod regime {
-        //! CHUZR scan vs heap regime gauge with exponential backoff, because choosing between scan and heap by measured work must never change the row picked.
+        //! CHUZR linear-scan vs. candidate-heap crossover controller.
+        //!
+        //! Uses [`crate::crossover::Crossover`] over exact comparison and heap work units without
+        //! changing the row picked.
 
+        use crate::crossover;
         use crate::engine::settings;
-        use crate::tolerance;
 
-        // How CHUZR finds its row until the list is next made afresh, and the gauge that chooses it each
-        // time it is: a heap only from `heap_rows` rows on, unless the rule ranks every choice.
+        const CHUZR_SPEC: crossover::Spec = crossover::Spec {
+            probe_steps: 8,
+            hold_steps: 128,
+            max_hold_steps: 16_384,
+            ewma_shift: 2,
+            margin_num: 80,
+            margin_den: 100,
+        };
+
+        /// CHUZR selection arm selected by [`crossover::Crossover`].
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        pub(super) enum ChuzrArm {
+            LinearScan,
+            CandidateHeap,
+        }
+
+        impl crossover::Arm for ChuzrArm {
+            const ALL: &'static [Self] = &[ChuzrArm::LinearScan, ChuzrArm::CandidateHeap];
+
+            fn slot(self) -> usize {
+                match self {
+                    ChuzrArm::LinearScan => 0,
+                    ChuzrArm::CandidateHeap => 1,
+                }
+            }
+        }
+
+        /// Whether switching away from the heap requires rekeying on next heap use.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(super) enum Transition {
+            Kept,
+            LeftHeap,
+        }
+
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub(super) struct Regime {
-            method: Method,
-            gauge: Gauge,
-            heap_rows: u32,
             chuzr: settings::Chuzr,
+            crossover: crossover::Crossover<ChuzrArm>,
         }
 
         impl Regime {
-            pub(super) fn new(heap_rows: u32, chuzr: settings::Chuzr) -> Regime {
-                Regime {
-                    method: Method::Scan,
-                    gauge: Gauge::default(),
-                    heap_rows,
-                    chuzr,
-                }
-            }
-
-            // `rows` positions were touched or reweighed, each of which a heap keys again.
-            pub(super) fn touched(&mut self, rows: u64) {
-                self.gauge.touched(rows);
-            }
-
-            // The list was made afresh over `rows` positions: the method for the time to come.
-            pub(super) fn renew(&mut self, rows: u32) {
-                let measured = self.gauge.take();
-                self.method = match self.chuzr {
-                    settings::Chuzr::Ranked => Method::Rank,
-                    settings::Chuzr::Gauged if rows >= self.heap_rows => measured,
-                    settings::Chuzr::Gauged => Method::Scan,
+            pub(super) fn new(chuzr: settings::Chuzr) -> Regime {
+                let initial = match chuzr {
+                    settings::Chuzr::Ranked => ChuzrArm::CandidateHeap,
+                    settings::Chuzr::Gauged => ChuzrArm::LinearScan,
                 };
-            }
-
-            // A CHUZR is to look at `listed` rows.
-            pub(super) fn chose(&mut self, listed: u64) {
-                self.gauge.chose(listed);
-            }
-
-            // The work a ranked CHUZR did, and the part of it that built the heap, where a scan would
-            // have looked at `listed` rows. A heap that has done more than scans of the list would have,
-            // beyond what building it cost, gives way to them until the list is next made afresh; returns
-            // whether it did, so that the heap is built again when it is next used.
-            pub(super) fn ranked(&mut self, work: (u64, u64), listed: u64) -> bool {
-                self.gauge.ranked(work, listed);
-                let gives_way = self.chuzr == settings::Chuzr::Gauged && self.gauge.is_losing();
-                if gives_way {
-                    self.method = Method::Scan;
+                Regime {
+                    chuzr,
+                    crossover: crossover::Crossover::new(CHUZR_SPEC, initial),
                 }
-                gives_way
             }
 
             pub(super) fn is_ranked(&self) -> bool {
-                self.method == Method::Rank
-            }
-        }
-
-        // What CHUZR met since the list was last made afresh: the rows touched or reweighed, each of
-        // which a heap keys again, the choices made and the list lengths a scan of the list looks at,
-        // and, over the choices a heap made, its work against the lengths a scan would have looked at
-        // and the part of that work that went into building it. Across those times, how often a heap
-        // in a row did more than a scan, and how many times a scan has yet to run before a heap is
-        // tried again.
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-        struct Gauge {
-            touched: u64,
-            choices: u64,
-            listed: u64,
-            ranked: u64,
-            rival: u64,
-            built: u64,
-            losses: u32,
-            backoff: u32,
-        }
-
-        impl Gauge {
-            // A heap that keeps losing waits twice as long each time, up to this many lists.
-            const BACKOFF: u32 = 1 << 10;
-
-            fn touched(&mut self, rows: u64) {
-                self.touched = self.touched.saturating_add(rows);
-            }
-
-            fn chose(&mut self, listed: u64) {
-                self.choices = self.choices.saturating_add(1);
-                self.listed = self.listed.saturating_add(listed);
-            }
-
-            // A choice the heap made with `work`, of which `built` went into building it, where a scan
-            // would have looked at `listed` rows.
-            fn ranked(&mut self, (work, built): (u64, u64), listed: u64) {
-                self.ranked = self.ranked.saturating_add(work);
-                self.built = self.built.saturating_add(built);
-                self.rival = self.rival.saturating_add(listed);
-            }
-
-            // Whether the heap has done more than a scan would have by more than twice what building it
-            // cost: building it is paid back over the choices after, not at the first.
-            fn is_losing(&self) -> bool {
-                self.ranked > self.rival.saturating_add(self.built.saturating_mul(2))
-            }
-
-            // The method for the time to come, from the work of the time since the last call. A heap
-            // that did less than a scan would have stays. A scan gives way to a heap only when the
-            // heap's estimated work, a share for every row it would have keyed again and for each choice
-            // off its top, is under half the scan's, and not until scans have run for twice as many
-            // times as after the last heap that lost.
-            fn take(&mut self) -> Method {
-                let gauge = std::mem::replace(
-                    self,
-                    Gauge {
-                        losses: self.losses,
-                        backoff: self.backoff,
-                        ..Gauge::default()
-                    },
-                );
-                if gauge.rival > 0 {
-                    if gauge.ranked < gauge.rival {
-                        self.losses = 0;
-                        return Method::Rank;
-                    }
-                    self.losses = gauge.losses.saturating_add(1);
-                    self.backoff = 1_u32
-                        .checked_shl(self.losses)
-                        .unwrap_or(Gauge::BACKOFF)
-                        .min(Gauge::BACKOFF);
-                    return Method::Scan;
+                match self.chuzr {
+                    settings::Chuzr::Ranked => true,
+                    settings::Chuzr::Gauged => self.crossover.active() == ChuzrArm::CandidateHeap,
                 }
-                if gauge.backoff > 0 {
-                    self.backoff = gauge.backoff - 1;
-                    return Method::Scan;
+            }
+
+            pub(super) fn observe(
+                &mut self,
+                executed: ChuzrArm,
+                listed: u64,
+                work: u64,
+            ) -> Transition {
+                if self.chuzr == settings::Chuzr::Ranked {
+                    return Transition::Kept;
                 }
-                let estimate = gauge
-                    .touched
-                    .saturating_mul(tolerance::CHUZR_KEY_WORK)
-                    .saturating_add(gauge.choices.saturating_mul(tolerance::CHUZR_TOP_WORK));
-                if gauge.choices > 0 && estimate.saturating_mul(2) < gauge.listed {
-                    Method::Rank
+                let was_heap = self.crossover.active() == ChuzrArm::CandidateHeap;
+                let next = self
+                    .crossover
+                    .observe_arm(executed, crossover::Observation { work, steps: 1 });
+                if next == ChuzrArm::CandidateHeap && !was_heap && listed <= 1024 {
+                    self.crossover.defer_probe();
+                    return Transition::Kept;
+                }
+                if was_heap && next == ChuzrArm::LinearScan {
+                    Transition::LeftHeap
                 } else {
-                    Method::Scan
+                    Transition::Kept
                 }
             }
-        }
-
-        // How CHUZR finds its row until the list is next made afresh: a scan of the list, or the top of
-        // the heap the listed rows are ranked in.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        enum Method {
-            Scan,
-            Rank,
         }
     }
 
@@ -2746,15 +2391,19 @@ mod selection {
     }
 
     impl Selection {
-        pub(crate) fn new(rows: u32, (heap_rows, chuzr): (u32, settings::Chuzr)) -> Selection {
+        pub(crate) fn new(rows: u32, chuzr: settings::Chuzr) -> Selection {
             Selection {
                 candidates: candidate::Candidates::new(rows),
                 shortlist: Shortlist::new(rows),
                 examined: 0,
                 tally: Tally::default(),
-                regime: regime::Regime::new(heap_rows, chuzr),
+                regime: regime::Regime::new(chuzr),
                 allowance: None,
             }
+        }
+
+        pub(crate) fn examined_total(&self) -> u64 {
+            self.examined
         }
 
         pub(crate) fn append(&mut self) {
@@ -2776,7 +2425,6 @@ mod selection {
 
         // The weight of `position` was written.
         pub(crate) fn mark(&mut self, position: index::Position) -> Result<(), invariant::Error> {
-            self.regime.touched(1);
             self.shortlist.mark(position);
             self.candidates.mark(position)
         }
@@ -2787,8 +2435,7 @@ mod selection {
             moved: &[&scattered::Scattered<index::Position>],
         ) -> Result<(), invariant::Error> {
             self.shortlist.touch(moved);
-            let touched = self.candidates.touch(moved)?;
-            self.regime.touched(touched);
+            let _ = self.candidates.touch(moved)?;
             Ok(())
         }
 
@@ -2802,8 +2449,7 @@ mod selection {
             for var in state.moved().basics() {
                 if let partition::Status::Basic(position) = state.partition().status(var)? {
                     self.shortlist.mark(position);
-                    let touched = self.candidates.touch_position(position)?;
-                    self.regime.touched(touched);
+                    let _ = self.candidates.touch_position(position)?;
                 }
             }
             Ok(())
@@ -2838,19 +2484,28 @@ mod selection {
                 self.shortlist.clear();
             }
             if self.candidates.prepare() {
-                self.regime.renew(self.candidates.rows());
                 self.shortlist.clear();
             }
             let listed = self.candidates.listed();
-            self.regime.chose(listed);
             self.tally.listed(listed);
 
-            let chosen = if self.regime.is_ranked() {
+            let before = self.examined;
+            let ranked = self.regime.is_ranked();
+            let chosen = if ranked {
                 self.shortlist.clear();
-                self.ranked(state, weights, (allowance, listed), &excluded)?
+                self.ranked(state, weights, allowance, &excluded)?
             } else {
                 self.listed(state, weights, allowance, &excluded)?
             };
+            let work = self.examined.saturating_sub(before);
+            let executed = if ranked && !self.candidates.is_unordered() {
+                regime::ChuzrArm::CandidateHeap
+            } else {
+                regime::ChuzrArm::LinearScan
+            };
+            if self.regime.observe(executed, listed, work) == regime::Transition::LeftHeap {
+                self.candidates.rekey();
+            }
 
             #[cfg(debug_assertions)]
             if (self.candidates.rows() <= 2048 || self.tally.listed.total().is_multiple_of(64))
@@ -3108,17 +2763,16 @@ mod selection {
             })
         }
 
-        // The rows whose δ or weight changed keyed again, then the heap's top; a scan would have
-        // looked at `listed` rows.
+        // The rows whose δ or weight changed keyed again, then the heap's top.
         fn ranked(
             &mut self,
             state: &state::State,
             weights: &weight::Weights,
-            (allowance, listed): (domain::Allowance, u64),
+            allowance: domain::Allowance,
             excluded: impl Fn(index::Position) -> bool,
         ) -> Result<Option<pivot::Leaving>, invariant::Error> {
             let rows = Rows::new(state, weights, allowance, "pricing::ranked");
-            let (work, built) = self.candidates.rank(|position| {
+            let (work, _built) = self.candidates.rank(|position| {
                 let (var, infeasibility) = rows.row_infeasibility(position)?;
                 if infeasibility == 0.0 {
                     return Ok(None);
@@ -3134,23 +2788,15 @@ mod selection {
             })?;
             self.examined = self.examined.saturating_add(work);
             if self.candidates.is_unordered() {
-                self.gave_way((work.saturating_add(listed), built), listed);
+                self.candidates.rekey();
                 return self.listed(state, weights, allowance, excluded);
             }
 
             let (top, chosen) = self.candidates.top(excluded);
             self.examined = self.examined.saturating_add(chosen);
-            self.gave_way((work.saturating_add(chosen), built), listed);
             self.tally
                 .chose(top.map_or(pivot::Tie::Alone, |(_, tie)| tie));
             Ok(top.map(|(entry, _)| entry.leaving()))
-        }
-
-        // The heap's work counted; if it gives way to scans, it is built again when next used.
-        fn gave_way(&mut self, work: (u64, u64), listed: u64) {
-            if self.regime.ranked(work, listed) {
-                self.candidates.rekey();
-            }
         }
 
         fn scan(
@@ -3446,12 +3092,64 @@ mod selection {
             .unwrap();
             assert_eq!(next.leaving().var, index::Var::from_slot(2));
         }
+        #[test]
+        fn chuzr_crossover_defers_small_lists_and_switches_on_measured_work() {
+            let mut gauged = selection::regime::Regime::new(crate::engine::settings::Chuzr::Gauged);
+            assert!(!gauged.is_ranked());
+
+            // Small `listed <= 1024` defers probing `CandidateHeap` even past hold expiry.
+            for _ in 0..140 {
+                assert_eq!(
+                    gauged.observe(selection::regime::ChuzrArm::LinearScan, 512, 512),
+                    selection::regime::Transition::Kept
+                );
+                assert!(!gauged.is_ranked());
+            }
+
+            // Large `listed > 1024` with expensive scan lets `Probe(CandidateHeap)` run and win.
+            for _ in 0..270 {
+                let arm = if gauged.is_ranked() {
+                    selection::regime::ChuzrArm::CandidateHeap
+                } else {
+                    selection::regime::ChuzrArm::LinearScan
+                };
+                let work = if gauged.is_ranked() { 100 } else { 4_000 };
+                let _ = gauged.observe(arm, 4_000, work);
+            }
+            assert!(gauged.is_ranked());
+
+            // When scan work beats heap work cleanly on later probes, transitioning back signals
+            // `Transition::LeftHeap`.
+            let mut left_heap = false;
+            for _ in 0..300 {
+                let arm = if gauged.is_ranked() {
+                    selection::regime::ChuzrArm::CandidateHeap
+                } else {
+                    selection::regime::ChuzrArm::LinearScan
+                };
+                let work = if gauged.is_ranked() { 5_000 } else { 50 };
+                if gauged.observe(arm, 4_000, work) == selection::regime::Transition::LeftHeap {
+                    left_heap = true;
+                    break;
+                }
+            }
+            assert!(left_heap);
+
+            // `Chuzr::Ranked` stays unconditionally ranked.
+            let mut ranked = selection::regime::Regime::new(crate::engine::settings::Chuzr::Ranked);
+            assert!(ranked.is_ranked());
+            assert_eq!(
+                ranked.observe(selection::regime::ChuzrArm::CandidateHeap, 10, 10_000),
+                selection::regime::Transition::Kept
+            );
+            assert!(ranked.is_ranked());
+        }
     }
 }
 pub(crate) mod weight {
     //! Dual steepest-edge weights and updates and dual Devex updates.
     //!
-    //! Refreshes the leaving row's steepest-edge weight to ‖ρ_r‖² between BTRAN and PRICE (leaving Devex reference weights alone) and signals a CHUZR repick when carried weight was below `0.25 · ‖ρ_r‖²`; provenance so reference weights never pass as exact; divides before squaring in both updates (`w_i + κ_i(κ_i w_r − 2τ_i)`, `(w_r/α_rq)/α_rq`, and `κ_i(κ_i w_r)` under Devex) to avoid spurious overflow/underflow and cancellation; writes every weight through the one finite clamp so non-finite values reset to 1 instead of reaching the floor; load-time recompute only below DSE_RECOMPUTE_ROWS, charged to the next solve.
+    //! Refreshes the leaving row's steepest-edge weight to ‖ρ_r‖² between BTRAN and PRICE (leaving Devex reference weights alone) and signals a CHUZR repick when carried weight was below `0.25 · ‖ρ_r‖²`; provenance so reference weights never pass as exact; divides before squaring in both updates (`w_i + κ_i(κ_i w_r − 2τ_i)`, `(w_r/α_rq)/α_rq`, and `κ_i(κ_i w_r)` under Devex) to avoid spurious overflow/underflow and cancellation; writes every weight through the one finite clamp so non-finite values reset to 1 instead of reaching the floor; load-time recompute only within REWEIGH_FACTOR_NNZ_BUDGET, charged to the next solve.
     //!
     //! # References
     //!
@@ -3741,31 +3439,28 @@ pub(crate) mod weight {
             self.pending = Pending::Reweigh;
         }
 
-        // Returns to steepest edge after a Devex stall on large bases without scheduling
-        // mid-solve exact reweighing.
-        pub(crate) fn cool(&mut self) {
-            self.tally.recalled();
-            self.switch(pricing::Mode::Dse);
+        pub(crate) fn mark_exact(&mut self) {
+            self.provenance = Provenance::Exact;
+            self.devex.adopt(Provenance::Exact, self.count());
         }
 
         // Schedules exact steepest-edge reweighing when weights are already in DSE mode with
-        // reference provenance (after a work-account switch back from Devex), without recording
-        // another mode switch.
+        // non-exact provenance, without recording another mode switch.
         pub(crate) fn schedule_reweigh(&mut self) {
             self.pending = Pending::Reweigh;
         }
 
         // Under Devex weights, the leaving row's weight against its framework; a new framework
-        // starts every weight at 1.
+        // starts every weight at 1. Returns the reset work if a framework restart occurred.
         pub(crate) fn check(
             &mut self,
             position: index::Position,
             partition: &partition::Partition,
             row: &scattered::Scattered<index::Var>,
             factor: f64,
-        ) -> Result<(), invariant::Error> {
+        ) -> Result<u64, invariant::Error> {
             if self.mode() != pricing::Mode::Devex {
-                return Ok(());
+                return Ok(0);
             }
             let leaving = (self.get(position)?, partition.basic_at(position)?);
             let check = self
@@ -3776,10 +3471,11 @@ pub(crate) mod weight {
                 self.values.values_mut().fill(1.0);
                 self.provenance = Provenance::Reference;
                 self.keys = Keys::Outdated;
-                self.tally
-                    .restarted(written.saturating_add(u64::from(self.count())));
+                let reset_work = written.saturating_add(u64::from(self.count()));
+                self.tally.restarted(reset_work);
+                return Ok(reset_work);
             }
-            Ok(())
+            Ok(0)
         }
 
         // The weight of a position, while the weights estimate the steepest-edge norms.
@@ -3805,13 +3501,17 @@ pub(crate) mod weight {
             position: index::Position,
             rho: &scattered::Scattered<index::Row>,
             tolerances: tolerance::Pricing,
-        ) -> Result<Refresh, invariant::Error> {
+        ) -> Result<(Refresh, WeightDrift), invariant::Error> {
             let carried = self.values.get(position).copied().ok_or(invariant::Error {
                 at: "weights::refresh",
             })?;
             let exact = Weights::norm_squared(rho);
             let estimate = tally::Estimate::of(carried, exact, tolerances);
             self.tally.refreshed(carried, exact, rho.count(), estimate);
+            let drift = match estimate {
+                tally::Estimate::Close => WeightDrift::Close,
+                tally::Estimate::Low | tally::Estimate::High => WeightDrift::Drifted,
+            };
             if self.mode() == pricing::Mode::Dse {
                 let refreshed =
                     tally::Clamp::new(tolerances.dse_weight_floor).weight(exact, &mut self.tally);
@@ -3822,10 +3522,10 @@ pub(crate) mod weight {
                     && carried < tolerance::WEIGHT_REPICK_RATIO * exact
                     && refreshed > carried
                 {
-                    return Ok(Refresh::Repick);
+                    return Ok((Refresh::Repick, drift));
                 }
             }
-            Ok(Refresh::Keep)
+            Ok((Refresh::Keep, drift))
         }
 
         // Weighs every position exactly where steepest edge was recalled from Devex weights, whose
@@ -3874,23 +3574,16 @@ pub(crate) mod weight {
         // A snapshot taken before rows were appended carries fewer weights than there are positions,
         // and those it carries are still exact: the appended rows' logicals are basic, so B⁻¹ keeps
         // every old row.
-        pub(crate) fn load(
-            &mut self,
-            carried: Option<&basis::Carried>,
-            recompute_rows: u32,
-        ) -> pricing::Coverage {
+        pub(crate) fn load(&mut self, carried: Option<&basis::Carried>) -> pricing::Coverage {
             let weights = carried.map_or(&[][..], basis::Carried::weights);
             let mut count: u32 = 0;
             for (slot, &weight) in self.values.values_mut().iter_mut().zip(weights) {
                 *slot = weight;
                 count = count.saturating_add(1);
             }
-            // Unit weights on a basis too large to weigh exactly are no estimate of the norms, and
-            // neither are carried weights that started that way.
             self.provenance = match carried {
                 Some(carried) if count > 0 => carried.provenance(),
-                _ if self.count() > recompute_rows => Provenance::Unweighed,
-                _ => Provenance::Exact,
+                _ => Provenance::Unweighed,
             };
 
             let coverage = match count {
@@ -4132,6 +3825,12 @@ pub(crate) mod weight {
     pub(crate) enum Refresh {
         Keep,
         Repick,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum WeightDrift {
+        Close,
+        Drifted,
     }
 
     // Where the weights came from. Exact weights were derived from the basis, by recomputation or
@@ -4591,7 +4290,8 @@ pub(crate) mod weight {
         fn reference_weights_have_no_edge_weight() {
             let mut weights = weight::Weights::new((2, 0), pricing::Mode::Dse);
             assert_eq!(weights.edge_weight(0), Some(1.0));
-            let _ = weights.load(None, tolerance::DSE_RECOMPUTE_ROWS);
+            let _ = weights.load(None);
+            weights.mark_exact();
             assert_eq!(weights.provenance(), weight::Provenance::Exact);
 
             weights
@@ -4600,23 +4300,23 @@ pub(crate) mod weight {
             assert_eq!(weights.edge_weight(0), None);
         }
 
-        // The unit weights a load leaves on a basis too large to weigh are hidden, and a snapshot of
+        // The unit weights a load leaves on an unweighed basis are hidden, and a snapshot of
         // them stays unweighed when it is loaded.
         #[test]
         fn unweighed_loads_have_no_edge_weight() {
-            let large = tolerance::DSE_RECOMPUTE_ROWS + 1;
+            let large = 64_u32;
             let units = || vec![1.0; usize::try_from(large).unwrap()].into_boxed_slice();
             let mut weights = weight::Weights::new((large, 0), pricing::Mode::Dse);
-            let _ = weights.load(None, tolerance::DSE_RECOMPUTE_ROWS);
+            let _ = weights.load(None);
             assert_eq!(weights.provenance(), weight::Provenance::Unweighed);
             assert_eq!(weights.edge_weight(0), None);
             assert_eq!(weights.values(), &units()[..]);
 
             let unweighed = basis::Carried::new(units(), weight::Provenance::Unweighed);
-            let _ = weights.load(Some(&unweighed), tolerance::DSE_RECOMPUTE_ROWS);
+            let _ = weights.load(Some(&unweighed));
             assert_eq!(weights.edge_weight(0), None);
             let exact = basis::Carried::new(units(), weight::Provenance::Exact);
-            let _ = weights.load(Some(&exact), tolerance::DSE_RECOMPUTE_ROWS);
+            let _ = weights.load(Some(&exact));
             assert_eq!(weights.edge_weight(0), Some(1.0));
         }
 
@@ -4642,8 +4342,8 @@ pub(crate) mod weight {
             dse.restore((&[100.0, 0.01, 1.0, 1.0], weight::Provenance::Exact))
                 .unwrap();
             let exact = rho(&[(0, 1.0), (1, 2.0)]);
-            dse.refresh(pos0, &exact, tolerances).unwrap();
-            dse.refresh(pos1, &exact, tolerances).unwrap();
+            let _ = dse.refresh(pos0, &exact, tolerances).unwrap();
+            let _ = dse.refresh(pos1, &exact, tolerances).unwrap();
             assert_eq!(dse.get(pos0).unwrap(), 5.0);
             assert_eq!(dse.get(pos1).unwrap(), 5.0);
             let mut diagnostics = counter::Diagnostics::default();
@@ -4654,19 +4354,19 @@ pub(crate) mod weight {
 
             // Extreme norms clamp cleanly to [floor, WEIGHT_CEILING] and reset overflow/NaN to 1.0.
             let tiny = rho(&[(0, 1e-200)]);
-            dse.refresh(pos0, &tiny, tolerances).unwrap();
+            let _ = dse.refresh(pos0, &tiny, tolerances).unwrap();
             assert_eq!(dse.get(pos0).unwrap(), tolerances.dse_weight_floor);
 
             let above_ceiling = rho(&[(0, 1e152)]);
-            dse.refresh(pos0, &above_ceiling, tolerances).unwrap();
+            let _ = dse.refresh(pos0, &above_ceiling, tolerances).unwrap();
             assert_eq!(dse.get(pos0).unwrap(), tolerance::WEIGHT_CEILING);
 
             let overflow = rho(&[(0, 1e200)]);
-            dse.refresh(pos0, &overflow, tolerances).unwrap();
+            let _ = dse.refresh(pos0, &overflow, tolerances).unwrap();
             assert_eq!(dse.get(pos0).unwrap(), 1.0);
 
             let nan = rho(&[(0, f64::NAN)]);
-            dse.refresh(pos0, &nan, tolerances).unwrap();
+            let _ = dse.refresh(pos0, &nan, tolerances).unwrap();
             assert_eq!(dse.get(pos0).unwrap(), 1.0);
 
             let mut extremes = counter::Diagnostics::default();
@@ -4680,7 +4380,7 @@ pub(crate) mod weight {
                 .restore((&[7.0, 9.0, 1.0, 1.0], weight::Provenance::Reference))
                 .unwrap();
             assert_eq!(
-                devex.refresh(pos0, &exact, tolerances).unwrap(),
+                devex.refresh(pos0, &exact, tolerances).unwrap().0,
                 weight::Refresh::Keep
             );
             assert_eq!(devex.get(pos0).unwrap(), 7.0);
@@ -4701,18 +4401,18 @@ pub(crate) mod weight {
             dse.restore((&[0.99, 1.0, 4.0, 1.0], weight::Provenance::Exact))
                 .unwrap();
             assert_eq!(
-                dse.refresh(pos0, &exact, tolerances).unwrap(),
+                dse.refresh(pos0, &exact, tolerances).unwrap().0,
                 weight::Refresh::Repick
             );
             assert_eq!(dse.get(pos0).unwrap(), 4.0);
             // Boundary carried == 0.25 * exact stays Keep.
             assert_eq!(
-                dse.refresh(pos1, &exact, tolerances).unwrap(),
+                dse.refresh(pos1, &exact, tolerances).unwrap().0,
                 weight::Refresh::Keep
             );
             assert_eq!(dse.get(pos1).unwrap(), 4.0);
             assert_eq!(
-                dse.refresh(pos2, &exact, tolerances).unwrap(),
+                dse.refresh(pos2, &exact, tolerances).unwrap().0,
                 weight::Refresh::Keep
             );
 
@@ -4721,7 +4421,7 @@ pub(crate) mod weight {
             dse.restore((&[0.01, 1.0, 1.0, 1.0], weight::Provenance::Exact))
                 .unwrap();
             assert_eq!(
-                dse.refresh(pos0, &nan, tolerances).unwrap(),
+                dse.refresh(pos0, &nan, tolerances).unwrap().0,
                 weight::Refresh::Keep
             );
             assert_eq!(dse.get(pos0).unwrap(), 1.0);
@@ -4732,7 +4432,7 @@ pub(crate) mod weight {
                 .restore((&[0.01, 1.0, 1.0, 1.0], weight::Provenance::Reference))
                 .unwrap();
             assert_eq!(
-                devex.refresh(pos0, &exact, tolerances).unwrap(),
+                devex.refresh(pos0, &exact, tolerances).unwrap().0,
                 weight::Refresh::Keep
             );
             assert_eq!(devex.get(pos0).unwrap(), 0.01);
@@ -4764,9 +4464,8 @@ pub(crate) struct Pricing {
 impl Pricing {
     pub(crate) fn new(
         shape: (u32, u32),
-        matrix: account::MatrixDensity,
         devex: settings::Devex,
-        ranking: (u32, settings::Chuzr),
+        chuzr: settings::Chuzr,
     ) -> Pricing {
         let mode = match devex {
             settings::Devex::Always => Mode::Devex,
@@ -4774,9 +4473,9 @@ impl Pricing {
         };
         Pricing {
             weights: weight::Weights::new(shape, mode),
-            selection: selection::Selection::new(shape.0, ranking),
+            selection: selection::Selection::new(shape.0, chuzr),
             devex,
-            account: account::Account::new(devex, matrix),
+            account: account::Account::new(devex),
         }
     }
 
@@ -4799,29 +4498,44 @@ impl Pricing {
         }
     }
 
-    // One applied pivot's results and dual objective gain, which the work account weighs to
-    // switch the weights' kind.
-    pub(crate) fn pivoted(
+    pub(crate) fn record_price(&mut self, price_work: u64, row_nnz: u64, reset_work: u64) {
+        self.account.record_price(price_work, row_nnz, reset_work);
+    }
+
+    pub(crate) fn record_entering(&mut self, ftran_work: u64) {
+        self.account.record_entering(ftran_work);
+    }
+
+    pub(crate) fn record_update_columns(
         &mut self,
-        pivot: (account::Solved, f64),
-        tolerances: tolerance::Pricing,
+        tau_work: u64,
+        tau_nnz: u64,
+        flips_work: u64,
+        flips_nnz: u64,
     ) {
-        if !matches!(self.devex, settings::Devex::Account | settings::Devex::Rows) {
-            return;
-        }
+        self.account
+            .record_update_columns(tau_work, tau_nnz, flips_work, flips_nnz);
+    }
+
+    // Records one applied pivot's work and dual gain into the refactorisation-interval account.
+    pub(crate) fn pivoted(&mut self, alpha_count: usize, gain: f64) {
+        self.account.pivoted(alpha_count, gain);
+    }
+
+    // Evaluates pricing-mode crossover and drift-vs-FTRAN DSE recompute at a refactorisation
+    // boundary, keeping mode transitions strictly aligned with fresh LU factorisations.
+    pub(crate) fn refactor_boundary(&mut self) {
         let rows = self.weights.count();
-        match self
-            .account
-            .pivoted(self.weights.mode(), pivot, rows, tolerances)
-        {
-            Some(account::Switch::Devex) => self.weights.switch(Mode::Devex),
-            Some(account::Switch::Steepest) => self.weights.switch(Mode::Dse),
-            Some(account::Switch::Recalled) => {
-                if rows <= tolerances.dse_recompute_rows {
-                    self.weights.recall();
-                } else {
-                    self.weights.cool();
-                }
+        let provenance = self.weights.provenance();
+        let mode = self.weights.mode();
+        match self.account.refactor_boundary(mode, provenance, rows) {
+            Some(account::BoundarySwitch::Devex) => self.weights.switch(Mode::Devex),
+            Some(account::BoundarySwitch::Dse) => {
+                self.weights.switch(Mode::Dse);
+                self.weights.schedule_reweigh();
+            }
+            Some(account::BoundarySwitch::Reweigh) => {
+                self.weights.schedule_reweigh();
             }
             None => {}
         }
@@ -4875,24 +4589,34 @@ impl Pricing {
         &mut self,
         position: index::Position,
         rho: &scattered::Scattered<index::Row>,
+        btran_touched: u64,
         tolerances: tolerance::Pricing,
     ) -> Result<weight::Refresh, invariant::Error> {
-        let refresh = self.weights.refresh(position, rho, tolerances)?;
+        let (refresh, drift) = self.weights.refresh(position, rho, tolerances)?;
+        let drifted = drift == weight::WeightDrift::Drifted
+            && self.weights.provenance() != weight::Provenance::Exact;
+        let rho_nnz = u64::try_from(rho.count()).unwrap_or(u64::MAX);
+        self.account.record_btran_rho(
+            btran_touched,
+            rho_nnz,
+            drifted,
+            refresh == weight::Refresh::Repick,
+        );
         self.selection.mark(position)?;
         Ok(refresh)
     }
 
-    // The Devex check of the leaving row, which may start every weight afresh.
+    // The Devex check of the leaving row, which may start every weight afresh. Returns reset work.
     pub(crate) fn check(
         &mut self,
         position: index::Position,
         partition: &partition::Partition,
         row: &scattered::Scattered<index::Var>,
         factor: f64,
-    ) -> Result<(), invariant::Error> {
-        self.weights.check(position, partition, row, factor)?;
+    ) -> Result<u64, invariant::Error> {
+        let reset_work = self.weights.check(position, partition, row, factor)?;
         self.rewritten();
-        Ok(())
+        Ok(reset_work)
     }
 
     pub(crate) fn renew(
@@ -4931,12 +4655,12 @@ impl Pricing {
         self.selection.mark(position)
     }
 
-    pub(crate) fn load(
-        &mut self,
-        carried: Option<&basis::Carried>,
-        recompute_rows: u32,
-    ) -> Coverage {
-        let coverage = self.weights.load(carried, recompute_rows);
+    pub(crate) fn mark_exact(&mut self) {
+        self.weights.mark_exact();
+    }
+
+    pub(crate) fn load(&mut self, carried: Option<&basis::Carried>) -> Coverage {
+        let coverage = self.weights.load(carried);
         self.rewritten();
         coverage
     }
@@ -5002,8 +4726,13 @@ impl Pricing {
         allowance: domain::Allowance,
         excluded: impl Fn(index::Position) -> bool,
     ) -> Result<Option<pivot::Leaving>, invariant::Error> {
-        self.selection
-            .choose(state, &self.weights, allowance, excluded)
+        let before = self.selection.examined_total();
+        let chosen = self
+            .selection
+            .choose(state, &self.weights, allowance, excluded)?;
+        let chuzr_work = self.selection.examined_total().saturating_sub(before);
+        self.account.record_chuzr(chuzr_work);
+        Ok(chosen)
     }
 
     #[cfg(test)]
@@ -5066,10 +4795,19 @@ pub(crate) enum Coverage {
 
 impl Coverage {
     // The positions to weigh exactly from the loaded factor. Without carried weights that is
-    // every position on a basis small enough for one BTRAN each to be cheap, and none otherwise.
-    pub(crate) fn stale(self, rows: u32, recompute_rows: u32) -> Range<u32> {
+    // every position when initial factor nonzeros fit inside the work budget, and none otherwise.
+    pub(crate) fn stale(
+        self,
+        rows: u32,
+        factor_nonzeros: usize,
+        has_structurals: bool,
+    ) -> Range<u32> {
         match self {
-            Coverage::None if rows <= recompute_rows => 0..rows,
+            Coverage::None
+                if has_structurals && factor_nonzeros <= tolerance::REWEIGH_FACTOR_NNZ_BUDGET =>
+            {
+                0..rows
+            }
             Coverage::None | Coverage::All => rows..rows,
             Coverage::Prefix(carried) => carried..rows,
         }

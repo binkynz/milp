@@ -126,8 +126,8 @@ pub enum Crash {
     /// back once to the slack basis if initial factorization or residual verification fails at
     /// pivot zero.
     Triangular,
-    /// Use [`Crash::Triangular`] on models with at least `500` rows and `500` structural
-    /// columns, and [`Crash::Off`] on smaller models.
+    /// Use [`Crash::Triangular`] when triangular singleton peeling places at least one quarter
+    /// of the basis rows structurally, and [`Crash::Off`] otherwise.
     Auto,
 }
 
@@ -137,7 +137,8 @@ pub enum Crash {
 /// [`crate::counter::Touched::chuzr`] differs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Chuzr {
-    /// Scan small bases and adaptively use a heap from `tolerances.pricing.heap_rows` onward.
+    /// Adaptively switch between linear scan (with shortlist) and candidate heap using measured
+    /// empirical work.
     #[default]
     Gauged,
     /// Always select leaving rows via the ranked heap regardless of basis size.

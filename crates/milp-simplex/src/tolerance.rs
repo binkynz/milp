@@ -48,21 +48,9 @@ impl Default for Tolerances {
             },
             pricing: Pricing {
                 dse_weight_floor: DSE_WEIGHT_FLOOR,
-                dse_recompute_rows: DSE_RECOMPUTE_ROWS,
-                heap_rows: CHUZR_HEAP_ROWS,
                 weight_low: WEIGHT_LOW,
                 weight_high: WEIGHT_HIGH,
-                devex_window: DEVEX_WINDOW,
-                devex_windows: DEVEX_WINDOWS,
-                devex_above: DEVEX_ABOVE,
-                devex_below: DEVEX_BELOW,
                 devex_reset: DEVEX_RESET,
-                devex_row_above: DEVEX_ROW_ABOVE,
-                devex_row_floor: DEVEX_ROW_FLOOR,
-                devex_row_rows: DEVEX_ROW_ROWS,
-                devex_stall: DEVEX_STALL,
-                devex_stall_pivots: DEVEX_STALL_PIVOTS,
-                devex_stall_multiple: DEVEX_STALL_MULTIPLE,
             },
             perturbation: Perturbation {
                 base: PERTURBATION_BASE,
@@ -182,50 +170,20 @@ pub struct Step {
     pub tolerance: f64,
 }
 
-/// Thresholds steering dual steepest-edge weights, CHUZR ranking, and adaptive Devex
-/// switching.
+/// Thresholds steering dual steepest-edge weights and Devex framework resets.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pricing {
     /// Minimum allowed steepest-edge or Devex pricing weight after clamping.
     pub dse_weight_floor: f64,
-    /// Maximum row count for computing exact steepest-edge weights on load when none are
-    /// carried; larger bases initialize weights to `1.0`.
-    pub dse_recompute_rows: u32,
-    /// Minimum row count at which gauged CHUZR may rank infeasible rows in a heap.
-    pub heap_rows: u32,
     /// Lower ratio threshold (`w_r / ||rho_r||^2`) for diagnosing underestimated leaving
     /// weights.
     pub weight_low: f64,
     /// Upper ratio threshold (`w_r / ||rho_r||^2`) for diagnosing overestimated leaving
     /// weights.
     pub weight_high: f64,
-    /// Pivot window size used by the adaptive Devex work account.
-    pub devex_window: u32,
-    /// Number of consecutive qualifying windows needed to switch pricing mode.
-    pub devex_windows: u32,
-    /// Percentage threshold of DSE update work over other pivot work that triggers switching
-    /// to Devex.
-    pub devex_above: u32,
-    /// Percentage threshold below which the work account switches back to steepest edge.
-    pub devex_below: u32,
     /// Factor discrepancy between a Devex weight and its framework value that triggers a
     /// framework reset.
     pub devex_reset: f64,
-    /// Minimum pivot-row share (in percent of `tau` + `alpha_q` nonzeros) for dense-row
-    /// Devex switching under `Devex::Rows`.
-    pub devex_row_above: u32,
-    /// Minimum absolute pivot-row nonzero floor for dense-row Devex switching.
-    pub devex_row_floor: u32,
-    /// Minimum pivot-row nonzero share (in percent of basis rows) for dense-row Devex
-    /// switching.
-    pub devex_row_rows: u32,
-    /// Relative dual-objective progress threshold below which Devex pivots count as stalled.
-    pub devex_stall: f64,
-    /// Minimum Devex pivots before the stall guard may recall steepest edge.
-    pub devex_stall_pivots: u32,
-    /// Multiple of total steepest-edge pivots required before the stall guard recalls
-    /// steepest edge.
-    pub devex_stall_multiple: u32,
 }
 
 // How the pivot row's α_rq and the column solve's α_q[r] agree.
@@ -268,17 +226,13 @@ pub(crate) const LU_PIVOT_ABSOLUTE: f64 = 1e-10;
 
 pub(crate) const MARKOWITZ_SEARCH: u32 = 4;
 
-// Dense trailing-block switch thresholds for LU factorization.
+// Dense trailing-block local active submatrix switch thresholds for LU factorization.
 pub(crate) const DENSE_BUMP_MAX_ROWS: u32 = 128;
 
-pub(crate) const DENSE_BUMP_MIN_ROWS: u32 = 16;
+pub(crate) const DENSE_BUMP_TILE_CAP: u32 = 16;
 
 // Rows of at least this many entries are priced through their nonbasic entries alone.
 pub(crate) const PRICE_DENSE_ROW: usize = 32;
-
-// A walk through L reads in links at most 1/L_WALK_SHARE of what sweeping L reads before it
-// sweeps the rest instead.
-pub(crate) const L_WALK_SHARE: u64 = 8;
 
 pub(crate) const PIVOT_MISMATCH_REFACTOR: f64 = 1e-9;
 
@@ -316,57 +270,21 @@ pub(crate) const WEIGHT_REPICK_RATIO: f64 = 0.25;
 
 pub(crate) const DSE_MAX_REPICKS: u32 = 2;
 
-// The Devex work account's window in pivots, the windows in a row a switch needs, the shares
-// of the rest of the pivot's results in percent above which it switches to Devex weights and
-// below which it switches back, and the factor between a Devex weight and its framework's value
-// that starts a new framework.
-pub(crate) const DEVEX_WINDOW: u32 = 32;
-
-pub(crate) const DEVEX_WINDOWS: u32 = 3;
-
-pub(crate) const DEVEX_ABOVE: u32 = 100;
-
-pub(crate) const DEVEX_BELOW: u32 = 50;
-
-// Minimum average (τ + α_q) density and minimum average τ density (both in percent of basis
-// rows) over a window required before adaptive Devex switches away from steepest edge, keeping
-// hypersparse and network models in exact steepest edge where τ is cheap.
-pub(crate) const DEVEX_EDGE_DENSITY: u32 = 10;
-
-pub(crate) const DEVEX_MIN_ROW_NNZ: u64 = 20;
-
-pub(crate) const DEVEX_MIN_COL_NNZ: u64 = 10;
-
-// Initial and maximum DSE cooldown pivot windows after a Devex stall recall.
-pub(crate) const DEVEX_COOLDOWN_PIVOTS: u32 = 512;
-
-pub(crate) const DEVEX_COOLDOWN_MAX: u32 = 8_192;
-
+// Factor discrepancy between a Devex weight and its framework value that starts a new framework.
 pub(crate) const DEVEX_RESET: f64 = 16.0;
 
-// Under `Devex::Rows`, the pivot row's share of τ's and α_q's nonzeros in percent, and the
-// nonzeros a pivot it needs at least, absolutely and in percent of the basis's rows, from which a
-// window counts as dense. The floor keeps the switch to LPs with thousands of columns; the share
-// of the rows keeps it from long rows of tall LPs, where Devex weights took more pivots.
-pub(crate) const DEVEX_ROW_ABOVE: u32 = 400;
+// Work budget (in total L + U factor nonzeros) below which a fresh or unweighed basis load computes
+// exact initial steepest-edge weights immediately instead of deferring to drift-driven recompute.
+pub(crate) const REWEIGH_FACTOR_NNZ_BUDGET: usize = 16_384;
 
-pub(crate) const DEVEX_ROW_FLOOR: u32 = 4096;
+// Solve-error rate hysteresis: escalate the solve-baseline LU threshold after at least
+// `SOLVE_ERROR_MIN_COUNT` solve errors occurring at rate >= `SOLVE_ERROR_RATE_NUM / SOLVE_ERROR_RATE_DEN`
+// per factorization.
+pub(crate) const SOLVE_ERROR_MIN_COUNT: u32 = 3;
 
-pub(crate) const DEVEX_ROW_ROWS: u32 = 200;
+pub(crate) const SOLVE_ERROR_RATE_NUM: u64 = 1;
 
-// The rise of the summed dual objective gains, relative to 1 + the sum's size, below which
-// Devex pivots count as stalled, and the stall, at least DEVEX_STALL_PIVOTS and
-// DEVEX_STALL_MULTIPLE times every steepest-edge pivot the engine has made, that recalls
-// steepest edge.
-pub(crate) const DEVEX_STALL: f64 = 1e-3;
-
-pub(crate) const DEVEX_STALL_PIVOTS: u32 = 256;
-
-pub(crate) const DEVEX_STALL_MULTIPLE: u32 = 2;
-
-// Upper cap on the stall-recall limit as a multiple of `devex_stall_pivots`, preventing unbounded
-// patience after long steepest-edge phases.
-pub(crate) const DEVEX_STALL_CAP_MULTIPLE: u64 = 4;
+pub(crate) const SOLVE_ERROR_RATE_DEN: u64 = 16;
 
 // With the sample on, every SAMPLE_INTERVAL pivots (every pivot with Sampling::EveryPivot) the
 // exact weights of SAMPLE_POSITIONS positions chosen by SplitMix64 of SAMPLE_SEED, the pivot
@@ -407,34 +325,12 @@ pub(crate) const CYCLE_WINDOW: usize = 64;
 
 pub(crate) const FILL_GROWTH: f64 = 2.0;
 
-// Below REACH_DENSITY on very large bases a solve finds the pattern of its result first and
-// works on that alone; below SPARSE_DENSITY it walks or sweeps every pivot while tracking the
-// result's pattern.
-pub(crate) const REACH_DENSITY: f64 = 0.04;
-
-pub(crate) const SPARSE_DENSITY: f64 = 0.50;
-
 // Below this density of ρ_r the pivot row is priced through ρ_r's rows, above it through the
 // nonbasic columns.
 pub(crate) const PRICE_ROW_DENSITY: f64 = 0.10;
 
 // Breakpoint passes the ratio test makes before it sorts the candidates left instead.
 pub(crate) const BFRT_PASSES_BEFORE_SORT: u32 = 8;
-
-// Below this many rows a snapshot without weights has them recomputed exactly on load.
-pub(crate) const DSE_RECOMPUTE_ROWS: u32 = 2_000;
-
-// From this many rows on CHUZR may keep its rows in a heap: on a smaller basis a pivot's α_q
-// covers so much of the list that keying again the rows it touches costs more than scanning the
-// list, and the time spent ranking before the gauge gives up is not paid back.
-pub(crate) const CHUZR_HEAP_ROWS: u32 = 5_000;
-
-// The work a heap of CHUZR's rows does in the units `touched.chuzr` counts: about this much to
-// key one row again (its evaluation and the levels it moves), and this much to read one choice
-// off its top.
-pub(crate) const CHUZR_KEY_WORK: u64 = 3;
-
-pub(crate) const CHUZR_TOP_WORK: u64 = 4;
 
 // That recomputation is charged one pivot per this many BTRANs.
 pub(crate) const DSE_RECOMPUTE_CHARGE: u32 = 64;

@@ -3163,8 +3163,10 @@ mod rebuilt {
             let drop = basic_rows(&engine, 2);
             let mut kept = engine.rebuild(&drop, basis::Weights::Keep).unwrap();
             let mut dropped = engine.rebuild(&drop, basis::Weights::Drop).unwrap();
-            let rows = kept.engine().model().rows();
-            assert!(rows <= tolerance::DSE_RECOMPUTE_ROWS);
+            assert!(
+                kept.engine().dual.inverse().factor_nonzeros()
+                    <= tolerance::REWEIGH_FACTOR_NNZ_BUDGET
+            );
             assert_eq!(kept.engine().counters().rebuilds.load, 1);
             assert_eq!(provenance(&mut kept), weight::Provenance::Exact);
             assert_eq!(weights(&mut kept), weights(&mut dropped));
@@ -3175,17 +3177,24 @@ mod rebuilt {
         }
     }
 
-    // x_i + x_{i+1} ≥ 1 along a chain longer than the recompute limit.
+    // Banded chain whose LU factor exceeds `REWEIGH_FACTOR_NNZ_BUDGET` without carried weights.
     fn chain() -> Arc<crate::model::Model> {
-        let rows = tolerance::DSE_RECOMPUTE_ROWS + 200;
+        let rows = 2_400_u32;
+        let width = 16_usize;
         let mut builder = builder::Builder::new();
-        let columns: Vec<column::Id> = (0..=rows)
+        let columns: Vec<column::Id> = (0..rows + width as u32)
             .map(|_| builder.column(bounds(0, 1)).unwrap())
             .collect();
-        for pair in columns.windows(2) {
+        for start in 0..rows as usize {
             builder
                 .row(
-                    terms(pair.iter().map(|&column| (column, 1))),
+                    terms(
+                        columns
+                            .get(start..start + width)
+                            .unwrap()
+                            .iter()
+                            .map(|&column| (column, 1)),
+                    ),
                     row::Range::AtLeast(1),
                 )
                 .unwrap();
@@ -3196,13 +3205,20 @@ mod rebuilt {
         Arc::new(builder.build())
     }
 
-    // Rows dropped from the chain so that more than the limit stay: without carried weights the
-    // rebuilt engine prices with the slack basis's, while the weighted rebuild keeps the solve's,
-    // still exact, and Devex reference weights with their values as unweighed ones, which steer CHUZR
-    // and are never shown.
+    // Rows dropped from the chain so that factor nonzeros exceed the initial reweigh work budget:
+    // without carried weights the rebuilt engine prices with the slack basis's, while the weighted
+    // rebuild keeps the solve's, still exact, and Devex reference weights with their values as
+    // unweighed ones, which steer CHUZR and are never shown.
     #[test]
     fn above_the_recompute_limit_only_a_weighted_rebuild_keeps_the_weights() {
         let model = chain();
+        let dse = settings::Settings {
+            dual: settings::DualRules {
+                devex: settings::Devex::Off,
+                ..settings::DualRules::default()
+            },
+            ..settings::Settings::default()
+        };
         let devex = settings::Settings {
             dual: settings::DualRules {
                 devex: settings::Devex::Always,
@@ -3211,7 +3227,7 @@ mod rebuilt {
             ..settings::Settings::default()
         };
         for (settings, carried) in [
-            (settings::Settings::default(), weight::Provenance::Exact),
+            (dse, weight::Provenance::Exact),
             (devex, weight::Provenance::Unweighed),
         ] {
             let engine = solved(Arc::clone(&model), settings);
@@ -3220,7 +3236,10 @@ mod rebuilt {
 
             let mut kept = engine.rebuild(&drop, basis::Weights::Keep).unwrap();
             let mut dropped = engine.rebuild(&drop, basis::Weights::Drop).unwrap();
-            assert!(kept.engine().model().rows() > tolerance::DSE_RECOMPUTE_ROWS);
+            assert!(
+                kept.engine().dual.inverse().factor_nonzeros()
+                    > tolerance::REWEIGH_FACTOR_NNZ_BUDGET
+            );
             assert_eq!(weights(&mut kept), kept_weights(&engine, &drop));
             if carried == weight::Provenance::Exact {
                 assert!(weights(&mut kept).iter().any(|&weight| weight != 1.0));
@@ -4835,33 +4854,45 @@ mod weights {
 
     #[test]
     fn only_a_small_basis_without_carried_weights_is_reweighed_in_full() {
-        let limit = tolerance::DSE_RECOMPUTE_ROWS;
+        let limit = tolerance::REWEIGH_FACTOR_NNZ_BUDGET;
+        let rows = 500_u32;
 
-        assert_eq!(pricing::Coverage::None.stale(limit, limit), 0..limit);
+        assert_eq!(pricing::Coverage::None.stale(rows, limit, true), 0..rows);
         assert_eq!(
-            pricing::Coverage::None.stale(limit + 1, limit),
-            limit + 1..limit + 1
+            pricing::Coverage::None.stale(rows, limit, false),
+            rows..rows
         );
         assert_eq!(
-            pricing::Coverage::Prefix(3).stale(limit + 1, limit),
-            3..limit + 1
+            pricing::Coverage::None.stale(rows, limit + 1, true),
+            rows..rows
         );
-        assert_eq!(pricing::Coverage::All.stale(limit, limit), limit..limit);
+        assert_eq!(
+            pricing::Coverage::Prefix(3).stale(rows, limit + 1, true),
+            3..rows
+        );
+        assert_eq!(pricing::Coverage::All.stale(rows, limit, true), rows..rows);
     }
 
-    // x_i + x_{i+1} ≥ 1 along a chain one row longer than the recompute limit: a load without
-    // weights keeps the slack basis's, while the carried ones are the solve's.
+    // Banded chain whose LU factor exceeds `REWEIGH_FACTOR_NNZ_BUDGET`: a load without weights keeps
+    // the slack basis's, while the carried ones are the solve's.
     #[test]
     fn a_large_basis_without_carried_weights_starts_from_the_slack_basis_weights() {
-        let rows = tolerance::DSE_RECOMPUTE_ROWS + 1;
+        let rows = 2_400_u32;
+        let width = 16_usize;
         let mut builder = builder::Builder::new();
-        let columns: Vec<column::Id> = (0..=rows)
+        let columns: Vec<column::Id> = (0..rows + width as u32)
             .map(|_| builder.column(bounds(0, 1)).unwrap())
             .collect();
-        for pair in columns.windows(2) {
+        for start in 0..rows as usize {
             builder
                 .row(
-                    terms(pair.iter().map(|&column| (column, 1))),
+                    terms(
+                        columns
+                            .get(start..start + width)
+                            .unwrap()
+                            .iter()
+                            .map(|&column| (column, 1)),
+                    ),
                     Range::AtLeast(1),
                 )
                 .unwrap();
@@ -4869,8 +4900,14 @@ mod weights {
         let (builder, _) = builder
             .objective(terms(columns.iter().map(|&column| (column, 1))))
             .unwrap();
-        let mut engine =
-            engine::Engine::new(Arc::new(builder.build()), settings::Settings::default());
+        let dse = settings::Settings {
+            dual: settings::DualRules {
+                devex: settings::Devex::Off,
+                ..settings::DualRules::default()
+            },
+            ..settings::Settings::default()
+        };
+        let mut engine = engine::Engine::new(Arc::new(builder.build()), dse);
         let request = solve::Request {
             budget: solve::Budget {
                 pivots: solve::Pivots::new(1_000_000),
@@ -4921,14 +4958,10 @@ mod weights {
         let scaling = crate::scale::Scaling::new(&model);
         let mut fresh = pricing::Pricing::new(
             (scaling.rows(), scaling.structurals()),
-            pricing::account::MatrixDensity::Dense,
             settings::Devex::Off,
-            (tolerance::CHUZR_HEAP_ROWS, settings::Chuzr::Gauged),
+            settings::Chuzr::Gauged,
         );
-        assert_eq!(
-            fresh.load(kept.weights(), tolerance::DSE_RECOMPUTE_ROWS),
-            pricing::Coverage::None
-        );
+        assert_eq!(fresh.load(kept.weights()), pricing::Coverage::None);
 
         let mut other = engine::Engine::new(Arc::clone(&model), settings::Settings::default());
         other.load(&kept).unwrap();
@@ -4999,9 +5032,8 @@ mod weights {
 
         let mut pricing = pricing::Pricing::new(
             (scaling.rows(), scaling.structurals()),
-            pricing::account::MatrixDensity::Dense,
             settings::Devex::Off,
-            (0, settings::Chuzr::Ranked),
+            settings::Chuzr::Ranked,
         );
         // Start with drifted weights: row 0 has artificially tiny weight (score 4/0.1 = 40), row 1 has
         // weight 1 (score 4), row 2 has artificially huge weight (score 4/100 = 0.04).
@@ -5031,7 +5063,9 @@ mod weights {
 
         // Refresh row 0 to true norm 16 (score 4/16 = 0.25) without pivoting: heap must demote row 0
         // and select row 1 (score 4.0) on the next choice, matching the scan.
-        pricing.refresh(pos(0), &rho_of(4.0), tolerances).unwrap();
+        pricing
+            .refresh(pos(0), &rho_of(4.0), 1, tolerances)
+            .unwrap();
         assert_eq!(pricing.weights().get(pos(0)).unwrap(), 16.0);
         let second = pricing
             .choose(&state, allowance, |_| false)
@@ -5041,7 +5075,9 @@ mod weights {
 
         // Refresh row 2 to true norm 0.25 (score 4/0.25 = 16.0) without pivoting: heap must promote
         // row 2 above row 1 and select row 2, matching the scan.
-        pricing.refresh(pos(2), &rho_of(0.5), tolerances).unwrap();
+        pricing
+            .refresh(pos(2), &rho_of(0.5), 1, tolerances)
+            .unwrap();
         assert_eq!(pricing.weights().get(pos(2)).unwrap(), 0.25);
         let third = pricing
             .choose(&state, allowance, |_| false)
@@ -5052,6 +5088,8 @@ mod weights {
 }
 mod whole {
     //! Unit checks that a weighted rebuild keeping every row takes the old engine's pivots, and that a weighted rebuild dropping rows keeps the old factor's schedule, because only the crate sees the whole iterate, dual and factor policy to compare.
+
+    use std::sync::Arc;
 
     use crate::basis::Weights;
     use crate::bound::{Side, Target};
@@ -5324,6 +5362,109 @@ mod whole {
             // The forced limit holds through the next solve's start, as on the old engine.
             let _ = kept.engine().solve(request(None)).unwrap();
             assert_eq!(limit(&mut kept), tolerance::UPDATE_LIMIT_MIN, "{name}");
+        }
+    }
+
+    fn outcome_summary(outcome: outcome::Outcome<'_>) -> (bool, String) {
+        match outcome {
+            outcome::Outcome::Optimal(view) => {
+                (false, format!("optimal {:x}", view.objective().to_bits()))
+            }
+            outcome::Outcome::Unsolved(unsolved) => {
+                (true, format!("unsolved {:?}", unsolved.cause))
+            }
+            outcome::Outcome::Infeasible(_) => (false, "infeasible".to_owned()),
+            outcome::Outcome::Cutoff(_) => (false, "cutoff".to_owned()),
+        }
+    }
+
+    // Strict prefix determinism: solving under budget `W` vs `8 * W` produces an identical
+    // `W`-pivot prefix and resumes over `7 * W` to bit-identical outcome, counters, crossover
+    // states, iterate, and duals vs solving once with budget `8 * W`.
+    #[test]
+    fn budget_prefix_determinism_w_vs_8w() {
+        const W: u32 = 64;
+
+        for name in INSTANCES {
+            let model = committed(name);
+            for settings in [
+                settings::Settings::default(),
+                devex(),
+                amortised(),
+                sparse(),
+            ] {
+                let mut single_w = engine::Engine::new(Arc::clone(&model), settings);
+                let mut two_stage = engine::Engine::new(Arc::clone(&model), settings);
+                let mut single_8w = engine::Engine::new(Arc::clone(&model), settings);
+
+                let w_req = solve::Request {
+                    budget: solve::Budget {
+                        pivots: solve::Pivots::new(W),
+                    },
+                    cutoff: None,
+                    bound: solve::Bound::Asked,
+                };
+                let seven_w_req = solve::Request {
+                    budget: solve::Budget {
+                        pivots: solve::Pivots::new(7 * W),
+                    },
+                    cutoff: None,
+                    bound: solve::Bound::Asked,
+                };
+                let eight_w_req = solve::Request {
+                    budget: solve::Budget {
+                        pivots: solve::Pivots::new(8 * W),
+                    },
+                    cutoff: None,
+                    bound: solve::Bound::Asked,
+                };
+
+                let out_w = outcome_summary(single_w.solve(w_req).unwrap());
+                let out_prefix = outcome_summary(two_stage.solve(w_req).unwrap());
+                assert_eq!(out_w, out_prefix, "{name}");
+                assert!(
+                    single_w.state() == two_stage.state(),
+                    "{name} W prefix state"
+                );
+                assert!(
+                    single_w.dual().resumes_as(two_stage.dual()),
+                    "{name} W prefix dual"
+                );
+                assert_eq!(single_w.counters().pivots, two_stage.counters().pivots);
+                assert_eq!(single_w.counters().touched, two_stage.counters().touched);
+
+                // Resume `two_stage` for `7 * W` and compare against solving once with `8 * W`.
+                let out_two_stage = if out_prefix.0 {
+                    outcome_summary(two_stage.solve(seven_w_req).unwrap())
+                } else {
+                    out_prefix
+                };
+                let out_8w = outcome_summary(single_8w.solve(eight_w_req).unwrap());
+                assert_eq!(out_two_stage.1, out_8w.1, "{name} W+7W");
+                assert_eq!(
+                    two_stage.counters().pivots,
+                    single_8w.counters().pivots,
+                    "{name}"
+                );
+                assert_eq!(
+                    two_stage.counters().touched,
+                    single_8w.counters().touched,
+                    "{name}"
+                );
+                assert_eq!(
+                    two_stage.counters().rebuilds.refactors,
+                    single_8w.counters().rebuilds.refactors,
+                    "{name}"
+                );
+                assert!(
+                    two_stage.state() == single_8w.state(),
+                    "{name} W+7W vs 8W state"
+                );
+                assert!(
+                    two_stage.dual().resumes_as(single_8w.dual()),
+                    "{name} W+7W vs 8W dual"
+                );
+            }
         }
     }
 }

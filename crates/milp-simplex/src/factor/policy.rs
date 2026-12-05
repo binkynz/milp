@@ -59,7 +59,7 @@ impl Policy {
                 current: tolerance::LU_THRESHOLDS[0],
                 base: tolerance::LU_THRESHOLDS[0],
                 solve_errors: 0,
-                rows,
+                factorisations: 0,
             },
             window: UpdateWindow {
                 updates: 0,
@@ -103,7 +103,7 @@ impl Policy {
             current: tolerance::LU_THRESHOLDS[0],
             base: tolerance::LU_THRESHOLDS[0],
             solve_errors: 0,
-            rows,
+            factorisations: 0,
         };
         self.window.limit = self.window.trigger.limit(rows);
         #[cfg(test)]
@@ -157,6 +157,7 @@ impl Policy {
     }
 
     pub(crate) fn restart(&mut self, nonzeros: usize, work: u64) {
+        self.thresholds.factorisations = self.thresholds.factorisations.saturating_add(1);
         self.window.updates = 0;
         self.window.factorised = nonzeros;
         self.amortised.cost = self.amortised.cost.saturating_add(work);
@@ -200,6 +201,10 @@ impl Policy {
         raised
     }
 
+    pub(crate) fn record_cut_refactors(&mut self, count: u32) {
+        self.thresholds.factorisations = self.thresholds.factorisations.saturating_add(count);
+    }
+
     // Moves to the next of `LU_THRESHOLDS` until the next routine refactorisation: a fresh
     // factor's test solve missed, which says how conditioned this basis is, not that the solve's
     // later bases need stricter pivots. Kept for the solve, a raise taken on one bad basis made
@@ -218,7 +223,13 @@ impl Policy {
             }
             None => Threshold::Strictest,
         };
-        if self.thresholds.rows >= 1_024 && self.thresholds.solve_errors >= 3 {
+        if self.thresholds.factorisations >= tolerance::SOLVE_ERROR_MIN_COUNT
+            && self.thresholds.solve_errors >= tolerance::SOLVE_ERROR_MIN_COUNT
+            && u64::from(self.thresholds.solve_errors)
+                .saturating_mul(tolerance::SOLVE_ERROR_RATE_DEN)
+                >= u64::from(self.thresholds.factorisations)
+                    .saturating_mul(tolerance::SOLVE_ERROR_RATE_NUM)
+        {
             self.thresholds.base = self.thresholds.current;
         }
         result
@@ -256,7 +267,7 @@ struct Thresholds {
     current: f64,
     base: f64,
     solve_errors: u32,
-    rows: u32,
+    factorisations: u32,
 }
 
 // Update count, limit, baseline fill, and trigger rule since the latest refactorisation.

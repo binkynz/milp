@@ -1250,7 +1250,19 @@ impl Working {
     }
 
     fn eliminate_equality_doubletons(&mut self) -> WorkingStatus {
-        let max_other_degree: usize = if self.rows.len() >= 16_384 { 2 } else { 1 };
+        let total_nnz: usize = self
+            .rows
+            .iter()
+            .filter(|row| row.alive)
+            .map(|row| row.entries.len())
+            .sum();
+        let live_rows = self.rows.iter().filter(|row| row.alive).count().max(1);
+        // Allow degree-3 doubleton chains only when average row density is hypersparse (<= 4 nnz/row).
+        let max_other_degree: usize = if total_nnz <= live_rows.saturating_mul(4) {
+            2
+        } else {
+            1
+        };
 
         for r_idx in 0..self.rows.len() {
             let Some(row) = self.rows.get(r_idx).cloned() else {

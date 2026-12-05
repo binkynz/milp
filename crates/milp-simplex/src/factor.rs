@@ -150,6 +150,7 @@ impl Factor {
             .scratch
             .rows()
             .load_for_mode(rhs, route.mode())?;
+        let exact_input = self.workspace.scratch.rows().tracking() == scattered::Index::Exact;
         let mut touched = self.factors.lower.ftran(
             self.workspace.scratch.rows(),
             route,
@@ -181,8 +182,11 @@ impl Factor {
             }
         }
         self.workspace.scratch.rows().clear();
-        self.schedule.density.solved(purpose, result.count());
-        self.solved(purpose);
+        self.schedule
+            .density
+            .solved(purpose, result.count(), touched, exact_input);
+        self.solved(purpose, result.count());
+        self.stats.last_touched = touched;
         self.stats.touched.ftran = self.stats.touched.ftran.saturating_add(touched);
         self.stats.touched.by_purpose.charge(purpose, touched);
         Ok(())
@@ -202,8 +206,8 @@ impl Factor {
             .scratch
             .positions()
             .load_for_mode(rhs, route.mode())?;
-        let walked = route == route::Route::Walk
-            && self.workspace.scratch.positions().tracking() == scattered::Index::Exact;
+        let exact_input = self.workspace.scratch.positions().tracking() == scattered::Index::Exact;
+        let walked = route == route::Route::Walk && exact_input;
         result.clear();
         let mut touched = self.factors.upper.btran(
             self.workspace.scratch.positions(),
@@ -234,8 +238,9 @@ impl Factor {
 
         self.schedule
             .density
-            .solved_on(purpose, result.count(), rows);
-        self.solved(purpose);
+            .solved_on(purpose, result.count(), touched, rows, exact_input);
+        self.solved(purpose, result.count());
+        self.stats.last_touched = touched;
         if purpose == route::Purpose::Sample {
             self.stats.tally.sampled(touched);
         } else {
@@ -291,6 +296,20 @@ impl Factor {
             other.schedule.density,
             other.stats,
         )
+    }
+
+    pub(crate) fn record_cut_refactors(&mut self, count: u32) {
+        self.schedule.policy.record_cut_refactors(count);
+    }
+
+    pub(crate) fn last_touched(&self) -> u64 {
+        self.stats.last_touched
+    }
+
+    pub(crate) fn factor_nonzeros(&self) -> usize {
+        (self.workspace.elimination.rows() as usize)
+            .saturating_add(self.factors.upper.nonzeros())
+            .saturating_add(self.factors.lower.nonzeros())
     }
 
     pub(crate) fn take_touched(&mut self) -> counter::Touched {
@@ -419,14 +438,15 @@ impl Factor {
                 .saturating_add(self.factors.lower.nonzeros()),
         )
         .unwrap_or(u64::MAX);
-        let rebuild_cost = if rows > 10_000 {
-            built
-                .saturating_add(scanned)
-                .saturating_add(u64::try_from(rows).unwrap_or(u64::MAX))
-                .saturating_add(u64::try_from(matrix.nonzeros()).unwrap_or(u64::MAX))
-        } else {
-            built.saturating_add(scanned)
-        };
+        self.schedule.density.seed_from_factor(
+            usize::try_from(built).unwrap_or(usize::MAX),
+            self.workspace.elimination.rows(),
+        );
+        let solve_nnz =
+            u64::try_from(rows.saturating_add(self.factors.upper.nonzeros())).unwrap_or(u64::MAX);
+        let rebuild_cost = built
+            .saturating_add(scanned)
+            .saturating_add(solve_nnz.saturating_mul(2));
         self.schedule.policy.restart(
             self.factors.upper.nonzeros().saturating_add(rows),
             rebuild_cost,
@@ -436,7 +456,7 @@ impl Factor {
     }
 
     // The size `restart` measures the factor by, now: U with its diagonal and the row etas.
-    fn solved(&mut self, purpose: route::Purpose) {
+    fn solved(&mut self, purpose: route::Purpose, _count: usize) {
         if purpose.steers() {
             let nonzeros = (self.workspace.elimination.rows() as usize)
                 .saturating_add(self.factors.upper.nonzeros())
@@ -499,6 +519,7 @@ struct Schedule {
 struct Stats {
     touched: counter::Touched,
     tally: Tally,
+    last_touched: u64,
 }
 
 #[cfg(test)]

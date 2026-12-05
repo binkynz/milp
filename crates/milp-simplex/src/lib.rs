@@ -126,6 +126,7 @@ pub mod term;
 pub mod tolerance;
 pub mod trail;
 
+pub(crate) mod crossover;
 pub(crate) mod dual;
 pub(crate) mod factor;
 pub(crate) mod hash;

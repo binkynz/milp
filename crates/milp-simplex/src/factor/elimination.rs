@@ -347,14 +347,14 @@ impl Kernel {
             return EliminationStage::Sparse;
         }
         let rem = u64::from(active.remaining());
-        if rem < u64::from(tolerance::DENSE_BUMP_MIN_ROWS) {
+        if rem < u64::from(tolerance::DENSE_BUMP_TILE_CAP)
+            || rem > u64::from(tolerance::DENSE_BUMP_MAX_ROWS)
+        {
             return EliminationStage::Sparse;
         }
         let nnz = active.nonzeros();
         let rem_sq = rem.saturating_mul(rem);
-        if rem <= u64::from(tolerance::DENSE_BUMP_MAX_ROWS)
-            && nnz.saturating_mul(4) >= rem_sq.saturating_mul(3)
-        {
+        if nnz.saturating_mul(4) >= rem_sq.saturating_mul(3) {
             EliminationStage::Dense
         } else {
             EliminationStage::Sparse

@@ -97,31 +97,27 @@ pub(crate) fn try_solve_pure_lp(
     )
     .unwrap_or(u32::MAX);
 
-    let (presolved_work, mut pivots_left) = if built_lp.rows() >= 128 && built_lp.columns() >= 128 {
-        match try_solve_presolved(
-            PresolvedSolveCtx {
-                problem,
-                ids: &ids,
-                built_lp: &built_lp,
-                costs_min: &costs_min,
-                offset_min,
-                sense,
-                level0,
-                weights,
-                tick_limit,
-                max_total_pivots,
-                safety_net,
-            },
-            &mut observer,
-        ) {
-            PresolvedOutcome::Completed(outcome) => return DirectLpResult::Completed(outcome),
-            PresolvedOutcome::Fallback {
-                spent_work,
-                pivots_left,
-            } => (spent_work, pivots_left),
-        }
-    } else {
-        (0, max_total_pivots)
+    let (presolved_work, mut pivots_left) = match try_solve_presolved(
+        PresolvedSolveCtx {
+            problem,
+            ids: &ids,
+            built_lp: &built_lp,
+            costs_min: &costs_min,
+            offset_min,
+            sense,
+            level0,
+            weights,
+            tick_limit,
+            max_total_pivots,
+            safety_net,
+        },
+        &mut observer,
+    ) {
+        PresolvedOutcome::Completed(outcome) => return DirectLpResult::Completed(outcome),
+        PresolvedOutcome::Fallback {
+            spent_work,
+            pivots_left,
+        } => (spent_work, pivots_left),
     };
 
     let mut simplex_engine =

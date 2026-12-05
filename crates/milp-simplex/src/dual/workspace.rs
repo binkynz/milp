@@ -186,6 +186,10 @@ impl Workspace {
         std::mem::take(&mut self.priced)
     }
 
+    pub(crate) fn priced_total(&self) -> u64 {
+        self.priced
+    }
+
     // Keeps the partially transformed spike for the factor update that follows the pivot.
     pub(crate) fn ftran_entering(
         &mut self,
