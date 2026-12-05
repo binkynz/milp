@@ -723,6 +723,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "milp-lp"
+version = "0.1.0-dev"
+dependencies = [
+ "milp-core",
+ "milp-exact",
+ "milp-format",
+ "milp-simplex",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
+ "proptest",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "milp-search"
 version = "0.1.0-dev"
 dependencies = [

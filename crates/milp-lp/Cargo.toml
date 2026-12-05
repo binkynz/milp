@@ -1,0 +1,37 @@
+[package]
+name = "milp-lp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Exact-verified LP solver, warm-started node relaxation engine, continuous completion, propagation, and structural analysis"
+readme = "README.md"
+include = ["src/**", "examples/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+keywords = ["lp", "simplex", "exact-arithmetic", "milp", "optimization"]
+categories = ["algorithms", "mathematics", "science"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = []
+
+[dependencies]
+milp-core.workspace = true
+milp-exact = { workspace = true, features = ["bigint"] }
+milp-simplex.workspace = true
+num-bigint.workspace = true
+num-rational.workspace = true
+num-traits.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+milp-format.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

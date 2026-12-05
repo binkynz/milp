@@ -1,0 +1,78 @@
+# milp-lp
+
+Exact-verified linear programming layer for exact mixed-integer linear optimization.
+
+`milp-lp` provides dual simplex solving paired with exact rational basis reconstruction (`milp-exact`), automatic tight-tolerance basis polishing, exact `i128` LP presolve/postsolve with unpresolved fallback, warm-started node LP relaxations (`NodeLp`), continuous completion with held lexicographic objective rows (`Completion`), validity-scoped global structural knowledge (`Structure`), and exact `i128` domain propagation (`propagation`).
+
+## Incremental LP solving
+
+```rust
+use milp_core::{domain, raw};
+use milp_exact::number;
+use milp_lp::solver;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut b = solver::LpBuilder::new();
+    let x = b.add_bounded(0, 10)?;
+    let y = b.add_bounded(0, 10)?;
+    b.add_ge([(x, 1), (y, 1)], 4)?;
+    b.set_objective(raw::RawSense::Minimize, [(x, 3), (y, 2)])?;
+
+    let mut lp = b.build()?;
+    let root = lp.solve()?;
+    assert_eq!(root.verdict(), solver::LpVerdict::Optimal);
+    assert_eq!(root.objective(), Some(&number::Rational::from(8)));
+
+    let mark = lp.mark();
+    lp.tighten(y, solver::Side::Upper, 1)?;
+    let child = lp.solve()?;
+    assert_eq!(child.objective(), Some(&number::Rational::from(11)));
+
+    lp.undo(mark)?;
+    lp.add_row([(x, 1), (y, 2)], domain::Range::AtMost(6))?;
+    let cut = lp.solve()?;
+    assert_eq!(cut.objective(), Some(&number::Rational::from(10)));
+
+    Ok(())
+}
+```
+
+## Exact continuous completion
+
+```rust
+use milp_core::clock;
+use milp_core::model::{builder, column, level, row};
+use milp_exact::number;
+use milp_lp::completion;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut b = builder::Builder::new();
+    let x = b.add_column(column::Column::bounded(0, 5, column::Integrality::Integer)?)?;
+    let y = b.add_column(column::Column::bounded(0, 10, column::Integrality::Continuous)?)?;
+    b.add_row(row::Row::at_least(
+        vec![(x, 2), (y, 3)],
+        7,
+        row::Origin::Model(row::Tag::new(0)),
+    ))?;
+    let obj = b.objective(vec![(x, 1), (y, 2)])?;
+    b.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))?;
+    let problem = b.build();
+
+    let fixed = [completion::FixedVar::new(x, 2)];
+    let costs = [(x, 1), (y, 2)];
+    let req = completion::CompletionRequest::single_level(&problem, &fixed, &costs);
+    let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let res = completion::Completion::complete(&req, &mut clk, None);
+    assert_eq!(res.status, completion::CompletionStatus::Optimal);
+    assert_eq!(res.objective, Some(number::Rational::from(4)));
+
+    Ok(())
+}
+```

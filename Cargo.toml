@@ -16,6 +16,7 @@ milp = { version = "=0.1.0-dev", path = "crates/milp" }
 milp-core = { version = "=0.1.0-dev", path = "crates/milp-core" }
 milp-exact = { version = "=0.1.0-dev", path = "crates/milp-exact", default-features = false }
 milp-format = { version = "=0.1.0-dev", path = "crates/milp-format" }
+milp-lp = { version = "=0.1.0-dev", path = "crates/milp-lp" }
 milp-search = { version = "=0.1.0-dev", path = "crates/milp-search" }
 milp-simplex = { version = "=0.1.0-dev", path = "crates/milp-simplex" }
 milp-testkit = { path = "crates/milp-testkit" }
