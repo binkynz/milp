@@ -11,7 +11,7 @@ use milp_core::lp::boxes;
 use milp_core::lp::structure::slots;
 use milp_core::model::{column, level, problem, row};
 use milp_core::presolve::postsolve;
-use milp_core::space::{self, acceptor, change, hold, point, solution};
+use milp_core::space::{self, acceptor, change, hold, lazy, point, solution};
 
 /// Wraps a caller's domain `A` through a [`postsolve::Postsolve`] reduction map.
 ///
@@ -104,6 +104,18 @@ impl<A: acceptor::Acceptor> acceptor::Acceptor for Crushed<A> {
         let original = self.postsolve.uncrush(point);
 
         self.inner.accept_paced(&original, meter, pace)
+    }
+
+    fn accept_source(
+        &self,
+        point: &point::Point,
+        source: lazy::Source,
+        meter: &mut work::Meter,
+        pace: &mut job::Pace,
+    ) -> Result<proof::Accepted<A::Witness>, acceptor::Refusal> {
+        let original = self.postsolve.uncrush(point);
+
+        self.inner.accept_source(&original, source, meter, pace)
     }
 
     fn rank(&self, witness: &A::Witness) -> solution::Rank {

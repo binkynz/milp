@@ -15,7 +15,7 @@ use milp_core::control::{job, work};
 use milp_core::cut::base;
 use milp_core::invariant;
 use milp_core::model::{column, level, problem, row, tie, value};
-use milp_core::space::{self, acceptor, hold, method, point, solution};
+use milp_core::space::{self, acceptor, hold, lazy as core_lazy, method, point, solution};
 use milp_search::ledger::{self, trace};
 use milp_search::lex::{self, levels};
 use milp_search::member;
@@ -211,13 +211,26 @@ impl acceptor::Acceptor for Oracle {
         meter: &mut work::Meter,
         pace: &mut job::Pace,
     ) -> Result<proof::Accepted<Witness>, acceptor::Refusal> {
+        self.accept_source(pt, core_lazy::Source::Node, meter, pace)
+    }
+
+    fn accept_source(
+        &self,
+        pt: &point::Point,
+        source: core_lazy::Source,
+        meter: &mut work::Meter,
+        pace: &mut job::Pace,
+    ) -> Result<proof::Accepted<Witness>, acceptor::Refusal> {
         if self.fault.tripped() {
             return Err(acceptor::Refusal::unread());
         }
+        let is_node = source == core_lazy::Source::Node;
         let active = self.context.snapshot();
         let mark_undecided = || {
-            self.undecided.add();
-            acceptor::Refusal::new()
+            if is_node {
+                self.undecided.add();
+            }
+            acceptor::Refusal::undecided()
         };
         let completed = completion::Completion::new(&self.problem, active.level, &active.held)
             .complete_paced(pt, pace);
@@ -225,8 +238,9 @@ impl acceptor::Acceptor for Oracle {
             work::Units::new(0),
             completion::Completion::tally(counter::Counters::default(), completed.counters()),
         );
-        let values = match completed.verdict() {
-            completion::Verdict::Met(values) | completion::Verdict::Feasible(values) => values,
+        let (values, least) = match completed.verdict() {
+            completion::Verdict::Met(values) => (values, true),
+            completion::Verdict::Feasible(values) => (values, false),
             completion::Verdict::Refuted => return Err(acceptor::Refusal::new()),
             completion::Verdict::Stopped => return Err(acceptor::Refusal::unread()),
             completion::Verdict::Undecided => return Err(mark_undecided()),
@@ -263,7 +277,14 @@ impl acceptor::Acceptor for Oracle {
         };
         let rank = solution::Rank::new(vec![active_val], witness.ties.clone());
 
-        Ok(proof::Accepted::new(witness, rank))
+        if least {
+            Ok(proof::Accepted::new(witness, rank))
+        } else {
+            if is_node {
+                self.undecided.add();
+            }
+            Ok(proof::Accepted::unproved(witness, rank))
+        }
     }
 
     fn rank(&self, witness: &Witness) -> solution::Rank {
@@ -323,6 +344,16 @@ impl acceptor::Acceptor for Accepting {
         pace: &mut job::Pace,
     ) -> Result<proof::Accepted<Witness>, acceptor::Refusal> {
         self.oracle.accept_paced(pt, meter, pace)
+    }
+
+    fn accept_source(
+        &self,
+        pt: &point::Point,
+        source: core_lazy::Source,
+        meter: &mut work::Meter,
+        pace: &mut job::Pace,
+    ) -> Result<proof::Accepted<Witness>, acceptor::Refusal> {
+        self.oracle.accept_source(pt, source, meter, pace)
     }
 
     fn rank(&self, witness: &Witness) -> solution::Rank {

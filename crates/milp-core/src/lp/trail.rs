@@ -621,6 +621,18 @@ impl lp::NodeLp {
     ) -> Result<(), invariant::Error> {
         Renewal::new(self).renew(mark, snapshot)
     }
+
+    /// Restores the engine to a sound iterate at `mark` with `snapshot` after an engine invariant
+    /// fault, unwinding the trail and clearing the cached loaded basis without re-solving.
+    ///
+    /// Fails with [`invariant::Error`] if engine renewal fails or boxes diverge from the trail.
+    pub fn reset_on_fault(
+        &mut self,
+        mark: lp::Mark,
+        snapshot: &basis::Snapshot,
+    ) -> Result<(), invariant::Error> {
+        Renewal::new(self).reset_only(mark, snapshot)
+    }
 }
 
 pub(crate) struct Trailing<'a> {
@@ -981,6 +993,29 @@ struct Renewal<'a> {
 impl<'a> Renewal<'a> {
     fn new(lp: &'a mut lp::NodeLp) -> Renewal<'a> {
         Renewal { lp }
+    }
+
+    fn reset_only(
+        self,
+        mark: lp::Mark,
+        snapshot: &basis::Snapshot,
+    ) -> Result<(), invariant::Error> {
+        let at = &"search::lp::reset_on_fault";
+        let ranges_changed = self.lp.trail.position().ranges() != mark.trail().ranges();
+        self.lp
+            .engine
+            .renew(mark.engine(), snapshot)
+            .map_err(|error| invariant::Error::engine(at, &error))?;
+        self.lp.trail.truncate(mark.trail());
+        self.lp.loaded = None;
+        if ranges_changed {
+            self.lp.formulation.bump_row_version();
+        }
+        if !self.lp.consistent() {
+            return Err(invariant::Error::new(&"search::lp::reset_on_fault boxes"));
+        }
+
+        Ok(())
     }
 
     fn renew(self, mark: lp::Mark, snapshot: &basis::Snapshot) -> Result<(), invariant::Error> {

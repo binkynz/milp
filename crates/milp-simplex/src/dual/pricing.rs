@@ -121,7 +121,7 @@ pub(crate) mod account {
     }
 
     // The nonzeros of what pivots' own solves returned: τ, ρ_r, α_q, the pivot row, and the rest
-    // beside τ and the pivot row (ρ_r, α_q, and the flips' column), summed over pivots.
+    // beside τ (ρ_r, α_q, the flips' column, and the pivot row), summed over pivots.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) struct Solved {
         tau: u64,

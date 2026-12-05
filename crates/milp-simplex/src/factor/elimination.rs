@@ -578,12 +578,11 @@ impl DenseBump {
 
         let mut scanned = 0_u64;
         for step in 0..k {
-            let Some((best_r, best_c, step_scanned)) =
-                self.find_pivot(step, k, threshold, missing)?
-            else {
+            let (found, step_scanned) = self.find_pivot(step, k, threshold, missing)?;
+            scanned = scanned.saturating_add(step_scanned);
+            let Some((best_r, best_c)) = found else {
                 return Ok((Completion::Stuck, scanned));
             };
-            scanned = scanned.saturating_add(step_scanned);
 
             self.swap_lines(step, best_r, best_c, k, missing)?;
             let piv_row_id = *self.row_ids.get(step).ok_or(missing)?;
@@ -633,15 +632,15 @@ impl DenseBump {
         k: usize,
         threshold: f64,
         missing: invariant::Error,
-    ) -> Result<Option<(usize, usize, u64)>, invariant::Error> {
+    ) -> Result<(Option<(usize, usize)>, u64), invariant::Error> {
         let mut scanned = 0_u64;
-        let mut fallback: Option<(f64, index::Row, usize, usize)> = None;
+        let mut fallback: Option<(f64, index::Row, index::Position, usize, usize)> = None;
         for c in step..k {
             let mut best: Option<(f64, index::Row, usize)> = None;
             for r in step..k {
                 let abs_val = self.matrix.get(r * k + c).ok_or(missing)?.abs();
                 scanned = scanned.saturating_add(1);
-                if abs_val < tolerance::LU_PIVOT_ABSOLUTE || abs_val.is_nan() {
+                if !abs_val.is_finite() || abs_val < tolerance::LU_PIVOT_ABSOLUTE {
                     continue;
                 }
                 let row_id = *self.row_ids.get(r).ok_or(missing)?;
@@ -663,27 +662,36 @@ impl DenseBump {
                 .get(best_r * k + step..best_r * k + k)
                 .ok_or(missing)?;
             let mut row_max = col_max;
+            let mut row_finite = true;
             for &v in row_slice {
                 let a = v.abs();
+                if !a.is_finite() {
+                    row_finite = false;
+                    break;
+                }
                 if a > row_max {
                     row_max = a;
                 }
             }
             scanned = scanned.saturating_add((k - step) as u64);
-            if col_max >= threshold * row_max {
-                return Ok(Some((best_r, c, scanned)));
+            if !row_finite {
+                return Ok((None, scanned));
             }
+            if col_max >= threshold * row_max {
+                return Ok((Some((best_r, c)), scanned));
+            }
+            let col_pos = *self.col_pos.get(c).ok_or(missing)?;
             let better_fb = match fallback {
                 None => true,
-                Some((f_abs, f_id, _, f_c)) => {
-                    col_max > f_abs || (col_max == f_abs && (best_row_id, c) < (f_id, f_c))
+                Some((f_abs, f_id, f_pos, _, _)) => {
+                    col_max > f_abs || (col_max == f_abs && (best_row_id, col_pos) < (f_id, f_pos))
                 }
             };
             if better_fb {
-                fallback = Some((col_max, best_row_id, best_r, c));
+                fallback = Some((col_max, best_row_id, col_pos, best_r, c));
             }
         }
-        Ok(fallback.map(|(_, _, r, c)| (r, c, scanned)))
+        Ok((fallback.map(|(_, _, _, r, c)| (r, c)), scanned))
     }
 
     fn swap_lines(

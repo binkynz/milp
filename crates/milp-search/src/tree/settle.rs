@@ -380,7 +380,7 @@ mod closing {
             (mut optimum, domain): (settle::Optimum, domain::Domain),
             objective: &objective::Objective,
             (rounds, cutoff): (settle::Rounds, Option<i64>),
-            rows: Vec<(lazy::Id, row::Row)>,
+            (rows, attempt_cert): (Vec<(lazy::Id, row::Row)>, settle::Certification),
         ) -> (
             Result<settle::Decided, invariant::Error>,
             Vec<(lazy::Id, row::Row)>,
@@ -421,11 +421,13 @@ mod closing {
             // An integral vertex was submitted above; one off a fixed column was not, and the node
             // may close only on the domain's verdict on its box's one assignment.
             let integral = optimum.vertex().integral(self.lp.formulation().map());
+            let mut cert = attempt_cert;
             let (rows, more) = match pending == settle::Pending::Exhausted && !integral {
                 true => {
-                    let (exhausted, more) =
+                    let (exhausted, exh_cert, more) =
                         heuristic::Dive::new(self.lp, self.shared, cutoff, self.context)
-                            .exhausted(optimum.vertex(), &domain);
+                            .exhausted_certified(optimum.vertex(), &domain);
+                    cert = exh_cert;
                     match exhausted {
                         Ok(exhausted) => (
                             rows.into_iter().chain(exhausted).collect(),
@@ -435,6 +437,12 @@ mod closing {
                     }
                 }
                 false => (rows, charged),
+            };
+            let pending = match (pending, rows.is_empty(), cert) {
+                (settle::Pending::Exhausted, true, settle::Certification::Unproved) => {
+                    settle::Pending::Stuck
+                }
+                (other, _, _) => other,
             };
 
             let open = settle::Decided::Open {
@@ -895,16 +903,17 @@ where
             }
             pumped = work;
         }
-        let (dived, spent) = heuristic::Dive::new(self.lp, self.shared, cutoff, self.context)
-            .with_pseudocosts(self.pseudocosts.as_deref())
-            .with_fixpoint(self.tree.current_fixpoint())
-            .attempt(
-                &node,
-                optimum.vertex(),
-                self.tree,
-                objective.grid(),
-                rounds.pass(),
-            );
+        let (dived, attempt_cert, spent) =
+            heuristic::Dive::new(self.lp, self.shared, cutoff, self.context)
+                .with_pseudocosts(self.pseudocosts.as_deref())
+                .with_fixpoint(self.tree.current_fixpoint())
+                .attempt_certified(
+                    &node,
+                    optimum.vertex(),
+                    self.tree,
+                    objective.grid(),
+                    rounds.pass(),
+                );
         let spent = spent.add(pumped);
         let rows = match dived {
             Ok(rows) => rows,
@@ -921,8 +930,13 @@ where
                 basis,
             );
         }
-        let (decided, rows, more) =
-            self.settle(node, (optimum, domain), objective, (rounds, cutoff), rows);
+        let (decided, rows, more) = self.settle(
+            node,
+            (optimum, domain),
+            objective,
+            (rounds, cutoff),
+            (rows, attempt_cert),
+        );
 
         (
             decided.map(|decided| Decided::rejected(decided, rows)),
@@ -1154,6 +1168,15 @@ pub enum Pass {
     Again,
 }
 
+/// Whether a leaf node's domain point completion certified optimality or remained unproved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Certification {
+    /// Completion proved optimality (or the candidate did not originate from an exhausted node).
+    Proved,
+    /// Completion could not certify continuous optimality or decide feasibility; leaf stays stuck.
+    Unproved,
+}
+
 /// Remaining branching work after a node's optimum has been settled.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pending {
@@ -1161,6 +1184,8 @@ pub enum Pending {
     Chosen(Option<branch::Choice>),
     /// Every integer column is fixed; the node closes after exhausting its unique integer point.
     Exhausted,
+    /// Every integer column is fixed, but completion remained unproved; node stays stuck at its bound.
+    Stuck,
     /// Fractional candidates awaiting reliability branching / strong-branch probing.
     Scan(Vec<branch::Candidate>),
 }

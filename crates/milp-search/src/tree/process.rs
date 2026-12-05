@@ -14,7 +14,7 @@ pub(crate) mod choosing {
 
     use crate::branch::reliability;
     use crate::branch::{self, pseudocost, strong};
-    use crate::tree::{self, closing, context, lowered, process, settings, settle};
+    use crate::tree::{self, closing, context, lowered, process, settings, settle, visit};
 
     // Choosing a node's branching once its optimum decided what it could: by pseudocosts alone, or
     // by strong branching across actions, and solving the node again when probing narrowed it.
@@ -81,6 +81,14 @@ pub(crate) mod choosing {
                 settle::Pending::Chosen(choice) => choice,
                 // Closed as a node with nothing below it, as one with no branching left is.
                 settle::Pending::Exhausted => None,
+                settle::Pending::Stuck => {
+                    return (
+                        Ok(process::Advanced::Settled(visit::Visited::Stuck(
+                            node.bound(),
+                        ))),
+                        none,
+                    );
+                }
                 settle::Pending::Scan(candidates)
                     if rounds.probes()
                         && settings
@@ -492,7 +500,7 @@ pub(crate) mod deciding {
             let unproved = matches!(
                 decided,
                 settle::Decided::Open {
-                    pending: settle::Pending::Exhausted,
+                    pending: settle::Pending::Exhausted | settle::Pending::Stuck,
                     ..
                 }
             ) && entered == 0
@@ -652,10 +660,11 @@ pub(crate) mod guarding {
     use milp_core::cut::{node as cut_node, pool, round};
     use milp_core::invariant;
     use milp_core::lp::{self, vertex};
-    use milp_core::model::row;
+    use milp_core::model::{column, row};
     use milp_core::space::shared;
 
-    use crate::node;
+    use crate::branch;
+    use crate::node::{self, fork};
     use crate::tree::holdout::scan;
     use crate::tree::process::{choosing, deciding};
     use crate::tree::settle::solving;
@@ -897,10 +906,17 @@ pub(crate) mod guarding {
                     ..self
                 })),
                 settle::Solved::Broken => {
-                    step.lp.forget();
-                    match self.node.depth() > 0 && step.tree.open() > 0 {
-                        true => settled(visit::Visited::Stuck(self.node.bound())),
-                        false => Err(at()),
+                    if self.node.depth() > 0
+                        && step.tree.open() > 0
+                        && let Some(snapshot) = self.node.basis()
+                    {
+                        match step.lp.reset_on_fault(step.tree.root().mark(), snapshot) {
+                            Ok(()) => settled(visit::Visited::Stuck(self.node.bound())),
+                            Err(_) => Err(at()),
+                        }
+                    } else {
+                        step.lp.forget();
+                        Err(at())
                     }
                 }
                 settle::Solved::Infeasible | settle::Solved::Cutoff => {
@@ -921,11 +937,56 @@ pub(crate) mod guarding {
                     settled(visit::Visited::Pruned)
                 }
                 settle::Solved::Unfinished(bound) => {
-                    step.lp.forget();
-                    settled(match self.node.attempt() {
-                        node::Attempt::First => visit::Visited::Retry(self.node.retried(bound)),
-                        node::Attempt::Retry => visit::Visited::Stuck(self.node.bound().max(bound)),
-                    })
+                    let branch_bound = self.node.bound().max(bound);
+                    let fallback_branch = (self.node.attempt() == node::Attempt::Retry
+                        && self.node.depth() == 0
+                        && step.tree.open() == 0)
+                        .then(|| {
+                            let map = step.lp.formulation().map();
+                            let values: Vec<f64> = if let Some(root_pt) = step.tree.root().point() {
+                                map.columns()
+                                    .map(|(col, _)| {
+                                        u32::try_from(col.slot())
+                                            .ok()
+                                            .and_then(|slot| root_pt.value(column::Id::new(slot)))
+                                            .unwrap_or(0.0)
+                                    })
+                                    .collect()
+                            } else if let Some(iter) = step.lp.engine().iterate() {
+                                map.columns()
+                                    .map(|(col, _)| iter.value(col.column()).unwrap_or(0.0))
+                                    .collect()
+                            } else {
+                                self.domain
+                                    .boxes()
+                                    .iter()
+                                    .map(|interval| {
+                                        0.5 * (interval.lower() as f64 + interval.upper() as f64)
+                                    })
+                                    .collect()
+                            };
+                            let vertex = vertex::Vertex::new(values);
+                            branch::Branching::new(step.lp.formulation())
+                                .fallback(&vertex, &self.domain)
+                        })
+                        .flatten();
+                    if let Some(candidate) = fallback_branch {
+                        let basis = step.lp.keep(step.tree.weights());
+                        step.lp.forget();
+                        settled(visit::Visited::Branched(fork::Fork::new(
+                            self.node,
+                            candidate,
+                            basis,
+                            fork::Child::new(branch_bound, None),
+                            fork::Child::new(branch_bound, None),
+                        )))
+                    } else {
+                        step.lp.forget();
+                        settled(match self.node.attempt() {
+                            node::Attempt::First => visit::Visited::Retry(self.node.retried(bound)),
+                            node::Attempt::Retry => visit::Visited::Stuck(branch_bound),
+                        })
+                    }
                 }
                 settle::Solved::Optimal {
                     bound,

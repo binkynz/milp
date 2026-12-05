@@ -13,7 +13,7 @@ use milp_core::cut::base;
 use milp_core::invariant;
 use milp_core::model::{column, level, problem, row};
 use milp_core::presolve::{outcome, postsolve, settings};
-use milp_core::space::{self, acceptor, change, hold, method, point, solution};
+use milp_core::space::{self, acceptor, change, hold, lazy, method, point, solution};
 
 use crate::member::{self, crushed};
 
@@ -69,6 +69,16 @@ impl<A: acceptor::Acceptor> acceptor::Acceptor for Domain<A> {
         pace: &mut job::Pace,
     ) -> Result<proof::Accepted<A::Witness>, acceptor::Refusal> {
         self.inner.accept_paced(point, meter, pace)
+    }
+
+    fn accept_source(
+        &self,
+        point: &point::Point,
+        source: lazy::Source,
+        meter: &mut work::Meter,
+        pace: &mut job::Pace,
+    ) -> Result<proof::Accepted<A::Witness>, acceptor::Refusal> {
+        self.inner.accept_source(point, source, meter, pace)
     }
 
     fn rank(&self, witness: &A::Witness) -> solution::Rank {

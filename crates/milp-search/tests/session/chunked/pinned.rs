@@ -61,21 +61,21 @@ spread-100x200-s3-A: pivots 936, chunked 936 in 67 chunks, raises 0, cycles 0
 spread-100x200-s3-B: pivots 166, chunked 166 in 13 chunks, raises 0, cycles 0
 few-250x500-s1-A: pivots 965, chunked 965 in 69 chunks, raises 0, cycles 0
 few-250x500-s1-B: pivots 463, chunked 463 in 33 chunks, raises 0, cycles 0
-many-250x500-s1-A: pivots 3364, chunked 3364 in 237 chunks, raises 0, cycles 0
+many-250x500-s1-A: pivots 3408, chunked 3408 in 240 chunks, raises 0, cycles 0
 many-250x500-s1-B: pivots 475, chunked 475 in 34 chunks, raises 0, cycles 0
-spread-250x500-s1-A: pivots 2823, chunked 2823 in 199 chunks, raises 0, cycles 0
+spread-250x500-s1-A: pivots 2792, chunked 2792 in 196 chunks, raises 0, cycles 0
 spread-250x500-s1-B: pivots 416, chunked 416 in 31 chunks, raises 0, cycles 0
 few-250x500-s2-A: pivots 931, chunked 931 in 66 chunks, raises 0, cycles 0
 few-250x500-s2-B: pivots 469, chunked 469 in 34 chunks, raises 0, cycles 0
-many-250x500-s2-A: pivots 3547, chunked 3547 in 249 chunks, raises 0, cycles 0
+many-250x500-s2-A: pivots 3498, chunked 3498 in 246 chunks, raises 0, cycles 0
 many-250x500-s2-B: pivots 477, chunked 477 in 34 chunks, raises 0, cycles 0
-spread-250x500-s2-A: pivots 3231, chunked 3231 in 227 chunks, raises 0, cycles 0
+spread-250x500-s2-A: pivots 3150, chunked 3150 in 222 chunks, raises 0, cycles 0
 spread-250x500-s2-B: pivots 427, chunked 427 in 31 chunks, raises 0, cycles 0
 few-250x500-s3-A: pivots 895, chunked 895 in 63 chunks, raises 0, cycles 0
 few-250x500-s3-B: pivots 472, chunked 472 in 34 chunks, raises 0, cycles 0
-many-250x500-s3-A: pivots 3807, chunked 3807 in 268 chunks, raises 0, cycles 0
+many-250x500-s3-A: pivots 3868, chunked 3868 in 272 chunks, raises 0, cycles 0
 many-250x500-s3-B: pivots 477, chunked 477 in 34 chunks, raises 0, cycles 0
-spread-250x500-s3-A: pivots 3044, chunked 3044 in 214 chunks, raises 0, cycles 0
+spread-250x500-s3-A: pivots 3049, chunked 3049 in 215 chunks, raises 0, cycles 0
 spread-250x500-s3-B: pivots 408, chunked 408 in 30 chunks, raises 0, cycles 0
 ";
 
@@ -84,41 +84,41 @@ spread-250x500-s3-B: pivots 408, chunked 408 in 30 chunks, raises 0, cycles 0
 pub const LARGEST: [(&str, u64); 18] = [
     ("few-500x1000-s1-A", 1_829),
     ("few-500x1000-s1-B", 937),
-    ("many-500x1000-s1-A", 8_831),
+    ("many-500x1000-s1-A", 9_551),
     ("many-500x1000-s1-B", 943),
-    ("spread-500x1000-s1-A", 6_275),
+    ("spread-500x1000-s1-A", 6_195),
     ("spread-500x1000-s1-B", 826),
     ("few-500x1000-s2-A", 1_798),
     ("few-500x1000-s2-B", 934),
-    ("many-500x1000-s2-A", 8_355),
+    ("many-500x1000-s2-A", 8_721),
     ("many-500x1000-s2-B", 934),
-    ("spread-500x1000-s2-A", 6_271),
+    ("spread-500x1000-s2-A", 6_175),
     ("spread-500x1000-s2-B", 846),
     ("few-500x1000-s3-A", 1_833),
     ("few-500x1000-s3-B", 939),
-    ("many-500x1000-s3-A", 9_379),
+    ("many-500x1000-s3-A", 9_294),
     ("many-500x1000-s3-B", 939),
-    ("spread-500x1000-s3-A", 6_852),
+    ("spread-500x1000-s3-A", 6_786),
     ("spread-500x1000-s3-B", 838),
 ];
 
 pub const LARGEST_LINES: &str = "\
 few-500x1000-s1-A: pivots 1829, chunked 1829 in 129 chunks, raises 0, cycles 0
 few-500x1000-s1-B: pivots 937, chunked 937 in 67 chunks, raises 0, cycles 0
-many-500x1000-s1-A: pivots 8831, chunked 8831 in 619 chunks, raises 0, cycles 0
+many-500x1000-s1-A: pivots 9551, chunked 9551 in 670 chunks, raises 0, cycles 0
 many-500x1000-s1-B: pivots 943, chunked 943 in 67 chunks, raises 0, cycles 0
-spread-500x1000-s1-A: pivots 6275, chunked 6275 in 440 chunks, raises 0, cycles 0
+spread-500x1000-s1-A: pivots 6195, chunked 6195 in 434 chunks, raises 0, cycles 0
 spread-500x1000-s1-B: pivots 826, chunked 826 in 59 chunks, raises 0, cycles 0
 few-500x1000-s2-A: pivots 1798, chunked 1798 in 127 chunks, raises 0, cycles 0
 few-500x1000-s2-B: pivots 934, chunked 934 in 67 chunks, raises 0, cycles 0
-many-500x1000-s2-A: pivots 8355, chunked 8355 in 586 chunks, raises 0, cycles 0
+many-500x1000-s2-A: pivots 8721, chunked 8721 in 612 chunks, raises 0, cycles 0
 many-500x1000-s2-B: pivots 934, chunked 934 in 67 chunks, raises 0, cycles 0
-spread-500x1000-s2-A: pivots 6271, chunked 6271 in 440 chunks, raises 0, cycles 0
+spread-500x1000-s2-A: pivots 6175, chunked 6175 in 433 chunks, raises 0, cycles 0
 spread-500x1000-s2-B: pivots 846, chunked 846 in 60 chunks, raises 0, cycles 0
 few-500x1000-s3-A: pivots 1833, chunked 1833 in 130 chunks, raises 0, cycles 0
 few-500x1000-s3-B: pivots 939, chunked 939 in 67 chunks, raises 0, cycles 0
-many-500x1000-s3-A: pivots 9379, chunked 9379 in 657 chunks, raises 0, cycles 0
+many-500x1000-s3-A: pivots 9294, chunked 9294 in 651 chunks, raises 0, cycles 0
 many-500x1000-s3-B: pivots 939, chunked 939 in 67 chunks, raises 0, cycles 0
-spread-500x1000-s3-A: pivots 6852, chunked 6852 in 481 chunks, raises 0, cycles 0
+spread-500x1000-s3-A: pivots 6786, chunked 6786 in 476 chunks, raises 0, cycles 0
 spread-500x1000-s3-B: pivots 838, chunked 838 in 60 chunks, raises 0, cycles 0
 ";

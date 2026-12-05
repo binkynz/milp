@@ -5138,8 +5138,8 @@ pub mod search_modes {
         /// No per-node cumulative probe cap.
         #[default]
         Off,
-        /// Depth-scaled cumulative probe cap (`8 * grain` at root, `2 * grain` at `depth > 0`,
-        /// halved to `1 * grain` once probes reach `1/3` of node work).
+        /// Leave `depth == 0` uncapped and cap cumulative probe work per node at `2 * grain` when
+        /// `depth > 0`, halved to `1 * grain` once probes reach `1/3` of node work.
         DepthScaled,
     }
 

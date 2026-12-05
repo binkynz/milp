@@ -1,5 +1,6 @@
 //! Exact candidate evaluator gating every primal heuristic proposal.
 
+use milp_core::certificate::proof;
 use milp_core::control::{job, tally, work};
 use milp_core::model::{column, problem, row};
 use milp_core::space::{self, acceptor, lazy, point, solution};
@@ -105,7 +106,8 @@ impl Evaluator {
             );
         }
         if problem.families().is_empty() {
-            let result = Evaluator::accepted(&point, post, acceptor, incumbent, (meter, pace));
+            let result =
+                Evaluator::accepted(source, &point, post, acceptor, incumbent, (meter, pace));
             return candidate::Checked::new(
                 source,
                 result,
@@ -120,7 +122,7 @@ impl Evaluator {
             let result = completed
                 .ok_or(candidate::Rejection::Infeasible)
                 .and_then(|point| {
-                    Evaluator::accepted(&point, post, acceptor, incumbent, (meter, pace))
+                    Evaluator::accepted(source, &point, post, acceptor, incumbent, (meter, pace))
                 });
             return candidate::Checked::new(source, result, rows, judged_by, families);
         }
@@ -133,7 +135,7 @@ impl Evaluator {
             })
             .ok_or(candidate::Rejection::Infeasible)
             .and_then(|point| {
-                Evaluator::accepted(&point, post, acceptor, incumbent, (meter, pace))
+                Evaluator::accepted(source, &point, post, acceptor, incumbent, (meter, pace))
             });
 
         candidate::Checked::new(source, result, rows, candidate::Judged::Rejected, families)
@@ -230,6 +232,7 @@ impl Evaluator {
     // The point mapped back through the reductions, accepted by the domain and ranked against the
     // incumbent.
     fn accepted<A: acceptor::Acceptor, U: space::Uncrush>(
+        source: lazy::Source,
         point: &point::Point,
         post: &U,
         acceptor: &A,
@@ -238,9 +241,13 @@ impl Evaluator {
     ) -> Result<solution::Solution<A::Witness>, candidate::Rejection> {
         let original = post.uncrush(point);
         let accepted = acceptor
-            .accept_paced(&original, meter, pace)
+            .accept_source(&original, source, meter, pace)
             .map_err(candidate::Rejection::Refused)?;
         if incumbent.is_some_and(|incumbent| *incumbent <= *accepted.rank()) {
+            if accepted.optimality() == proof::Optimality::Unproved {
+                return Err(candidate::Rejection::Refused(acceptor::Refusal::undecided()));
+            }
+
             return Err(candidate::Rejection::NotBetter);
         }
 

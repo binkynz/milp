@@ -66,6 +66,32 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   execution, and tightened strict prefix budget accounting across `Steered`, `Cutoff`, and
   `Rescue`.
 
+- `feat(simplex,milp)`: added GCD-normalized scaled-parallel LP column merging
+  (`presolve::ParallelKind`, `presolve::Reduction::ParallelScaledMerged`) with exact rational
+  postsolve reconstruction (`PostsolveStack::restore_dyadic`) and `BigInt` verification.
+- `feat(presolve)`: added dual-fix-before-clique ordering, pre-parallel equality doubleton
+  contraction, live-column clique gating (`ColumnScope::Live`) with enlarged clique/row limits and
+  `ProbeYieldGate(32)`, and singleton equality bound-to-range substitution
+  (`Record::BoundSubstituted`, `Change::BoundSubstitute`) with full `Replay` and `Chain`
+  verification.
+- `feat(cut)`: expanded CGLP disjunction/column/pivot caps with Gomory cut deduplication and
+  stall stopping, added pure-continuous chain bases and unbounded continuous elimination in C-MIR
+  with fractional divisor seeding, added bounded-first one-sided unbounded `ZeroHalf` separation,
+  and added selective multi-divisor `StrongCg` integer strengthening.
+- `feat(search)`: added depth-decayed lookahead (`LookaheadSchedule`, keeping default
+  `LookaheadSchedule::Fixed`), per-node probe work caps (`NodeProbeCap::DepthScaled` default),
+  `PreLpScope`, `WalkFocus`, and Phase-II objective polishing (`PhaseTwoResult`),
+  switched defaults to `HybridMode::UnobservedOnly` and `Thrift::Share(7/8, 8)`, added
+  batch-confidence mixed LP diving, and distinguished node-leaf completion proof obligations
+  (`proof::Optimality`, `Refusal::undecided`, `Acceptor::accept_source`) so unproved or
+  undecided exhausted leaves remain `Visited::Stuck` and preserve valid LP dual bounds.
+- `fix(simplex,core,search)`: bounded Devex stall cooldown (`Standing::Cooling`), added dense
+  trailing-block LU factorization (`16..=128` rows, `>= 75%` density), guarded `NaN`/non-finite
+  entries and scan accounting in `DenseBump`, added `NodeLp::reset_on_fault` (`Engine::renew`)
+  for sound single-node `Solved::Broken` recovery, added root retry fallback branching on
+  unfinished root LP solves, and avoided duplicate selective `StrongCg` runs when
+  `Family::StrongCg` is enabled.
+
 ### Changed
 
 - `perf(simplex,lp)`: added sparse `Etas` row/pivot linking, dense/hole-compacted `Upper` order

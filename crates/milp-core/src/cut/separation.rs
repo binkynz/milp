@@ -795,7 +795,8 @@ impl Separation {
                 cut::Family::Mir => {
                     const MIN_SELECTIVE_CG_ROWS: usize = 16;
                     const MIN_SELECTIVE_CG_COLS: usize = 16;
-                    let mode = match lp.formulation().rows().len() >= MIN_SELECTIVE_CG_ROWS
+                    let mode = match !run.families.runs(cut::Family::StrongCg)
+                        && lp.formulation().rows().len() >= MIN_SELECTIVE_CG_ROWS
                         && run.boxes.columns().len() >= MIN_SELECTIVE_CG_COLS
                     {
                         true => mir::SelectiveStrongCg::On,

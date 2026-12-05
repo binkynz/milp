@@ -2753,11 +2753,26 @@ pub(crate) mod substitute {
         BoundToRange,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TermIntegrality {
+        AllInteger,
+        Mixed,
+    }
+
+    impl TermIntegrality {
+        fn all_integer(flag: bool) -> TermIntegrality {
+            match flag {
+                true => TermIntegrality::AllInteger,
+                false => TermIntegrality::Mixed,
+            }
+        }
+    }
+
     struct SingletonEquality<'a> {
         eff_rhs: i128,
         live: &'a [(u32, i64)],
-        fixed_all_int: bool,
-        live_all_int: bool,
+        fixed: TermIntegrality,
+        live_terms: TermIntegrality,
     }
 
     impl Substitute {
@@ -3055,20 +3070,20 @@ pub(crate) mod substitute {
                     if live.len() < 2 {
                         continue;
                     }
-                    let live_all_int = live.iter().all(|&(slot, _)| {
+                    let live_terms = TermIntegrality::all_integer(live.iter().all(|&(slot, _)| {
                         usize::try_from(slot)
                             .ok()
                             .and_then(|idx| working.integrality().get(idx))
                             == Some(&column::Integrality::Integer)
-                    });
+                    }));
                     let singleton = match Substitute::select_singleton_pivot(
                         working,
                         row_slot,
                         SingletonEquality {
                             eff_rhs,
                             live: &live,
-                            fixed_all_int,
-                            live_all_int,
+                            fixed: TermIntegrality::all_integer(fixed_all_int),
+                            live_terms,
                         },
                         limit,
                         pace,
@@ -3142,7 +3157,9 @@ pub(crate) mod substitute {
                 let Some(&kind_k) = working.integrality().get(col_idx) else {
                     continue;
                 };
-                if kind_k == column::Integrality::Integer && !(eq.fixed_all_int && eq.live_all_int)
+                if kind_k == column::Integrality::Integer
+                    && !(eq.fixed == TermIntegrality::AllInteger
+                        && eq.live_terms == TermIntegrality::AllInteger)
                 {
                     continue;
                 }
@@ -3214,6 +3231,15 @@ pub(crate) mod substitute {
                     )
                     .is_some(),
                     SingletonMode::BoundToRange => {
+                        let row_entries = working
+                            .rows()
+                            .get(row_idx)
+                            .map_or(0, |listed| listed.entries());
+                        working.charge(row_entries);
+                        let status = pace.step(tally::Tally::read(row_entries), row_entries.max(1));
+                        if status != job::Verdict::Go {
+                            return Err(status);
+                        }
                         working.rows().get(row_idx).is_some_and(|listed| {
                             substitute::SubMath::extract_bound_substitution(
                                 listed.terms(),

@@ -11,17 +11,41 @@ use milp_simplex::{certificate, row as engine_row};
 use crate::model::{column, level, problem, row, value};
 use crate::space::{hold, lazy, solution, validity};
 
+/// Whether an accepted point's continuous completion is proved optimal or primal-feasible only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Optimality {
+    /// Continuous variables are proved dual-optimal for the fixed integer assignment.
+    #[default]
+    Proved,
+    /// Primal feasibility holds, but continuous dual optimality was not certified.
+    Unproved,
+}
+
 /// A feasible point accepted by the caller's domain, paired with its caller witness and rank.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Accepted<W> {
     witness: W,
     rank: solution::Rank,
+    optimality: Optimality,
 }
 
 impl<W> Accepted<W> {
-    /// Creates an acceptance proof from `witness` and `rank`.
+    /// Creates an acceptance proof from `witness` and `rank` with proved continuous optimality.
     pub fn new(witness: W, rank: solution::Rank) -> Accepted<W> {
-        Accepted { witness, rank }
+        Accepted {
+            witness,
+            rank,
+            optimality: Optimality::Proved,
+        }
+    }
+
+    /// Creates an acceptance proof whose primal point holds, without proved continuous optimality.
+    pub fn unproved(witness: W, rank: solution::Rank) -> Accepted<W> {
+        Accepted {
+            witness,
+            rank,
+            optimality: Optimality::Unproved,
+        }
     }
 
     /// Borrows the caller's solution witness.
@@ -37,6 +61,11 @@ impl<W> Accepted<W> {
     /// Returns the solution's comparison rank.
     pub fn rank(&self) -> &solution::Rank {
         &self.rank
+    }
+
+    /// Returns whether continuous optimality was certified alongside primal feasibility.
+    pub fn optimality(&self) -> Optimality {
+        self.optimality
     }
 }
 

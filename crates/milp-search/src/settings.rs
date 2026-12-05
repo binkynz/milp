@@ -290,7 +290,7 @@ impl Default for Settings {
                     ..search_settings::Lp::default()
                 },
                 branching: search_settings::Branching {
-                    lookahead_schedule: search_settings::LookaheadSchedule::DepthDecayed,
+                    lookahead_schedule: search_settings::LookaheadSchedule::Fixed,
                     thrift: search_settings::Thrift::Share {
                         share: ratio::Ratio::new(
                             Settings::THRIFT_SHARE.0,

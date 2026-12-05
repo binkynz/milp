@@ -39,7 +39,6 @@
     },
     "reliability": 4,
     "lookahead": 8,
-    "lookahead_schedule": "depth_decayed",
     "strong_pivots": 32,
     "thrift": {
       "share": {

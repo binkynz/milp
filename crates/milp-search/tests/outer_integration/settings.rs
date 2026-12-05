@@ -82,7 +82,7 @@ fn the_calibrated_settings_are_the_measured_ones() {
                 ..milp_search::tree::settings::Lp::default()
             },
             branching: milp_search::tree::settings::Branching {
-                lookahead_schedule: milp_search::tree::settings::LookaheadSchedule::DepthDecayed,
+                lookahead_schedule: milp_search::tree::settings::LookaheadSchedule::Fixed,
                 thrift: milp_search::tree::settings::Thrift::Share {
                     share: milp_core::model::ratio::Ratio::new(7, 8).unwrap(),
                     pivots: milp_core::lp::pivots::Pivots::new(8),

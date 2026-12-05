@@ -2664,4 +2664,192 @@ mod tests {
         assert!(ended);
         assert!(core_shared::Shared::value(&shared).is_some());
     }
+
+    #[test]
+    fn unproved_or_undecided_exhausted_leaf_stays_stuck_and_preserves_lp_bound() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Reply {
+            UnprovedRank(i128),
+            Undecided,
+        }
+
+        #[derive(Clone)]
+        struct LeafOracle {
+            reply: Reply,
+        }
+
+        impl acceptor::Acceptor for LeafOracle {
+            type Witness = point::Point;
+
+            fn accept(
+                &self,
+                point: &point::Point,
+                _meter: &mut work::Meter,
+            ) -> Result<proof::Accepted<point::Point>, acceptor::Refusal> {
+                match self.reply {
+                    Reply::UnprovedRank(v) => Ok(proof::Accepted::unproved(
+                        point.clone(),
+                        solution::Rank::new(vec![value::Value::from(v)], Vec::new()),
+                    )),
+                    Reply::Undecided => Err(acceptor::Refusal::undecided()),
+                }
+            }
+
+            fn rank(&self, witness: &point::Point) -> solution::Rank {
+                let v = match self.reply {
+                    Reply::UnprovedRank(v) => v,
+                    Reply::Undecided => 20,
+                };
+                let _ = witness;
+                solution::Rank::new(vec![value::Value::from(v)], Vec::new())
+            }
+        }
+
+        impl hold::HoldLowering for LeafOracle {
+            fn hold(
+                &self,
+                _level: level::Id,
+                _value: i128,
+            ) -> Result<hold::Effect, invariant::Error> {
+                Ok(hold::Effect::new(Vec::new(), Vec::new()))
+            }
+
+            fn cap(
+                &self,
+                _level: level::Id,
+                _value: i128,
+            ) -> Result<hold::Effect, invariant::Error> {
+                Ok(hold::Effect::new(Vec::new(), Vec::new()))
+            }
+
+            fn support(&self, _level: level::Id) -> (Vec<core_column::Id>, Vec<core_row::Id>) {
+                (Vec::new(), Vec::new())
+            }
+        }
+
+        impl milp_core::cut::base::BaseSource for LeafOracle {}
+        impl space::Space for LeafOracle {}
+
+        #[derive(Clone)]
+        struct LeafDomain {
+            counters: record::Counters,
+        }
+
+        impl record::Recorder for LeafDomain {
+            fn count(&mut self, _tally: milp_core::control::tally::Tally) {}
+            fn time(&mut self, _span: record::Span) {}
+            fn event(&mut self, _event: record::Event) {}
+        }
+
+        impl test_shared::Domain for LeafDomain {
+            type Witness = point::Point;
+            type Rank = solution::Rank;
+            type Method = ();
+
+            fn rank(&self, witness: &point::Point, _level: level::Id) -> Option<solution::Rank> {
+                let _ = witness;
+                Some(solution::Rank::new(
+                    vec![value::Value::from(20)],
+                    Vec::new(),
+                ))
+            }
+
+            fn value(&self, rank: &solution::Rank) -> value::Value {
+                rank.value().unwrap_or(value::Value::from(i128::MAX))
+            }
+
+            fn counters(&self) -> &record::Counters {
+                &self.counters
+            }
+
+            fn switched(&mut self, _level: level::View) {}
+            fn found(&mut self, _by: (), _level: level::Id, _value: value::Value) {}
+            fn proved(&mut self, _level: level::Id, _bound: proof::Proven) {}
+            fn fixed(&mut self, _level: level::Id, _change: core_change::Change) {}
+        }
+
+        let mut built = builder::Builder::new();
+        let x = built
+            .column(
+                milp_simplex::column::Bounds::new(0, 1).unwrap(),
+                core_column::Integrality::Integer,
+            )
+            .unwrap();
+        built
+            .row(
+                vec![(x, 2)],
+                milp_simplex::row::Range::AtLeast(1),
+                core_row::Origin::Model(core_row::Tag::new(0)),
+            )
+            .unwrap();
+        let obj = built.objective(vec![(x, 10)]).unwrap();
+        built
+            .level(level::Level::new(
+                obj,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+        let problem = Arc::new(built.build());
+
+        for reply in [Reply::UnprovedRank(20), Reply::Undecided] {
+            let oracle = LeafOracle { reply };
+            let form_prob = Arc::clone(&problem);
+            let given = oracle.clone();
+            let form = move || {
+                Ok(method::Formed::Ready(
+                    Arc::clone(&form_prob),
+                    given.clone(),
+                    method::Read::default(),
+                ))
+            };
+            let mut core = tree::Search::new(
+                form,
+                constants::Constants::new(
+                    families::Families::of(families::Mode::Off),
+                    milp_core::cut::gomory::settings::Settings::default(),
+                    cut_settings::Settings::default(),
+                    settings::Settings::default(),
+                    work::Weights::default(),
+                    work::Grain::new(work::Units::new(10_000), work::Units::new(1_000)),
+                    net::SafetyNet::Off,
+                ),
+            );
+            let mut shared = test_shared::State::new(
+                LeafDomain {
+                    counters: record::Counters::default(),
+                },
+                level::View::new(level::Id::new(0), level::Position::Last),
+                (),
+            );
+            let mut ended = false;
+            for _ in 0..1_000 {
+                match method::Method::advance(&mut core, &mut shared, work::Units::new(50_000))
+                    .unwrap()
+                {
+                    method::Progress::Working { .. } => {}
+                    method::Progress::Finished { .. } => {
+                        ended = true;
+                        break;
+                    }
+                    method::Progress::Stopped { .. } => panic!("unexpected stop"),
+                }
+            }
+            assert!(ended);
+            assert_eq!(
+                core_shared::Shared::bound(&shared),
+                Some(proof::Proven::Bound(value::Value::from(10)))
+            );
+            match reply {
+                Reply::UnprovedRank(v) => assert_eq!(
+                    core_shared::Shared::value(&shared),
+                    Some(value::Value::from(v))
+                ),
+                Reply::Undecided => assert_eq!(core_shared::Shared::value(&shared), None),
+            }
+        }
+    }
 }

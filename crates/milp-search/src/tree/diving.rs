@@ -2526,6 +2526,7 @@ pub(crate) mod tail {
     }
 }
 
+use milp_core::certificate::proof;
 use milp_core::control::{job, tally, work};
 use milp_core::invariant;
 #[cfg(feature = "testing")]
@@ -2628,7 +2629,7 @@ where
     /// Returns any lazy rows emitted when a lazy family rejects the node's own integral optimum
     /// paired with total deterministic work spent.
     pub fn attempt(
-        mut self,
+        self,
         node: &node::Node,
         vertex: &vertex::Vertex,
         tree: &mut tree::Tree,
@@ -2638,10 +2639,26 @@ where
         Result<Vec<(lazy::Id, row::Row)>, invariant::Error>,
         work::Units,
     ) {
+        let (rows, _, work) = self.attempt_certified(node, vertex, tree, grid, pass);
+        (rows, work)
+    }
+
+    pub(crate) fn attempt_certified(
+        mut self,
+        node: &node::Node,
+        vertex: &vertex::Vertex,
+        tree: &mut tree::Tree,
+        grid: Option<i128>,
+        pass: settle::Pass,
+    ) -> (
+        Result<Vec<(lazy::Id, row::Row)>, invariant::Error>,
+        settle::Certification,
+        work::Units,
+    ) {
         if vertex.integral(self.lp.formulation().map()) {
-            let (_, rows, work) =
-                self.submit(point::Point::new(vertex.rounded()), lazy::Source::Node);
-            return (rows, work);
+            let (_, rows, cert, work) =
+                self.submit_certified(point::Point::new(vertex.rounded()), lazy::Source::Node);
+            return (rows, cert, work);
         }
         let is_root = node.place() == node::Place::Root;
         let mut rapid_work = work::Units::new(0);
@@ -2652,7 +2669,7 @@ where
         {
             rapid_work = self.run_rapid(vertex);
             if self.shared.incumbent().is_some() {
-                return (Ok(Vec::new()), rapid_work);
+                return (Ok(Vec::new()), settle::Certification::Proved, rapid_work);
             }
         }
         if self.context.settings().diving.lp_jump == propagate::Switch::On
@@ -2676,7 +2693,7 @@ where
                 let jump_work = self.run_lp_jump_feasible(vertex, jump_idx);
                 rapid_work = rapid_work.add(jump_work);
                 if self.shared.incumbent().is_some() {
-                    return (Ok(Vec::new()), rapid_work);
+                    return (Ok(Vec::new()), settle::Certification::Proved, rapid_work);
                 }
             } else if self.shared.incumbent().is_some()
                 && (is_root || tree.nodes_processed() == 48)
@@ -2689,7 +2706,7 @@ where
                 let jump_work = self.run_lp_jump_polish(vertex, node.bound(), jump_idx);
                 rapid_work = rapid_work.add(jump_work);
                 if !self.shared.open() {
-                    return (Ok(Vec::new()), rapid_work);
+                    return (Ok(Vec::new()), settle::Certification::Proved, rapid_work);
                 }
             }
         }
@@ -2716,7 +2733,7 @@ where
             || pass != settle::Pass::First
             || self.context.settings().diving.budget.get() == 0
         {
-            return (Ok(Vec::new()), rapid_work);
+            return (Ok(Vec::new()), settle::Certification::Proved, rapid_work);
         }
 
         let has_incumbent = self.shared.incumbent().is_some();
@@ -2739,7 +2756,11 @@ where
             #[cfg(feature = "testing")]
             RunOutcome::Skipped => {}
         }
-        (ran.map(|()| Vec::new()), work.add(rapid_work))
+        (
+            ran.map(|()| Vec::new()),
+            settle::Certification::Proved,
+            work.add(rapid_work),
+        )
     }
 
     /// Submits the level's first root optimum if integral, or runs an opening rounding dive when
@@ -2861,17 +2882,31 @@ where
 
     /// Submits the unique integer assignment determined by a fully integer-fixed node `domain`.
     pub fn exhausted(
-        mut self,
+        self,
         vertex: &vertex::Vertex,
         domain: &domain::Domain,
     ) -> (
         Result<Vec<(lazy::Id, row::Row)>, invariant::Error>,
         work::Units,
     ) {
+        let (rows, _, work) = self.exhausted_certified(vertex, domain);
+        (rows, work)
+    }
+
+    pub(crate) fn exhausted_certified(
+        mut self,
+        vertex: &vertex::Vertex,
+        domain: &domain::Domain,
+    ) -> (
+        Result<Vec<(lazy::Id, row::Row)>, invariant::Error>,
+        settle::Certification,
+        work::Units,
+    ) {
         let assignment = domain.assignment(self.lp.formulation().map(), vertex);
 
-        let (_, rows, work) = self.submit(point::Point::new(assignment), lazy::Source::Node);
-        (rows, work)
+        let (_, rows, cert, work) =
+            self.submit_certified(point::Point::new(assignment), lazy::Source::Node);
+        (rows, cert, work)
     }
 
     pub(crate) fn with_fixpoint(mut self, fixpoint: Option<root::Fixpoint>) -> Dive<'d, 'c, S, A> {
@@ -2898,6 +2933,20 @@ where
     ) -> (
         shared::Offered,
         Result<Vec<(lazy::Id, row::Row)>, invariant::Error>,
+        work::Units,
+    ) {
+        let (offered, rows, _, work) = self.submit_certified(point, source);
+        (offered, rows, work)
+    }
+
+    fn submit_certified(
+        &mut self,
+        point: point::Point,
+        source: lazy::Source,
+    ) -> (
+        shared::Offered,
+        Result<Vec<(lazy::Id, row::Row)>, invariant::Error>,
+        settle::Certification,
         work::Units,
     ) {
         let mut meter = work::Meter::default();
@@ -2936,6 +2985,22 @@ where
         }
         .add(accepted);
 
+        let rows_empty = rows.is_empty();
+        let cert = match &evaluated {
+            Ok(solution)
+                if source == lazy::Source::Node
+                    && rows_empty
+                    && solution.proof().optimality() == proof::Optimality::Unproved =>
+            {
+                settle::Certification::Unproved
+            }
+            Err(candidate::Rejection::Refused(refusal))
+                if source == lazy::Source::Node && rows_empty && !refusal.judged() =>
+            {
+                settle::Certification::Unproved
+            }
+            _ => settle::Certification::Proved,
+        };
         let offered = match evaluated {
             Ok(solution) => match solution.outward(self.context.domain()) {
                 Some(solution) => self.shared.offer(solution),
@@ -2954,7 +3019,7 @@ where
             true => Err(invariant::Error::new(&"search::heuristic::submit")),
             false => Ok(rows),
         };
-        (offered, rows, work)
+        (offered, rows, cert, work)
     }
 
     // The lazy families' share of a submitted point: their work, counted, and each rejecting

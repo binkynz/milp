@@ -183,10 +183,12 @@ impl PostsolveStack {
         &self.steps
     }
 
-    /// Reconstructs original-model dyadic primal values from a reduced-model solution slice.
+    /// Reconstructs exact original-model primal values from a reduced-model solution slice.
     ///
-    /// Returns `Err` if `reduced_primals` length does not match the reduced model's column count
-    /// or if an exact dyadic reconstruction overflows 384-bit arithmetic.
+    /// Preserves dyadic values for standard reductions and performs exact integer division where
+    /// scaled-parallel column merges introduced integer multipliers. Returns `Err` if
+    /// `reduced_primals` length does not match the reduced model's column count or if exact
+    /// reconstruction overflows 384-bit arithmetic.
     pub fn restore_dyadic(
         &self,
         reduced_primals: &[exact::Value],

@@ -1,6 +1,6 @@
 //! Decide from one read of the rows whether presolve has anything to do, because most problems have nothing to remove and should pay only that read.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{column, problem, row};
 use crate::presolve::protected::guard;
@@ -71,7 +71,10 @@ impl Trigger {
             entries = entries.saturating_add(row_entries);
             let (lower, upper) = working::Working::sides(listed.range());
             let open = protected.row(id.slot()) == guard::Guard::Open;
-            let is_open_eq = open && lower.is_some() && lower == upper;
+            let row_role = match open && lower.is_some() && lower == upper {
+                true => RowRole::OpenEquality,
+                false => RowRole::Other,
+            };
             // The row's span and whether it names a fixed column, in the same read that marks
             // its columns as seen.
             let mut folds = false;
@@ -80,12 +83,11 @@ impl Trigger {
                 .iter()
                 .try_fold(span::Span::new(), |span, (column, a)| {
                     if let Some(mark) = seen.get_mut(column.slot()) {
-                        *mark = match (*mark, *a != 0) {
-                            (Seen::Unseen, true) => Seen::Once {
-                                row: id,
-                                is_open_eq,
-                            },
-                            (Seen::Unseen, false) | (Seen::Once { .. } | Seen::Multiple, _) => {
+                        *mark = match (*mark, *a != 0, row_role) {
+                            (Seen::Unseen, true, RowRole::OpenEquality) => Seen::OnceOpenEq(id),
+                            (Seen::Unseen, true, RowRole::Other) => Seen::OnceOther(id),
+                            (Seen::Unseen, false, _)
+                            | (Seen::OnceOpenEq(_) | Seen::OnceOther(_) | Seen::Multiple, _, _) => {
                                 Seen::Multiple
                             }
                         };
@@ -233,12 +235,10 @@ impl Trigger {
                 opens: &opens,
                 kinds: &kinds,
             };
+            let mut cached_rows: BTreeMap<row::Id, (Vec<(u32, i64)>, Option<i128>, Option<i128>)> =
+                BTreeMap::new();
             for (slot, &mark) in seen.iter().enumerate() {
-                let Seen::Once {
-                    row: row_id,
-                    is_open_eq: true,
-                } = mark
-                else {
+                let Seen::OnceOpenEq(row_id) = mark else {
                     continue;
                 };
                 if fixed(slot)
@@ -247,31 +247,38 @@ impl Trigger {
                 {
                     continue;
                 }
-                let Some(listed) = problem.rows().get(row_id) else {
-                    continue;
-                };
                 let Ok(col_u32) = u32::try_from(slot) else {
                     continue;
                 };
-                let row_terms: Vec<(u32, i64)> = listed
-                    .terms()
-                    .iter()
-                    .map(|(column, a)| (column.get(), *a))
-                    .collect();
-                let (lower, upper) = working::Working::sides(listed.range());
+                let (row_terms, lower, upper) = match cached_rows.entry(row_id) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let Some(listed) = problem.rows().get(row_id) else {
+                            continue;
+                        };
+                        let terms: Vec<(u32, i64)> = listed
+                            .terms()
+                            .iter()
+                            .map(|(column, a)| (column.get(), *a))
+                            .collect();
+                        let (lower, upper) = working::Working::sides(listed.range());
+                        entry.insert((terms, lower, upper))
+                    }
+                };
+                entries = entries.saturating_add(u64::try_from(row_terms.len()).unwrap_or(0));
                 if substitute::SubMath::extract_bound_substitution(
-                    &row_terms,
-                    lower,
-                    upper,
+                    row_terms,
+                    *lower,
+                    *upper,
                     col_view,
                     col_u32,
                     substitute::Limits::Enforced,
                 )
                 .is_some()
                     || substitute::SubMath::extract_divisible_formula_with_cap(
-                        &row_terms,
-                        lower,
-                        upper,
+                        row_terms,
+                        *lower,
+                        *upper,
                         col_view,
                         col_u32,
                         substitute::Limits::Enforced,
@@ -320,9 +327,16 @@ impl Trigger {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowRole {
+    OpenEquality,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Seen {
     Unseen,
-    Once { row: row::Id, is_open_eq: bool },
+    OnceOpenEq(row::Id),
+    OnceOther(row::Id),
     Multiple,
 }
 

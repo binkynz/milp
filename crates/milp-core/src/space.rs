@@ -60,7 +60,7 @@ pub mod acceptor {
 
     use crate::certificate::proof;
     use crate::control::{job, work};
-    use crate::space::{point, solution};
+    use crate::space::{lazy, point, solution};
 
     /// Caller feasibility oracle: every candidate point becomes a solution only through [`Acceptor`].
     pub trait Acceptor {
@@ -88,6 +88,21 @@ pub mod acceptor {
             self.accept(point, meter)
         }
 
+        /// Like [`Acceptor::accept_paced`], told the [`lazy::Source`] that produced `point`.
+        ///
+        /// Implementations that distinguish node proof obligations from heuristic proposals may
+        /// override this; the default forwards to [`Acceptor::accept_paced`].
+        fn accept_source(
+            &self,
+            point: &point::Point,
+            source: lazy::Source,
+            meter: &mut work::Meter,
+            pace: &mut job::Pace,
+        ) -> Result<proof::Accepted<Self::Witness>, Refusal> {
+            let _ = source;
+            self.accept_paced(point, meter, pace)
+        }
+
         /// Computes the comparison [`solution::Rank`] of an already accepted witness.
         fn rank(&self, witness: &Self::Witness) -> solution::Rank;
     }
@@ -104,27 +119,47 @@ pub mod acceptor {
         Refusing,
     }
 
-    /// Oracle rejection of a candidate point, or an unread stop caused by a lent [`job::Pace`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    enum RefusalKind {
+        #[default]
+        Judged,
+        Unread,
+        Undecided,
+    }
+
+    /// Oracle rejection of a candidate point, or an unread/undecided outcome.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, thiserror::Error)]
     #[error("the point is refused")]
     pub struct Refusal {
-        unread: bool,
+        kind: RefusalKind,
     }
 
     impl Refusal {
         /// Creates a judged refusal.
         pub fn new() -> Refusal {
-            Refusal { unread: false }
+            Refusal {
+                kind: RefusalKind::Judged,
+            }
         }
 
         /// Creates an unjudged refusal indicating a lent pace stopped evaluation early.
         pub fn unread() -> Refusal {
-            Refusal { unread: true }
+            Refusal {
+                kind: RefusalKind::Unread,
+            }
         }
 
-        /// Returns `true` when the oracle judged the point, or `false` for [`Refusal::unread`].
+        /// Creates an unjudged refusal indicating completion could not decide feasibility.
+        pub fn undecided() -> Refusal {
+            Refusal {
+                kind: RefusalKind::Undecided,
+            }
+        }
+
+        /// Returns `true` when the oracle judged the point, or `false` for unread or undecided
+        /// refusals.
         pub fn judged(self) -> bool {
-            !self.unread
+            self.kind == RefusalKind::Judged
         }
     }
 }

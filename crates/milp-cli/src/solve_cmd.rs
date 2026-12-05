@@ -20,7 +20,7 @@ use milp_core::control::{self, budget as core_budget, job, memory, net, work};
 use milp_core::invariant;
 use milp_core::model::{builder, column, level, problem, row, value as core_value};
 use milp_core::presolve::settings as presolve_settings;
-use milp_core::space::{self, acceptor, hold, method as core_method, point, solution};
+use milp_core::space::{self, acceptor, hold, lazy, method as core_method, point, solution};
 use milp_format::entry::{self, scaled};
 use milp_format::{instance, mps};
 use milp_search::formation::{self, pipeline};
@@ -1052,6 +1052,17 @@ impl acceptor::Acceptor for Accepting {
         meter: &mut work::Meter,
         pace: &mut job::Pace,
     ) -> Result<proof::Accepted<Witness>, acceptor::Refusal> {
+        self.accept_source(pt, lazy::Source::Node, meter, pace)
+    }
+
+    fn accept_source(
+        &self,
+        pt: &point::Point,
+        source: lazy::Source,
+        meter: &mut work::Meter,
+        pace: &mut job::Pace,
+    ) -> Result<proof::Accepted<Witness>, acceptor::Refusal> {
+        let is_node = source == lazy::Source::Node;
         let key = if pace.stopped().is_none() {
             self.oracle.integer_key(pt)
         } else {
@@ -1092,14 +1103,18 @@ impl acceptor::Acceptor for Accepting {
             }
             completion::Verdict::Stopped => return Err(acceptor::Refusal::unread()),
             completion::Verdict::Undecided => {
-                self.oracle.bump_undecided();
-                return Err(acceptor::Refusal::new());
+                if is_node {
+                    self.oracle.bump_undecided();
+                }
+                return Err(acceptor::Refusal::undecided());
             }
         };
 
         let Some(value) = self.oracle.eval_value(&values) else {
-            self.oracle.bump_undecided();
-            return Err(acceptor::Refusal::new());
+            if is_node {
+                self.oracle.bump_undecided();
+            }
+            return Err(acceptor::Refusal::undecided());
         };
         if least
             && cacheable
@@ -1116,7 +1131,14 @@ impl acceptor::Acceptor for Accepting {
         }
         let w = Witness { values, value };
         let rank = self.rank(&w);
-        Ok(proof::Accepted::new(w, rank))
+        if least {
+            Ok(proof::Accepted::new(w, rank))
+        } else {
+            if is_node {
+                self.oracle.bump_undecided();
+            }
+            Ok(proof::Accepted::unproved(w, rank))
+        }
     }
 
     fn rank(&self, witness: &Witness) -> solution::Rank {
