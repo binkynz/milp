@@ -501,7 +501,6 @@ pub mod standing {
     }
 
     impl Standing {
-        const ROUNDS: u64 = 20;
         const STALLS: u64 = 3;
 
         /// Initializes loop standing at the first LP optimum `point` and safe dual `bound`.
@@ -555,12 +554,9 @@ pub mod standing {
             }
         }
 
-        /// Returns whether any stopping rule (rounds, stalls, stepped limit, or closure) has fired.
+        /// Returns whether any stopping rule (stalls, stepped limit, or closure) has fired.
         pub fn ended(&self, objective: &objective::Objective, value: Option<value::Value>) -> bool {
-            self.rounds >= Standing::ROUNDS
-                || self.stalls >= self.limit
-                || self.steps_ran_out()
-                || self.closed(objective, value)
+            self.stalls >= self.limit || self.steps_ran_out() || self.closed(objective, value)
         }
 
         /// Computes the proven level bound on `objective`'s grid from the last solved dual bound.
@@ -742,15 +738,13 @@ pub mod standing {
         ) -> Option<batch::Ending> {
             match (
                 self.closed(objective, value),
-                self.rounds >= Standing::ROUNDS,
                 self.stalls >= self.limit,
                 self.steps_ran_out(),
             ) {
-                (true, _, _, _) => Some(batch::Ending::Closed),
-                (false, true, _, _) => Some(batch::Ending::Rounds),
-                (false, false, true, _) => Some(batch::Ending::Stalled),
-                (false, false, false, true) => Some(batch::Ending::Unstepped),
-                (false, false, false, false) => None,
+                (true, _, _) => Some(batch::Ending::Closed),
+                (false, true, _) => Some(batch::Ending::Stalled),
+                (false, false, true) => Some(batch::Ending::Unstepped),
+                (false, false, false) => None,
             }
         }
 
@@ -1042,7 +1036,7 @@ pub(crate) mod batch {
     use crate::cut::gomory::settings as gomory_settings;
     use crate::cut::pool::{purging, row};
     use crate::cut::settings::purge;
-    use crate::cut::{local, pool, round, settings, stating};
+    use crate::cut::{local, pool, round, scheduler, settings, stating};
     use crate::lp::{self, boxes, objective};
     use crate::space::{record, shared, validity};
     use crate::{cut, invariant};
@@ -1176,8 +1170,8 @@ pub(crate) mod batch {
             }
             if !midway {
                 let value = step.shared.value();
-                let course = self.cursor.standing.ended(step.objective, value)
-                    || self.cursor.reading.spent();
+                let marginal_stalled = self.cursor.scheduler.should_stop();
+                let course = self.cursor.standing.ended(step.objective, value) || marginal_stalled;
                 let fired = step.context.net().fired();
                 let ends = fired
                     || work_capped
@@ -1196,7 +1190,7 @@ pub(crate) mod batch {
                             .cursor
                             .standing
                             .course(step.objective, value)
-                            .unwrap_or(Ending::Read),
+                            .unwrap_or(Ending::Stalled),
                     };
                     return Ok((
                         self.end(
@@ -1311,9 +1305,15 @@ pub(crate) mod batch {
                 }
             }
             let entering = Batch::new(lp, pool, local.as_deref_mut()).back(records)?;
-            let frees: Vec<(cut::RowRef, row::Freeable)> = entering
+            let frees: Vec<(cut::RowRef, row::Freeable, scheduler::Slot)> = entering
                 .iter()
-                .map(|entry| (entry.row, entry.freeable))
+                .map(|entry| {
+                    (
+                        entry.row,
+                        entry.freeable,
+                        scheduler::Slot::from_cut(&entry.cut),
+                    )
+                })
                 .collect();
             let answers = self.output.ledger.append(
                 lp,
@@ -1324,7 +1324,10 @@ pub(crate) mod batch {
                     .collect(),
                 settings.append,
             )?;
-            for ((at, freeable), answer) in frees.into_iter().zip(answers) {
+            for ((at, freeable, slot), answer) in frees.into_iter().zip(answers) {
+                if matches!(answer, lp::Appended::Applied(_)) {
+                    self.cursor.scheduler.record_accepted(slot, 1);
+                }
                 match (at, local.as_deref_mut()) {
                     (cut::RowRef::Pool(at), _) => {
                         if matches!(answer, lp::Appended::Applied(_)) {
@@ -1443,10 +1446,8 @@ pub(crate) mod batch {
     pub(crate) enum Ending {
         Closed,
         Fired,
-        Rounds,
         Stalled,
         Unstepped,
-        Read,
         WorkCap,
         Empty,
         Capped,
@@ -1458,10 +1459,8 @@ pub(crate) mod batch {
             match self {
                 Ending::Closed => "closed",
                 Ending::Fired => "fired",
-                Ending::Rounds => "rounds",
                 Ending::Stalled => "stalled",
                 Ending::Unstepped => "unstepped",
-                Ending::Read => "read",
                 Ending::WorkCap => "work_cap",
                 Ending::Empty => "empty",
                 Ending::Capped => "capped",
@@ -1472,10 +1471,8 @@ pub(crate) mod batch {
         pub(crate) fn optimal(self) -> bool {
             match self {
                 Ending::Closed
-                | Ending::Rounds
                 | Ending::Stalled
                 | Ending::Unstepped
-                | Ending::Read
                 | Ending::WorkCap
                 | Ending::Empty => true,
                 Ending::Fired | Ending::Capped | Ending::Unsolved => false,
@@ -1620,7 +1617,7 @@ mod gate {
     use crate::cut;
     use crate::cut::gomory::{self, replay, settings as gomory_settings};
     use crate::cut::pool::{self, counters, purging, row as pool_row, selection};
-    use crate::cut::{context, families, local, round, separation, settings};
+    use crate::cut::{context, families, local, round, scheduler, separation, settings};
     use crate::lp::{boxes, formulation, vertex};
     use crate::space::{node, shared};
 
@@ -1701,6 +1698,7 @@ mod gate {
         pub(crate) gomory: gomory_settings::Settings,
         pub(crate) families: families::Families,
         pub(crate) persisted: &'a selection::Persisted,
+        pub(crate) density: scheduler::DensityControl,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1718,6 +1716,7 @@ mod gate {
             mut local: Option<(&mut local::Local, &node::Lineage)>,
         ) -> Choice {
             let (caps, purge) = (input.cuts.caps, input.cuts.purge);
+            let limit = input.limit.with_density(input.density);
             let at = (input.point, input.boxes);
             let pooled = Pooled::every(pool, &candidates, input.point, input.families);
             let offered = purging::Purging::new(pool).offered(input.point, purge);
@@ -1726,11 +1725,11 @@ mod gate {
                 .partition(|cut| cut.family() == cut::Family::Gomory);
             if tableau.is_empty() {
                 let now = pool.record(
-                    pool.select(
+                    pool.select_with_density(
                         standard,
                         offered,
                         at,
-                        input.limit,
+                        (&limit, input.density),
                         input.cuts,
                         input.persisted,
                     ),
@@ -1752,17 +1751,17 @@ mod gate {
             let (now, held) = match input
                 .gomory
                 .limit
-                .own(input.limit.per_round(caps), input.gomory.progress)
+                .own(limit.per_round(caps), input.gomory.progress)
             {
                 None => {
                     let every = [standard, tableau].concat();
                     (
                         pool.record(
-                            pool.select(
+                            pool.select_with_density(
                                 every,
                                 offered,
                                 at,
-                                input.limit,
+                                (&limit, input.density),
                                 input.cuts,
                                 input.persisted,
                             ),
@@ -1774,38 +1773,45 @@ mod gate {
                     )
                 }
                 Some(own) if !checked => {
-                    let selected = pool.select(
+                    let selected = pool.select_with_density(
                         standard,
                         offered,
                         at,
-                        input.limit,
+                        (&limit, input.density),
                         input.cuts,
                         input.persisted,
                     );
                     let standard =
                         pool.record(selected, input.round, purge, Choice::lend(&mut local));
-                    let own = input.limit.own(own);
+                    let own = limit.own(own);
                     let none = purging::Offered::default();
-                    let selected =
-                        pool.select(tableau, none, at, &own, input.cuts, input.persisted);
+                    let selected = pool.select_with_density(
+                        tableau,
+                        none,
+                        at,
+                        (&own, input.density),
+                        input.cuts,
+                        input.persisted,
+                    );
                     let tableau = pool.record(selected, input.round, purge, local);
                     ([standard, tableau].concat(), None)
                 }
                 Some(own) => {
-                    let selected = pool.select(
+                    let selected = pool.select_with_density(
                         standard,
                         offered,
                         at,
-                        input.limit,
+                        (&limit, input.density),
                         input.cuts,
                         input.persisted,
                     );
                     let standard = pool.record(selected, input.round, purge, local);
-                    let tableau = pool.select(
+                    let own = limit.own(own);
+                    let tableau = pool.select_with_density(
                         tableau,
                         purging::Offered::default(),
                         at,
-                        &input.limit.own(own),
+                        (&own, input.density),
                         input.cuts,
                         input.persisted,
                     );
@@ -1921,15 +1927,13 @@ mod gate {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct Reading {
-        cap: u64,
         rows: u64,
         tableau: u64,
     }
 
     impl Reading {
-        pub(crate) fn new(touched: u64, per_nonzero: u64) -> Reading {
+        pub(crate) fn new(touched: u64) -> Reading {
             Reading {
-                cap: touched.saturating_mul(per_nonzero),
                 rows: touched,
                 tableau: 0,
             }
@@ -1937,10 +1941,6 @@ mod gate {
 
         pub(crate) fn rows(&self) -> u64 {
             self.rows
-        }
-
-        pub(crate) fn spent(&self) -> bool {
-            self.rows >= self.cap
         }
 
         pub(crate) fn add(
@@ -2502,7 +2502,7 @@ mod stepping {
     use crate::cut::gomory::settings as gomory_settings;
     use crate::cut::pool::{counters, purging, selection};
     use crate::cut::round::{self, batch, fixing, gate, ledger, standing, trial};
-    use crate::cut::{context, separation, settings as cut_settings};
+    use crate::cut::{context, scheduler, separation, settings as cut_settings};
     use crate::lp::{self, chunk, trail};
     #[cfg(debug_assertions)]
     use crate::space::validity;
@@ -2596,13 +2596,11 @@ mod stepping {
                 true => separation::CglpGate::Once,
                 false => separation::CglpGate::Off,
             };
-            let reading_policy = if lp.formulation().rows().len() > round::Round::LARGE_LP_ROWS
-                && self.cursor.standing.stalls() > 0
-            {
-                separation::RoundReadingPolicy::ThrottledOnStall
-            } else {
-                separation::RoundReadingPolicy::Full
+            let cglp_mode = match cglp {
+                separation::CglpGate::Once => scheduler::CglpMode::Active,
+                separation::CglpGate::Off => scheduler::CglpMode::Off,
             };
+            let allocation = self.cursor.scheduler.allocate(families, cglp_mode);
             let (more, after, cglp_outcome) = self.spec.separation.run_tracked(
                 separation::Run {
                     families,
@@ -2616,11 +2614,21 @@ mod stepping {
                     at: self.spec.place.point(),
                     weights: context.weights(),
                     cglp,
-                    reading_policy,
+                    allocation,
                 },
                 lp,
                 &mut self.tableau.pass,
             );
+            for separated in &more {
+                if let Some(slot) = separated.slot() {
+                    let ticks = context
+                        .weights()
+                        .separation(separated.touched())
+                        .add(separated.charged())
+                        .get();
+                    self.cursor.scheduler.observe_separation(slot, ticks, 0);
+                }
+            }
             if cglp_outcome == separation::CglpOutcome::Ran {
                 self.tableau.cglp_pass = round::CglpPass::Ran;
             }
@@ -2661,6 +2669,7 @@ mod stepping {
                 self.cursor.standing.point(),
                 settings.selection.persistence,
             );
+            let density = self.cursor.scheduler.density_control();
             let (chosen, held, pooled) = gate::Choice::make(
                 pool,
                 candidates,
@@ -2673,6 +2682,7 @@ mod stepping {
                     gomory: context.gomory(),
                     families,
                     persisted: &self.cursor.persisted,
+                    density,
                 },
                 local.as_deref_mut().map(|store| (store, &lineage)),
             )
@@ -2731,6 +2741,9 @@ mod stepping {
                     round::Stage::fresh()
                 }
                 (trial::Standard::Empty, false) => {
+                    self.cursor
+                        .scheduler
+                        .finish_round(0, 0.0, 1.0, scheduler::GridStep::None);
                     let settings = context.settings();
                     return Ok((
                         self.end(lp, pool, objective, shared, batch::Ending::Empty, settings)?,
@@ -2818,19 +2831,30 @@ mod stepping {
                         pivots,
                     );
                     let before_bound = self.cursor.standing.bound(objective);
+                    let before_approx = self.cursor.standing.reached().value().approximate();
+                    let reference = self.cursor.standing.reference(objective, &weighing);
                     self.cursor
                         .standing
                         .solved(objective, vertex, bound, &weighing, settings.gain);
+                    let after_bound = self.cursor.standing.bound(objective);
+                    let after_approx = self.cursor.standing.reached().value().approximate();
+                    let dual_delta = (after_approx - before_approx).max(0.0);
+                    let grid_stepped = match (before_bound, after_bound) {
+                        (Some(was), Some(now)) if now > was => scheduler::GridStep::Stepped,
+                        (None, Some(_)) => scheduler::GridStep::Stepped,
+                        _ => scheduler::GridStep::None,
+                    };
+                    self.cursor.scheduler.finish_round(
+                        spent.work().get(),
+                        dual_delta,
+                        reference,
+                        grid_stepped,
+                    );
                     if self.spec.place == batch::Place::Root
                         && self.tableau.resolve_source == round::ResolveSource::Gomory
                     {
                         self.tableau.resolve_source = round::ResolveSource::Standard;
-                        let after_bound = self.cursor.standing.bound(objective);
-                        if matches!(
-                            (before_bound, after_bound),
-                            (Some(was), Some(now)) if now > was
-                        ) || matches!((before_bound, after_bound), (None, Some(_)))
-                        {
+                        if grid_stepped == scheduler::GridStep::Stepped {
                             self.tableau.gomory_grid = round::GridProgress::Stepped;
                         }
                     }
@@ -2920,13 +2944,9 @@ mod stepping {
                 .or_else(|| {
                     (self.spec.place == batch::Place::Root && self.spec.lp_rooted.get() > 0).then(
                         || {
-                            work::Units::new(
-                                self.spec
-                                    .lp_rooted
-                                    .portion(1, 4)
-                                    .get()
-                                    .max(round::Round::GOMORY_WORK_FLOOR),
-                            )
+                            self.cursor
+                                .scheduler
+                                .gomory_allowance(self.spec.lp_rooted, 1, 4)
                         },
                     )
                 });
@@ -2990,13 +3010,10 @@ mod stepping {
                             self.tableau.gomory_passes =
                                 self.tableau.gomory_passes.saturating_add(1);
                             self.tableau.resolve_source = round::ResolveSource::Gomory;
-                            let half_rooted = work::Units::new(
-                                self.spec
-                                    .lp_rooted
-                                    .portion(1, 2)
-                                    .get()
-                                    .max(round::Round::GOMORY_WORK_FLOOR),
-                            );
+                            let half_rooted =
+                                self.cursor
+                                    .scheduler
+                                    .gomory_allowance(self.spec.lp_rooted, 1, 2);
                             let within_work = self.spec.lp_rooted.get() == 0
                                 || self.tableau.gomory_grid == round::GridProgress::Stepped
                                 || self.tableau.gomory_work.get() <= half_rooted.get();
@@ -3495,7 +3512,7 @@ use milp_simplex::bound;
 
 use crate::control::work;
 use crate::cut::pool::{counters, selection};
-use crate::cut::{base, context, gomory, local, pool, separation};
+use crate::cut::{base, context, gomory, local, pool, scheduler, separation};
 use crate::lp::{self, boxes, chunk, objective, pivots, vertex};
 use crate::model::{level, value};
 use crate::space::shared;
@@ -3538,10 +3555,6 @@ pub struct Round {
 
 impl Round {
     const SLACK: u64 = 5;
-    const SEPARATION_PER_NONZERO: u64 = 256;
-    pub(crate) const LARGE_LP_ROWS: usize = 10_000;
-    const LARGE_LP_STALLS: u64 = 2;
-    pub(crate) const GOMORY_WORK_FLOOR: u64 = 65_536;
 
     /// Opens a root cutting-plane loop by preparing separation immediately from `start`.
     ///
@@ -3568,6 +3581,8 @@ impl Round {
     /// Attaches the initial root LP solve work used to evaluate [`crate::cut::settings::WorkCap`].
     pub fn with_lp_rooted(mut self, lp_rooted: work::Units) -> Round {
         self.spec.lp_rooted = lp_rooted;
+        self.cursor.scheduler =
+            scheduler::FamilyScheduler::new(scheduler::ContextMode::Root, lp_rooted.get());
         self
     }
 
@@ -3633,15 +3648,12 @@ impl Round {
         cap: pivots::Pivots,
         separation: separation::Separation,
     ) -> Round {
-        let reading = gate::Reading::new(separation.touched(), Round::SEPARATION_PER_NONZERO);
+        let reading = gate::Reading::new(separation.touched());
         let limit = counters::Limit::new(lp.formulation());
         let ledger = ledger::Ledger::new(lp);
 
-        let standing = if lp.formulation().rows().len() > Round::LARGE_LP_ROWS {
-            standing::Standing::new(point, bound).stalling(Round::LARGE_LP_STALLS)
-        } else {
-            standing::Standing::new(point, bound)
-        };
+        let standing = standing::Standing::new(point, bound);
+        let scheduler = scheduler::FamilyScheduler::new(scheduler::ContextMode::Root, rooted.get());
 
         Round {
             spec: RoundSpec {
@@ -3666,6 +3678,7 @@ impl Round {
             },
             cursor: RoundCursor {
                 standing,
+                scheduler,
                 stage: Stage::fresh(),
                 reading,
                 spent: work::Units::new(0),
@@ -3702,6 +3715,8 @@ impl Round {
             separation,
         );
         round.cursor.standing = round.cursor.standing.clone().stalling(stalls);
+        round.cursor.scheduler =
+            scheduler::FamilyScheduler::new(scheduler::ContextMode::TreeNode, 0);
         round.spec.place = batch::Place::Node;
         round.tableau.tableau = tableau;
         round
@@ -3951,6 +3966,7 @@ struct TableauState {
 #[derive(Debug)]
 struct RoundCursor {
     standing: standing::Standing,
+    scheduler: scheduler::FamilyScheduler,
     stage: Stage,
     reading: gate::Reading,
     spent: work::Units,

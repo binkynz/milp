@@ -249,6 +249,7 @@ pub(crate) mod counters {
 
     use crate::cut;
     use crate::cut::pool::{self, row};
+    use crate::cut::scheduler;
     use crate::cut::settings::{self, purge, selection};
     use crate::lp::{formulation, row as lp_row};
     use crate::model::level;
@@ -465,11 +466,33 @@ pub(crate) mod counters {
                     )
                 });
 
+            let engine_nonzeros: u64 = formulation
+                .rows()
+                .iter()
+                .map(|row| row.terms().len() as u64)
+                .fold(0, u64::saturating_add);
+
             Limit {
-                engine: Limit::count(rows),
-                problem: Limit::count(problem_rows),
+                engine: Limit::count(rows, engine_nonzeros),
+                problem: Limit::count(problem_rows, nonzeros),
                 rows: problem_rows,
                 nonzeros,
+            }
+        }
+
+        pub(crate) fn with_density(&self, density: scheduler::DensityControl) -> Limit {
+            let scale = |count: usize| -> usize {
+                let scaled = u128::from(count as u64)
+                    .saturating_mul(u128::from(density.round_cap_scale_milli()))
+                    / 1_000;
+
+                usize::try_from(scaled).unwrap_or(usize::MAX).max(8)
+            };
+
+            Limit {
+                engine: scale(self.engine),
+                problem: scale(self.problem),
+                ..*self
             }
         }
 
@@ -534,8 +557,11 @@ pub(crate) mod counters {
             (taken, binds)
         }
 
-        fn count(rows: usize) -> usize {
-            2 * (rows / 10 + 10)
+        fn count(rows: usize, nonzeros: u64) -> usize {
+            let avg_len = nonzeros.checked_div(rows.max(1) as u64).unwrap_or(1).max(1);
+            let divisor = usize::try_from(avg_len.clamp(4, 16)).unwrap_or(8);
+
+            (rows / 8).saturating_add(rows / divisor).saturating_add(20)
         }
 
         fn share(of: usize, (numerator, denominator): (usize, usize)) -> usize {
@@ -1482,6 +1508,7 @@ pub(crate) mod selection {
 
     use crate::cut;
     use crate::cut::pool::{self, counters, purging, row};
+    use crate::cut::scheduler;
     use crate::cut::settings::{self, selection};
     use crate::lp::{boxes, column, vertex};
     use crate::model::column as core_column;
@@ -1563,38 +1590,46 @@ pub(crate) mod selection {
                 .unwrap_or(row::Seen::Fresh)
         }
 
-        pub(crate) fn select(
+        pub(crate) fn select_with_density(
             &self,
             candidates: Vec<cut::Cut>,
             offered: purging::Offered,
             (point, boxes): (&vertex::Vertex, &boxes::Boxes),
-            limit: &counters::Limit,
+            (limit, density): (&counters::Limit, scheduler::DensityControl),
             settings: &settings::Settings,
             persisted: &Persisted,
         ) -> Selection {
             let mut counters = counters::Counters::default();
             let count = candidates.len();
             let (offered, scanned) = offered.into_parts();
+            let min_efficacy = density.min_efficacy();
             let scoring = Scoring::new(point, boxes, settings.selection.score);
             let ranked: Vec<(usize, f64, cut::Cut)> = candidates
                 .into_iter()
                 .enumerate()
                 .map(|(at, cut)| (at, cut.efficacy(point), cut))
-                .filter(|(_, efficacy, _)| *efficacy >= Self::EFFICACY)
+                .filter(|(_, efficacy, _)| *efficacy >= min_efficacy)
                 .filter(|(_, _, cut)| {
                     let seen = self.seen(cut);
                     counters.seen(seen);
                     seen == row::Seen::Fresh
                 })
                 .map(|(at, efficacy, cut)| (at, scoring.of(&cut, efficacy), cut))
-                .chain(offered.iter().enumerate().map(|(at, (_, cut))| {
-                    let score = scoring.of(cut, cut.efficacy(point));
-                    (count.saturating_add(at), score, cut.clone())
-                }))
+                .chain(
+                    offered
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, cut))| cut.efficacy(point) >= min_efficacy)
+                        .map(|(at, (_, cut))| {
+                            let score = scoring.of(cut, cut.efficacy(point));
+                            (count.saturating_add(at), score, cut.clone())
+                        }),
+                )
                 .collect();
             let (ranking, unpersisted) =
                 Ranking::new(ranked).persisted(count, persisted, settings.selection.persistence);
             counters.unpersisted(unpersisted);
+            let active_window = limit.scan().clamp(128, 512);
             let active: Vec<(&row::Primitive, f64)> = self
                 .rows
                 .iter()
@@ -1603,7 +1638,7 @@ pub(crate) mod selection {
                     row.life() == row::Life::InLp
                         && row.validity().reach().holds_at(self.stamp.level())
                 })
-                .take(128)
+                .take(active_window)
                 .map(|row| (row.row(), row.row().efficacy(point)))
                 .collect();
             let kept = ranking.kept(
@@ -1611,6 +1646,7 @@ pub(crate) mod selection {
                 settings.selection,
                 (point, boxes),
                 &active,
+                density.max_cosine_scale(),
                 &mut counters,
             );
 
@@ -1682,11 +1718,12 @@ pub(crate) mod selection {
             selection: selection::Selection,
             (point, boxes): (&vertex::Vertex, &boxes::Boxes),
             active: &[(&row::Primitive, f64)],
+            max_cosine_scale: f64,
             counters: &mut counters::Counters,
         ) -> Vec<(usize, cut::Cut)> {
             match selection.per_column {
                 selection::PerColumn::Off => {
-                    self.greedy(scan, selection.parallel, active, counters)
+                    self.greedy(scan, selection.parallel, active, max_cosine_scale, counters)
                 }
                 selection::PerColumn::On => self.per_column(scan, point, boxes),
             }
@@ -1697,22 +1734,28 @@ pub(crate) mod selection {
             scan: usize,
             parallel: selection::Parallel,
             active: &[(&row::Primitive, f64)],
+            max_cosine_scale: f64,
             counters: &mut counters::Counters,
         ) -> Vec<(usize, cut::Cut)> {
             let best = self.best();
             let (mut same, mut turned) = (0_u64, 0_u64);
             let mut kept: Vec<(usize, cut::Cut)> = Vec::with_capacity(scan.min(self.ranked.len()));
             for (at, score, cut) in self.ranked {
-                let near_kept = kept
-                    .iter()
-                    .find(|(_, other)| parallel.too_close(other.parallelism(&cut), score, best));
+                let near_kept = kept.iter().find(|(_, other)| {
+                    parallel.too_close_scaled(
+                        other.parallelism(&cut),
+                        score,
+                        best,
+                        max_cosine_scale,
+                    )
+                });
                 let near_active = near_kept.is_none().then(|| {
                     active.iter().find(|(prim, active_eff)| {
                         if prim.same_direction_cut(&cut) || *active_eff <= 1e-6 {
                             return false;
                         }
                         let cos = prim.parallelism(&cut);
-                        parallel.too_close(cos, score, best)
+                        parallel.too_close_scaled(cos, score, best, max_cosine_scale)
                     })
                 });
                 let near_active = near_active.flatten();

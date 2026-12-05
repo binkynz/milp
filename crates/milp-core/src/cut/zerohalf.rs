@@ -5,7 +5,7 @@
 //! - Alberto Caprara, Matteo Fischetti (1996). {0,½}-Chvátal-Gomory cuts. Mathematical Programming 74(3):221-235.
 //! - Arie M. C. A. Koster, Adrian Zymolka, Manuel Kutschka (2009). Algorithms to separate {0,½}-Chvátal-Gomory cuts. Algorithmica 55(2):375-391.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::control::{job, tally};
 use crate::cut;
@@ -21,10 +21,9 @@ pub(crate) struct ZeroHalf<'a> {
 }
 
 impl<'a> ZeroHalf<'a> {
-    const ROWS: usize = 500;
-    const COLUMNS: usize = 500;
     const FOUND: usize = 64;
     const MIN_EFFICACY: f64 = 1e-4;
+    const MIN_ELIM_BUDGET: u64 = 4_096;
 
     pub(crate) fn new(
         map: &'a map::Map,
@@ -34,11 +33,24 @@ impl<'a> ZeroHalf<'a> {
         ZeroHalf { map, boxes, point }
     }
 
+    #[cfg(test)]
     pub(crate) fn separate(
         &self,
         candidates: &[exact::Derivation],
         pace: &mut job::Pace,
     ) -> separation::Separated {
+        self.separate_budgeted(candidates, pace, u64::MAX)
+    }
+
+    pub(crate) fn separate_budgeted(
+        &self,
+        candidates: &[exact::Derivation],
+        pace: &mut job::Pace,
+        entry_budget: u64,
+    ) -> separation::Separated {
+        if entry_budget == 0 {
+            return separation::Separated::new(Vec::new(), 0);
+        }
         let integer: Vec<&exact::Derivation> = candidates
             .iter()
             .filter(|base| {
@@ -47,33 +59,14 @@ impl<'a> ZeroHalf<'a> {
                 })
             })
             .collect();
-        let bases = self.bases(&integer);
-        let shifts: BTreeMap<column::Id, (mir::Shift, f64)> = bases
+        let scan_touched: u64 = integer
             .iter()
-            .flat_map(|(base, _)| base.terms())
-            .filter_map(|(id, _)| {
-                let (lower_side, upper_side) = self.boxes.column_sides(id)?;
-                let steering = self.boxes.column_steering(id);
-                let lower = match (!steering.lower, lower_side) {
-                    (true, core_column::Side::Finite(lo)) => Some(lo),
-                    _ => None,
-                };
-                let upper = match (!steering.upper, upper_side) {
-                    (true, core_column::Side::Finite(hi)) => Some(hi),
-                    _ => None,
-                };
-                let value = self.point.value(id);
-                let shift = match (lower, upper) {
-                    (Some(lo), Some(hi)) => mir::Shift::nearer(lo, hi, value),
-                    (Some(lo), None) => mir::Shift::Lower(lo),
-                    (None, Some(hi)) => mir::Shift::Upper(hi),
-                    (None, None) => return None,
-                };
-                Some((id, (shift, shift.distance(value).max(0.0))))
-            })
-            .collect();
+            .map(|base| base.len() as u64)
+            .fold(0, u64::saturating_add);
+        let shifts = self.collect_shifts(&integer);
+        let ranked = self.ranked_bases(&integer, &shifts);
 
-        let valid_bases: Vec<(exact::Derivation, f64)> = bases
+        let valid_bases: Vec<(&exact::Derivation, f64)> = ranked
             .into_iter()
             .filter(|(row, _)| {
                 row.terms()
@@ -81,32 +74,60 @@ impl<'a> ZeroHalf<'a> {
             })
             .collect();
         let mut odd_set: BTreeMap<column::Id, usize> = BTreeMap::new();
-        for (row, _) in &valid_bases {
+        for &(row, _) in &valid_bases {
             for (id, value) in row.terms() {
                 if value.rem_euclid(2) == 1 {
                     *odd_set.entry(id).or_insert(0) += 1;
                 }
             }
         }
-        let mut ranked_odd: Vec<(column::Id, usize, f64)> = odd_set
-            .iter()
-            .filter_map(|(id, &degree)| {
-                let &(_, distance) = shifts.get(id)?;
-                (degree >= 2 && distance > 1e-6).then_some((*id, degree, distance))
-            })
-            .collect();
-        ranked_odd.sort_by(|left, right| {
-            left.1
-                .cmp(&right.1)
-                .then_with(|| right.2.total_cmp(&left.2))
-                .then_with(|| left.0.cmp(&right.0))
-        });
-        let mut odd: Vec<column::Id> = ranked_odd
-            .into_iter()
-            .take(ZeroHalf::COLUMNS)
-            .map(|(id, _, _)| id)
-            .collect();
-        odd.sort_unstable();
+
+        let elim_budget = match entry_budget {
+            u64::MAX => u64::MAX,
+            budget => (budget / 2).max(ZeroHalf::MIN_ELIM_BUDGET),
+        };
+        let mut selected_bases: Vec<(exact::Derivation, f64)> = Vec::new();
+        let mut active_odd: BTreeSet<column::Id> = BTreeSet::new();
+        for (row, slack) in valid_bases {
+            let mut new_cols = 0_usize;
+            for (id, value) in row.terms() {
+                if value.rem_euclid(2) == 1
+                    && !active_odd.contains(&id)
+                    && odd_set.get(&id).copied().unwrap_or(0) >= 2
+                    && shifts
+                        .get(&id)
+                        .is_some_and(|(_, distance)| *distance > 1e-6)
+                {
+                    new_cols = new_cols.saturating_add(1);
+                }
+            }
+            let next_rows = selected_bases.len().saturating_add(1) as u64;
+            let next_cols = active_odd.len().saturating_add(new_cols) as u64;
+            let elim_cost = |rows_n: u64, cols_n: u64| {
+                rows_n
+                    .saturating_mul(cols_n)
+                    .saturating_mul(1_u64.saturating_add(rows_n / 32))
+            };
+            if !selected_bases.is_empty() && elim_cost(next_rows, next_cols) > elim_budget {
+                if elim_cost(next_rows, active_odd.len() as u64) > elim_budget {
+                    break;
+                }
+                continue;
+            }
+            for (id, value) in row.terms() {
+                if value.rem_euclid(2) == 1
+                    && odd_set.get(&id).copied().unwrap_or(0) >= 2
+                    && shifts
+                        .get(&id)
+                        .is_some_and(|(_, distance)| *distance > 1e-6)
+                {
+                    active_odd.insert(id);
+                }
+            }
+            selected_bases.push((row.clone(), slack));
+        }
+
+        let odd: Vec<column::Id> = active_odd.into_iter().collect();
         let slots: BTreeMap<column::Id, parity::Slot> = odd
             .iter()
             .enumerate()
@@ -117,9 +138,10 @@ impl<'a> ZeroHalf<'a> {
             .map(|id| shifts.get(id).map_or(1.0, |(_, distance)| *distance))
             .collect();
 
-        let mut system_bases: Vec<(exact::Derivation, f64)> = Vec::with_capacity(valid_bases.len());
-        let mut uneliminated: Vec<f64> = Vec::with_capacity(valid_bases.len());
-        for (row, slack) in valid_bases {
+        let mut system_bases: Vec<(exact::Derivation, f64)> =
+            Vec::with_capacity(selected_bases.len());
+        let mut uneliminated: Vec<f64> = Vec::with_capacity(selected_bases.len());
+        for (row, slack) in selected_bases {
             let mut excluded_all = 0.0_f64;
             let mut excluded_deg1 = 0.0_f64;
             for (id, value) in row.terms() {
@@ -193,9 +215,10 @@ impl<'a> ZeroHalf<'a> {
             .iter()
             .filter_map(|evened| self.halved(evened))
             .collect();
+        let total_touched = touched.saturating_add(scan_touched);
         tracing::debug!(
             family = cut::Family::ZeroHalf.name(),
-            touched,
+            touched = total_touched,
             proposed = candidates.len(),
             integer = integer.len(),
             slack = system_bases.len(),
@@ -209,36 +232,113 @@ impl<'a> ZeroHalf<'a> {
             "separated"
         );
 
-        separation::Separated::apart(cuts, touched, tally::Apart::derivation(built))
+        separation::Separated::apart(cuts, total_touched, tally::Apart::derivation(built))
     }
 
-    fn bases(&self, candidates: &[&exact::Derivation]) -> Vec<(exact::Derivation, f64)> {
-        let mut bases: Vec<(base::ZeroHalfAdmission, usize, exact::Derivation, f64)> = candidates
+    fn collect_shifts(
+        &self,
+        candidates: &[&exact::Derivation],
+    ) -> BTreeMap<column::Id, (mir::Shift, f64)> {
+        candidates
+            .iter()
+            .flat_map(|base| base.terms())
+            .filter_map(|(id, _)| {
+                let (lower_side, upper_side) = self.boxes.column_sides(id)?;
+                let steering = self.boxes.column_steering(id);
+                let lower = match (!steering.lower, lower_side) {
+                    (true, core_column::Side::Finite(lo)) => Some(lo),
+                    _ => None,
+                };
+                let upper = match (!steering.upper, upper_side) {
+                    (true, core_column::Side::Finite(hi)) => Some(hi),
+                    _ => None,
+                };
+                let value = self.point.value(id);
+                let shift = match (lower, upper) {
+                    (Some(lo), Some(hi)) => mir::Shift::nearer(lo, hi, value),
+                    (Some(lo), None) => mir::Shift::Lower(lo),
+                    (None, Some(hi)) => mir::Shift::Upper(hi),
+                    (None, None) => return None,
+                };
+                Some((id, (shift, shift.distance(value).max(0.0))))
+            })
+            .collect()
+    }
+
+    fn ranked_bases<'b>(
+        &self,
+        candidates: &[&'b exact::Derivation],
+        shifts: &BTreeMap<column::Id, (mir::Shift, f64)>,
+    ) -> Vec<(&'b exact::Derivation, f64)> {
+        let mut bases: Vec<(
+            base::ZeroHalfAdmission,
+            u8,
+            f64,
+            usize,
+            usize,
+            &'b exact::Derivation,
+            f64,
+        )> = candidates
             .iter()
             .enumerate()
-            .map(|(idx, base)| {
+            .filter_map(|(idx, base)| {
                 let activity: f64 = base
                     .terms()
                     .map(|(id, value)| value as f64 * self.point.value(id))
                     .sum();
                 let slack = (base.upper() as f64 - activity).max(0.0);
+                if !slack.is_finite() || slack >= 1.0 - 1e-6 {
+                    return None;
+                }
+                let slack_tier = if slack <= 1e-4 {
+                    0_u8
+                } else if slack <= 0.1 {
+                    1_u8
+                } else if slack <= 0.5 {
+                    2_u8
+                } else {
+                    3_u8
+                };
+                let mut parity_violation = 0.0_f64;
+                let mut odd_rhs = base.upper();
+                for (id, value) in base.terms() {
+                    if value.rem_euclid(2) == 1
+                        && let Some((shift, dist)) = shifts.get(&id)
+                    {
+                        parity_violation += dist.min(0.5);
+                        if let Some((_, constant)) = shift.apply(value) {
+                            odd_rhs = odd_rhs.saturating_sub(constant);
+                        }
+                    }
+                }
+                if odd_rhs.rem_euclid(2) == 1 {
+                    parity_violation += (1.0 - slack).max(0.0);
+                }
                 let admission = self.admission(base);
-                (admission, idx, *base, slack)
+                Some((
+                    admission,
+                    slack_tier,
+                    parity_violation,
+                    base.len(),
+                    idx,
+                    *base,
+                    slack,
+                ))
             })
-            .filter(|(_, _, _, slack)| *slack < 1.0 - 1e-6)
-            .map(|(admission, idx, base, slack)| (admission, idx, base.clone(), slack))
             .collect();
         bases.sort_by(|left, right| {
             left.0
                 .cmp(&right.0)
-                .then_with(|| left.3.total_cmp(&right.3))
                 .then_with(|| left.1.cmp(&right.1))
+                .then_with(|| right.2.total_cmp(&left.2))
+                .then_with(|| left.3.cmp(&right.3))
+                .then_with(|| left.6.total_cmp(&right.6))
+                .then_with(|| left.4.cmp(&right.4))
         });
-        bases.truncate(ZeroHalf::ROWS);
 
         bases
             .into_iter()
-            .map(|(_, _, base, slack)| (base, slack))
+            .map(|(_, _, _, _, _, base, slack)| (base, slack))
             .collect()
     }
 
@@ -455,7 +555,7 @@ mod tests {
 
     #[test]
     fn wide_system_uneliminated_cost_blocks_false_violation() {
-        let count = super::ZeroHalf::COLUMNS + 16;
+        let count = 516_usize;
         let columns = vec![(0, 1, column::Integrality::Integer); count];
         let mut row0 = vec![2_i64, 2];
         row0.resize(count, 1);

@@ -392,12 +392,22 @@ pub mod selection {
         ///
         /// Returns `true` for non-comparable (`NaN`) cosines.
         pub fn too_close(self, cosine: f64, score: f64, best: f64) -> bool {
+            self.too_close_scaled(cosine, score, best, 1.0)
+        }
+
+        pub(crate) fn too_close_scaled(
+            self,
+            cosine: f64,
+            score: f64,
+            best: f64,
+            max_cosine_scale: f64,
+        ) -> bool {
             let bound = match self {
                 Parallel::Loose => Parallel::LOOSE,
                 Parallel::Half => Parallel::HALF,
                 Parallel::Tight if score >= Parallel::NEAR_BEST * best => Parallel::TIGHT_NEAR,
                 Parallel::Tight => Parallel::TIGHT,
-            };
+            } * max_cosine_scale.clamp(0.1, 1.0);
 
             cosine.partial_cmp(&bound) != Some(Ordering::Less)
         }

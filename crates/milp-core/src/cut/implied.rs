@@ -226,7 +226,7 @@ mod tests {
                 at: control::Point::RootRound,
                 weights: work::Weights::default(),
                 cglp: separation::CglpGate::Off,
-                reading_policy: separation::RoundReadingPolicy::Full,
+                allocation: crate::cut::scheduler::RoundAllocation::unlimited(),
             },
             &mut lp,
             &mut None,

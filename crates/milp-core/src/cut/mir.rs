@@ -372,13 +372,7 @@ pub(crate) mod aggregate {
     use crate::model::column as core_column;
 
     const MAX_AGGR_STEPS: usize = 2;
-    const MAX_AGGR_LEN: usize = 48;
-    const MAX_UNBOUNDED_AGGR_LEN: usize = 384;
     const MAX_AGGR_PARTNERS: usize = 2;
-    const MAX_PER_COLUMN_PARTNERS: usize = 4;
-    const MAX_AGGR_DERIVED: usize = 16;
-    const MAX_UNBOUNDED_PARTNERS_TOTAL: usize = 8;
-    const MAX_BOUNDED_AGGR_LEN: usize = 16;
     const TIGHT_SLACK: f64 = 1e-4;
     const BOUND_DIST_EPS: f64 = 0.05;
 
@@ -406,6 +400,7 @@ pub(crate) mod aggregate {
         coeff: i128,
         slack: f64,
         bad_continuous: usize,
+        continuous: usize,
         len: usize,
     }
 
@@ -429,47 +424,108 @@ pub(crate) mod aggregate {
         kind: TargetKind,
     }
 
+    fn single_pass_stats(
+        derivation: &exact::Derivation,
+        map: &map::Map,
+        boxes: &boxes::Boxes,
+        vubs: &vub::Vubs,
+        point: &vertex::Vertex,
+    ) -> Option<(f64, usize, usize, usize, bool)> {
+        let mut activity = 0.0_f64;
+        let mut free_count = 0_usize;
+        let mut cont_count = 0_usize;
+        let mut bad_continuous = 0_usize;
+        let mut unbounded = false;
+        for (id, coeff) in derivation.terms() {
+            activity += coeff as f64 * point.value(id);
+            if map.integrality(id) == Some(core_column::Integrality::Continuous) {
+                cont_count = cont_count.saturating_add(1);
+                if is_free_continuous(id, map, boxes) {
+                    free_count = free_count.saturating_add(1);
+                }
+                if let Some(penalty) = target_penalty(id, coeff, boxes, vubs, point) {
+                    bad_continuous = bad_continuous.saturating_add(1);
+                    if penalty.kind == TargetKind::Unbounded {
+                        unbounded = true;
+                    }
+                }
+            }
+        }
+        let slack = (derivation.upper() as f64 - activity).max(0.0);
+        slack
+            .is_finite()
+            .then_some((slack, free_count, cont_count, bad_continuous, unbounded))
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct PartnerSide {
+        pos: Vec<Partner>,
+        neg: Vec<Partner>,
+    }
+
+    impl PartnerSide {
+        fn sort(&mut self) {
+            let cmp = |left: &Partner, right: &Partner| {
+                left.bad_continuous
+                    .cmp(&right.bad_continuous)
+                    .then_with(|| left.slack.total_cmp(&right.slack))
+                    .then_with(|| left.continuous.cmp(&right.continuous))
+                    .then_with(|| left.len.cmp(&right.len))
+                    .then_with(|| left.index.cmp(&right.index))
+            };
+            self.pos.sort_by(cmp);
+            self.neg.sort_by(cmp);
+        }
+
+        fn opposite(&self, coeff: i128) -> &[Partner] {
+            if coeff >= 0 { &self.neg } else { &self.pos }
+        }
+    }
+
     pub(crate) fn collect(
         bases: &[exact::Derivation],
         map: &map::Map,
         boxes: &boxes::Boxes,
         vubs: &vub::Vubs,
         point: &vertex::Vertex,
+        entry_budget: u64,
     ) -> (Vec<(exact::Derivation, EliminationKind)>, u64) {
-        let mut index: BTreeMap<column::Id, Vec<Partner>> = BTreeMap::new();
-        let mut elim_index: BTreeMap<column::Id, Vec<Partner>> = BTreeMap::new();
+        if entry_budget == 0 {
+            return (Vec::new(), 0);
+        }
+        let mut index: BTreeMap<column::Id, PartnerSide> = BTreeMap::new();
+        let mut elim_index: BTreeMap<column::Id, PartnerSide> = BTreeMap::new();
         let mut touched: u64 = 0;
 
         let equality_bases = detect_equalities(bases);
+        let mut ranked_bases: Vec<(bool, f64, usize, usize, usize, &exact::Derivation)> =
+            Vec::new();
 
         for (base_idx, base) in bases.iter().enumerate() {
-            if base.is_empty() || base.len() > MAX_UNBOUNDED_AGGR_LEN {
+            if base.is_empty() {
                 continue;
             }
-            let is_standard = base.len() <= MAX_AGGR_LEN;
+            let Some((slack, free_count, cont_count, bad_continuous, initial_unbounded)) =
+                single_pass_stats(base, map, boxes, vubs, point)
+            else {
+                continue;
+            };
             let is_equality = equality_bases.get(base_idx).copied() == Some(RowSense::Equality);
-            let free_count = count_free_continuous(base, map, boxes);
-            let cont_count = count_continuous(base, map);
             let is_elim = is_equality && free_count <= 1 && cont_count <= 1;
-            if !is_standard && !is_elim {
+            if initial_unbounded || bad_continuous > 0 || (is_equality && cont_count > 0) {
+                ranked_bases.push((
+                    initial_unbounded,
+                    slack,
+                    bad_continuous,
+                    base.len(),
+                    base_idx,
+                    base,
+                ));
+            }
+
+            if slack >= TIGHT_SLACK || cont_count == 0 {
                 continue;
             }
-            touched = touched.saturating_add(base.len() as u64);
-            let activity: f64 = base
-                .terms()
-                .map(|(id, value)| value as f64 * point.value(id))
-                .sum();
-            let slack = (base.upper() as f64 - activity).max(0.0);
-            if !slack.is_finite() || slack >= TIGHT_SLACK {
-                continue;
-            }
-            let bad_continuous = base
-                .terms()
-                .filter(|(id, coeff)| {
-                    map.integrality(*id) == Some(core_column::Integrality::Continuous)
-                        && target_penalty(*id, *coeff, boxes, vubs, point).is_some()
-                })
-                .count();
             for (col, coeff) in base.terms() {
                 if map.integrality(col) == Some(core_column::Integrality::Continuous) {
                     let partner = Partner {
@@ -477,50 +533,48 @@ pub(crate) mod aggregate {
                         coeff,
                         slack,
                         bad_continuous,
+                        continuous: cont_count,
                         len: base.len(),
                     };
-                    if is_standard {
-                        index.entry(col).or_default().push(partner);
-                    }
+                    let push = |side: &mut PartnerSide| {
+                        if coeff >= 0 {
+                            side.pos.push(partner);
+                        } else {
+                            side.neg.push(partner);
+                        }
+                    };
+                    push(index.entry(col).or_default());
                     if is_elim {
-                        elim_index.entry(col).or_default().push(partner);
+                        push(elim_index.entry(col).or_default());
                     }
                 }
             }
         }
 
         for partners in index.values_mut() {
-            partners.sort_by(|left, right| {
-                left.bad_continuous
-                    .cmp(&right.bad_continuous)
-                    .then_with(|| left.slack.total_cmp(&right.slack))
-                    .then_with(|| left.len.cmp(&right.len))
-                    .then_with(|| left.index.cmp(&right.index))
-            });
-            partners.truncate(MAX_PER_COLUMN_PARTNERS);
+            partners.sort();
         }
         for partners in elim_index.values_mut() {
-            partners.sort_by(|left, right| {
-                left.bad_continuous
-                    .cmp(&right.bad_continuous)
-                    .then_with(|| left.slack.total_cmp(&right.slack))
-                    .then_with(|| left.len.cmp(&right.len))
-                    .then_with(|| left.index.cmp(&right.index))
-            });
-            partners.truncate(MAX_PER_COLUMN_PARTNERS);
+            partners.sort();
         }
+        ranked_bases.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then_with(|| left.1.total_cmp(&right.1))
+                .then_with(|| left.2.cmp(&right.2))
+                .then_with(|| left.3.cmp(&right.3))
+                .then_with(|| left.4.cmp(&right.4))
+        });
 
         let mut derived: Vec<(exact::Derivation, EliminationKind)> = Vec::new();
-        for base in bases {
-            if derived.len() >= MAX_AGGR_DERIVED {
+        for (processed, &(initial_unbounded, _, initial_bad, _, _, base)) in
+            ranked_bases.iter().enumerate()
+        {
+            if processed > 0 && touched >= entry_budget {
                 break;
             }
-            if base.is_empty() || base.len() > MAX_AGGR_LEN {
-                continue;
-            }
-            let initial_unbounded = has_unbounded(base, map, boxes, vubs, point);
-            let initial_bad = count_bad(base, map, boxes, vubs, point);
-            if !initial_unbounded && (initial_bad == 0 || base.len() > MAX_BOUNDED_AGGR_LEN) {
+            if !initial_unbounded && initial_bad == 0 {
                 continue;
             }
             if let Some(best_deriv) = aggregate_base(
@@ -539,16 +593,14 @@ pub(crate) mod aggregate {
             }
         }
 
-        if !elim_index.is_empty() {
-            let mut elim_derived = 0_usize;
-            for base in bases {
-                if elim_derived >= MAX_UNBOUNDED_PARTNERS_TOTAL {
+        if !elim_index.is_empty() && touched < entry_budget {
+            for &(_, _, _, _, _, base) in &ranked_bases {
+                if touched >= entry_budget {
                     break;
                 }
                 let free = count_free_continuous(base, map, boxes);
                 let cont = count_continuous(base, map);
-                if base.is_empty() || base.len() > MAX_AGGR_LEN || (free == 0 && cont < base.len())
-                {
+                if free == 0 && cont < base.len() {
                     continue;
                 }
                 if let Some(best_deriv) = aggregate_base(
@@ -564,7 +616,6 @@ pub(crate) mod aggregate {
                         false => EliminationKind::Standard,
                     };
                     derived.push((best_deriv, kind));
-                    elim_derived += 1;
                 }
             }
         }
@@ -575,15 +626,11 @@ pub(crate) mod aggregate {
     fn aggregate_base(
         base: &exact::Derivation,
         bases: &[exact::Derivation],
-        index: &BTreeMap<column::Id, Vec<Partner>>,
+        index: &BTreeMap<column::Id, PartnerSide>,
         scope: PartnerScope,
         (map, boxes, vubs, point): (&map::Map, &boxes::Boxes, &vub::Vubs, &vertex::Vertex),
         touched: &mut u64,
     ) -> Option<exact::Derivation> {
-        let max_len = match scope {
-            PartnerScope::Standard => MAX_AGGR_LEN,
-            PartnerScope::UnboundedContinuousElimination => MAX_UNBOUNDED_AGGR_LEN,
-        };
         let initial_unbounded = has_unbounded(base, map, boxes, vubs, point);
         let mut current = base.clone();
         let mut best_overall: Option<(usize, exact::Derivation)> = None;
@@ -597,7 +644,7 @@ pub(crate) mod aggregate {
                         .or_else(|| pick_any_continuous(&current, map, point))
                 }
             }?;
-            let partners = index.get(&target.column)?;
+            let partners = index.get(&target.column)?.opposite(target.coeff);
             let mut best_next: Option<(usize, exact::Derivation)> = None;
             let mut tried = 0_usize;
             for partner in partners {
@@ -610,12 +657,13 @@ pub(crate) mod aggregate {
                 let Some(other) = bases.get(partner.index) else {
                     continue;
                 };
+                *touched = touched.saturating_add(current.len().min(other.len()) as u64);
                 let Some(next) =
                     cancel(&current, other, target.column, target.coeff, partner.coeff)
                 else {
                     continue;
                 };
-                if next.is_empty() || next.len() > max_len {
+                if next.is_empty() {
                     continue;
                 }
                 tried += 1;
@@ -645,9 +693,7 @@ pub(crate) mod aggregate {
             };
             let acceptable = match scope {
                 PartnerScope::Standard => {
-                    !unbounded_left
-                        && (initial_unbounded
-                            || (remaining_bad == 0 && next.len() <= MAX_BOUNDED_AGGR_LEN))
+                    !unbounded_left && (initial_unbounded || remaining_bad == 0)
                 }
                 PartnerScope::UnboundedContinuousElimination => {
                     !unbounded_left && remaining_bad == 0 && cont_left == 0
@@ -673,31 +719,51 @@ pub(crate) mod aggregate {
         best_overall.map(|(_, deriv)| deriv)
     }
 
+    fn abs_row_fingerprint(base: &exact::Derivation) -> (usize, u64) {
+        let mut hash = 0x9E37_79B9_7F4A_7C15_u64 ^ (base.upper().unsigned_abs() as u64);
+        for (col, coeff) in base.terms() {
+            let term_mix = ((col.slot() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                ^ (coeff.unsigned_abs() as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+            hash = hash.rotate_left(13) ^ term_mix;
+        }
+        (base.len(), hash)
+    }
+
+    fn is_negated_pair(left: &exact::Derivation, right: &exact::Derivation) -> bool {
+        let Some(neg_upper) = left.upper().checked_neg() else {
+            return false;
+        };
+        if right.upper() != neg_upper || left.len() != right.len() {
+            return false;
+        }
+        left.terms()
+            .zip(right.terms())
+            .all(|((lc, lv), (rc, rv))| lc == rc && lv.checked_neg().is_some_and(|neg| neg == rv))
+    }
+
     fn detect_equalities(bases: &[exact::Derivation]) -> Vec<RowSense> {
-        let mut by_key: BTreeMap<(Vec<(column::Id, i128)>, i128), Vec<usize>> = BTreeMap::new();
+        let mut by_key: BTreeMap<(usize, u64), Vec<usize>> = BTreeMap::new();
         for (idx, base) in bases.iter().enumerate() {
-            if base.is_empty() || base.len() > MAX_UNBOUNDED_AGGR_LEN {
+            if base.is_empty() {
                 continue;
             }
-            let terms: Vec<(column::Id, i128)> = base.terms().collect();
-            by_key.entry((terms, base.upper())).or_default().push(idx);
+            by_key
+                .entry(abs_row_fingerprint(base))
+                .or_default()
+                .push(idx);
         }
         let mut equalities = vec![RowSense::Inequality; bases.len()];
         for (idx, base) in bases.iter().enumerate() {
-            if base.is_empty() || base.len() > MAX_UNBOUNDED_AGGR_LEN {
+            if base.is_empty() {
                 continue;
             }
-            let Some(neg_upper) = base.upper().checked_neg() else {
-                continue;
-            };
-            let Some(neg_terms) = base
-                .terms()
-                .map(|(col, coeff)| Some((col, coeff.checked_neg()?)))
-                .collect::<Option<Vec<_>>>()
-            else {
-                continue;
-            };
-            if by_key.contains_key(&(neg_terms, neg_upper))
+            let key = abs_row_fingerprint(base);
+            if let Some(bucket) = by_key.get(&key)
+                && bucket.iter().any(|&other| {
+                    bases
+                        .get(other)
+                        .is_some_and(|rhs| is_negated_pair(base, rhs))
+                })
                 && let Some(slot) = equalities.get_mut(idx)
             {
                 *slot = RowSense::Equality;
@@ -960,39 +1026,78 @@ impl<'a> Cmir<'a> {
         }
     }
 
-    pub(crate) fn separate(
+    pub(crate) fn separate_budgeted(
         &self,
         bases: &[exact::Derivation],
         strong_cg_mode: SelectiveStrongCg,
+        entry_budget: u64,
     ) -> separation::Separated {
-        let mut touched = bases.iter().map(|base| base.len() as u64).sum::<u64>();
-        let (aggregated, aggr_touched) =
-            aggregate::collect(bases, self.map, self.boxes, self.vubs, self.point);
-        touched = touched.saturating_add(aggr_touched);
+        if entry_budget == 0 {
+            return separation::Separated::new(Vec::new(), 0);
+        }
+        let aggr_budget = (entry_budget / 3).max(1_024);
+        let (aggregated, aggr_touched) = aggregate::collect(
+            bases,
+            self.map,
+            self.boxes,
+            self.vubs,
+            self.point,
+            aggr_budget,
+        );
+        let mut touched = aggr_touched;
 
-        let mut seen: BTreeSet<(Vec<(column::Id, i64)>, i64)> = BTreeSet::new();
-        let mut cuts: Vec<cut::Cut> = Vec::new();
-        for (base, elim) in bases
+        let mut ranked: Vec<(f64, usize, &exact::Derivation, aggregate::EliminationKind)> = bases
             .iter()
             .map(|base| (base, aggregate::EliminationKind::Standard))
             .chain(aggregated.iter().map(|(base, elim)| (base, *elim)))
-        {
+            .enumerate()
+            .map(|(idx, (base, elim))| {
+                let activity: f64 = base
+                    .terms()
+                    .map(|(id, coeff)| coeff as f64 * self.point.value(id))
+                    .sum();
+                let slack = (base.upper() as f64 - activity).max(0.0);
+                (slack, idx, base, elim)
+            })
+            .collect();
+        ranked.sort_by(|left, right| {
+            left.0
+                .total_cmp(&right.0)
+                .then_with(|| left.2.len().cmp(&right.2.len()))
+                .then_with(|| left.1.cmp(&right.1))
+        });
+
+        let mir_budget = match strong_cg_mode {
+            SelectiveStrongCg::On => entry_budget.saturating_sub(entry_budget / 4),
+            SelectiveStrongCg::Off => entry_budget,
+        };
+        let mut seen: BTreeSet<(Vec<(column::Id, i64)>, i64)> = BTreeSet::new();
+        let mut cuts: Vec<cut::Cut> = Vec::new();
+        for (processed, (_, _, base, elim)) in ranked.into_iter().enumerate() {
+            if processed > 0 && touched >= mir_budget {
+                break;
+            }
+            let row_len = base.len() as u64;
             let Some(transformed) =
                 transformed::Transformed::new(base, self.map, self.boxes, self.vubs, self.point)
             else {
+                touched = touched.saturating_add(row_len);
                 continue;
             };
             if let Some(cut) = self.best(&transformed, elim) {
-                touched = touched.saturating_add((base.len() as u64).saturating_mul(48));
+                touched = touched.saturating_add(row_len.saturating_mul(48));
                 if seen.insert((cut.terms().to_vec(), cut.upper())) {
                     cuts.push(cut);
                 }
+            } else {
+                touched = touched.saturating_add(row_len);
             }
         }
 
         if strong_cg_mode == SelectiveStrongCg::On {
+            let remaining = entry_budget.saturating_sub(touched).max(entry_budget / 4);
             let strong = strong_cg::StrongCg::new(self.map, self.boxes, self.vubs, self.point)
-                .separate_selective(bases);
+                .separate_budgeted(bases, remaining);
             touched = touched.saturating_add(strong.touched());
             for cut in strong.into_cuts() {
                 if seen.insert((cut.terms().to_vec(), cut.upper())) {

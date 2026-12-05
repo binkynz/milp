@@ -19,6 +19,7 @@ pub mod pool;
 #[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
 pub mod record;
 pub mod round;
+pub mod scheduler;
 pub mod separation;
 pub mod settings;
 pub mod stating;

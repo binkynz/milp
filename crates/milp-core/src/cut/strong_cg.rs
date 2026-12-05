@@ -5,7 +5,7 @@
 //! - Adam N. Letchford, Andrea Lodi (2002). Strengthening Chvátal-Gomory cuts and Gomory fractional cuts. Operations Research Letters 30(2):74-82.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::cut::{self, exact, mir, separation};
 use crate::lp::structure::vub;
@@ -32,8 +32,6 @@ impl<'a> StrongCg<'a> {
     const MIN_EFFICACY: f64 = 1e-2;
     const MAX_DYNAMISM: u128 = 1_000_000;
     const FRAC_WINDOW_DENOM: i128 = 20;
-    const SELECTIVE_MAX_LEN: usize = 128;
-    const SELECTIVE_TOP_BASES: usize = 64;
     const SELECTIVE_MIN_MAX_ABS: i128 = 3;
 
     pub(crate) fn new(
@@ -68,10 +66,22 @@ impl<'a> StrongCg<'a> {
         separation::Separated::new(found.into_iter().map(|(cut, _)| cut).collect(), touched)
     }
 
+    #[cfg(test)]
     pub(crate) fn separate_selective(&self, bases: &[exact::Derivation]) -> separation::Separated {
+        self.separate_budgeted(bases, u64::MAX)
+    }
+
+    pub(crate) fn separate_budgeted(
+        &self,
+        bases: &[exact::Derivation],
+        entry_budget: u64,
+    ) -> separation::Separated {
+        if entry_budget == 0 {
+            return separation::Separated::new(Vec::new(), 0);
+        }
         let mut touched = 0_u64;
         let equalities = StrongCg::detect_equalities(bases);
-        let mut ranked: Vec<(f64, usize, &exact::Derivation)> = bases
+        let mut ranked: Vec<(f64, usize, usize, &exact::Derivation)> = bases
             .iter()
             .enumerate()
             .filter_map(|(idx, base)| {
@@ -79,7 +89,7 @@ impl<'a> StrongCg<'a> {
                     return None;
                 }
                 let len = base.len();
-                if len == 0 || len > StrongCg::SELECTIVE_MAX_LEN {
+                if len == 0 {
                     return None;
                 }
                 let mut pure = true;
@@ -98,55 +108,81 @@ impl<'a> StrongCg<'a> {
                 }
                 touched = touched.saturating_add(len as u64);
                 let slack = (base.upper() as f64 - activity).max(0.0);
-                Some((slack, idx, base))
+                Some((slack, len, idx, base))
             })
             .collect();
         ranked.sort_by(|left, right| {
             left.0
                 .total_cmp(&right.0)
                 .then_with(|| left.1.cmp(&right.1))
+                .then_with(|| left.2.cmp(&right.2))
         });
-        ranked.truncate(StrongCg::SELECTIVE_TOP_BASES);
 
-        let found: Vec<(cut::Cut, u64)> = ranked
-            .into_iter()
-            .filter_map(|(_, _, base)| {
-                let row = PureRow::new(base, self.map, self.boxes, self.vubs, self.point)?;
-                self.best(&row).map(|cut| (cut, base.len() as u64 * 48))
-            })
-            .collect();
-        let touched = found
-            .iter()
-            .map(|(_, work)| *work)
-            .fold(touched, u64::saturating_add);
+        let mut cuts = Vec::new();
+        for (processed, (_, len, _, base)) in ranked.into_iter().enumerate() {
+            if processed > 0 && touched >= entry_budget {
+                break;
+            }
+            if let Some(row) = PureRow::new(base, self.map, self.boxes, self.vubs, self.point)
+                && let Some(cut) = self.best(&row)
+            {
+                touched = touched.saturating_add((len as u64).saturating_mul(48));
+                cuts.push(cut);
+            } else {
+                touched = touched.saturating_add(len as u64);
+            }
+        }
 
-        separation::Separated::new(found.into_iter().map(|(cut, _)| cut).collect(), touched)
+        separation::Separated::new(cuts, touched)
+    }
+
+    fn abs_row_fingerprint(base: &exact::Derivation) -> (usize, u64) {
+        let mut hash = 0x9E37_79B9_7F4A_7C15_u64 ^ (base.upper().unsigned_abs() as u64);
+        for (col, coeff) in base.terms() {
+            let term_mix = ((col.slot() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                ^ (coeff.unsigned_abs() as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+            hash = hash.rotate_left(13) ^ term_mix;
+        }
+        (base.len(), hash)
+    }
+
+    fn is_negated_pair(left: &exact::Derivation, right: &exact::Derivation) -> bool {
+        let Some(neg_upper) = left.upper().checked_neg() else {
+            return false;
+        };
+        if right.upper() != neg_upper || left.len() != right.len() {
+            return false;
+        }
+        left.terms()
+            .zip(right.terms())
+            .all(|((lc, lv), (rc, rv))| lc == rc && lv.checked_neg().is_some_and(|neg| neg == rv))
     }
 
     fn detect_equalities(bases: &[exact::Derivation]) -> Vec<RowSense> {
-        let mut keys: BTreeSet<(Vec<(column::Id, i128)>, i128)> = BTreeSet::new();
-        for base in bases {
-            if !base.is_empty() && base.len() <= StrongCg::SELECTIVE_MAX_LEN {
-                keys.insert((base.terms().collect(), base.upper()));
+        let mut by_key: BTreeMap<(usize, u64), Vec<usize>> = BTreeMap::new();
+        for (idx, base) in bases.iter().enumerate() {
+            if !base.is_empty() {
+                by_key
+                    .entry(StrongCg::abs_row_fingerprint(base))
+                    .or_default()
+                    .push(idx);
             }
         }
         bases
             .iter()
             .map(|base| {
-                if base.is_empty() || base.len() > StrongCg::SELECTIVE_MAX_LEN {
+                if base.is_empty() {
                     return RowSense::Inequality;
                 }
-                let Some(neg_upper) = base.upper().checked_neg() else {
-                    return RowSense::Inequality;
-                };
-                let Some(neg_terms) = base
-                    .terms()
-                    .map(|(col, coeff)| Some((col, coeff.checked_neg()?)))
-                    .collect::<Option<Vec<_>>>()
-                else {
-                    return RowSense::Inequality;
-                };
-                match keys.contains(&(neg_terms, neg_upper)) {
+                let key = StrongCg::abs_row_fingerprint(base);
+                let matched = by_key.get(&key).is_some_and(|bucket| {
+                    bucket.iter().any(|&other| {
+                        bases
+                            .get(other)
+                            .is_some_and(|rhs| StrongCg::is_negated_pair(base, rhs))
+                    })
+                });
+                match matched {
                     true => RowSense::Equality,
                     false => RowSense::Inequality,
                 }

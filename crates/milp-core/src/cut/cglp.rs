@@ -32,16 +32,10 @@ use crate::lp::{self, boxes, column, formulation, map, vertex};
 use crate::model::column as core_column;
 use crate::space::validity;
 
-const MAX_DISJUNCTIONS: usize = 12;
-const MAX_SMALL_DISJUNCTIONS: usize = 10;
 const MAX_CGLP_ROWS: usize = 64;
-const MAX_CGLP_COLS: usize = 128;
-const EXPANDED_CGLP_COLS: usize = 196;
-const MAX_MEDIUM_ROWS: usize = 600;
-const MAX_SMALL_ROWS: usize = 1_000;
+const MAX_CGLP_COLS: usize = 160;
 const MAX_CAND_ROW_LEN: usize = 256;
-const MAX_PIVOTS: u32 = 256;
-const MAX_SMALL_PIVOTS: u32 = 128;
+const MAX_PIVOTS: u32 = 192;
 const STALL_AFTER_ZERO: usize = 6;
 const MAX_SLACK: f64 = 0.5;
 const TIGHT_SLACK: f64 = 1e-4;
@@ -95,42 +89,6 @@ impl DisjunctionStop {
         match self {
             DisjunctionStop::Unlimited => false,
             DisjunctionStop::StallAfterZero(limit) => zero_streak >= limit,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ColLimit {
-    Standard,
-    Expanded(usize),
-}
-
-impl ColLimit {
-    fn cols(self) -> usize {
-        match self {
-            ColLimit::Standard => MAX_CGLP_COLS,
-            ColLimit::Expanded(limit) => limit,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LpScale {
-    Small,
-    Large,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PivotCap {
-    Standard,
-    Small(u32),
-}
-
-impl PivotCap {
-    fn pivots(self) -> u32 {
-        match self {
-            PivotCap::Standard => MAX_PIVOTS,
-            PivotCap::Small(limit) => limit,
         }
     }
 }
@@ -447,62 +405,51 @@ impl<'a> Cglp<'a> {
 
     #[cfg(test)]
     pub(crate) fn separate(&self, lp: &lp::NodeLp) -> separation::Separated {
-        self.separate_with_gomory(lp, &[])
+        self.separate_budgeted(lp, &[], u64::MAX)
     }
 
-    pub(crate) fn separate_with_gomory(
+    pub(crate) fn separate_budgeted(
         &self,
         lp: &lp::NodeLp,
         gomory_cuts: &[cut::Cut],
+        budget_ticks: u64,
     ) -> separation::Separated {
+        if budget_ticks == 0 {
+            return separation::Separated::charging(Vec::new(), 0, work::Units::new(0));
+        }
         let formulation = lp.formulation();
-        let lp_rows = formulation.rows().len();
         let map = formulation.map();
         let (rows, col_to_rows, touched_prep) = self.collect_active_rows(lp);
         if rows.len() < 2 {
             return separation::Separated::charging(Vec::new(), touched_prep, work::Units::new(0));
         }
 
-        let scale = match lp_rows <= MAX_SMALL_ROWS {
-            true => LpScale::Small,
-            false => LpScale::Large,
-        };
-        let col_limit = match lp_rows <= MAX_MEDIUM_ROWS {
-            true => ColLimit::Expanded(EXPANDED_CGLP_COLS),
-            false => ColLimit::Standard,
-        };
-        let pivot_cap = match scale {
-            LpScale::Small => PivotCap::Small(MAX_SMALL_PIVOTS),
-            LpScale::Large => PivotCap::Standard,
-        };
-        let max_disjunctions = match scale {
-            LpScale::Small => MAX_SMALL_DISJUNCTIONS,
-            LpScale::Large => MAX_DISJUNCTIONS,
-        };
         let stop_policy = DisjunctionStop::StallAfterZero(STALL_AFTER_ZERO);
-        let disjunctions = self.select_disjunctions(map, &col_to_rows);
+        let disjunctions = self.select_disjunctions(map, &rows, &col_to_rows);
         if disjunctions.is_empty() {
             return separation::Separated::charging(Vec::new(), touched_prep, work::Units::new(0));
         }
 
         let mut cuts = Vec::new();
-        let mut seen: BTreeSet<(Vec<(column::Id, i64)>, i64)> = match scale {
-            LpScale::Small => gomory_cuts
-                .iter()
-                .map(|cut| (cut.terms().to_vec(), cut.upper()))
-                .collect(),
-            LpScale::Large => BTreeSet::new(),
-        };
+        let mut seen: BTreeSet<(Vec<(column::Id, i64)>, i64)> = gomory_cuts
+            .iter()
+            .map(|cut| (cut.terms().to_vec(), cut.upper()))
+            .collect();
         let mut touched = touched_prep;
         let mut engine_work = work::Units::new(0);
         let mut zero_streak = 0_usize;
+        let mut attempted = 0_usize;
 
-        for disjunction in disjunctions.into_iter().take(max_disjunctions) {
-            if stop_policy.stops(zero_streak) {
+        for disjunction in disjunctions {
+            let used_ticks = self.weights.separation(touched).add(engine_work).get();
+            let first_ok =
+                attempted == 0 && used_ticks < budget_ticks.saturating_add(budget_ticks / 2);
+            if (!first_ok && used_ticks >= budget_ticks) || stop_policy.stops(zero_streak) {
                 break;
             }
+            attempted = attempted.saturating_add(1);
             let (local_rows, local_cols, local_touched) =
-                self.extract_submatrix(disjunction.column, &rows, &col_to_rows, col_limit);
+                self.extract_submatrix(disjunction.column, &rows, &col_to_rows);
             touched = touched.saturating_add(local_touched);
             if local_rows.len() < 2 || local_cols.len() < 2 {
                 continue;
@@ -512,7 +459,7 @@ impl<'a> Cglp<'a> {
                 &local_rows,
                 &local_cols,
                 formulation,
-                (NormKind::Structural, pivot_cap),
+                NormKind::Structural,
             );
             touched = touched.saturating_add(sub_touched);
             engine_work = engine_work.add(sub_work);
@@ -660,9 +607,10 @@ impl<'a> Cglp<'a> {
     fn select_disjunctions(
         &self,
         map: &map::Map,
+        rows: &[LocalRow],
         col_to_rows: &BTreeMap<column::Id, Vec<usize>>,
     ) -> Vec<Disjunction> {
-        let mut candidates: Vec<(Disjunction, f64)> = map
+        let mut candidates: Vec<(Disjunction, (f64, f64, f64, f64))> = map
             .columns()
             .filter_map(|(col, integrality)| {
                 if integrality != core_column::Integrality::Integer {
@@ -709,17 +657,28 @@ impl<'a> Cglp<'a> {
                 } else {
                     SplitDomain::IntegerFloorCeil { floor, ceil }
                 };
-                let deg = col_to_rows.get(&col).map_or(0, Vec::len);
-                if deg == 0 {
+                let incident = col_to_rows.get(&col)?;
+                if incident.is_empty() {
                     return None;
                 }
-                let score = frac * (1.0 - frac) * (1.0 + deg as f64);
+                let mut inv_len_sum = 0.0_f64;
+                let mut dual_score = 0.0_f64;
+                for &row_idx in incident {
+                    let Some(row) = rows.get(row_idx) else {
+                        continue;
+                    };
+                    inv_len_sum += 1.0 / (row.terms.len().max(1) as f64);
+                    dual_score += 1.0 / (1.0 + row.slack.max(0.0));
+                }
+                let fractionality = frac * (1.0 - frac);
+                let row_compactness = inv_len_sum / (incident.len() as f64);
+                let base_score = fractionality * (1.0 + incident.len() as f64);
                 Some((
                     Disjunction {
                         column: col,
                         domain,
                     },
-                    score,
+                    (base_score, fractionality, row_compactness, dual_score),
                 ))
             })
             .collect();
@@ -727,12 +686,15 @@ impl<'a> Cglp<'a> {
         candidates.sort_by(|left, right| {
             right
                 .1
-                .total_cmp(&left.1)
+                .0
+                .total_cmp(&left.1.0)
+                .then_with(|| right.1.1.total_cmp(&left.1.1))
+                .then_with(|| right.1.2.total_cmp(&left.1.2))
+                .then_with(|| right.1.3.total_cmp(&left.1.3))
                 .then_with(|| left.0.column.cmp(&right.0.column))
         });
         candidates
             .into_iter()
-            .take(MAX_DISJUNCTIONS)
             .map(|(disjunction, _)| disjunction)
             .collect()
     }
@@ -742,9 +704,8 @@ impl<'a> Cglp<'a> {
         disjunction_col: column::Id,
         rows: &[LocalRow],
         col_to_rows: &BTreeMap<column::Id, Vec<usize>>,
-        col_limit: ColLimit,
     ) -> (Vec<LocalRow>, Vec<column::Id>, u64) {
-        let max_cols = col_limit.cols();
+        let max_cols = MAX_CGLP_COLS;
         let mut selected_rows: Vec<usize> = Vec::new();
         let mut seen_rows: BTreeSet<usize> = BTreeSet::new();
         let mut local_cols: BTreeSet<column::Id> = BTreeSet::from([disjunction_col]);
@@ -840,7 +801,7 @@ impl<'a> Cglp<'a> {
         local_rows: &[LocalRow],
         local_cols: &[column::Id],
         formulation: &formulation::Formulation,
-        (_norm_kind, pivot_cap): (NormKind, PivotCap),
+        _norm_kind: NormKind,
     ) -> (Option<cut::Cut>, work::Units, u64) {
         let Some(col_bounds) = local_cols
             .iter()
@@ -1139,7 +1100,7 @@ impl<'a> Cglp<'a> {
         let vals: Option<BTreeMap<milp_simplex::column::Id, f64>> =
             match sub_engine.solve(solve::Request {
                 budget: solve::Budget {
-                    pivots: solve::Pivots::new(pivot_cap.pivots()),
+                    pivots: solve::Pivots::new(MAX_PIVOTS),
                 },
                 cutoff: None,
                 bound: solve::Bound::Asked,
@@ -1931,9 +1892,9 @@ mod tests {
     }
 
     #[test]
-    fn cglp_expanded_col_limit_and_stall_stop_replay_and_hold() {
-        // Medium continuous-chain style row exceeding standard 128 cols (140 binary vars + 1 row)
-        // combined with tight upper bounds: Expanded(196) admits it while Standard(128) skips.
+    fn cglp_unified_col_limit_and_stall_stop_replay_and_hold() {
+        // Medium continuous-chain style row exceeding 128 cols (140 binary vars + 1 row)
+        // combined with tight upper bounds: unified local submatrix cap admits it without cliffs.
         let n = 140_usize;
         let row0: Vec<i64> = (0..n).map(|j| if j < 2 { 3 } else { 2 }).collect();
         let row1: Vec<i64> = (0..n).map(|j| i64::from(j < 2)).collect();
@@ -1953,16 +1914,9 @@ mod tests {
         let point = vertex::Vertex::new(pt);
         let sep = cglp::Cglp::new(&boxes, &point, work::Weights::default());
         let (rows, col_to_rows, _) = sep.collect_active_rows(&lp);
-        let (std_rows, std_cols, _) =
-            sep.extract_submatrix(col0, &rows, &col_to_rows, super::ColLimit::Standard);
-        let (exp_rows, exp_cols, _) = sep.extract_submatrix(
-            col0,
-            &rows,
-            &col_to_rows,
-            super::ColLimit::Expanded(super::EXPANDED_CGLP_COLS),
-        );
-        assert!(exp_cols.len() > super::MAX_CGLP_COLS);
-        assert!(exp_rows.len() > std_rows.len() || exp_cols.len() > std_cols.len());
+        let (exp_rows, exp_cols, _) = sep.extract_submatrix(col0, &rows, &col_to_rows);
+        assert!(exp_cols.len() > 128);
+        assert!(exp_cols.len() <= super::MAX_CGLP_COLS);
 
         let (cut_opt, _, _) = sep.solve_disjunction(
             super::Disjunction {
@@ -1972,10 +1926,7 @@ mod tests {
             &exp_rows,
             &exp_cols,
             lp.formulation(),
-            (
-                super::NormKind::Structural,
-                super::PivotCap::Small(super::MAX_SMALL_PIVOTS),
-            ),
+            super::NormKind::Structural,
         );
         if let Some(cut) = cut_opt {
             let pool::Proof::Split(trace) = cut.proof() else {
@@ -2016,20 +1967,17 @@ mod tests {
         let point = vertex::Vertex::new(vec![2.0 / 3.0, 2.0 / 3.0]);
         let sep = cglp::Cglp::new(&simple_boxes, &point, work::Weights::default());
         let (rows, col_to_rows, _) = sep.collect_active_rows(&simple_lp);
-        let disjunctions = sep.select_disjunctions(simple_lp.formulation().map(), &col_to_rows);
+        let disjunctions =
+            sep.select_disjunctions(simple_lp.formulation().map(), &rows, &col_to_rows);
         for disjunction in disjunctions {
-            let (local_rows, local_cols, _) = sep.extract_submatrix(
-                disjunction.column,
-                &rows,
-                &col_to_rows,
-                super::ColLimit::Standard,
-            );
+            let (local_rows, local_cols, _) =
+                sep.extract_submatrix(disjunction.column, &rows, &col_to_rows);
             let (cut_opt, _, _) = sep.solve_disjunction(
                 disjunction,
                 &local_rows,
                 &local_cols,
                 simple_lp.formulation(),
-                (super::NormKind::AllMultipliers, super::PivotCap::Standard),
+                super::NormKind::AllMultipliers,
             );
             if let Some(cut) = cut_opt {
                 simple_enum.cut(&cut).unwrap();

@@ -24,9 +24,6 @@ pub(crate) struct Clique<'a> {
 impl<'a> Clique<'a> {
     const CANDIDATES: usize = 300;
     const STARTS: usize = 64;
-    // Deterministic per-call cap on conflict-list entries walked so dense conflict graphs
-    // cannot exhaust the level budget inside a single clique separation round.
-    const MAX_WALKED: u64 = 250_000;
 
     pub(crate) fn new(
         map: &'a map::Map,
@@ -42,7 +39,19 @@ impl<'a> Clique<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn separate(&self, pace: &mut job::Pace) -> separation::Separated {
+        self.separate_budgeted(pace, u64::MAX)
+    }
+
+    pub(crate) fn separate_budgeted(
+        &self,
+        pace: &mut job::Pace,
+        walk_budget: u64,
+    ) -> separation::Separated {
+        if walk_budget == 0 {
+            return separation::Separated::new(Vec::new(), 0);
+        }
         let mut candidates: Vec<(literal::Literal, f64)> = self
             .conflict
             .literals()
@@ -53,7 +62,7 @@ impl<'a> Clique<'a> {
         candidates.truncate(Clique::CANDIDATES);
 
         let (edges, touched, tested, already_walked) =
-            Adjacency::new(self.conflict, &candidates).read(pace);
+            Adjacency::new(self.conflict, &candidates).read(pace, walk_budget);
         let tally = match already_walked {
             true => tally::Tally::separation(touched),
             false => tally::Tally::separation(touched)
@@ -62,7 +71,7 @@ impl<'a> Clique<'a> {
         pace.meter(tally);
         let mut going = pace.did() == job::Verdict::Go;
 
-        let mut remaining_walk = Clique::MAX_WALKED.saturating_sub(tested);
+        let mut remaining_walk = walk_budget.saturating_sub(tested);
         let (starts, walked): (Vec<Vec<literal::Literal>>, Vec<u64>) = edges
             .iter()
             .take(Clique::STARTS)
@@ -246,6 +255,7 @@ impl<'a> Adjacency<'a> {
     pub(crate) fn read(
         &self,
         pace: &mut job::Pace,
+        walk_budget: u64,
     ) -> (
         Vec<(f64, literal::Literal, literal::Literal)>,
         u64,
@@ -270,7 +280,7 @@ impl<'a> Adjacency<'a> {
         let (pairs, touched, tested, already_walked) = match walked < pairwise {
             true => (self.walked(), walked, 0, false),
             false => {
-                let (pairs, checked, tested) = self.pairwise_paced(Some(pace));
+                let (pairs, checked, tested) = self.pairwise_paced(Some(pace), walk_budget);
                 (pairs, checked, tested, true)
             }
         };
@@ -296,13 +306,14 @@ impl<'a> Adjacency<'a> {
 
     #[cfg(test)]
     fn pairwise(&self) -> (BTreeSet<(usize, usize)>, u64) {
-        let (pairs, _, tested) = self.pairwise_paced(None);
+        let (pairs, _, tested) = self.pairwise_paced(None, u64::MAX);
         (pairs, tested)
     }
 
     fn pairwise_paced(
         &self,
         mut pace: Option<&mut job::Pace>,
+        walk_budget: u64,
     ) -> (BTreeSet<(usize, usize)>, u64, u64) {
         if pace
             .as_deref_mut()
@@ -334,7 +345,7 @@ impl<'a> Adjacency<'a> {
                 if shared {
                     pairs.insert((at, other));
                 }
-                if tested >= Clique::MAX_WALKED
+                if tested >= walk_budget
                     || pace.as_deref_mut().is_some_and(|pace| {
                         pace.step(tally::Tally::apart(tally::Apart::walk(step)), step)
                             != job::Verdict::Go

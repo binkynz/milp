@@ -273,8 +273,8 @@ use crate::control::{self, job, tally, work};
 use crate::cut;
 use crate::cut::settings::implied as implied_settings;
 use crate::cut::{
-    base, cglp, clique, context, exact, families, flow, gomory, implied, knapsack, mir, strong_cg,
-    unimodular, zerohalf,
+    base, cglp, clique, context, exact, families, flow, gomory, implied, knapsack, mir, scheduler,
+    strong_cg, unimodular, zerohalf,
 };
 #[cfg(debug_assertions)]
 use crate::lp::row;
@@ -296,6 +296,7 @@ pub struct Separated {
     apart: tally::Apart,
     source: Source,
     charged: work::Units,
+    slot: Option<scheduler::Slot>,
 }
 
 impl Separated {
@@ -307,6 +308,7 @@ impl Separated {
             apart: tally::Apart::default(),
             source: Source::Rows,
             charged: work::Units::new(0),
+            slot: None,
         }
     }
 
@@ -318,6 +320,7 @@ impl Separated {
             apart,
             source: Source::Rows,
             charged: work::Units::new(0),
+            slot: None,
         }
     }
 
@@ -329,7 +332,17 @@ impl Separated {
             apart: tally::Apart::default(),
             source: Source::Tableau,
             charged,
+            slot: None,
         }
+    }
+
+    pub(crate) fn with_slot(mut self, slot: scheduler::Slot) -> Separated {
+        self.slot = Some(slot);
+        self
+    }
+
+    pub(crate) fn slot(&self) -> Option<scheduler::Slot> {
+        self.slot
     }
 
     /// Returns the number of nonzeros read during the pass.
@@ -360,13 +373,6 @@ impl Separated {
     /// Consumes the result and returns the derived cuts in derivation order.
     pub fn into_cuts(self) -> Vec<cut::Cut> {
         self.cuts
-    }
-
-    pub(crate) fn merge_tableau(&mut self, other: Separated) {
-        self.cuts.extend(other.cuts);
-        self.touched = self.touched.saturating_add(other.touched);
-        self.apart = self.apart.add(other.apart);
-        self.charged = self.charged.add(other.charged);
     }
 }
 
@@ -432,12 +438,6 @@ pub(crate) enum CglpGate {
     Once,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RoundReadingPolicy {
-    Full,
-    ThrottledOnStall,
-}
-
 pub(crate) struct Run<'a> {
     pub(crate) families: families::Families,
     pub(crate) settings: gomory::settings::Settings,
@@ -450,7 +450,7 @@ pub(crate) struct Run<'a> {
     pub(crate) at: control::Point,
     pub(crate) weights: work::Weights,
     pub(crate) cglp: CglpGate,
-    pub(crate) reading_policy: RoundReadingPolicy,
+    pub(crate) allocation: scheduler::RoundAllocation,
 }
 
 #[derive(Clone, Debug)]
@@ -777,38 +777,44 @@ impl Separation {
             if !run.families.runs(family) || self.violation(family) == Violation::Impossible {
                 continue;
             }
-            if run.reading_policy == RoundReadingPolicy::ThrottledOnStall
-                && !found.is_empty()
-                && self.touched > 0
-                && touched >= self.touched / 2
-            {
-                break;
+            let slot = scheduler::Slot::from_family(family);
+            let remaining_ticks = run
+                .allocation
+                .round_budget_ticks()
+                .saturating_sub(run.weights.separation(touched).get());
+            let budget_ticks = run.allocation.family_budget(slot).min(remaining_ticks);
+            if budget_ticks == 0 {
+                continue;
             }
             if !found.is_empty() && run.weights.separation(touched) >= grain {
                 return (found, Some(family), cglp_outcome);
             }
+            let entry_budget =
+                scheduler::RoundAllocation::ticks_to_entries(budget_ticks, run.weights);
             let map = lp.formulation().map();
+            let mut cglp_extra: Option<Separated> = None;
             let separated = match family {
-                cut::Family::Knapsack => {
-                    knapsack::Cover::new(map, run.boxes, run.point).separate(&self.ceilings)
-                }
+                cut::Family::Knapsack => knapsack::Cover::new(map, run.boxes, run.point)
+                    .separate(&self.ceilings)
+                    .with_slot(slot),
                 cut::Family::Mir => {
-                    const MIN_SELECTIVE_CG_ROWS: usize = 16;
-                    const MIN_SELECTIVE_CG_COLS: usize = 16;
-                    let mode = match !run.families.runs(cut::Family::StrongCg)
-                        && lp.formulation().rows().len() >= MIN_SELECTIVE_CG_ROWS
-                        && run.boxes.columns().len() >= MIN_SELECTIVE_CG_COLS
-                    {
+                    let mode = match !run.families.runs(cut::Family::StrongCg) {
                         true => mir::SelectiveStrongCg::On,
                         false => mir::SelectiveStrongCg::Off,
                     };
-                    mir::Cmir::new(map, run.boxes, vubs, run.point).separate(&self.bases, mode)
+                    mir::Cmir::new(map, run.boxes, vubs, run.point)
+                        .separate_budgeted(&self.bases, mode, entry_budget)
+                        .with_slot(slot)
                 }
                 cut::Family::Clique => {
-                    clique::Clique::new(map, run.boxes, conflict, run.point).separate(&mut pace)
+                    let walk_budget = entry_budget.saturating_mul(8);
+                    clique::Clique::new(map, run.boxes, conflict, run.point)
+                        .separate_budgeted(&mut pace, walk_budget)
+                        .with_slot(slot)
                 }
                 cut::Family::ZeroHalf => zerohalf::ZeroHalf::new(map, run.boxes, run.point)
-                    .separate(&self.zerohalf, &mut pace),
+                    .separate_budgeted(&self.zerohalf, &mut pace, entry_budget)
+                    .with_slot(slot),
                 cut::Family::Flow => {
                     let separator = flow::Flow::new(map, run.boxes, vubs, run.point);
                     match &self.flows {
@@ -817,9 +823,11 @@ impl Separation {
                         }
                         FlowBases::Owned(owned) => separator.separate(owned),
                     }
+                    .with_slot(slot)
                 }
                 cut::Family::StrongCg => strong_cg::StrongCg::new(map, run.boxes, vubs, run.point)
-                    .separate_selective(&self.bases),
+                    .separate_budgeted(&self.bases, entry_budget)
+                    .with_slot(slot),
                 cut::Family::Implied => match self.slots.implications() {
                     Some(bounds) => implied::Implied::new(
                         map,
@@ -830,23 +838,41 @@ impl Separation {
                     )
                     .separate(),
                     None => Separated::new(Vec::new(), 0),
-                },
+                }
+                .with_slot(slot),
                 cut::Family::Gomory => {
-                    let room = grain.less(run.weights.separation(touched));
+                    let room = grain
+                        .less(run.weights.separation(touched))
+                        .min(work::Units::new(budget_ticks));
                     match gomory::Gomory::new(run.tableau, run.point, run.settings, run.weights)
                         .step(lp, pass, room)
                     {
-                        gomory::Stepped::Done(mut separated) => {
+                        gomory::Stepped::Done(separated) => {
                             if run.cglp == CglpGate::Once {
-                                let cglp_out = cglp::Cglp::new(run.tableau, run.point, run.weights)
-                                    .separate_with_gomory(lp, separated.cuts());
-                                separated.merge_tableau(cglp_out);
-                                cglp_outcome = CglpOutcome::Ran;
+                                let used_now = run
+                                    .weights
+                                    .separation(touched.saturating_add(separated.touched()))
+                                    .add(separated.charged())
+                                    .get();
+                                let cglp_remaining =
+                                    run.allocation.round_budget_ticks().saturating_sub(used_now);
+                                let cglp_budget = run
+                                    .allocation
+                                    .family_budget(scheduler::Slot::Cglp)
+                                    .min(cglp_remaining);
+                                if cglp_budget > 0 {
+                                    let cglp_out =
+                                        cglp::Cglp::new(run.tableau, run.point, run.weights)
+                                            .separate_budgeted(lp, separated.cuts(), cglp_budget)
+                                            .with_slot(scheduler::Slot::Cglp);
+                                    cglp_extra = Some(cglp_out);
+                                    cglp_outcome = CglpOutcome::Ran;
+                                }
                             }
-                            separated
+                            separated.with_slot(slot)
                         }
                         gomory::Stepped::Going(separated) => {
-                            found.push(separated);
+                            found.push(separated.with_slot(slot));
                             return (found, Some(family), cglp_outcome);
                         }
                     }
@@ -854,6 +880,10 @@ impl Separation {
             };
             touched = touched.saturating_add(separated.touched());
             found.push(separated);
+            if let Some(cglp_out) = cglp_extra {
+                touched = touched.saturating_add(cglp_out.touched());
+                found.push(cglp_out);
+            }
             if pace.did() != job::Verdict::Go {
                 return (found, Some(family), cglp_outcome);
             }
@@ -1266,7 +1296,7 @@ mod tests {
                     at: control::Point::RootRound,
                     weights: work::Weights::default(),
                     cglp: separation::CglpGate::Off,
-                    reading_policy: separation::RoundReadingPolicy::Full,
+                    allocation: crate::cut::scheduler::RoundAllocation::unlimited(),
                 },
                 &mut lp,
                 &mut None,
@@ -1509,7 +1539,7 @@ mod tests {
                     at: control::Point::RootRound,
                     weights: work::Weights::default(),
                     cglp: separation::CglpGate::Off,
-                    reading_policy: separation::RoundReadingPolicy::Full,
+                    allocation: crate::cut::scheduler::RoundAllocation::unlimited(),
                 },
                 &mut lp,
                 &mut None,
