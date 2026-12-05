@@ -4,13 +4,13 @@
 //!
 //! - George B. Dantzig (1963). Linear Programming and Extensions. Princeton University Press, Princeton, NJ.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One as _, Signed as _, Zero as _};
 
-use milp_exact::dixon;
+use milp_exact::linear;
 use milp_simplex::basis;
 
 use crate::completion::reduced;
@@ -100,10 +100,15 @@ impl<'r> Certificate<'r> {
     // Every line's dual and every nonbasic column's reduced cost of the sign its status allows.
     #[cfg(test)]
     fn signed(&self, duals: &BTreeMap<usize, BigRational>) -> bool {
-        let common_den = Certificate::common_denom(duals.values());
+        let common_den = milp_exact::rational::Rational::common_denom(duals.values());
         let dual_nums: BTreeMap<usize, BigInt> = duals
             .iter()
-            .map(|(&at, dual)| (at, Certificate::scale_to(dual, &common_den)))
+            .map(|(&at, dual)| {
+                (
+                    at,
+                    milp_exact::rational::Rational::scale_to(dual, &common_den),
+                )
+            })
             .collect();
 
         self.signed_scaled(&dual_nums, &common_den)
@@ -162,39 +167,12 @@ impl<'r> Certificate<'r> {
         rows && columns && reduced.len() == self.columns.len()
     }
 
-    fn lcm(a: &BigInt, b: &BigInt) -> BigInt {
-        milp_exact::rational::Rational::lcm(a, b)
-    }
-
-    fn common_denom<'a>(values: impl Iterator<Item = &'a BigRational>) -> BigInt {
-        let denoms: BTreeSet<&BigInt> = values
-            .filter(|value| !value.is_zero() && !value.denom().is_one())
-            .map(BigRational::denom)
-            .collect();
-
-        denoms
-            .into_iter()
-            .fold(BigInt::one(), |acc, den| Certificate::lcm(&acc, den))
-    }
-
-    fn scale_to(value: &BigRational, common_den: &BigInt) -> BigInt {
-        if value.is_zero() {
-            BigInt::zero()
-        } else if common_den.is_one() || value.denom() == common_den {
-            value.numer().clone()
-        } else if value.denom().is_one() {
-            value.numer() * common_den
-        } else {
-            value.numer() * (common_den / value.denom())
-        }
-    }
-
     fn rational(value: i128) -> BigRational {
         BigRational::from_integer(BigInt::from(value))
     }
 }
 
-/// Square sparse rational linear system solved via [`milp_exact::dixon`] with elimination fallback.
+/// Square sparse rational linear system solved via [`milp_exact::linear`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct System {
     equations: Vec<(BTreeMap<usize, BigRational>, BigRational)>,
@@ -215,205 +193,27 @@ impl System {
         System { equations, limit }
     }
 
+    fn step_limit(&self) -> linear::Limit {
+        if self.limit == u64::MAX {
+            linear::Limit::Unlimited
+        } else {
+            linear::Limit::Steps(self.limit)
+        }
+    }
+
     // Each unknown's value as integer numerators sharing a positive common denominator, or none
     // when the system is singular, inconsistent, or its elimination passes the limit.
     pub(super) fn solve_scaled(self) -> Option<(BTreeMap<usize, BigInt>, BigInt)> {
-        if self.limit == u64::MAX
-            && let Some(dixon_solution) = System::solve_dixon(&self.equations)
-        {
-            return Some(dixon_solution);
-        }
+        let limit = self.step_limit();
 
-        let solved = self.solve_elimination()?;
-        let common_den = Certificate::common_denom(solved.values());
-        let nums = solved
-            .into_iter()
-            .map(|(k, v)| (k, Certificate::scale_to(&v, &common_den)))
-            .collect();
-
-        Some((nums, common_den))
+        linear::solve_rational_scaled(self.equations, limit, None).map(|res| res.solution)
     }
 
     /// Solves the system exactly over the rationals, returning `None` if singular or over limit.
     pub fn solve(self) -> Option<BTreeMap<usize, BigRational>> {
-        if self.limit == u64::MAX
-            && let Some((nums, common_den)) = System::solve_dixon(&self.equations)
-        {
-            let rational = if common_den.is_one() {
-                nums.into_iter()
-                    .map(|(k, n)| (k, BigRational::from_integer(n)))
-                    .collect()
-            } else {
-                nums.into_iter()
-                    .map(|(k, n)| {
-                        let value = if n.is_zero() {
-                            BigRational::zero()
-                        } else {
-                            BigRational::new(n, common_den.clone())
-                        };
-                        (k, value)
-                    })
-                    .collect()
-            };
-            return Some(rational);
-        }
+        let limit = self.step_limit();
 
-        self.solve_elimination()
-    }
-
-    fn solve_dixon(
-        equations: &[(BTreeMap<usize, BigRational>, BigRational)],
-    ) -> Option<(BTreeMap<usize, BigInt>, BigInt)> {
-        if equations.is_empty() {
-            return Some((BTreeMap::new(), BigInt::one()));
-        }
-        let mut key_set = BTreeSet::new();
-        for (terms, rhs) in equations {
-            if !rhs.is_integer() || !terms.values().all(BigRational::is_integer) {
-                return None;
-            }
-            key_set.extend(terms.keys().copied());
-        }
-        let keys: Vec<usize> = key_set.into_iter().collect();
-        if keys.len() != equations.len() {
-            return None;
-        }
-
-        let mut int_rows = Vec::with_capacity(equations.len());
-        let mut int_rhs = Vec::with_capacity(equations.len());
-        for (terms, rhs) in equations {
-            let mut row = Vec::with_capacity(terms.len());
-            for (col, val) in terms {
-                let dense = keys.binary_search(col).ok()?;
-                row.push((dense, val.numer().clone()));
-            }
-            int_rows.push(row);
-            int_rhs.push(rhs.numer().clone());
-        }
-
-        let (nums, common_den) = dixon::solve_bigint_scaled(keys.len(), &int_rows, &int_rhs)?;
-        Some((keys.into_iter().zip(nums).collect(), common_den))
-    }
-
-    fn solve_elimination(self) -> Option<BTreeMap<usize, BigRational>> {
-        let limit = self.limit;
-        let mut spent = 0_u64;
-        let mut rows: Vec<Option<(BTreeMap<usize, BigRational>, BigRational)>> =
-            self.equations.into_iter().map(Some).collect();
-        let mut by_len: BTreeSet<(usize, usize)> = BTreeSet::new();
-        let mut col_rows: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-        for (row_id, slot) in rows.iter().enumerate() {
-            let Some((terms, _)) = slot else {
-                continue;
-            };
-            by_len.insert((terms.len(), row_id));
-            for &col in terms.keys() {
-                col_rows.entry(col).or_default().insert(row_id);
-            }
-        }
-
-        let mut pivots: Vec<(usize, BTreeMap<usize, BigRational>, BigRational)> = Vec::new();
-        while let Some(&(len, row_id)) = by_len.first() {
-            by_len.remove(&(len, row_id));
-            let Some((terms, rhs)) = rows.get_mut(row_id).and_then(Option::take) else {
-                continue;
-            };
-            for &col in terms.keys() {
-                if let Some(set) = col_rows.get_mut(&col) {
-                    set.remove(&row_id);
-                }
-            }
-            let Some((unknown, coefficient)) = terms
-                .iter()
-                .next()
-                .map(|(unknown, a)| (*unknown, a.clone()))
-            else {
-                if !rhs.is_zero() {
-                    return None;
-                }
-                continue;
-            };
-            let terms: BTreeMap<usize, BigRational> = terms
-                .into_iter()
-                .map(|(other, a)| (other, a / &coefficient))
-                .collect();
-            let rhs = rhs / &coefficient;
-            let dependents: Vec<usize> = col_rows
-                .remove(&unknown)
-                .map(|set| set.into_iter().collect())
-                .unwrap_or_default();
-            // With no limit nothing is counted, so an unlimited solve runs as it did.
-            if limit < u64::MAX && !dependents.is_empty() {
-                let size = terms
-                    .values()
-                    .chain([&rhs])
-                    .map(System::words)
-                    .fold(0_u64, u64::saturating_add);
-                for &dep_id in &dependents {
-                    if let Some(Some((row, _))) = rows.get(dep_id)
-                        && let Some(factor) = row.get(&unknown)
-                    {
-                        spent = spent.saturating_add(System::words(factor).saturating_mul(size));
-                    }
-                }
-                if spent > limit {
-                    return None;
-                }
-            }
-            for dep_id in dependents {
-                let Some(slot) = rows.get_mut(dep_id) else {
-                    continue;
-                };
-                let Some((mut dep_terms, dep_rhs)) = slot.take() else {
-                    continue;
-                };
-                let old_len = dep_terms.len();
-                by_len.remove(&(old_len, dep_id));
-                let Some(factor) = dep_terms.remove(&unknown) else {
-                    by_len.insert((old_len, dep_id));
-                    *slot = Some((dep_terms, dep_rhs));
-                    continue;
-                };
-                for (other, a) in &terms {
-                    if *other == unknown {
-                        continue;
-                    }
-                    let entry = dep_terms
-                        .remove(other)
-                        .unwrap_or_else(|| BigRational::from_integer(BigInt::from(0)))
-                        - &factor * a;
-                    if !entry.is_zero() {
-                        dep_terms.insert(*other, entry);
-                        col_rows.entry(*other).or_default().insert(dep_id);
-                    } else if let Some(set) = col_rows.get_mut(other) {
-                        set.remove(&dep_id);
-                    }
-                }
-                let new_rhs = dep_rhs - factor * &rhs;
-                by_len.insert((dep_terms.len(), dep_id));
-                *slot = Some((dep_terms, new_rhs));
-            }
-            pivots.push((unknown, terms, rhs));
-        }
-
-        pivots
-            .iter()
-            .rev()
-            .try_fold(BTreeMap::new(), |mut solved, (unknown, terms, rhs)| {
-                let value = terms
-                    .iter()
-                    .filter(|(other, _)| *other != unknown)
-                    .try_fold(rhs.clone(), |sum, (other, a)| {
-                        solved.get(other).map(|known: &BigRational| sum - a * known)
-                    })?;
-                solved.insert(*unknown, value);
-                Some(solved)
-            })
-    }
-
-    // A rational's size: its numerator's and denominator's 64-bit words.
-    fn words(value: &BigRational) -> u64 {
-        (value.numer().bits() / 64) + (value.denom().bits() / 64) + 2
+        linear::solve_rational(self.equations, limit, None).map(|res| res.solution)
     }
 }
 

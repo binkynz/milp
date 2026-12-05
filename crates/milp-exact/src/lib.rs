@@ -8,11 +8,11 @@
 //!
 #![cfg_attr(
     feature = "bigint",
-    doc = "Enabling the `bigint` feature adds arbitrary-precision decimal arithmetic ([`decimal::Decimal`]), exact dyadic/rational scaling helpers ([`rational`]), and a single unified p-adic Dixon linear system solver with modular sparse LU and Lehmer-accelerated Wang rational reconstruction ([`dixon`])."
+    doc = "Enabling the `bigint` feature adds canonical inline-or-boxed rationals ([`number::Rational`]), arbitrary-precision decimal arithmetic ([`decimal::Decimal`]), exact dyadic/rational scaling helpers ([`rational`]), a p-adic Dixon linear system solver ([`dixon`]), and a unified Dixon-plus-Markowitz exact sparse linear solver ([`linear`])."
 )]
 #![cfg_attr(
     not(feature = "bigint"),
-    doc = "Enabling the `bigint` feature adds arbitrary-precision decimal arithmetic (`decimal::Decimal`), exact dyadic/rational scaling helpers (`rational`), and a single unified p-adic Dixon linear system solver with modular sparse LU and Lehmer-accelerated Wang rational reconstruction (`dixon`)."
+    doc = "Enabling the `bigint` feature adds canonical inline-or-boxed rationals (`number::Rational`), arbitrary-precision decimal arithmetic (`decimal::Decimal`), exact dyadic/rational scaling helpers (`rational`), a p-adic Dixon linear system solver (`dixon`), and a unified Dixon-plus-Markowitz exact sparse linear solver (`linear`)."
 )]
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -28,6 +28,12 @@ pub mod decimal;
 #[cfg(feature = "bigint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
 pub mod dixon;
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+pub mod linear;
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+pub mod number;
 #[cfg(feature = "bigint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
 pub mod rational;

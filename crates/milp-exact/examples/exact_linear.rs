@@ -1,0 +1,65 @@
+// Demonstrates canonical `number::Rational` arithmetic and the unified `linear`
+// Dixon + sparse Markowitz exact linear system solver.
+use std::collections::BTreeMap;
+use std::error::Error;
+
+use num_bigint::BigInt;
+use num_rational::BigRational;
+
+use milp_exact::{dixon, linear, number};
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let price: number::Rational = "1.25".parse()?;
+    let share: number::Rational = "3/8".parse()?;
+    let total = &price + &share;
+    let half = total
+        .checked_div(&number::Rational::from(2))
+        .ok_or("zero divisor")?;
+    println!("({price} + {share}) / 2 = {half}");
+
+    // Solve a sparse rational system via Dixon p-adic lifting with automatic row scaling.
+    let rational_system = vec![
+        (
+            BTreeMap::from([
+                (0, BigRational::new(BigInt::from(1), BigInt::from(2))),
+                (1, BigRational::new(BigInt::from(1), BigInt::from(3))),
+            ]),
+            BigRational::new(BigInt::from(5), BigInt::from(6)),
+        ),
+        (
+            BTreeMap::from([
+                (0, BigRational::new(BigInt::from(3), BigInt::from(4))),
+                (1, BigRational::new(BigInt::from(-1), BigInt::from(2))),
+            ]),
+            BigRational::new(BigInt::from(1), BigInt::from(4)),
+        ),
+    ];
+    let solved = linear::solve_rational(rational_system, linear::Limit::Unlimited, None)
+        .ok_or("singular rational system")?;
+    println!(
+        "rational solution (markowitz_ops={}): x0={:?}, x1={:?}",
+        solved.markowitz_ops,
+        solved.solution.get(&0),
+        solved.solution.get(&1),
+    );
+
+    // Trigger deterministic Markowitz fallback when det(A) is divisible by `dixon::PRIME`.
+    let prime = i64::try_from(dixon::PRIME)?;
+    let fallback_rows = vec![vec![(0_u32, prime), (1, 0)], vec![(0, 1), (1, 1)]];
+    let fallback_rhs = vec![BigInt::from(3), BigInt::from(2)];
+    let fallback = linear::solve_i64_scaled(
+        2,
+        &fallback_rows,
+        &fallback_rhs,
+        linear::Limit::Unlimited,
+        None,
+    )
+    .ok_or("singular fallback system")?;
+    let (nums, den) = fallback.solution;
+    println!(
+        "fallback solution (markowitz_ops={}): numerators={nums:?}, common_denom={den}",
+        fallback.markowitz_ops
+    );
+
+    Ok(())
+}

@@ -1,0 +1,677 @@
+//! Unified exact sparse rational linear system solver.
+//!
+//! Combines p-adic lifting and Wang rational reconstruction ([`crate::dixon`]) with a
+//! deterministic, work-bounded sparse Markowitz Gaussian elimination fallback over [`BigRational`].
+//! Unlimited calls attempt p-adic lifting first (clearing per-row denominators when given
+//! rational coefficients) and fall back cleanly when the matrix is singular modulo `2^61 - 1` or
+//! lifting exceeds its step budget, while step-limited calls enforce exact deterministic 64-bit
+//! word-operation bounds and cooperative atomic cancellation.
+//!
+//! # References
+//!
+//! - John D. Dixon (1982). Exact solution of linear equations using p-adic expansions.
+//!   Numerische Mathematik 40(1):137-141.
+//! - Paul S. Wang (1981). A p-adic algorithm for univariate partial fractions.
+//!   Proc. SYMSAC '81, ACM, pp. 212-217.
+//! - Harry M. Markowitz (1957). The elimination form of the inverse and its application to
+//!   linear programming. Management Science 3(3):255-269.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::{One as _, Zero as _};
+
+use crate::{dixon, rational};
+
+/// Deterministic work limit for sparse Markowitz elimination fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Limit {
+    /// Unlimited elimination after attempting p-adic Dixon lifting.
+    Unlimited,
+    /// Caps sparse Markowitz elimination at the given 64-bit word-operation count.
+    Steps(u64),
+}
+
+/// Solution returned by the exact sparse linear solver paired with fallback work spent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SolveResult<T> {
+    /// Exact solution vector or map.
+    pub solution: T,
+    /// Word operations spent in sparse Markowitz fallback (`0` when Dixon lifting succeeds).
+    pub markowitz_ops: u64,
+}
+
+type RationalEquation = (BTreeMap<usize, BigRational>, BigRational);
+
+/// Solves a square sparse `i64`-coefficient system `A x = b` over the rationals, returning
+/// `(numerators, common_denominator)` with `common_denominator > 0`.
+pub fn solve_i64_scaled(
+    unknowns: usize,
+    rows: &[Vec<(u32, i64)>],
+    rhs: &[BigInt],
+    limit: Limit,
+    abort: Option<&AtomicBool>,
+) -> Option<SolveResult<dixon::ScaledSolution>> {
+    if is_aborted(abort) || unknowns == 0 || rows.len() != unknowns || rhs.len() != unknowns {
+        return None;
+    }
+    if limit == Limit::Unlimited
+        && let Some(solution) = dixon::solve_i64_scaled(unknowns, rows, rhs)
+    {
+        return Some(SolveResult {
+            solution,
+            markowitz_ops: 0,
+        });
+    }
+
+    let equations = build_dense_equations(
+        unknowns,
+        rows,
+        rhs,
+        |col| usize::try_from(*col).ok(),
+        |val| BigRational::from_integer(BigInt::from(*val)),
+    )?;
+    solve_markowitz_dense_scaled(unknowns, equations, limit, abort)
+}
+
+/// Solves a square sparse `BigInt`-coefficient system `A x = b` over the rationals, returning
+/// `(numerators, common_denominator)` with `common_denominator > 0`.
+pub fn solve_bigint_scaled(
+    unknowns: usize,
+    rows: &[Vec<(usize, BigInt)>],
+    rhs: &[BigInt],
+    limit: Limit,
+    abort: Option<&AtomicBool>,
+) -> Option<SolveResult<dixon::ScaledSolution>> {
+    if is_aborted(abort) || unknowns == 0 || rows.len() != unknowns || rhs.len() != unknowns {
+        return None;
+    }
+    if limit == Limit::Unlimited
+        && let Some(solution) = dixon::solve_bigint_scaled(unknowns, rows, rhs)
+    {
+        return Some(SolveResult {
+            solution,
+            markowitz_ops: 0,
+        });
+    }
+
+    let equations = build_dense_equations(
+        unknowns,
+        rows,
+        rhs,
+        |col| Some(*col),
+        |val| BigRational::from_integer(val.clone()),
+    )?;
+    solve_markowitz_dense_scaled(unknowns, equations, limit, abort)
+}
+
+/// Solves both `B x = b` and `B^T y = c` over the rationals, sharing a single modular LU
+/// factorization under [`Limit::Unlimited`] when p-adic lifting succeeds.
+pub fn solve_pair_i64_scaled(
+    unknowns: usize,
+    primal_rows: &[Vec<(u32, i64)>],
+    primal_rhs: &[BigInt],
+    dual_rhs: &[BigInt],
+    limit: Limit,
+    abort: Option<&AtomicBool>,
+) -> Option<SolveResult<dixon::ScaledPair>> {
+    if is_aborted(abort)
+        || unknowns == 0
+        || primal_rows.len() != unknowns
+        || primal_rhs.len() != unknowns
+        || dual_rhs.len() != unknowns
+    {
+        return None;
+    }
+    if limit == Limit::Unlimited
+        && let Some(solution) =
+            dixon::solve_pair_i64_scaled(unknowns, primal_rows, primal_rhs, dual_rhs)
+    {
+        return Some(SolveResult {
+            solution,
+            markowitz_ops: 0,
+        });
+    }
+
+    let primal_eqs = build_dense_equations(
+        unknowns,
+        primal_rows,
+        primal_rhs,
+        |col| usize::try_from(*col).ok(),
+        |val| BigRational::from_integer(BigInt::from(*val)),
+    )?;
+    let primal = solve_markowitz_dense_scaled(unknowns, primal_eqs, limit, abort)?;
+
+    let mut dual_rows: Vec<Vec<(usize, i64)>> = vec![Vec::new(); unknowns];
+    for (row_idx, row) in primal_rows.iter().enumerate() {
+        for &(col, val) in row {
+            let col_idx = usize::try_from(col).ok()?;
+            dual_rows.get_mut(col_idx)?.push((row_idx, val));
+        }
+    }
+    let dual_eqs = build_dense_equations(
+        unknowns,
+        &dual_rows,
+        dual_rhs,
+        |col| Some(*col),
+        |val| BigRational::from_integer(BigInt::from(*val)),
+    )?;
+    let dual_limit = match limit {
+        Limit::Unlimited => Limit::Unlimited,
+        Limit::Steps(cap) => Limit::Steps(cap.saturating_sub(primal.markowitz_ops)),
+    };
+    let dual = solve_markowitz_dense_scaled(unknowns, dual_eqs, dual_limit, abort)?;
+
+    Some(SolveResult {
+        solution: (primal.solution, dual.solution),
+        markowitz_ops: primal.markowitz_ops.saturating_add(dual.markowitz_ops),
+    })
+}
+
+/// Solves a sparse rational linear system, returning a map from unknown key to exact [`BigRational`].
+pub fn solve_rational(
+    equations: Vec<RationalEquation>,
+    limit: Limit,
+    abort: Option<&AtomicBool>,
+) -> Option<SolveResult<BTreeMap<usize, BigRational>>> {
+    if is_aborted(abort) {
+        return None;
+    }
+    if limit == Limit::Unlimited
+        && let Some((nums, common_den)) = try_dixon_rational(&equations)
+    {
+        let keys: Vec<usize> = nums.keys().copied().collect();
+        let num_vec: Vec<BigInt> = nums.into_values().collect();
+        let rat_vec = rational::Rational::to_rationals(&num_vec, &common_den);
+        let solution = keys.into_iter().zip(rat_vec).collect();
+
+        return Some(SolveResult {
+            solution,
+            markowitz_ops: 0,
+        });
+    }
+
+    let (solution, markowitz_ops) = solve_markowitz(equations, limit, abort)?;
+
+    Some(SolveResult {
+        solution,
+        markowitz_ops,
+    })
+}
+
+/// Solves a sparse rational linear system, returning integer numerators sharing a positive common
+/// denominator `(numerators_by_key, common_denominator)`.
+pub fn solve_rational_scaled(
+    equations: Vec<RationalEquation>,
+    limit: Limit,
+    abort: Option<&AtomicBool>,
+) -> Option<SolveResult<(BTreeMap<usize, BigInt>, BigInt)>> {
+    if is_aborted(abort) {
+        return None;
+    }
+    if limit == Limit::Unlimited
+        && let Some(solution) = try_dixon_rational(&equations)
+    {
+        return Some(SolveResult {
+            solution,
+            markowitz_ops: 0,
+        });
+    }
+
+    let (solved, markowitz_ops) = solve_markowitz(equations, limit, abort)?;
+    let common_den = rational::Rational::common_denom(solved.values());
+    let nums = solved
+        .into_iter()
+        .map(|(key, value)| (key, rational::Rational::scale_to(&value, &common_den)))
+        .collect();
+
+    Some(SolveResult {
+        solution: (nums, common_den),
+        markowitz_ops,
+    })
+}
+
+#[inline]
+fn is_aborted(abort: Option<&AtomicBool>) -> bool {
+    abort.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+fn build_dense_equations<C, V>(
+    unknowns: usize,
+    rows: &[Vec<(C, V)>],
+    rhs: &[BigInt],
+    col_of: impl Fn(&C) -> Option<usize>,
+    val_of: impl Fn(&V) -> BigRational,
+) -> Option<Vec<RationalEquation>> {
+    let mut equations = Vec::with_capacity(rows.len());
+    for (row, target) in rows.iter().zip(rhs) {
+        let mut terms: BTreeMap<usize, BigRational> = BTreeMap::new();
+        for (col, val) in row {
+            let col_idx = col_of(col)?;
+            if col_idx >= unknowns {
+                return None;
+            }
+            let rat = val_of(val);
+            if !rat.is_zero() {
+                *terms.entry(col_idx).or_insert_with(BigRational::zero) += rat;
+            }
+        }
+        terms.retain(|_, coeff| !coeff.is_zero());
+        equations.push((terms, BigRational::from_integer(target.clone())));
+    }
+
+    Some(equations)
+}
+
+fn solve_markowitz_dense_scaled(
+    unknowns: usize,
+    equations: Vec<RationalEquation>,
+    limit: Limit,
+    abort: Option<&AtomicBool>,
+) -> Option<SolveResult<dixon::ScaledSolution>> {
+    let (solved, markowitz_ops) = solve_markowitz(equations, limit, abort)?;
+    let values: Vec<BigRational> = (0..unknowns)
+        .map(|col| solved.get(&col).cloned())
+        .collect::<Option<Vec<_>>>()?;
+    let common_den = rational::Rational::common_denom(values.iter());
+    let nums = values
+        .iter()
+        .map(|value| rational::Rational::scale_to(value, &common_den))
+        .collect();
+
+    Some(SolveResult {
+        solution: (nums, common_den),
+        markowitz_ops,
+    })
+}
+
+fn try_dixon_rational(equations: &[RationalEquation]) -> Option<(BTreeMap<usize, BigInt>, BigInt)> {
+    if equations.is_empty() {
+        return Some((BTreeMap::new(), BigInt::one()));
+    }
+    let mut key_set = BTreeSet::new();
+    for (terms, _) in equations {
+        for (&col, val) in terms {
+            if !val.is_zero() {
+                key_set.insert(col);
+            }
+        }
+    }
+    let keys: Vec<usize> = key_set.into_iter().collect();
+    if keys.len() != equations.len() {
+        return None;
+    }
+
+    let mut int_rows = Vec::with_capacity(equations.len());
+    let mut int_rhs = Vec::with_capacity(equations.len());
+    for (terms, rhs) in equations {
+        let row_den = rational::Rational::common_denom(terms.values().chain([rhs]));
+        let mut row = Vec::with_capacity(terms.len());
+        for (col, val) in terms {
+            if val.is_zero() {
+                continue;
+            }
+            let dense = keys.binary_search(col).ok()?;
+            row.push((dense, rational::Rational::scale_to(val, &row_den)));
+        }
+        int_rows.push(row);
+        int_rhs.push(rational::Rational::scale_to(rhs, &row_den));
+    }
+
+    let (nums, common_den) = dixon::solve_bigint_scaled(keys.len(), &int_rows, &int_rhs)?;
+
+    Some((keys.into_iter().zip(nums).collect(), common_den))
+}
+
+fn solve_markowitz(
+    equations: Vec<RationalEquation>,
+    limit: Limit,
+    abort: Option<&AtomicBool>,
+) -> Option<(BTreeMap<usize, BigRational>, u64)> {
+    let mut spent = 0_u64;
+    let mut rows: Vec<Option<RationalEquation>> = equations
+        .into_iter()
+        .map(|(mut terms, rhs)| {
+            terms.retain(|_, coeff| !coeff.is_zero());
+            Some((terms, rhs))
+        })
+        .collect();
+    let mut by_len: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut col_rows: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for (row_id, slot) in rows.iter().enumerate() {
+        let Some((terms, _)) = slot else {
+            continue;
+        };
+        by_len.insert((terms.len(), row_id));
+        for &col in terms.keys() {
+            col_rows.entry(col).or_default().insert(row_id);
+        }
+    }
+
+    let mut pivots: Vec<(usize, BTreeMap<usize, BigRational>, BigRational)> = Vec::new();
+    while let Some(&(len, row_id)) = by_len.first() {
+        if is_aborted(abort) {
+            return None;
+        }
+        by_len.remove(&(len, row_id));
+        let Some((mut terms, rhs)) = rows.get_mut(row_id).and_then(Option::take) else {
+            continue;
+        };
+        for &col in terms.keys() {
+            if let Some(set) = col_rows.get_mut(&col) {
+                set.remove(&row_id);
+            }
+        }
+        let Some((unknown, _)) = terms
+            .keys()
+            .map(|&col| (col, col_rows.get(&col).map_or(0, BTreeSet::len)))
+            .min_by_key(|&(col, deg)| (deg, col))
+        else {
+            if !rhs.is_zero() {
+                return None;
+            }
+            continue;
+        };
+        let coefficient = terms.remove(&unknown)?;
+        let normalized_terms: BTreeMap<usize, BigRational> = terms
+            .into_iter()
+            .map(|(other, coeff)| (other, coeff / &coefficient))
+            .collect();
+        let normalized_rhs = rhs / &coefficient;
+        let dependents: Vec<usize> = col_rows
+            .remove(&unknown)
+            .map(|set| set.into_iter().collect())
+            .unwrap_or_default();
+
+        if !dependents.is_empty() {
+            let pivot_words = 2_u64.saturating_add(
+                normalized_terms
+                    .values()
+                    .chain([&normalized_rhs])
+                    .map(rational_words)
+                    .fold(0_u64, u64::saturating_add),
+            );
+            for &dep_id in &dependents {
+                if let Some(Some((row, _))) = rows.get(dep_id)
+                    && let Some(factor) = row.get(&unknown)
+                {
+                    spent =
+                        spent.saturating_add(rational_words(factor).saturating_mul(pivot_words));
+                }
+            }
+            if let Limit::Steps(cap) = limit
+                && spent > cap
+            {
+                return None;
+            }
+            eliminate_dependents(
+                unknown,
+                &normalized_terms,
+                &normalized_rhs,
+                &dependents,
+                &mut rows,
+                &mut by_len,
+                &mut col_rows,
+            );
+        }
+
+        pivots.push((unknown, normalized_terms, normalized_rhs));
+    }
+
+    let solved = back_substitute(&pivots)?;
+
+    Some((solved, spent))
+}
+
+fn eliminate_dependents(
+    unknown: usize,
+    pivot_terms: &BTreeMap<usize, BigRational>,
+    pivot_rhs: &BigRational,
+    dependents: &[usize],
+    rows: &mut [Option<RationalEquation>],
+    by_len: &mut BTreeSet<(usize, usize)>,
+    col_rows: &mut BTreeMap<usize, BTreeSet<usize>>,
+) {
+    for &dep_id in dependents {
+        let Some(slot) = rows.get_mut(dep_id) else {
+            continue;
+        };
+        let Some((mut dep_terms, dep_rhs)) = slot.take() else {
+            continue;
+        };
+        let old_len = dep_terms.len();
+        by_len.remove(&(old_len, dep_id));
+        let Some(factor) = dep_terms.remove(&unknown) else {
+            by_len.insert((old_len, dep_id));
+            *slot = Some((dep_terms, dep_rhs));
+            continue;
+        };
+        for (other, coeff) in pivot_terms {
+            let entry = dep_terms.remove(other).unwrap_or_else(BigRational::zero) - &factor * coeff;
+            if !entry.is_zero() {
+                dep_terms.insert(*other, entry);
+                col_rows.entry(*other).or_default().insert(dep_id);
+            } else if let Some(set) = col_rows.get_mut(other) {
+                set.remove(&dep_id);
+            }
+        }
+        let new_rhs = dep_rhs - factor * pivot_rhs;
+        by_len.insert((dep_terms.len(), dep_id));
+        *slot = Some((dep_terms, new_rhs));
+    }
+}
+
+fn back_substitute(
+    pivots: &[(usize, BTreeMap<usize, BigRational>, BigRational)],
+) -> Option<BTreeMap<usize, BigRational>> {
+    pivots
+        .iter()
+        .rev()
+        .try_fold(BTreeMap::new(), |mut solved, (unknown, terms, rhs)| {
+            let value = terms.iter().try_fold(rhs.clone(), |sum, (other, coeff)| {
+                solved
+                    .get(other)
+                    .map(|known: &BigRational| sum - coeff * known)
+            })?;
+            solved.insert(*unknown, value);
+            Some(solved)
+        })
+}
+
+#[inline]
+fn rational_words(value: &BigRational) -> u64 {
+    (value.numer().bits() / 64) + (value.denom().bits() / 64) + 2
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use num_bigint::BigInt;
+    use num_rational::BigRational;
+    use num_traits::Zero as _;
+    use proptest::prelude::*;
+
+    use super::{
+        Limit, solve_bigint_scaled, solve_i64_scaled, solve_pair_i64_scaled, solve_rational,
+        solve_rational_scaled,
+    };
+    use crate::{dixon, rational};
+
+    fn rat(numer: i64, denom: i64) -> BigRational {
+        BigRational::new(BigInt::from(numer), BigInt::from(denom))
+    }
+
+    #[test]
+    fn singular_inconsistent_and_step_limited_systems_return_none() {
+        let singular_rows = vec![vec![(0_u32, 2_i64), (1, 4)], vec![(0, 1), (1, 2)]];
+        let singular_rhs = vec![BigInt::from(6), BigInt::from(3)];
+        assert_eq!(
+            solve_i64_scaled(2, &singular_rows, &singular_rhs, Limit::Unlimited, None),
+            None
+        );
+
+        let inconsistent_eqs = vec![
+            (BTreeMap::from([(0, rat(1, 1)), (1, rat(1, 1))]), rat(2, 1)),
+            (BTreeMap::from([(0, rat(2, 1)), (1, rat(2, 1))]), rat(5, 1)),
+        ];
+        assert_eq!(
+            solve_rational(inconsistent_eqs, Limit::Unlimited, None),
+            None
+        );
+
+        let eqs = vec![
+            (BTreeMap::from([(0, rat(2, 1)), (1, rat(1, 1))]), rat(5, 1)),
+            (
+                BTreeMap::from([(0, rat(4, 1)), (1, rat(2, 1)), (2, rat(3, 1))]),
+                rat(13, 1),
+            ),
+            (BTreeMap::from([(1, rat(1, 1)), (2, rat(-1, 1))]), rat(1, 1)),
+        ];
+        assert_eq!(solve_rational(eqs.clone(), Limit::Steps(1), None), None);
+        let limited_ok = solve_rational(eqs, Limit::Steps(100), None).unwrap();
+        assert_eq!(limited_ok.solution.get(&0), Some(&rat(3, 2)));
+        assert_eq!(limited_ok.solution.get(&1), Some(&rat(2, 1)));
+        assert_eq!(limited_ok.solution.get(&2), Some(&rat(1, 1)));
+        assert!(limited_ok.markowitz_ops > 0);
+    }
+
+    #[test]
+    fn rational_coefficients_solve_via_dixon_and_markowitz() {
+        let eqs = vec![
+            (
+                BTreeMap::from([(10, rat(1, 2)), (20, rat(1, 3))]),
+                rat(5, 6),
+            ),
+            (
+                BTreeMap::from([(10, rat(3, 4)), (20, rat(-1, 2))]),
+                rat(1, 4),
+            ),
+        ];
+        let dixon_res = solve_rational(eqs.clone(), Limit::Unlimited, None).unwrap();
+        assert_eq!(dixon_res.markowitz_ops, 0);
+        assert_eq!(dixon_res.solution.get(&10), Some(&rat(1, 1)));
+        assert_eq!(dixon_res.solution.get(&20), Some(&rat(1, 1)));
+
+        let scaled_res = solve_rational_scaled(eqs, Limit::Unlimited, None).unwrap();
+        assert_eq!(scaled_res.markowitz_ops, 0);
+        assert_eq!(scaled_res.solution.0.get(&10), Some(&BigInt::from(1)));
+        assert_eq!(scaled_res.solution.0.get(&20), Some(&BigInt::from(1)));
+        assert_eq!(scaled_res.solution.1, BigInt::from(1));
+    }
+
+    #[test]
+    fn det_divisible_by_dixon_prime_forces_markowitz_fallback() {
+        let p = i64::try_from(dixon::PRIME).unwrap();
+        let rows = vec![vec![(0_u32, p), (1, 0)], vec![(0, 1), (1, 1)]];
+        let rhs = vec![BigInt::from(3), BigInt::from(2)];
+
+        assert_eq!(dixon::solve_i64_scaled(2, &rows, &rhs), None);
+        let res = solve_i64_scaled(2, &rows, &rhs, Limit::Unlimited, None).unwrap();
+        assert!(res.markowitz_ops > 0);
+        let (nums, den) = res.solution;
+        let rats = rational::Rational::to_rationals(&nums, &den);
+        assert_eq!(rats, vec![rat(3, p), rat(2 * p - 3, p)]);
+
+        let big_rows = vec![
+            vec![(0_usize, BigInt::from(dixon::PRIME)), (1, BigInt::zero())],
+            vec![(0, BigInt::from(1)), (1, BigInt::from(1))],
+        ];
+        let big_res = solve_bigint_scaled(2, &big_rows, &rhs, Limit::Unlimited, None).unwrap();
+        assert!(big_res.markowitz_ops > 0);
+        assert_eq!(
+            rational::Rational::to_rationals(&big_res.solution.0, &big_res.solution.1),
+            rats
+        );
+
+        let dual_rhs = vec![BigInt::from(5), BigInt::from(7)];
+        let pair_res =
+            solve_pair_i64_scaled(2, &rows, &rhs, &dual_rhs, Limit::Unlimited, None).unwrap();
+        assert!(pair_res.markowitz_ops > 0);
+        let ((p_nums, p_den), (d_nums, d_den)) = pair_res.solution;
+        assert_eq!(rational::Rational::to_rationals(&p_nums, &p_den), rats);
+        assert_eq!(
+            rational::Rational::to_rationals(&d_nums, &d_den),
+            vec![rat(-2, p), rat(7, 1)]
+        );
+    }
+
+    #[test]
+    fn abort_flag_stops_solver_cleanly() {
+        let p = i64::try_from(dixon::PRIME).unwrap();
+        let rows = vec![vec![(0_u32, p)], vec![(0, 1), (1, 1)]];
+        let rhs = vec![BigInt::from(1), BigInt::from(2)];
+
+        let flag = AtomicBool::new(true);
+        assert_eq!(
+            solve_i64_scaled(2, &rows, &rhs, Limit::Unlimited, Some(&flag)),
+            None
+        );
+
+        let eqs = vec![
+            (BTreeMap::from([(0, rat(2, 1)), (1, rat(1, 1))]), rat(5, 1)),
+            (BTreeMap::from([(0, rat(1, 1)), (1, rat(3, 1))]), rat(5, 1)),
+        ];
+        assert_eq!(solve_rational(eqs, Limit::Unlimited, Some(&flag)), None);
+        assert!(flag.load(Ordering::Relaxed));
+    }
+
+    proptest! {
+        #[test]
+        fn linear_solvers_satisfy_equations_across_dixon_and_markowitz(
+            a00 in -100_i64..100,
+            a01 in -100_i64..100,
+            a10 in -100_i64..100,
+            a11 in -100_i64..100,
+            b0 in -100_i64..100,
+            b1 in -100_i64..100,
+            d0 in 1_i64..20,
+            d1 in 1_i64..20,
+        ) {
+            let det = i128::from(a00) * i128::from(a11) - i128::from(a01) * i128::from(a10);
+            let rows = vec![vec![(0_u32, a00), (1, a01)], vec![(0, a10), (1, a11)]];
+            let rhs = vec![BigInt::from(b0), BigInt::from(b1)];
+
+            let res_i64 = solve_i64_scaled(2, &rows, &rhs, Limit::Unlimited, None);
+            if det == 0 {
+                prop_assert_eq!(res_i64, None);
+            } else {
+                let (nums, den) = res_i64.unwrap().solution;
+                let x = rational::Rational::to_rationals(&nums, &den);
+                let x0 = x.first().unwrap();
+                let x1 = x.get(1).unwrap();
+                prop_assert_eq!(x0 * rat(a00, 1) + x1 * rat(a01, 1), rat(b0, 1));
+                prop_assert_eq!(x0 * rat(a10, 1) + x1 * rat(a11, 1), rat(b1, 1));
+
+                let rat_eqs = vec![
+                    (
+                        BTreeMap::from([(0, rat(a00, d0)), (1, rat(a01, d0))]),
+                        rat(b0, d0),
+                    ),
+                    (
+                        BTreeMap::from([(0, rat(a10, d1)), (1, rat(a11, d1))]),
+                        rat(b1, d1),
+                    ),
+                ];
+                let rat_res = solve_rational(rat_eqs.clone(), Limit::Unlimited, None).unwrap();
+                prop_assert_eq!(rat_res.solution.get(&0), Some(x0));
+                prop_assert_eq!(rat_res.solution.get(&1), Some(x1));
+
+                let scaled_res =
+                    solve_rational_scaled(rat_eqs, Limit::Steps(10_000), None).unwrap();
+                let (s_nums, s_den) = scaled_res.solution;
+                prop_assert_eq!(
+                    BigRational::new(s_nums.get(&0).unwrap().clone(), s_den.clone()),
+                    x0.clone()
+                );
+                prop_assert_eq!(
+                    BigRational::new(s_nums.get(&1).unwrap().clone(), s_den),
+                    x1.clone()
+                );
+            }
+        }
+    }
+}
