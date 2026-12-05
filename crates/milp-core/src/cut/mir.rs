@@ -294,6 +294,14 @@ pub(crate) mod transformed {
             &self.integers
         }
 
+        pub(crate) fn slacks(&self) -> &[mir::Slack] {
+            &self.slacks
+        }
+
+        pub(crate) fn upper(&self) -> i128 {
+            self.upper
+        }
+
         pub(crate) fn complemented(&self, column: column::Id) -> Option<Transformed> {
             let mut changed = false;
             let integers = self
@@ -352,9 +360,333 @@ pub(crate) mod transformed {
     }
 }
 
-use std::cmp::Ordering;
+pub(crate) mod aggregate {
+    //! LP-guided exact `i128` multi-row aggregation cancelling unbounded or slack continuous columns.
 
-use crate::cut::{self, exact, separation};
+    use std::cmp::Ordering;
+    use std::collections::BTreeMap;
+
+    use crate::cut::exact;
+    use crate::lp::structure::vub;
+    use crate::lp::{boxes, column, map, vertex};
+    use crate::model::column as core_column;
+
+    const MAX_AGGR_STEPS: usize = 2;
+    const MAX_AGGR_LEN: usize = 48;
+    const MAX_AGGR_PARTNERS: usize = 2;
+    const MAX_PER_COLUMN_PARTNERS: usize = 4;
+    const MAX_AGGR_DERIVED: usize = 16;
+    const MAX_BOUNDED_AGGR_LEN: usize = 16;
+    const TIGHT_SLACK: f64 = 1e-4;
+    const BOUND_DIST_EPS: f64 = 0.05;
+
+    #[derive(Clone, Copy, Debug)]
+    struct Partner {
+        index: usize,
+        coeff: i128,
+        slack: f64,
+        bad_continuous: usize,
+        len: usize,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum TargetKind {
+        Bounded,
+        Unbounded,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Penalty {
+        score: f64,
+        kind: TargetKind,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Target {
+        column: column::Id,
+        coeff: i128,
+        penalty: f64,
+        kind: TargetKind,
+    }
+
+    pub(crate) fn collect(
+        bases: &[exact::Derivation],
+        map: &map::Map,
+        boxes: &boxes::Boxes,
+        vubs: &vub::Vubs,
+        point: &vertex::Vertex,
+    ) -> (Vec<exact::Derivation>, u64) {
+        let mut index: BTreeMap<column::Id, Vec<Partner>> = BTreeMap::new();
+        let mut touched: u64 = 0;
+
+        for (base_idx, base) in bases.iter().enumerate() {
+            if base.is_empty() || base.len() > MAX_AGGR_LEN {
+                continue;
+            }
+            touched = touched.saturating_add(base.len() as u64);
+            let activity: f64 = base
+                .terms()
+                .map(|(id, value)| value as f64 * point.value(id))
+                .sum();
+            let slack = (base.upper() as f64 - activity).max(0.0);
+            if !slack.is_finite() || slack >= TIGHT_SLACK {
+                continue;
+            }
+            let bad_continuous = base
+                .terms()
+                .filter(|(id, coeff)| {
+                    map.integrality(*id) == Some(core_column::Integrality::Continuous)
+                        && target_penalty(*id, *coeff, boxes, vubs, point).is_some()
+                })
+                .count();
+            for (col, coeff) in base.terms() {
+                if map.integrality(col) == Some(core_column::Integrality::Continuous) {
+                    index.entry(col).or_default().push(Partner {
+                        index: base_idx,
+                        coeff,
+                        slack,
+                        bad_continuous,
+                        len: base.len(),
+                    });
+                }
+            }
+        }
+
+        for partners in index.values_mut() {
+            partners.sort_by(|left, right| {
+                left.bad_continuous
+                    .cmp(&right.bad_continuous)
+                    .then_with(|| left.slack.total_cmp(&right.slack))
+                    .then_with(|| left.len.cmp(&right.len))
+                    .then_with(|| left.index.cmp(&right.index))
+            });
+            partners.truncate(MAX_PER_COLUMN_PARTNERS);
+        }
+
+        let mut derived: Vec<exact::Derivation> = Vec::new();
+        for base in bases {
+            if derived.len() >= MAX_AGGR_DERIVED {
+                break;
+            }
+            if base.is_empty() || base.len() > MAX_AGGR_LEN {
+                continue;
+            }
+            let initial_unbounded = has_unbounded(base, map, boxes, vubs, point);
+            let initial_bad = count_bad(base, map, boxes, vubs, point);
+            if !initial_unbounded && (initial_bad == 0 || base.len() > MAX_BOUNDED_AGGR_LEN) {
+                continue;
+            }
+            let mut current = base.clone();
+            let mut best_overall: Option<(usize, exact::Derivation)> = None;
+            for _step in 0..MAX_AGGR_STEPS {
+                let Some(target) = pick_target(&current, map, boxes, vubs, point) else {
+                    break;
+                };
+                let Some(partners) = index.get(&target.column) else {
+                    break;
+                };
+                let mut best_next: Option<(usize, exact::Derivation)> = None;
+                let mut tried = 0_usize;
+                for partner in partners {
+                    if tried >= MAX_AGGR_PARTNERS {
+                        break;
+                    }
+                    if partner.coeff.signum() == target.coeff.signum() {
+                        continue;
+                    }
+                    let Some(other) = bases.get(partner.index) else {
+                        continue;
+                    };
+                    let Some(next) =
+                        cancel(&current, other, target.column, target.coeff, partner.coeff)
+                    else {
+                        continue;
+                    };
+                    if next.is_empty() || next.len() > MAX_AGGR_LEN {
+                        continue;
+                    }
+                    tried += 1;
+                    touched = touched.saturating_add(next.len() as u64);
+                    let remaining_bad = count_bad(&next, map, boxes, vubs, point);
+                    let better = match &best_next {
+                        None => true,
+                        Some((best_bad, best_deriv)) => {
+                            (remaining_bad, next.len()) < (*best_bad, best_deriv.len())
+                        }
+                    };
+                    if better {
+                        best_next = Some((remaining_bad, next));
+                    }
+                }
+                let Some((remaining_bad, next)) = best_next else {
+                    break;
+                };
+                let unbounded_left = has_unbounded(&next, map, boxes, vubs, point);
+                if !unbounded_left
+                    && (initial_unbounded
+                        || (remaining_bad == 0 && next.len() <= MAX_BOUNDED_AGGR_LEN))
+                {
+                    let replace = match &best_overall {
+                        None => true,
+                        Some((prev_bad, prev_deriv)) => {
+                            (remaining_bad, next.len()) < (*prev_bad, prev_deriv.len())
+                        }
+                    };
+                    if replace {
+                        best_overall = Some((remaining_bad, next.clone()));
+                    }
+                }
+                current = next;
+                if remaining_bad == 0 && !unbounded_left {
+                    break;
+                }
+            }
+            if let Some((_, best_deriv)) = best_overall {
+                derived.push(best_deriv);
+            }
+        }
+
+        (derived, touched)
+    }
+
+    fn cancel(
+        current: &exact::Derivation,
+        partner: &exact::Derivation,
+        column: column::Id,
+        a_cur: i128,
+        a_part: i128,
+    ) -> Option<exact::Derivation> {
+        let g_u128 = milp_exact::integer::gcd_i128(a_cur, a_part);
+        let g = i128::try_from(g_u128).ok()?;
+        if g <= 0 {
+            return None;
+        }
+        let m_cur = a_part.checked_abs()? / g;
+        let m_part = a_cur.checked_abs()? / g;
+        if m_cur <= 0 || m_part <= 0 {
+            return None;
+        }
+        let next = current.scale(m_cur)?.plus(partner, m_part)?;
+        (next.coefficient(column) == 0).then_some(next)
+    }
+
+    fn target_penalty(
+        id: column::Id,
+        coefficient: i128,
+        boxes: &boxes::Boxes,
+        vubs: &vub::Vubs,
+        point: &vertex::Vertex,
+    ) -> Option<Penalty> {
+        let range = boxes.column(id)?;
+        let (lower_side, upper_side) = boxes.column_sides(id)?;
+        let steering = boxes.column_steering(id);
+        let usable_lower = !steering.lower && matches!(lower_side, core_column::Side::Finite(_));
+        let usable_upper = !steering.upper && matches!(upper_side, core_column::Side::Finite(_));
+        let value = point.value(id);
+        let bound_room = match (usable_lower, usable_upper) {
+            (true, true) => (value - range.lower() as f64).min(range.upper() as f64 - value),
+            (true, false) => value - range.lower() as f64,
+            (false, true) => range.upper() as f64 - value,
+            (false, false) => f64::INFINITY,
+        };
+        if let Some(vub) = vubs.of(id) {
+            let room = vub.factor() as f64 * point.value(vub.binary()) - value;
+            if room < bound_room {
+                return None;
+            }
+        }
+        let mag = coefficient.unsigned_abs() as f64;
+        match (usable_lower, usable_upper) {
+            (false, false) => Some(Penalty {
+                score: mag * 1e18,
+                kind: TargetKind::Unbounded,
+            }),
+            _ => {
+                let dist = bound_room.max(0.0);
+                let shifted_neg = match (usable_lower, usable_upper) {
+                    (true, true) => {
+                        let nearer_lower =
+                            value - range.lower() as f64 <= range.upper() as f64 - value;
+                        (nearer_lower && coefficient < 0) || (!nearer_lower && coefficient > 0)
+                    }
+                    (true, false) => coefficient < 0,
+                    (false, true) => coefficient > 0,
+                    (false, false) => true,
+                };
+                (shifted_neg && dist > BOUND_DIST_EPS).then_some(Penalty {
+                    score: mag * dist,
+                    kind: TargetKind::Bounded,
+                })
+            }
+        }
+    }
+
+    fn pick_target(
+        derivation: &exact::Derivation,
+        map: &map::Map,
+        boxes: &boxes::Boxes,
+        vubs: &vub::Vubs,
+        point: &vertex::Vertex,
+    ) -> Option<Target> {
+        derivation
+            .terms()
+            .filter_map(|(col, coeff)| {
+                if map.integrality(col) != Some(core_column::Integrality::Continuous) {
+                    return None;
+                }
+                let penalty = target_penalty(col, coeff, boxes, vubs, point)?;
+                Some(Target {
+                    column: col,
+                    coeff,
+                    penalty: penalty.score,
+                    kind: penalty.kind,
+                })
+            })
+            .max_by(|left, right| {
+                left.kind.cmp(&right.kind).then_with(|| {
+                    match left.penalty.total_cmp(&right.penalty) {
+                        Ordering::Equal => right.column.cmp(&left.column),
+                        other => other,
+                    }
+                })
+            })
+    }
+
+    fn count_bad(
+        derivation: &exact::Derivation,
+        map: &map::Map,
+        boxes: &boxes::Boxes,
+        vubs: &vub::Vubs,
+        point: &vertex::Vertex,
+    ) -> usize {
+        derivation
+            .terms()
+            .filter(|(col, coeff)| {
+                map.integrality(*col) == Some(core_column::Integrality::Continuous)
+                    && target_penalty(*col, *coeff, boxes, vubs, point).is_some()
+            })
+            .count()
+    }
+
+    fn has_unbounded(
+        derivation: &exact::Derivation,
+        map: &map::Map,
+        boxes: &boxes::Boxes,
+        vubs: &vub::Vubs,
+        point: &vertex::Vertex,
+    ) -> bool {
+        derivation.terms().any(|(col, coeff)| {
+            map.integrality(col) == Some(core_column::Integrality::Continuous)
+                && target_penalty(col, coeff, boxes, vubs, point)
+                    .is_some_and(|penalty| penalty.kind == TargetKind::Unbounded)
+        })
+    }
+}
+
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+
+use crate::cut::{self, exact, separation, strong_cg};
 use crate::lp::structure::vub;
 use crate::lp::{boxes, column, map, vertex};
 
@@ -385,23 +717,28 @@ impl<'a> Cmir<'a> {
     }
 
     pub(crate) fn separate(&self, bases: &[exact::Derivation]) -> separation::Separated {
-        let touched = bases.iter().map(|base| base.len() as u64).sum::<u64>();
-        let found: Vec<(cut::Cut, u64)> = bases
-            .iter()
-            .filter_map(|base| {
-                let transformed = transformed::Transformed::new(
-                    base, self.map, self.boxes, self.vubs, self.point,
-                )?;
-                self.best(&transformed)
-                    .map(|cut| (cut, base.len() as u64 * 48))
-            })
-            .collect();
-        let touched = found
-            .iter()
-            .map(|(_, touched)| *touched)
-            .fold(touched, u64::saturating_add);
+        let mut touched = bases.iter().map(|base| base.len() as u64).sum::<u64>();
+        let (aggregated, aggr_touched) =
+            aggregate::collect(bases, self.map, self.boxes, self.vubs, self.point);
+        touched = touched.saturating_add(aggr_touched);
 
-        separation::Separated::new(found.into_iter().map(|(cut, _)| cut).collect(), touched)
+        let mut seen: BTreeSet<(Vec<(column::Id, i64)>, i64)> = BTreeSet::new();
+        let mut cuts: Vec<cut::Cut> = Vec::new();
+        for base in bases.iter().chain(aggregated.iter()) {
+            let Some(transformed) =
+                transformed::Transformed::new(base, self.map, self.boxes, self.vubs, self.point)
+            else {
+                continue;
+            };
+            if let Some(cut) = self.best(&transformed) {
+                touched = touched.saturating_add((base.len() as u64).saturating_mul(48));
+                if seen.insert((cut.terms().to_vec(), cut.upper())) {
+                    cuts.push(cut);
+                }
+            }
+        }
+
+        separation::Separated::new(cuts, touched)
     }
 
     fn best(&self, transformed: &transformed::Transformed) -> Option<cut::Cut> {
@@ -459,18 +796,40 @@ impl<'a> Cmir<'a> {
         divisor: i128,
         scale: i128,
     ) -> Option<cut::Cut> {
-        let derived = transformed.rounded(divisor, scale)?;
-        derived
-            .cut(cut::Family::Mir, self.map, self.boxes)
-            .or_else(|| {
-                derived.relaxed_cut(
-                    cut::Family::Mir,
-                    self.map,
-                    self.boxes,
-                    self.point,
-                    1_i128 << 24,
-                )
-            })
+        let mir_cut = transformed.rounded(divisor, scale).and_then(|derived| {
+            derived
+                .cut(cut::Family::Mir, self.map, self.boxes)
+                .or_else(|| {
+                    derived.relaxed_cut(
+                        cut::Family::Mir,
+                        self.map,
+                        self.boxes,
+                        self.point,
+                        1_i128 << 24,
+                    )
+                })
+        });
+        let cg_cut = if transformed.slacks().is_empty() {
+            divisor
+                .checked_mul(scale)
+                .and_then(|eff_div| strong_cg::strengthen_transformed(transformed, eff_div))
+                .and_then(|derived| derived.cut(cut::Family::Mir, self.map, self.boxes))
+                .filter(|cut| {
+                    let efficacy = cut.efficacy(self.point);
+                    efficacy.is_finite() && efficacy > 0.0
+                })
+        } else {
+            None
+        };
+
+        match (mir_cut, cg_cut) {
+            (Some(left), Some(right)) => match self.compare(&left, &right) {
+                Ordering::Less => Some(right),
+                _ => Some(left),
+            },
+            (Some(cut), None) | (None, Some(cut)) => Some(cut),
+            (None, None) => None,
+        }
     }
 
     fn compare(&self, left: &cut::Cut, right: &cut::Cut) -> Ordering {
@@ -704,7 +1063,9 @@ impl Slack {
 mod tests {
     use std::collections::BTreeMap;
 
-    use milp_simplex::row;
+    use proptest::prelude::*;
+
+    use milp_simplex::{bound, row};
 
     use crate::cut::base;
     use crate::cut::exact;
@@ -713,6 +1074,7 @@ mod tests {
     use crate::lp::vertex;
     use crate::model::row as core_row;
     use crate::model::{column, level};
+    use crate::testing::mixed as drawn;
 
     const INTEGER: column::Integrality = column::Integrality::Integer;
     const CONTINUOUS: column::Integrality = column::Integrality::Continuous;
@@ -920,5 +1282,102 @@ mod tests {
         let shift = crate::cut::mir::Shift::Upper(0);
         assert_eq!(shift.apply(i128::MIN), None);
         assert_eq!(shift.restore(i128::MIN), None);
+    }
+
+    #[test]
+    fn aggregation_cancels_unbounded_continuous_column_and_separates_valid_cut() {
+        let base = fixture::Mixed::new(
+            vec![
+                (0, 1, INTEGER),
+                (0, 1, INTEGER),
+                (0, 4, CONTINUOUS),
+                (0, 1, INTEGER),
+            ],
+            vec![
+                (vec![2, 2, -1, 0], row::Range::AtLeast(3)),
+                (vec![0, 0, -1, 2], row::Range::AtMost(0)),
+            ],
+        );
+        let free_ub = base.freed(vec![(2, bound::Side::Upper)]);
+        let enumeration = fixture::Enumeration::new(&free_ub);
+        assert!(enumeration.feasible());
+
+        let proposed = fixture::Proposed::new(BTreeMap::from([(
+            base::BasePurpose::Aggregation,
+            vec![
+                base::BaseRecipe::row(core_row::Id::new(0), -1),
+                base::BaseRecipe::row(core_row::Id::new(1), 1),
+            ],
+        )]));
+        let point = vertex::Vertex::new(vec![0.5, 1.0, 0.0, 0.0]);
+        let cuts = proposed.cuts(&free_ub, &point);
+        assert!(!cuts.is_empty(), "expected aggregated MIR cut, got none");
+        for cut in &cuts {
+            assert!(enumeration.cut(cut).is_ok());
+        }
+        assert!(cuts.iter().any(|cut| cut.efficacy(&point) > 1e-6));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn proptest_cmir_aggregation_and_strengthening_are_valid(
+            seed in 0_u64..10_000,
+            free_cont in any::<bool>(),
+            frac_choice in 0_u8..4,
+        ) {
+            let drawn = drawn::Mixed::draw(seed);
+            if drawn.rows.is_empty() || drawn.continuous.len() > 2 {
+                return Ok(());
+            }
+            let columns: Vec<(i64, i64, column::Integrality)> = drawn
+                .integers
+                .iter()
+                .map(|(lo, hi)| (*lo, *hi, INTEGER))
+                .chain(
+                    drawn
+                        .continuous
+                        .iter()
+                        .map(|(lo, hi)| (*lo, *hi, CONTINUOUS)),
+                )
+                .collect();
+            let mut mixed = fixture::Mixed::new(columns, drawn.rows.clone());
+            if free_cont && !drawn.continuous.is_empty() {
+                mixed = mixed.freed(vec![(drawn.integers.len(), bound::Side::Upper)]);
+            }
+            let enumeration = fixture::Enumeration::new(&mixed);
+            if !enumeration.feasible() {
+                return Ok(());
+            }
+            let point: Vec<f64> = mixed
+                .columns()
+                .iter()
+                .map(|(lo, hi, _)| {
+                    (*lo as f64) + ((hi - lo) as f64) * f64::from(frac_choice) / 4.0
+                })
+                .collect();
+            let mut aggr = Vec::new();
+            let mut vub_order = Vec::new();
+            for row_idx in 0..mixed.rows().len() {
+                if let Ok(id) = u32::try_from(row_idx) {
+                    aggr.push(base::BaseRecipe::row(core_row::Id::new(id), 1));
+                    aggr.push(base::BaseRecipe::row(core_row::Id::new(id), -1));
+                    vub_order.push(base::BaseRecipe::row(core_row::Id::new(id), 1));
+                }
+            }
+            let proposed = fixture::Proposed::new(BTreeMap::from([
+                (base::BasePurpose::Aggregation, aggr),
+                (base::BasePurpose::VubOrder, vub_order),
+            ]));
+            for cut in proposed.cuts(&mixed, &vertex::Vertex::new(point)) {
+                prop_assert!(
+                    enumeration.cut(&cut).is_ok(),
+                    "invalid MIR cut {:?} for seed {}",
+                    cut,
+                    seed
+                );
+            }
+        }
     }
 }

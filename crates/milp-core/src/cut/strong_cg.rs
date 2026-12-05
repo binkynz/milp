@@ -251,66 +251,86 @@ impl PureRow {
     //     p_j = 0 if r_j <= r_0 else ceil((r_j - r_0) * k / (D - r_0)).
     //     c_j' = s * q_j + p_j, and rhs' = s * q_0.
     fn strengthened(&self, divisor: i128) -> Option<exact::Derivation> {
-        if divisor <= 1 {
-            return None;
-        }
-        let shifted = self
-            .integers
-            .iter()
-            .map(|integer| Some((integer, integer.shifted()?)))
-            .collect::<Option<Vec<_>>>()?;
-        let upper = shifted
-            .iter()
-            .try_fold(self.upper, |acc, (_, (_, constant))| {
-                acc.checked_sub(*constant)
-            })?;
-
-        let remainder = upper.rem_euclid(divisor);
-        if remainder <= 0 {
-            return None;
-        }
-        let keep = divisor.checked_sub(remainder)?;
-        if remainder.checked_mul(StrongCg::FRAC_WINDOW_DENOM)? < divisor
-            || keep.checked_mul(StrongCg::FRAC_WINDOW_DENOM)? < divisor
-        {
-            return None;
-        }
-        let quotient = upper.div_euclid(divisor);
-        let k = divisor.checked_sub(1)?.checked_div(remainder)?;
-        // Require k >= 2 (f_0 < 1/2), the strict strong Chvátal-Gomory regime where k-split
-        // superadditive lifting strictly strengthens ordinary Chvátal-Gomory / MIR cuts.
-        if k < 2 {
-            return None;
-        }
-        let scale = k.checked_add(1)?;
-
-        let mut terms: Vec<(column::Id, i128)> = Vec::with_capacity(shifted.len());
-        let mut right = quotient.checked_mul(scale)?;
-        for (integer, (coefficient, _)) in &shifted {
-            let qj = coefficient.div_euclid(divisor);
-            let rj = coefficient.rem_euclid(divisor);
-            let pj = match rj > remainder {
-                true => rj
-                    .checked_sub(remainder)?
-                    .checked_mul(k)?
-                    .checked_add(keep.checked_sub(1)?)?
-                    .checked_div(keep)?,
-                false => 0,
-            };
-            let coeff = scale.checked_mul(qj)?.checked_add(pj)?;
-            let (restored, constant) = integer.shift().restore(coeff)?;
-            if restored != 0 {
-                terms.push((integer.column(), restored));
-            }
-            right = right.checked_sub(constant)?;
-        }
-
-        if terms.is_empty() {
-            return None;
-        }
-
-        exact::Derivation::new(terms, right)
+        strengthen_integers(&self.integers, self.upper, divisor)
     }
+}
+
+pub(crate) fn strengthen_transformed(
+    transformed: &mir::transformed::Transformed,
+    divisor: i128,
+) -> Option<exact::Derivation> {
+    strengthen_integers(transformed.integers(), transformed.upper(), divisor)
+}
+
+// Exact Letchford-Lodi (2002) Strong Chvátal-Gomory strengthening in `i128`.
+// For integer-shifted sum a_j' x_j' <= b' (x_j' >= 0) and divisor D > 0:
+//   f_0 = r_0 / D in [1/20, 19/20], k = floor((D - 1) / r_0) >= 2, s = k + 1.
+//   For each term a_j' = q_j * D + r_j (0 <= r_j < D):
+//     p_j = 0 if r_j <= r_0 else ceil((r_j - r_0) * k / (D - r_0)).
+//     c_j' = s * q_j + p_j, and rhs' = s * q_0.
+fn strengthen_integers(
+    integers: &[mir::Integer],
+    base_upper: i128,
+    divisor: i128,
+) -> Option<exact::Derivation> {
+    if divisor <= 1 {
+        return None;
+    }
+    let shifted = integers
+        .iter()
+        .map(|integer| Some((integer, integer.shifted()?)))
+        .collect::<Option<Vec<_>>>()?;
+    let upper = shifted
+        .iter()
+        .try_fold(base_upper, |acc, (_, (_, constant))| {
+            acc.checked_sub(*constant)
+        })?;
+
+    let remainder = upper.rem_euclid(divisor);
+    if remainder <= 0 {
+        return None;
+    }
+    let keep = divisor.checked_sub(remainder)?;
+    if remainder.checked_mul(StrongCg::FRAC_WINDOW_DENOM)? < divisor
+        || keep.checked_mul(StrongCg::FRAC_WINDOW_DENOM)? < divisor
+    {
+        return None;
+    }
+    let quotient = upper.div_euclid(divisor);
+    let k = divisor.checked_sub(1)?.checked_div(remainder)?;
+    // Require k >= 2 (f_0 < 1/2), the strict strong Chvátal-Gomory regime where k-split
+    // superadditive lifting strictly strengthens ordinary Chvátal-Gomory / MIR cuts.
+    if k < 2 {
+        return None;
+    }
+    let scale = k.checked_add(1)?;
+
+    let mut terms: Vec<(column::Id, i128)> = Vec::with_capacity(shifted.len());
+    let mut right = quotient.checked_mul(scale)?;
+    for (integer, (coefficient, _)) in &shifted {
+        let qj = coefficient.div_euclid(divisor);
+        let rj = coefficient.rem_euclid(divisor);
+        let pj = match rj > remainder {
+            true => rj
+                .checked_sub(remainder)?
+                .checked_mul(k)?
+                .checked_add(keep.checked_sub(1)?)?
+                .checked_div(keep)?,
+            false => 0,
+        };
+        let coeff = scale.checked_mul(qj)?.checked_add(pj)?;
+        let (restored, constant) = integer.shift().restore(coeff)?;
+        if restored != 0 {
+            terms.push((integer.column(), restored));
+        }
+        right = right.checked_sub(constant)?;
+    }
+
+    if terms.is_empty() {
+        return None;
+    }
+
+    exact::Derivation::new(terms, right)
 }
 
 #[cfg(test)]
@@ -321,10 +341,12 @@ mod tests {
     //!
     //! - Adam N. Letchford, Andrea Lodi (2002). Strengthening Chvátal-Gomory cuts and Gomory fractional cuts. Operations Research Letters 30(2):74-82.
 
+    use proptest::prelude::*;
+
     use milp_simplex::row;
 
     use crate::cut;
-    use crate::cut::{exact, fixture, strong_cg};
+    use crate::cut::{exact, fixture, mir, strong_cg};
     use crate::lp::structure::vub;
     use crate::lp::vertex;
     use crate::model::column;
@@ -452,5 +474,80 @@ mod tests {
         }
 
         assert!(found > 500, "expected >500 strong_cg cuts, found {found}");
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn proptest_strong_cg_never_cuts_feasible_points(
+            seed in 0_u64..10_000,
+            divisor in 2_i128..16,
+            frac_choice in 0_u8..4,
+        ) {
+            let drawn = drawn::Mixed::draw(seed);
+            if drawn.rows.is_empty() || drawn.continuous.len() > 2 {
+                return Ok(());
+            }
+            let columns: Vec<(i64, i64, column::Integrality)> = drawn
+                .integers
+                .iter()
+                .map(|(lo, hi)| (*lo, *hi, INTEGER))
+                .chain(
+                    drawn
+                        .continuous
+                        .iter()
+                        .map(|(lo, hi)| (*lo, *hi, CONTINUOUS)),
+                )
+                .collect();
+            let mixed = fixture::Mixed::new(columns, drawn.rows.clone());
+            let enumeration = fixture::Enumeration::new(&mixed);
+            if !enumeration.feasible() {
+                return Ok(());
+            }
+            let point: Vec<f64> = mixed
+                .columns()
+                .iter()
+                .map(|(lo, hi, _)| {
+                    (*lo as f64) + ((hi - lo) as f64) * f64::from(frac_choice) / 4.0
+                })
+                .collect();
+            for cut in separate(&mixed, &point) {
+                prop_assert_eq!(cut.family(), cut::Family::StrongCg);
+                prop_assert!(
+                    enumeration.cut(&cut).is_ok(),
+                    "invalid strong_cg cut {:?} for seed {}",
+                    cut,
+                    seed
+                );
+            }
+
+            let lp = mixed.lp();
+            let boxes = fixture::Mixed::boxes(&lp);
+            let form = lp.formulation();
+            let vubs = vub::Detection::new(form, crate::model::level::Id::new(0), &boxes).run(&[]);
+            let point_v = vertex::Vertex::new(point);
+            for listed in form.rows().iter() {
+                let Some(sides) = boxes.row_sides(listed.id()) else {
+                    continue;
+                };
+                for side in [milp_simplex::bound::Side::Upper, milp_simplex::bound::Side::Lower] {
+                    if let Some(base) = exact::Derivation::of_row(listed, side, sides)
+                        && let Some(transformed) =
+                            mir::transformed::Transformed::new(&base, form.map(), &boxes, &vubs, &point_v)
+                        && transformed.slacks().is_empty()
+                        && let Some(derived) = strong_cg::strengthen_transformed(&transformed, divisor)
+                        && let Some(cut) = derived.cut(cut::Family::StrongCg, form.map(), &boxes)
+                    {
+                        prop_assert!(
+                            enumeration.cut(&cut).is_ok(),
+                            "invalid transformed strong_cg cut {:?} for seed {}",
+                            cut,
+                            seed
+                        );
+                    }
+                }
+            }
+        }
     }
 }

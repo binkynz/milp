@@ -237,7 +237,9 @@ impl BaseSource for ClassBases {
             .filter(|class| match purpose {
                 BasePurpose::Ceiling => !equality(class.row()),
                 BasePurpose::ZeroHalf => {
-                    equality(class.row()) || ClassBases::packing(problem, boxes, class)
+                    (problem.rows().len() <= 8_000 && class.length() >= 3)
+                        || equality(class.row())
+                        || ClassBases::packing(problem, boxes, class)
                 }
                 BasePurpose::Aggregation
                 | BasePurpose::Flow

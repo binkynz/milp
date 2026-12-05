@@ -808,6 +808,8 @@ impl RelaxedRow {
 mod tests {
     use std::collections::BTreeMap;
 
+    use proptest::prelude::*;
+
     use milp_simplex::{bound, row};
 
     use crate::cut;
@@ -1378,6 +1380,97 @@ mod tests {
         let enumeration = fixture::Enumeration::new(&mixed);
         for cut in &cuts {
             enumeration.cut(cut).unwrap();
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn proptest_flow_covers_never_cut_feasible_points(
+            c0 in 1_i64..4,
+            c1 in 1_i64..4,
+            c2 in -3_i64..4,
+            c3 in -3_i64..0,
+            u0 in 2_i64..8,
+            u1 in 2_i64..8,
+            u2 in 2_i64..8,
+            u3 in 2_i64..8,
+            rhs in -4_i64..12,
+            y_fracs in [1_u8..4, 1_u8..4, 1_u8..4, 1_u8..4],
+            continuous_flows in any::<bool>(),
+        ) {
+            let coeffs = [c0, c1, c2, c3];
+            if coeffs.contains(&0) {
+                return Ok(());
+            }
+            let caps = [u0, u1, u2, u3];
+            let flow_col = |cap: i64| match continuous_flows {
+                true => continuous(cap),
+                false => integer(cap),
+            };
+            let columns = vec![
+                flow_col(u0),
+                flow_col(u1),
+                integer(u2),
+                integer(u3),
+                BINARY,
+                BINARY,
+                BINARY,
+                BINARY,
+            ];
+            let rows = vec![
+                (vec![c0, c1, c2, c3, 0, 0, 0, 0], row::Range::AtMost(rhs)),
+                (vec![1, 0, 0, 0, -u0, 0, 0, 0], row::Range::AtMost(0)),
+                (vec![0, 1, 0, 0, 0, -u1, 0, 0], row::Range::AtMost(0)),
+                (vec![0, 0, 1, 0, 0, 0, -u2, 0], row::Range::AtMost(0)),
+                (vec![0, 0, 0, 1, 0, 0, 0, -u3], row::Range::AtMost(0)),
+            ];
+            let mixed = fixture::Mixed::new(columns, rows);
+            let enumeration = fixture::Enumeration::new(&mixed);
+            if !enumeration.feasible() {
+                return Ok(());
+            }
+            let ys: Vec<f64> = y_fracs.iter().map(|num| f64::from(*num) / 4.0).collect();
+            let point_vec: Vec<f64> = caps
+                .iter()
+                .zip(&ys)
+                .map(|(cap, y)| (*cap as f64) * *y)
+                .chain(ys.iter().copied())
+                .collect();
+            let point = vertex::Vertex::new(point_vec);
+            let proposed = fixture::Proposed::new(BTreeMap::from([
+                (
+                    base::BasePurpose::VubOrder,
+                    vec![
+                        base::BaseRecipe::row(core_row::Id::new(1), 1),
+                        base::BaseRecipe::row(core_row::Id::new(2), 1),
+                        base::BaseRecipe::row(core_row::Id::new(3), 1),
+                        base::BaseRecipe::row(core_row::Id::new(4), 1),
+                    ],
+                ),
+                (
+                    base::BasePurpose::Flow,
+                    vec![
+                        base::BaseRecipe::row(core_row::Id::new(0), 1),
+                        base::BaseRecipe::row(core_row::Id::new(0), -1),
+                    ],
+                ),
+            ]));
+            let cuts = proposed.cuts_with(
+                &mixed,
+                &point,
+                families::Families::of(families::Mode::On).with(cut::Family::Flow),
+            );
+            for cut in cuts {
+                if cut.family() == cut::Family::Flow {
+                    prop_assert!(
+                        enumeration.cut(&cut).is_ok(),
+                        "invalid flow cut {:?}",
+                        cut
+                    );
+                }
+            }
         }
     }
 }

@@ -24,6 +24,7 @@ impl<'a> ZeroHalf<'a> {
     const ROWS: usize = 500;
     const COLUMNS: usize = 500;
     const FOUND: usize = 64;
+    const MIN_EFFICACY: f64 = 1e-4;
 
     pub(crate) fn new(
         map: &'a map::Map,
@@ -57,24 +58,73 @@ impl<'a> ZeroHalf<'a> {
                 Some((id, (shift, shift.distance(value).max(0.0))))
             })
             .collect();
-        let odd: Vec<column::Id> = shifts
-            .iter()
-            .filter(|(_, (_, distance))| *distance > 1e-6)
-            .map(|(id, _)| *id)
-            .take(ZeroHalf::COLUMNS)
+
+        let valid_bases: Vec<(exact::Derivation, f64)> = bases
+            .into_iter()
+            .filter(|(row, _)| row.terms().all(|(id, _)| shifts.contains_key(&id)))
             .collect();
+        let mut odd_set: BTreeMap<column::Id, usize> = BTreeMap::new();
+        for (row, _) in &valid_bases {
+            for (id, value) in row.terms() {
+                if value.rem_euclid(2) == 1 {
+                    *odd_set.entry(id).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut ranked_odd: Vec<(column::Id, usize, f64)> = odd_set
+            .iter()
+            .filter_map(|(id, &degree)| {
+                let &(_, distance) = shifts.get(id)?;
+                (degree >= 2 && distance > 1e-6).then_some((*id, degree, distance))
+            })
+            .collect();
+        ranked_odd.sort_by(|left, right| {
+            left.1
+                .cmp(&right.1)
+                .then_with(|| right.2.total_cmp(&left.2))
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        let mut odd: Vec<column::Id> = ranked_odd
+            .into_iter()
+            .take(ZeroHalf::COLUMNS)
+            .map(|(id, _, _)| id)
+            .collect();
+        odd.sort_unstable();
         let slots: BTreeMap<column::Id, parity::Slot> = odd
             .iter()
             .enumerate()
             .map(|(at, id)| (*id, parity::Slot::new(at)))
             .collect();
-        let distances = odd
+        let distances: Vec<f64> = odd
             .iter()
             .map(|id| shifts.get(id).map_or(1.0, |(_, distance)| *distance))
             .collect();
 
-        let shape = parity::Shape::new(bases.len(), odd.len());
-        let system: Vec<parity::Parity> = bases
+        let mut system_bases: Vec<(exact::Derivation, f64)> = Vec::with_capacity(valid_bases.len());
+        let mut uneliminated: Vec<f64> = Vec::with_capacity(valid_bases.len());
+        for (row, slack) in valid_bases {
+            let mut excluded_all = 0.0_f64;
+            let mut excluded_deg1 = 0.0_f64;
+            for (id, value) in row.terms() {
+                if value.rem_euclid(2) == 1 && !slots.contains_key(&id) {
+                    let dist = shifts.get(&id).map_or(0.0, |(_, d)| *d);
+                    if dist > 1e-6 {
+                        excluded_all += dist;
+                        if odd_set.get(&id).copied().unwrap_or(0) == 1 {
+                            excluded_deg1 += dist;
+                        }
+                    }
+                }
+            }
+            if slack + excluded_all >= 1.0 - 1e-6 {
+                continue;
+            }
+            system_bases.push((row, slack));
+            uneliminated.push(excluded_deg1);
+        }
+
+        let shape = parity::Shape::new(system_bases.len(), odd.len());
+        let system: Vec<parity::Parity> = system_bases
             .iter()
             .enumerate()
             .filter_map(|(at, (row, _))| {
@@ -96,9 +146,10 @@ impl<'a> ZeroHalf<'a> {
             })
             .collect();
         let rows = system.len();
-        let slacks = bases.iter().map(|(_, slack)| *slack).collect();
+        let slacks = system_bases.iter().map(|(_, slack)| *slack).collect();
         let (found, touched) =
-            elimination::Elimination::new(system, slacks, distances).sets(ZeroHalf::FOUND, pace);
+            elimination::Elimination::with_uneliminated(system, slacks, distances, uneliminated)
+                .sets(ZeroHalf::FOUND, pace);
         let mut going = found.is_some() && pace.did() == job::Verdict::Go;
         let found = found.unwrap_or_default();
 
@@ -106,7 +157,7 @@ impl<'a> ZeroHalf<'a> {
             .iter()
             .map_while(|rows| {
                 going.then(|| {
-                    let (evened, built, verdict) = self.evened(&bases, &shifts, rows, pace);
+                    let (evened, built, verdict) = self.evened(&system_bases, &shifts, rows, pace);
                     going = verdict == job::Verdict::Go;
                     (evened.filter(|_| going), built)
                 })
@@ -127,7 +178,7 @@ impl<'a> ZeroHalf<'a> {
             touched,
             proposed = candidates.len(),
             integer = integer.len(),
-            slack = bases.len(),
+            slack = system_bases.len(),
             odd = odd.len(),
             system = rows,
             sets = found.len(),
@@ -142,23 +193,31 @@ impl<'a> ZeroHalf<'a> {
     }
 
     fn bases(&self, candidates: &[&exact::Derivation]) -> Vec<(exact::Derivation, f64)> {
-        let mut bases: Vec<(exact::Derivation, f64)> = candidates
+        let mut bases: Vec<(usize, exact::Derivation, f64)> = candidates
             .iter()
-            .map(|base| {
+            .enumerate()
+            .map(|(idx, base)| {
                 let activity: f64 = base
                     .terms()
                     .map(|(id, value)| value as f64 * self.point.value(id))
                     .sum();
                 let slack = (base.upper() as f64 - activity).max(0.0);
-                (*base, slack)
+                (idx, *base, slack)
             })
-            .filter(|(_, slack)| *slack < 1.0 - 1e-6)
-            .map(|(base, slack)| (base.clone(), slack))
+            .filter(|(_, _, slack)| *slack < 1.0 - 1e-6)
+            .map(|(idx, base, slack)| (idx, base.clone(), slack))
             .collect();
-        bases.sort_by(|left, right| left.1.total_cmp(&right.1));
+        bases.sort_by(|left, right| {
+            left.2
+                .total_cmp(&right.2)
+                .then_with(|| left.0.cmp(&right.0))
+        });
         bases.truncate(ZeroHalf::ROWS);
 
         bases
+            .into_iter()
+            .map(|(_, base, slack)| (base, slack))
+            .collect()
     }
 
     fn evened(
@@ -243,11 +302,13 @@ impl<'a> ZeroHalf<'a> {
     }
 
     fn halved(&self, evened: &exact::Derivation) -> Option<cut::Cut> {
-        exact::Derivation::new(
+        let cut = exact::Derivation::new(
             evened.terms().map(|(id, value)| (id, value / 2)),
             evened.upper().div_euclid(2),
         )?
-        .cut(cut::Family::ZeroHalf, self.map, self.boxes)
+        .cut(cut::Family::ZeroHalf, self.map, self.boxes)?;
+        let efficacy = cut.efficacy(self.point);
+        (efficacy.is_finite() && efficacy >= ZeroHalf::MIN_EFFICACY).then_some(cut)
     }
 }
 
@@ -255,13 +316,16 @@ impl<'a> ZeroHalf<'a> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use milp_simplex::row;
+    use proptest::prelude::*;
+
+    use milp_simplex::{bound, outcome, row, solve};
 
     use crate::cut;
     use crate::cut::{base, fixture};
     use crate::lp::vertex;
     use crate::model::column;
     use crate::model::row as core_row;
+    use crate::testing::mixed as drawn;
 
     fn separated(integrality: column::Integrality) -> (fixture::Mixed, Vec<cut::Cut>) {
         let mixed = fixture::Mixed::new(
@@ -349,5 +413,200 @@ mod tests {
                 .any(|cut| cut.family() == cut::Family::ZeroHalf && cut.upper() == 0),
             "{cuts:?}"
         );
+    }
+
+    #[test]
+    fn wide_system_uneliminated_cost_blocks_false_violation() {
+        let count = super::ZeroHalf::COLUMNS + 16;
+        let columns = vec![(0, 1, column::Integrality::Integer); count];
+        let mut row0 = vec![2_i64, 2];
+        row0.resize(count, 1);
+        let row1: Vec<i64> = (0..count).map(|idx| i64::from(idx >= count - 4)).collect();
+        let mixed = fixture::Mixed::new(
+            columns,
+            vec![(row0, row::Range::AtMost(1)), (row1, row::Range::AtMost(1))],
+        );
+        let proposed = fixture::Proposed::new(BTreeMap::from([(
+            base::BasePurpose::ZeroHalf,
+            vec![
+                base::BaseRecipe::row(core_row::Id::new(0), 1),
+                base::BaseRecipe::row(core_row::Id::new(1), 1),
+            ],
+        )]));
+
+        let blocked_point: Vec<f64> = (0..count)
+            .map(|idx| {
+                if idx == 0 || idx >= count - 2 {
+                    0.5
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let blocked = proposed.cuts(&mixed, &vertex::Vertex::new(blocked_point));
+        assert!(blocked.is_empty(), "{blocked:?}");
+
+        let clean_point: Vec<f64> = std::iter::once(0.5)
+            .chain(std::iter::repeat_n(0.0, count - 1))
+            .collect();
+        let clean_vertex = vertex::Vertex::new(clean_point);
+        let separated = proposed.cuts(&mixed, &clean_vertex);
+        assert!(
+            separated.iter().any(|cut| {
+                cut.family() == cut::Family::ZeroHalf && cut.efficacy(&clean_vertex) > 1e-5
+            }),
+            "{separated:?}"
+        );
+    }
+
+    #[test]
+    fn general_zero_half_rows_with_free_and_large_bounds_solve_cleanly() {
+        let int = column::Integrality::Integer;
+        // General integer inequality rows with a free upper bound on one column and large finite
+        // bounds on bounded columns: must never emit cuts that break NodeLp::append or Engine::solve.
+        let mixed = fixture::Mixed::costed(
+            vec![(0, 1, int), (0, 1, int), (0, 1_000_000, int), (0, 10, int)],
+            vec![
+                (vec![2, 2, 0, 1], row::Range::AtMost(3)),
+                (vec![0, 2, 2, -1], row::Range::AtMost(2)),
+                (vec![1, 1, 1, 0], row::Range::AtLeast(1)),
+            ],
+            vec![1, 1, 1, 1],
+        )
+        .freed(vec![(2, bound::Side::Upper)]);
+        let mut lp = mixed.lp();
+        let point = match lp
+            .engine_mut()
+            .solve(solve::Request {
+                budget: solve::Budget {
+                    pivots: solve::Pivots::new(10_000),
+                },
+                cutoff: None,
+                bound: solve::Bound::Each,
+            })
+            .unwrap()
+        {
+            outcome::Outcome::Optimal(view) => {
+                vertex::Vertex::new(view.values().map(|(_, value)| value).collect())
+            }
+            other => panic!("unexpected LP outcome: {other:?}"),
+        };
+
+        let proposed = fixture::Proposed::new(BTreeMap::from([(
+            base::BasePurpose::ZeroHalf,
+            vec![
+                base::BaseRecipe::row(core_row::Id::new(0), 1),
+                base::BaseRecipe::row(core_row::Id::new(1), 1),
+                base::BaseRecipe::row(core_row::Id::new(2), -1),
+            ],
+        )]));
+        let cuts = proposed.cuts(&mixed, &point);
+        for cut in &cuts {
+            assert_eq!(cut.family(), cut::Family::ZeroHalf);
+            let appended = lp
+                .append(
+                    cut.terms(),
+                    cut.upper(),
+                    cut.proof().validity().unwrap(),
+                    None,
+                )
+                .unwrap();
+            assert_ne!(appended, crate::lp::Appended::Refused);
+        }
+        let re_solved = lp
+            .engine_mut()
+            .solve(solve::Request {
+                budget: solve::Budget {
+                    pivots: solve::Pivots::new(10_000),
+                },
+                cutoff: None,
+                bound: solve::Bound::Each,
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                re_solved,
+                outcome::Outcome::Optimal(_) | outcome::Outcome::Infeasible(_)
+            ),
+            "{re_solved:?}"
+        );
+
+        let small = fixture::Mixed::new(
+            vec![(0, 1, int), (0, 1, int), (0, 3, int), (0, 2, int)],
+            vec![
+                (vec![2, 2, 0, 1], row::Range::AtMost(3)),
+                (vec![0, 2, 2, -1], row::Range::AtMost(2)),
+                (vec![1, 1, 1, 0], row::Range::AtLeast(1)),
+            ],
+        )
+        .freed(vec![(2, bound::Side::Upper)]);
+        let enumeration = fixture::Enumeration::new(&small);
+        assert!(enumeration.feasible());
+        let small_cuts = proposed.cuts(&small, &vertex::Vertex::new(vec![0.5, 0.5, 0.0, 0.0]));
+        for cut in &small_cuts {
+            assert!(enumeration.cut(cut).is_ok());
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn proptest_zero_half_general_rows_never_cut_feasible_points(
+            seed in 0_u64..10_000,
+            free_upper in any::<bool>(),
+            frac_choice in 0_u8..4,
+        ) {
+            let drawn = drawn::Mixed::draw(seed);
+            if drawn.rows.is_empty() || drawn.continuous.len() > 2 {
+                return Ok(());
+            }
+            let columns: Vec<(i64, i64, column::Integrality)> = drawn
+                .integers
+                .iter()
+                .map(|(lo, hi)| (*lo, *hi, column::Integrality::Integer))
+                .chain(
+                    drawn
+                        .continuous
+                        .iter()
+                        .map(|(lo, hi)| (*lo, *hi, column::Integrality::Continuous)),
+                )
+                .collect();
+            let mut mixed = fixture::Mixed::new(columns, drawn.rows.clone());
+            if free_upper && !drawn.integers.is_empty() {
+                mixed = mixed.freed(vec![(0, bound::Side::Upper)]);
+            }
+            let enumeration = fixture::Enumeration::new(&mixed);
+            if !enumeration.feasible() {
+                return Ok(());
+            }
+            let point: Vec<f64> = mixed
+                .columns()
+                .iter()
+                .map(|(lo, hi, _)| {
+                    (*lo as f64) + ((hi - lo) as f64) * f64::from(frac_choice) / 4.0
+                })
+                .collect();
+            let mut recipes = Vec::new();
+            for row_idx in 0..mixed.rows().len() {
+                if let Ok(id) = u32::try_from(row_idx) {
+                    recipes.push(base::BaseRecipe::row(core_row::Id::new(id), 1));
+                    recipes.push(base::BaseRecipe::row(core_row::Id::new(id), -1));
+                }
+            }
+            let proposed = fixture::Proposed::new(BTreeMap::from([(
+                base::BasePurpose::ZeroHalf,
+                recipes,
+            )]));
+            for cut in proposed.cuts(&mixed, &vertex::Vertex::new(point)) {
+                prop_assert_eq!(cut.family(), cut::Family::ZeroHalf);
+                prop_assert!(
+                    enumeration.cut(&cut).is_ok(),
+                    "invalid zero-half cut {:?} for seed {}",
+                    cut,
+                    seed
+                );
+            }
+        }
     }
 }

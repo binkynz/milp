@@ -15,18 +15,31 @@ pub(crate) struct Elimination {
     system: Vec<parity::Parity>,
     slacks: Vec<f64>,
     distances: Vec<f64>,
+    uneliminated: Vec<f64>,
 }
 
 impl Elimination {
+    #[cfg(test)]
     pub(crate) fn new(
         system: Vec<parity::Parity>,
         slacks: Vec<f64>,
         distances: Vec<f64>,
     ) -> Elimination {
+        let len = system.len();
+        Elimination::with_uneliminated(system, slacks, distances, vec![0.0; len])
+    }
+
+    pub(crate) fn with_uneliminated(
+        system: Vec<parity::Parity>,
+        slacks: Vec<f64>,
+        distances: Vec<f64>,
+        uneliminated: Vec<f64>,
+    ) -> Elimination {
         Elimination {
             system,
             slacks,
             distances,
+            uneliminated,
         }
     }
 
@@ -97,7 +110,10 @@ impl Elimination {
     fn cost(&self, combination: &parity::Parity) -> f64 {
         let rows: f64 = combination
             .rows()
-            .filter_map(|row| self.slacks.get(row.get()))
+            .map(|row| {
+                self.slacks.get(row.get()).copied().unwrap_or(0.0)
+                    + self.uneliminated.get(row.get()).copied().unwrap_or(0.0)
+            })
             .sum();
         let columns: f64 = combination
             .columns()

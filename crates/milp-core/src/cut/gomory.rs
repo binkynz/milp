@@ -3148,15 +3148,18 @@ pub(crate) mod tests {
         mod stated {
             use std::collections::BTreeMap;
 
+            use proptest::prelude::*;
+
             use milp_simplex::bound;
 
             use crate::certificate;
             use crate::certificate::derivation;
-            use crate::cut::gomory::settings;
+            use crate::cut::fixture;
             use crate::cut::gomory::tests::{self, program};
-            use crate::cut::pool;
+            use crate::cut::gomory::{self, replay, settings};
+            use crate::cut::{pool, stating};
             use crate::lp::{boxes, formulation};
-            use crate::model::column;
+            use crate::model::{column, ratio};
             use crate::testing::rng;
 
             // Under each arm, the weighted sum of its premises in the at-most form, checked exactly in
@@ -3401,6 +3404,92 @@ pub(crate) mod tests {
                                         weights.get(i).map(|w| w.0),
                                         weights.get(j).map(|w| w.0),
                                         "duplicate premise in split arm: {weights:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(128))]
+
+                #[test]
+                fn proptest_gomory_multi_k_and_relaxed_trace_replay_and_state_valid_splits(
+                    seed in 0_u64..10_000,
+                    away_num in 1_u32..4,
+                ) {
+                    let mut rng = rng::Rng::new(seed, 0x6041);
+                    let mixed = program::program(&mut rng);
+                    let Some((mut lp, boxes, point)) = tests::solved(&mixed) else {
+                        return Ok(());
+                    };
+                    let enumeration = fixture::Enumeration::new(&mixed);
+                    let settings = settings::Settings {
+                        away_rhs: ratio::Ratio::new(away_num, 10).unwrap(),
+                        commit: settings::Commit::Replayed,
+                        ..settings::Settings::default()
+                    };
+                    let cuts = tests::separate(&mut lp, &boxes, &point, settings);
+                    let formulation = lp.formulation();
+                    let row_map = gomory::RowMap::from_formulation(formulation, BTreeMap::new());
+                    let replay = replay::Replay::new(&row_map, &boxes, formulation.map());
+                    let adapter = stating::Stating::new(&lp);
+
+                    for cut in &cuts {
+                        prop_assert!(
+                            enumeration.cut(cut).is_ok(),
+                            "invalid Gomory cut {:?} for seed {}",
+                            cut,
+                            seed
+                        );
+                        let pool::Proof::Mir(trace) = cut.proof() else {
+                            prop_assert!(false, "expected Mir trace on cut {:?}", cut);
+                            continue;
+                        };
+                        let Some(replayed) = replay.cut(trace) else {
+                            prop_assert!(false, "Commit::Replayed trace failed replay on seed {}", seed);
+                            continue;
+                        };
+                        let Some(replayed_cut) = replayed.cut else {
+                            prop_assert!(false, "Commit::Replayed cut reconstruction failed on seed {}", seed);
+                            continue;
+                        };
+                        prop_assert_eq!(replayed_cut.terms(), cut.terms());
+                        prop_assert_eq!(replayed_cut.upper(), cut.upper());
+
+                        let Some(split) = trace.stated(formulation) else {
+                            prop_assert!(false, "trace.stated failed on seed {}", seed);
+                            continue;
+                        };
+                        prop_assert!(adapter.cut(cut).is_some(), "Stating::cut failed on seed {}", seed);
+                        let all_integer = split.disjunction().terms().iter().all(|(col, _)| {
+                            formulation
+                                .map()
+                                .column(*col)
+                                .and_then(|id| formulation.map().integrality(id))
+                                == Some(column::Integrality::Integer)
+                        });
+                        prop_assert!(all_integer);
+                        for place in 0..2 {
+                            prop_assert_eq!(
+                                arm_holds(&split, place, (formulation, &boxes)),
+                                Some(true),
+                                "arm {} failed on seed {}",
+                                place,
+                                seed
+                            );
+                        }
+                        for arm in split.arms() {
+                            let weights = arm.weights();
+                            for i in 0..weights.len() {
+                                for j in (i + 1)..weights.len() {
+                                    prop_assert_ne!(
+                                        weights.get(i).map(|w| w.0),
+                                        weights.get(j).map(|w| w.0),
+                                        "duplicate premise in split arm on seed {}",
+                                        seed
                                     );
                                 }
                             }
