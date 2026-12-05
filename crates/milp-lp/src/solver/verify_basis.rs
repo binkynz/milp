@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use num_bigint::BigInt;
 use num_traits::One as _;
 
-use milp_exact::linear;
+use milp_exact::{linear, number};
 use milp_simplex::{basis as simplex_basis, solution as simplex_solution};
 
 use crate::solver::{verify, verify_dual, verify_primal};
@@ -129,15 +129,10 @@ pub(crate) fn reconstruct_basis_exact(
                 )?;
                 verify_primal::verify_primals_fast(&ctx, &steered, &[], &one)
             });
-        let Some((objective_min, primals)) = primal_out else {
+        let Some(primal_check) = primal_out else {
             return verify::BasisCheck::InvalidBasis;
         };
-        return verify::BasisCheck::Optimal(Box::new(verify::VerifiedOptimal {
-            objective_min,
-            primals,
-            duals_min,
-            reduced_costs_min,
-        }));
+        return verified_optimal_from_check(primal_check, duals_min, reduced_costs_min);
     }
 
     let Some((primal_rhs, primal_rows)) = build_nonbasic_rhs(
@@ -181,15 +176,10 @@ pub(crate) fn reconstruct_basis_exact(
         return verify::BasisCheck::InvalidBasis;
     };
 
-    if let Some((objective_min, primals)) =
+    if let Some(primal_check) =
         verify_primal::verify_primals_fast(&ctx, &nonbasic_vals, &x_b_nums, &x_den)
     {
-        return verify::BasisCheck::Optimal(Box::new(verify::VerifiedOptimal {
-            objective_min,
-            primals,
-            duals_min,
-            reduced_costs_min,
-        }));
+        return verified_optimal_from_check(primal_check, duals_min, reduced_costs_min);
     }
 
     if !singly_steered && doubly_steered_nonzero {
@@ -219,19 +209,46 @@ pub(crate) fn reconstruct_basis_exact(
         };
         let (mut x2_nums, mut x2_den) = solved.solution;
         verify::normalize_positive_den(&mut x2_nums, &mut x2_den);
-        if let Some((objective_min, primals)) =
+        if let Some(primal_check) =
             verify_primal::verify_primals_fast(&ctx, &steered_vals, &x2_nums, &x2_den)
         {
-            return verify::BasisCheck::Optimal(Box::new(verify::VerifiedOptimal {
-                objective_min,
-                primals,
-                duals_min,
-                reduced_costs_min,
-            }));
+            return verified_optimal_from_check(primal_check, duals_min, reduced_costs_min);
         }
     }
 
     verify::BasisCheck::InvalidBasis
+}
+
+fn verified_optimal_from_check(
+    primal_check: verify::PrimalCheck,
+    duals_min: Vec<number::Rational>,
+    reduced_costs_min: Vec<number::Rational>,
+) -> verify::BasisCheck {
+    let opt = match primal_check {
+        verify::PrimalCheck::Exact {
+            objective_min,
+            primals,
+        } => verify::VerifiedOptimal {
+            objective_min,
+            primals,
+            duals_min,
+            reduced_costs_min,
+            scaled_parts: None,
+        },
+        verify::PrimalCheck::Scaled {
+            primal_nums,
+            objective_min_num,
+            common_den,
+        } => verify::VerifiedOptimal {
+            objective_min: number::Rational::zero(),
+            primals: Vec::new(),
+            duals_min,
+            reduced_costs_min,
+            scaled_parts: Some((primal_nums, objective_min_num, common_den)),
+        },
+    };
+
+    verify::BasisCheck::Optimal(Box::new(opt))
 }
 
 fn build_nonbasic_rhs(

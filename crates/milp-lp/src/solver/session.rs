@@ -182,7 +182,7 @@ impl solver::LpSolver {
                     let verdict = match u.cause {
                         simplex_outcome::Cause::Cancelled => solver::LpVerdict::Cancelled,
                         simplex_outcome::Cause::Budget => solver::LpVerdict::PivotLimit,
-                        simplex_outcome::Cause::Numerical(_) => solver::LpVerdict::Unsolved,
+                        simplex_outcome::Cause::Numerical(_) | _ => solver::LpVerdict::Unsolved,
                     };
                     let cert_trouble = u.cause
                         == simplex_outcome::Cause::Numerical(simplex_outcome::Trouble::Certificate);
@@ -244,6 +244,15 @@ impl solver::LpSolver {
                 },
                 SolveStep::Optimal(mut check) => {
                     if matches!(check, verify::BasisCheck::InvalidBasis)
+                        && cancel
+                            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        let mut cancelled =
+                            solver::LpOutcome::simple(solver::LpVerdict::Cancelled, 0);
+                        cancelled.pivots = self.pivots().saturating_sub(total_pivots_before);
+                        return Ok(cancelled);
+                    }
+                    if matches!(check, verify::BasisCheck::InvalidBasis)
                         && self.options.polish == solver::PolishMode::Auto
                     {
                         let model_arc = Arc::new(self.engine.model().clone());
@@ -279,7 +288,14 @@ impl solver::LpSolver {
                             self.build_ray(&active_cols, &row_views, ray, primals, clock, cancel)?
                         }
                         verify::BasisCheck::InvalidBasis => {
-                            solver::LpOutcome::simple(solver::LpVerdict::Unsolved, 0)
+                            let verdict = if cancel
+                                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+                            {
+                                solver::LpVerdict::Cancelled
+                            } else {
+                                solver::LpVerdict::Unsolved
+                            };
+                            solver::LpOutcome::simple(verdict, 0)
                         }
                     }
                 }
@@ -385,7 +401,7 @@ impl solver::LpSolver {
                 eng_settings,
                 rescale: self.rescale.as_ref(),
                 col_count: self.cols.len(),
-                costs_min: None,
+                costs_min: Some(&self.costs_min),
                 ray,
                 primals,
                 pivots: 0,

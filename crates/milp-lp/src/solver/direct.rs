@@ -234,7 +234,7 @@ pub(crate) fn solve_scaled_impl(
             let verdict = match u.cause {
                 simplex_outcome::Cause::Cancelled => solver::LpVerdict::Cancelled,
                 simplex_outcome::Cause::Budget => solver::LpVerdict::PivotLimit,
-                simplex_outcome::Cause::Numerical(_) => solver::LpVerdict::Unsolved,
+                simplex_outcome::Cause::Numerical(_) | _ => solver::LpVerdict::Unsolved,
             };
             let scaled_bound = u.bound.map(|b| number::Rational::from_value(b.value()));
             DirectStop::Unsolved {
@@ -254,6 +254,14 @@ pub(crate) fn solve_scaled_impl(
             ..solver::LpOutcome::simple(solver::LpVerdict::Infeasible, pivots)
         }),
         DirectStop::Optimal(mut check) => {
+            if matches!(check, verify::BasisCheck::InvalidBasis)
+                && cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                return Ok(solver::LpOutcome::simple(
+                    solver::LpVerdict::Cancelled,
+                    pivots,
+                ));
+            }
             if matches!(check, verify::BasisCheck::InvalidBasis)
                 && options.polish == solver::PolishMode::Auto
             {
@@ -297,10 +305,16 @@ pub(crate) fn solve_scaled_impl(
                     clock,
                     cancel,
                 ),
-                verify::BasisCheck::InvalidBasis => Ok(solver::LpOutcome::simple(
-                    solver::LpVerdict::Unsolved,
-                    pivots,
-                )),
+                verify::BasisCheck::InvalidBasis => {
+                    let verdict = if cancel
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        solver::LpVerdict::Cancelled
+                    } else {
+                        solver::LpVerdict::Unsolved
+                    };
+                    Ok(solver::LpOutcome::simple(verdict, pivots))
+                }
             }
         }
         DirectStop::Unsolved {

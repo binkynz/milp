@@ -325,16 +325,25 @@ pub(crate) fn finish_with_solution(
 
 pub(crate) fn build_completion_model(
     reduced: &ReducedProblem,
-) -> Option<(
-    simplex_model::Model,
-    Vec<simplex_column::Id>,
-    Vec<simplex_row::Id>,
-    Vec<usize>,
-)> {
+) -> Result<
+    (
+        simplex_model::Model,
+        Vec<simplex_column::Id>,
+        Vec<simplex_row::Id>,
+        Vec<usize>,
+    ),
+    completion::CompletionStatus,
+> {
     let mut sb = simplex_builder::Builder::new();
     let mut sim_cols = Vec::with_capacity(reduced.continuous.len());
     for col in &reduced.continuous {
-        let boxed = simplex_column::Bounds::new(col.lower, col.upper).ok()?;
+        let boxed = match simplex_column::Bounds::new(col.lower, col.upper) {
+            Ok(b) => b,
+            Err(simplex_column::BoundsError::Inverted { .. }) => {
+                return Err(completion::CompletionStatus::Infeasible);
+            }
+            Err(_) => return Err(completion::CompletionStatus::Undecided),
+        };
         let id = if col.free_lower || col.free_upper {
             sb.steered(
                 boxed,
@@ -343,9 +352,10 @@ pub(crate) fn build_completion_model(
                     upper: col.free_upper,
                 },
             )
-            .ok()?
+            .map_err(|_| completion::CompletionStatus::Undecided)?
         } else {
-            sb.column(boxed).ok()?
+            sb.column(boxed)
+                .map_err(|_| completion::CompletionStatus::Undecided)?
         };
         sim_cols.push(id);
     }
@@ -360,21 +370,32 @@ pub(crate) fn build_completion_model(
             line.lower.clone(),
             line.upper.clone(),
         )
-        .ok()?;
+        .map_err(|err| match err {
+            solver::LpError::CrossedRange | solver::LpError::UnreachableRow => {
+                completion::CompletionStatus::Infeasible
+            }
+            _ => completion::CompletionStatus::Undecided,
+        })?;
         let terms = simplex_term::Terms::from_values(
             scaled
                 .terms
                 .iter()
                 .filter_map(|&(idx, coeff)| sim_cols.get(idx).map(|&id| (id, coeff))),
         )
-        .ok()?;
+        .map_err(|_| completion::CompletionStatus::Undecided)?;
         let range = match (scaled.lower, scaled.upper) {
-            (Some(lo), Some(hi)) => simplex_row::Range::between(lo, hi).ok()?,
+            (Some(lo), Some(hi)) => simplex_row::Range::between(lo, hi)
+                .map_err(|_| completion::CompletionStatus::Infeasible)?,
             (Some(lo), None) => simplex_row::Range::AtLeast(lo),
             (None, Some(hi)) => simplex_row::Range::AtMost(hi),
             (None, None) => continue,
         };
-        let row_id = sb.row(terms, range).ok()?;
+        let row_id = sb.row(terms, range).map_err(|err| match err {
+            simplex_builder::Error::UnreachableRange { .. } => {
+                completion::CompletionStatus::Infeasible
+            }
+            _ => completion::CompletionStatus::Undecided,
+        })?;
         sim_rows.push(row_id);
         sim_lines.push(line_idx);
     }
@@ -386,8 +407,10 @@ pub(crate) fn build_completion_model(
             .filter(|(_, c)| **c != 0)
             .map(|(&id, &c)| (id, c)),
     )
-    .ok()?;
-    let (sb, _) = sb.lp_objective(obj_terms).ok()?;
+    .map_err(|_| completion::CompletionStatus::Undecided)?;
+    let (sb, _) = sb
+        .lp_objective(obj_terms)
+        .map_err(|_| completion::CompletionStatus::Undecided)?;
 
-    Some((sb.build(), sim_cols, sim_rows, sim_lines))
+    Ok((sb.build(), sim_cols, sim_rows, sim_lines))
 }

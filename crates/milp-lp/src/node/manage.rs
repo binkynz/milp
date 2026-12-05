@@ -7,8 +7,8 @@ use milp_core::model::{column as model_col, level as model_level, problem, row a
 use milp_core::space::{node as space_node, validity};
 use milp_core::{domain, invariant as core_invariant, row_origin};
 use milp_simplex::{
-    bound as simplex_bound, cut as simplex_cut, engine as simplex_engine, row as simplex_row,
-    term as simplex_term,
+    bound as simplex_bound, column as simplex_column, cut as simplex_cut, engine as simplex_engine,
+    row as simplex_row, term as simplex_term,
 };
 
 use crate::node::{cuts, solve};
@@ -186,6 +186,7 @@ impl node::NodeLp {
             let Some(bounds) = self.engine.bounds(simplex_bound::Target::Row(eng_row)) else {
                 continue;
             };
+            const { assert!(domain::BOUND_LIMIT == simplex_column::Bounds::LIMIT) };
             let interval = domain::Bounds::new(bounds.lower(), bounds.upper()).map_err(|_| {
                 node::NodeError::Invariant(core_invariant::Error::new(
                     &"milp_lp::node::hold_bounds",

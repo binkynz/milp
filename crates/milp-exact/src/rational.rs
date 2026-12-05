@@ -1,13 +1,16 @@
 //! Exact dyadic floating-point decoding and common-denominator rational scaling helpers.
 //!
 //! Avoids repeated Euclidean GCD reductions when scaling rows, computing exact dot products, or
-//! checking floating-point tolerances in exact arithmetic.
+//! checking floating-point tolerances in exact arithmetic, and accelerates multi-limb greatest
+//! common divisor computations via Lehmer reduction following Donald E. Knuth (1997), *The Art
+//! of Computer Programming*, Volume 2: Seminumerical Algorithms, 3rd edition, Section 4.5.2.
 
 use std::collections::BTreeSet;
+use std::mem;
 
-use num_bigint::BigInt;
+use num_bigint::{BigInt, BigUint, Sign};
 use num_rational::BigRational;
-use num_traits::{One as _, Signed as _, Zero as _};
+use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 
 /// Exact dyadic representation `mantissa * 2^exponent` of a finite `f64`, with `0` encoded as
 /// `(0, 0)` and every nonzero `mantissa` odd (`|mantissa| < 2^53`).
@@ -206,15 +209,11 @@ impl Rational {
         }
     }
 
-    /// Computes non-negative `gcd(a, b)`.
-    pub fn gcd(mut a: BigInt, mut b: BigInt) -> BigInt {
-        while !b.is_zero() {
-            let r = a % &b;
-            a = b;
-            b = r;
-        }
+    /// Computes non-negative `gcd(a, b)` using Lehmer reduction for multi-limb inputs.
+    pub fn gcd(a: BigInt, b: BigInt) -> BigInt {
+        let g = gcd_biguint(a.into_parts().1, b.into_parts().1);
 
-        a.abs()
+        BigInt::from_biguint(Sign::Plus, g)
     }
 
     /// Computes non-negative `lcm(a, b)` (`0` if either input is zero).
@@ -366,10 +365,161 @@ impl Rational {
     }
 }
 
+const LEHMER_COFACTOR_LIMIT: u128 = 1_u128 << 62;
+
+pub(crate) fn gcd_biguint(mut a: BigUint, mut b: BigUint) -> BigUint {
+    if a.is_zero() {
+        return b;
+    }
+    if b.is_zero() {
+        return a;
+    }
+    let tz_a = a.trailing_zeros().unwrap_or(0);
+    let tz_b = b.trailing_zeros().unwrap_or(0);
+    let shift = tz_a.min(tz_b);
+    if tz_a > 0 {
+        a >>= tz_a;
+    }
+    if tz_b > 0 {
+        b >>= tz_b;
+    }
+
+    while !b.is_zero() {
+        if a < b {
+            mem::swap(&mut a, &mut b);
+        }
+        if b.is_one() {
+            return BigUint::one() << shift;
+        }
+        if a.bits() <= 128
+            && let (Some(ua), Some(ub)) = (a.to_u128(), b.to_u128())
+        {
+            return BigUint::from(gcd_u128(ua, ub)) << shift;
+        }
+        let bit_gap = a.bits().saturating_sub(b.bits());
+        let reduced_via_lehmer = if bit_gap <= 32 {
+            lehmer_step(&mut a, &mut b)
+        } else {
+            false
+        };
+        if !reduced_via_lehmer {
+            a %= &b;
+            mem::swap(&mut a, &mut b);
+        }
+        strip_trailing_zeros(&mut a);
+        strip_trailing_zeros(&mut b);
+    }
+
+    a << shift
+}
+
+fn strip_trailing_zeros(value: &mut BigUint) {
+    if let Some(tz) = value.trailing_zeros()
+        && tz > 0
+    {
+        *value >>= tz;
+    }
+}
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+
+    a
+}
+
+fn shift_right_top_u64(val: &BigUint, shift: u64) -> u64 {
+    let word = usize::try_from(shift / 64).unwrap_or(usize::MAX);
+    let bit = u32::try_from(shift % 64).unwrap_or(0);
+    let mut digits = val.iter_u64_digits();
+    let lo = digits.nth(word).unwrap_or(0);
+    if bit == 0 {
+        lo
+    } else {
+        let hi = digits.next().unwrap_or(0);
+        (lo >> bit) | (hi << (64 - bit))
+    }
+}
+
+fn lehmer_cofactors(a: &BigUint, b: &BigUint) -> Option<(u64, u64, u64, u64, bool)> {
+    let bits = a.bits();
+    if bits <= 128 {
+        return None;
+    }
+    let shift = bits - 63;
+    let mut u = shift_right_top_u64(a, shift);
+    let mut v = shift_right_top_u64(b, shift);
+    if v == 0 {
+        return None;
+    }
+
+    let (mut a0, mut b0, mut a1, mut b1) = (1_u64, 0_u64, 0_u64, 1_u64);
+    let mut even = true;
+    let mut steps = 0_u32;
+
+    loop {
+        let (q_lo, q_hi) = if even {
+            if u < b0 || v <= a1 {
+                break;
+            }
+            ((u - b0) / (v + b1), (u + a0) / (v - a1))
+        } else {
+            if u < a0 || v <= b1 {
+                break;
+            }
+            ((u - a0) / (v + a1), (u + b0) / (v - b1))
+        };
+        if q_lo != q_hi || q_lo == 0 {
+            break;
+        }
+        let na_wide =
+            u128::from(a0).saturating_add(u128::from(q_lo).saturating_mul(u128::from(a1)));
+        let nb_wide =
+            u128::from(b0).saturating_add(u128::from(q_lo).saturating_mul(u128::from(b1)));
+        if na_wide >= LEHMER_COFACTOR_LIMIT || nb_wide >= LEHMER_COFACTOR_LIMIT {
+            break;
+        }
+        let (Ok(na), Ok(nb)) = (u64::try_from(na_wide), u64::try_from(nb_wide)) else {
+            break;
+        };
+        let nu = u - q_lo * v;
+        a0 = a1;
+        b0 = b1;
+        a1 = na;
+        b1 = nb;
+        u = v;
+        v = nu;
+        even = !even;
+        steps += 1;
+    }
+
+    (steps > 0).then_some((a0, b0, a1, b1, even))
+}
+
+fn lehmer_step(a: &mut BigUint, b: &mut BigUint) -> bool {
+    let Some((a0, b0, a1, b1, even)) = lehmer_cofactors(a, b) else {
+        return false;
+    };
+    let (next_a, next_b) = if even {
+        (&*a * a0 - &*b * b0, &*b * b1 - &*a * a1)
+    } else {
+        (&*b * b0 - &*a * a0, &*a * a1 - &*b * b1)
+    };
+    *a = next_a;
+    *b = next_b;
+
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use num_bigint::BigInt;
     use num_rational::BigRational;
+    use num_traits::{One as _, Signed as _, Zero as _};
+    use proptest::prelude::*;
 
     use crate::rational::{Dyadic, Rational};
 
@@ -472,6 +622,63 @@ mod tests {
                     assert_eq!(got, rat_val > tol, "num={num}, shift={shift}, exp={exp}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn lehmer_gcd_matches_multi_thousand_bit_fibonacci_and_multiples() {
+        let mut f0 = BigInt::from(0);
+        let mut f1 = BigInt::from(1);
+        for _ in 0..5000 {
+            let next = &f0 + &f1;
+            f0 = f1;
+            f1 = next;
+        }
+        assert_eq!(Rational::gcd(f0.clone(), f1.clone()), BigInt::one());
+
+        let factor = (BigInt::from(1) << 2500) + BigInt::from(123_456_789_u64);
+        assert_eq!(Rational::gcd(&f0 * &factor, &f1 * &factor), factor);
+        assert_eq!(Rational::gcd(BigInt::zero(), f0.clone()), f0);
+        assert_eq!(Rational::gcd(-f0.clone(), BigInt::zero()), f0);
+    }
+
+    proptest! {
+        #[test]
+        fn prop_lehmer_gcd_agrees_with_euclidean(
+            limbs_a in prop::collection::vec(any::<u64>(), 0..64),
+            limbs_b in prop::collection::vec(any::<u64>(), 0..64),
+            limbs_g in prop::collection::vec(any::<u64>(), 0..32),
+            neg_a in any::<bool>(),
+            neg_b in any::<bool>(),
+        ) {
+            use num_bigint::{BigUint, Sign};
+            let words_to_uint = |ws: &[u64]| -> BigUint {
+                let mut u32s = Vec::with_capacity(ws.len() * 2);
+                for &w in ws {
+                    let lo = u32::try_from(w & 0xffff_ffff).unwrap_or(0);
+                    let hi = u32::try_from(w >> 32).unwrap_or(0);
+                    u32s.push(lo);
+                    u32s.push(hi);
+                }
+                BigUint::from_slice(&u32s)
+            };
+            let ua = words_to_uint(&limbs_a);
+            let ub = words_to_uint(&limbs_b);
+            let ug = words_to_uint(&limbs_g);
+            let mul_g = if ug.is_zero() { BigUint::one() } else { ug };
+            let sign_a = if neg_a { Sign::Minus } else { Sign::Plus };
+            let sign_b = if neg_b { Sign::Minus } else { Sign::Plus };
+            let a = BigInt::from_biguint(sign_a, &ua * &mul_g);
+            let b = BigInt::from_biguint(sign_b, &ub * &mul_g);
+            let got = Rational::gcd(a.clone(), b.clone());
+            let mut ea = a.abs();
+            let mut eb = b.abs();
+            while !eb.is_zero() {
+                let r = ea % &eb;
+                ea = eb;
+                eb = r;
+            }
+            prop_assert_eq!(got, ea);
         }
     }
 }

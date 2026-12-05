@@ -321,30 +321,40 @@ pub(crate) fn resolve_ray_outcome(
         primals,
         pivots,
     } = input;
-    let resolved_primals = match primals {
-        Some(p) => Some(p),
-        None => match polish::check_zero_objective_feasibility(
-            active_cols,
-            row_views,
-            eng_settings,
-            clock,
-            cancel,
-        ) {
-            polish::ZeroObjCheck::Feasible(p) => Some(p),
-            polish::ZeroObjCheck::Infeasible(farkas) => {
-                return Ok(solver::LpOutcome {
-                    farkas: Some(farkas),
-                    ..solver::LpOutcome::simple(solver::LpVerdict::Infeasible, pivots)
-                });
-            }
-            polish::ZeroObjCheck::Cancelled => {
+    let (resolved_primals, total_pivots) = match primals {
+        Some(p) => (Some(p), pivots),
+        None => {
+            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
                 return Ok(solver::LpOutcome::simple(
                     solver::LpVerdict::Cancelled,
                     pivots,
                 ));
             }
-            polish::ZeroObjCheck::Unknown => None,
-        },
+            let zero = polish::check_zero_objective_feasibility(
+                active_cols,
+                row_views,
+                eng_settings,
+                clock,
+                cancel,
+            );
+            let total = pivots.saturating_add(zero.pivots);
+            match zero.check {
+                polish::ZeroObjCheck::Feasible(p) => (Some(p), total),
+                polish::ZeroObjCheck::Infeasible(farkas) => {
+                    return Ok(solver::LpOutcome {
+                        farkas: Some(farkas),
+                        ..solver::LpOutcome::simple(solver::LpVerdict::Infeasible, total)
+                    });
+                }
+                polish::ZeroObjCheck::Cancelled => {
+                    return Ok(solver::LpOutcome::simple(
+                        solver::LpVerdict::Cancelled,
+                        total,
+                    ));
+                }
+                polish::ZeroObjCheck::Unknown => (None, total),
+            }
+        }
     };
 
     let ray_entries = match rescale {
@@ -416,6 +426,6 @@ pub(crate) fn resolve_ray_outcome(
         ray: Some(solver::Ray {
             entries: ray_entries,
         }),
-        pivots,
+        pivots: total_pivots,
     })
 }

@@ -60,9 +60,9 @@ pub(crate) fn run_completion(
         }
     }
 
-    let Some((model, sim_cols, sim_rows, sim_lines)) = reduce::build_completion_model(&reduced)
-    else {
-        return completion::CompletionResult::empty(completion::CompletionStatus::Undecided, 0, 0);
+    let (model, sim_cols, sim_rows, sim_lines) = match reduce::build_completion_model(&reduced) {
+        Ok(built) => built,
+        Err(status) => return completion::CompletionResult::empty(status, 0, 0),
     };
 
     let primary = simplex_settings::Settings {

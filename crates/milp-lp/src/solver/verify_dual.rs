@@ -127,7 +127,9 @@ fn verify_duals_i128(
     }
 
     match ctx.need_duals {
-        verify::NeedDuals::No => Some(Some((Vec::new(), Vec::new()))),
+        verify::NeedDuals::No | verify::NeedDuals::ScaledOnly => {
+            Some(Some((Vec::new(), Vec::new())))
+        }
         verify::NeedDuals::Yes => {
             let mut duals = vec![number::Rational::zero(); ctx.rows.len()];
             for (&r_slot, &y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
@@ -185,7 +187,7 @@ fn verify_duals_big(
     }
 
     match ctx.need_duals {
-        verify::NeedDuals::No => Some((Vec::new(), Vec::new())),
+        verify::NeedDuals::No | verify::NeedDuals::ScaledOnly => Some((Vec::new(), Vec::new())),
         verify::NeedDuals::Yes => {
             let mut duals = vec![number::Rational::zero(); ctx.rows.len()];
             for (&r_slot, y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {

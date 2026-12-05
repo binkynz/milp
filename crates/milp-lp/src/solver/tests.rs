@@ -1,7 +1,9 @@
 //! Unit tests for [`crate::solver`].
 
-use milp_core::{clock, domain, raw};
-use milp_exact::number;
+use std::sync::atomic::AtomicBool;
+
+use milp_core::{clock, domain, raw, scale};
+use milp_exact::{decimal, number};
 
 use crate::solver;
 
@@ -16,6 +18,12 @@ fn solver_types_satisfy_concurrency_contracts() {
     assert_send_sync::<solver::LpVerdict>();
     assert_send_sync::<solver::FarkasProof>();
     assert_send_sync::<solver::Ray>();
+    assert_send_sync::<solver::LpBuilder>();
+    assert_send_sync::<solver::LpError>();
+    assert_send_sync::<solver::Var>();
+    assert_send_sync::<solver::Row>();
+    assert_send_sync::<solver::Mark>();
+    assert_send_sync::<solver::PivotLimit>();
 }
 
 #[test]
@@ -79,4 +87,48 @@ fn incremental_detects_infeasible_farkas_and_unbounded_ray() {
     assert_eq!(unb_out.verdict(), solver::LpVerdict::Unbounded);
     let ray = unb_out.ray().unwrap();
     assert!(ray.get(u).is_some_and(number::Rational::is_positive));
+}
+
+#[test]
+fn from_scaled_unbounded_populates_objective_and_cancel_honours_polish_off() {
+    let raw_model = raw::RawModel::new(
+        "unbounded_scaled",
+        vec![raw::RawColumn::new(
+            "u",
+            raw::RawVarKind::Continuous,
+            raw::RawBounds::nonnegative(),
+        )],
+        vec![raw::RawRow::at_least(
+            "r0",
+            vec![(0, decimal::Decimal::integer(1))],
+            decimal::Decimal::integer(2),
+        )],
+        vec![raw::RawObjective::new(
+            "obj",
+            raw::RawSense::Minimize,
+            vec![(0, decimal::Decimal::integer(-1))],
+            decimal::Decimal::integer(5),
+        )],
+    )
+    .unwrap();
+    let scaled = scale::ExactScaler::exact().scale(&raw_model, None).unwrap();
+    let mut lp = solver::LpSolver::from_scaled(&scaled, &solver::LpOptions::default()).unwrap();
+    let out = lp.solve().unwrap();
+    assert_eq!(out.verdict(), solver::LpVerdict::Unbounded);
+    assert!(out.scaled_objective().is_some());
+    assert!(out.objective().is_some());
+    let u_val = out.primals_slice().unwrap().first().unwrap();
+    assert_eq!(out.objective(), Some(&(number::Rational::from(5) - u_val)));
+
+    let no_polish_opts = solver::LpOptions {
+        polish: solver::PolishMode::Off,
+        ..solver::LpOptions::default()
+    };
+    let mut no_polish = solver::LpSolver::from_scaled(&scaled, &no_polish_opts).unwrap();
+    let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let flag = AtomicBool::new(true);
+    let cancelled = no_polish
+        .solve_with_cancel(1_000, &mut clk, Some(&flag))
+        .unwrap();
+    assert_eq!(cancelled.verdict(), solver::LpVerdict::Cancelled);
 }

@@ -200,8 +200,8 @@ fn run_polish_pass(
     };
     let res = polish_eng.solve_with_cancel(req, cancel);
     let (check, cancelled) = match res {
-        Ok(simplex_outcome::Outcome::Optimal(view)) => (
-            verify::evaluate_basis(
+        Ok(simplex_outcome::Outcome::Optimal(view)) => {
+            let check = verify::evaluate_basis(
                 &view,
                 ctx.cols,
                 ctx.rows,
@@ -209,15 +209,17 @@ fn run_polish_pass(
                 ctx.offset_min,
                 ctx.need_duals,
                 cancel,
-            ),
-            false,
-        ),
+            );
+            let was_cancelled =
+                matches!(check, verify::BasisCheck::InvalidBasis) && is_cancelled(cancel);
+            (check, was_cancelled)
+        }
         Ok(simplex_outcome::Outcome::Unsolved(u))
             if u.cause == simplex_outcome::Cause::Cancelled =>
         {
             (verify::BasisCheck::InvalidBasis, true)
         }
-        _ => (verify::BasisCheck::InvalidBasis, false),
+        _ => (verify::BasisCheck::InvalidBasis, is_cancelled(cancel)),
     };
     let after = polish_eng.counters();
     record_counters(clock, before, after);
@@ -270,6 +272,13 @@ pub(crate) fn polish_basis(
 
     let mut total_pivots = 0_u64;
     for pass in passes {
+        if is_cancelled(cancel) {
+            return PolishResult {
+                check: verify::BasisCheck::InvalidBasis,
+                pivots: total_pivots,
+                cancelled: true,
+            };
+        }
         let res = run_polish_pass(ctx, &snap, pass, clock, cancel);
         total_pivots = total_pivots.saturating_add(res.pivots);
         if res.cancelled || !matches!(res.check, verify::BasisCheck::InvalidBasis) {
@@ -295,18 +304,36 @@ pub(crate) enum ZeroObjCheck {
     Unknown,
 }
 
+pub(crate) struct ZeroObjResult {
+    pub(crate) check: ZeroObjCheck,
+    pub(crate) pivots: u64,
+}
+
 pub(crate) fn check_zero_objective_feasibility(
     cols: &[verify::ActiveCol],
     rows: &[verify::RowView<'_>],
     base_settings: simplex_settings::Settings,
     clock: &mut clock::WorkClock,
     cancel: Option<&AtomicBool>,
-) -> ZeroObjCheck {
+) -> ZeroObjResult {
+    let fail_or_cancel = |pivots: u64| -> ZeroObjResult {
+        ZeroObjResult {
+            check: if is_cancelled(cancel) {
+                ZeroObjCheck::Cancelled
+            } else {
+                ZeroObjCheck::Unknown
+            },
+            pivots,
+        }
+    };
+    if is_cancelled(cancel) {
+        return fail_or_cancel(0);
+    }
     let mut sb = simplex_builder::Builder::new();
     let mut new_cols = Vec::with_capacity(cols.len());
     for col in cols {
         let Ok(boxed) = simplex_column::Bounds::new(col.lower, col.upper) else {
-            return ZeroObjCheck::Unknown;
+            return fail_or_cancel(0);
         };
         let steering = simplex_column::Steering {
             lower: col.free_lower,
@@ -318,7 +345,7 @@ pub(crate) fn check_zero_objective_feasibility(
             sb.column(boxed)
         };
         let Ok(id) = res else {
-            return ZeroObjCheck::Unknown;
+            return fail_or_cancel(0);
         };
         new_cols.push(verify::ActiveCol {
             id,
@@ -341,21 +368,21 @@ pub(crate) fn check_zero_objective_feasibility(
             })
             .collect::<Option<Vec<_>>>()
         else {
-            return ZeroObjCheck::Unknown;
+            return fail_or_cancel(0);
         };
         let Ok(terms) = simplex_term::Terms::from_values(pairs) else {
-            return ZeroObjCheck::Unknown;
+            return fail_or_cancel(0);
         };
         let Ok(id) = sb.row(terms, row.range) else {
-            return ZeroObjCheck::Unknown;
+            return fail_or_cancel(0);
         };
         let Some(view) = verify::make_row_view(id, row.terms, row.range, &new_cols) else {
-            return ZeroObjCheck::Unknown;
+            return fail_or_cancel(0);
         };
         new_rows.push(view);
     }
     let Ok((sb, _)) = sb.objective(simplex_term::Terms::default()) else {
-        return ZeroObjCheck::Unknown;
+        return fail_or_cancel(0);
     };
     let mut eng = simplex_engine::Engine::new(Arc::new(sb.build()), base_settings);
     let before = eng.counters();
@@ -381,6 +408,7 @@ pub(crate) fn check_zero_objective_feasibility(
                         .map(number::Rational::from_big)
                         .collect(),
                 ),
+                None if is_cancelled(cancel) => ZeroObjCheck::Cancelled,
                 None => ZeroObjCheck::Unknown,
             }
         }
@@ -392,12 +420,20 @@ pub(crate) fn check_zero_objective_feasibility(
         {
             ZeroObjCheck::Cancelled
         }
+        _ if is_cancelled(cancel) => ZeroObjCheck::Cancelled,
         _ => ZeroObjCheck::Unknown,
     };
     let after = eng.counters();
     record_counters(clock, before, after);
 
-    check
+    ZeroObjResult {
+        check,
+        pivots: after.pivots,
+    }
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 pub(crate) fn farkas_from_simplex(farkas: &simplex_cert::Farkas) -> solver::FarkasProof {

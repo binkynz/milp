@@ -337,4 +337,89 @@ mod tests {
         assert_eq!(res_abort.status, completion::CompletionStatus::Aborted);
         assert!(flag.load(Ordering::Relaxed));
     }
+
+    #[test]
+    fn unreachable_continuous_row_returns_infeasible_and_activity_clipped_row_certifies_optimal() {
+        // 1. Unreachable continuous constraint after integer fixing:
+        // x in [0, 5], y in [2, 5], z in [2, 5], -2x + y + z <= 3.
+        // Reachable at x=5 (-10 + 4 <= 3), but infeasible at x=5? No: fix x=0 => y+z <= 3 fails!
+        let mut b = builder::Builder::new();
+        let x = b
+            .add_column(column::Column::bounded(0, 5, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let y = b
+            .add_column(column::Column::bounded(2, 5, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let z = b
+            .add_column(column::Column::bounded(2, 5, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        b.add_row(row::Row::at_most(
+            vec![(x, -2), (y, 1), (z, 1)],
+            3,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        let obj = b.objective(vec![(y, 1), (z, 1)]).unwrap();
+        b.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let inf_problem = b.build();
+
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let fixed = [completion::FixedVar::new(x, 0)];
+        let costs = [(y, 1), (z, 1)];
+        let req_inf = completion::CompletionRequest::single_level(&inf_problem, &fixed, &costs);
+        let res_inf = completion::Completion::complete(&req_inf, &mut clk, None);
+        assert_eq!(res_inf.status, completion::CompletionStatus::Infeasible);
+
+        // 2. Activity-clipped one-sided row: y in [1, 4], z in [2, 4], row: y + z <= 10.
+        // Minimizing 2y + z drives y + z to its activity-implied lower bound 3 (at y=1, z=2)
+        // even if the row becomes nonbasic at Status::Lower where line.lower is None.
+        let mut b2 = builder::Builder::new();
+        let x2 = b2
+            .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let y2 = b2
+            .add_column(column::Column::bounded(1, 4, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let z2 = b2
+            .add_column(column::Column::bounded(2, 4, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        b2.add_row(row::Row::at_most(
+            vec![(x2, 1), (y2, 1), (z2, 1)],
+            10,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        // Second row: y2 + z2 >= 1 (strictly weaker than activity lower bound 3, so clipped_lo = 3).
+        b2.add_row(row::Row::at_least(
+            vec![(y2, 1), (z2, 1)],
+            1,
+            row::Origin::Model(row::Tag::new(1)),
+        ))
+        .unwrap();
+        let obj2 = b2.objective(vec![(y2, 2), (z2, 1)]).unwrap();
+        b2.level(level::Level::new(
+            obj2,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let clip_problem = b2.build();
+        let fixed2 = [completion::FixedVar::new(x2, 0)];
+        let costs2 = [(y2, 2), (z2, 1)];
+        let req_clip = completion::CompletionRequest::single_level(&clip_problem, &fixed2, &costs2);
+        let res_clip = completion::Completion::complete(&req_clip, &mut clk, None);
+        assert_eq!(res_clip.status, completion::CompletionStatus::Optimal);
+        assert_eq!(res_clip.objective, Some(number::Rational::from(4)));
+    }
 }

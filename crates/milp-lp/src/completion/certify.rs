@@ -76,9 +76,10 @@ pub(crate) fn reconstruct_exact_completion(
     for &(sim_r, status) in &nonbasic_lines {
         let line_idx = *sim_lines.get(sim_r)?;
         let line = reduced.lines.get(line_idx)?;
+        let (clipped_lo, clipped_hi) = clipped_line_interval(line, &reduced.continuous)?;
         let rhs_rat = match status {
-            simplex_basis::Status::Lower => line.lower.as_ref()?.to_big_rational(),
-            simplex_basis::Status::Upper => line.upper.as_ref()?.to_big_rational(),
+            simplex_basis::Status::Lower => clipped_lo?,
+            simplex_basis::Status::Upper => clipped_hi?,
             simplex_basis::Status::Basic => return None,
         };
         let mut rhs = rhs_rat;
@@ -183,7 +184,11 @@ fn verify_dual_signs(
         let Some(y) = duals_map.get(&nb_idx) else {
             return false;
         };
-        let eq_row = line.lower.is_some() && line.lower == line.upper;
+        let Some((clipped_lo, clipped_hi)) = clipped_line_interval(line, &reduced.continuous)
+        else {
+            return false;
+        };
+        let eq_row = clipped_lo.is_some() && clipped_lo == clipped_hi;
         let sign_ok = eq_row
             || match status {
                 simplex_basis::Status::Lower => !y.is_negative(),
@@ -254,4 +259,56 @@ pub(crate) fn verify_continuous_feasibility(
     }
 
     true
+}
+
+fn clipped_line_interval(
+    line: &reduce::ReducedLine,
+    cols: &[reduce::ContinuousCol],
+) -> Option<(Option<BigRational>, Option<BigRational>)> {
+    let mut act_lo = Some(BigInt::zero());
+    let mut act_hi = Some(BigInt::zero());
+    for &(c_idx, coeff) in &line.terms {
+        let col = cols.get(c_idx)?;
+        let c = BigInt::from(coeff);
+        let lo_contrib = if col.free_lower {
+            None
+        } else {
+            Some(&c * BigInt::from(col.lower))
+        };
+        let hi_contrib = if col.free_upper {
+            None
+        } else {
+            Some(&c * BigInt::from(col.upper))
+        };
+        let (term_lo, term_hi) = if coeff >= 0 {
+            (lo_contrib, hi_contrib)
+        } else {
+            (hi_contrib, lo_contrib)
+        };
+        act_lo = match (act_lo, term_lo) {
+            (Some(acc), Some(v)) => Some(acc + v),
+            _ => None,
+        };
+        act_hi = match (act_hi, term_hi) {
+            (Some(acc), Some(v)) => Some(acc + v),
+            _ => None,
+        };
+    }
+
+    let own_lo = line.lower.as_ref().map(number::Rational::to_big_rational);
+    let own_hi = line.upper.as_ref().map(number::Rational::to_big_rational);
+    let clipped_lo = match (own_lo, act_lo.map(BigRational::from_integer)) {
+        (Some(o), Some(a)) => Some(o.max(a)),
+        (Some(o), None) => Some(o),
+        (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+    let clipped_hi = match (own_hi, act_hi.map(BigRational::from_integer)) {
+        (Some(o), Some(a)) => Some(o.min(a)),
+        (Some(o), None) => Some(o),
+        (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+
+    Some((clipped_lo, clipped_hi))
 }

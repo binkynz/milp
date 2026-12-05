@@ -30,7 +30,8 @@ use milp_core::space::{node as space_node, validity};
 use milp_core::{domain, invariant as core_invariant, row_origin};
 use milp_exact::number;
 use milp_simplex::{
-    bound as simplex_bound, engine as simplex_engine, row as simplex_row, trail as simplex_trail,
+    bound as simplex_bound, column as simplex_column, engine as simplex_engine, row as simplex_row,
+    trail as simplex_trail,
 };
 
 use crate::{basis, solver};
@@ -222,6 +223,7 @@ impl NodeLp {
     /// Queries active finite/steered bounds for `col` directly from the engine's single trail.
     #[must_use]
     pub fn col_bounds(&self, col: model_col::Id) -> Option<domain::Bounds> {
+        const { assert!(domain::BOUND_LIMIT == simplex_column::Bounds::LIMIT) };
         let eng_col = self.ids.column(col)?;
         let bounds = self.engine.bounds(simplex_bound::Target::Column(eng_col))?;
 
@@ -231,6 +233,7 @@ impl NodeLp {
     /// Queries active bounds for problem `row` directly from the engine's single trail.
     #[must_use]
     pub fn row_bounds(&self, row: model_row::Id) -> Option<domain::Bounds> {
+        const { assert!(domain::BOUND_LIMIT == simplex_column::Bounds::LIMIT) };
         let eng_row = self.ids.row(row)?;
         let bounds = self.engine.bounds(simplex_bound::Target::Row(eng_row))?;
 
@@ -347,11 +350,16 @@ mod tests {
 
     use crate::{basis, node, solver};
 
-    const fn assert_send<T: Send>() {}
+    const fn assert_send_sync<T: Send + Sync>() {}
 
     #[test]
     fn node_lp_is_send_and_solves_with_mark_undo_cuts_and_basis() {
-        assert_send::<node::NodeLp>();
+        assert_send_sync::<node::NodeLp>();
+        assert_send_sync::<node::NodeOutcome>();
+        assert_send_sync::<node::NodeError>();
+        assert_send_sync::<node::NodeFarkas>();
+        assert_send_sync::<node::NodeSolveRequest>();
+        assert_send_sync::<node::NodeMark>();
 
         let mut b = builder::Builder::new();
         let x = b

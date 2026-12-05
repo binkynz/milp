@@ -19,9 +19,9 @@ use std::str::FromStr;
 
 use num_bigint::{BigInt, BigUint, Sign};
 use num_rational::BigRational;
-use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
+use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 
-use crate::{decimal, value, wide};
+use crate::{decimal, rational, value, wide};
 
 #[derive(Clone, Debug)]
 enum Repr {
@@ -107,6 +107,47 @@ impl Rational {
             denom.unsigned_abs(),
             negative,
         ))
+    }
+
+    /// Constructs a canonical [`Rational`] from arbitrary-precision `numer / denom`, accelerating
+    /// reduction with Lehmer GCD and returning [`NumericError::ZeroDenominator`] if `denom == 0`.
+    pub fn from_bigint_parts(numer: BigInt, denom: BigInt) -> Result<Self, NumericError> {
+        if denom.is_zero() {
+            return Err(NumericError::ZeroDenominator);
+        }
+        if numer.is_zero() {
+            return Ok(Rational::zero());
+        }
+        if let (Some(n), Some(d)) = (numer.to_i128(), denom.to_i128()) {
+            return Rational::new(n, d);
+        }
+
+        let negative = numer.is_negative() ^ denom.is_negative();
+        let n_abs = numer.into_parts().1;
+        let d_abs = denom.into_parts().1;
+        if d_abs.is_one() {
+            let signed_n = if negative {
+                BigInt::from_biguint(Sign::Minus, n_abs)
+            } else {
+                BigInt::from_biguint(Sign::Plus, n_abs)
+            };
+
+            return Ok(Rational::from_big(BigRational::from_integer(signed_n)));
+        }
+
+        let g = rational::gcd_biguint(n_abs.clone(), d_abs.clone());
+        let (rn_abs, rd_abs) = if g.is_one() {
+            (n_abs, d_abs)
+        } else {
+            (n_abs / &g, d_abs / &g)
+        };
+        let sign = if negative { Sign::Minus } else { Sign::Plus };
+        let reduced_n = BigInt::from_biguint(sign, rn_abs);
+        let reduced_d = BigInt::from_biguint(Sign::Plus, rd_abs);
+
+        Ok(Rational::from_big(BigRational::new_raw(
+            reduced_n, reduced_d,
+        )))
     }
 
     /// Converts a [`BigRational`] into a canonical [`Rational`], normalizing inline whenever both
@@ -337,22 +378,31 @@ impl Rational {
         if self.is_zero() {
             return Some(Rational::zero());
         }
-        if let (Repr::Small { numer: a, denom: b }, Repr::Small { numer: c, denom: d }) =
-            (&self.repr, &rhs.repr)
-        {
-            let negative = (*a < 0) ^ (*c < 0);
-            let a_abs = a.unsigned_abs();
-            let b_abs = b.unsigned_abs();
-            let c_abs = c.unsigned_abs();
-            let d_abs = d.unsigned_abs();
-            let g_ac = gcd_u128(a_abs, c_abs);
-            let g_bd = gcd_u128(b_abs, d_abs);
-            if let (Some(num), Some(den)) = (
-                (a_abs / g_ac).checked_mul(d_abs / g_bd),
-                (b_abs / g_bd).checked_mul(c_abs / g_ac),
-            ) {
-                return Some(Rational::from_u128_parts_reduced(num, den, negative));
+        match (&self.repr, &rhs.repr) {
+            (Repr::Small { numer: a, denom: b }, Repr::Small { numer: c, denom: d }) => {
+                let negative = (*a < 0) ^ (*c < 0);
+                let a_abs = a.unsigned_abs();
+                let b_abs = b.unsigned_abs();
+                let c_abs = c.unsigned_abs();
+                let d_abs = d.unsigned_abs();
+                let g_ac = gcd_u128(a_abs, c_abs);
+                let g_bd = gcd_u128(b_abs, d_abs);
+                if let (Some(num), Some(den)) = (
+                    (a_abs / g_ac).checked_mul(d_abs / g_bd),
+                    (b_abs / g_bd).checked_mul(c_abs / g_ac),
+                ) {
+                    return Some(Rational::from_u128_parts_reduced(num, den, negative));
+                }
             }
+            (Repr::Big(big), Repr::Small { numer: c, denom: d }) => {
+                return Some(scale_big_ratio(
+                    big,
+                    d.unsigned_abs(),
+                    c.unsigned_abs(),
+                    *c < 0,
+                ));
+            }
+            _ => {}
         }
 
         Some(Rational::from_big(
@@ -594,11 +644,19 @@ impl Mul<&Rational> for &Rational {
         if self.is_zero() || rhs.is_zero() {
             return Rational::zero();
         }
-        if let (Repr::Small { numer: a, denom: b }, Repr::Small { numer: c, denom: d }) =
-            (&self.repr, &rhs.repr)
-            && let Some(prod) = Rational::mul_small(*a, *b, *c, *d)
-        {
-            return prod;
+        match (&self.repr, &rhs.repr) {
+            (Repr::Small { numer: a, denom: b }, Repr::Small { numer: c, denom: d }) => {
+                if let Some(prod) = Rational::mul_small(*a, *b, *c, *d) {
+                    return prod;
+                }
+            }
+            (Repr::Big(big), Repr::Small { numer: c, denom: d }) => {
+                return scale_big_ratio(big, c.unsigned_abs(), d.unsigned_abs(), *c < 0);
+            }
+            (Repr::Small { numer: c, denom: d }, Repr::Big(big)) => {
+                return scale_big_ratio(big, c.unsigned_abs(), d.unsigned_abs(), *c < 0);
+            }
+            (Repr::Big(_), Repr::Big(_)) => {}
         }
 
         Rational::from_big(self.to_big_rational() * rhs.to_big_rational())
@@ -763,6 +821,78 @@ fn parse_signed_integer(text: &str) -> Result<BigInt, NumericError> {
 
     text.parse::<BigInt>()
         .map_err(|_| NumericError::InvalidLiteral)
+}
+
+fn biguint_rem_u128(value: &BigUint, modulus: u128) -> u128 {
+    if modulus <= 1 {
+        return 0;
+    }
+    if modulus <= u128::from(u64::MAX) {
+        let mut rem = 0_u128;
+        for limb in value.iter_u64_digits().rev() {
+            rem = ((rem << 64) | u128::from(limb)) % modulus;
+        }
+
+        return rem;
+    }
+
+    let mod_big = BigUint::from(modulus);
+    (value % &mod_big).to_u128().unwrap_or(0)
+}
+
+fn scale_big_ratio(big: &BigRational, num_mag: u128, den_mag: u128, flip_sign: bool) -> Rational {
+    if num_mag == 0 {
+        return Rational::zero();
+    }
+    if num_mag == 1 && den_mag == 1 {
+        return if flip_sign {
+            Rational::from_big(-big)
+        } else {
+            Rational::from_big(big.clone())
+        };
+    }
+
+    let p_abs = big.numer().magnitude();
+    let q_abs = big.denom().magnitude();
+    let neg = big.numer().is_negative() ^ flip_sign;
+
+    let g1 = if den_mag == 1 {
+        1
+    } else {
+        gcd_u128(biguint_rem_u128(p_abs, den_mag), den_mag)
+    };
+    let g2 = if num_mag == 1 {
+        1
+    } else {
+        gcd_u128(biguint_rem_u128(q_abs, num_mag), num_mag)
+    };
+
+    let p_scale = num_mag / g2;
+    let q_scale = den_mag / g1;
+
+    let mut num_abs = if g1 == 1 {
+        p_abs.clone()
+    } else {
+        p_abs / BigUint::from(g1)
+    };
+    if p_scale > 1 {
+        num_abs *= BigUint::from(p_scale);
+    }
+
+    let mut den_abs = if g2 == 1 {
+        q_abs.clone()
+    } else {
+        q_abs / BigUint::from(g2)
+    };
+    if q_scale > 1 {
+        den_abs *= BigUint::from(q_scale);
+    }
+
+    let sign = if neg { Sign::Minus } else { Sign::Plus };
+    let numer = BigInt::from_biguint(sign, num_abs);
+    let denom = BigInt::from_biguint(Sign::Plus, den_abs);
+
+    Rational::from_big(BigRational::new_raw(numer, denom))
 }
 
 fn gcd_u128(mut a: u128, mut b: u128) -> u128 {

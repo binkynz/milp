@@ -101,6 +101,7 @@ pub(crate) fn make_row_view<'a>(
 pub(crate) enum NeedDuals {
     Yes,
     No,
+    ScaledOnly,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,6 +115,19 @@ pub(crate) struct VerifiedOptimal {
     pub(crate) primals: Vec<number::Rational>,
     pub(crate) duals_min: Vec<number::Rational>,
     pub(crate) reduced_costs_min: Vec<number::Rational>,
+    pub(crate) scaled_parts: Option<(Vec<BigInt>, BigInt, BigInt)>,
+}
+
+pub(crate) enum PrimalCheck {
+    Exact {
+        objective_min: number::Rational,
+        primals: Vec<number::Rational>,
+    },
+    Scaled {
+        primal_nums: Vec<BigInt>,
+        objective_min_num: BigInt,
+        common_den: BigInt,
+    },
 }
 
 pub(crate) enum BasisCheck {
@@ -400,13 +414,17 @@ pub(crate) fn rational_from_i128_pair(num: i128, den: i128) -> number::Rational 
 }
 
 pub(crate) fn rational_from_big_pair(num: &BigInt, den: &BigInt) -> number::Rational {
+    if num.is_zero() {
+        return number::Rational::zero();
+    }
     if let (Some(n), Some(d)) = (num.to_i128(), den.to_i128())
         && d != 0
     {
         return rational_from_i128_pair(n, d);
     }
 
-    number::Rational::from_big(BigRational::new(num.clone(), den.clone()))
+    number::Rational::from_bigint_parts(num.clone(), den.clone())
+        .unwrap_or_else(|_| number::Rational::from_big(BigRational::new(num.clone(), den.clone())))
 }
 
 pub(crate) fn orient_rational(val: number::Rational, sense: raw::RawSense) -> number::Rational {

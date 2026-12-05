@@ -28,7 +28,13 @@ pub(crate) fn try_solve_presolved(
     clock: &mut clock::WorkClock,
     cancel: Option<&AtomicBool>,
 ) -> Result<PresolvedRun, solver::LpError> {
-    let presolved = match simplex_presolve::presolve(&lowered.model) {
+    let presolved = match simplex_presolve::presolve_with_cancel(&lowered.model, cancel) {
+        simplex_presolve::Outcome::Cancelled => {
+            return Ok(PresolvedRun::Done(Box::new(solver::LpOutcome::simple(
+                solver::LpVerdict::Cancelled,
+                0,
+            ))));
+        }
         simplex_presolve::Outcome::Infeasible => {
             return Ok(PresolvedRun::Done(Box::new(solver::LpOutcome::simple(
                 solver::LpVerdict::Infeasible,
@@ -136,7 +142,7 @@ pub(crate) fn try_solve_presolved(
                 &red_rows,
                 &red_costs,
                 0,
-                verify::NeedDuals::No,
+                verify::NeedDuals::ScaledOnly,
                 cancel,
             ))
         }
@@ -160,6 +166,14 @@ pub(crate) fn try_solve_presolved(
         PresolvedStop::Fallback => Ok(PresolvedRun::Fallback(pivots)),
         PresolvedStop::Optimal(mut check) => {
             if matches!(check, verify::BasisCheck::InvalidBasis)
+                && cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                return Ok(PresolvedRun::Done(Box::new(solver::LpOutcome::simple(
+                    solver::LpVerdict::Cancelled,
+                    pivots,
+                ))));
+            }
+            if matches!(check, verify::BasisCheck::InvalidBasis)
                 && options.polish == solver::PolishMode::Auto
             {
                 let polished = polish::polish_basis(
@@ -170,7 +184,7 @@ pub(crate) fn try_solve_presolved(
                         rows: &red_rows,
                         costs_min: &red_costs,
                         offset_min: 0,
-                        need_duals: verify::NeedDuals::No,
+                        need_duals: verify::NeedDuals::ScaledOnly,
                     },
                     &red_eng,
                     clock,
@@ -186,10 +200,18 @@ pub(crate) fn try_solve_presolved(
                 check = polished.check;
             }
             let verify::BasisCheck::Optimal(red_opt) = check else {
+                if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+                    return Ok(PresolvedRun::Done(Box::new(solver::LpOutcome::simple(
+                        solver::LpVerdict::Cancelled,
+                        pivots,
+                    ))));
+                }
                 return Ok(PresolvedRun::Fallback(pivots));
             };
-            let (red_primal_nums, red_obj_num, common_den) =
-                verify::rational_to_scaled_parts(&red_opt.primals, &red_opt.objective_min);
+            let (red_primal_nums, red_obj_num, common_den) = match red_opt.scaled_parts {
+                Some(parts) => parts,
+                None => verify::rational_to_scaled_parts(&red_opt.primals, &red_opt.objective_min),
+            };
             let Some((scaled_obj, scaled_primals)) = postsolve_and_verify(
                 lowered,
                 presolved.stack(),

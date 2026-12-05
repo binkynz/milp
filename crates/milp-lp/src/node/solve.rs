@@ -93,8 +93,12 @@ fn classify_outcome_parts(
             })
         }
         simplex_outcome::Outcome::Infeasible(farkas) => {
-            let joined = joined_farkas_validity(problem, cuts, lineage, &farkas)
-                .unwrap_or_else(|| problem.validity());
+            let joined =
+                joined_farkas_validity(problem, cuts, lineage, &farkas).ok_or_else(|| {
+                    node::NodeError::Invariant(core_invariant::Error::new(
+                        &"milp_lp::node::farkas_validity",
+                    ))
+                })?;
             let margin = number::Rational::from_value(farkas.margin());
             let multipliers = farkas
                 .multipliers()
@@ -128,7 +132,7 @@ fn classify_outcome_parts(
             let cause = match u.cause {
                 simplex_outcome::Cause::Budget => node::NodeUnsolvedCause::Budget,
                 simplex_outcome::Cause::Cancelled => node::NodeUnsolvedCause::Cancelled,
-                simplex_outcome::Cause::Numerical(_) => node::NodeUnsolvedCause::Numerical,
+                simplex_outcome::Cause::Numerical(_) | _ => node::NodeUnsolvedCause::Numerical,
             };
             let safe_bound = u.bound.map(|s| number::Rational::from_value(s.value()));
             let safe_value = safe_bound.as_ref().and_then(rational_to_core_value);

@@ -174,6 +174,30 @@ pub struct RowClassRecord {
     pub validity: validity::Validity,
 }
 
+impl RowClassRecord {
+    /// Creates a [`RowClassRecord`].
+    #[must_use]
+    pub fn new(
+        row: model_row::Id,
+        side: domain::Side,
+        standing: RowStanding,
+        properties: Vec<RowProperty>,
+        (length, binaries, integers): (usize, usize, usize),
+        validity: validity::Validity,
+    ) -> Self {
+        Self {
+            row,
+            side,
+            standing,
+            properties,
+            length,
+            binaries,
+            integers,
+            validity,
+        }
+    }
+}
+
 /// Store of row-side structural classifications tagged with [`validity::Validity`].
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -247,6 +271,22 @@ pub struct LockEntry {
     pub counts: LockCounts,
     /// Level and tree validity scope.
     pub validity: validity::Validity,
+}
+
+impl LockEntry {
+    /// Creates a [`LockEntry`].
+    #[must_use]
+    pub const fn new(
+        column: model_col::Id,
+        counts: LockCounts,
+        validity: validity::Validity,
+    ) -> Self {
+        Self {
+            column,
+            counts,
+            validity,
+        }
+    }
 }
 
 /// Store of variable lock counts tagged with [`validity::Validity`].

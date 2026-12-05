@@ -300,27 +300,26 @@ impl<'p> ActivityPropagator<'p> {
             RowSide::AtLeast => a < 0,
         };
         let abs_a = a.unsigned_abs();
-        let num = match (row_side, a > 0) {
-            (RowSide::AtMost, true) | (RowSide::AtLeast, true) => rhs,
-            (RowSide::AtMost, false) | (RowSide::AtLeast, false) => -rhs,
+        let Some(num) = (match (row_side, a > 0) {
+            (RowSide::AtMost, true) | (RowSide::AtLeast, true) => Some(rhs),
+            (RowSide::AtMost, false) | (RowSide::AtLeast, false) => rhs.checked_neg(),
+        }) else {
+            return PropagationVerdict::Holds;
         };
-
-        let implied_i128 = if integrality == model_col::Integrality::Integer {
-            let d = i128::try_from(abs_a).unwrap_or(i128::MAX);
-            if tighten_upper {
-                num.div_euclid(d)
-            } else {
-                -((-num).div_euclid(d))
-            }
-        } else if tighten_upper {
-            if num >= 0 {
-                num / i128::try_from(abs_a).unwrap_or(i128::MAX)
-            } else {
-                num.div_euclid(i128::try_from(abs_a).unwrap_or(i128::MAX))
-            }
+        let Ok(d) = i128::try_from(abs_a) else {
+            return PropagationVerdict::Holds;
+        };
+        // Integer columns round inward to shrink the lattice; continuous columns must round
+        // outward so no feasible non-integer value is ever cut off by integer `domain::Bounds`.
+        let round_up = tighten_upper ^ (integrality == model_col::Integrality::Integer);
+        let q = num.div_euclid(d);
+        let r = num.rem_euclid(d);
+        let Some(implied_i128) = (if round_up && r > 0 {
+            q.checked_add(1)
         } else {
-            let d = i128::try_from(abs_a).unwrap_or(i128::MAX);
-            -((-num).div_euclid(d))
+            Some(q)
+        }) else {
+            return PropagationVerdict::Holds;
         };
         let Ok(bound) = i64::try_from(implied_i128) else {
             return PropagationVerdict::Holds;

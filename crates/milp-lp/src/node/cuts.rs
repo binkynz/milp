@@ -164,6 +164,18 @@ pub struct HeldProblemRow {
     pub place: HoldPlace,
 }
 
+impl HeldProblemRow {
+    /// Creates a [`HeldProblemRow`] record.
+    #[must_use]
+    pub const fn new(row: model_row::Id, interval: domain::Bounds, place: HoldPlace) -> Self {
+        Self {
+            row,
+            interval,
+            place,
+        }
+    }
+}
+
 /// Pure value-typed VUB / level-holdout table (zero interior mutability).
 ///
 /// Stores implied column upper-bound caps and held variable-upper-bound rows keyed by

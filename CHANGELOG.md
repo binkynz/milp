@@ -8,13 +8,22 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
-- `feat(format)`: added direct `milp_core::raw::RawModel` conversion and deterministic permutation
-  (`Mps::to_raw`, `Mps::to_raw_permuted`, `Mps::from_raw`), preserving exact decimal literals,
-  `OBJSENSE`/`RANGES`/`BOUNDS`/`INTORG` semantics, and objective offsets.
+- `feat(format,lp)`: added direct `milp_core::raw::RawModel` conversion and deterministic permutation
+  (`milp_lp::mps::{to_raw, to_raw_permuted, from_raw}` behind the `mps` feature), `OBJNAME`
+  parsing and writing in `milp_format::mps`, and `#[non_exhaustive]` on `mps::Error`.
 - `feat(simplex)`: added cooperative cancellation (`Engine::solve_with_cancel`,
-  `outcome::Cause::Cancelled`) with sound LU invalidation on mid-factorisation cancellation, and
-  exposed `crossover::EngineSnapshot` (`Engine::crossover_snapshot`, `Engine::restore_crossover`)
-  for preserving adaptive selector state across lexicographic levels.
+  `presolve_with_cancel`, `outcome::Cause::Cancelled`) with sound LU invalidation on
+  mid-factorisation cancellation and `StartBasis::Crashed` fallback preservation at zero pivots,
+  and exposed `crossover::EngineSnapshot` (`Engine::crossover_snapshot`,
+  `Engine::restore_crossover`) for preserving adaptive selector state across lexicographic levels.
+- `perf(exact,core,lp)`: added multi-limb Lehmer GCD (`Rational::gcd`,
+  `Rational::from_bigint_parts`) and `i128` ratio fast paths in `milp_exact`, unit-scale fast paths
+  in `milp_core::scale`, common-denominator verification in `milp_core::check::check_raw`, and
+  direct scaled basis verification in `milp_lp` presolve postsolve.
+- `fix(lp)`: enforced outward rounding on continuous bounds in `ActivityPropagator`, returned
+  `NodeError::Invariant` on invalid Farkas lineage joins, classified unreachable completion rows as
+  infeasible with activity-clipped nonbasic intervals, honoured cooperative cancellation across direct,
+  session, presolved, and polished LP paths, and hardened crate boundary isolation.
 - `feat(format)`: added exact rational `.sol`, `.sol.gz`, and `.json` solution codec (`sol`)
   backed by `milp_exact::number::Rational` and a runnable `vipr_verify` example, and removed dead
   `expected` and `reference` modules.

@@ -402,6 +402,9 @@ impl Rescale {
             .zip(scaled.iter())
             .enumerate()
             .map(|(col, (scale, value))| {
+                if scale.as_ratio_i128() == Some((1, 1)) {
+                    return Ok(value.clone());
+                }
                 value
                     .checked_div(scale)
                     .ok_or(ScaleError::ZeroScale { column: col })
