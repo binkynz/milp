@@ -278,10 +278,10 @@ impl PublishedMps {
             }
         }
 
-        let mut row_ranges: Vec<Option<instance::Range>> = Vec::with_capacity(kept_rows.len());
+        let mut row_ranges: Vec<RowSpec> = Vec::with_capacity(kept_rows.len());
         for (((_, row), rhs), range) in kept_rows.iter().zip(rhs_by_row).zip(range_by_row) {
             if row.kind == mps::Kind::Free {
-                row_ranges.push(None);
+                row_ranges.push(RowSpec::Objective);
                 continue;
             }
             let rhs = rhs.unwrap_or_else(|| decimal::Decimal::integer(0));
@@ -314,14 +314,14 @@ impl PublishedMps {
                 (mps::Kind::Equal, Some(lo), Some(hi)) if !ranged => {
                     let lo = check(lo)?;
                     let _ = check(hi)?;
-                    instance::Range::Equal(lo)
+                    RowSpec::Equal(BigInt::from(lo))
                 }
-                (_, Some(lo), Some(hi)) => instance::Range::Between {
-                    lower: check(lo)?,
-                    upper: check(hi)?,
+                (_, Some(lo), Some(hi)) => RowSpec::Between {
+                    lower: BigInt::from(check(lo)?),
+                    upper: BigInt::from(check(hi)?),
                 },
-                (_, Some(lo), None) if !ranged => instance::Range::AtLeast(check(lo)?),
-                (_, None, Some(hi)) if !ranged => instance::Range::AtMost(check(hi)?),
+                (_, Some(lo), None) if !ranged => RowSpec::AtLeast(BigInt::from(check(lo)?)),
+                (_, None, Some(hi)) if !ranged => RowSpec::AtMost(BigInt::from(check(hi)?)),
                 _ => {
                     return Err(mps::Error::InfiniteRow {
                         row: row.name.clone(),
@@ -329,43 +329,30 @@ impl PublishedMps {
                     .into());
                 }
             };
-            row_ranges.push(Some(built_range));
+            row_ranges.push(built_range);
         }
 
-        let kinds = original.kinds();
-        let mut instance = instance::Instance::new(original.name().to_owned());
-        instance.columns.reserve(original.columns().len());
-        for ((column, &(lo, hi)), kind) in original.columns().iter().zip(&column_bounds).zip(kinds)
-        {
-            instance.column(column.name.clone(), lo, hi, kind);
-        }
-        instance.rows.reserve(kept_rows.len());
-        for (((_, row), row_terms), range) in kept_rows.into_iter().zip(terms).zip(row_ranges) {
-            match range {
-                None => instance.objective(row.name.clone(), row_terms),
-                Some(range) => instance.row(row.name.clone(), row_terms, range),
+        for (row_idx, ((_, row), spec)) in kept_rows.iter().zip(&row_ranges).enumerate() {
+            let row_terms = terms.get(row_idx).map_or(&[][..], Vec::as_slice);
+            let activity = compute_row_activity(&column_bounds, &free, row_terms);
+            if row_needs_normalization(spec, activity) {
+                return Err(PublishedError::Unrepresentable {
+                    what: "row activity or side",
+                    name: row.name.clone(),
+                    value: String::new(),
+                });
             }
         }
 
-        let shape = PublishedShape {
-            rows: instance.rows.len(),
-            columns: instance.columns.len(),
-            nonzeros: instance.nonzeros(),
-            free_lower: free.iter().filter(|(lo, _)| *lo).count(),
-            free_both: free.iter().filter(|(lo, hi)| *lo && *hi).count(),
-            open_upper: free.iter().filter(|(lo, hi)| !*lo && *hi).count(),
-            ranges: original.ranges().len(),
-        };
-
-        Ok(PublishedMps {
-            instance,
+        Self::build_published_instance(
+            original,
+            column_bounds,
             free,
-            scale,
-            obj_factor: BigRational::one(),
-            sense: original.sense(),
-            constant: original.constant(),
-            shape,
-        })
+            terms,
+            kept_rows,
+            row_ranges,
+            (scale, BigRational::one()),
+        )
     }
 
     fn read_scaled(original: &mps::Mps) -> Result<PublishedMps, PublishedError> {
@@ -861,7 +848,7 @@ impl PublishedMps {
             terms.push(converted);
         }
 
-        let mut row_ranges: Vec<Option<instance::Range>> = Vec::with_capacity(num_rows);
+        let mut row_ranges: Vec<RowSpec> = Vec::with_capacity(num_rows);
         for ((_, row), bounds) in kept_rows.iter().zip(row_bounds) {
             let Some(ScaledRowBounds {
                 lower: lo,
@@ -869,25 +856,14 @@ impl PublishedMps {
                 form,
             }) = bounds
             else {
-                row_ranges.push(None);
+                row_ranges.push(RowSpec::Objective);
                 continue;
             };
-            let check = |side: &BigInt| {
-                Self::big_within(side, i64::MAX)
-                    .ok_or_else(|| Self::unrep_big("row side", &row.name, side))
-            };
-            let built_range = match (row.kind, form, lo.as_ref(), hi.as_ref()) {
-                (mps::Kind::Equal, ScaledRowForm::Single, Some(l), Some(h)) => {
-                    let l = check(l)?;
-                    let _ = check(h)?;
-                    instance::Range::Equal(l)
-                }
-                (_, _, Some(l), Some(h)) => instance::Range::Between {
-                    lower: check(l)?,
-                    upper: check(h)?,
-                },
-                (_, ScaledRowForm::Single, Some(l), None) => instance::Range::AtLeast(check(l)?),
-                (_, ScaledRowForm::Single, None, Some(h)) => instance::Range::AtMost(check(h)?),
+            let built_range = match (row.kind, form, lo, hi) {
+                (mps::Kind::Equal, ScaledRowForm::Single, Some(l), Some(_)) => RowSpec::Equal(l),
+                (_, _, Some(l), Some(h)) => RowSpec::Between { lower: l, upper: h },
+                (_, ScaledRowForm::Single, Some(l), None) => RowSpec::AtLeast(l),
+                (_, ScaledRowForm::Single, None, Some(h)) => RowSpec::AtMost(h),
                 _ => {
                     return Err(mps::Error::InfiniteRow {
                         row: row.name.clone(),
@@ -895,17 +871,249 @@ impl PublishedMps {
                     .into());
                 }
             };
-            row_ranges.push(Some(built_range));
+            row_ranges.push(built_range);
         }
 
-        let kinds = original.kinds();
-        let mut instance = instance::Instance::new(original.name().to_owned());
-        instance.columns.reserve(num_cols);
-        for ((column, &(lo, hi)), kind) in original.columns().iter().zip(&column_bounds).zip(kinds)
+        Self::build_published_instance(
+            original,
+            column_bounds,
+            free,
+            terms,
+            kept_rows,
+            row_ranges,
+            (scale, BigRational::new(obj_mul, obj_div)),
+        )
+    }
+
+    fn build_published_instance(
+        original: &mps::Mps,
+        mut column_bounds: Vec<(i64, i64)>,
+        mut free: Vec<(bool, bool)>,
+        mut terms: Vec<Vec<instance::Term>>,
+        kept_rows: Vec<(usize, &mps::Row)>,
+        mut row_specs: Vec<RowSpec>,
+        (scale, obj_factor): (i32, BigRational),
+    ) -> Result<PublishedMps, PublishedError> {
+        const SPLIT_MAG: i64 = 1 << 28;
+        let mut col_names: Vec<String> = original
+            .columns()
+            .iter()
+            .map(|col| col.name.clone())
+            .collect();
+        let mut kinds = original.kinds();
+        let mut const_col: Option<u32> = None;
+        let steering_big = BigInt::from(Self::STEERING);
+        let two_steering_big = &steering_big * 2;
+        let split_big = BigInt::from(SPLIT_MAG);
+
+        for (r_idx, ((_, row), (row_terms, spec))) in kept_rows
+            .iter()
+            .zip(terms.iter_mut().zip(&mut row_specs))
+            .enumerate()
         {
-            instance.column(column.name.clone(), lo, hi, kind);
+            if matches!(spec, RowSpec::Objective) {
+                continue;
+            }
+            let activity = compute_row_activity(&column_bounds, &free, row_terms);
+            if !row_needs_normalization(spec, activity) {
+                continue;
+            }
+
+            let ensure_const_col = |const_col: &mut Option<u32>,
+                                    col_names: &mut Vec<String>,
+                                    column_bounds: &mut Vec<(i64, i64)>,
+                                    free: &mut Vec<(bool, bool)>,
+                                    kinds: &mut Vec<instance::Kind>|
+             -> Result<u32, PublishedError> {
+                if let Some(c) = *const_col {
+                    return Ok(c);
+                }
+                let idx = u32::try_from(col_names.len()).map_err(|_| mps::Error::TooLarge)?;
+                col_names.push(format!("__const_split_{idx}"));
+                column_bounds.push((SPLIT_MAG, SPLIT_MAG));
+                free.push((false, false));
+                kinds.push(instance::Kind::Continuous);
+                *const_col = Some(idx);
+                Ok(idx)
+            };
+
+            let split_side = |side: &BigInt| -> Result<(i64, i64), PublishedError> {
+                let q = round_div_big(side, SPLIT_MAG);
+                let q_i64 = Self::big_within(&q, Self::COEFFICIENT)
+                    .ok_or_else(|| Self::unrep_big("row side", &row.name, side))?;
+                let rem = side - &q * &split_big;
+                let rem_i64 = Self::big_within(&rem, Self::STEERING)
+                    .ok_or_else(|| Self::unrep_big("row side", &row.name, side))?;
+                Ok((q_i64, rem_i64))
+            };
+
+            let alloc_slack = |prefix: &str,
+                               col_names: &mut Vec<String>,
+                               column_bounds: &mut Vec<(i64, i64)>,
+                               free: &mut Vec<(bool, bool)>,
+                               kinds: &mut Vec<instance::Kind>|
+             -> Result<u32, PublishedError> {
+                let idx = u32::try_from(col_names.len()).map_err(|_| mps::Error::TooLarge)?;
+                col_names.push(format!("{prefix}_{r_idx}"));
+                column_bounds.push((0, Self::STEERING));
+                free.push((false, true));
+                kinds.push(instance::Kind::Continuous);
+                Ok(idx)
+            };
+
+            match spec {
+                RowSpec::Objective => {}
+                RowSpec::Equal(side) => {
+                    let (q, rem) = split_side(side)?;
+                    if q != 0 {
+                        let u_col = ensure_const_col(
+                            &mut const_col,
+                            &mut col_names,
+                            &mut column_bounds,
+                            &mut free,
+                            &mut kinds,
+                        )?;
+                        row_terms.push(instance::Term {
+                            column: u_col,
+                            value: -q,
+                        });
+                    }
+                    *spec = RowSpec::Equal(BigInt::from(rem));
+                }
+                RowSpec::Between { lower, upper } => {
+                    let span = &*upper - &*lower;
+                    if span > two_steering_big {
+                        return Err(Self::unrep_big("row range", &row.name, &span));
+                    }
+                    let mid = (&*lower + &*upper) >> 1;
+                    let q = round_div_big(&mid, SPLIT_MAG);
+                    let q_i64 = Self::big_within(&q, Self::COEFFICIENT)
+                        .ok_or_else(|| Self::unrep_big("row side", &row.name, &mid))?;
+                    let shift = &q * &split_big;
+                    let new_lo = &*lower - &shift;
+                    let new_hi = &*upper - &shift;
+                    let lo_i64 = Self::big_within(&new_lo, Self::STEERING)
+                        .ok_or_else(|| Self::unrep_big("row side", &row.name, lower))?;
+                    let hi_i64 = Self::big_within(&new_hi, Self::STEERING)
+                        .ok_or_else(|| Self::unrep_big("row side", &row.name, upper))?;
+                    if q_i64 != 0 {
+                        let u_col = ensure_const_col(
+                            &mut const_col,
+                            &mut col_names,
+                            &mut column_bounds,
+                            &mut free,
+                            &mut kinds,
+                        )?;
+                        row_terms.push(instance::Term {
+                            column: u_col,
+                            value: -q_i64,
+                        });
+                    }
+                    *spec = RowSpec::Between {
+                        lower: BigInt::from(lo_i64),
+                        upper: BigInt::from(hi_i64),
+                    };
+                }
+                RowSpec::AtMost(hi) => {
+                    let split = hi.abs() > steering_big;
+                    let rem = if split {
+                        let (q, rem) = split_side(hi)?;
+                        if q != 0 {
+                            let u_col = ensure_const_col(
+                                &mut const_col,
+                                &mut col_names,
+                                &mut column_bounds,
+                                &mut free,
+                                &mut kinds,
+                            )?;
+                            row_terms.push(instance::Term {
+                                column: u_col,
+                                value: -q,
+                            });
+                        }
+                        rem
+                    } else {
+                        Self::big_within(hi, Self::STEERING)
+                            .ok_or_else(|| Self::unrep_big("row side", &row.name, hi))?
+                    };
+                    let slack_coeff = if split { 1 } else { row_slack_scale(row_terms) };
+                    let s_col = alloc_slack(
+                        "__slack",
+                        &mut col_names,
+                        &mut column_bounds,
+                        &mut free,
+                        &mut kinds,
+                    )?;
+                    row_terms.push(instance::Term {
+                        column: s_col,
+                        value: slack_coeff,
+                    });
+                    *spec = RowSpec::Equal(BigInt::from(rem));
+                }
+                RowSpec::AtLeast(lo) => {
+                    let split = lo.abs() > steering_big;
+                    let rem = if split {
+                        let (q, rem) = split_side(lo)?;
+                        if q != 0 {
+                            let u_col = ensure_const_col(
+                                &mut const_col,
+                                &mut col_names,
+                                &mut column_bounds,
+                                &mut free,
+                                &mut kinds,
+                            )?;
+                            row_terms.push(instance::Term {
+                                column: u_col,
+                                value: -q,
+                            });
+                        }
+                        rem
+                    } else {
+                        Self::big_within(lo, Self::STEERING)
+                            .ok_or_else(|| Self::unrep_big("row side", &row.name, lo))?
+                    };
+                    let slack_coeff = if split { 1 } else { row_slack_scale(row_terms) };
+                    let s_col = alloc_slack(
+                        "__surplus",
+                        &mut col_names,
+                        &mut column_bounds,
+                        &mut free,
+                        &mut kinds,
+                    )?;
+                    row_terms.push(instance::Term {
+                        column: s_col,
+                        value: -slack_coeff,
+                    });
+                    *spec = RowSpec::Equal(BigInt::from(rem));
+                }
+            }
         }
-        instance.rows.reserve(num_rows);
+
+        let mut row_ranges: Vec<Option<instance::Range>> = Vec::with_capacity(row_specs.len());
+        for ((_, row), spec) in kept_rows.iter().zip(row_specs) {
+            let check = |side: &BigInt| {
+                Self::big_within(side, i64::MAX)
+                    .ok_or_else(|| Self::unrep_big("row side", &row.name, side))
+            };
+            let range = match spec {
+                RowSpec::Objective => None,
+                RowSpec::Equal(v) => Some(instance::Range::Equal(check(&v)?)),
+                RowSpec::AtLeast(v) => Some(instance::Range::AtLeast(check(&v)?)),
+                RowSpec::AtMost(v) => Some(instance::Range::AtMost(check(&v)?)),
+                RowSpec::Between { lower, upper } => Some(instance::Range::Between {
+                    lower: check(&lower)?,
+                    upper: check(&upper)?,
+                }),
+            };
+            row_ranges.push(range);
+        }
+
+        let mut instance = instance::Instance::new(original.name().to_owned());
+        instance.columns.reserve(col_names.len());
+        for ((name, &(lo, hi)), kind) in col_names.into_iter().zip(&column_bounds).zip(kinds) {
+            instance.column(name, lo, hi, kind);
+        }
+        instance.rows.reserve(kept_rows.len());
         for (((_, row), row_terms), range) in kept_rows.into_iter().zip(terms).zip(row_ranges) {
             match range {
                 None => instance.objective(row.name.clone(), row_terms),
@@ -927,7 +1135,7 @@ impl PublishedMps {
             instance,
             free,
             scale,
-            obj_factor: BigRational::new(obj_mul, obj_div),
+            obj_factor,
             sense: original.sense(),
             constant: original.constant(),
             shape,
@@ -1286,6 +1494,144 @@ impl PublishedBound {
     }
 }
 
+enum RowSpec {
+    Objective,
+    Equal(BigInt),
+    AtLeast(BigInt),
+    AtMost(BigInt),
+    Between { lower: BigInt, upper: BigInt },
+}
+
+#[derive(Clone, Copy)]
+struct RowActivity {
+    lower: i128,
+    upper: i128,
+    steers_lower: bool,
+    steers_upper: bool,
+}
+
+fn compute_row_activity(
+    column_bounds: &[(i64, i64)],
+    free: &[(bool, bool)],
+    terms: &[instance::Term],
+) -> Option<RowActivity> {
+    let mut lower = 0_i128;
+    let mut upper = 0_i128;
+    let mut steers_lower = false;
+    let mut steers_upper = false;
+    for term in terms {
+        let col = usize::try_from(term.column).ok()?;
+        let &(c_lo, c_hi) = column_bounds.get(col)?;
+        let &(f_lo, f_hi) = free.get(col)?;
+        let at_lo = i128::from(term.value).checked_mul(i128::from(c_lo))?;
+        let at_hi = i128::from(term.value).checked_mul(i128::from(c_hi))?;
+        lower = lower.checked_add(at_lo.min(at_hi))?;
+        upper = upper.checked_add(at_lo.max(at_hi))?;
+        let (to_lo, to_hi) = if term.value < 0 {
+            (f_hi, f_lo)
+        } else {
+            (f_lo, f_hi)
+        };
+        steers_lower |= to_lo;
+        steers_upper |= to_hi;
+    }
+    Some(RowActivity {
+        lower,
+        upper,
+        steers_lower,
+        steers_upper,
+    })
+}
+
+fn row_needs_normalization(spec: &RowSpec, activity: Option<RowActivity>) -> bool {
+    let Some(act) = activity else {
+        return true;
+    };
+    let limit = i128::from(PublishedMps::STEERING);
+    let to_steered_i64 = |v: &BigInt| -> Option<i64> {
+        let i = v.to_i64()?;
+        (i.abs() <= PublishedMps::STEERING).then_some(i)
+    };
+    let (own_lo, own_hi) = match spec {
+        RowSpec::Objective => return false,
+        RowSpec::Equal(v) => {
+            let Some(v) = to_steered_i64(v) else {
+                return true;
+            };
+            (Some(v), Some(v))
+        }
+        RowSpec::AtLeast(v) => {
+            let Some(v) = to_steered_i64(v) else {
+                return true;
+            };
+            (Some(v), None)
+        }
+        RowSpec::AtMost(v) => {
+            let Some(v) = to_steered_i64(v) else {
+                return true;
+            };
+            (None, Some(v))
+        }
+        RowSpec::Between { lower, upper } => {
+            let (Some(lo), Some(hi)) = (to_steered_i64(lower), to_steered_i64(upper)) else {
+                return true;
+            };
+            (Some(lo), Some(hi))
+        }
+    };
+
+    let req_lo = own_lo.map_or(act.lower, i128::from);
+    let req_hi = own_hi.map_or(act.upper, i128::from);
+    let mut lower = req_lo.max(act.lower);
+    let mut upper = req_hi.min(act.upper);
+    if lower > upper && req_lo > act.upper && act.steers_upper {
+        upper = lower;
+    } else if lower > upper && req_hi < act.lower && act.steers_lower {
+        lower = upper;
+    }
+    if lower > upper {
+        return false;
+    }
+
+    let st_lo = act.steers_lower && own_lo.is_none_or(|own| i128::from(own) < act.lower);
+    let st_hi = act.steers_upper && own_hi.is_none_or(|own| i128::from(own) > act.upper);
+    let sat_lo = if st_lo {
+        lower.clamp(-limit, limit)
+    } else {
+        lower
+    };
+    let sat_hi = if st_hi {
+        upper.clamp(-limit, limit)
+    } else {
+        upper
+    };
+    sat_lo.abs() > limit || sat_hi.abs() > limit
+}
+
+fn row_slack_scale(terms: &[instance::Term]) -> i64 {
+    let mut min_mag: Option<u32> = None;
+    for term in terms {
+        let abs = term.value.unsigned_abs();
+        if abs == 0 {
+            continue;
+        }
+        let mag = 63 - abs.leading_zeros();
+        min_mag = Some(min_mag.map_or(mag, |m| m.min(mag)));
+    }
+    let shift = min_mag.unwrap_or(0).min(30);
+    1_i64 << shift
+}
+
+fn round_div_big(side: &BigInt, divisor: i64) -> BigInt {
+    let div_big = BigInt::from(divisor);
+    let half = BigInt::from(divisor / 2);
+    if side.is_negative() {
+        -(((-side) + &half) / &div_big)
+    } else {
+        (side + &half) / &div_big
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1355,8 +1701,9 @@ mod tests {
             cutoff: None,
             bound: solve::Bound::Each,
         };
-        let outcome::Outcome::Optimal(view) = eng.solve(req).unwrap() else {
-            panic!("expected optimal outcome");
+        let res = eng.solve(req).unwrap();
+        let outcome::Outcome::Optimal(view) = res else {
+            panic!("expected optimal outcome, got {res:?}");
         };
         let chk = checker::LpChecker::steered(&lowered.instance, 0, &lowered.free).unwrap();
         let claim = checker::claim_from_view(&cols, &rows, &view).unwrap();
@@ -1441,5 +1788,71 @@ ENDATA
             lowered.unscale_objective(&lowered.scale_objective(&expected)),
             expected
         );
+    }
+
+    #[test]
+    fn normalizes_over_limit_rhs_and_open_side_activity_losslessly() {
+        // Row R1: 1e8 * X1 + 1e7 * X2 >= 2e16 + 1e7 (RHS > 2^53).
+        // Row R2: -1e8 * X1 + 1e7 * X2 <= 1e15 (open lower act < -2^53).
+        // Minimized at X1 = 200_000_000.1, X2 = 0 -> obj = 200_000_000.1 = 2_000_000_001 / 10.
+        let text = "\
+NAME          OVERLIMIT
+ROWS
+ N  OBJ
+ G  R1
+ L  R2
+COLUMNS
+    X1        OBJ       1
+    X1        R1        100000000
+    X1        R2        -100000000
+    X2        OBJ       1
+    X2        R1        10000000
+    X2        R2        10000000
+RHS
+    RHS1      R1        20000000010000000
+    RHS1      R2        1000000000000000
+BOUNDS
+ LO BND       X1        0
+ UP BND       X1        300000000
+ LO BND       X2        0
+ UP BND       X2        300000000
+ENDATA
+";
+        let parsed = mps::Mps::parse(text).unwrap();
+        let lowered = PublishedMps::read(&parsed).unwrap();
+        let expected = BigRational::new(BigInt::from(2_000_000_001_i64), BigInt::from(10));
+        assert_eq!(solve_and_check_exact(&lowered), expected);
+    }
+
+    #[test]
+    fn normalizes_over_limit_equal_and_ranged_rows_losslessly() {
+        let text = "\
+NAME          OVERRANGE
+ROWS
+ N  OBJ
+ E  RE
+ L  RL
+RANGES
+    RNG1      RL        1000000000
+COLUMNS
+    X1        OBJ       1
+    X1        RE        100000000
+    X1        RL        100000000
+    X2        OBJ       2
+    X2        RE        10000000
+RHS
+    RHS1      RE        20000000010000000
+    RHS1      RL        20000001000000000
+BOUNDS
+ UP BND       X1        300000000
+ UP BND       X2        300000000
+ENDATA
+";
+        let parsed = mps::Mps::parse(text).unwrap();
+        let lowered = PublishedMps::read(&parsed).unwrap();
+        // RE: 1e8*X1 + 1e7*X2 = 2e16 + 1e7, RL: 2e16 <= 1e8*X1 <= 2e16 + 1e9.
+        // Minimized at X1 = 200_000_000.1, X2 = 0 -> obj = 2_000_000_001 / 10.
+        let expected = BigRational::new(BigInt::from(2_000_000_001_i64), BigInt::from(10));
+        assert_eq!(solve_and_check_exact(&lowered), expected);
     }
 }

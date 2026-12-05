@@ -89,10 +89,12 @@ impl Unscaled {
         }
 
         let lowered = found.lowered(exponent, least, tolerance);
+        let safe_drop = margin.saturating_sub(4).max(1);
+        let clamped = lowered.max(exponent.saturating_sub(safe_drop));
         Ok(if carried {
             Ruling::Recheck
-        } else if lowered < exponent {
-            Ruling::Retry(lowered)
+        } else if clamped < exponent && margin > 2 {
+            Ruling::Retry(clamped)
         } else {
             Ruling::Exhausted
         })
@@ -511,5 +513,30 @@ mod tests {
         assert_eq!((hidden.failed, hidden.noise, hidden.quiet), (1, 0, 1));
         assert_eq!(hidden.lowered.total(), 1);
         assert_eq!(hidden.lowered_margin.total(), 1);
+    }
+
+    #[test]
+    fn retry_clamps_lowered_exponent_within_margin() {
+        let (mut state, scaling) = priced(1 << 40);
+        slack_prices(&mut state);
+        for slot in 2..4 {
+            state.set_reduced(index::Var::from_slot(slot), 0.0).unwrap();
+        }
+        // d̃_1 = −2^-39 on x1 (working cost −2^-30, while largest working cost on x0 is 2^10,
+        // `exponent = 30`, `margin = 18`): exceeds the x0 ulp floor (2^-42) and its own rounding
+        // bound (2^-62), asking for `lowered = 13 < 30 - (margin - 4) = 16`, so `check` clamps.
+        state
+            .set_reduced(index::Var::from_slot(1), -scale::Scaling::power(-39))
+            .unwrap();
+        let mut unscaled = unscaled::Unscaled::default();
+        let ruling = unscaled
+            .check(&state, &scaling, TOLERANCE, acceptance::Branch::Full, false)
+            .unwrap();
+        let exponent = state.costs().exponent();
+        let margin = unscaled::Unscaled::margin(TOLERANCE, state.costs().largest());
+        let expected = exponent.saturating_sub(margin.saturating_sub(4).max(1));
+
+        assert_eq!(ruling, unscaled::Ruling::Retry(expected));
+        assert!(expected > 0);
     }
 }

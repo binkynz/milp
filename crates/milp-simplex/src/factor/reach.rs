@@ -66,7 +66,7 @@ pub(crate) enum Direction {
 impl Reach {
     // A pass over the order's words costs about what a sort spends on this many places each,
     // so the places are put in order by the bitmap from that share of the words on.
-    const WORDS_PER_PLACE: usize = 8;
+    const WORDS_PER_PLACE: usize = 4;
 
     pub(crate) fn new() -> Reach {
         Reach {

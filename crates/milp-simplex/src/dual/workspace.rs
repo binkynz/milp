@@ -145,20 +145,25 @@ impl Workspace {
                 .sum()
         };
         let density = self.rho.count() as f64 / f64::from(scaling.rows().max(1));
-        let wide_matrix = scaling.structurals() > scaling.rows().saturating_mul(4);
-        let mut cached_entries: Option<usize> = None;
-        let by_rows = (!wide_matrix && density < tolerance::PRICE_ROW_DENSITY) || {
-            let entries = estimated_entries();
-            cached_entries = Some(entries);
-            let rows = entries.saturating_add(self.rho.count());
-            let columns = scaling.structurals() as usize + scaling.by_column().nonzeros();
-            rows <= columns
+        let aspect = if scaling.structurals() > scaling.rows().saturating_mul(4) {
+            MatrixAspect::Wide
+        } else {
+            MatrixAspect::Standard
         };
+        let mut cached_entries: Option<usize> = None;
+        let by_rows = (aspect == MatrixAspect::Standard && density < tolerance::PRICE_ROW_DENSITY)
+            || {
+                let entries = estimated_entries();
+                cached_entries = Some(entries);
+                let rows = entries.saturating_add(self.rho.count());
+                let columns = scaling.structurals() as usize + scaling.by_column().nonzeros();
+                rows <= columns
+            };
 
         self.row.clear();
         if by_rows {
             let entries = cached_entries.unwrap_or_else(estimated_entries);
-            self.price_rows(scaling, state, entries)?;
+            self.price_rows(scaling, state, entries, aspect)?;
             match finish {
                 PriceFinish::TidyExact => self.row.tidy(),
                 PriceFinish::TidyDense => self.row.tidy_dense(),
@@ -252,13 +257,20 @@ impl Workspace {
         scaling: &scale::Scaling,
         state: &state::State,
         estimated_entries: usize,
+        aspect: MatrixAspect,
     ) -> Result<(), invariant::Error> {
         let missing = invariant::Error {
             at: "workspace::price_rows",
         };
         let partition = state.partition();
         let total_vars = (scaling.structurals() as usize).saturating_add(scaling.rows() as usize);
-        let dense = total_vars > 0 && estimated_entries.saturating_mul(2) >= total_vars;
+        let dense = total_vars > 0
+            && match aspect {
+                MatrixAspect::Standard => estimated_entries.saturating_mul(2) >= total_vars,
+                MatrixAspect::Wide => {
+                    estimated_entries.saturating_mul(4) >= total_vars.saturating_mul(3)
+                }
+            };
         let mut priced = 0_u64;
 
         if dense {
@@ -452,4 +464,10 @@ enum PriceFinish {
     TidyExact,
     TidyDense,
     DeferDenseTidy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatrixAspect {
+    Standard,
+    Wide,
 }

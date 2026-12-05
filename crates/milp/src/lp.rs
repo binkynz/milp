@@ -1826,67 +1826,112 @@ fn reconstruct_primals(
 ) -> Option<Vec<BigRational>> {
     let allow_steering_nonbasic = matches!(steering, SteeringMode::AllowSteered);
     let rat_i64 = |v: i64| BigRational::from_integer(BigInt::from(v));
-    let mut col_statuses = Vec::with_capacity(cols.len());
-    let mut fixed: Vec<Option<BigRational>> = Vec::with_capacity(cols.len());
-    for col in cols {
+    let mut fixed: Vec<Option<i64>> = Vec::with_capacity(cols.len());
+    let mut col_dense: Vec<Option<u32>> = vec![None; cols.len()];
+    let mut unknowns = 0_usize;
+    for (idx, col) in cols.iter().enumerate() {
         let status = view.status(col.id)?;
-        col_statuses.push(status);
         let assigned = match status {
             basis::Status::Basic => None,
             basis::Status::Lower => {
                 if col.free_lower && !allow_steering_nonbasic {
                     if col.free_upper {
-                        Some(BigRational::zero())
+                        Some(0)
                     } else {
                         return None;
                     }
                 } else {
-                    Some(rat_i64(col.lower))
+                    Some(col.lower)
                 }
             }
             basis::Status::Upper => {
                 if col.free_upper && !allow_steering_nonbasic {
                     if col.free_lower {
-                        Some(BigRational::zero())
+                        Some(0)
                     } else {
                         return None;
                     }
                 } else {
-                    Some(rat_i64(col.upper))
+                    Some(col.upper)
                 }
             }
         };
+        if assigned.is_none() {
+            let dense_u32 = u32::try_from(unknowns).ok()?;
+            if let Some(slot) = col_dense.get_mut(idx) {
+                *slot = Some(dense_u32);
+            }
+            unknowns += 1;
+        }
         fixed.push(assigned);
     }
 
-    let mut equations: Vec<completion::Equation<u32>> = Vec::new();
+    let mut int_rows: Vec<Vec<(u32, i64)>> = Vec::new();
+    let mut rhs_big: Vec<BigInt> = Vec::new();
     for row in rows {
         let status = view.row_status(row.id)?;
         if status == basis::Status::Basic {
             continue;
         }
         let side = nonbasic_row_side(row.range, status)?;
-        let mut rhs = rat_i64(side);
-        let mut terms: BTreeMap<u32, BigRational> = BTreeMap::new();
+        let mut rhs = BigInt::from(side);
+        let mut terms: Vec<(u32, i64)> = Vec::new();
         for (slot, coeff) in row.terms.iter() {
-            let a = rat_i64(coeff);
-            match fixed.get(slot as usize).and_then(Option::as_ref) {
-                Some(val) => rhs -= a * val,
+            let slot_idx = slot as usize;
+            match fixed.get(slot_idx).copied().flatten() {
+                Some(val) => rhs -= BigInt::from(coeff) * BigInt::from(val),
                 None => {
-                    terms.insert(slot, a);
+                    let dense = col_dense.get(slot_idx).copied().flatten()?;
+                    terms.push((dense, coeff));
                 }
             }
         }
-        equations.push(completion::Equation { terms, rhs });
+        int_rows.push(terms);
+        rhs_big.push(rhs);
     }
 
-    let solved = completion::solve_rational_system(equations, u64::MAX)?;
+    let solved_unknowns: Vec<BigRational> = if unknowns == 0 && int_rows.is_empty() {
+        Vec::new()
+    } else if unknowns == int_rows.len()
+        && unknowns > 0
+        && let Some((mut nums, mut den)) = dixon::solve_i64_scaled(unknowns, &int_rows, &rhs_big)
+    {
+        normalize_positive_den(&mut nums, &mut den);
+        nums.into_iter()
+            .map(|num| BigRational::new(num, den.clone()))
+            .collect()
+    } else {
+        let equations: Vec<completion::Equation<u32>> = int_rows
+            .into_iter()
+            .zip(rhs_big)
+            .map(|(row, rhs)| {
+                let mut terms = BTreeMap::new();
+                for (dense, coeff) in row {
+                    terms.insert(dense, rat_i64(coeff));
+                }
+                completion::Equation {
+                    terms,
+                    rhs: BigRational::from_integer(rhs),
+                }
+            })
+            .collect();
+        let solved = completion::solve_rational_system(equations, u64::MAX)?;
+        let mut out = Vec::with_capacity(unknowns);
+        for d in 0..unknowns {
+            let d_u32 = u32::try_from(d).ok()?;
+            out.push(solved.get(&d_u32)?.clone());
+        }
+        out
+    };
+
     let mut primals = Vec::with_capacity(cols.len());
-    for (idx, maybe_val) in fixed.into_iter().enumerate() {
-        let slot = u32::try_from(idx).ok()?;
+    for (maybe_val, dense) in fixed.into_iter().zip(col_dense) {
         let val = match maybe_val {
-            Some(v) => v,
-            None => solved.get(&slot)?.clone(),
+            Some(v) => rat_i64(v),
+            None => {
+                let d = dense? as usize;
+                solved_unknowns.get(d)?.clone()
+            }
         };
         primals.push(val);
     }
@@ -1939,24 +1984,27 @@ fn reconstruct_duals_and_reduced_costs(
         .collect::<Option<_>>()?;
 
     let mut nonbasic_rows = Vec::new();
-    let mut by_col: BTreeMap<u32, BTreeMap<u32, BigRational>> = BTreeMap::new();
+    let mut row_dense: Vec<Option<u32>> = vec![None; rows.len()];
+    let mut by_col: BTreeMap<u32, Vec<(u32, i64)>> = BTreeMap::new();
     for (r_idx, (row, &r_status)) in rows.iter().zip(&row_statuses).enumerate() {
         if r_status == basis::Status::Basic {
             continue;
         }
         let r_slot = u32::try_from(r_idx).ok()?;
+        let r_dense = u32::try_from(nonbasic_rows.len()).ok()?;
+        if let Some(dst) = row_dense.get_mut(r_idx) {
+            *dst = Some(r_dense);
+        }
         nonbasic_rows.push(r_slot);
         for (c_slot, coeff) in row.terms.iter() {
             if col_statuses.get(c_slot as usize) == Some(&basis::Status::Basic) {
-                by_col
-                    .entry(c_slot)
-                    .or_default()
-                    .insert(r_slot, rat_i64(coeff));
+                by_col.entry(c_slot).or_default().push((r_dense, coeff));
             }
         }
     }
 
-    let mut equations = Vec::new();
+    let mut int_rows: Vec<Vec<(u32, i64)>> = Vec::new();
+    let mut rhs_big: Vec<BigInt> = Vec::new();
     for (c_idx, &c_status) in col_statuses.iter().enumerate() {
         if c_status != basis::Status::Basic {
             continue;
@@ -1964,16 +2012,48 @@ fn reconstruct_duals_and_reduced_costs(
         let c_slot = u32::try_from(c_idx).ok()?;
         let terms = by_col.remove(&c_slot).unwrap_or_default();
         let cost = costs_min.get(c_idx).copied().unwrap_or(0);
-        equations.push(completion::Equation {
-            terms,
-            rhs: rat_i64(cost),
-        });
+        int_rows.push(terms);
+        rhs_big.push(BigInt::from(cost));
     }
 
-    let solved_duals = completion::solve_rational_system(equations, u64::MAX)?;
+    let unknowns = nonbasic_rows.len();
+    let solved_duals: Vec<BigRational> = if unknowns == 0 && int_rows.is_empty() {
+        Vec::new()
+    } else if unknowns == int_rows.len()
+        && unknowns > 0
+        && let Some((mut nums, mut den)) = dixon::solve_i64_scaled(unknowns, &int_rows, &rhs_big)
+    {
+        normalize_positive_den(&mut nums, &mut den);
+        nums.into_iter()
+            .map(|num| BigRational::new(num, den.clone()))
+            .collect()
+    } else {
+        let equations: Vec<completion::Equation<u32>> = int_rows
+            .into_iter()
+            .zip(rhs_big)
+            .map(|(row, rhs)| {
+                let mut terms = BTreeMap::new();
+                for (dense, coeff) in row {
+                    terms.insert(dense, rat_i64(coeff));
+                }
+                completion::Equation {
+                    terms,
+                    rhs: BigRational::from_integer(rhs),
+                }
+            })
+            .collect();
+        let solved = completion::solve_rational_system(equations, u64::MAX)?;
+        let mut out = Vec::with_capacity(unknowns);
+        for d in 0..unknowns {
+            let d_u32 = u32::try_from(d).ok()?;
+            out.push(solved.get(&d_u32)?.clone());
+        }
+        out
+    };
+
     let mut duals = vec![BigRational::zero(); rows.len()];
-    for &r_slot in &nonbasic_rows {
-        let y = solved_duals.get(&r_slot)?.clone();
+    for (d_idx, &r_slot) in nonbasic_rows.iter().enumerate() {
+        let y = solved_duals.get(d_idx)?.clone();
         let row = rows.get(r_slot as usize)?;
         let status = row_statuses.get(r_slot as usize).copied()?;
         let sign_ok = match row.range {

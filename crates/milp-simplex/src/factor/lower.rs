@@ -203,12 +203,9 @@ impl Lower {
         while let Some(row) = self.reach.pop_row() {
             let containing = self.links.containing(row).ok_or(missing)?;
             searched = searched.saturating_add(1 + containing.len() as u64);
-            for &eta in containing {
-                let pivot = self.etas.pivot(eta).ok_or(missing)?;
-                if self.reach.try_mark(pivot)?
-                    && let Some(pivoted) = self.links.pivoted(pivot)
-                {
-                    self.reach.record_place(Lower::place(pivoted));
+            for &(eta, pivot) in containing {
+                if self.reach.try_mark(pivot)? {
+                    self.reach.record_place(Lower::place(eta));
                 }
             }
         }
@@ -243,7 +240,10 @@ impl Lower {
         let mut touched = x.count() as u64;
         let mut links: u64 = 0;
         for row in x.keys() {
-            links += self.links.containing(row).map_or(0, <[index::Eta]>::len) as u64;
+            links += self
+                .links
+                .containing(row)
+                .map_or(0, <[(index::Eta, index::Row)]>::len) as u64;
         }
         if links > budget {
             return Ok(touched + self.etas.btran_column(x, scattered::Mode::Sparse)?);
@@ -283,7 +283,10 @@ impl Lower {
                 if !added {
                     continue;
                 }
-                let more = self.links.containing(pivot).map_or(0, <[index::Eta]>::len) as u64;
+                let more = self
+                    .links
+                    .containing(pivot)
+                    .map_or(0, <[(index::Eta, index::Row)]>::len) as u64;
                 if links + more > budget {
                     overflow_slot = Some(slot);
                     break;
@@ -311,7 +314,7 @@ impl Lower {
             at: "lower::enqueue",
         })?;
 
-        for eta in containing {
+        for &(eta, _) in containing {
             let slot = u32::try_from(eta.slot()).map_err(|_| invariant::Error {
                 at: "lower::enqueue",
             })?;
@@ -352,7 +355,7 @@ impl Clone for Lower {
 struct Links {
     by_pivot: index::Vec<index::Row, u32>,
     start: Vec<u32>,
-    etas: Vec<index::Eta>,
+    entries: Vec<(index::Eta, index::Row)>,
     cursor: Vec<u32>,
 }
 
@@ -363,7 +366,7 @@ impl Links {
         Links {
             by_pivot: index::Vec::new(),
             start: vec![0],
-            etas: Vec::new(),
+            entries: Vec::new(),
             cursor: Vec::new(),
         }
     }
@@ -389,13 +392,16 @@ impl Links {
             *count = total;
         }
         self.start.clone_from(&self.cursor);
-        self.etas.clear();
-        self.etas.resize(total as usize, index::Eta::from_slot(0));
+        self.entries.clear();
+        self.entries.resize(
+            total as usize,
+            (index::Eta::from_slot(0), index::Row::from_slot(0)),
+        );
         for eta in lower.all() {
-            let (_, entries) = lower.eta(eta).ok_or(missing)?;
+            let (pivot, entries) = lower.eta(eta).ok_or(missing)?;
             for (row, _) in entries {
                 let next = self.cursor.get_mut(row.slot()).ok_or(missing)?;
-                *self.etas.get_mut(*next as usize).ok_or(missing)? = eta;
+                *self.entries.get_mut(*next as usize).ok_or(missing)? = (eta, pivot);
                 *next += 1;
             }
         }
@@ -410,13 +416,13 @@ impl Links {
         (slot != Links::NONE).then(|| index::Eta::from_slot(slot))
     }
 
-    // The etas with an entry in the row, in creation order.
+    // The `(eta, pivot_row)` pairs with an entry in the row, in creation order.
     #[inline]
-    fn containing(&self, row: index::Row) -> Option<&[index::Eta]> {
+    fn containing(&self, row: index::Row) -> Option<&[(index::Eta, index::Row)]> {
         let begin = *self.start.get(row.slot())? as usize;
         let end = *self.start.get(row.slot() + 1)? as usize;
 
-        self.etas.get(begin..end)
+        self.entries.get(begin..end)
     }
 }
 
@@ -426,7 +432,7 @@ impl Clone for Links {
         Links {
             by_pivot: self.by_pivot.clone(),
             start: self.start.clone(),
-            etas: self.etas.clone(),
+            entries: self.entries.clone(),
             cursor: Vec::new(),
         }
     }
@@ -434,7 +440,7 @@ impl Clone for Links {
     fn clone_from(&mut self, source: &Links) {
         self.by_pivot.clone_from(&source.by_pivot);
         self.start.clone_from(&source.start);
-        self.etas.clone_from(&source.etas);
+        self.entries.clone_from(&source.entries);
         self.cursor.clear();
     }
 }

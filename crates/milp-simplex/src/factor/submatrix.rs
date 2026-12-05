@@ -47,7 +47,7 @@ pub(crate) struct Step {
     pivot_row: Vec<(index::Position, f64, u32)>,
     pivot_column: Vec<(index::Row, u32)>,
     fills: Vec<(index::Position, f64)>,
-    drops: Vec<index::Position>,
+    drops: Vec<(index::Position, u32)>,
     touched_rows: Vec<index::Row>,
     touched_columns: Vec<index::Position>,
     eliminated: u64,
@@ -464,7 +464,7 @@ impl Step {
 
                         maxima.change(after, old, new)?;
                         if new.abs() < tolerance::ZERO {
-                            self.drops.push(after);
+                            self.drops.push((after, slot));
                         }
                     }
                     None if change.abs() >= tolerance::ZERO => {
@@ -479,8 +479,17 @@ impl Step {
             maxima.change(after, 0.0, change)?;
         }
 
-        for &after in &self.drops {
-            let (_, in_column, in_row) = matrix.unlink_row(below, after)?;
+        for &(after, slot) in &self.drops {
+            let direct = matrix
+                .row(below)
+                .and_then(|line| line.get(slot as usize))
+                .is_some_and(|&(entry, _, _)| entry == after);
+            let (_, in_column, in_row) = if direct {
+                let (_, in_column) = matrix.unlink_row_at(below, slot, after)?;
+                (0.0, in_column, 1_u64)
+            } else {
+                matrix.unlink_row(below, after)?
+            };
             matrix.unlink_column_at(after, in_column, below)?;
             self.eliminated = self.eliminated.saturating_add(in_row);
         }

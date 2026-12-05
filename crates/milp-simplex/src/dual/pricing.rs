@@ -1870,7 +1870,25 @@ mod ranking {
 
             let mut tie = pivot::Tie::Alone;
             self.frontier.clear();
-            self.frontier.push(0);
+            if chosen == 0 {
+                for child in [1_usize, 2_usize] {
+                    let Some(&entry) = self.heap.get(child) else {
+                        continue;
+                    };
+                    work = work.saturating_add(1);
+                    match entry.compare(&best) {
+                        Ordering::Less => {}
+                        Ordering::Equal if !excluded(entry.position()) => {
+                            tie = pivot::Tie::Tied;
+                            self.frontier.clear();
+                            return (Some((best, tie)), work);
+                        }
+                        _ => self.frontier.push(child),
+                    }
+                }
+            } else {
+                self.frontier.push(0);
+            }
             while let Some(slot) = self.frontier.pop() {
                 let Some(&entry) = self.heap.get(slot) else {
                     continue;
@@ -2466,6 +2484,8 @@ mod selection {
         }
     }
 
+    use std::cmp::Ordering;
+
     use crate::counter;
     use crate::dual::pivot;
     use crate::dual::pricing::{candidate, ranking, weight};
@@ -2475,12 +2495,99 @@ mod selection {
     use crate::state::{domain, partition, primal};
     use crate::{index, invariant, state};
 
+    #[derive(Clone, Debug, PartialEq)]
+    struct Shortlist {
+        entries: Vec<index::Position>,
+        in_entries: index::Vec<index::Position, bool>,
+        dirty: Vec<index::Position>,
+        in_dirty: index::Vec<index::Position, bool>,
+        floor: Option<f64>,
+    }
+
+    impl Shortlist {
+        const LIMIT: usize = 64;
+        const MAX_ENTRIES: usize = 256;
+        const MAX_DIRTY: usize = 1024;
+        const MIN_LISTED: u64 = 256;
+
+        fn new(rows: u32) -> Shortlist {
+            let mut flags = index::Vec::new();
+            flags.fill(rows, false);
+            Shortlist {
+                entries: Vec::new(),
+                in_entries: flags.clone(),
+                dirty: Vec::new(),
+                in_dirty: flags,
+                floor: None,
+            }
+        }
+
+        fn clone_from(&mut self, source: &Shortlist) {
+            self.entries.clone_from(&source.entries);
+            self.in_entries.clone_from(&source.in_entries);
+            self.dirty.clone_from(&source.dirty);
+            self.in_dirty.clone_from(&source.in_dirty);
+            self.floor = source.floor;
+        }
+
+        fn append(&mut self) {
+            self.in_entries.push(false);
+            self.in_dirty.push(false);
+            self.clear();
+        }
+
+        fn clear(&mut self) {
+            for pos in self.entries.drain(..) {
+                if let Some(flag) = self.in_entries.get_mut(pos) {
+                    *flag = false;
+                }
+            }
+            for pos in self.dirty.drain(..) {
+                if let Some(flag) = self.in_dirty.get_mut(pos) {
+                    *flag = false;
+                }
+            }
+            self.floor = None;
+        }
+
+        fn is_active(&self) -> bool {
+            self.floor.is_some()
+                && self.entries.len() <= Shortlist::MAX_ENTRIES
+                && self.dirty.len() <= Shortlist::MAX_DIRTY
+        }
+
+        #[inline]
+        fn mark(&mut self, position: index::Position) {
+            if self.floor.is_none() {
+                return;
+            }
+            if let Some(flag) = self.in_dirty.get_mut(position)
+                && !*flag
+            {
+                *flag = true;
+                self.dirty.push(position);
+            }
+        }
+
+        fn touch(&mut self, moved: &[&scattered::Scattered<index::Position>]) {
+            if self.floor.is_none() {
+                return;
+            }
+            for &vector in moved {
+                for &position in vector.keys_slice() {
+                    self.mark(position);
+                }
+            }
+        }
+    }
+
     // CHUZR's choice among the rows that may be primal infeasible, the work it has done since the
     // count was last taken and what it measured about itself. The regime says whether the rows are
     // ranked in a heap; the tolerance of the last choice tells when every row is to be keyed again.
     #[derive(Debug, PartialEq)]
     pub(crate) struct Selection {
         candidates: candidate::Candidates,
+        shortlist: Shortlist,
         examined: u64,
         tally: Tally,
         regime: regime::Regime,
@@ -2491,6 +2598,7 @@ mod selection {
         pub(crate) fn new(rows: u32, (heap_rows, chuzr): (u32, settings::Chuzr)) -> Selection {
             Selection {
                 candidates: candidate::Candidates::new(rows),
+                shortlist: Shortlist::new(rows),
                 examined: 0,
                 tally: Tally::default(),
                 regime: regime::Regime::new(heap_rows, chuzr),
@@ -2500,21 +2608,25 @@ mod selection {
 
         pub(crate) fn append(&mut self) {
             self.candidates.append();
+            self.shortlist.append();
         }
 
         // x_B moved outside a pivot.
         pub(crate) fn invalidate(&mut self) {
             self.candidates.invalidate();
+            self.shortlist.clear();
         }
 
         // Every weight was written.
         pub(crate) fn rekey(&mut self) {
             self.candidates.rekey();
+            self.shortlist.clear();
         }
 
         // The weight of `position` was written.
         pub(crate) fn mark(&mut self, position: index::Position) -> Result<(), invariant::Error> {
             self.regime.touched(1);
+            self.shortlist.mark(position);
             self.candidates.mark(position)
         }
 
@@ -2523,6 +2635,7 @@ mod selection {
             &mut self,
             moved: &[&scattered::Scattered<index::Position>],
         ) -> Result<(), invariant::Error> {
+            self.shortlist.touch(moved);
             let touched = self.candidates.touch(moved)?;
             self.regime.touched(touched);
             Ok(())
@@ -2537,6 +2650,7 @@ mod selection {
 
             for var in state.moved().basics() {
                 if let partition::Status::Basic(position) = state.partition().status(var)? {
+                    self.shortlist.mark(position);
                     let touched = self.candidates.touch_position(position)?;
                     self.regime.touched(touched);
                 }
@@ -2566,15 +2680,18 @@ mod selection {
             if self.allowance != Some(allowance) {
                 self.allowance = Some(allowance);
                 self.candidates.rekey();
+                self.shortlist.clear();
             }
             if self.candidates.prepare() {
                 self.regime.renew(self.candidates.rows());
+                self.shortlist.clear();
             }
             let listed = self.candidates.listed();
             self.regime.chose(listed);
             self.tally.listed(listed);
 
             let chosen = if self.regime.is_ranked() {
+                self.shortlist.clear();
                 self.ranked(state, weights, (allowance, listed), &excluded)?
             } else {
                 self.listed(state, weights, allowance, &excluded)?
@@ -2594,6 +2711,107 @@ mod selection {
             Ok(chosen)
         }
 
+        fn listed_from_shortlist(
+            &mut self,
+            rows: &Rows<'_>,
+            excluded: &impl Fn(index::Position) -> bool,
+        ) -> Result<Option<Choice>, invariant::Error> {
+            let Some(floor) = self.shortlist.floor else {
+                return Ok(None);
+            };
+            let mut entries = std::mem::take(&mut self.shortlist.entries);
+            let mut dirty = std::mem::take(&mut self.shortlist.dirty);
+            let mut best: Option<Choice> = None;
+            let mut kept = Vec::with_capacity(entries.len().min(Shortlist::MAX_ENTRIES));
+            let mut checked = 0_u64;
+            let mut failed = false;
+
+            for &pos in &entries {
+                if let Some(flag) = self.shortlist.in_entries.get_mut(pos) {
+                    *flag = false;
+                }
+            }
+            for &pos in &dirty {
+                if let Some(flag) = self.shortlist.in_dirty.get_mut(pos) {
+                    *flag = false;
+                }
+            }
+
+            for &position in &entries {
+                checked = checked.saturating_add(1);
+                let (var, infeasibility) = rows.row_infeasibility(position)?;
+                if infeasibility.is_nan() {
+                    failed = true;
+                    break;
+                }
+                if infeasibility == 0.0 {
+                    continue;
+                }
+                let weight = rows.weight(position)?;
+                let score = Choice::score(infeasibility, weight);
+                if score > floor {
+                    if let Some(flag) = self.shortlist.in_entries.get_mut(position)
+                        && !*flag
+                    {
+                        *flag = true;
+                        kept.push(position);
+                    }
+                    if !excluded(position) {
+                        best = Choice::better(best, position, var, (infeasibility, weight));
+                    }
+                }
+            }
+
+            if !failed {
+                for &position in &dirty {
+                    checked = checked.saturating_add(1);
+                    let (var, infeasibility) = rows.row_infeasibility(position)?;
+                    if infeasibility.is_nan() {
+                        failed = true;
+                        break;
+                    }
+                    if infeasibility == 0.0 {
+                        continue;
+                    }
+                    let weight = rows.weight(position)?;
+                    let score = Choice::score(infeasibility, weight);
+                    if score > floor
+                        && let Some(flag) = self.shortlist.in_entries.get_mut(position)
+                        && !*flag
+                    {
+                        *flag = true;
+                        kept.push(position);
+                    }
+                    if !excluded(position) {
+                        best = Choice::better(best, position, var, (infeasibility, weight));
+                    }
+                }
+            }
+
+            entries.clear();
+            dirty.clear();
+            self.examined = self.examined.saturating_add(checked);
+
+            if failed || kept.len() > Shortlist::MAX_ENTRIES {
+                for pos in kept {
+                    if let Some(flag) = self.shortlist.in_entries.get_mut(pos) {
+                        *flag = false;
+                    }
+                }
+                self.shortlist.floor = None;
+                return Ok(None);
+            }
+
+            self.shortlist.entries = kept;
+            match best {
+                Some(top) if top.score > floor => Ok(Some(top)),
+                _ => {
+                    self.shortlist.clear();
+                    Ok(None)
+                }
+            }
+        }
+
         // Every listed row looked at in list order, the feasible ones dropped.
         fn listed(
             &mut self,
@@ -2602,12 +2820,28 @@ mod selection {
             allowance: domain::Allowance,
             excluded: impl Fn(index::Position) -> bool,
         ) -> Result<Option<pivot::Leaving>, invariant::Error> {
+            let rows = Rows::new(state, weights, allowance, "pricing::listed");
+            if self.shortlist.is_active()
+                && let Some(top) = self.listed_from_shortlist(&rows, &excluded)?
+            {
+                self.tally.chose(top.tie());
+                return Ok(Some(top.leaving()));
+            }
+
+            self.shortlist.clear();
             let mut best: Option<Choice> = None;
             let mut best_threshold = 0.0_f64;
             let mut ordered = Order::Free;
-            let rows = Rows::new(state, weights, allowance, "pricing::listed");
-
             let examined = self.candidates.listed();
+            let collect_shortlist = examined >= Shortlist::MIN_LISTED;
+            let mut top_k: Vec<(f64, index::Position)> = if collect_shortlist {
+                Vec::with_capacity(Shortlist::LIMIT + 1)
+            } else {
+                Vec::new()
+            };
+            let mut kth_floor = 0.0_f64;
+            let mut dropped_floor = 0.0_f64;
+
             self.candidates.retain(|position| {
                 let (var, infeasibility) = rows.row_infeasibility(position)?;
                 if infeasibility == 0.0 {
@@ -2616,9 +2850,60 @@ mod selection {
                 if infeasibility.is_nan() {
                     ordered = Order::Positions;
                 }
+                let weight = rows.weight(position)?;
+                let sq = infeasibility * infeasibility;
+
+                if collect_shortlist {
+                    let skip_bound = if top_k.len() == Shortlist::LIMIT
+                        && kth_floor.is_finite()
+                        && kth_floor >= 1.0e-290
+                    {
+                        0.5 * kth_floor
+                    } else {
+                        0.0
+                    };
+                    if skip_bound > 0.0 && sq < skip_bound * weight {
+                        dropped_floor = dropped_floor.max(0.55 * kth_floor);
+                    } else {
+                        let score = Choice::score(infeasibility, weight);
+                        if score.is_finite() {
+                            if top_k.len() < Shortlist::LIMIT {
+                                let at = top_k.partition_point(|&(s, _)| {
+                                    s.total_cmp(&score) == Ordering::Greater
+                                });
+                                top_k.insert(at, (score, position));
+                                if top_k.len() == Shortlist::LIMIT {
+                                    kth_floor = top_k.last().map_or(0.0, |&(s, _)| s);
+                                }
+                            } else if score > kth_floor {
+                                let evicted = top_k.pop().map_or(0.0, |v| v.0);
+                                dropped_floor = dropped_floor.max(evicted);
+                                let at = top_k.partition_point(|&(s, _)| {
+                                    s.total_cmp(&score) == Ordering::Greater
+                                });
+                                top_k.insert(at, (score, position));
+                                kth_floor = top_k.last().map_or(0.0, |&(s, _)| s);
+                            } else {
+                                dropped_floor = dropped_floor.max(score);
+                            }
+                        } else {
+                            dropped_floor = f64::INFINITY;
+                        }
+                        if !excluded(position) {
+                            best = Choice::better(best, position, var, (infeasibility, weight));
+                            if let Some(top) = best {
+                                best_threshold = if top.score.is_finite() && top.score >= 1.0e-290 {
+                                    top.score * (1.0 - 1e-12)
+                                } else {
+                                    0.0
+                                };
+                            }
+                        }
+                    }
+                    return Ok(true);
+                }
+
                 if !excluded(position) {
-                    let weight = rows.weight(position)?;
-                    let sq = infeasibility * infeasibility;
                     // Guard the threshold check against subnormal scores or products where `1 - 1e-12`
                     // or `best_threshold * weight` can round back onto or above a tying candidate.
                     let bound = best_threshold * weight;
@@ -2640,11 +2925,28 @@ mod selection {
 
             Ok(match ordered {
                 Order::Free => {
+                    if collect_shortlist && dropped_floor.is_finite() && !top_k.is_empty() {
+                        for (score, pos) in top_k {
+                            if score > dropped_floor
+                                && let Some(flag) = self.shortlist.in_entries.get_mut(pos)
+                                && !*flag
+                            {
+                                *flag = true;
+                                self.shortlist.entries.push(pos);
+                            }
+                        }
+                        if !self.shortlist.entries.is_empty() {
+                            self.shortlist.floor = Some(dropped_floor);
+                        }
+                    }
                     self.tally
                         .chose(best.map_or(pivot::Tie::Alone, |best| best.tie()));
                     best.map(Choice::leaving)
                 }
-                Order::Positions => self.scan(state, weights, allowance, &excluded)?,
+                Order::Positions => {
+                    self.shortlist.clear();
+                    self.scan(state, weights, allowance, &excluded)?
+                }
             })
         }
 
@@ -2799,6 +3101,7 @@ mod selection {
         fn clone(&self) -> Selection {
             Selection {
                 candidates: self.candidates.clone(),
+                shortlist: self.shortlist.clone(),
                 examined: self.examined,
                 tally: self.tally,
                 regime: self.regime,
@@ -2808,6 +3111,7 @@ mod selection {
 
         fn clone_from(&mut self, source: &Selection) {
             self.candidates.clone_from(&source.candidates);
+            self.shortlist.clone_from(&source.shortlist);
             self.examined = source.examined;
             self.tally = source.tally;
             self.regime = source.regime;

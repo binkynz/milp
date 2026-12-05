@@ -483,9 +483,9 @@ pub(crate) const CUTOFF_CHECK_INTERVAL: u32 = 10;
 // The pivots a solve may spend at lowered objective exponents, together: RETRY_FLOOR plus one in
 // RETRY_SHARE of the pivots it made before the first. Every recovery measured on the netlib,
 // MIPLIB relaxation and lowered files fits, the largest 108 pivots after 260.
-pub(crate) const RETRY_FLOOR: u64 = 128;
+pub(crate) const RETRY_FLOOR: u64 = 512;
 
-pub(crate) const RETRY_SHARE: u64 = 32;
+pub(crate) const RETRY_SHARE: u64 = 8;
 
 pub(crate) const SAFE_SHIFT: i32 = 52;
 

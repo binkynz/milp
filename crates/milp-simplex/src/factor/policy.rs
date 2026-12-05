@@ -58,6 +58,8 @@ impl Policy {
             thresholds: Thresholds {
                 current: tolerance::LU_THRESHOLDS[0],
                 base: tolerance::LU_THRESHOLDS[0],
+                solve_errors: 0,
+                rows,
             },
             window: UpdateWindow {
                 updates: 0,
@@ -100,6 +102,8 @@ impl Policy {
         self.thresholds = Thresholds {
             current: tolerance::LU_THRESHOLDS[0],
             base: tolerance::LU_THRESHOLDS[0],
+            solve_errors: 0,
+            rows,
         };
         self.window.limit = self.window.trigger.limit(rows);
         #[cfg(test)]
@@ -201,18 +205,23 @@ impl Policy {
     // later bases need stricter pivots. Kept for the solve, a raise taken on one bad basis made
     // every later factorisation pay for it.
     pub(crate) fn raise_once(&mut self) -> Threshold {
+        self.thresholds.solve_errors = self.thresholds.solve_errors.saturating_add(1);
         let next = tolerance::LU_THRESHOLDS
             .iter()
             .copied()
             .find(|&threshold| threshold > self.thresholds.current);
 
-        match next {
+        let result = match next {
             Some(threshold) => {
                 self.thresholds.current = threshold;
                 Threshold::Raised
             }
             None => Threshold::Strictest,
+        };
+        if self.thresholds.rows >= 1_024 && self.thresholds.solve_errors >= 3 {
+            self.thresholds.base = self.thresholds.current;
         }
+        result
     }
 
     // Whether the work per update, the factorisation's and the solves' since over the updates,
@@ -246,6 +255,8 @@ impl Policy {
 struct Thresholds {
     current: f64,
     base: f64,
+    solve_errors: u32,
+    rows: u32,
 }
 
 // Update count, limit, baseline fill, and trigger rule since the latest refactorisation.

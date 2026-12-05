@@ -734,7 +734,8 @@ mod breakpoint {
 
         impl breakpoint::Breakpoints {
             const BOUNDED_MIN_KEYS: usize = 64;
-            const PROBE_SAMPLES: usize = 32;
+            const MIN_PROBE_SAMPLES: usize = 32;
+            const MAX_PROBE_SAMPLES: usize = 256;
 
             // The nonbasics of the pivot row that the step can drive to a breakpoint. Returns
             // Σ |α_rj|·(u_j − l_j) over the entries below the pivot tolerance that the step would also
@@ -1036,7 +1037,11 @@ mod breakpoint {
                 };
                 if row.is_dense_tidy() || row.is_dense_dirty() {
                     let tidy = row.pattern() == scattered::Pattern::Tidy;
-                    let step = (row_values.len() / breakpoint::Breakpoints::PROBE_SAMPLES).max(1);
+                    let samples = (row_values.len() / 512).clamp(
+                        breakpoint::Breakpoints::MIN_PROBE_SAMPLES,
+                        breakpoint::Breakpoints::MAX_PROBE_SAMPLES,
+                    );
+                    let step = (row_values.len() / samples).max(1);
                     let mut slot = 0;
                     while let Some(&alpha) = row_values.get(slot) {
                         if alpha != 0.0 && (tidy || alpha.abs() >= tolerance::ZERO) {
@@ -1047,7 +1052,11 @@ mod breakpoint {
                 } else {
                     let tidy = row.pattern() == scattered::Pattern::Tidy;
                     let keys = row.keys_slice();
-                    let step = (keys.len() / breakpoint::Breakpoints::PROBE_SAMPLES).max(1);
+                    let samples = (keys.len() / 512).clamp(
+                        breakpoint::Breakpoints::MIN_PROBE_SAMPLES,
+                        breakpoint::Breakpoints::MAX_PROBE_SAMPLES,
+                    );
+                    let step = (keys.len() / samples).max(1);
                     let mut at = 0;
                     while let Some(&var) = keys.get(at) {
                         if let Some(&alpha) = row_values.get(var.slot())

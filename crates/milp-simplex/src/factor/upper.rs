@@ -24,7 +24,6 @@ mod sweep {
             y: &mut scattered::Scattered<index::Row>,
             x: &mut scattered::Scattered<index::Position>,
         ) -> Result<u64, invariant::Error> {
-            self.pack_columns_if_needed()?;
             let missing = invariant::Error { at: "upper::ftran" };
             let mut touched: u64 = 0;
             let y_values = y.values_mut();
@@ -67,7 +66,6 @@ mod sweep {
             w: &mut scattered::Scattered<index::Position>,
             z: &mut scattered::Scattered<index::Row>,
         ) -> Result<u64, invariant::Error> {
-            self.pack_rows_if_needed()?;
             let missing = invariant::Error { at: "upper::btran" };
             let mut touched: u64 = 0;
             let w_values = w.values_mut();
@@ -617,10 +615,10 @@ impl Upper {
     ) -> Result<u64, invariant::Error> {
         let missing = invariant::Error { at: "upper::ftran" };
         let mut touched: u64 = 0;
+        self.pack_columns_if_needed()?;
 
         match route {
             route::Route::Sweep(scattered::Mode::Dense) => {
-                self.pack_columns_if_needed()?;
                 let x_values = x.begin_dense_only_tidy();
                 y.set_lost();
                 let y_values = y.values_mut();
@@ -788,10 +786,10 @@ impl Upper {
     ) -> Result<u64, invariant::Error> {
         let missing = invariant::Error { at: "upper::btran" };
         let mut touched: u64 = 0;
+        self.pack_rows_if_needed()?;
 
         match route {
             route::Route::Sweep(scattered::Mode::Dense) => {
-                self.pack_rows_if_needed()?;
                 z.set_lost();
                 w.set_lost();
                 let w_values = w.values_mut();
