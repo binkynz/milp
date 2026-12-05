@@ -1559,8 +1559,21 @@ pub(crate) mod probe {
         Done {
             narrowed: Vec<u32>,
             learned_cols: Vec<u32>,
+            int_yield: probe::IntProbeYield,
         },
         Stopped,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum CandidateFlow {
+        Stopped,
+        Completed(probe::IntProbeYield),
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum BinaryEqPresence {
+        Absent,
+        Present,
     }
 
     struct ProbeBudget {
@@ -1568,18 +1581,68 @@ pub(crate) mod probe {
         base_budget: u64,
         hard_budget: u64,
         probe_entries: u64,
+        int_base_budget: u64,
         int_budget: u64,
         int_probe_entries: u64,
+    }
+
+    struct ProbeYieldGate {
+        probed_count: u64,
+        yield_score: u64,
+        yield_tenths: u64,
+        min_probes: u64,
+    }
+
+    impl ProbeYieldGate {
+        fn new(min_probes: u64) -> ProbeYieldGate {
+            ProbeYieldGate {
+                probed_count: 0,
+                yield_score: 0,
+                yield_tenths: 10,
+                min_probes,
+            }
+        }
+
+        fn record(&mut self, step_score: u64) {
+            self.probed_count = self.probed_count.saturating_add(1);
+            self.yield_score = self.yield_score.saturating_add(step_score);
+            self.yield_tenths = (self.yield_score / self.probed_count).clamp(1, 100);
+        }
+
+        fn should_stop(&self, spent: u64, base_budget: u64) -> bool {
+            self.probed_count >= self.min_probes
+                && u128::from(spent).saturating_mul(10)
+                    >= u128::from(base_budget).saturating_mul(u128::from(self.yield_tenths))
+        }
     }
 
     impl Probe {
         const MAX_LEARNED_COLS: usize = 256;
 
+        #[cfg(test)]
         pub(crate) fn run(
             working: &mut working::Working,
             nonzeros: u64,
             limit: u64,
             (cliques, implications): (&clique::CliqueTable, &mut clique::ImplicationGraph),
+            pace: &mut job::Pace,
+        ) -> Result<ProbeResult, outcome::Contradiction> {
+            Probe::run_with_policy(
+                working,
+                nonzeros,
+                limit,
+                (cliques, implications),
+                probe::IntProbePolicy::Run,
+                pace,
+            )
+        }
+
+        pub(crate) fn run_with_policy(
+            working: &mut working::Working,
+            nonzeros: u64,
+            limit: u64,
+            (cliques, implications): (&clique::CliqueTable, &mut clique::ImplicationGraph),
+            int_policy: probe::IntProbePolicy,
             pace: &mut job::Pace,
         ) -> Result<ProbeResult, outcome::Contradiction> {
             let Some((unit_candidates, int_candidates)) =
@@ -1591,17 +1654,20 @@ pub(crate) mod probe {
                 return Ok(ProbeResult::Done {
                     narrowed: Vec::new(),
                     learned_cols: Vec::new(),
+                    int_yield: probe::IntProbeYield::None,
                 });
             }
 
             let base_budget = probe::ProbeMath::entry_budget(nonzeros);
             let hard_budget = base_budget.saturating_mul(10);
+            let int_base_budget = (nonzeros / 8).clamp(2_048, 32_768);
             let mut budget = ProbeBudget {
                 limit,
                 base_budget,
                 hard_budget,
                 probe_entries: 0,
-                int_budget: hard_budget / 4,
+                int_base_budget,
+                int_budget: int_base_budget.saturating_mul(10),
                 int_probe_entries: 0,
             };
             let mut narrowed = Vec::new();
@@ -1618,16 +1684,22 @@ pub(crate) mod probe {
                 return Ok(ProbeResult::Stopped);
             }
 
-            if !Probe::run_int_candidates(
-                working,
-                &int_candidates,
-                (cliques, implications),
-                &mut budget,
-                &mut narrowed,
-                pace,
-            )? {
-                return Ok(ProbeResult::Stopped);
-            }
+            let int_yield = match int_policy {
+                probe::IntProbePolicy::Skip => probe::IntProbeYield::None,
+                probe::IntProbePolicy::Run => {
+                    match Probe::run_int_candidates(
+                        working,
+                        &int_candidates,
+                        (cliques, implications),
+                        &mut budget,
+                        &mut narrowed,
+                        pace,
+                    )? {
+                        CandidateFlow::Stopped => return Ok(ProbeResult::Stopped),
+                        CandidateFlow::Completed(yielded) => yielded,
+                    }
+                }
+            };
 
             if !implications.is_empty() {
                 implications.normalize();
@@ -1654,6 +1726,7 @@ pub(crate) mod probe {
             Ok(ProbeResult::Done {
                 narrowed,
                 learned_cols,
+                int_yield,
             })
         }
 
@@ -1665,17 +1738,12 @@ pub(crate) mod probe {
             (narrowed, learned_cols): (&mut Vec<u32>, &mut Vec<u32>),
             pace: &mut job::Pace,
         ) -> Result<bool, outcome::Contradiction> {
-            let mut yield_milli = 1_000_u64;
-            let mut probed_count = 0_u64;
-            let mut yield_points = 0_u64;
+            let mut gate = ProbeYieldGate::new(8);
 
             for candidate in candidates {
-                if working.entries() >= budget.limit || budget.probe_entries >= budget.hard_budget {
-                    break;
-                }
-                if probed_count >= 8
-                    && u128::from(budget.probe_entries).saturating_mul(1_000)
-                        >= u128::from(budget.base_budget).saturating_mul(u128::from(yield_milli))
+                if working.entries() >= budget.limit
+                    || budget.probe_entries >= budget.hard_budget
+                    || gate.should_stop(budget.probe_entries, budget.base_budget)
                 {
                     break;
                 }
@@ -1726,7 +1794,6 @@ pub(crate) mod probe {
                     return Ok(false);
                 }
 
-                probed_count = probed_count.saturating_add(1);
                 let mut step_points = 0_u64;
                 let col_id = column::Id::new(candidate.column);
                 match (branch_lo, branch_hi) {
@@ -1743,11 +1810,13 @@ pub(crate) mod probe {
                             0,
                         );
                         let applied = working.apply(&tx)?;
+                        step_points = step_points.saturating_add(20);
                         narrowed.extend(applied);
                         match Probe::close_infeasible(working, candidate.column, pace)? {
                             job::Verdict::Go => {}
                             job::Verdict::Stop(_) => return Ok(false),
                         }
+                        gate.record(step_points);
                         break;
                     }
                     (
@@ -1767,7 +1836,7 @@ pub(crate) mod probe {
                         );
                         let applied = working.apply(&tx)?;
                         step_points = step_points.saturating_add(
-                            u64::try_from(applied.len()).unwrap_or(1).saturating_mul(10),
+                            u64::try_from(applied.len()).unwrap_or(1).saturating_mul(20),
                         );
                         narrowed.extend(applied);
                     }
@@ -1788,7 +1857,7 @@ pub(crate) mod probe {
                         );
                         let applied = working.apply(&tx)?;
                         step_points = step_points.saturating_add(
-                            u64::try_from(applied.len()).unwrap_or(1).saturating_mul(10),
+                            u64::try_from(applied.len()).unwrap_or(1).saturating_mul(20),
                         );
                         narrowed.extend(applied);
                     }
@@ -1832,7 +1901,7 @@ pub(crate) mod probe {
                             let tx = transaction::Transaction::new(Vec::new(), equivs, 0);
                             let applied = working.apply(&tx)?;
                             step_points = step_points.saturating_add(
-                                u64::try_from(applied.len()).unwrap_or(0).saturating_mul(40),
+                                u64::try_from(applied.len()).unwrap_or(0).saturating_mul(20),
                             );
                             narrowed.extend(applied);
                         }
@@ -1849,8 +1918,7 @@ pub(crate) mod probe {
                         }
                     }
                 }
-                yield_points = yield_points.saturating_add(step_points);
-                yield_milli = (yield_points.saturating_mul(100) / probed_count).clamp(100, 10_000);
+                gate.record(step_points);
             }
 
             Ok(true)
@@ -1863,14 +1931,17 @@ pub(crate) mod probe {
             budget: &mut ProbeBudget,
             narrowed: &mut Vec<u32>,
             pace: &mut job::Pace,
-        ) -> Result<bool, outcome::Contradiction> {
+        ) -> Result<CandidateFlow, outcome::Contradiction> {
             let branch_cliques = (!cliques.cliques().is_empty()).then_some(cliques);
             let branch_impls = (!implications.is_empty()).then_some(implications);
+            let mut gate = ProbeYieldGate::new(8);
+            let mut yielded = probe::IntProbeYield::None;
 
             for candidate in candidates {
                 if working.entries() >= budget.limit
                     || budget.probe_entries >= budget.hard_budget
                     || budget.int_probe_entries >= budget.int_budget
+                    || gate.should_stop(budget.int_probe_entries, budget.int_base_budget)
                 {
                     break;
                 }
@@ -1895,6 +1966,7 @@ pub(crate) mod probe {
                 }
                 let (lo, hi) = (bounds.lower(), bounds.upper());
                 let col_id = column::Id::new(candidate.column);
+                let mut step_points = 0_u64;
 
                 if span <= probe::MAX_INT_PROBE_SPAN {
                     let mut open_branches: Vec<(i64, BTreeMap<u32, probe::BranchBound>)> =
@@ -1915,7 +1987,7 @@ pub(crate) mod probe {
                         budget.probe_entries = budget.probe_entries.saturating_add(spent);
                         budget.int_probe_entries = budget.int_probe_entries.saturating_add(spent);
                         if pace.step(tally::Tally::read(spent), spent.max(1)) != job::Verdict::Go {
-                            return Ok(false);
+                            return Ok(CandidateFlow::Stopped);
                         }
                         match outcome {
                             probe::BranchOutcome::Infeasible { .. } => refuted_vals.push(val),
@@ -1940,17 +2012,25 @@ pub(crate) mod probe {
                             value: hi,
                         });
                         let tx = transaction::Transaction::new(Vec::new(), shaves, 0);
-                        narrowed.extend(working.apply(&tx)?);
+                        let applied = working.apply(&tx)?;
+                        if !applied.is_empty() {
+                            yielded = probe::IntProbeYield::Tightened;
+                        }
+                        narrowed.extend(applied);
                         match Probe::close_infeasible(working, candidate.column, pace)? {
                             job::Verdict::Go => {}
-                            job::Verdict::Stop(_) => return Ok(false),
+                            job::Verdict::Stop(_) => return Ok(CandidateFlow::Stopped),
                         }
                         break;
                     }
                     if open_branches.len() == 1
                         && let Some((v_star, map_v)) = open_branches.pop()
                     {
-                        let (_, extra) = Probe::apply_single_branch(working, &map_v, col_id)?;
+                        let (pts, extra) = Probe::apply_single_branch(working, &map_v, col_id)?;
+                        step_points = step_points.saturating_add(pts);
+                        if !extra.is_empty() {
+                            yielded = probe::IntProbeYield::Tightened;
+                        }
                         narrowed.extend(extra);
                         let tx = transaction::Transaction::new(
                             Vec::new(),
@@ -1960,7 +2040,13 @@ pub(crate) mod probe {
                             }],
                             0,
                         );
-                        narrowed.extend(working.apply(&tx)?);
+                        let applied = working.apply(&tx)?;
+                        if !applied.is_empty() {
+                            step_points = step_points.saturating_add(20);
+                            yielded = probe::IntProbeYield::Tightened;
+                        }
+                        narrowed.extend(applied);
+                        gate.record(step_points);
                         continue;
                     }
 
@@ -1997,15 +2083,30 @@ pub(crate) mod probe {
                     }
                     if !shave_changes.is_empty() {
                         let tx = transaction::Transaction::new(Vec::new(), shave_changes, 0);
-                        narrowed.extend(working.apply(&tx)?);
+                        let applied = working.apply(&tx)?;
+                        if !applied.is_empty() {
+                            step_points = step_points.saturating_add(
+                                u64::try_from(applied.len()).unwrap_or(0).saturating_mul(10),
+                            );
+                            yielded = probe::IntProbeYield::Tightened;
+                        }
+                        narrowed.extend(applied);
                     }
                     let maps: Vec<&BTreeMap<u32, probe::BranchBound>> =
                         open_branches.iter().map(|(_, map)| map).collect();
                     let tighten_changes = Probe::common_tightenings(working, col_id, &maps);
                     if !tighten_changes.is_empty() {
                         let tx = transaction::Transaction::new(Vec::new(), tighten_changes, 0);
-                        narrowed.extend(working.apply(&tx)?);
+                        let applied = working.apply(&tx)?;
+                        if !applied.is_empty() {
+                            step_points = step_points.saturating_add(
+                                u64::try_from(applied.len()).unwrap_or(0).saturating_mul(10),
+                            );
+                            yielded = probe::IntProbeYield::Tightened;
+                        }
+                        narrowed.extend(applied);
                     }
+                    gate.record(step_points);
                     continue;
                 }
 
@@ -2034,7 +2135,7 @@ pub(crate) mod probe {
                     budget.probe_entries = budget.probe_entries.saturating_add(spent);
                     budget.int_probe_entries = budget.int_probe_entries.saturating_add(spent);
                     if pace.step(tally::Tally::read(spent), spent.max(1)) != job::Verdict::Go {
-                        return Ok(false);
+                        return Ok(CandidateFlow::Stopped);
                     }
                     if matches!(outcome, probe::BranchOutcome::Infeasible { .. }) {
                         cur_lo = cur_lo.saturating_add(1);
@@ -2048,7 +2149,12 @@ pub(crate) mod probe {
                             }],
                             0,
                         );
-                        narrowed.extend(working.apply(&tx)?);
+                        let applied = working.apply(&tx)?;
+                        if !applied.is_empty() {
+                            step_points = step_points.saturating_add(10);
+                            yielded = probe::IntProbeYield::Tightened;
+                        }
+                        narrowed.extend(applied);
                     } else {
                         break;
                     }
@@ -2075,7 +2181,7 @@ pub(crate) mod probe {
                     budget.probe_entries = budget.probe_entries.saturating_add(spent);
                     budget.int_probe_entries = budget.int_probe_entries.saturating_add(spent);
                     if pace.step(tally::Tally::read(spent), spent.max(1)) != job::Verdict::Go {
-                        return Ok(false);
+                        return Ok(CandidateFlow::Stopped);
                     }
                     if matches!(outcome, probe::BranchOutcome::Infeasible { .. }) {
                         cur_hi = cur_hi.saturating_sub(1);
@@ -2089,14 +2195,20 @@ pub(crate) mod probe {
                             }],
                             0,
                         );
-                        narrowed.extend(working.apply(&tx)?);
+                        let applied = working.apply(&tx)?;
+                        if !applied.is_empty() {
+                            step_points = step_points.saturating_add(10);
+                            yielded = probe::IntProbeYield::Tightened;
+                        }
+                        narrowed.extend(applied);
                     } else {
                         break;
                     }
                 }
+                gate.record(step_points);
             }
 
-            Ok(true)
+            Ok(CandidateFlow::Completed(yielded))
         }
 
         // Collect unit-span and bounded general-integer probe candidates appearing in at least two
@@ -2110,7 +2222,7 @@ pub(crate) mod probe {
             let num_columns = working.boxes().len();
             let mut degree = vec![0_usize; num_columns];
             let mut two_term_degree = vec![0_usize; num_columns];
-            let mut eq_duplicate_partner: Vec<Option<u32>> = vec![None; num_columns];
+            let mut two_var_eq_binary = vec![BinaryEqPresence::Absent; num_columns];
 
             for listed in working.rows() {
                 if listed.liveness() != liveness::Liveness::Live
@@ -2118,7 +2230,9 @@ pub(crate) mod probe {
                 {
                     continue;
                 }
-                let mut live_terms: Vec<u32> = Vec::new();
+                let mut first_col: Option<u32> = None;
+                let mut second_col: Option<u32> = None;
+                let mut live_count = 0_usize;
                 for &(col_slot, coeff) in listed.terms() {
                     if coeff == 0 {
                         continue;
@@ -2129,10 +2243,17 @@ pub(crate) mod probe {
                     if working.settled(col_idx) || working.is_substituted(col_idx) {
                         continue;
                     }
-                    live_terms.push(col_slot);
+                    live_count = live_count.saturating_add(1);
+                    if live_count == 1 {
+                        first_col = Some(col_slot);
+                    } else if live_count == 2 {
+                        second_col = Some(col_slot);
+                    } else {
+                        break;
+                    }
                 }
-                if live_terms.len() == 2
-                    && let (Some(&c0), Some(&c1)) = (live_terms.first(), live_terms.get(1))
+                if live_count == 2
+                    && let (Some(c0), Some(c1)) = (first_col, second_col)
                     && c0 != c1
                 {
                     let (Ok(i0), Ok(i1)) = (usize::try_from(c0), usize::try_from(c1)) else {
@@ -2149,18 +2270,17 @@ pub(crate) mod probe {
                         if let Some(d) = two_term_degree.get_mut(i1) {
                             *d = d.saturating_add(1);
                         }
+                    }
+                    if listed.lower().is_some() && listed.lower() == listed.upper() {
                         if probe::ProbeMath::is_binary(col_view, i0)
-                            && probe::ProbeMath::is_binary(col_view, i1)
-                            && listed.lower().is_some()
-                            && listed.lower() == listed.upper()
+                            && let Some(flag) = two_var_eq_binary.get_mut(i0)
                         {
-                            let (lo, hi) = match c0 < c1 {
-                                true => (c0, i1),
-                                false => (c1, i0),
-                            };
-                            if let Some(slot) = eq_duplicate_partner.get_mut(hi) {
-                                *slot = Some(slot.map_or(lo, |prev| prev.min(lo)));
-                            }
+                            *flag = BinaryEqPresence::Present;
+                        }
+                        if probe::ProbeMath::is_binary(col_view, i1)
+                            && let Some(flag) = two_var_eq_binary.get_mut(i1)
+                        {
+                            *flag = BinaryEqPresence::Present;
                         }
                     }
                 }
@@ -2250,14 +2370,8 @@ pub(crate) mod probe {
 
             let mut unit_candidates = Vec::new();
             for col_idx in 0..num_columns {
-                if eligible_unit.get(col_idx) != Some(&true) {
-                    continue;
-                }
-                if let Some(partner) = eq_duplicate_partner.get(col_idx).copied().flatten()
-                    && usize::try_from(partner)
-                        .ok()
-                        .and_then(|p_idx| eligible_unit.get(p_idx))
-                        == Some(&true)
+                if eligible_unit.get(col_idx) != Some(&true)
+                    || two_var_eq_binary.get(col_idx) == Some(&BinaryEqPresence::Present)
                 {
                     continue;
                 }
@@ -2628,6 +2742,20 @@ pub(crate) mod substitute {
     // when `working.entries()` reaches `limit`.
     pub(crate) struct Substitute;
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum ObjHit {
+        Absent,
+        Present,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct PivotCandidate {
+        obj_hit: ObjHit,
+        live_degree: usize,
+        col_slot: u32,
+        coeff: i64,
+    }
+
     impl Substitute {
         pub(crate) fn run(
             working: &mut working::Working,
@@ -2683,12 +2811,20 @@ pub(crate) mod substitute {
                         == Some(&column::Integrality::Integer)
                 });
 
-                // Collect eligible unit-pivot columns cheaply using raw incidence length first, so
-                // high-degree hub columns are never scanned when a low-degree implied-free pivot
+                // Collect eligible divisible-pivot columns cheaply using raw incidence length first,
+                // so high-degree hub columns are never scanned when a low-degree implied-free pivot
                 // already succeeds.
-                let mut raw_candidates: Vec<(usize, u32, i64)> = Vec::new();
+                let mut raw_candidates: Vec<(usize, ObjHit, u32, i64)> = Vec::new();
                 for &(col_slot, a_k) in &live {
-                    if a_k != 1 && a_k != -1 {
+                    let a_k_i128 = i128::from(a_k);
+                    let divisible = a_k != 0
+                        && eff_rhs.checked_rem(a_k_i128) == Some(0)
+                        && (a_k == 1
+                            || a_k == -1
+                            || live
+                                .iter()
+                                .all(|&(_, a_j)| i128::from(a_j).checked_rem(a_k_i128) == Some(0)));
+                    if !divisible {
                         continue;
                     }
                     let Ok(col_idx) = usize::try_from(col_slot) else {
@@ -2709,14 +2845,26 @@ pub(crate) mod substitute {
                     let Some(incident) = working.by_column().get(col_idx) else {
                         continue;
                     };
-                    raw_candidates.push((incident.len(), col_slot, a_k));
+                    let obj_hit = match working
+                        .objectives()
+                        .iter()
+                        .any(|obj| obj.contains(col_slot))
+                    {
+                        true => ObjHit::Present,
+                        false => ObjHit::Absent,
+                    };
+                    raw_candidates.push((incident.len(), obj_hit, col_slot, a_k));
                 }
                 if raw_candidates.is_empty() {
                     continue;
                 }
-                raw_candidates.sort_unstable_by_key(|&(raw_deg, col_slot, _)| (raw_deg, col_slot));
+                raw_candidates.sort_unstable_by_key(|&(raw_deg, obj_hit, col_slot, _)| {
+                    (raw_deg, obj_hit, col_slot)
+                });
 
-                let has_hub = raw_candidates.last().is_some_and(|&(deg, _, _)| deg > 64);
+                let has_hub = raw_candidates
+                    .last()
+                    .is_some_and(|&(deg, _, _, _)| deg > 64);
                 let mut chosen: Option<u32> = None;
                 let mut offset = 0_usize;
                 while offset < raw_candidates.len() && chosen.is_none() && working.entries() < limit
@@ -2724,7 +2872,7 @@ pub(crate) mod substitute {
                     let threshold = if has_hub {
                         raw_candidates
                             .get(offset)
-                            .map_or(usize::MAX, |&(deg, _, _)| deg.saturating_add(8))
+                            .map_or(usize::MAX, |&(deg, _, _, _)| deg.saturating_add(8))
                     } else {
                         usize::MAX
                     };
@@ -2732,12 +2880,12 @@ pub(crate) mod substitute {
                     while batch_end < raw_candidates.len()
                         && raw_candidates
                             .get(batch_end)
-                            .is_some_and(|&(deg, _, _)| deg <= threshold)
+                            .is_some_and(|&(deg, _, _, _)| deg <= threshold)
                     {
                         batch_end = batch_end.saturating_add(1);
                     }
-                    let mut candidates: Vec<(usize, u32, i64)> = Vec::new();
-                    for &(_, col_slot, a_k) in
+                    let mut candidates: Vec<PivotCandidate> = Vec::new();
+                    for &(_, obj_hit, col_slot, a_k) in
                         raw_candidates.get(offset..batch_end).unwrap_or_default()
                     {
                         if working.entries() >= limit {
@@ -2791,10 +2939,15 @@ pub(crate) mod substitute {
                             return status;
                         }
                         if all_open && (!long_row || live_degree <= 2) {
-                            candidates.push((live_degree, col_slot, a_k));
+                            candidates.push(PivotCandidate {
+                                obj_hit,
+                                live_degree,
+                                col_slot,
+                                coeff: a_k,
+                            });
                         }
                     }
-                    candidates.sort_unstable_by_key(|&(degree, col_slot, _)| (degree, col_slot));
+                    candidates.sort_unstable_by_key(|c| (c.obj_hit, c.live_degree, c.col_slot));
                     chosen = match Substitute::select_pivot(
                         working,
                         row_slot,
@@ -2833,19 +2986,24 @@ pub(crate) mod substitute {
             job::Verdict::Go
         }
 
-        // Screen sorted `(live_degree, col_slot, a_k)` candidates for exact implied-freeness, fill-in
-        // cap, and exact overflow guards while stepping `pace` on every incidence list, simulated row,
-        // and objective scan.
+        // Screen sorted `(obj_hit, live_degree, col_slot)` candidates for exact implied-freeness,
+        // fill-in cap, and exact overflow guards while stepping `pace` on every incidence list,
+        // simulated row, and objective lookup.
         fn select_pivot(
             working: &mut working::Working,
             row_slot: u32,
             eff_rhs: i128,
             live: &[(u32, i64)],
-            candidates: &[(usize, u32, i64)],
+            candidates: &[PivotCandidate],
             limit: u64,
             pace: &mut job::Pace,
         ) -> Result<Option<u32>, job::Verdict> {
-            for &(_, col_slot, a_k) in candidates {
+            for &PivotCandidate {
+                col_slot,
+                coeff: a_k,
+                ..
+            } in candidates
+            {
                 if working.entries() >= limit {
                     return Ok(None);
                 }
@@ -2931,6 +3089,8 @@ pub(crate) mod substitute {
                 }
 
                 let mut objs_ok = true;
+                let formula_charge =
+                    1_u64.saturating_add(u64::try_from(formula.terms.len()).unwrap_or(u64::MAX));
                 for obj_idx in 0..working.objectives().len() {
                     if working.entries() >= limit {
                         return Ok(None);
@@ -2939,11 +3099,12 @@ pub(crate) mod substitute {
                         let Some(obj) = working.objectives().get(obj_idx) else {
                             continue;
                         };
-                        let obj_len = u64::try_from(obj.terms().len()).unwrap_or(u64::MAX);
+                        let obj_len = u64::try_from(obj.len()).unwrap_or(u64::MAX);
+                        let log_cost = u64::from(obj_len.max(1).ilog2()).saturating_add(1);
                         if !obj.contains(col_slot) {
-                            (obj_len, true)
+                            (log_cost, true)
                         } else if obj.guard() == objective::ObjectiveGuard::Pinned {
-                            (obj_len, false)
+                            (log_cost, false)
                         } else {
                             let level_offsets = working
                                 .objective_levels()
@@ -2955,7 +3116,7 @@ pub(crate) mod substitute {
                                 &formula,
                                 level_offsets,
                             );
-                            (obj_len.saturating_mul(2), ok)
+                            (log_cost.saturating_mul(formula_charge), ok)
                         }
                     };
                     working.charge(charge);

@@ -624,7 +624,7 @@ impl Screen {
         if dual_fix == settings::DualFix::On
             && unit_span_rows >= 2
             && width <= clique::MAX_PROBLEM_COLS
-            && live_rows <= clique::MAX_PROBLEM_ROWS
+            && live_rows <= clique::MAX_STAGE_ROWS
             && live_nonzeros <= clique::MAX_PROBLEM_NONZEROS
         {
             return (Verdict::Maybe, read, compared, hashed);

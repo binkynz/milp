@@ -373,6 +373,7 @@ impl Emit {
                 }
                 record::Record::Fixed { .. }
                 | record::Record::Tightened { .. }
+                | record::Record::CliqueTightened { .. }
                 | record::Record::ProbedTightened { .. }
                 | record::Record::RowRemoved { .. }
                 | record::Record::SideDropped { .. }
@@ -540,6 +541,7 @@ impl Emit {
             .filter_map(|listed| match listed {
                 record::Record::Joined { row, into } => Some((*row, *into)),
                 record::Record::Tightened { .. }
+                | record::Record::CliqueTightened { .. }
                 | record::Record::ProbedTightened { .. }
                 | record::Record::RowRemoved { .. }
                 | record::Record::SideDropped { .. }
@@ -580,9 +582,8 @@ impl Emit {
         let mut shifted_objectives = Vec::new();
         for listed in working.objectives() {
             let own: Vec<(column::Id, i64)> = listed
-                .terms()
                 .iter()
-                .map(|(slot, a)| (column::Id::new(*slot), *a))
+                .map(|(slot, a)| (column::Id::new(slot), a))
                 .collect();
             let (terms, folded_constant) = fold(&own)?;
             if folded_constant != 0 {

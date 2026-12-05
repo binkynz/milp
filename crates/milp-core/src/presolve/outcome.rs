@@ -155,12 +155,28 @@ impl Infeasible {
 pub enum Contradiction {
     /// Row whose activity interval over active variable bounds misses its constraint range.
     Row(row::Id),
+    /// Row whose clique-partitioned activity interval over active bounds misses its range.
+    CliqueRow {
+        /// Row whose clique-bounded activity is infeasible against its range.
+        row: row::Id,
+        /// Optional single clique witness row, or `None` when a multi-clique partition is used.
+        witness: Option<row::Id>,
+    },
     /// Row whose implied bound on `column` crosses the column's opposite bound.
     Column {
         /// Column whose bounds became empty.
         column: column::Id,
         /// Row implying the conflicting bound.
         row: row::Id,
+    },
+    /// Row whose clique-partitioned implied bound on `column` crosses the column's opposite bound.
+    CliqueColumn {
+        /// Column whose bounds became empty.
+        column: column::Id,
+        /// Row implying the conflicting clique-bounded bound.
+        row: row::Id,
+        /// Optional single clique witness row, or `None` when a multi-clique partition is used.
+        witness: Option<row::Id>,
     },
     /// All-integer row whose right-hand range contains no multiple of its coefficient GCD.
     RowDivisor {

@@ -28,6 +28,19 @@ pub enum Record {
         /// Row whose activity implied the bound.
         row: row::Id,
     },
+    /// Column bound narrowed by clique-partitioned row activity over active bounds.
+    CliqueTightened {
+        /// Column whose bound was narrowed.
+        column: column::Id,
+        /// Which side of the column's bounds was tightened.
+        side: Side,
+        /// New bound value adopted.
+        value: i64,
+        /// Row whose clique-partitioned activity implied the bound.
+        row: row::Id,
+        /// Optional single clique witness row, or `None` when a multi-clique partition is used.
+        witness: Option<row::Id>,
+    },
     /// Column bound narrowed because both branches of a binary probe imply at least this bound.
     ProbedTightened {
         /// Column whose bound was narrowed.

@@ -37,6 +37,16 @@ impl Implied {
         };
         let rest_least = rest(least, span.least(), open_least);
         let rest_most = rest(most, span.most(), open_most);
+
+        Implied::from_rest((rest_least, rest_most), sides, a, kind)
+    }
+
+    pub(crate) fn from_rest(
+        (rest_least, rest_most): (Option<i128>, Option<i128>),
+        sides: (Option<i128>, Option<i128>),
+        a: i64,
+        kind: core_column::Integrality,
+    ) -> [Option<(record::Side, i128)>; 2] {
         let a = i128::from(a);
         let (lower, upper) = sides;
         let from_upper = upper.zip(rest_least).and_then(|(upper, rest)| {

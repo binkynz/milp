@@ -55,6 +55,13 @@ pub(crate) enum Change {
         value: i64,
         row: row::Id,
     },
+    CliqueTighten {
+        column: column::Id,
+        side: record::Side,
+        value: i64,
+        row: row::Id,
+        witness: Option<row::Id>,
+    },
     ProbeTighten {
         column: column::Id,
         side: record::Side,

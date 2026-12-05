@@ -454,6 +454,23 @@ pub(crate) mod probe {
     // Maximum number of probing rounds per presolve invocation.
     pub(crate) const MAX_PROBE_ROUNDS: u32 = 4;
 
+    // Maximum number of bounded-integer shaving rounds per presolve invocation.
+    pub(crate) const MAX_INT_PROBE_ROUNDS: u32 = 2;
+
+    // Whether bounded-integer probing runs in a probing round.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum IntProbePolicy {
+        Skip,
+        Run,
+    }
+
+    // Whether bounded-integer probing tightened or fixed any column in the current round.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum IntProbeYield {
+        None,
+        Tightened,
+    }
+
     // Maximum live non-`Aside` incident degree for a binary column to be considered as a probe
     // candidate, strictly below `MAX_BRANCH_ENTRIES` so one dense binary cannot starve smaller ones.
     pub(crate) const MAX_CANDIDATE_DEGREE: usize = 2_048;
@@ -1378,15 +1395,16 @@ pub(crate) mod reshape {
         use crate::presolve::working::row::{open, span};
         use crate::presolve::working::substitute::{self, merge};
 
-        // One working objective's current terms, accumulated substitution offset, whether any level
-        // referencing it carries a level row (which pins its terms), and whether `terms` is strictly
-        // sorted by column slot.
+        // One working objective's current terms stored deterministically by column slot,
+        // accumulated substitution offset, whether any level referencing it carries a level row
+        // (which pins its terms), and optionally cached exact activity/fixed-sum totals for
+        // `O((1 + |formula|) * log obj_len)` substitution checks and commits.
         #[derive(Clone, Debug, PartialEq, Eq)]
         pub(crate) struct WorkingObjective {
-            terms: Vec<(u32, i64)>,
+            terms: BTreeMap<u32, i64>,
             offset: i128,
             guard: ObjectiveGuard,
-            sorted: bool,
+            activity: Option<ObjectiveActivity>,
         }
 
         // Whether a working objective may be rewritten by equality substitution or is pinned by a level
@@ -1397,7 +1415,8 @@ pub(crate) mod reshape {
             Pinned,
         }
 
-        // Verified rewritten working objective produced by substituting one column.
+        // Verified rewritten working objective produced by substituting one column in tests.
+        #[cfg(test)]
         #[derive(Clone, Debug, PartialEq, Eq)]
         pub(crate) struct RewrittenObjective {
             pub(crate) terms: Vec<(u32, i64)>,
@@ -1405,13 +1424,119 @@ pub(crate) mod reshape {
         }
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        enum SubstituteMode {
-            CheckOnly,
-            Apply,
+        struct ObjectiveActivity {
+            fixed_sum: i128,
+            act_min: i128,
+            act_max: i128,
+            open_min: u32,
+            open_max: u32,
+        }
+
+        impl ObjectiveActivity {
+            fn compute(
+                terms: &BTreeMap<u32, i64>,
+                boxes: &[column::Bounds],
+                opens: &[open::Open],
+            ) -> Option<ObjectiveActivity> {
+                let mut total = ObjectiveActivity {
+                    fixed_sum: 0,
+                    act_min: 0,
+                    act_max: 0,
+                    open_min: 0,
+                    open_max: 0,
+                };
+                for (&slot, &coeff) in terms {
+                    let contrib = ObjectiveActivity::term(slot, coeff, boxes, opens)?;
+                    total = total.add(contrib)?;
+                }
+
+                Some(total)
+            }
+
+            fn term(
+                slot: u32,
+                coeff: i64,
+                boxes: &[column::Bounds],
+                opens: &[open::Open],
+            ) -> Option<ObjectiveActivity> {
+                let idx = usize::try_from(slot).ok()?;
+                let listed = *boxes.get(idx)?;
+                let free = open::Open::at(opens, idx);
+
+                ObjectiveActivity::term_state(coeff, listed, free)
+            }
+
+            fn term_state(
+                coeff: i64,
+                listed: column::Bounds,
+                free: open::Open,
+            ) -> Option<ObjectiveActivity> {
+                if coeff == 0 {
+                    return Some(ObjectiveActivity {
+                        fixed_sum: 0,
+                        act_min: 0,
+                        act_max: 0,
+                        open_min: 0,
+                        open_max: 0,
+                    });
+                }
+                if listed.lower() == listed.upper() && !free.any() {
+                    let fixed_sum = i128::from(coeff).checked_mul(i128::from(listed.lower()))?;
+                    return Some(ObjectiveActivity {
+                        fixed_sum,
+                        act_min: 0,
+                        act_max: 0,
+                        open_min: 0,
+                        open_max: 0,
+                    });
+                }
+                let (t_min, t_max) = span::Span::reach(coeff, listed, free);
+
+                Some(ObjectiveActivity {
+                    fixed_sum: 0,
+                    act_min: t_min.unwrap_or(0),
+                    act_max: t_max.unwrap_or(0),
+                    open_min: u32::from(t_min.is_none()),
+                    open_max: u32::from(t_max.is_none()),
+                })
+            }
+
+            fn add(self, other: ObjectiveActivity) -> Option<ObjectiveActivity> {
+                Some(ObjectiveActivity {
+                    fixed_sum: self.fixed_sum.checked_add(other.fixed_sum)?,
+                    act_min: self.act_min.checked_add(other.act_min)?,
+                    act_max: self.act_max.checked_add(other.act_max)?,
+                    open_min: self.open_min.checked_add(other.open_min)?,
+                    open_max: self.open_max.checked_add(other.open_max)?,
+                })
+            }
+
+            fn sub(self, other: ObjectiveActivity) -> Option<ObjectiveActivity> {
+                Some(ObjectiveActivity {
+                    fixed_sum: self.fixed_sum.checked_sub(other.fixed_sum)?,
+                    act_min: self.act_min.checked_sub(other.act_min)?,
+                    act_max: self.act_max.checked_sub(other.act_max)?,
+                    open_min: self.open_min.checked_sub(other.open_min)?,
+                    open_max: self.open_max.checked_sub(other.open_max)?,
+                })
+            }
+
+            fn within_limit(self) -> bool {
+                let limit = i128::from(column::Bounds::LIMIT).unsigned_abs();
+                (self.open_min == 0 && self.act_min.unsigned_abs() > limit)
+                    || (self.open_max == 0 && self.act_max.unsigned_abs() > limit)
+            }
+        }
+
+        // Incremental objective patch of size `O(1 + |formula|)` applied in `O((1 + |formula|) * log obj_len)`.
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub(crate) struct ObjectivePatch {
+            updates: Vec<(u32, Option<i64>)>,
+            new_offset: i128,
+            new_activity: Option<ObjectiveActivity>,
         }
 
         struct ObjectiveAccum {
-            new_terms: Option<Vec<(u32, i64)>>,
             fixed_sum: i128,
             act_min: i128,
             act_max: i128,
@@ -1420,12 +1545,8 @@ pub(crate) mod reshape {
         }
 
         impl ObjectiveAccum {
-            fn new(mode: SubstituteMode, capacity: usize) -> ObjectiveAccum {
+            fn new() -> ObjectiveAccum {
                 ObjectiveAccum {
-                    new_terms: match mode {
-                        SubstituteMode::Apply => Some(Vec::with_capacity(capacity)),
-                        SubstituteMode::CheckOnly => None,
-                    },
                     fixed_sum: 0,
                     act_min: 0,
                     act_max: 0,
@@ -1440,9 +1561,9 @@ pub(crate) mod reshape {
                 val: i128,
                 boxes: &[column::Bounds],
                 opens: &[open::Open],
-            ) -> Option<()> {
+            ) -> Option<Option<i64>> {
                 if val == 0 {
-                    return Some(());
+                    return Some(None);
                 }
                 let coeff = substitute::SubMath::checked_coeff(val, substitute::Limits::Enforced)?;
                 let idx = usize::try_from(slot).ok()?;
@@ -1462,31 +1583,63 @@ pub(crate) mod reshape {
                         None => self.open_max = self.open_max.saturating_add(1),
                     }
                 }
-                if let Some(terms) = &mut self.new_terms {
-                    terms.push((slot, coeff));
-                }
 
-                Some(())
-            }
-
-            fn into_terms(self) -> Vec<(u32, i64)> {
-                self.new_terms.unwrap_or_default()
+                Some(Some(coeff))
             }
         }
 
         impl WorkingObjective {
+            #[cfg(test)]
             pub(crate) fn new(terms: Vec<(u32, i64)>, guard: ObjectiveGuard) -> WorkingObjective {
-                let sorted = merge::is_strictly_sorted(&terms);
+                let map = WorkingObjective::fold_terms(terms);
+
                 WorkingObjective {
-                    terms,
+                    terms: map,
                     offset: 0,
                     guard,
-                    sorted,
+                    activity: None,
                 }
             }
 
-            pub(crate) fn terms(&self) -> &[(u32, i64)] {
-                &self.terms
+            pub(crate) fn with_activity(
+                terms: Vec<(u32, i64)>,
+                guard: ObjectiveGuard,
+                boxes: &[column::Bounds],
+                opens: &[open::Open],
+            ) -> WorkingObjective {
+                let map = WorkingObjective::fold_terms(terms);
+                let activity = ObjectiveActivity::compute(&map, boxes, opens);
+
+                WorkingObjective {
+                    terms: map,
+                    offset: 0,
+                    guard,
+                    activity,
+                }
+            }
+
+            fn fold_terms(terms: Vec<(u32, i64)>) -> BTreeMap<u32, i64> {
+                let mut map: BTreeMap<u32, i64> = BTreeMap::new();
+                for (slot, coeff) in terms {
+                    map.entry(slot)
+                        .and_modify(|prev| *prev = prev.saturating_add(coeff))
+                        .or_insert(coeff);
+                }
+
+                map
+            }
+
+            pub(crate) fn len(&self) -> usize {
+                self.terms.len()
+            }
+
+            pub(crate) fn iter(&self) -> impl Iterator<Item = (u32, i64)> + '_ {
+                self.terms.iter().map(|(&slot, &coeff)| (slot, coeff))
+            }
+
+            #[cfg(test)]
+            pub(crate) fn to_terms(&self) -> Vec<(u32, i64)> {
+                self.iter().collect()
             }
 
             pub(crate) fn offset(&self) -> i128 {
@@ -1498,23 +1651,227 @@ pub(crate) mod reshape {
             }
 
             pub(crate) fn contains(&self, col: u32) -> bool {
-                if self.sorted {
-                    self.terms
-                        .binary_search_by_key(&col, |(slot, _)| *slot)
-                        .is_ok()
-                } else {
-                    self.terms.iter().any(|(slot, _)| *slot == col)
-                }
+                self.terms.contains_key(&col)
             }
 
+            pub(crate) fn update_column_activity(
+                &mut self,
+                slot: u32,
+                old_state: (column::Bounds, open::Open),
+                new_state: (column::Bounds, open::Open),
+            ) {
+                let Some(act) = self.activity else {
+                    return;
+                };
+                let Some(&coeff) = self.terms.get(&slot) else {
+                    return;
+                };
+                let next = ObjectiveActivity::term_state(coeff, old_state.0, old_state.1)
+                    .and_then(|old_c| act.sub(old_c))
+                    .and_then(|rest| {
+                        ObjectiveActivity::term_state(coeff, new_state.0, new_state.1)
+                            .and_then(|new_c| rest.add(new_c))
+                    });
+                self.activity = next;
+            }
+
+            #[cfg(test)]
             pub(crate) fn rewrite(&mut self, terms: Vec<(u32, i64)>, offset: i128) {
-                self.sorted = merge::is_strictly_sorted(&terms);
-                self.terms = terms;
+                self.terms = WorkingObjective::fold_terms(terms);
                 self.offset = offset;
+                self.activity = None;
             }
 
-            // Check whether `formula` can be substituted into this working objective without allocating
-            // rewritten terms.
+            // Prepare an `O((1 + |formula|) * log obj_len)` substitution patch when cached
+            // activity is available, falling back to full accumulation only when uncached or on
+            // `i128` overflow.
+            pub(crate) fn prepare_patch(
+                &self,
+                boxes: &[column::Bounds],
+                opens: &[open::Open],
+                formula: &substitute::Formula,
+                level_base_offsets: &[i128],
+            ) -> Option<ObjectivePatch> {
+                if let Some(base_act) = self.activity
+                    && let Some(patch) =
+                        self.prepare_patch_fast(base_act, boxes, opens, formula, level_base_offsets)
+                {
+                    return Some(patch);
+                }
+
+                let pivot_slot = formula.column.get();
+                let &w_k_i64 = self.terms.get(&pivot_slot)?;
+                let w_k = i128::from(w_k_i64);
+                let mut acc = ObjectiveAccum::new();
+                let mut updates = Vec::with_capacity(1_usize.saturating_add(formula.terms.len()));
+                updates.push((pivot_slot, None));
+                let mut formula_deltas: BTreeMap<u32, i128> = BTreeMap::new();
+                if w_k != 0 {
+                    for &(j, c_j) in &formula.terms {
+                        let delta = w_k.checked_mul(i128::from(c_j))?;
+                        let entry = formula_deltas.entry(j).or_insert(0);
+                        *entry = entry.checked_add(delta)?;
+                    }
+                }
+                for (&slot, &coeff) in &self.terms {
+                    if slot == pivot_slot {
+                        continue;
+                    }
+                    let delta = formula_deltas.remove(&slot).unwrap_or(0);
+                    let val = i128::from(coeff).checked_add(delta)?;
+                    let checked = acc.push(slot, val, boxes, opens)?;
+                    if delta != 0 {
+                        updates.push((slot, checked));
+                    } else if coeff == 0 {
+                        updates.push((slot, None));
+                    }
+                }
+                for (slot, val) in formula_deltas {
+                    if slot == pivot_slot {
+                        if val != 0 {
+                            return None;
+                        }
+                        continue;
+                    }
+                    if let Some(new_c) = acc.push(slot, val, boxes, opens)? {
+                        updates.push((slot, Some(new_c)));
+                    }
+                }
+                let limit = i128::from(column::Bounds::LIMIT).unsigned_abs();
+                if (acc.open_min == 0 && acc.act_min.unsigned_abs() > limit)
+                    || (acc.open_max == 0 && acc.act_max.unsigned_abs() > limit)
+                {
+                    return None;
+                }
+                let offset_delta = w_k.checked_mul(formula.rhs)?;
+                let new_offset = self.offset.checked_add(offset_delta)?;
+                let emitted_offset = new_offset.checked_add(acc.fixed_sum)?;
+                for &base in level_base_offsets {
+                    base.checked_add(emitted_offset)?;
+                }
+
+                Some(ObjectivePatch {
+                    updates,
+                    new_offset,
+                    new_activity: None,
+                })
+            }
+
+            fn prepare_patch_fast(
+                &self,
+                base_act: ObjectiveActivity,
+                boxes: &[column::Bounds],
+                opens: &[open::Open],
+                formula: &substitute::Formula,
+                level_base_offsets: &[i128],
+            ) -> Option<ObjectivePatch> {
+                let pivot_slot = formula.column.get();
+                let &w_k_i64 = self.terms.get(&pivot_slot)?;
+                let w_k = i128::from(w_k_i64);
+                let offset_delta = w_k.checked_mul(formula.rhs)?;
+                let new_offset = self.offset.checked_add(offset_delta)?;
+                let mut act =
+                    base_act.sub(ObjectiveActivity::term(pivot_slot, w_k_i64, boxes, opens)?)?;
+                let mut updates = Vec::with_capacity(1_usize.saturating_add(formula.terms.len()));
+                updates.push((pivot_slot, None));
+                if w_k != 0 {
+                    if merge::is_strictly_sorted(&formula.terms) {
+                        for &(j, c_j) in &formula.terms {
+                            if j == pivot_slot {
+                                return None;
+                            }
+                            if c_j == 0 {
+                                continue;
+                            }
+                            let old_a = self.terms.get(&j).copied();
+                            let delta = w_k.checked_mul(i128::from(c_j))?;
+                            let new_val = i128::from(old_a.unwrap_or(0)).checked_add(delta)?;
+                            if let Some(old_coeff) = old_a {
+                                act =
+                                    act.sub(ObjectiveActivity::term(j, old_coeff, boxes, opens)?)?;
+                            }
+                            if new_val == 0 {
+                                updates.push((j, None));
+                            } else {
+                                let new_coeff = substitute::SubMath::checked_coeff(
+                                    new_val,
+                                    substitute::Limits::Enforced,
+                                )?;
+                                act =
+                                    act.add(ObjectiveActivity::term(j, new_coeff, boxes, opens)?)?;
+                                updates.push((j, Some(new_coeff)));
+                            }
+                        }
+                    } else {
+                        let mut formula_deltas: BTreeMap<u32, i128> = BTreeMap::new();
+                        for &(j, c_j) in &formula.terms {
+                            if j == pivot_slot && c_j != 0 {
+                                return None;
+                            }
+                            if c_j == 0 {
+                                continue;
+                            }
+                            let delta = w_k.checked_mul(i128::from(c_j))?;
+                            let entry = formula_deltas.entry(j).or_insert(0);
+                            *entry = entry.checked_add(delta)?;
+                        }
+                        for (j, delta) in formula_deltas {
+                            let old_a = self.terms.get(&j).copied();
+                            let new_val = i128::from(old_a.unwrap_or(0)).checked_add(delta)?;
+                            if let Some(old_coeff) = old_a {
+                                act =
+                                    act.sub(ObjectiveActivity::term(j, old_coeff, boxes, opens)?)?;
+                            }
+                            if new_val == 0 {
+                                updates.push((j, None));
+                            } else {
+                                let new_coeff = substitute::SubMath::checked_coeff(
+                                    new_val,
+                                    substitute::Limits::Enforced,
+                                )?;
+                                act =
+                                    act.add(ObjectiveActivity::term(j, new_coeff, boxes, opens)?)?;
+                                updates.push((j, Some(new_coeff)));
+                            }
+                        }
+                    }
+                }
+                if act.within_limit() {
+                    return None;
+                }
+                let emitted_offset = new_offset.checked_add(act.fixed_sum)?;
+                for &base in level_base_offsets {
+                    base.checked_add(emitted_offset)?;
+                }
+
+                Some(ObjectivePatch {
+                    updates,
+                    new_offset,
+                    new_activity: Some(act),
+                })
+            }
+
+            pub(crate) fn apply_patch(&mut self, patch: ObjectivePatch) -> Vec<u32> {
+                let mut touched = Vec::with_capacity(patch.updates.len());
+                for (slot, coeff) in patch.updates {
+                    match coeff {
+                        Some(val) if val != 0 => {
+                            self.terms.insert(slot, val);
+                            touched.push(slot);
+                        }
+                        Some(_) | None => {
+                            self.terms.remove(&slot);
+                        }
+                    }
+                }
+                self.offset = patch.new_offset;
+                self.activity = patch.new_activity;
+
+                touched
+            }
+
+            // Check whether `formula` can be substituted into this working objective in
+            // `O((1 + |formula|) * log obj_len)` when cached activity is present.
             pub(crate) fn can_substitute(
                 &self,
                 boxes: &[column::Bounds],
@@ -1522,19 +1879,13 @@ pub(crate) mod reshape {
                 formula: &substitute::Formula,
                 level_base_offsets: &[i128],
             ) -> bool {
-                self.substitute_with_mode(
-                    boxes,
-                    opens,
-                    formula,
-                    level_base_offsets,
-                    SubstituteMode::CheckOnly,
-                )
-                .is_some()
+                self.prepare_patch(boxes, opens, formula, level_base_offsets)
+                    .is_some()
             }
 
-            // Substitute `formula` into this working objective, accumulating any duplicate occurrences of
-            // the pivot or surviving columns in exact `i128` arithmetic and verifying coefficient limits
-            // and offset safety across all levels referencing this objective.
+            // Substitute `formula` into this working objective, returning a full rewritten copy for
+            // verification and tests.
+            #[cfg(test)]
             pub(crate) fn substitute(
                 &self,
                 boxes: &[column::Bounds],
@@ -1542,72 +1893,29 @@ pub(crate) mod reshape {
                 formula: &substitute::Formula,
                 level_base_offsets: &[i128],
             ) -> Option<RewrittenObjective> {
-                self.substitute_with_mode(
-                    boxes,
-                    opens,
-                    formula,
-                    level_base_offsets,
-                    SubstituteMode::Apply,
-                )
-            }
-
-            fn substitute_with_mode(
-                &self,
-                boxes: &[column::Bounds],
-                opens: &[open::Open],
-                formula: &substitute::Formula,
-                level_base_offsets: &[i128],
-                mode: SubstituteMode,
-            ) -> Option<RewrittenObjective> {
                 let pivot_slot = formula.column.get();
-                let (w_k, acc) = if self.sorted && merge::is_strictly_sorted(&formula.terms) {
-                    let pivot_idx = self
-                        .terms
-                        .binary_search_by_key(&pivot_slot, |(slot, _)| *slot)
-                        .ok()?;
-                    let &(_, pivot_coeff) = self.terms.get(pivot_idx)?;
-                    let w_k = i128::from(pivot_coeff);
-                    let formula_len = if w_k == 0 { 0 } else { formula.terms.len() };
-                    let mut acc = ObjectiveAccum::new(
-                        mode,
-                        self.terms
-                            .len()
-                            .saturating_sub(1)
-                            .saturating_add(formula_len),
-                    );
-                    merge::merge_sorted_terms(
-                        &self.terms,
-                        pivot_idx,
-                        w_k,
-                        &formula.terms,
-                        |slot, val| acc.push(slot, val, boxes, opens),
-                    )?;
-                    (w_k, acc)
-                } else {
-                    let mut w_k: Option<i128> = None;
-                    let mut map: BTreeMap<u32, i128> = BTreeMap::new();
-                    for &(slot, coeff) in &self.terms {
-                        if slot == pivot_slot {
-                            w_k = Some(w_k.unwrap_or(0).checked_add(i128::from(coeff))?);
-                        } else {
-                            let entry = map.entry(slot).or_insert(0);
-                            *entry = entry.checked_add(i128::from(coeff))?;
-                        }
+                let &w_k_i64 = self.terms.get(&pivot_slot)?;
+                let w_k = i128::from(w_k_i64);
+                let mut map: BTreeMap<u32, i128> = BTreeMap::new();
+                for (&slot, &coeff) in &self.terms {
+                    if slot != pivot_slot {
+                        map.insert(slot, i128::from(coeff));
                     }
-                    let w_k = w_k?;
-                    if w_k != 0 {
-                        for &(j, c_j) in &formula.terms {
-                            let delta = w_k.checked_mul(i128::from(c_j))?;
-                            let entry = map.entry(j).or_insert(0);
-                            *entry = entry.checked_add(delta)?;
-                        }
+                }
+                if w_k != 0 {
+                    for &(j, c_j) in &formula.terms {
+                        let delta = w_k.checked_mul(i128::from(c_j))?;
+                        let entry = map.entry(j).or_insert(0);
+                        *entry = entry.checked_add(delta)?;
                     }
-                    let mut acc = ObjectiveAccum::new(mode, map.len());
-                    for (slot, val) in map {
-                        acc.push(slot, val, boxes, opens)?;
+                }
+                let mut acc = ObjectiveAccum::new();
+                let mut new_terms = Vec::with_capacity(map.len());
+                for (slot, val) in map {
+                    if let Some(coeff) = acc.push(slot, val, boxes, opens)? {
+                        new_terms.push((slot, coeff));
                     }
-                    (w_k, acc)
-                };
+                }
                 let limit = i128::from(column::Bounds::LIMIT).unsigned_abs();
                 if (acc.open_min == 0 && acc.act_min.unsigned_abs() > limit)
                     || (acc.open_max == 0 && acc.act_max.unsigned_abs() > limit)
@@ -1622,7 +1930,7 @@ pub(crate) mod reshape {
                 }
 
                 Some(RewrittenObjective {
-                    terms: acc.into_terms(),
+                    terms: new_terms,
                     offset: new_offset,
                 })
             }
@@ -1674,12 +1982,12 @@ pub(crate) mod reshape {
             }
 
             #[test]
-            fn sorted_flag_and_contains_track_new_and_rewrite() {
+            fn map_lookup_and_contains_track_new_and_rewrite() {
                 let mut obj = objective::WorkingObjective::new(
                     vec![(1, 3), (4, -2), (7, 5)],
                     objective::ObjectiveGuard::Open,
                 );
-                assert!(obj.sorted);
+                assert_eq!(obj.len(), 3);
                 assert!(obj.contains(1));
                 assert!(obj.contains(4));
                 assert!(obj.contains(7));
@@ -1688,13 +1996,13 @@ pub(crate) mod reshape {
                 assert!(!obj.contains(8));
 
                 obj.rewrite(vec![(7, 5), (1, 3)], 12);
-                assert!(!obj.sorted);
+                assert_eq!(obj.to_terms(), vec![(1, 3), (7, 5)]);
                 assert!(obj.contains(1));
                 assert!(obj.contains(7));
                 assert!(!obj.contains(4));
 
                 obj.rewrite(vec![(2, 1), (5, -4)], -3);
-                assert!(obj.sorted);
+                assert_eq!(obj.to_terms(), vec![(2, 1), (5, -4)]);
                 assert!(obj.contains(2));
                 assert!(obj.contains(5));
                 assert!(!obj.contains(1));
@@ -1993,7 +2301,7 @@ pub(crate) mod reshape {
                             .ok_or("off")?,
                     );
                     obj_fast.rewrite(obj_terms, init_offset);
-                    obj_slow.rewrite(obj_slow.terms().to_vec(), init_offset);
+                    obj_slow.rewrite(obj_slow.to_terms(), init_offset);
                     let bases = [100_i128, -50_i128];
 
                     let fast = obj_fast.substitute(&boxes, &opens, &formula, &bases);
@@ -2010,6 +2318,22 @@ pub(crate) mod reshape {
                         obj_slow.can_substitute(&boxes, &opens, &formula, &bases),
                         slow_o.is_some()
                     );
+                    let mut obj_act = objective::WorkingObjective::with_activity(
+                        obj_fast.to_terms(),
+                        objective::ObjectiveGuard::Open,
+                        &boxes,
+                        &opens,
+                    );
+                    obj_act.offset = init_offset;
+                    let patch = obj_act.prepare_patch(&boxes, &opens, &formula, &bases);
+                    assert_eq!(patch.is_some(), fast.is_some());
+                    if let (Some(p), Some(expected)) = (patch, fast) {
+                        let _ = obj_act.apply_patch(p);
+                        let actual: Vec<(u32, i64)> =
+                            obj_act.iter().filter(|&(_, c)| c != 0).collect();
+                        assert_eq!(actual, expected.terms);
+                        assert_eq!(obj_act.offset(), expected.offset);
+                    }
                 }
 
                 Ok(())
@@ -2050,7 +2374,7 @@ pub(crate) mod reshape {
         // its own left at 0, so every span reads the pair's sum on the other's term alone.
         pub(crate) fn merge(&mut self, column: column::Id, into: column::Id) -> bool {
             let boxes = &self.working.columns.boxes;
-            let (Some(own), Some(other)) = (boxes.get(column.slot()), boxes.get(into.slot()))
+            let (Some(&own), Some(&other)) = (boxes.get(column.slot()), boxes.get(into.slot()))
             else {
                 return false;
             };
@@ -2068,12 +2392,21 @@ pub(crate) mod reshape {
             else {
                 return false;
             };
+            let into_open = open::Open::at(&self.working.columns.opens, into.slot());
+            let own_open = open::Open::at(&self.working.columns.opens, column.slot());
             if let Some(listed) = self.working.columns.boxes.get_mut(into.slot()) {
                 *listed = summed;
             }
             if let Some(listed) = self.working.columns.boxes.get_mut(column.slot()) {
                 *listed = zero;
             }
+            self.working.refresh_objective_column(
+                into.get(),
+                (other, into_open),
+                (summed, into_open),
+            );
+            self.working
+                .refresh_objective_column(column.get(), (own, own_open), (zero, own_open));
             self.working.journal.records.push(record::Record::Merged {
                 column,
                 into,
@@ -2195,8 +2528,8 @@ pub(crate) mod reshape {
         fn fix_column(&mut self, column: column::Id, value: i64, fixing: record::Fixing) -> bool {
             let fixed = engine_column::Bounds::new(value, value).ok();
             let free = open::Open::at(&self.working.columns.opens, column.slot());
-            let (Some(fixed), Some(listed)) =
-                (fixed, self.working.columns.boxes.get_mut(column.slot()))
+            let (Some(fixed), Some(&old_bounds)) =
+                (fixed, self.working.columns.boxes.get(column.slot()))
             else {
                 return false;
             };
@@ -2206,15 +2539,22 @@ pub(crate) mod reshape {
             if fixing != record::Fixing::Dual && free.any() {
                 return false;
             }
-            let in_range =
-                (free.lower || listed.lower() <= value) && (free.upper || value <= listed.upper());
-            if !(in_range && (free.any() || listed.lower() < listed.upper())) {
+            let in_range = (free.lower || old_bounds.lower() <= value)
+                && (free.upper || value <= old_bounds.upper());
+            if !(in_range && (free.any() || old_bounds.lower() < old_bounds.upper())) {
                 return false;
             }
-            *listed = fixed;
+            if let Some(listed) = self.working.columns.boxes.get_mut(column.slot()) {
+                *listed = fixed;
+            }
             if let Some(flags) = self.working.columns.opens.get_mut(column.slot()) {
                 *flags = open::Open::NONE;
             }
+            self.working.refresh_objective_column(
+                column.get(),
+                (old_bounds, free),
+                (fixed, open::Open::NONE),
+            );
             self.working.journal.records.push(record::Record::Fixed {
                 column,
                 value,
@@ -2293,7 +2633,7 @@ pub(crate) mod reshape {
                 row: crate::model::row::Id,
             ) -> Result<bool, outcome::Contradiction> {
                 let free = open::Open::at(&self.working.columns.opens, column.slot());
-                let Some(listed) = self.working.columns.boxes.get_mut(column.slot()) else {
+                let Some(&old_bounds) = self.working.columns.boxes.get(column.slot()) else {
                     return Ok(false);
                 };
                 if free.any() && value.unsigned_abs() > engine_column::Bounds::LIMIT.unsigned_abs()
@@ -2301,11 +2641,11 @@ pub(crate) mod reshape {
                     return Ok(false);
                 }
                 let (lower, upper) = match side {
-                    record::Side::Lower if free.lower || value > listed.lower() => {
-                        (value, listed.upper())
+                    record::Side::Lower if free.lower || value > old_bounds.lower() => {
+                        (value, old_bounds.upper())
                     }
-                    record::Side::Upper if free.upper || value < listed.upper() => {
-                        (listed.lower(), value)
+                    record::Side::Upper if free.upper || value < old_bounds.upper() => {
+                        (old_bounds.lower(), value)
                     }
                     record::Side::Lower | record::Side::Upper => return Ok(false),
                 };
@@ -2313,18 +2653,29 @@ pub(crate) mod reshape {
                     return Err(outcome::Contradiction::Column { column, row });
                 };
 
-                *listed = narrowed;
-                if let Some(flags) = self.working.columns.opens.get_mut(column.slot()) {
-                    let taken = match side {
-                        record::Side::Lower => std::mem::take(&mut flags.lower),
-                        record::Side::Upper => std::mem::take(&mut flags.upper),
-                    };
-                    self.working.journal.adopted = self
-                        .working
-                        .journal
-                        .adopted
-                        .saturating_add(u64::from(taken));
+                if let Some(listed) = self.working.columns.boxes.get_mut(column.slot()) {
+                    *listed = narrowed;
                 }
+                let new_free =
+                    if let Some(flags) = self.working.columns.opens.get_mut(column.slot()) {
+                        let taken = match side {
+                            record::Side::Lower => std::mem::take(&mut flags.lower),
+                            record::Side::Upper => std::mem::take(&mut flags.upper),
+                        };
+                        self.working.journal.adopted = self
+                            .working
+                            .journal
+                            .adopted
+                            .saturating_add(u64::from(taken));
+                        *flags
+                    } else {
+                        free
+                    };
+                self.working.refresh_objective_column(
+                    column.get(),
+                    (old_bounds, free),
+                    (narrowed, new_free),
+                );
                 self.working
                     .journal
                     .records
@@ -2333,6 +2684,77 @@ pub(crate) mod reshape {
                         side,
                         value,
                         row,
+                    });
+                Ok(true)
+            }
+
+            // Narrow one column's bound from clique-partitioned row activity; a value past the
+            // opposite bound proves the row unreachable under clique bounds.
+            pub(crate) fn clique_tighten(
+                self,
+                column: column::Id,
+                side: record::Side,
+                value: i64,
+                row: crate::model::row::Id,
+                witness: Option<crate::model::row::Id>,
+            ) -> Result<bool, outcome::Contradiction> {
+                let free = open::Open::at(&self.working.columns.opens, column.slot());
+                let Some(&old_bounds) = self.working.columns.boxes.get(column.slot()) else {
+                    return Ok(false);
+                };
+                if free.any() && value.unsigned_abs() > engine_column::Bounds::LIMIT.unsigned_abs()
+                {
+                    return Ok(false);
+                }
+                let (lower, upper) = match side {
+                    record::Side::Lower if free.lower || value > old_bounds.lower() => {
+                        (value, old_bounds.upper())
+                    }
+                    record::Side::Upper if free.upper || value < old_bounds.upper() => {
+                        (old_bounds.lower(), value)
+                    }
+                    record::Side::Lower | record::Side::Upper => return Ok(false),
+                };
+                let Ok(narrowed) = engine_column::Bounds::new(lower, upper) else {
+                    return Err(outcome::Contradiction::CliqueColumn {
+                        column,
+                        row,
+                        witness,
+                    });
+                };
+
+                if let Some(listed) = self.working.columns.boxes.get_mut(column.slot()) {
+                    *listed = narrowed;
+                }
+                let new_free =
+                    if let Some(flags) = self.working.columns.opens.get_mut(column.slot()) {
+                        let taken = match side {
+                            record::Side::Lower => std::mem::take(&mut flags.lower),
+                            record::Side::Upper => std::mem::take(&mut flags.upper),
+                        };
+                        self.working.journal.adopted = self
+                            .working
+                            .journal
+                            .adopted
+                            .saturating_add(u64::from(taken));
+                        *flags
+                    } else {
+                        free
+                    };
+                self.working.refresh_objective_column(
+                    column.get(),
+                    (old_bounds, free),
+                    (narrowed, new_free),
+                );
+                self.working
+                    .journal
+                    .records
+                    .push(record::Record::CliqueTightened {
+                        column,
+                        side,
+                        value,
+                        row,
+                        witness,
                     });
                 Ok(true)
             }
@@ -2375,33 +2797,44 @@ pub(crate) mod reshape {
                 {
                     return false;
                 }
-                let Some(listed) = self.working.columns.boxes.get_mut(column.slot()) else {
+                let Some(&old_bounds) = self.working.columns.boxes.get(column.slot()) else {
                     return false;
                 };
                 let (lower, upper) = match side {
-                    record::Side::Lower if free.lower || value > listed.lower() => {
-                        (value, listed.upper())
+                    record::Side::Lower if free.lower || value > old_bounds.lower() => {
+                        (value, old_bounds.upper())
                     }
-                    record::Side::Upper if free.upper || value < listed.upper() => {
-                        (listed.lower(), value)
+                    record::Side::Upper if free.upper || value < old_bounds.upper() => {
+                        (old_bounds.lower(), value)
                     }
                     record::Side::Lower | record::Side::Upper => return false,
                 };
                 let Ok(narrowed) = engine_column::Bounds::new(lower, upper) else {
                     return false;
                 };
-                *listed = narrowed;
-                if let Some(flags) = self.working.columns.opens.get_mut(column.slot()) {
-                    let taken = match side {
-                        record::Side::Lower => std::mem::take(&mut flags.lower),
-                        record::Side::Upper => std::mem::take(&mut flags.upper),
-                    };
-                    self.working.journal.adopted = self
-                        .working
-                        .journal
-                        .adopted
-                        .saturating_add(u64::from(taken));
+                if let Some(listed) = self.working.columns.boxes.get_mut(column.slot()) {
+                    *listed = narrowed;
                 }
+                let new_free =
+                    if let Some(flags) = self.working.columns.opens.get_mut(column.slot()) {
+                        let taken = match side {
+                            record::Side::Lower => std::mem::take(&mut flags.lower),
+                            record::Side::Upper => std::mem::take(&mut flags.upper),
+                        };
+                        self.working.journal.adopted = self
+                            .working
+                            .journal
+                            .adopted
+                            .saturating_add(u64::from(taken));
+                        *flags
+                    } else {
+                        free
+                    };
+                self.working.refresh_objective_column(
+                    column.get(),
+                    (old_bounds, free),
+                    (narrowed, new_free),
+                );
                 self.working
                     .journal
                     .records
@@ -2418,31 +2851,40 @@ pub(crate) mod reshape {
             // Fix a bounded integer column (`0 < upper - lower <= MAX_INT_PROBE_SPAN`) to `value`
             // after proving all other values in `[lower, upper]` infeasible.
             pub(crate) fn probe_fix(self, column: column::Id, value: i64) -> bool {
+                let free = open::Open::at(&self.working.columns.opens, column.slot());
                 if self.working.is_substituted(column.slot())
                     || self.working.columns.integrality.get(column.slot())
                         != Some(&column::Integrality::Integer)
-                    || open::Open::at(&self.working.columns.opens, column.slot()).any()
+                    || free.any()
                 {
                     return false;
                 }
                 let Ok(fixed) = engine_column::Bounds::new(value, value) else {
                     return false;
                 };
-                let Some(listed) = self.working.columns.boxes.get_mut(column.slot()) else {
+                let Some(&old_bounds) = self.working.columns.boxes.get(column.slot()) else {
                     return false;
                 };
-                let Some(span) = i128::from(listed.upper()).checked_sub(i128::from(listed.lower()))
+                let Some(span) =
+                    i128::from(old_bounds.upper()).checked_sub(i128::from(old_bounds.lower()))
                 else {
                     return false;
                 };
                 if span <= 0
                     || span > probe::MAX_INT_PROBE_SPAN
-                    || value < listed.lower()
-                    || value > listed.upper()
+                    || value < old_bounds.lower()
+                    || value > old_bounds.upper()
                 {
                     return false;
                 }
-                *listed = fixed;
+                if let Some(listed) = self.working.columns.boxes.get_mut(column.slot()) {
+                    *listed = fixed;
+                }
+                self.working.refresh_objective_column(
+                    column.get(),
+                    (old_bounds, free),
+                    (fixed, free),
+                );
                 self.working.journal.records.push(record::Record::Fixed {
                     column,
                     value,
@@ -3259,7 +3701,7 @@ pub(crate) mod rewrite {
                 &self.working.columns.integrality,
             )
             .map_or(0, |(_, live, _)| live.len());
-            let formula = substitute::SubMath::extract_unit_formula(
+            let formula = substitute::SubMath::extract_divisible_formula(
                 defining.terms(),
                 defining.lower(),
                 defining.upper(),
@@ -3399,11 +3841,14 @@ pub(crate) mod rewrite {
                 return false;
             }
 
-            let mut obj_updates: Vec<(usize, objective::RewrittenObjective)> = Vec::new();
+            let mut obj_updates: Vec<(usize, objective::ObjectivePatch)> = Vec::new();
             let mut obj_read = 0_u64;
+            let formula_charge =
+                1_u64.saturating_add(u64::try_from(formula.terms.len()).unwrap_or(u64::MAX));
             for (obj_idx, obj) in self.working.matrix.objectives.iter().enumerate() {
-                let obj_len = u64::try_from(obj.terms().len()).unwrap_or(u64::MAX);
-                obj_read = obj_read.saturating_add(obj_len);
+                let obj_len = u64::try_from(obj.len()).unwrap_or(u64::MAX);
+                let log_cost = u64::from(obj_len.max(1).ilog2()).saturating_add(1);
+                obj_read = obj_read.saturating_add(log_cost);
                 if !obj.contains(column.get()) {
                     continue;
                 }
@@ -3417,8 +3862,8 @@ pub(crate) mod rewrite {
                     .objective_levels
                     .get(obj_idx)
                     .map_or(&[][..], Vec::as_slice);
-                obj_read = obj_read.saturating_add(obj_len);
-                let Some(rewritten) = obj.substitute(
+                obj_read = obj_read.saturating_add(log_cost.saturating_mul(formula_charge));
+                let Some(patch) = obj.prepare_patch(
                     &self.working.columns.boxes,
                     &self.working.columns.opens,
                     &formula,
@@ -3427,7 +3872,7 @@ pub(crate) mod rewrite {
                     self.working.charge(obj_read);
                     return false;
                 };
-                obj_updates.push((obj_idx, rewritten));
+                obj_updates.push((obj_idx, patch));
             }
             self.working.charge(obj_read);
 
@@ -3437,18 +3882,20 @@ pub(crate) mod rewrite {
                 self.working.journal.rewritten.push(other_id.get());
             }
             let mut obj_write = 0_u64;
-            for (obj_idx, rewritten) in obj_updates {
-                obj_write = obj_write
-                    .saturating_add(u64::try_from(rewritten.terms.len()).unwrap_or(u64::MAX));
-                for &(col_slot, _) in &rewritten.terms {
+            for (obj_idx, patch) in obj_updates {
+                let touched = if let Some(obj) = self.working.matrix.objectives.get_mut(obj_idx) {
+                    obj.apply_patch(patch)
+                } else {
+                    Vec::new()
+                };
+                obj_write =
+                    obj_write.saturating_add(u64::try_from(touched.len()).unwrap_or(u64::MAX));
+                for col_slot in touched {
                     if let Ok(idx) = usize::try_from(col_slot)
                         && let Some(entry) = self.working.columns.costs.get_mut(idx)
                     {
                         *entry = cost::Cost::Named;
                     }
-                }
-                if let Some(obj) = self.working.matrix.objectives.get_mut(obj_idx) {
-                    obj.rewrite(rewritten.terms, rewritten.offset);
                 }
             }
             self.working.charge(obj_write);
@@ -4849,7 +5296,7 @@ pub(crate) mod substitute {
                     == Some(&column::Integrality::Integer)
             });
             for &(col, a_k) in &live {
-                if a_k != 1 && a_k != -1 {
+                if a_k == 0 {
                     continue;
                 }
                 let Ok(idx) = usize::try_from(col) else {
@@ -4882,11 +5329,11 @@ pub(crate) mod substitute {
             false
         }
 
-        // Extract and verify a unit-pivot implied-free substitution formula for `column` from an
-        // equality row. Under `Limits::Enforced`, enforces `2 <= live_len <= MAX_LIVE_LEN` and engine
-        // coefficient magnitude limits; under `Limits::Replay`, checks mathematical validity
-        // independent of heuristic caps.
-        pub(crate) fn extract_unit_formula(
+        // Extract and verify a divisible-pivot implied-free substitution formula for `column` from
+        // an equality row. Under `Limits::Enforced`, enforces `2 <= live_len <= MAX_DEG2_LIVE_LEN`
+        // and engine coefficient magnitude limits; under `Limits::Replay`, checks mathematical
+        // validity independent of heuristic caps.
+        pub(crate) fn extract_divisible_formula(
             terms: &[(u32, i64)],
             lower: Option<i128>,
             upper: Option<i128>,
@@ -4917,7 +5364,7 @@ pub(crate) mod substitute {
                 }
             }
             let a_k = pivot_coeff?;
-            if a_k != 1 && a_k != -1 {
+            if a_k == 0 {
                 return None;
             }
             if kind_k == column::Integrality::Integer && !(fixed_all_int && live_all_int) {
@@ -4927,8 +5374,8 @@ pub(crate) mod substitute {
             SubMath::build_implied_free(eff_rhs, &live, column, a_k, boxes, opens, limits)
         }
 
-        // Build and verify an implied-free formula for `col_k` with unit coefficient `a_k` from an
-        // already-folded equality `(eff_rhs, live)`.
+        // Build and verify an implied-free formula for `col_k` with divisible coefficient `a_k`
+        // from an already-folded equality `(eff_rhs, live)`.
         pub(crate) fn build_implied_free(
             eff_rhs: i128,
             live: &[(u32, i64)],
@@ -4938,14 +5385,14 @@ pub(crate) mod substitute {
             opens: &[open::Open],
             limits: Limits,
         ) -> Option<Formula> {
-            if a_k != 1 && a_k != -1 {
+            let a_k_i128 = i128::from(a_k);
+            if a_k_i128 == 0 || eff_rhs.checked_rem(a_k_i128)? != 0 {
                 return None;
             }
             let idx_k = usize::try_from(col_k).ok()?;
             let bounds_k = *boxes.get(idx_k)?;
             let free_k = open::Open::at(opens, idx_k);
-            let sign = i128::from(a_k);
-            let rhs_k = eff_rhs.checked_mul(sign)?;
+            let rhs_k = eff_rhs.checked_div(a_k_i128)?;
             let mut sub_terms = Vec::with_capacity(live.len().saturating_sub(1));
             let mut expr_min = BoundReach::Finite(rhs_k);
             let mut expr_max = BoundReach::Finite(rhs_k);
@@ -4958,7 +5405,11 @@ pub(crate) mod substitute {
                     }
                     continue;
                 }
-                let c_j_i128 = i128::from(a_j).checked_neg()?.checked_mul(sign)?;
+                let neg_aj = i128::from(a_j).checked_neg()?;
+                if neg_aj.checked_rem(a_k_i128)? != 0 {
+                    return None;
+                }
+                let c_j_i128 = neg_aj.checked_div(a_k_i128)?;
                 let c_j = SubMath::checked_coeff(c_j_i128, limits)?;
                 let idx_j = usize::try_from(slot).ok()?;
                 let bounds_j = *boxes.get(idx_j)?;
@@ -5750,6 +6201,12 @@ impl Working {
                 offsets.push(listed.offset());
             }
         }
+        let boxes: Vec<engine_column::Bounds> = problem
+            .columns()
+            .iter()
+            .map(|(_, listed)| listed.bounds())
+            .collect();
+        let opens = open::Open::read(problem);
         let mut protected_obj_cols = vec![false; num_columns];
         let objectives: Vec<objective::WorkingObjective> = problem
             .objectives()
@@ -5769,7 +6226,7 @@ impl Working {
                         (col.get(), *coeff)
                     })
                     .collect();
-                objective::WorkingObjective::new(terms, guard)
+                objective::WorkingObjective::with_activity(terms, guard, &boxes, &opens)
             })
             .collect();
 
@@ -5780,12 +6237,8 @@ impl Working {
                 protected_obj_cols,
             },
             columns: ColumnState {
-                boxes: problem
-                    .columns()
-                    .iter()
-                    .map(|(_, listed)| listed.bounds())
-                    .collect(),
-                opens: open::Open::read(problem),
+                boxes,
+                opens,
                 integrality: problem
                     .columns()
                     .iter()
@@ -6003,6 +6456,7 @@ impl Working {
                     ..
                 }
                 | record::Record::Tightened { .. }
+                | record::Record::CliqueTightened { .. }
                 | record::Record::ProbedTightened { .. }
                 | record::Record::RowRemoved { .. }
                 | record::Record::SideDropped { .. }
@@ -6044,6 +6498,17 @@ impl Working {
 
     pub(crate) fn charge(&mut self, entries: u64) {
         self.journal.entries = self.journal.entries.saturating_add(entries);
+    }
+
+    pub(crate) fn refresh_objective_column(
+        &mut self,
+        slot: u32,
+        old_state: (engine_column::Bounds, open::Open),
+        new_state: (engine_column::Bounds, open::Open),
+    ) {
+        for obj in &mut self.matrix.objectives {
+            obj.update_column_activity(slot, old_state, new_state);
+        }
     }
 
     fn changes(
@@ -6099,6 +6564,19 @@ impl Working {
                     row,
                 } => {
                     if tighten::Tighten::new(self).run(column, side, value, row)? {
+                        narrowed.push(column.get());
+                    }
+                }
+                transaction::Change::CliqueTighten {
+                    column,
+                    side,
+                    value,
+                    row,
+                    witness,
+                } => {
+                    if tighten::Tighten::new(self)
+                        .clique_tighten(column, side, value, row, witness)?
+                    {
                         narrowed.push(column.get());
                     }
                 }
@@ -6244,10 +6722,10 @@ impl Working {
                 }
                 transaction::Change::Choose { column, value } => {
                     let fixed = engine_column::Bounds::new(value, value).ok();
-                    let free = open::Open::at(&self.columns.opens, column.slot()).any();
-                    if let (Some(fixed), Some(listed)) =
-                        (fixed, self.columns.boxes.get_mut(column.slot()))
-                        && !free
+                    let free = open::Open::at(&self.columns.opens, column.slot());
+                    if let (Some(fixed), Some(&old_bounds)) =
+                        (fixed, self.columns.boxes.get(column.slot()))
+                        && !free.any()
                         && self
                             .columns
                             .substituted
@@ -6255,11 +6733,18 @@ impl Working {
                             .copied()
                             .flatten()
                             .is_none()
-                        && listed.lower() <= value
-                        && value <= listed.upper()
-                        && listed.lower() < listed.upper()
+                        && old_bounds.lower() <= value
+                        && value <= old_bounds.upper()
+                        && old_bounds.lower() < old_bounds.upper()
                     {
-                        *listed = fixed;
+                        if let Some(listed) = self.columns.boxes.get_mut(column.slot()) {
+                            *listed = fixed;
+                        }
+                        self.refresh_objective_column(
+                            column.get(),
+                            (old_bounds, open::Open::NONE),
+                            (fixed, open::Open::NONE),
+                        );
                         self.journal.records.push(record::Record::Fixed {
                             column,
                             value,

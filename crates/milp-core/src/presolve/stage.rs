@@ -207,7 +207,7 @@ impl Stage {
                     (rows.saturating_add(1), nz.saturating_add(listed.entries()))
                 });
             if num_cols <= clique::MAX_PROBLEM_COLS
-                && live_rows <= clique::MAX_PROBLEM_ROWS
+                && live_rows <= clique::MAX_STAGE_ROWS
                 && live_nonzeros <= clique::MAX_PROBLEM_NONZEROS
             {
                 let (cliques, clique_scan) = clique::CliqueTable::extract(
@@ -490,6 +490,7 @@ impl Stage {
                     Some(column.get())
                 }
                 record::Record::Tightened { .. }
+                | record::Record::CliqueTightened { .. }
                 | record::Record::ProbedTightened { .. }
                 | record::Record::RowRemoved { .. }
                 | record::Record::SideDropped { .. }

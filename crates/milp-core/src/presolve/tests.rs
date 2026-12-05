@@ -3886,6 +3886,7 @@ mod mapping {
                             | record::Record::CliqueSubsumedRemoved { .. }
                             | record::Record::CliqueRowRemoved { .. }
                             | record::Record::CliqueSideDropped { .. }
+                            | record::Record::CliqueTightened { .. }
                             | record::Record::CliqueCoefficientTightened { .. }
                             | record::Record::ProbedCoefficientTightened { .. }
                             | record::Record::ProbedTightened { .. }
@@ -6262,6 +6263,7 @@ mod round_trip {
                             | record::Record::CliqueSubsumedRemoved { .. }
                             | record::Record::CliqueRowRemoved { .. }
                             | record::Record::CliqueSideDropped { .. }
+                            | record::Record::CliqueTightened { .. }
                             | record::Record::CliqueCoefficientTightened { .. }
                             | record::Record::ProbedCoefficientTightened { .. }
                             | record::Record::ProbedTightened { .. }
@@ -7044,9 +7046,10 @@ mod strengthen {
                     match proof {
                         outcome::Contradiction::RowDivisor { .. } => row_divisor_proofs += 1,
                         outcome::Contradiction::ParallelRows { .. } => parallel_proofs += 1,
-                        outcome::Contradiction::Row(_) | outcome::Contradiction::Column { .. } => {
-                            other_proofs += 1
-                        }
+                        outcome::Contradiction::Row(_)
+                        | outcome::Contradiction::CliqueRow { .. }
+                        | outcome::Contradiction::Column { .. }
+                        | outcome::Contradiction::CliqueColumn { .. } => other_proofs += 1,
                     }
                     // Brute-force verify zero feasible points (including continuous halves).
                     let orig_kinds = brute::Brute::kinds(original);
@@ -12191,6 +12194,802 @@ mod upgrade_suite {
             )),
             "expected redundant SideDropped(Lower) on {r0:?}, records: {:?}",
             red.postsolve().records()
+        );
+    }
+
+    #[test]
+    fn clique_tightened_single_and_multi_clique_replay_and_tamper_rejection() {
+        // Single-clique tightening with explicit witness:
+        // x, y in {0, 1}, u in [0, 5] integer, min -u
+        // rc: x + y <= 1, r0: -3*x - 3*y + u <= 0 => u <= 3 with witness rc.
+        let mut single = builder::Builder::new();
+        let x = bin_col(&mut single);
+        let y = bin_col(&mut single);
+        let u = single
+            .column(
+                engine_column::Bounds::new(0, 5).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let o0 = single.objective(vec![(u, -1)]).unwrap();
+        single
+            .level(level::Level::new(
+                o0,
+                0,
+                Some(1),
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+        let rc = single
+            .row(
+                vec![(x, 1), (y, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(0)),
+            )
+            .unwrap();
+        let r0 = single
+            .row(
+                vec![(x, -3), (y, -3), (u, 1)],
+                engine_row::Range::AtMost(0),
+                row::Origin::Model(row::Tag::new(1)),
+            )
+            .unwrap();
+        let r_extra = single
+            .row(
+                vec![(x, 1), (y, 1)],
+                engine_row::Range::AtLeast(0),
+                row::Origin::Model(row::Tag::new(2)),
+            )
+            .unwrap();
+        let single_prob = single.build();
+
+        let s = settings::Settings {
+            mode: settings::Mode::On(settings::Caps::new(32, 24, 0)),
+            strengthen: settings::Strengthen::On,
+        };
+        let out = presolve::Presolve::new(s).run(&single_prob, &holds::Holds::default());
+        let outcome::Outcome::Reduced(red) = out else {
+            panic!("expected Reduced on single-clique tighten problem, got {out:?}");
+        };
+        assert!(
+            red.postsolve().records().iter().any(|r| matches!(
+                r,
+                record::Record::CliqueTightened {
+                    column,
+                    side: record::Side::Upper,
+                    value: 3,
+                    row,
+                    witness: Some(w),
+                } if *column == u && *row == r0 && *w == rc
+            )),
+            "expected CliqueTightened(u <= 3, witness=rc), records: {:?}",
+            red.postsolve().records()
+        );
+
+        // Multi-clique tightening requiring two cliques (witness: None):
+        // x1 + y1 <= 1, x2 + y2 <= 1, u in [0, 10], -4*(x1+y1+x2+y2) + u <= 0 => u <= 8.
+        let mut multi = builder::Builder::new();
+        let x1 = bin_col(&mut multi);
+        let y1 = bin_col(&mut multi);
+        let x2 = bin_col(&mut multi);
+        let y2 = bin_col(&mut multi);
+        let um = multi
+            .column(
+                engine_column::Bounds::new(0, 10).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let om = multi.objective(vec![(um, -1)]).unwrap();
+        multi
+            .level(level::Level::new(
+                om,
+                0,
+                Some(1),
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+        let rc1 = multi
+            .row(
+                vec![(x1, 1), (y1, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(10)),
+            )
+            .unwrap();
+        let rc2 = multi
+            .row(
+                vec![(x2, 1), (y2, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(11)),
+            )
+            .unwrap();
+        let rm0 = multi
+            .row(
+                vec![(x1, -4), (y1, -4), (x2, -4), (y2, -4), (um, 1)],
+                engine_row::Range::AtMost(0),
+                row::Origin::Model(row::Tag::new(12)),
+            )
+            .unwrap();
+        let rm_boom = multi
+            .row(
+                vec![(um, 1)],
+                engine_row::Range::AtLeast(9),
+                row::Origin::Model(row::Tag::new(13)),
+            )
+            .unwrap();
+        // Rebuild without rm_boom for reduction check, and keep rm_boom version for Replay checks.
+        let _ = rm_boom;
+        let multi_red_prob = {
+            let mut b = builder::Builder::new();
+            let bx1 = bin_col(&mut b);
+            let by1 = bin_col(&mut b);
+            let bx2 = bin_col(&mut b);
+            let by2 = bin_col(&mut b);
+            let bu = b
+                .column(
+                    engine_column::Bounds::new(0, 10).unwrap(),
+                    column::Integrality::Integer,
+                )
+                .unwrap();
+            let bw = bin_col(&mut b);
+            let bo = b.objective(vec![(bu, -1)]).unwrap();
+            b.level(level::Level::new(
+                bo,
+                0,
+                Some(1),
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+            b.row(
+                vec![(bx1, 1), (by1, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(10)),
+            )
+            .unwrap();
+            b.row(
+                vec![(bx2, 1), (by2, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(11)),
+            )
+            .unwrap();
+            let br0 = b
+                .row(
+                    vec![(bx1, -4), (by1, -4), (bx2, -4), (by2, -4), (bu, 1)],
+                    engine_row::Range::AtMost(0),
+                    row::Origin::Model(row::Tag::new(12)),
+                )
+                .unwrap();
+            b.row(
+                vec![(bu, 1), (bw, 1)],
+                engine_row::Range::AtLeast(9),
+                row::Origin::Model(row::Tag::new(14)),
+            )
+            .unwrap();
+            let prob = b.build();
+            let out = presolve::Presolve::new(s).run(&prob, &holds::Holds::default());
+            let outcome::Outcome::Reduced(red_multi) = out else {
+                panic!("expected Reduced on multi-clique problem, got {out:?}");
+            };
+            assert!(
+                red_multi.postsolve().records().iter().any(|r| matches!(
+                    r,
+                    record::Record::CliqueTightened {
+                        column,
+                        side: record::Side::Upper,
+                        value: 8,
+                        row,
+                        witness: None,
+                    } if *column == bu && *row == br0
+                )),
+                "expected CliqueTightened(bu <= 8, witness=None), records: {:?}",
+                red_multi.postsolve().records()
+            );
+            prob
+        };
+        let _ = multi_red_prob;
+
+        // Replay acceptance and tamper rejection on multi-clique system with rm_boom (um >= 9).
+        // First apply CliqueTightened (um: [0, 10] -> [0, 8]), then rm_boom forces um >= 9 => Row(rm_boom).
+        let multi_prob = multi.build();
+        let proof_row_boom = outcome::Contradiction::Row(rm_boom);
+        assert!(replay::Replay::check(
+            &multi_prob,
+            &[record::Record::CliqueTightened {
+                column: um,
+                side: record::Side::Upper,
+                value: 8,
+                row: rm0,
+                witness: None,
+            }],
+            proof_row_boom,
+        ));
+        // Tamper 1: single insufficient witness rc1 cannot prove um <= 8 (only proves <= 12).
+        assert!(!replay::Replay::check(
+            &multi_prob,
+            &[record::Record::CliqueTightened {
+                column: um,
+                side: record::Side::Upper,
+                value: 8,
+                row: rm0,
+                witness: Some(rc1),
+            }],
+            proof_row_boom,
+        ));
+        // Tamper 2: forged tighter value (7 < 8) under witness: None must be rejected.
+        assert!(!replay::Replay::check(
+            &multi_prob,
+            &[record::Record::CliqueTightened {
+                column: um,
+                side: record::Side::Upper,
+                value: 7,
+                row: rm0,
+                witness: None,
+            }],
+            proof_row_boom,
+        ));
+        // Tamper 3: removed (dead) witness row must be rejected.
+        assert!(!replay::Replay::check(
+            &multi_prob,
+            &[
+                record::Record::CliqueRowRemoved { row: rc1 },
+                record::Record::CliqueTightened {
+                    column: um,
+                    side: record::Side::Upper,
+                    value: 8,
+                    row: rm0,
+                    witness: Some(rc1),
+                },
+            ],
+            proof_row_boom,
+        ));
+        // Tamper 4: self-witness or unrelated witness on single-clique system must be rejected.
+        assert!(!replay::Replay::check(
+            &single_prob,
+            &[record::Record::CliqueTightened {
+                column: u,
+                side: record::Side::Upper,
+                value: 3,
+                row: r0,
+                witness: Some(r0),
+            }],
+            outcome::Contradiction::Row(r0),
+        ));
+        assert!(!replay::Replay::check(
+            &single_prob,
+            &[record::Record::CliqueTightened {
+                column: u,
+                side: record::Side::Upper,
+                value: 3,
+                row: r0,
+                witness: Some(r_extra),
+            }],
+            outcome::Contradiction::Row(r0),
+        ));
+        // Tamper 5: rc1 held Aside cannot justify multi-clique tightening beyond rc2 alone.
+        let arc1;
+        let multi_aside = {
+            let mut b = builder::Builder::new();
+            let ax1 = bin_col(&mut b);
+            let ay1 = bin_col(&mut b);
+            let ax2 = bin_col(&mut b);
+            let ay2 = bin_col(&mut b);
+            let au = b
+                .column(
+                    engine_column::Bounds::new(0, 10).unwrap(),
+                    column::Integrality::Integer,
+                )
+                .unwrap();
+            arc1 = b
+                .row(
+                    vec![(ax1, 1), (ay1, 1)],
+                    engine_row::Range::AtMost(1),
+                    row::Origin::Model(row::Tag::new(20)),
+                )
+                .unwrap();
+            b.row(
+                vec![(ax2, 1), (ay2, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(21)),
+            )
+            .unwrap();
+            b.row(
+                vec![(ax1, -4), (ay1, -4), (ax2, -4), (ay2, -4), (au, 1)],
+                engine_row::Range::AtMost(0),
+                row::Origin::Model(row::Tag::new(22)),
+            )
+            .unwrap();
+            b.build()
+        };
+        let aside_holds = holds::Holds {
+            columns: Vec::new(),
+            rows: vec![arc1],
+        };
+        let out_aside = presolve::Presolve::new(s).run(&multi_aside, &aside_holds);
+        if let outcome::Outcome::Reduced(red_aside) = out_aside {
+            assert!(
+                !red_aside.postsolve().records().iter().any(|r| matches!(
+                    r,
+                    record::Record::CliqueTightened { value, .. } if *value <= 8
+                )),
+                "Aside row rc1 must not participate in multi-clique tightening"
+            );
+        }
+        let _ = rc2;
+    }
+
+    #[test]
+    fn clique_row_and_column_contradictions_replay_chain_and_reject_tamper() {
+        let s = settings::Settings {
+            mode: settings::Mode::On(settings::Caps::new(32, 24, 0)),
+            strengthen: settings::Strengthen::On,
+        };
+
+        // 1. Contradiction::CliqueRow (single witness):
+        // rc: x + y + z <= 1, u in [0, 2], r0: 2*x + 2*y + 2*z + u >= 5 (clique max 2+2 = 4 < 5).
+        let mut b_row1 = builder::Builder::new();
+        let x = bin_col(&mut b_row1);
+        let y = bin_col(&mut b_row1);
+        let z = bin_col(&mut b_row1);
+        let u_row1 = b_row1
+            .column(
+                engine_column::Bounds::new(0, 2).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let rc = b_row1
+            .row(
+                vec![(x, 1), (y, 1), (z, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(0)),
+            )
+            .unwrap();
+        let r0 = b_row1
+            .row(
+                vec![(x, 2), (y, 2), (z, 2), (u_row1, 1)],
+                engine_row::Range::AtLeast(5),
+                row::Origin::Model(row::Tag::new(1)),
+            )
+            .unwrap();
+        let r_unused = b_row1
+            .row(
+                vec![(x, 1), (y, 1), (z, 1)],
+                engine_row::Range::AtMost(3),
+                row::Origin::Model(row::Tag::new(2)),
+            )
+            .unwrap();
+        let prob_row1 = b_row1.build();
+        let out_row1 = presolve::Presolve::new(s).run(&prob_row1, &holds::Holds::default());
+        let outcome::Outcome::Infeasible(inf_row1) = out_row1 else {
+            panic!("expected CliqueRow infeasibility, got {out_row1:?}");
+        };
+        let proof_row1 = inf_row1.contradiction();
+        let outcome::Contradiction::CliqueRow {
+            row: inf_row,
+            witness: Some(inf_witness),
+        } = proof_row1
+        else {
+            panic!("expected single-witness CliqueRow contradiction, got {proof_row1:?}");
+        };
+        assert!(
+            (inf_row == r0 && inf_witness == rc) || (inf_row == rc && inf_witness == r0),
+            "expected pair ({r0:?}, {rc:?}), got ({inf_row:?}, {inf_witness:?})"
+        );
+        assert!(replay::Replay::check(
+            &prob_row1,
+            inf_row1.records(),
+            proof_row1
+        ));
+        assert!(replay::Replay::check(
+            &prob_row1,
+            inf_row1.chain(),
+            proof_row1
+        ));
+        assert!(replay::Replay::check(
+            &prob_row1,
+            &[],
+            outcome::Contradiction::CliqueRow {
+                row: r0,
+                witness: Some(rc),
+            },
+        ));
+        // Tamper rejection on CliqueRow:
+        assert!(!replay::Replay::check(
+            &prob_row1,
+            &[],
+            outcome::Contradiction::CliqueRow {
+                row: r0,
+                witness: Some(r_unused),
+            },
+        ));
+        assert!(!replay::Replay::check(
+            &prob_row1,
+            &[],
+            outcome::Contradiction::CliqueRow {
+                row: r0,
+                witness: Some(r0),
+            },
+        ));
+        assert!(!replay::Replay::check(
+            &prob_row1,
+            &[record::Record::CliqueRowRemoved { row: inf_witness }],
+            proof_row1,
+        ));
+
+        // 2. Contradiction::CliqueRow (multi-clique, witness: None):
+        // rc1: x1 + y1 + z1 <= 1, rc2: x2 + y2 + z2 <= 1, r0: 2*(...) >= 5.
+        let mut b_rowm = builder::Builder::new();
+        let x1 = bin_col(&mut b_rowm);
+        let y1 = bin_col(&mut b_rowm);
+        let z1 = bin_col(&mut b_rowm);
+        let x2 = bin_col(&mut b_rowm);
+        let y2 = bin_col(&mut b_rowm);
+        let z2 = bin_col(&mut b_rowm);
+        let rc1 = b_rowm
+            .row(
+                vec![(x1, 1), (y1, 1), (z1, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(0)),
+            )
+            .unwrap();
+        let _rc2 = b_rowm
+            .row(
+                vec![(x2, 1), (y2, 1), (z2, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(1)),
+            )
+            .unwrap();
+        let rm0 = b_rowm
+            .row(
+                vec![(x1, 2), (y1, 2), (z1, 2), (x2, 2), (y2, 2), (z2, 2)],
+                engine_row::Range::AtLeast(5),
+                row::Origin::Model(row::Tag::new(2)),
+            )
+            .unwrap();
+        let prob_rowm = b_rowm.build();
+        let out_rowm = presolve::Presolve::new(s).run(&prob_rowm, &holds::Holds::default());
+        let outcome::Outcome::Infeasible(inf_rowm) = out_rowm else {
+            panic!("expected multi-clique CliqueRow infeasibility, got {out_rowm:?}");
+        };
+        let proof_rowm = inf_rowm.contradiction();
+        assert_eq!(
+            proof_rowm,
+            outcome::Contradiction::CliqueRow {
+                row: rm0,
+                witness: None,
+            }
+        );
+        assert!(replay::Replay::check(
+            &prob_rowm,
+            inf_rowm.records(),
+            proof_rowm
+        ));
+        assert!(replay::Replay::check(
+            &prob_rowm,
+            inf_rowm.chain(),
+            proof_rowm
+        ));
+        assert!(!replay::Replay::check(
+            &prob_rowm,
+            &[],
+            outcome::Contradiction::CliqueRow {
+                row: rm0,
+                witness: Some(rc1),
+            },
+        ));
+
+        // 3. Contradiction::CliqueColumn (single witness & multi-clique):
+        // u in [3, 10], rc: cx + cy + cz <= 1, cr0: -2*(cx + cy + cz) + cu <= 0 => cu <= 2 < 3.
+        let mut b_col1 = builder::Builder::new();
+        let cx = bin_col(&mut b_col1);
+        let cy = bin_col(&mut b_col1);
+        let cz = bin_col(&mut b_col1);
+        let cu = b_col1
+            .column(
+                engine_column::Bounds::new(3, 10).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let crc = b_col1
+            .row(
+                vec![(cx, 1), (cy, 1), (cz, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(0)),
+            )
+            .unwrap();
+        let cr0 = b_col1
+            .row(
+                vec![(cx, -2), (cy, -2), (cz, -2), (cu, 1)],
+                engine_row::Range::AtMost(0),
+                row::Origin::Model(row::Tag::new(1)),
+            )
+            .unwrap();
+        let prob_col1 = b_col1.build();
+        let out_col1 = presolve::Presolve::new(s).run(&prob_col1, &holds::Holds::default());
+        let outcome::Outcome::Infeasible(inf_col1) = out_col1 else {
+            panic!("expected CliqueColumn infeasibility, got {out_col1:?}");
+        };
+        let proof_col1 = inf_col1.contradiction();
+        assert!(replay::Replay::check(
+            &prob_col1,
+            inf_col1.records(),
+            proof_col1
+        ));
+        assert!(replay::Replay::check(
+            &prob_col1,
+            inf_col1.chain(),
+            proof_col1
+        ));
+
+        // Direct Contradiction::CliqueColumn replay + chain extraction + tamper rejection:
+        let direct_col = outcome::Contradiction::CliqueColumn {
+            column: cu,
+            row: cr0,
+            witness: Some(crc),
+        };
+        let col_chain = replay::Replay::chain(&prob_col1, &[], direct_col);
+        assert!(replay::Replay::check(&prob_col1, &col_chain, direct_col));
+        assert!(!replay::Replay::check(
+            &prob_col1,
+            &[],
+            outcome::Contradiction::CliqueColumn {
+                column: cu,
+                row: cr0,
+                witness: Some(cr0),
+            },
+        ));
+        assert!(!replay::Replay::check(
+            &prob_col1,
+            &[record::Record::CliqueRowRemoved { row: crc }],
+            direct_col,
+        ));
+
+        // Direct multi-clique CliqueColumn replay, Chain::extract preservation of CliqueTightened,
+        // and dead/insufficient witness rejection.
+        let mut b_colm = builder::Builder::new();
+        let mx1 = bin_col(&mut b_colm);
+        let my1 = bin_col(&mut b_colm);
+        let mx2 = bin_col(&mut b_colm);
+        let my2 = bin_col(&mut b_colm);
+        let mu = b_colm
+            .column(
+                engine_column::Bounds::new(9, 12).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let mrc1 = b_colm
+            .row(
+                vec![(mx1, 1), (my1, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(0)),
+            )
+            .unwrap();
+        b_colm
+            .row(
+                vec![(mx2, 1), (my2, 1)],
+                engine_row::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(1)),
+            )
+            .unwrap();
+        let mr0 = b_colm
+            .row(
+                vec![(mx1, -4), (my1, -4), (mx2, -4), (my2, -4), (mu, 1)],
+                engine_row::Range::AtMost(0),
+                row::Origin::Model(row::Tag::new(2)),
+            )
+            .unwrap();
+        let prob_colm = b_colm.build();
+        let direct_colm = outcome::Contradiction::CliqueColumn {
+            column: mu,
+            row: mr0,
+            witness: None,
+        };
+        let colm_chain = replay::Replay::chain(&prob_colm, &[], direct_colm);
+        assert!(replay::Replay::check(&prob_colm, &colm_chain, direct_colm));
+        assert!(!replay::Replay::check(
+            &prob_colm,
+            &[],
+            outcome::Contradiction::CliqueColumn {
+                column: mu,
+                row: mr0,
+                witness: Some(mrc1),
+            },
+        ));
+        assert!(!replay::Replay::check(
+            &prob_colm,
+            &[record::Record::CliqueRowRemoved { row: mrc1 }],
+            direct_colm,
+        ));
+    }
+
+    #[test]
+    fn divisible_non_unit_substitution_and_replay() {
+        // 2*s + 4*x - 6*y = 8 with s continuous [-10, 10], x, y in {0, 1}:
+        // extract_divisible_formula succeeds with s = 4 - 2*x + 3*y.
+        let boxes = vec![
+            engine_column::Bounds::new(-10, 10).unwrap(),
+            engine_column::Bounds::new(0, 1).unwrap(),
+            engine_column::Bounds::new(0, 1).unwrap(),
+        ];
+        let opens = vec![open::Open::NONE; 3];
+        let kinds = vec![
+            column::Integrality::Continuous,
+            column::Integrality::Integer,
+            column::Integrality::Integer,
+        ];
+        let col_view = working::row::ColumnView {
+            boxes: &boxes,
+            opens: &opens,
+            kinds: &kinds,
+        };
+        let formula = working::substitute::SubMath::extract_divisible_formula(
+            &[(0, 2), (1, 4), (2, -6)],
+            Some(8),
+            Some(8),
+            col_view,
+            0,
+            working::substitute::Limits::Enforced,
+        )
+        .expect("divisible non-unit equality must yield exact integer formula");
+        assert_eq!(formula.rhs, 4);
+        assert_eq!(formula.terms, vec![(1, -2), (2, 3)]);
+
+        // Non-divisible coefficient (3 % 2 != 0) and non-divisible RHS (7 % 2 != 0) reject.
+        assert!(
+            working::substitute::SubMath::extract_divisible_formula(
+                &[(0, 2), (1, 3), (2, -6)],
+                Some(8),
+                Some(8),
+                col_view,
+                0,
+                working::substitute::Limits::Enforced,
+            )
+            .is_none()
+        );
+        assert!(
+            working::substitute::SubMath::extract_divisible_formula(
+                &[(0, 2), (1, 4), (2, -6)],
+                Some(7),
+                Some(7),
+                col_view,
+                0,
+                working::substitute::Limits::Enforced,
+            )
+            .is_none()
+        );
+
+        // Replay accepts Substituted on 2*s + 4*x - 6*y = 8 and rejects forged non-divisible row.
+        let mut built = builder::Builder::new();
+        let s = built
+            .column(
+                engine_column::Bounds::new(-10, 10).unwrap(),
+                column::Integrality::Continuous,
+            )
+            .unwrap();
+        let x = bin_col(&mut built);
+        let y = bin_col(&mut built);
+        let o0 = built.objective(vec![(s, 1), (x, 5), (y, 1)]).unwrap();
+        built
+            .level(level::Level::new(
+                o0,
+                0,
+                Some(1),
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+        let r_div = built
+            .row(
+                vec![(s, 2), (x, 4), (y, -6)],
+                engine_row::Range::between(8, 8).unwrap(),
+                row::Origin::Model(row::Tag::new(0)),
+            )
+            .unwrap();
+        let r_use = built
+            .row(
+                vec![(s, 1), (x, 1)],
+                engine_row::Range::AtLeast(10),
+                row::Origin::Model(row::Tag::new(1)),
+            )
+            .unwrap();
+        let r_bad = built
+            .row(
+                vec![(s, 2), (x, 3), (y, -6)],
+                engine_row::Range::between(8, 8).unwrap(),
+                row::Origin::Model(row::Tag::new(2)),
+            )
+            .unwrap();
+        let prob = built.build();
+        assert!(replay::Replay::check(
+            &prob,
+            &[record::Record::Substituted {
+                column: s,
+                row: r_div,
+            }],
+            outcome::Contradiction::Row(r_use),
+        ));
+        assert!(!replay::Replay::check(
+            &prob,
+            &[record::Record::Substituted {
+                column: s,
+                row: r_bad,
+            }],
+            outcome::Contradiction::Row(r_use),
+        ));
+
+        // End-to-end Presolve + Postsolve::uncrush on feasible divisible substitution:
+        let mut b_feas = builder::Builder::new();
+        let fs = b_feas
+            .column(
+                engine_column::Bounds::new(-10, 10).unwrap(),
+                column::Integrality::Continuous,
+            )
+            .unwrap();
+        let fx = bin_col(&mut b_feas);
+        let fy = bin_col(&mut b_feas);
+        let fz = b_feas
+            .column(
+                engine_column::Bounds::new(0, 5).unwrap(),
+                column::Integrality::Continuous,
+            )
+            .unwrap();
+        let fo = b_feas
+            .objective(vec![(fs, 1), (fx, 5), (fy, 2), (fz, 1)])
+            .unwrap();
+        b_feas
+            .level(level::Level::new(
+                fo,
+                0,
+                Some(1),
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+        let fr_sub = b_feas
+            .row(
+                vec![(fs, 2), (fx, 4), (fy, -6)],
+                engine_row::Range::between(8, 8).unwrap(),
+                row::Origin::Model(row::Tag::new(0)),
+            )
+            .unwrap();
+        b_feas
+            .row(
+                vec![(fs, 1), (fz, 1)],
+                engine_row::Range::AtLeast(3),
+                row::Origin::Model(row::Tag::new(1)),
+            )
+            .unwrap();
+        let feas_prob = b_feas.build();
+        let cfg = settings::Settings {
+            mode: settings::Mode::On(settings::Caps::new(32, 24, 0)),
+            strengthen: settings::Strengthen::On,
+        };
+        let out = presolve::Presolve::new(cfg).run(&feas_prob, &holds::Holds::default());
+        let outcome::Outcome::Reduced(red) = out else {
+            panic!("expected Reduced on divisible substitution problem, got {out:?}");
+        };
+        assert!(
+            red.postsolve().records().iter().any(|r| matches!(
+                r,
+                record::Record::Substituted { column, row } if *column == fs && *row == fr_sub
+            )),
+            "expected Substituted(fs, fr_sub), records: {:?}",
+            red.postsolve().records()
+        );
+        // Postsolve reconstructs fs = 4 - 2*fx + 3*fy exactly (with fx=0, fy=0, fz=0 => fs=4).
+        let reduced_point = point::Point::new(vec![0_i64; red.problem().columns().len()]);
+        let restored = red.postsolve().uncrush(&reduced_point);
+        let restored_x = restored.value(fx).unwrap();
+        let restored_y = restored.value(fy).unwrap();
+        assert_eq!(
+            restored.value(fs),
+            Some(4 - 2 * restored_x + 3 * restored_y)
         );
     }
 }

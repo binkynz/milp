@@ -122,10 +122,13 @@ impl Presolve {
         let mut queue: Vec<u32> = (0_u32..).take(problem.rows().len()).collect();
         let mut rounds = 0_u32;
         let mut probe_rounds = 0_u32;
+        let mut int_probe_rounds = 0_u32;
+        let mut int_probe_eligible = true;
         let mut probe_dirty = true;
         let mut total_probe_entries = 0_u64;
         let max_total_probe_budget = nonzeros.saturating_mul(16).clamp(8_192, 1_000_000);
         let mut prev_sub_rewrote = false;
+        let mut prev_clique_changed = false;
         let mut prev_implications: Option<clique::ImplicationGraph> = None;
         while !queue.is_empty() && rounds < caps.rounds() && working.entries() < limit {
             let mut before = working.entries();
@@ -179,7 +182,8 @@ impl Presolve {
                     || fixed_any
                     || !upgraded.is_empty()
                     || !gcd_rows.is_empty()
-                    || prev_sub_rewrote;
+                    || prev_sub_rewrote
+                    || prev_clique_changed;
                 let (mut cliques, mut implications) = if should_refresh_cliques {
                     let Some(ctx) = Presolve::build_clique_context(
                         &mut working,
@@ -223,6 +227,7 @@ impl Presolve {
                         probe_dirty = true;
                     }
                     if !clique_narrowed.is_empty() || !clique_rows.is_empty() {
+                        prev_clique_changed = true;
                         prev_implications = Some(implications);
                         let Some(ctx) = Presolve::build_clique_context(
                             &mut working,
@@ -234,7 +239,11 @@ impl Presolve {
                         };
                         cliques = ctx.0;
                         implications = ctx.1;
+                    } else {
+                        prev_clique_changed = false;
                     }
+                } else {
+                    prev_clique_changed = false;
                 }
 
                 let coeff_queue = Presolve::merge_queues(
@@ -342,11 +351,20 @@ impl Presolve {
                     let probe_limit =
                         limit.min(working.entries().saturating_add(remaining_probe_entries));
                     let probe_before = working.entries();
-                    let probed_outcome = match probe::Probe::run(
+                    let int_policy = if int_probe_rounds < working_probe::MAX_INT_PROBE_ROUNDS
+                        && int_probe_eligible
+                    {
+                        int_probe_rounds = int_probe_rounds.saturating_add(1);
+                        working_probe::IntProbePolicy::Run
+                    } else {
+                        working_probe::IntProbePolicy::Skip
+                    };
+                    let probed_outcome = match probe::Probe::run_with_policy(
                         &mut working,
                         nonzeros,
                         probe_limit,
                         (&cliques, &mut implications),
+                        int_policy,
                         pace,
                     ) {
                         Ok(outcome) => outcome,
@@ -364,7 +382,12 @@ impl Presolve {
                         probe::ProbeResult::Done {
                             narrowed: probed_narrowed,
                             learned_cols,
+                            int_yield,
                         } => {
+                            if int_policy == working_probe::IntProbePolicy::Run {
+                                int_probe_eligible =
+                                    int_yield == working_probe::IntProbeYield::Tightened;
+                            }
                             let probed_rewritten = working.take_rewritten();
                             if !probed_narrowed.is_empty() {
                                 let probed_rows = working.rows_of(&probed_narrowed);
@@ -466,7 +489,7 @@ impl Presolve {
             | record::Record::Fixed { .. }
             | record::Record::Merged { .. }
             | record::Record::Joined { .. } => true,
-            record::Record::Tightened { .. } => false,
+            record::Record::Tightened { .. } | record::Record::CliqueTightened { .. } => false,
         })
     }
 
@@ -769,7 +792,9 @@ impl Presolve {
             .filter(|listed| {
                 matches!(
                     listed,
-                    record::Record::Tightened { .. } | record::Record::ProbedTightened { .. }
+                    record::Record::Tightened { .. }
+                        | record::Record::CliqueTightened { .. }
+                        | record::Record::ProbedTightened { .. }
                 )
             })
             .count();
