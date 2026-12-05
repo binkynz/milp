@@ -584,12 +584,16 @@ pub(crate) mod spawn {
                     u64::try_from(held).unwrap_or(u64::MAX),
                     u64::from(Propagating::JUMP),
                 ]);
-                heuristics.push(Box::new(jump::Jump::new(
-                    table,
-                    heur::Id::new(Propagating::JUMP),
-                    (limits, draw),
-                    (self.grain, self.weights),
-                )));
+                let costs = Arc::new(first_point::level_costs(capped.problem(), capped.level()));
+                heuristics.push(Box::new(
+                    jump::Jump::new(
+                        table,
+                        heur::Id::new(Propagating::JUMP),
+                        (limits, draw),
+                        (self.grain, self.weights),
+                    )
+                    .with_costs(costs),
+                ));
                 caps.push(jumped.add(self.grain));
             }
 
@@ -672,11 +676,25 @@ pub enum Mode {
     NoIncumbent,
 }
 
+/// Scope controlling the compact LP-free pre-LP heuristic pass before the root LP solve.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PreLpScope {
+    /// Disabled; no LP-free construction runs before the root LP.
+    #[default]
+    Off,
+    /// Run compact LP-free constructions (`Lock`, `Cost`, 1-sweep, and `Jump` up to `512K` work)
+    /// before the root LP on large models (`cols >= 12_000 || nonzeros >= 100_000`), without
+    /// suppressing post-LP [`FirstPoint`] stages if no incumbent is found.
+    Large,
+}
+
 /// Configuration for all first-point feasibility stages (boxes, sweep, fixing, child, dives, jump).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Settings {
     /// Whether first-point stages run on unheld levels.
     pub mode: Mode,
+    /// Pre-LP compact LP-free construction pass scope before the root LP solve.
+    pub pre_lp: PreLpScope,
     /// Maximum one-opt sweeps over the original problem.
     pub sweeps: u32,
     /// Entry reading limit for the one-opt sweep in multiples of nonzeros.
@@ -797,6 +815,7 @@ impl Default for Settings {
 
         Settings {
             mode: Mode::Off,
+            pre_lp: PreLpScope::Off,
             sweeps: Settings::SWEEPS,
             sweep_readings: Settings::SWEEP_READINGS,
             box_readings: Settings::BOX_READINGS,
@@ -902,45 +921,18 @@ where
         if FirstPoint::<A, D>::halted(state) {
             return Ok(());
         }
-        let Some((original, held, stage)) = (self.builders.original)()? else {
+        let Some(prepared) = self.prepare(state, Some(left))? else {
             return Ok(());
         };
-        let Some((mip, acceptor, read)) = (self.builders.build)()? else {
-            return Ok(());
-        };
-        let hold::Lowered {
-            caps,
-            read: lowered,
-        } = hold::Limits::of(&original, &held, state.held())?;
-        let formed = self
-            .config
-            .weights
-            .read(read)
-            .add(self.config.weights.propagation(lowered));
-        if formed.get() > 0 {
-            state.charge(formed);
-        }
-        if read > 0 || lowered > 0 || formed.get() > 0 {
-            milp_core::space::shared::Shared::count(
-                state,
-                tally::Tally::read(read)
-                    .add(tally::Tally::propagation(lowered))
-                    .add(tally::Tally::charged(formed)),
-            );
-        }
-        let mut room = left.less(formed);
-        if FirstPoint::<A, D>::halted(state) {
-            return Ok(());
-        }
-        let rows = Arc::new(rows::Rows::new(
-            &original,
-            &caps,
-            &FirstPoint::<A, D>::unlisted(&original, state.held()),
-        ));
-        if rows.emptied() {
-            return Ok(());
-        }
-        let costs = Arc::new(FirstPoint::<A, D>::costs(&original, state.level().id()));
+        let PreparedStages {
+            original,
+            stage,
+            mip,
+            acceptor,
+            rows,
+            costs,
+            mut room,
+        } = prepared;
         let nonzeros = rows.nonzeros().max(1);
         let columns = u64::try_from(rows.boxes().len()).unwrap_or(u64::MAX);
         let paced = (self.config.grain, self.config.weights);
@@ -1030,6 +1022,208 @@ where
         failed.map_or(Ok(()), Err)
     }
 
+    /// Runs the compact LP-free pre-LP pass on large models (`cols >= 12_000 || nonzeros >= 100_000`)
+    /// without marking `history.reached` or calling `unstarted`, so post-LP [`FirstPoint`] stages
+    /// still run if no incumbent is found.
+    pub(crate) fn pre_lp(
+        &mut self,
+        state: &mut state::MipState<kept::Kept<D>>,
+    ) -> Result<(), invariant::Error> {
+        if self.config.settings.pre_lp != PreLpScope::Large
+            || !self.config.settings.on()
+            || state.incumbent().is_some()
+            || state.reading().closed() == state::Closure::Closed
+            || FirstPoint::<A, D>::halted(state)
+        {
+            return Ok(());
+        }
+        let key = StageKey {
+            level: state.level().id(),
+            holds: state.held().len(),
+        };
+        if self.history.pre_lp_ran == Some(key) {
+            return Ok(());
+        }
+        self.history.pre_lp_ran = Some(key);
+
+        let Some(prepared) = self.prepare(state, None)? else {
+            return Ok(());
+        };
+        let PreparedStages {
+            original,
+            stage,
+            mip,
+            acceptor,
+            rows,
+            costs,
+            room: _,
+        } = prepared;
+        let nonzeros = rows.nonzeros().max(1);
+        let columns = u64::try_from(rows.boxes().len()).unwrap_or(u64::MAX);
+        if columns < 12_000 && nonzeros < 100_000 {
+            return Ok(());
+        }
+        let paced = (self.config.grain, self.config.weights);
+        let mut heuristics: Vec<Box<dyn heur::Heuristic>> = [first::Kind::Lock, first::Kind::Cost]
+            .into_iter()
+            .zip(0_u32..)
+            .map(|(kind, slot)| {
+                Box::new(boxes::Boxes::new(
+                    Arc::clone(&rows),
+                    Arc::clone(&costs),
+                    kind,
+                    heur::Id::new(slot),
+                    paced,
+                )) as Box<dyn heur::Heuristic>
+            })
+            .collect();
+        let swept = nonzeros.saturating_mul(2);
+        heuristics.push(Box::new(sweep::Sweep::new(
+            Arc::clone(&rows),
+            heur::Id::new(5),
+            (1, swept),
+            paced,
+        )));
+        let boxed = self.config.weights.polish(
+            nonzeros
+                .saturating_mul(2)
+                .saturating_add(columns.saturating_mul(6)),
+        );
+        let mut caps: Vec<work::Units> = (0..2)
+            .map(|_| boxed.add(self.config.grain))
+            .chain([self.config.weights.polish(swept).add(self.config.grain)])
+            .collect();
+
+        let propagating =
+            spawn::Propagating::new(self.config.settings, self.config.weights, self.config.grain);
+        if let Some((capped, lowering)) = propagating.capped(state, &mip, &acceptor)? {
+            state.charge(lowering);
+            if lowering.get() > 0 {
+                milp_core::space::shared::Shared::count(state, tally::Tally::charged(lowering));
+            }
+            if FirstPoint::<A, D>::halted(state) {
+                return Ok(());
+            }
+            let (rows_cap, cols_cap) = capped.caps();
+            let table = Arc::new(rows::Rows::new(
+                capped.problem(),
+                &hold::Caps::new(rows_cap.to_vec(), cols_cap.to_vec()),
+                &[],
+            ));
+            let jump_cap = work::Units::new(1 << 19);
+            let jumped = self
+                .config
+                .weights
+                .polish(nonzeros.saturating_mul(self.config.settings.jump_readings))
+                .min(jump_cap);
+            let limits = crate::heur::jump::Limits {
+                sample: self.config.settings.jump_sample,
+                idle: nonzeros.saturating_mul(self.config.settings.jump_idle),
+                total: first::Capped::reading(jumped, self.config.weights),
+                weight_cap: Settings::JUMP_WEIGHT_CAP,
+            };
+            let draw = crate::heur::draw::Draw::seeded(&[
+                u64::from(capped.level().get()),
+                u64::try_from(state.held().len()).unwrap_or(u64::MAX),
+                12_u64,
+            ]);
+            let costs = Arc::new(level_costs(capped.problem(), capped.level()));
+            heuristics.push(Box::new(
+                crate::heur::jump::Jump::new(table, heur::Id::new(12), (limits, draw), paced)
+                    .with_costs(costs),
+            ));
+            caps.push(jumped.add(self.config.grain));
+        }
+        if FirstPoint::<A, D>::halted(state) {
+            return Ok(());
+        }
+        let domain = domain::Domain::new(
+            rows.boxes()
+                .iter()
+                .map(|(lower, upper)| domain::Interval::new(*lower, *upper))
+                .collect(),
+        );
+        let slots = slots::Slots::new(None, None, None, None, None);
+        let offer = RefCell::new(offer::Offer::new(
+            state,
+            offer::Target {
+                mip: &mip,
+                acceptor: &acceptor,
+                stage: &stage,
+            },
+            self.config.grain,
+        ));
+        {
+            let completion = offer::Completion::new(&offer, &mut *self.children);
+            let view = heur::View::new(&original, &domain, None, None, None, &slots, &completion);
+            manager::Manager::new(heuristics).run(
+                heur::Timing::BeforeLp,
+                &view,
+                &caps,
+                &mut offer::Calling::new(&offer),
+            );
+        }
+        let mut offer = offer.into_inner();
+        offer.finish();
+        offer.failed().map_or(Ok(()), Err)
+    }
+
+    fn prepare(
+        &mut self,
+        state: &mut state::MipState<kept::Kept<D>>,
+        left: Option<work::Units>,
+    ) -> Result<Option<PreparedStages<A>>, invariant::Error> {
+        let Some((original, held, stage)) = (self.builders.original)()? else {
+            return Ok(None);
+        };
+        let Some((mip, acceptor, read)) = (self.builders.build)()? else {
+            return Ok(None);
+        };
+        let hold::Lowered {
+            caps,
+            read: lowered,
+        } = hold::Limits::of(&original, &held, state.held())?;
+        let formed = self
+            .config
+            .weights
+            .read(read)
+            .add(self.config.weights.propagation(lowered));
+        if formed.get() > 0 {
+            state.charge(formed);
+        }
+        if read > 0 || lowered > 0 || formed.get() > 0 {
+            milp_core::space::shared::Shared::count(
+                state,
+                tally::Tally::read(read)
+                    .add(tally::Tally::propagation(lowered))
+                    .add(tally::Tally::charged(formed)),
+            );
+        }
+        let room = left.map_or(work::Units::new(0), |left| left.less(formed));
+        if FirstPoint::<A, D>::halted(state) {
+            return Ok(None);
+        }
+        let rows = Arc::new(rows::Rows::new(
+            &original,
+            &caps,
+            &FirstPoint::<A, D>::unlisted(&original, state.held()),
+        ));
+        if rows.emptied() {
+            return Ok(None);
+        }
+        let costs = Arc::new(FirstPoint::<A, D>::costs(&original, state.level().id()));
+
+        Ok(Some(PreparedStages {
+            original,
+            stage,
+            mip,
+            acceptor,
+            rows,
+            costs,
+            room,
+        }))
+    }
+
     fn unlisted(original: &problem::MipProblem, held: &[hold::Hold]) -> Vec<first::Limit> {
         held.iter()
             .filter_map(|hold| {
@@ -1050,20 +1244,24 @@ where
     }
 
     fn costs(original: &problem::MipProblem, level: level::Id) -> Vec<i64> {
-        let mut costs = vec![0_i64; original.columns().len()];
-        let terms = original
-            .objectives()
-            .level(level)
-            .and_then(|listed| original.objectives().objective(listed.objective()))
-            .map_or(&[][..], |objective| objective.terms());
-        for (column, value) in terms {
-            if let Some(cost) = costs.get_mut(column.slot()) {
-                *cost = *value;
-            }
-        }
-
-        costs
+        level_costs(original, level)
     }
+}
+
+fn level_costs(original: &problem::MipProblem, level: level::Id) -> Vec<i64> {
+    let mut costs = vec![0_i64; original.columns().len()];
+    let terms = original
+        .objectives()
+        .level(level)
+        .and_then(|listed| original.objectives().objective(listed.objective()))
+        .map_or(&[][..], |objective| objective.terms());
+    for (column, value) in terms {
+        if let Some(cost) = costs.get_mut(column.slot()) {
+            *cost = *value;
+        }
+    }
+
+    costs
 }
 
 impl<'p, A, D> portfolio::Opened<kept::Kept<D>> for FirstPoint<'p, A, D>
@@ -1130,6 +1328,17 @@ struct GivenValue {
 
 #[derive(Default)]
 struct StageHistory {
+    pre_lp_ran: Option<StageKey>,
     reached: Option<StageKey>,
     given: Option<GivenValue>,
+}
+
+struct PreparedStages<A> {
+    original: Arc<problem::MipProblem>,
+    stage: Arc<milp_core::presolve::postsolve::Postsolve>,
+    mip: Arc<problem::MipProblem>,
+    acceptor: A,
+    rows: Arc<rows::Rows>,
+    costs: Arc<Vec<i64>>,
+    room: work::Units,
 }

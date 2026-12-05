@@ -81,8 +81,20 @@ pub(crate) mod choosing {
                 settle::Pending::Chosen(choice) => choice,
                 // Closed as a node with nothing below it, as one with no branching left is.
                 settle::Pending::Exhausted => None,
-                settle::Pending::Scan(candidates) if rounds.probes() => {
-                    let reliability = reliability::Reliability::new(self.pseudocosts, settings);
+                settle::Pending::Scan(candidates)
+                    if rounds.probes()
+                        && settings
+                            .branching
+                            .effective_lookahead(node.depth(), self.tree.spent())
+                            .get()
+                            > 0 =>
+                {
+                    let reliability = reliability::Reliability::at(
+                        self.pseudocosts,
+                        settings,
+                        node.depth(),
+                        self.tree.spent(),
+                    );
                     let scan = reliability.scan(&candidates, optimum.vertex());
                     let probing = process::Probing::new(optimum, scan, strong::Anchor::at(self.lp));
                     let process = process::Process {
@@ -148,6 +160,13 @@ pub(crate) mod choosing {
                 .probe_budget
                 .min(self.context.grain().units());
 
+            let depth = process.node.depth();
+            let node_cap = settings.branching.node_probe_limit(
+                depth,
+                self.context.grain().units(),
+                self.tree.spent(),
+            );
+            let prior_spent = probing.spent();
             let anchor = probing.anchor();
             let (optimum, scan) = probing.parts();
             // A probe's pivots are the thrift's under a limit too: they decide the branching, which a
@@ -165,10 +184,11 @@ pub(crate) mod choosing {
                         .into(),
                     weights: self.context.weights(),
                     anchor,
-                    depth: process.node.depth(),
+                    depth,
                 },
             );
-            let mut reliability = reliability::Reliability::new(self.pseudocosts, settings);
+            let mut reliability =
+                reliability::Reliability::at(self.pseudocosts, settings, depth, self.tree.spent());
             // Under a limit, the main view checks after each step with the probes' engine counts so
             // far, which the slice meters and counts after the action, read beside the job's reading:
             // a stop yields the node as the probe budget does, and the slice's check finds it.
@@ -178,12 +198,24 @@ pub(crate) mod choosing {
                 .filter(|job| job.limit() != work::Limit::Off && job.scope() == job::Scope::Main);
             let mut stopped = false;
             let scanned = loop {
+                if node_cap.is_some_and(|cap| prior_spent.add(strong.work()) >= cap) {
+                    break reliability
+                        .finish_estimated(scan, Some(&mut strong))
+                        .map(branch::Scanned::Done);
+                }
                 match reliability.step(
                     scan,
                     optimum.vertex(),
                     optimum.objective(),
                     Some(&mut strong),
                 ) {
+                    Ok(branch::Scanned::Continuing)
+                        if node_cap.is_some_and(|cap| prior_spent.add(strong.work()) >= cap) =>
+                    {
+                        break reliability
+                            .finish_estimated(scan, Some(&mut strong))
+                            .map(branch::Scanned::Done);
+                    }
                     Ok(branch::Scanned::Continuing)
                         if strong.work() >= budget || self.context.net().fired() =>
                     {
@@ -216,6 +248,7 @@ pub(crate) mod choosing {
                 }
             }
             let work = strong.record(self.shared);
+            probing.charge(work);
             self.tree.probed(work);
 
             let (advanced, narrowed) =
@@ -865,7 +898,10 @@ pub(crate) mod guarding {
                 })),
                 settle::Solved::Broken => {
                     step.lp.forget();
-                    Err(at())
+                    match self.node.depth() > 0 && step.tree.open() > 0 {
+                        true => settled(visit::Visited::Stuck(self.node.bound())),
+                        false => Err(at()),
+                    }
                 }
                 settle::Solved::Infeasible | settle::Solved::Cutoff => {
                     if let Some(analyzer) = step
@@ -1022,6 +1058,7 @@ pub(crate) mod guarding {
     }
 }
 
+use milp_core::control::work;
 use milp_core::cut::{node as cut_node, pool, round};
 use milp_core::invariant;
 use milp_core::lp::{self, domain};
@@ -1098,6 +1135,7 @@ pub struct Probing {
     optimum: settle::Optimum,
     scan: branch::Scan<deferred::Deferred>,
     anchor: strong::Anchor,
+    spent: work::Units,
 }
 
 /// Resumable held-row scan state paired with the reached LP optimum.
@@ -1335,7 +1373,16 @@ impl Probing {
             optimum,
             scan,
             anchor,
+            spent: work::Units::new(0),
         }
+    }
+
+    pub(crate) fn spent(&self) -> work::Units {
+        self.spent
+    }
+
+    pub(crate) fn charge(&mut self, units: work::Units) {
+        self.spent = self.spent.add(units);
     }
 
     pub(crate) fn anchor(&self) -> strong::Anchor {

@@ -100,33 +100,65 @@ pub mod strategy {
             vertex: &vertex::Vertex,
             guidance: &DiveGuidance<'_>,
         ) -> Option<(branch::Candidate, branch::Direction)> {
-            match self {
-                Strategy::Fractional => Strategy::pick_fractional(candidates, vertex),
-                Strategy::Coefficient => {
-                    Strategy::pick_coefficient(candidates, vertex, guidance.summary)
-                        .or_else(|| Strategy::pick_fractional(candidates, vertex))
-                }
-                Strategy::VectorLength => {
-                    Strategy::pick_vector_length(candidates, vertex, guidance.summary)
-                        .or_else(|| Strategy::pick_fractional(candidates, vertex))
-                }
-                Strategy::Linesearch => Strategy::pick_linesearch(candidates, vertex, guidance)
-                    .or_else(|| Strategy::pick_fractional(candidates, vertex)),
-                Strategy::Guided => Strategy::pick_guided(candidates, vertex, guidance)
-                    .or_else(|| Strategy::pick_fractional(candidates, vertex)),
-            }
+            self.pick_batch(candidates, vertex, guidance, 1)
+                .into_iter()
+                .next()
         }
 
-        fn pick_pair<K: Ord>(
-            mut iter: impl Iterator<Item = (branch::Candidate, branch::Direction, K)>,
-        ) -> Option<(branch::Candidate, branch::Direction)> {
-            let mut best = iter.next()?;
-            for item in iter {
-                if item.2 < best.2 || (item.2 == best.2 && item.0.column() < best.0.column()) {
-                    best = item;
-                }
+        /// Selects up to `limit` highest-confidence `(candidate, direction)` pairs from
+        /// `candidates` in deterministic priority order.
+        pub fn pick_batch(
+            self,
+            candidates: &[branch::Candidate],
+            vertex: &vertex::Vertex,
+            guidance: &DiveGuidance<'_>,
+            limit: usize,
+        ) -> Vec<(branch::Candidate, branch::Direction)> {
+            if limit == 0 || candidates.is_empty() {
+                return Vec::new();
             }
-            Some((best.0, best.1))
+            let primary = match self {
+                Strategy::Fractional => {
+                    return Strategy::pick_fractional(candidates, vertex, limit);
+                }
+                Strategy::Coefficient => {
+                    Strategy::pick_coefficient(candidates, vertex, guidance.summary, limit)
+                }
+                Strategy::VectorLength => {
+                    Strategy::pick_vector_length(candidates, vertex, guidance.summary, limit)
+                }
+                Strategy::Linesearch => {
+                    Strategy::pick_linesearch(candidates, vertex, guidance, limit)
+                }
+                Strategy::Guided => Strategy::pick_guided(candidates, vertex, guidance, limit),
+            };
+            if !primary.is_empty() {
+                return primary;
+            }
+
+            Strategy::pick_fractional(candidates, vertex, limit)
+        }
+
+        fn pick_top<K: Ord>(
+            mut iter: impl Iterator<Item = (branch::Candidate, branch::Direction, K)>,
+            limit: usize,
+        ) -> Vec<(branch::Candidate, branch::Direction)> {
+            if limit <= 1 {
+                let Some(mut best) = iter.next() else {
+                    return Vec::new();
+                };
+                for item in iter {
+                    if item.2 < best.2 || (item.2 == best.2 && item.0.column() < best.0.column()) {
+                        best = item;
+                    }
+                }
+                return vec![(best.0, best.1)];
+            }
+            let mut scored: Vec<(branch::Candidate, branch::Direction, K)> = iter.collect();
+            scored.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.column().cmp(&b.0.column())));
+            scored.truncate(limit);
+
+            scored.into_iter().map(|(c, d, _)| (c, d)).collect()
         }
 
         fn closer(
@@ -151,137 +183,162 @@ pub mod strategy {
         fn pick_fractional(
             candidates: &[branch::Candidate],
             vertex: &vertex::Vertex,
-        ) -> Option<(branch::Candidate, branch::Direction)> {
-            Strategy::pick_pair(candidates.iter().copied().filter_map(|c| {
-                let (dir, frac, _, _) = Strategy::closer(c, vertex)?;
-                Some((c, dir, fkey(frac)))
-            }))
+            limit: usize,
+        ) -> Vec<(branch::Candidate, branch::Direction)> {
+            Strategy::pick_top(
+                candidates.iter().copied().filter_map(|c| {
+                    let (dir, frac, _, _) = Strategy::closer(c, vertex)?;
+                    Some((c, dir, fkey(frac)))
+                }),
+                limit,
+            )
         }
 
         fn pick_coefficient(
             candidates: &[branch::Candidate],
             vertex: &vertex::Vertex,
             summary: &ColumnSummary,
-        ) -> Option<(branch::Candidate, branch::Direction)> {
+            limit: usize,
+        ) -> Vec<(branch::Candidate, branch::Direction)> {
             let (dn, up) = (branch::Direction::Down, branch::Direction::Up);
-            Strategy::pick_pair(candidates.iter().copied().filter_map(|c| {
-                let (closer_dir, _, d_dist, u_dist) = Strategy::closer(c, vertex)?;
-                let info = summary.column(c.column().problem());
-                let (dir, locks, frac) = match info.down_locks.cmp(&info.up_locks) {
-                    Ordering::Less => (dn, info.down_locks, d_dist),
-                    Ordering::Greater => (up, info.up_locks, u_dist),
-                    Ordering::Equal => match info.cost.cmp(&0) {
-                        Ordering::Greater => (dn, info.down_locks, d_dist),
-                        Ordering::Less => (up, info.up_locks, u_dist),
-                        Ordering::Equal => {
-                            let f = if closer_dir == dn { d_dist } else { u_dist };
-                            (closer_dir, info.down_locks, f)
-                        }
-                    },
-                };
-                let worse = if dir == dn {
-                    -(info.cost as f64) * d_dist
-                } else {
-                    (info.cost as f64) * u_dist
-                } + 0.0;
-                worse
-                    .is_finite()
-                    .then_some((c, dir, (locks, fkey(worse), fkey(frac))))
-            }))
+            Strategy::pick_top(
+                candidates.iter().copied().filter_map(|c| {
+                    let (closer_dir, _, d_dist, u_dist) = Strategy::closer(c, vertex)?;
+                    let info = summary.column(c.column().problem());
+                    let (dir, locks, frac) = match info.down_locks.cmp(&info.up_locks) {
+                        Ordering::Less => (dn, info.down_locks, d_dist),
+                        Ordering::Greater => (up, info.up_locks, u_dist),
+                        Ordering::Equal => match info.cost.cmp(&0) {
+                            Ordering::Greater => (dn, info.down_locks, d_dist),
+                            Ordering::Less => (up, info.up_locks, u_dist),
+                            Ordering::Equal => {
+                                let f = if closer_dir == dn { d_dist } else { u_dist };
+                                (closer_dir, info.down_locks, f)
+                            }
+                        },
+                    };
+                    let worse = if dir == dn {
+                        -(info.cost as f64) * d_dist
+                    } else {
+                        (info.cost as f64) * u_dist
+                    } + 0.0;
+                    worse
+                        .is_finite()
+                        .then_some((c, dir, (locks, fkey(worse), fkey(frac))))
+                }),
+                limit,
+            )
         }
 
         fn pick_vector_length(
             candidates: &[branch::Candidate],
             vertex: &vertex::Vertex,
             summary: &ColumnSummary,
-        ) -> Option<(branch::Candidate, branch::Direction)> {
-            Strategy::pick_pair(candidates.iter().copied().filter_map(|c| {
-                let (dir, min_frac, _, _) = Strategy::closer(c, vertex)?;
-                let deg = f64::from(summary.column(c.column().problem()).degree);
-                let score = min_frac / (deg + 1.0);
-                score
-                    .is_finite()
-                    .then_some((c, dir, (fkey(score), fkey(min_frac))))
-            }))
+            limit: usize,
+        ) -> Vec<(branch::Candidate, branch::Direction)> {
+            Strategy::pick_top(
+                candidates.iter().copied().filter_map(|c| {
+                    let (dir, min_frac, _, _) = Strategy::closer(c, vertex)?;
+                    let deg = f64::from(summary.column(c.column().problem()).degree);
+                    let score = min_frac / (deg + 1.0);
+                    score
+                        .is_finite()
+                        .then_some((c, dir, (fkey(score), fkey(min_frac))))
+                }),
+                limit,
+            )
         }
 
         fn pick_linesearch(
             candidates: &[branch::Candidate],
             vertex: &vertex::Vertex,
             guidance: &DiveGuidance<'_>,
-        ) -> Option<(branch::Candidate, branch::Direction)> {
+            limit: usize,
+        ) -> Vec<(branch::Candidate, branch::Direction)> {
             const RAY_EPS: f64 = 1e-6;
             let (dn, up) = (branch::Direction::Down, branch::Direction::Up);
-            Strategy::pick_pair(candidates.iter().copied().filter_map(|c| {
-                let value = vertex.value(c.column());
-                if !value.is_finite() {
-                    return None;
-                }
-                let reference = guidance
-                    .root_point
-                    .and_then(|root| root.value(c.column().problem()))
-                    .or_else(|| guidance.start_vertex.map(|start| start.value(c.column())))?;
-                if !reference.is_finite() {
-                    return None;
-                }
-                let diff = value - reference;
-                if !diff.is_finite() || diff.abs() <= RAY_EPS {
-                    return None;
-                }
-                let (dir, step) = if diff > 0.0 {
-                    (up, c.distance(vertex, up) / diff)
-                } else {
-                    (dn, c.distance(vertex, dn) / (-diff))
-                };
-                step.is_finite().then_some((c, dir, fkey(step)))
-            }))
+            Strategy::pick_top(
+                candidates.iter().copied().filter_map(|c| {
+                    let value = vertex.value(c.column());
+                    if !value.is_finite() {
+                        return None;
+                    }
+                    let reference = guidance
+                        .root_point
+                        .and_then(|root| root.value(c.column().problem()))
+                        .or_else(|| guidance.start_vertex.map(|start| start.value(c.column())))?;
+                    if !reference.is_finite() {
+                        return None;
+                    }
+                    let diff = value - reference;
+                    if !diff.is_finite() || diff.abs() <= RAY_EPS {
+                        return None;
+                    }
+                    let (dir, step) = if diff > 0.0 {
+                        (up, c.distance(vertex, up) / diff)
+                    } else {
+                        (dn, c.distance(vertex, dn) / (-diff))
+                    };
+                    step.is_finite().then_some((c, dir, fkey(step)))
+                }),
+                limit,
+            )
         }
 
         fn pick_guided(
             candidates: &[branch::Candidate],
             vertex: &vertex::Vertex,
             guidance: &DiveGuidance<'_>,
-        ) -> Option<(branch::Candidate, branch::Direction)> {
+            limit: usize,
+        ) -> Vec<(branch::Candidate, branch::Direction)> {
             let (dn, up) = (branch::Direction::Down, branch::Direction::Up);
             if let Some(inc) = guidance.incumbent {
-                let chosen = Strategy::pick_pair(candidates.iter().copied().filter_map(|c| {
-                    let value = vertex.value(c.column());
-                    if !value.is_finite() {
-                        return None;
-                    }
-                    let target = inc.value(c.column().problem())?;
-                    let dir = if target <= c.below() { dn } else { up };
-                    let gap = (value - target as f64).abs();
-                    let dist = c.distance(vertex, dir);
-                    (gap.is_finite() && dist.is_finite()).then_some((
-                        c,
-                        dir,
-                        (fkey(gap), fkey(dist)),
-                    ))
-                }));
-                if chosen.is_some() {
+                let chosen = Strategy::pick_top(
+                    candidates.iter().copied().filter_map(|c| {
+                        let value = vertex.value(c.column());
+                        if !value.is_finite() {
+                            return None;
+                        }
+                        let target = inc.value(c.column().problem())?;
+                        let dir = if target <= c.below() { dn } else { up };
+                        let gap = (value - target as f64).abs();
+                        let dist = c.distance(vertex, dir);
+                        (gap.is_finite() && dist.is_finite()).then_some((
+                            c,
+                            dir,
+                            (fkey(gap), fkey(dist)),
+                        ))
+                    }),
+                    limit,
+                );
+                if !chosen.is_empty() {
                     return chosen;
                 }
             }
-            let pc = guidance.pseudocosts?;
-            Strategy::pick_pair(candidates.iter().copied().filter_map(|c| {
-                let (_, _, d_dist, u_dist) = Strategy::closer(c, vertex)?;
-                let ed = pc.estimate(c.column(), dn, d_dist);
-                let eu = pc.estimate(c.column(), up, u_dist);
-                let (dir, cost, frac) = match (ed.is_finite(), eu.is_finite()) {
-                    (true, true) => {
-                        if ed <= eu {
-                            (dn, ed, d_dist)
-                        } else {
-                            (up, eu, u_dist)
+            let Some(pc) = guidance.pseudocosts else {
+                return Vec::new();
+            };
+            Strategy::pick_top(
+                candidates.iter().copied().filter_map(|c| {
+                    let (_, _, d_dist, u_dist) = Strategy::closer(c, vertex)?;
+                    let ed = pc.estimate(c.column(), dn, d_dist);
+                    let eu = pc.estimate(c.column(), up, u_dist);
+                    let (dir, cost, frac) = match (ed.is_finite(), eu.is_finite()) {
+                        (true, true) => {
+                            if ed <= eu {
+                                (dn, ed, d_dist)
+                            } else {
+                                (up, eu, u_dist)
+                            }
                         }
-                    }
-                    (true, false) => (dn, ed, d_dist),
-                    (false, true) => (up, eu, u_dist),
-                    (false, false) => return None,
-                };
-                Some((c, dir, (fkey(cost), fkey(frac))))
-            }))
+                        (true, false) => (dn, ed, d_dist),
+                        (false, true) => (up, eu, u_dist),
+                        (false, false) => return None,
+                    };
+                    Some((c, dir, (fkey(cost), fkey(frac))))
+                }),
+                limit,
+            )
         }
     }
 
@@ -872,6 +929,41 @@ pub mod strategy {
             })();
             assert!(built.is_some());
         }
+
+        #[test]
+        fn pick_batch_selects_top_k_with_deterministic_ties_and_skips_non_finite() {
+            let built = (|| -> Option<()> {
+                let problem = build_lock_problem()?;
+                let summary = strategy::ColumnSummary::from_problem(&problem, level::Id::new(0));
+                let c0 = branch::Candidate::new(lp_col(0)?, 0);
+                let c1 = branch::Candidate::new(lp_col(1)?, 0);
+                let c2 = branch::Candidate::new(lp_col(2)?, 0);
+                let c3 = branch::Candidate::new(lp_col(3)?, 0);
+                let candidates = [c0, c1, c2, c3];
+                let v = vertex::Vertex::new(vec![0.40, 0.85, 0.75, f64::NAN]);
+                let guidance = strategy::DiveGuidance {
+                    summary: &summary,
+                    root_point: None,
+                    start_vertex: None,
+                    incumbent: None,
+                    pseudocosts: None,
+                };
+                // Distances: c1 Up = 0.15, c2 Up = 0.25, c0 Down = 0.40, c3 skipped (NaN).
+                let batch =
+                    strategy::Strategy::Fractional.pick_batch(&candidates, &v, &guidance, 2);
+                assert_eq!(
+                    batch,
+                    vec![(c1, branch::Direction::Up), (c2, branch::Direction::Up),]
+                );
+                assert!(
+                    strategy::Strategy::Fractional
+                        .pick_batch(&candidates, &v, &guidance, 0)
+                        .is_empty()
+                );
+                Some(())
+            })();
+            assert!(built.is_some());
+        }
     }
 }
 
@@ -887,7 +979,7 @@ pub(crate) mod lp_jump {
 
     use milp_core::control::{tally, work};
     use milp_core::lp::vertex;
-    use milp_core::model::{column, problem};
+    use milp_core::model::{column, level, problem};
     use milp_core::space::{self, lazy, point, shared};
 
     use crate::heur::{self, draw, first, jump};
@@ -952,15 +1044,16 @@ pub(crate) mod lp_jump {
                 return work::Units::new(0);
             }
             let mix = VariableMix::of(problem);
+            let costs = Arc::new(problem_costs(problem, self.shared.level().id()));
             let (bounds, lp_values) = self.read_rapid_state(vertex);
+            let problem = self.lp.formulation().problem();
+            let pure_rows = (mix == VariableMix::Mixed && ncols <= MAX_COLS)
+                .then(|| first::rows::Rows::with_bounds_pure_integer(problem, &bounds))
+                .flatten();
             let mut total_work = work::Units::new(0);
             // On mixed-integer problems, first try jumping over pure-integer rows only so continuous
             // equalities cannot block integer feasibility, then submit for exact continuous completion.
-            if mix == VariableMix::Mixed
-                && ncols <= MAX_COLS
-                && let Some(pure_rows) =
-                    first::rows::Rows::with_bounds_pure_integer(problem, &bounds)
-            {
+            if let Some(pure_rows) = pure_rows {
                 let pure_nnz = pure_rows.nonzeros().max(1);
                 let pure_cap = pure_nnz.saturating_mul(24).clamp(128_000, 1_000_000);
                 let initial = threshold_seed(&bounds, &lp_values, 0.5);
@@ -981,7 +1074,8 @@ pub(crate) mod lp_jump {
                     (limits, draw::Draw::seeded(&seed_words)),
                     (self.context.grain().units(), self.context.weights()),
                     &initial,
-                );
+                )
+                .with_costs(Arc::clone(&costs));
                 let (point, broken, read) = walker.run_to_end();
                 let polish_work = self.context.weights().polish(read);
                 if read > 0 {
@@ -1044,17 +1138,15 @@ pub(crate) mod lp_jump {
                     (limits, draw::Draw::seeded(&seed_words)),
                     (self.context.grain().units(), self.context.weights()),
                     &initial,
-                );
+                )
+                .with_costs(Arc::clone(&costs));
                 let (point, broken, read) = walker.run_to_end();
                 let polish_work = self.context.weights().polish(read);
                 if read > 0 {
                     self.shared.count(tally::Tally::polished(read));
                 }
                 total_work = total_work.add(polish_work);
-                let mixed_cap = match extended {
-                    true => 12_000_usize,
-                    false => 8_000_usize,
-                };
+                let mixed_cap = MAX_COLS;
                 let submit_ok = broken == 0
                     || (mix == VariableMix::Mixed
                         && ncols <= mixed_cap
@@ -1402,6 +1494,22 @@ pub(crate) mod lp_jump {
         }
     }
 
+    fn problem_costs(problem: &problem::MipProblem, level_id: level::Id) -> Vec<i64> {
+        let mut costs = vec![0_i64; problem.columns().len()];
+        let terms = problem
+            .objectives()
+            .level(level_id)
+            .and_then(|listed| problem.objectives().objective(listed.objective()))
+            .map_or(&[][..], |objective| objective.terms());
+        for (col, value) in terms {
+            if let Some(slot) = costs.get_mut(col.slot()) {
+                *slot = *value;
+            }
+        }
+
+        costs
+    }
+
     fn problem_nonzeros(problem: &problem::MipProblem) -> u64 {
         problem
             .rows()
@@ -1661,6 +1769,7 @@ pub(crate) mod restore {
             });
             let mut vertex = vertex;
             let mut backtracks: u32 = 0;
+            let mut batch_cap: usize = 32;
             let max_backtracks = match self.no_incumbent_boost() {
                 true => super::MAX_BACKTRACKS.saturating_mul(2),
                 false => super::MAX_BACKTRACKS,
@@ -1679,15 +1788,24 @@ pub(crate) mod restore {
                     self.progress.lazy = self.progress.lazy.add(lazy);
                     return Ok(Some(offered));
                 }
-                let Some(pivots) = self.left(before) else {
-                    return Ok(self.try_tail_complete(&vertex, before, since, plan.summary));
-                };
                 let steering = self.lp.trail().steering();
                 let (formulation, engine) = self.lp.parts();
                 let domain =
                     domain::Domain::read(engine, formulation.map(), steering).ok_or_else(at)?;
                 let candidates =
                     branch::Branching::new(formulation).fractional_integers(&vertex, &domain);
+                let batch_size = if self.shared.incumbent().is_none()
+                    && candidates.len() > 16
+                    && batch_cap > 1
+                {
+                    (candidates.len() / 8).clamp(1, batch_cap)
+                } else {
+                    1
+                };
+                let min_pivots = if batch_size > 1 { 256 } else { 0 };
+                let Some(pivots) = self.left_with(before, min_pivots) else {
+                    return Ok(self.try_tail_complete(&vertex, before, since, plan.summary));
+                };
                 let guidance = strategy::DiveGuidance {
                     summary: plan.summary,
                     root_point: plan.root_point,
@@ -1695,35 +1813,62 @@ pub(crate) mod restore {
                     incumbent: incumbent.as_ref(),
                     pseudocosts: self.guidance.pseudocosts,
                 };
-                let Some((candidate, primary_dir)) =
-                    plan.strategy.pick(&candidates, &vertex, &guidance)
-                else {
-                    return Ok(None);
-                };
                 let mark = self.lp.mark();
                 let saved_fixpoint = self.guidance.fixpoint;
 
-                let (first, second) = Restore::branch_pair(candidate, primary_dir);
-                let descent = match self.step(first, pivots, depth)? {
-                    super::Descent::Dead if backtracks < max_backtracks => {
-                        backtracks = backtracks.saturating_add(1);
-                        self.lp.undo(mark).map_err(|error| {
-                            invariant::Error::engine(&"search::heuristic::descend", &error)
-                        })?;
-                        self.guidance.fixpoint = saved_fixpoint;
-                        match self.left(before) {
-                            Some(alt_pivots) => self.step(second, alt_pivots, depth)?,
-                            None => {
-                                return Ok(self.try_tail_complete(
-                                    &vertex,
-                                    before,
-                                    since,
-                                    plan.summary,
-                                ));
+                let descent = if batch_size > 1 {
+                    let batch =
+                        plan.strategy
+                            .pick_batch(&candidates, &vertex, &guidance, batch_size);
+                    if batch.is_empty() {
+                        return Ok(None);
+                    }
+                    let changes: Vec<change::Change> = batch
+                        .into_iter()
+                        .map(|(candidate, primary_dir)| {
+                            Restore::branch_pair(candidate, primary_dir).0
+                        })
+                        .collect();
+                    match self.step(&changes, pivots, depth)? {
+                        super::Descent::Dead if backtracks < max_backtracks => {
+                            backtracks = backtracks.saturating_add(1);
+                            self.lp.undo(mark).map_err(|error| {
+                                invariant::Error::engine(&"search::heuristic::descend", &error)
+                            })?;
+                            self.guidance.fixpoint = saved_fixpoint;
+                            batch_cap = (batch_cap / 2).max(1);
+                            continue;
+                        }
+                        other => other,
+                    }
+                } else {
+                    let Some((candidate, primary_dir)) =
+                        plan.strategy.pick(&candidates, &vertex, &guidance)
+                    else {
+                        return Ok(None);
+                    };
+                    let (first, second) = Restore::branch_pair(candidate, primary_dir);
+                    match self.step(&[first], pivots, depth)? {
+                        super::Descent::Dead if backtracks < max_backtracks => {
+                            backtracks = backtracks.saturating_add(1);
+                            self.lp.undo(mark).map_err(|error| {
+                                invariant::Error::engine(&"search::heuristic::descend", &error)
+                            })?;
+                            self.guidance.fixpoint = saved_fixpoint;
+                            match self.left_with(before, 0) {
+                                Some(alt_pivots) => self.step(&[second], alt_pivots, depth)?,
+                                None => {
+                                    return Ok(self.try_tail_complete(
+                                        &vertex,
+                                        before,
+                                        since,
+                                        plan.summary,
+                                    ));
+                                }
                             }
                         }
+                        descent => descent,
                     }
-                    descent => descent,
                 };
 
                 match descent {
@@ -1772,15 +1917,15 @@ pub(crate) mod restore {
             Some(offered)
         }
 
-        // One rounding, counted when it leaves no point.
+        // One rounding step (single or batch fixings), counted when it leaves no point.
         fn step(
             &mut self,
-            change: change::Change,
+            changes: &[change::Change],
             pivots: solve::Pivots,
             depth: u32,
         ) -> Result<super::Descent, invariant::Error> {
             // A dive's bounds sit one depth below its node, which the dive leaves as it found it.
-            let descent = self.round(change, pivots, depth.saturating_add(1))?;
+            let descent = self.round(changes, pivots, depth.saturating_add(1))?;
             if descent == super::Descent::Dead {
                 self.shared
                     .record()
@@ -1793,15 +1938,15 @@ pub(crate) mod restore {
             Ok(descent)
         }
 
-        // One rounding: the bound, propagation over it, and the LP under the cutoff.
+        // One rounding: the bounds, propagation over them, and the LP under the cutoff.
         fn round(
             &mut self,
-            change: change::Change,
+            changes: &[change::Change],
             pivots: solve::Pivots,
             depth: u32,
         ) -> Result<super::Descent, invariant::Error> {
             let at = || invariant::Error::new(&"search::heuristic::step");
-            if self.lp.tighten(&[change], trail::Reason::Branch, depth)? == lp::Arrival::Empty {
+            if self.lp.tighten(changes, trail::Reason::Branch, depth)? == lp::Arrival::Empty {
                 return Ok(super::Descent::Dead);
             }
 
@@ -1887,7 +2032,7 @@ pub(crate) mod restore {
             descent
         }
 
-        fn no_incumbent_boost(&self) -> bool {
+        pub(super) fn no_incumbent_boost(&self) -> bool {
             let settings = &self.context.settings().diving;
             if self.shared.incumbent().is_some()
                 || settings.rapid != crate::tree::propagate::Switch::On
@@ -1896,21 +2041,17 @@ pub(crate) mod restore {
             }
             let problem = self.lp.formulation().problem();
             let ncols = problem.columns().len();
-            if settings.extended_no_inc == crate::tree::propagate::Switch::On {
-                let nonzeros: u64 = problem
-                    .rows()
-                    .iter()
-                    .map(|(_, r)| r.terms().len() as u64)
-                    .fold(0, u64::saturating_add);
-                ncols <= 16_384 && nonzeros <= 250_000
-            } else {
-                ncols <= 8_192
-            }
+            let nonzeros: u64 = problem
+                .rows()
+                .iter()
+                .map(|(_, r)| r.terms().len() as u64)
+                .fold(0, u64::saturating_add);
+            ncols <= 20_000 && nonzeros <= 250_000
         }
 
         // The pivots the next LP may take: the per-solve cap, within the work the dive has left at
         // the last LP's work per pivot; none once the dive has spent its deterministic budget.
-        fn left(&self, before: lp::Reading) -> Option<solve::Pivots> {
+        fn left_with(&self, before: lp::Reading, min_pivots: u32) -> Option<solve::Pivots> {
             let settings = self.context.settings();
             let weights = self.context.weights();
             let (budget_mult, pivot_mult): (u64, u32) = match self.no_incumbent_boost() {
@@ -1933,13 +2074,24 @@ pub(crate) mod restore {
                         .get()
                         .saturating_mul(budget_mult),
                 ));
+            let budget = match (min_pivots > 0, self.shared.incumbent().is_none()) {
+                (true, true) => budget.max(work::Units::new(65_536)),
+                _ => budget,
+            };
             let used = self
                 .lp
                 .spent(weights, before)
                 .work()
                 .add(weights.propagation(self.progress.touched));
             let left = budget.less(used);
-            let cap = pivots::Pivots::new(settings.diving.pivots.get().saturating_mul(pivot_mult));
+            let cap = pivots::Pivots::new(
+                settings
+                    .diving
+                    .pivots
+                    .get()
+                    .saturating_mul(pivot_mult)
+                    .max(min_pivots),
+            );
 
             match left.get() {
                 0 => None,
@@ -2542,25 +2694,7 @@ where
             }
         }
         let nodes = self.shared.counters().nodes();
-        let no_inc_boost = {
-            let settings = &self.context.settings().diving;
-            if self.shared.incumbent().is_some() || settings.rapid != propagate::Switch::On {
-                false
-            } else {
-                let problem = self.lp.formulation().problem();
-                let ncols = problem.columns().len();
-                if settings.extended_no_inc == propagate::Switch::On {
-                    let nonzeros: u64 = problem
-                        .rows()
-                        .iter()
-                        .map(|(_, r)| r.terms().len() as u64)
-                        .fold(0, u64::saturating_add);
-                    ncols <= 16_384 && nonzeros <= 250_000
-                } else {
-                    ncols <= 8_192
-                }
-            }
-        };
+        let no_inc_boost = self.no_incumbent_boost();
         let due = match no_inc_boost {
             true => {
                 node.place() == node::Place::Root

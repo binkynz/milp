@@ -82,11 +82,13 @@ fn the_calibrated_settings_are_the_measured_ones() {
                 ..milp_search::tree::settings::Lp::default()
             },
             branching: milp_search::tree::settings::Branching {
+                lookahead_schedule: milp_search::tree::settings::LookaheadSchedule::DepthDecayed,
                 thrift: milp_search::tree::settings::Thrift::Share {
-                    share: milp_core::model::ratio::Ratio::new(1, 2).unwrap(),
+                    share: milp_core::model::ratio::Ratio::new(7, 8).unwrap(),
                     pivots: milp_core::lp::pivots::Pivots::new(8),
                 },
-                hybrid: milp_search::tree::settings::HybridMode::Always,
+                node_probe_cap: milp_search::tree::settings::NodeProbeCap::DepthScaled,
+                hybrid: milp_search::tree::settings::HybridMode::UnobservedOnly,
                 ..milp_search::tree::settings::Branching::default()
             },
             diving: milp_search::tree::settings::Diving {

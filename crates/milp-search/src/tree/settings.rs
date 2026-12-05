@@ -353,9 +353,11 @@ mod defaults {
             super::Branching {
                 reliability: super::Observations::new(4),
                 lookahead: super::Candidates::new(8),
+                lookahead_schedule: super::LookaheadSchedule::Fixed,
                 strong_pivots: pivots::Pivots::new(32),
                 thrift: super::Thrift::Off,
                 probe_budget: work::Units::new(4_096),
+                node_probe_cap: super::NodeProbeCap::Off,
                 hybrid: super::HybridMode::UnobservedOnly,
             }
         }
@@ -487,14 +489,91 @@ pub struct Branching {
     pub reliability: Observations,
     /// Consecutive non-improving strong-branch candidates before stopping a node's scan.
     pub lookahead: Candidates,
+    /// Depth-decay schedule applied to [`Branching::lookahead`].
+    pub lookahead_schedule: LookaheadSchedule,
     /// Pivot budget per strong-branch child probe.
     pub strong_pivots: pivots::Pivots,
     /// Reduced strong-branch pivot cap once probing dominates node work.
     pub thrift: Thrift,
     /// Probe work budget per slice before yielding control back to the portfolio.
     pub probe_budget: work::Units,
+    /// Per-node cumulative probe work cap across slice yields.
+    pub node_probe_cap: NodeProbeCap,
     /// Policy for blending conflict, closure, inference, and fractionality into branching scores.
     pub hybrid: HybridMode,
+}
+
+impl Branching {
+    /// Computes the effective consecutive non-improving lookahead count at `depth` given
+    /// accumulated tree `spent`.
+    pub fn effective_lookahead(self, depth: u32, spent: search_tree::Spent) -> Candidates {
+        let base = self.lookahead.get();
+        match self.lookahead_schedule {
+            LookaheadSchedule::Fixed => self.lookahead,
+            LookaheadSchedule::DepthDecayed => {
+                let half = ratio::Ratio::new(1, 2).unwrap_or(ratio::Ratio::ZERO);
+                if depth > 0 && spent.node_work().get() >= 524_288 && spent.probes_reach(half) {
+                    return Candidates::new(0);
+                }
+                let decayed = match depth {
+                    0 => base,
+                    1 | 2 => (base / 2).max(2).min(base),
+                    3..=5 => 2.min(base),
+                    _ => 1.min(base),
+                };
+
+                Candidates::new(decayed)
+            }
+        }
+    }
+
+    /// Computes the optional cumulative per-node probe work cap at `depth` for `grain` and
+    /// accumulated tree `spent`.
+    pub fn node_probe_limit(
+        self,
+        depth: u32,
+        grain: work::Units,
+        spent: search_tree::Spent,
+    ) -> Option<work::Units> {
+        match self.node_probe_cap {
+            NodeProbeCap::Off => None,
+            NodeProbeCap::DepthScaled => {
+                if depth == 0 {
+                    return None;
+                }
+                let third = ratio::Ratio::new(1, 3).unwrap_or(ratio::Ratio::ZERO);
+                let mult = match spent.probes_reach(third) {
+                    true => 1_u64,
+                    false => 2_u64,
+                };
+
+                Some(work::Units::new(grain.get().saturating_mul(mult)))
+            }
+        }
+    }
+}
+
+/// Strong-branching lookahead decay schedule across tree depth and accumulated probe work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LookaheadSchedule {
+    /// Keep [`Branching::lookahead`] constant at every depth ([`Branching::default()`]).
+    #[default]
+    Fixed,
+    /// Decay lookahead with node depth (`d0: lookahead`, `d<=2: (lookahead/2).max(2)`,
+    /// `d<=5: 2`, `d>=6: 1`) and disable probing at `depth > 0` once node work reaches `524_288`
+    /// and probes reach `1/2` of node work.
+    DepthDecayed,
+}
+
+/// Per-node cumulative strong-branching probe work limit policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NodeProbeCap {
+    /// Do not cap cumulative probe work per node across slice yields ([`Branching::default()`]).
+    #[default]
+    Off,
+    /// Leave `depth == 0` uncapped and cap cumulative probe work per node at `2 * grain` when
+    /// `depth > 0`, halving to `1 * grain` once probes reach `1/3` of node work.
+    DepthScaled,
 }
 
 /// Rounding-dive schedule, pivot cap, and deterministic work budget settings.
@@ -1397,6 +1476,82 @@ mod tests {
         assert_eq!(
             held.room(share, Some(work::Units::new(5_000))),
             work::Units::new(700)
+        );
+    }
+
+    #[test]
+    fn depth_decayed_lookahead_and_depth_scaled_probe_cap_follow_depth_and_probe_share() {
+        let base = settings::Branching::default();
+        let decayed = settings::Branching {
+            lookahead_schedule: settings::LookaheadSchedule::DepthDecayed,
+            node_probe_cap: settings::NodeProbeCap::DepthScaled,
+            ..base
+        };
+        let empty = tree::Spent::default();
+        assert_eq!(base.effective_lookahead(8, empty), base.lookahead);
+        assert_eq!(
+            decayed.effective_lookahead(0, empty),
+            settings::Candidates::new(8)
+        );
+        assert_eq!(
+            decayed.effective_lookahead(1, empty),
+            settings::Candidates::new(4)
+        );
+        assert_eq!(
+            decayed.effective_lookahead(2, empty),
+            settings::Candidates::new(4)
+        );
+        assert_eq!(
+            decayed.effective_lookahead(3, empty),
+            settings::Candidates::new(2)
+        );
+        assert_eq!(
+            decayed.effective_lookahead(5, empty),
+            settings::Candidates::new(2)
+        );
+        assert_eq!(
+            decayed.effective_lookahead(6, empty),
+            settings::Candidates::new(1)
+        );
+
+        let heavy_small_nodes = tree::Spent::new(
+            work::Units::new(100_000),
+            work::Units::new(60_000),
+            work::Units::new(0),
+        );
+        assert_eq!(
+            decayed.effective_lookahead(3, heavy_small_nodes),
+            settings::Candidates::new(2)
+        );
+        let heavy_probes = tree::Spent::new(
+            work::Units::new(524_288),
+            work::Units::new(262_144),
+            work::Units::new(0),
+        );
+        assert_eq!(
+            decayed.effective_lookahead(0, heavy_probes),
+            settings::Candidates::new(8)
+        );
+        assert_eq!(
+            decayed.effective_lookahead(1, heavy_probes),
+            settings::Candidates::new(0)
+        );
+
+        let grain = work::Units::new(2_048);
+        assert_eq!(base.node_probe_limit(1, grain, empty), None);
+        assert_eq!(decayed.node_probe_limit(0, grain, empty), None);
+        assert_eq!(
+            decayed.node_probe_limit(1, grain, empty),
+            Some(work::Units::new(4_096))
+        );
+        let third_probes = tree::Spent::new(
+            work::Units::new(3_000),
+            work::Units::new(1_000),
+            work::Units::new(0),
+        );
+        assert_eq!(
+            decayed.node_probe_limit(1, grain, third_probes),
+            Some(work::Units::new(2_048))
         );
     }
 }

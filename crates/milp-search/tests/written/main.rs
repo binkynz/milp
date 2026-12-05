@@ -380,7 +380,9 @@ fn a_form_written_before_a_key_existed_rebuilds_what_ran_then() {
                     ..early.search.lp
                 },
                 branching: search_settings::Branching {
+                    lookahead_schedule: calibrated.search.branching.lookahead_schedule,
                     thrift: calibrated.search.branching.thrift,
+                    node_probe_cap: calibrated.search.branching.node_probe_cap,
                     hybrid: calibrated.search.branching.hybrid,
                     ..early.search.branching
                 },
@@ -453,7 +455,9 @@ fn a_form_written_before_a_key_existed_rebuilds_what_ran_then() {
             .search,
         milp_search::tree::settings::Settings {
             branching: search_settings::Branching {
+                lookahead_schedule: milp_search::tree::settings::LookaheadSchedule::Fixed,
                 thrift: milp_search::tree::settings::Thrift::Off,
+                node_probe_cap: milp_search::tree::settings::NodeProbeCap::Off,
                 hybrid: milp_search::tree::settings::HybridMode::UnobservedOnly,
                 ..calibrated.search.branching
             },
@@ -715,7 +719,7 @@ fn a_value_out_of_range_is_refused() {
     // The share of node work the thrift waits for, above one.
     let thrift = edited(
         "calibrated",
-        "          \"numerator\": 1,\n          \"denominator\": 2",
+        "          \"numerator\": 7,\n          \"denominator\": 8",
         "          \"numerator\": 9,\n          \"denominator\": 8",
     );
     assert!(matches!(

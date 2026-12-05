@@ -714,11 +714,14 @@ pub fn solve_calibrated_mps(
     let timed_out = timeout.is_some_and(|d| started.elapsed() >= d) && is_stopped;
     let undecided_count = undecided.lock().map_or(0, |g| *g);
 
-    let mut status = if undecided_count > 0 {
-        "unproven"
-    } else if is_infeasible && raw_value.is_none() {
-        "infeasible"
-    } else if !is_stopped
+    let mut status = if is_infeasible && raw_value.is_none() {
+        if undecided_count > 0 {
+            "unproven"
+        } else {
+            "infeasible"
+        }
+    } else if undecided_count == 0
+        && !is_stopped
         && let (Some(v), Some(b)) = (raw_value, raw_bound)
         && b >= v
     {
@@ -727,6 +730,8 @@ pub fn solve_calibrated_mps(
         "feasible"
     } else if timed_out {
         "timeout"
+    } else if undecided_count > 0 {
+        "unproven"
     } else {
         "unknown"
     };
@@ -776,7 +781,7 @@ pub fn solve_calibrated_mps(
 
     let objective = raw_value.map(to_file_obj);
     let bound = match status {
-        "infeasible" | "unproven" | "unbounded" => None,
+        "infeasible" | "unbounded" => None,
         _ => raw_bound.map(|b| {
             let clamped = raw_value.map_or(b, |v| b.min(v));
             to_file_obj(clamped)
@@ -1096,9 +1101,8 @@ impl acceptor::Acceptor for Accepting {
             self.oracle.bump_undecided();
             return Err(acceptor::Refusal::new());
         };
-        if !least {
-            self.oracle.bump_undecided();
-        } else if cacheable
+        if least
+            && cacheable
             && let Some(k) = key
             && let Ok(mut g) = self.oracle.cache.lock()
         {

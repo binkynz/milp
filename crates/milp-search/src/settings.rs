@@ -164,6 +164,8 @@ impl Settings {
             search: crate::tree::settings::Settings {
                 branching: search_settings::Branching {
                     lookahead: crate::tree::settings::Candidates::new(0),
+                    lookahead_schedule: search_settings::LookaheadSchedule::Fixed,
+                    node_probe_cap: search_settings::NodeProbeCap::Off,
                     hybrid: search_settings::HybridMode::UnobservedOnly,
                     ..self.search.branching
                 },
@@ -226,7 +228,7 @@ impl Settings {
     const PRESOLVE_LEAST: u32 = 100;
     // The share of a level's node work its probes must have spent before each strong-branch child
     // gets the thrift's pivots, and those pivots.
-    const THRIFT_SHARE: (u32, u32) = (1, 2);
+    const THRIFT_SHARE: (u32, u32) = (7, 8);
     const THRIFT_PIVOTS: u32 = 8;
     // The open-and-close move's reading limit, in readings of the problem's entries.
     const MOVE_READINGS: u64 = 32;
@@ -288,6 +290,7 @@ impl Default for Settings {
                     ..search_settings::Lp::default()
                 },
                 branching: search_settings::Branching {
+                    lookahead_schedule: search_settings::LookaheadSchedule::DepthDecayed,
                     thrift: search_settings::Thrift::Share {
                         share: ratio::Ratio::new(
                             Settings::THRIFT_SHARE.0,
@@ -296,7 +299,8 @@ impl Default for Settings {
                         .unwrap_or(ratio::Ratio::ZERO),
                         pivots: pivots::Pivots::new(Settings::THRIFT_PIVOTS),
                     },
-                    hybrid: search_settings::HybridMode::Always,
+                    node_probe_cap: search_settings::NodeProbeCap::DepthScaled,
+                    hybrid: search_settings::HybridMode::UnobservedOnly,
                     ..search_settings::Branching::default()
                 },
                 diving: search_settings::Diving {
@@ -431,6 +435,7 @@ impl Default for Settings {
                     },
                 },
                 first_point: first_point::Settings {
+                    pre_lp: first_point::PreLpScope::Off,
                     jump: polish::Switch::On,
                     jump_readings: 256,
                     jump_idle: 64,
@@ -736,6 +741,7 @@ mod tests {
         assert_eq!(
             defaults.heuristics.first_point,
             first_point::Settings {
+                pre_lp: first_point::PreLpScope::Off,
                 jump: polish::Switch::On,
                 jump_readings: 256,
                 jump_idle: 64,

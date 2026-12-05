@@ -303,6 +303,7 @@ mod stepping {
     use milp_core::model::column;
     use milp_core::space::point;
 
+    use crate::heur::first;
     use crate::heur::jump::{self, landing, weighting};
     use crate::heur::{self, candidate};
 
@@ -343,7 +344,12 @@ mod stepping {
                     moving && spent.saturating_sub(self.progress.fallen) >= self.spec.limits.idle;
                 let feasible_done = moving && self.state.standing.broken().is_empty();
                 if halted || spent >= self.spec.limits.total || idle || feasible_done {
-                    let total_read = spent.max(1);
+                    let mut total_read = spent.max(1);
+                    if feasible_done {
+                        let room = self.spec.limits.total.saturating_sub(spent).min(64_000);
+                        let (_, polished_read) = self.polish_phase_two(room);
+                        total_read = total_read.saturating_add(polished_read);
+                    }
                     self.progress.read = total_read;
                     if matches!(self.state.phase, jump::Phase::Rows(_)) {
                         return (None, usize::MAX, total_read);
@@ -587,12 +593,202 @@ mod stepping {
             read.saturating_add(moved).max(1)
         }
 
-        // The best of `sample` columns with a positive score drawn, or of every one when there are
-        // no more; ties to the lower column.
+        // Phase-II-only feasible objective polish: runs strictly after `broken == 0` is reached,
+        // preserving exact feasibility across every incident constraint and variable box.
+        pub(crate) fn polish_phase_two(&mut self, cap: u64) -> (jump::PhaseTwoResult, u64) {
+            let Some(costs) = self.spec.costs.as_ref().map(Arc::clone) else {
+                return (jump::PhaseTwoResult::Unpolished, 0);
+            };
+            if !self.state.standing.broken().is_empty() || cap == 0 {
+                return (jump::PhaseTwoResult::Unpolished, 0);
+            }
+            let rows = Arc::clone(&self.spec.rows);
+            let ncols = rows.boxes().len();
+            let mut read = 0_u64;
+            let mut result = jump::PhaseTwoResult::Unpolished;
+
+            for _pass in 0..2 {
+                let mut improved_pass = false;
+                for column in 0..ncols {
+                    if read >= cap {
+                        return (result, read);
+                    }
+                    let cost = costs.get(column).copied().unwrap_or(0);
+                    if cost == 0 {
+                        continue;
+                    }
+                    if rows.integrality().get(column).copied() != Some(column::Integrality::Integer)
+                    {
+                        continue;
+                    }
+                    let (Some(value), Some((lower, upper))) = (
+                        self.state.standing.values().get(column).copied(),
+                        rows.boxes().get(column).copied(),
+                    ) else {
+                        continue;
+                    };
+                    read = read.saturating_add(
+                        u64::try_from(rows.column(column).len())
+                            .unwrap_or(u64::MAX)
+                            .saturating_add(1),
+                    );
+                    let mut min_shift = i128::from(lower) - i128::from(value);
+                    let mut max_shift = i128::from(upper) - i128::from(value);
+                    let mut valid = min_shift <= 0 && 0 <= max_shift;
+                    if !valid {
+                        continue;
+                    }
+                    for (row, coeff) in rows.column(column) {
+                        if *coeff == 0 {
+                            continue;
+                        }
+                        let Some(activity) = self.state.standing.activity(*row) else {
+                            valid = false;
+                            break;
+                        };
+                        let Some(sides) = rows.sides(*row) else {
+                            valid = false;
+                            break;
+                        };
+                        let Some(piece) = jump::Piece::of(activity, sides, i128::from(*coeff))
+                        else {
+                            valid = false;
+                            break;
+                        };
+                        if let Some(left) = piece.left() {
+                            min_shift = min_shift.max(left.end());
+                        }
+                        if let Some(right) = piece.right() {
+                            max_shift = max_shift.min(right.end());
+                        }
+                        if min_shift > max_shift {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if !valid {
+                        continue;
+                    }
+                    let shift = if cost > 0 { min_shift } else { max_shift };
+                    if (cost > 0 && shift >= 0) || (cost < 0 && shift <= 0) {
+                        continue;
+                    }
+                    let Ok(moved) = i64::try_from(i128::from(value).saturating_add(shift)) else {
+                        continue;
+                    };
+                    let mut new_activities = Vec::with_capacity(rows.column(column).len());
+                    let mut ok = true;
+                    for (row, coeff) in rows.column(column) {
+                        let Some(before) = self.state.standing.activity(*row) else {
+                            ok = false;
+                            break;
+                        };
+                        let Some(after) = i128::from(*coeff)
+                            .checked_mul(shift)
+                            .and_then(|delta| before.checked_add(delta))
+                        else {
+                            ok = false;
+                            break;
+                        };
+                        if rows.status(*row, Some(after)) != first::Status::Met {
+                            ok = false;
+                            break;
+                        }
+                        new_activities.push((*row, after));
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    self.state.standing.place(column, moved);
+                    for (row, after) in new_activities {
+                        self.state
+                            .standing
+                            .set(&rows, &self.state.weighting, row, Some(after));
+                    }
+                    improved_pass = true;
+                    result = jump::PhaseTwoResult::Improved;
+                }
+                if !improved_pass {
+                    break;
+                }
+            }
+
+            (result, read)
+        }
+
+        // The best positive-score column among `<= sample` columns drawn from violated rows
+        // (under `WalkFocus::ViolatedRow`), falling back to uniform positive-score sampling;
+        // ties break by smaller column index.
         fn pick(&mut self) -> Option<usize> {
+            let count = self.state.scores.good().len();
+            if count == 0 {
+                return None;
+            }
+            let sample = usize::try_from(self.spec.limits.sample.max(1)).unwrap_or(usize::MAX);
+            if self.spec.focus == jump::WalkFocus::ViolatedRow
+                && !self.state.standing.broken().is_empty()
+                && count > sample
+                && let Some(column) = self.pick_from_violated_row(sample)
+            {
+                return Some(column);
+            }
+
+            self.pick_uniform(sample)
+        }
+
+        fn pick_from_violated_row(&mut self, sample: usize) -> Option<usize> {
+            let broken_len = self.state.standing.broken().len();
+            let attempts = broken_len.min(4);
+            for _ in 0..attempts {
+                let place = self.state.draw.below(u64::try_from(broken_len).ok()?)?;
+                let row = self
+                    .state
+                    .standing
+                    .broken()
+                    .get(usize::try_from(place).ok()?)?;
+                let terms = self.spec.rows.terms(row);
+                if terms.is_empty() {
+                    continue;
+                }
+                let mut best: Option<(i128, usize)> = None;
+                if terms.len() <= sample {
+                    for (column, _) in terms {
+                        best = self.better_good(best, *column);
+                    }
+                } else {
+                    for _ in 0..sample {
+                        let idx = self.state.draw.below(u64::try_from(terms.len()).ok()?)?;
+                        let Some((column, _)) = terms.get(usize::try_from(idx).ok()?) else {
+                            continue;
+                        };
+                        best = self.better_good(best, *column);
+                    }
+                }
+                if let Some((_, column)) = best {
+                    return Some(column);
+                }
+            }
+
+            None
+        }
+
+        fn better_good(&self, best: Option<(i128, usize)>, column: usize) -> Option<(i128, usize)> {
+            if self.state.scores.landing(column).is_none() {
+                return best;
+            }
+            let score = self.state.scores.score(column);
+            if score <= 0 {
+                return best;
+            }
+            match best {
+                Some((held, at)) if held > score || (held == score && at <= column) => best,
+                _ => Some((score, column)),
+            }
+        }
+
+        fn pick_uniform(&mut self, sample: usize) -> Option<usize> {
             let good = self.state.scores.good();
             let count = good.len();
-            let sample = usize::try_from(self.spec.limits.sample.max(1)).unwrap_or(usize::MAX);
             let drawn: Vec<usize> = match count <= sample {
                 true => good.members().to_vec(),
                 false => (0..sample)
@@ -694,7 +890,13 @@ mod stepping {
                     || idle
                     || (moving && self.state.standing.broken().is_empty())
                 {
-                    self.charge(meter, read.max(1));
+                    let extra = if moving && self.state.standing.broken().is_empty() {
+                        let room = self.spec.limits.total.saturating_sub(spent).min(64_000);
+                        self.polish_phase_two(room).1
+                    } else {
+                        0
+                    };
+                    self.charge(meter, read.saturating_add(extra).max(1));
                     return self.done();
                 }
                 if read >= bought {
@@ -762,6 +964,28 @@ pub struct Limits {
     pub weight_cap: u64,
 }
 
+/// Outcome of Phase-II-only feasible objective polishing after reaching `broken == 0`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PhaseTwoResult {
+    /// No feasible cost-lowering column shift was applied.
+    #[default]
+    Unpolished,
+    /// At least one feasible column shift strictly lowered the objective while preserving
+    /// `broken == 0`.
+    Improved,
+}
+
+/// Candidate column selection strategy during [`Jump`] moves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WalkFocus {
+    /// Sample candidate columns uniformly across all positive-score columns.
+    #[default]
+    Uniform,
+    /// Sample candidate columns from randomly drawn violated rows before falling back to
+    /// uniform positive-score sampling.
+    ViolatedRow,
+}
+
 /// Execution phase of a [`Jump`] walk between grain-bounded calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Phase {
@@ -821,6 +1045,8 @@ pub(crate) struct JumpSpec {
     pub(crate) rows: Arc<rows::Rows>,
     pub(crate) id: heur::Id,
     pub(crate) limits: Limits,
+    pub(crate) focus: WalkFocus,
+    pub(crate) costs: Option<Arc<Vec<i64>>>,
     pub(crate) grain: work::Units,
     pub(crate) weights: work::Weights,
 }
@@ -867,6 +1093,8 @@ impl Jump {
                 rows,
                 id,
                 limits,
+                focus: WalkFocus::default(),
+                costs: None,
                 grain,
                 weights,
             },
@@ -904,6 +1132,8 @@ impl Jump {
                 rows,
                 id,
                 limits,
+                focus: WalkFocus::default(),
+                costs: None,
                 grain,
                 weights,
             },
@@ -922,6 +1152,23 @@ impl Jump {
                 read: 0,
             },
         }
+    }
+
+    /// Attaches objective column costs for bounded Phase-II feasible polishing once `broken == 0`.
+    pub fn with_costs(mut self, costs: Arc<Vec<i64>>) -> Jump {
+        self.spec.costs = Some(costs);
+        self
+    }
+
+    /// Sets the candidate sampling focus for this [`Jump`] walk.
+    pub fn with_focus(mut self, focus: WalkFocus) -> Jump {
+        self.spec.focus = focus;
+        self
+    }
+
+    /// Returns the candidate sampling focus for this [`Jump`] walk.
+    pub fn focus(&self) -> WalkFocus {
+        self.spec.focus
     }
 
     /// Returns the row-weighting table.
@@ -1836,6 +2083,90 @@ mod tests {
             )
             .unwrap();
             assert_eq!(biased.shift(), -2);
+        }
+
+        #[test]
+        fn phase_two_polish_lowers_cost_while_preserving_feasibility() {
+            let mut built = builder::Builder::new();
+            let bounds = column::Bounds::new(0, 1).unwrap();
+            let x0 = built
+                .column(bounds, core_column::Integrality::Integer)
+                .unwrap();
+            let x1 = built
+                .column(bounds, core_column::Integrality::Integer)
+                .unwrap();
+            // x0 + x1 >= 1: starting from (1, 1) (broken == 0), Phase-II polish can drop x0 to 0
+            // (cost 5) while keeping x1 = 1 so feasibility stays intact and cost drops from 7 to 2.
+            let _ = built.row(
+                vec![(x0, 1), (x1, 1)],
+                row::Range::AtLeast(1),
+                core_row::Origin::Model(core_row::Tag::new(0)),
+            );
+            let problem = built.build();
+            let table = Arc::new(rows::Rows::with_bounds(&problem, &[(0, 1), (0, 1)], &[]));
+            let mut walker = jump::Jump::seeded(
+                table,
+                heur::Id::new(14),
+                (
+                    jump::Limits {
+                        sample: 25,
+                        idle: 10_000,
+                        total: 50_000,
+                        weight_cap: 1 << 20,
+                    },
+                    draw::Draw::seeded(&[7]),
+                ),
+                (work::Units::new(1024), work::Weights::default()),
+                &[1, 1],
+            )
+            .with_costs(Arc::new(vec![5, 2]));
+
+            let (found, broken, _read) = walker.run_to_end();
+            assert_eq!(broken, 0);
+            let pt = found.unwrap();
+            assert_eq!(pt.value(x0), Some(0));
+            assert_eq!(pt.value(x1), Some(1));
+        }
+
+        #[test]
+        fn violated_row_focus_solves_feasible_instance() {
+            let mut built = builder::Builder::new();
+            let bounds = column::Bounds::new(0, 1).unwrap();
+            let x0 = built
+                .column(bounds, core_column::Integrality::Integer)
+                .unwrap();
+            let x1 = built
+                .column(bounds, core_column::Integrality::Integer)
+                .unwrap();
+            let _ = built.row(
+                vec![(x0, 1), (x1, 1)],
+                row::Range::AtLeast(1),
+                core_row::Origin::Model(core_row::Tag::new(0)),
+            );
+            let problem = built.build();
+            let table = Arc::new(rows::Rows::with_bounds(&problem, &[(0, 1), (0, 1)], &[]));
+            let mut walker = jump::Jump::seeded(
+                table,
+                heur::Id::new(14),
+                (
+                    jump::Limits {
+                        sample: 1,
+                        idle: 10_000,
+                        total: 50_000,
+                        weight_cap: 1 << 20,
+                    },
+                    draw::Draw::seeded(&[11]),
+                ),
+                (work::Units::new(1024), work::Weights::default()),
+                &[0, 0],
+            )
+            .with_focus(jump::WalkFocus::ViolatedRow);
+            assert_eq!(walker.focus(), jump::WalkFocus::ViolatedRow);
+
+            let (found, broken, _read) = walker.run_to_end();
+            assert_eq!(broken, 0);
+            let pt = found.unwrap();
+            assert!(pt.value(x0).unwrap() + pt.value(x1).unwrap() >= 1);
         }
     }
 }

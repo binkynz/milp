@@ -226,6 +226,11 @@ where
             self.unreached();
             return Ok(portfolio::Ended::Budget);
         }
+        self.pipeline.first.pre_lp(&mut self.state)?;
+        if self.state.reading().closed() == state::Closure::Closed {
+            self.unreached();
+            return Ok(portfolio::Ended::Budget);
+        }
         let pre_net = self
             .state
             .spent()
@@ -314,6 +319,11 @@ where
             pre_search::Outcome::Ran => true,
             pre_search::Outcome::Skipped => false,
         };
+        if self.state.reading().closed() == state::Closure::Closed {
+            self.unreached();
+            return Ok(pre_search::Opened::Ended(portfolio::Ended::Budget));
+        }
+        self.pipeline.first.pre_lp(&mut self.state)?;
         if self.state.reading().closed() == state::Closure::Closed {
             self.unreached();
             return Ok(pre_search::Opened::Ended(portfolio::Ended::Budget));

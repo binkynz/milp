@@ -24,6 +24,7 @@ pub(crate) mod reliability {
     pub struct Reliability<'r> {
         pseudocosts: &'r mut pseudocost::Pseudocosts,
         settings: settings::Settings,
+        lookahead: settings::Candidates,
     }
 
     impl<'r> Reliability<'r> {
@@ -34,7 +35,33 @@ pub(crate) mod reliability {
             Reliability {
                 pseudocosts,
                 settings,
+                lookahead: settings.branching.lookahead,
             }
+        }
+
+        pub fn at(
+            pseudocosts: &'r mut pseudocost::Pseudocosts,
+            settings: settings::Settings,
+            depth: u32,
+            spent: crate::tree::Spent,
+        ) -> Reliability<'r> {
+            Reliability {
+                pseudocosts,
+                settings,
+                lookahead: settings.branching.effective_lookahead(depth, spent),
+            }
+        }
+
+        pub fn finish_estimated<P: branch::Prober>(
+            &self,
+            scan: &mut branch::Scan<P::Kept>,
+            strong: Option<&mut P>,
+        ) -> Result<Option<branch::Choice>, invariant::Error> {
+            while let Some((estimated, candidate)) = scan.take() {
+                scan.estimated(estimated, candidate);
+            }
+
+            scan.finish(strong)
         }
 
         // The whole scan at once. `objective` is the node's LP objective, from which probes measure
@@ -83,11 +110,7 @@ pub(crate) mod reliability {
                 .pseudocosts
                 .reliable(column, self.settings.branching.reliability);
             let probe = match strong.as_deref_mut() {
-                Some(strong)
-                    if scan.contested()
-                        && !reliable
-                        && scan.fails() < self.settings.branching.lookahead =>
-                {
+                Some(strong) if scan.contested() && !reliable && scan.fails() < self.lookahead => {
                     Some((
                         strong.probe(column, branch::Direction::Down, candidate.below())?,
                         strong.probe(column, branch::Direction::Up, candidate.below())?,

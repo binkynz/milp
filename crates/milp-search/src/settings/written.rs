@@ -1043,6 +1043,53 @@ pub mod first_stages {
         /// Optional jump stage override when non-default.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub jump: Option<first_jump::FirstJump>,
+        /// Pre-LP compact LP-free construction pass scope.
+        #[serde(
+            default = "PreLpScope::off",
+            skip_serializing_if = "PreLpScope::is_off"
+        )]
+        pub pre_lp: PreLpScope,
+    }
+
+    /// Written pre-LP construction pass scope.
+    ///
+    /// Omitted when equal to [`PreLpScope::Off`] so older bundles replay unchanged.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum PreLpScope {
+        /// Disabled before the root LP.
+        #[default]
+        Off,
+        /// Enabled before the root LP on large models (`cols >= 12_000 || nonzeros >= 100_000`).
+        Large,
+    }
+
+    impl PreLpScope {
+        /// Returns the legacy `off` baseline [`PreLpScope`].
+        pub fn off() -> PreLpScope {
+            PreLpScope::Off
+        }
+
+        /// Returns `true` when `self` equals [`PreLpScope::Off`].
+        pub fn is_off(&self) -> bool {
+            *self == PreLpScope::Off
+        }
+
+        /// Converts runtime [`first_point::PreLpScope`] to its written form.
+        pub fn of(scope: first_point::PreLpScope) -> PreLpScope {
+            match scope {
+                first_point::PreLpScope::Off => PreLpScope::Off,
+                first_point::PreLpScope::Large => PreLpScope::Large,
+            }
+        }
+
+        /// Rebuilds runtime [`first_point::PreLpScope`] from its written form.
+        pub fn rebuild(self) -> first_point::PreLpScope {
+            match self {
+                PreLpScope::Off => first_point::PreLpScope::Off,
+                PreLpScope::Large => first_point::PreLpScope::Large,
+            }
+        }
     }
 
     impl FirstStages {
@@ -1069,6 +1116,7 @@ pub mod first_stages {
             Ok(first_jump::FirstJump::rebuild(
                 stages.jump,
                 first_point::Settings {
+                    pre_lp: stages.pre_lp.rebuild(),
                     fix: switch(stages.fix),
                     fix_readings: stages.fix_readings,
                     fix_backtracks: stages.fix_backtracks,
@@ -1104,6 +1152,7 @@ pub mod first_stages {
             };
 
             FirstStages {
+                pre_lp: PreLpScope::of(settings.pre_lp),
                 fix: toggle(settings.fix),
                 fix_readings: settings.fix_readings,
                 fix_backtracks: settings.fix_backtracks,
@@ -4526,6 +4575,12 @@ pub mod search {
         pub reliability: u32,
         /// Strong-branching lookahead candidates.
         pub lookahead: u32,
+        /// Depth-decay schedule for strong-branching lookahead.
+        #[serde(
+            default = "search_modes::LookaheadSchedule::fixed",
+            skip_serializing_if = "search_modes::LookaheadSchedule::is_fixed"
+        )]
+        pub lookahead_schedule: search_modes::LookaheadSchedule,
         /// Pivot cap per strong-branching probe.
         pub strong_pivots: u32,
         /// Strong-branching thrift policy.
@@ -4542,6 +4597,12 @@ pub mod search {
         pub hybrid: search_modes::HybridMode,
         /// Work budget for strong-branching probes.
         pub probe_budget: u64,
+        /// Per-node cumulative probe work cap policy.
+        #[serde(
+            default = "search_modes::NodeProbeCap::off",
+            skip_serializing_if = "search_modes::NodeProbeCap::is_off"
+        )]
+        pub node_probe_cap: search_modes::NodeProbeCap,
         /// Node interval between rounding dives.
         pub dive_period: u32,
         /// Early rounding dive interval.
@@ -4773,9 +4834,11 @@ pub mod search {
                     search_settings::Branching {
                         reliability,
                         lookahead,
+                        lookahead_schedule,
                         strong_pivots,
                         thrift,
                         probe_budget,
+                        node_probe_cap,
                         hybrid,
                     },
                 diving:
@@ -4835,10 +4898,12 @@ pub mod search {
                 },
                 reliability: reliability.get(),
                 lookahead: lookahead.get(),
+                lookahead_schedule: search_modes::LookaheadSchedule::of(lookahead_schedule),
                 strong_pivots: strong_pivots.get(),
                 thrift: thrift::Thrift::of(thrift),
                 hybrid: search_modes::HybridMode::of(hybrid),
                 probe_budget: probe_budget.get(),
+                node_probe_cap: search_modes::NodeProbeCap::of(node_probe_cap),
                 dive_period: dive_period.get().unwrap_or(0),
                 dive_early: dive_early.get().unwrap_or(0),
                 dive_until: dive_until.get().unwrap_or(0),
@@ -4900,9 +4965,11 @@ pub mod search {
                 branching: search_settings::Branching {
                     reliability: search_settings::Observations::new(self.reliability),
                     lookahead: search_settings::Candidates::new(self.lookahead),
+                    lookahead_schedule: self.lookahead_schedule.rebuild(),
                     strong_pivots: self.strong_pivots.into(),
                     thrift: self.thrift.rebuild()?,
                     probe_budget: work::Units::new(self.probe_budget),
+                    node_probe_cap: self.node_probe_cap.rebuild(),
                     hybrid: self.hybrid.rebuild(),
                 },
                 diving: search_settings::Diving {
@@ -5018,6 +5085,89 @@ pub mod search_modes {
         /// Rebuilds a runtime scale from its written form.
         pub fn rebuild(self) -> settings::Scale {
             settings::Scale::new(self.0)
+        }
+    }
+
+    /// Written strong-branching lookahead decay schedule.
+    ///
+    /// Omitted when equal to [`LookaheadSchedule::Fixed`] so older bundles replay unchanged.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum LookaheadSchedule {
+        /// Keep lookahead constant at every depth.
+        #[default]
+        Fixed,
+        /// Decay lookahead across depth and disable probing once probes reach `1/2` of node work.
+        DepthDecayed,
+    }
+
+    impl LookaheadSchedule {
+        /// Returns the legacy `fixed` baseline [`LookaheadSchedule`].
+        pub fn fixed() -> LookaheadSchedule {
+            LookaheadSchedule::Fixed
+        }
+
+        /// Returns `true` when `self` equals [`LookaheadSchedule::Fixed`].
+        pub fn is_fixed(&self) -> bool {
+            *self == LookaheadSchedule::Fixed
+        }
+
+        /// Converts runtime [`settings::LookaheadSchedule`] to its written form.
+        pub fn of(schedule: settings::LookaheadSchedule) -> LookaheadSchedule {
+            match schedule {
+                settings::LookaheadSchedule::Fixed => LookaheadSchedule::Fixed,
+                settings::LookaheadSchedule::DepthDecayed => LookaheadSchedule::DepthDecayed,
+            }
+        }
+
+        /// Rebuilds runtime [`settings::LookaheadSchedule`] from its written form.
+        pub fn rebuild(self) -> settings::LookaheadSchedule {
+            match self {
+                LookaheadSchedule::Fixed => settings::LookaheadSchedule::Fixed,
+                LookaheadSchedule::DepthDecayed => settings::LookaheadSchedule::DepthDecayed,
+            }
+        }
+    }
+
+    /// Written per-node cumulative probe work limit policy.
+    ///
+    /// Omitted when equal to [`NodeProbeCap::Off`] so older bundles replay unchanged.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum NodeProbeCap {
+        /// No per-node cumulative probe cap.
+        #[default]
+        Off,
+        /// Depth-scaled cumulative probe cap (`8 * grain` at root, `2 * grain` at `depth > 0`,
+        /// halved to `1 * grain` once probes reach `1/3` of node work).
+        DepthScaled,
+    }
+
+    impl NodeProbeCap {
+        /// Returns the legacy `off` baseline [`NodeProbeCap`].
+        pub fn off() -> NodeProbeCap {
+            NodeProbeCap::Off
+        }
+
+        /// Returns `true` when `self` equals [`NodeProbeCap::Off`].
+        pub fn is_off(&self) -> bool {
+            *self == NodeProbeCap::Off
+        }
+
+        /// Converts runtime [`settings::NodeProbeCap`] to its written form.
+        pub fn of(cap: settings::NodeProbeCap) -> NodeProbeCap {
+            match cap {
+                settings::NodeProbeCap::Off => NodeProbeCap::Off,
+                settings::NodeProbeCap::DepthScaled => NodeProbeCap::DepthScaled,
+            }
+        }
+
+        /// Rebuilds runtime [`settings::NodeProbeCap`] from its written form.
+        pub fn rebuild(self) -> settings::NodeProbeCap {
+            match self {
+                NodeProbeCap::Off => settings::NodeProbeCap::Off,
+                NodeProbeCap::DepthScaled => settings::NodeProbeCap::DepthScaled,
+            }
         }
     }
 

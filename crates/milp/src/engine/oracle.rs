@@ -225,9 +225,8 @@ impl acceptor::Acceptor for Oracle {
             work::Units::new(0),
             completion::Completion::tally(counter::Counters::default(), completed.counters()),
         );
-        let (values, least) = match completed.verdict() {
-            completion::Verdict::Met(values) => (values, true),
-            completion::Verdict::Feasible(values) => (values, false),
+        let values = match completed.verdict() {
+            completion::Verdict::Met(values) | completion::Verdict::Feasible(values) => values,
             completion::Verdict::Refuted => return Err(acceptor::Refusal::new()),
             completion::Verdict::Stopped => return Err(acceptor::Refusal::unread()),
             completion::Verdict::Undecided => return Err(mark_undecided()),
@@ -256,9 +255,6 @@ impl acceptor::Acceptor for Oracle {
             }
         }
         let ties = self.compute_ties(pt).ok_or_else(mark_undecided)?;
-        if !least {
-            self.undecided.add();
-        }
         let witness = Witness {
             point: pt.clone(),
             values,

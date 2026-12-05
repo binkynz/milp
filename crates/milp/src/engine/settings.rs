@@ -246,15 +246,17 @@ pub(crate) fn build_level_outcomes(
             .and_then(|r| r.bound())
             .map(exact::Rational::from_internal);
         let after_unbounded = session.unbounded_level.is_some_and(|u| lvl_id > u);
-        let status = if session.undecided > 0 {
-            solve::Status::Unproven
-        } else if session.infeasible_at == Some(lvl_id) {
-            match witness_val.is_some() {
-                true => solve::Status::Feasible,
-                false => solve::Status::Infeasible,
+        let status = if session.infeasible_at == Some(lvl_id) {
+            match (witness_val.is_some(), session.undecided > 0) {
+                (true, _) => solve::Status::Feasible,
+                (false, true) => solve::Status::Unproven,
+                (false, false) => solve::Status::Infeasible,
             }
         } else if session.infeasible_at.is_some_and(|inf| lvl_id > inf) {
-            solve::Status::Infeasible
+            match session.undecided > 0 {
+                true => solve::Status::Unproven,
+                false => solve::Status::Infeasible,
+            }
         } else if session.unbounded_level == Some(lvl_id) {
             match witness.is_some() {
                 true => solve::Status::Unbounded,
@@ -264,14 +266,18 @@ pub(crate) fn build_level_outcomes(
             solve::Status::Unknown
         } else if let Some(r) = rec {
             let stopped_here = session.stopped_at.is_some_and(|at| lvl_id >= at);
-            let proven = !stopped_here
+            let proven = session.undecided == 0
+                && !stopped_here
                 && (r.status() == record::Status::Proven
                     || matches!((r.value(), r.bound()), (Some(v), Some(b)) if b >= v));
-            match (proven, witness_val.is_some()) {
-                (true, true) => solve::Status::Optimal,
-                (false, true) => solve::Status::Feasible,
+            match (proven, witness_val.is_some(), session.undecided > 0) {
+                (true, true, _) => solve::Status::Optimal,
+                (false, true, _) => solve::Status::Feasible,
+                (_, false, true) => solve::Status::Unproven,
                 _ => solve::Status::Unknown,
             }
+        } else if session.undecided > 0 {
+            solve::Status::Unproven
         } else {
             solve::Status::Unknown
         };
@@ -281,7 +287,7 @@ pub(crate) fn build_level_outcomes(
             | solve::Status::InfeasibleOrUnbounded => None,
             _ => witness_val.map(|v| orient_value(v, sense)),
         };
-        let bound = match (session.undecided > 0 || after_unbounded, status) {
+        let bound = match (after_unbounded, status) {
             (true, _)
             | (_, solve::Status::Infeasible)
             | (_, solve::Status::Unbounded)
@@ -304,13 +310,11 @@ pub(crate) fn aggregate_status(
     session: &SessionStatus,
     has_witness: bool,
 ) -> solve::Status {
-    if session.undecided > 0 {
-        return solve::Status::Unproven;
-    }
     if session.infeasible_at.is_some() {
-        return match has_witness {
-            true => solve::Status::Feasible,
-            false => solve::Status::Infeasible,
+        return match (has_witness, session.undecided > 0) {
+            (true, _) => solve::Status::Feasible,
+            (false, true) => solve::Status::Unproven,
+            (false, false) => solve::Status::Infeasible,
         };
     }
     if session.unbounded_level.is_some() {
@@ -319,13 +323,17 @@ pub(crate) fn aggregate_status(
             false => solve::Status::InfeasibleOrUnbounded,
         };
     }
-    if !levels.is_empty() && levels.iter().all(|l| l.status == solve::Status::Optimal) {
+    if session.undecided == 0
+        && !levels.is_empty()
+        && levels.iter().all(|l| l.status == solve::Status::Optimal)
+    {
         return solve::Status::Optimal;
     }
 
-    match has_witness {
-        true => solve::Status::Feasible,
-        false => solve::Status::Unknown,
+    match (has_witness, session.undecided > 0) {
+        (true, _) => solve::Status::Feasible,
+        (false, true) => solve::Status::Unproven,
+        (false, false) => solve::Status::Unknown,
     }
 }
 
@@ -477,5 +485,42 @@ mod tests {
             search_settings::HoldPropagate::Off
         );
         assert!(built_cert.certificate.on());
+    }
+
+    #[test]
+    fn undecided_completions_preserve_feasible_status_and_block_proofs() {
+        let level = crate::model::LevelId::from_slot(0);
+        let levels = vec![crate::solve::LevelOutcome {
+            level,
+            status: crate::solve::Status::Feasible,
+            objective: Some(crate::exact::Rational::from(42)),
+            bound: Some(crate::exact::Rational::from(10)),
+        }];
+        let undecided_session = map_settings::SessionStatus {
+            infeasible_at: None,
+            stopped_at: None,
+            unbounded_level: None,
+            undecided: 1,
+        };
+        assert_eq!(
+            map_settings::aggregate_status(&levels, &undecided_session, true),
+            crate::solve::Status::Feasible
+        );
+        assert_eq!(
+            map_settings::aggregate_status(&[], &undecided_session, false),
+            crate::solve::Status::Unproven
+        );
+        let inf_session = map_settings::SessionStatus {
+            infeasible_at: Some(level),
+            ..undecided_session
+        };
+        assert_eq!(
+            map_settings::aggregate_status(&[], &inf_session, false),
+            crate::solve::Status::Unproven
+        );
+        assert_eq!(
+            map_settings::aggregate_status(&[], &inf_session, true),
+            crate::solve::Status::Feasible
+        );
     }
 }
