@@ -414,6 +414,13 @@ pub(crate) enum Violation {
     Possible,
 }
 
+/// Whether a separation pass executed the once-per-round CGLP pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CglpOutcome {
+    Pending,
+    Ran,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CglpGate {
     Off,
@@ -730,12 +737,23 @@ impl Separation {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn run(
         &self,
         run: Run<'_>,
         lp: &mut lp::NodeLp,
         pass: &mut Option<gomory::pass::Pass>,
     ) -> (Vec<Separated>, Option<cut::Family>) {
+        let (found, after, _) = self.run_tracked(run, lp, pass);
+        (found, after)
+    }
+
+    pub(crate) fn run_tracked(
+        &self,
+        run: Run<'_>,
+        lp: &mut lp::NodeLp,
+        pass: &mut Option<gomory::pass::Pass>,
+    ) -> (Vec<Separated>, Option<cut::Family>, CglpOutcome) {
         let mut pace = job::Pace::new(run.job, run.at, run.grain);
         let grain = run.grain.units();
         let no_vubs = vub::Vubs::default();
@@ -744,6 +762,7 @@ impl Separation {
         let conflict = self.slots.conflict().unwrap_or(&no_conflict);
         let mut found: Vec<Separated> = Vec::new();
         let mut touched: u64 = 0;
+        let mut cglp_outcome = CglpOutcome::Pending;
 
         for family in cut::Family::ALL
             .into_iter()
@@ -761,7 +780,7 @@ impl Separation {
                 break;
             }
             if !found.is_empty() && run.weights.separation(touched) >= grain {
-                return (found, Some(family));
+                return (found, Some(family), cglp_outcome);
             }
             let map = lp.formulation().map();
             let separated = match family {
@@ -809,12 +828,13 @@ impl Separation {
                                 let cglp_out = cglp::Cglp::new(run.tableau, run.point, run.weights)
                                     .separate(lp);
                                 separated.merge_tableau(cglp_out);
+                                cglp_outcome = CglpOutcome::Ran;
                             }
                             separated
                         }
                         gomory::Stepped::Going(separated) => {
                             found.push(separated);
-                            return (found, Some(family));
+                            return (found, Some(family), cglp_outcome);
                         }
                     }
                 }
@@ -822,11 +842,11 @@ impl Separation {
             touched = touched.saturating_add(separated.touched());
             found.push(separated);
             if pace.did() != job::Verdict::Go {
-                return (found, Some(family));
+                return (found, Some(family), cglp_outcome);
             }
         }
 
-        (found, None)
+        (found, None, cglp_outcome)
     }
 
     #[cfg(feature = "testing")]

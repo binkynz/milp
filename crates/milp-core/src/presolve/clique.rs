@@ -40,6 +40,7 @@ const MAX_REACH_VISITS: usize = 128;
 const MAX_TOTAL_REACH_VISITS: usize = 32_768;
 const MAX_SUBSUME_WORK: u64 = 50_000;
 const MAX_SCC_PROBES: usize = 128;
+const MAX_SCC_ROWS: usize = 20_000;
 const MAX_LARGE_SCC_WORK: u64 = 50_000;
 const MAX_PARTITION_CANDIDATES: usize = 64;
 const MAX_STAR_CLIQUES_PER_ROW: usize = 4;
@@ -1489,12 +1490,6 @@ enum WitnessImpact {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UnitSpanStatus {
-    NonUnit,
-    Unit,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TightenRowOutcome {
     Done,
     NeedsRefresh,
@@ -1967,26 +1962,15 @@ impl CliquePass {
         by_row
     }
 
-    fn unit_span_status(working: &working::Working, col_idx: usize) -> UnitSpanStatus {
-        match strengthen::RowMath::is_unit_span_integer(
-            col_idx,
-            working.boxes(),
-            working.opens(),
-            working.integrality(),
-        ) {
-            true => UnitSpanStatus::Unit,
-            false => UnitSpanStatus::NonUnit,
-        }
-    }
-
     fn retire_witnesses_of_column(
         working: &working::Working,
         col_idx: usize,
-        was_unit_span: UnitSpanStatus,
         state: &mut TightenState,
     ) -> WitnessImpact {
         let mut touched_clique = false;
+        let mut has_incident_rows = false;
         if let Some(entries) = working.by_column().get(col_idx) {
+            has_incident_rows = !entries.is_empty();
             for &(row_slot, _) in entries {
                 if let Some(clique_indices) = state.cliques_by_row.get(&row_slot) {
                     for &c_idx in clique_indices {
@@ -1998,11 +1982,13 @@ impl CliquePass {
                 }
             }
         }
-        let now_unit_span = CliquePass::unit_span_status(working, col_idx);
-        if touched_clique
-            || (was_unit_span == UnitSpanStatus::NonUnit && now_unit_span == UnitSpanStatus::Unit)
-        {
+        // Any bound tightening on a column appearing in a row can fold into a mixed/knapsack
+        // row and create a new clique in replay's table, invalidating stale multi-clique
+        // `witness: None` derivations until the local clique table is refreshed.
+        if touched_clique || has_incident_rows {
             state.unit_fix_state = UnitFixState::Fixed;
+        }
+        if touched_clique {
             return WitnessImpact::Invalidated;
         }
 
@@ -2222,7 +2208,7 @@ impl CliquePass {
         }
 
         let term_len = u64::try_from(row_ctx.terms.len()).unwrap_or(0);
-        let bound_limit = i128::from(engine_column::Bounds::LIMIT);
+        let bound_limit = i128::from(engine_column::Bounds::LIMIT).unsigned_abs();
         for &(col_slot, a) in row_ctx.terms {
             if working.entries() >= limit || state.work_spent >= MAX_CLIQUE_TIGHTEN_WORK {
                 break;
@@ -2317,7 +2303,7 @@ impl CliquePass {
                     }
                     _ => {}
                 }
-                if cur_free.any() && value_i128.abs() > bound_limit {
+                if cur_free.any() && value_i128.unsigned_abs() > bound_limit {
                     continue;
                 }
                 let narrows = match side {
@@ -2352,16 +2338,11 @@ impl CliquePass {
                     }],
                     0,
                 );
-                let was_unit_span = CliquePass::unit_span_status(working, col_idx);
                 let applied = working.apply(&tx)?;
                 if !applied.is_empty() {
                     state.changed_cols.extend(applied);
-                    if CliquePass::retire_witnesses_of_column(
-                        working,
-                        col_idx,
-                        was_unit_span,
-                        state,
-                    ) == WitnessImpact::Invalidated
+                    if CliquePass::retire_witnesses_of_column(working, col_idx, state)
+                        == WitnessImpact::Invalidated
                     {
                         break;
                     }
@@ -2431,6 +2412,9 @@ impl CliquePass {
                     && listed.guard() != guard::Guard::Aside
             })
             .count();
+        if live_rows > MAX_SCC_ROWS {
+            return Ok(Some(Vec::new()));
+        }
         let scc_budget = if live_rows > MAX_STAGE_ROWS {
             SccWorkBudget::WorkCapped(MAX_LARGE_SCC_WORK)
         } else {

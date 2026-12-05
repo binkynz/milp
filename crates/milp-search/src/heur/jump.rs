@@ -341,15 +341,7 @@ mod stepping {
                 let moving = self.state.phase == jump::Phase::Moving;
                 let idle =
                     moving && spent.saturating_sub(self.progress.fallen) >= self.spec.limits.idle;
-                let phase_two_active = self
-                    .spec
-                    .objective
-                    .as_ref()
-                    .is_some_and(|obj| obj.bias == jump::AnchorBias::LpAndCost)
-                    && !self.progress.phase_two_done
-                    && self.progress.phase_two_moves < jump::Jump::PHASE_TWO_LIMIT;
-                let feasible_done =
-                    moving && self.state.standing.broken().is_empty() && !phase_two_active;
+                let feasible_done = moving && self.state.standing.broken().is_empty();
                 if halted || spent >= self.spec.limits.total || idle || feasible_done {
                     let total_read = spent.max(1);
                     self.progress.read = total_read;
@@ -448,21 +440,13 @@ mod stepping {
             ) else {
                 return 1;
             };
-            let bias = self.spec.objective.as_ref().and_then(|obj| {
-                (obj.bias == jump::AnchorBias::LpAndCost).then(|| {
-                    let cost = obj.costs.get(column).copied().unwrap_or(0);
-                    let lp_val = obj.lp_values.get(column).copied().unwrap_or(f64::NAN);
-                    (cost, lp_val)
-                })
-            });
-            let landing = landing::Landing::of_biased(
+            let landing = landing::Landing::of(
                 &self.spec.rows,
                 column,
                 value,
                 sides,
                 self.state.standing.activities(),
                 &self.state.weighting,
-                bias,
             );
             let score = landing.map_or(0, |landing| {
                 landing.score(
@@ -631,85 +615,9 @@ mod stepping {
             })
         }
 
-        // Bounded Phase-II pass when already feasible (`broken == 0`) with `AnchorBias::LpAndCost`:
-        // samples nonzero-cost columns whose best shift adds zero violation and strictly lowers cost.
-        fn phase_two_step(&mut self) -> u64 {
-            let Some(costs) = self
-                .spec
-                .objective
-                .as_ref()
-                .map(|obj| Arc::clone(&obj.costs))
-            else {
-                self.progress.phase_two_done = true;
-                return 1;
-            };
-            let ncols = self.spec.rows.boxes().len();
-            if ncols == 0 {
-                self.progress.phase_two_done = true;
-                return 1;
-            }
-            let sample = usize::try_from(self.spec.limits.sample.max(1)).unwrap_or(usize::MAX);
-            let mut read = 0_u64;
-            let mut best: Option<(i128, usize)> = None;
-            let start = self
-                .state
-                .draw
-                .below(u64::try_from(ncols).unwrap_or(1))
-                .and_then(|v| usize::try_from(v).ok())
-                .unwrap_or(0);
-            let checked = ncols.min(sample.saturating_mul(2));
-            for step in 0..checked {
-                let col = (start + step) % ncols;
-                let cost = costs.get(col).copied().unwrap_or(0);
-                if cost == 0 {
-                    continue;
-                }
-                read = read.saturating_add(self.land(col));
-                let Some(landing) = self.state.scores.landing(col) else {
-                    continue;
-                };
-                if self.state.scores.score(col) < 0 {
-                    continue;
-                }
-                let delta = i128::from(cost).saturating_mul(landing.shift());
-                if delta < 0
-                    && best.is_none_or(|(best_delta, at)| {
-                        delta < best_delta || (delta == best_delta && col < at)
-                    })
-                {
-                    best = Some((delta, col));
-                }
-            }
-            let Some((_, col)) = best else {
-                self.progress.phase_two_done = true;
-                return read.max(1);
-            };
-            read = read.saturating_add(self.jump(col));
-            self.progress.phase_two_moves = self.progress.phase_two_moves.saturating_add(1);
-            if self.state.standing.broken().is_empty() {
-                self.progress.best = Some(jump::BestPoint {
-                    broken: 0,
-                    values: self.state.standing.values().to_vec(),
-                });
-            } else {
-                self.progress.phase_two_done = true;
-            }
-
-            read.max(1)
-        }
-
         // One move from `spent` entries read, the best point and the least penalty kept after it; the
         // entries read.
         fn step(&mut self, spent: u64) -> u64 {
-            if self.state.standing.broken().is_empty()
-                && self
-                    .spec
-                    .objective
-                    .as_ref()
-                    .is_some_and(|obj| obj.bias == jump::AnchorBias::LpAndCost)
-            {
-                return self.phase_two_step();
-            }
             let mut read = match self.pick() {
                 Some(column) => self.jump(column),
                 None => self.escape(),
@@ -782,16 +690,9 @@ mod stepping {
                 let moving = self.state.phase == jump::Phase::Moving;
                 let idle =
                     moving && spent.saturating_sub(self.progress.fallen) >= self.spec.limits.idle;
-                let phase_two_active = self
-                    .spec
-                    .objective
-                    .as_ref()
-                    .is_some_and(|obj| obj.bias == jump::AnchorBias::LpAndCost)
-                    && !self.progress.phase_two_done
-                    && self.progress.phase_two_moves < jump::Jump::PHASE_TWO_LIMIT;
                 if spent >= self.spec.limits.total
                     || idle
-                    || (moving && self.state.standing.broken().is_empty() && !phase_two_active)
+                    || (moving && self.state.standing.broken().is_empty())
                 {
                     self.charge(meter, read.max(1));
                     return self.done();
@@ -915,23 +816,6 @@ pub struct Standing {
     penalty: i128,
 }
 
-/// Secondary tie-breaking bias applied by [`landing::Landing`] on equal weighted-violation moves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-pub enum AnchorBias {
-    /// Prefer smaller move magnitude (`|shift|`), breaking ties toward downward shifts.
-    #[default]
-    Off,
-    /// Prefer strictly lower objective cost first, then proximity to the LP anchor, then magnitude.
-    LpAndCost,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct ObjectiveAnchor {
-    pub(crate) costs: Arc<[i64]>,
-    pub(crate) lp_values: Arc<[f64]>,
-    pub(crate) bias: AnchorBias,
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct JumpSpec {
     pub(crate) rows: Arc<rows::Rows>,
@@ -939,7 +823,6 @@ pub(crate) struct JumpSpec {
     pub(crate) limits: Limits,
     pub(crate) grain: work::Units,
     pub(crate) weights: work::Weights,
-    pub(crate) objective: Option<ObjectiveAnchor>,
 }
 
 #[derive(Clone, Debug)]
@@ -964,13 +847,9 @@ pub(crate) struct Progress {
     pub(crate) lowest: i128,
     pub(crate) fallen: u64,
     pub(crate) read: u64,
-    pub(crate) phase_two_moves: u32,
-    pub(crate) phase_two_done: bool,
 }
 
 impl Jump {
-    const PHASE_TWO_LIMIT: u32 = 32;
-
     /// Creates a weighted feasibility jump walk over `rows` with identifier `id`, `(limits, draw)`
     /// controls, and `(grain, weights)` pacing.
     pub fn new(
@@ -990,7 +869,6 @@ impl Jump {
                 limits,
                 grain,
                 weights,
-                objective: None,
             },
             state: JumpState {
                 draw,
@@ -1005,8 +883,6 @@ impl Jump {
                 lowest: 0,
                 fallen: 0,
                 read: 0,
-                phase_two_moves: 0,
-                phase_two_done: false,
             },
         }
     }
@@ -1019,35 +895,6 @@ impl Jump {
         (grain, weights): (work::Units, work::Weights),
         initial: &[i64],
     ) -> Jump {
-        Jump::seeded_with(rows, id, (limits, draw), (grain, weights), initial, None)
-    }
-
-    pub(crate) fn seeded_anchored(
-        rows: Arc<rows::Rows>,
-        id: heur::Id,
-        (limits, draw): (Limits, draw::Draw),
-        (grain, weights): (work::Units, work::Weights),
-        initial: &[i64],
-        objective: ObjectiveAnchor,
-    ) -> Jump {
-        Jump::seeded_with(
-            rows,
-            id,
-            (limits, draw),
-            (grain, weights),
-            initial,
-            Some(objective),
-        )
-    }
-
-    fn seeded_with(
-        rows: Arc<rows::Rows>,
-        id: heur::Id,
-        (limits, draw): (Limits, draw::Draw),
-        (grain, weights): (work::Units, work::Weights),
-        initial: &[i64],
-        objective: Option<ObjectiveAnchor>,
-    ) -> Jump {
         let weighting = weighting::Weighting::new(rows.len(), limits.weight_cap);
         let standing = Standing::seeded(&rows, initial);
         let scores = Scores::new(rows.boxes().len());
@@ -1059,7 +906,6 @@ impl Jump {
                 limits,
                 grain,
                 weights,
-                objective,
             },
             state: JumpState {
                 draw,
@@ -1074,8 +920,6 @@ impl Jump {
                 lowest: 0,
                 fallen: 0,
                 read: 0,
-                phase_two_moves: 0,
-                phase_two_done: false,
             },
         }
     }
@@ -1961,7 +1805,7 @@ mod tests {
         }
 
         #[test]
-        fn anchor_bias_prefers_lower_cost_and_phase_two_improves_feasible_point() {
+        fn landing_of_biased_prefers_lower_cost_on_violation_ties() {
             let mut built = builder::Builder::new();
             let bounds = column::Bounds::new(0, 2).unwrap();
             let x0 = built
@@ -1976,37 +1820,22 @@ mod tests {
                 core_row::Origin::Model(core_row::Tag::new(0)),
             );
             let problem = built.build();
-            let table = Arc::new(rows::Rows::with_bounds(&problem, &[(0, 2), (0, 2)], &[]));
-
-            // Start at (2, 2), which is already feasible (broken == 0); Phase-II should reduce
-            // objective 5 * x0 + 10 * x1 from 30 downward without breaking feasibility.
-            let mut walker = jump::Jump::seeded_anchored(
-                table,
-                heur::Id::new(14),
-                (
-                    jump::Limits {
-                        sample: 25,
-                        idle: 10_000,
-                        total: 50_000,
-                        weight_cap: 1 << 20,
-                    },
-                    draw::Draw::seeded(&[7]),
-                ),
-                (work::Units::new(1024), work::Weights::default()),
-                &[2, 2],
-                jump::ObjectiveAnchor {
-                    costs: Arc::from([5_i64, 10_i64]),
-                    lp_values: Arc::from([1.0_f64, 0.0_f64]),
-                    bias: jump::AnchorBias::LpAndCost,
-                },
-            );
-            let (found, broken, _read) = walker.run_to_end();
-            assert_eq!(broken, 0);
-            let point = found.expect("feasible point");
-            let v0 = point.value(x0).unwrap();
-            let v1 = point.value(x1).unwrap();
-            assert!(v0 + v1 >= 1);
-            assert!(5 * v0 + 10 * v1 < 30);
+            let table = rows::Rows::with_bounds(&problem, &[(0, 2), (0, 2)], &[]);
+            let weighting = jump::weighting::Weighting::new(table.len(), 1 << 20);
+            let activities = vec![Some(4_i128)];
+            // At (2, 2), shifting x0 by -1 or -2 keeps x0 + x1 >= 1 (0 violation);
+            // positive objective cost prefers -2 over -1 when biased.
+            let biased = jump::landing::Landing::of_biased(
+                &table,
+                0,
+                2,
+                (0, 2),
+                &activities,
+                &weighting,
+                Some((5, 0.0)),
+            )
+            .unwrap();
+            assert_eq!(biased.shift(), -2);
         }
     }
 }

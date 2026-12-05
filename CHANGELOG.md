@@ -43,7 +43,35 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 - `fix(completion)`: added a `1e-12` strict-tolerance retry in continuous completion when an
   equilibrated optimal basis fails exact row/bound verification due to scaled feasibility slack.
 
+- `feat(presolve)`: added `BTreeMap`-backed incremental `WorkingObjective` patching and `ObjHit`
+  substitution pivot ordering, sparse-first clique/implication extraction lifted to 100,000 rows
+  with `SccWorkBudget` and clique bound tightening (`Record::CliqueTightened`,
+  `Contradiction::{CliqueRow, CliqueColumn}`) verified in `Replay`/`Chain`, yield-gated unit and
+  integer probing, and divisible non-unit equality substitution (`extract_divisible_formula`).
+- `feat(cut)`: generalized integer lift-and-project split cuts (`SplitDomain::IntegerFloorCeil`,
+  `NormKind::Structural`, `TightBucket`-ordered disjunctions, `CglpPass`), added knapsack GCD
+  weight/capacity pre-scaling and descending-ratio `F_1` fixing, expanded C-MIR pairwise-GCD
+  scaling divisors, added stall-throttled large-LP separation
+  (`RoundReadingPolicy::ThrottledOnStall`), and widened the orthogonality selection window.
+- `feat(search)`: decoupled structural polish budgets (`PassOutcome`) with `Past::Unbounded`
+  default share, enabled `HybridMode::Always`, `within_gap` no-incumbent plunging,
+  `RapidStarts::Extended`, `Thrift::Share(1/2, 8)`, and fixing-only `Restarts::Bounded`, and
+  added pump stage stall abort with feasibility-jump repair, expanded `lp_jump` schedule, and
+  `Landing::of_biased` objective/LP tie-breaking.
+- `fix(simplex,core,search)`: reset `Breakpoints::merge_overflow` sort state when `overflow` is
+  empty, excluded lazy dense caches from `Order::PartialEq` and dirtied cache on diagonal test
+  overrides, guarded `Etas` link sentinels and sorted `ReducedRow.terms`, tracked dead-row
+  removal dependencies in `Chain`, accumulated `WorkingObjective` terms in exact `i128`, retired
+  clique witnesses on all incident bound changes, gated `CglpPass` transitions on actual CGLP
+  execution, and tightened strict prefix budget accounting across `Steered`, `Cutoff`, and
+  `Rescue`.
+
 ### Changed
+
+- `perf(simplex,lp)`: added sparse `Etas` row/pivot linking, dense/hole-compacted `Upper` order
+  sweeps across solve routes, lazy `Ranking` shortlist bitsets and `max_dirty` pricing, dynamic
+  two-bucket ratio windowing and `REACH_DENSITY`/`WALK_CROSSOVER_ROWS` thresholds, degree-2
+  doubleton LP presolve, and a `128x128` LP presolve gate.
 
 - `perf(simplex)`: added LU base-threshold promotion after repeated solve errors on large bases,
   `Upper` column/row compaction across solve routes, `O(1)` submatrix drop unlinking, paired

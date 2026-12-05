@@ -935,24 +935,6 @@ pub(crate) mod lp_jump {
         S: shared::Shared<Witness = A::Witness>,
         A: lowered::Lowered,
     {
-        fn objective_anchor(&self, lp_values: &[f64]) -> Option<jump::ObjectiveAnchor> {
-            let problem = self.lp.formulation().problem();
-            let listed = problem.objectives().level(self.shared.level().id())?;
-            let objective = problem.objectives().objective(listed.objective())?;
-            let mut costs = vec![0_i64; problem.columns().len()];
-            for (column, coeff) in objective.terms() {
-                if let Some(slot) = costs.get_mut(column.slot()) {
-                    *slot = *coeff;
-                }
-            }
-
-            Some(jump::ObjectiveAnchor {
-                costs: Arc::from(costs),
-                lp_values: Arc::from(lp_values),
-                bias: jump::AnchorBias::LpAndCost,
-            })
-        }
-
         // LP-seeded feasibility jump when no incumbent is held, trying nearest-integer rounding first
         // and, at root/opening, a support-biased (0.25-threshold) rounding fallback for covering models.
         pub(super) fn run_lp_jump_feasible(
@@ -971,7 +953,6 @@ pub(crate) mod lp_jump {
             }
             let mix = VariableMix::of(problem);
             let (bounds, lp_values) = self.read_rapid_state(vertex);
-            let anchor = self.objective_anchor(&lp_values);
             let mut total_work = work::Units::new(0);
             // On mixed-integer problems, first try jumping over pure-integer rows only so continuous
             // equalities cannot block integer feasibility, then submit for exact continuous completion.
@@ -994,23 +975,13 @@ pub(crate) mod lp_jump {
                     u64::from(self.shared.level().id().get()),
                     node_index,
                 ];
-                let mut walker = match anchor.clone() {
-                    Some(obj_anchor) => jump::Jump::seeded_anchored(
-                        Arc::new(pure_rows),
-                        heur::Id::new(14),
-                        (limits, draw::Draw::seeded(&seed_words)),
-                        (self.context.grain().units(), self.context.weights()),
-                        &initial,
-                        obj_anchor,
-                    ),
-                    None => jump::Jump::seeded(
-                        Arc::new(pure_rows),
-                        heur::Id::new(14),
-                        (limits, draw::Draw::seeded(&seed_words)),
-                        (self.context.grain().units(), self.context.weights()),
-                        &initial,
-                    ),
-                };
+                let mut walker = jump::Jump::seeded(
+                    Arc::new(pure_rows),
+                    heur::Id::new(14),
+                    (limits, draw::Draw::seeded(&seed_words)),
+                    (self.context.grain().units(), self.context.weights()),
+                    &initial,
+                );
                 let (point, broken, read) = walker.run_to_end();
                 let polish_work = self.context.weights().polish(read);
                 if read > 0 {
@@ -1067,23 +1038,13 @@ pub(crate) mod lp_jump {
                     u64::from(self.shared.level().id().get()),
                     node_index.wrapping_mul(31).wrapping_add(attempt as u64),
                 ];
-                let mut walker = match anchor.clone() {
-                    Some(obj_anchor) => jump::Jump::seeded_anchored(
-                        Arc::clone(&rows),
-                        heur::Id::new(14),
-                        (limits, draw::Draw::seeded(&seed_words)),
-                        (self.context.grain().units(), self.context.weights()),
-                        &initial,
-                        obj_anchor,
-                    ),
-                    None => jump::Jump::seeded(
-                        Arc::clone(&rows),
-                        heur::Id::new(14),
-                        (limits, draw::Draw::seeded(&seed_words)),
-                        (self.context.grain().units(), self.context.weights()),
-                        &initial,
-                    ),
-                };
+                let mut walker = jump::Jump::seeded(
+                    Arc::clone(&rows),
+                    heur::Id::new(14),
+                    (limits, draw::Draw::seeded(&seed_words)),
+                    (self.context.grain().units(), self.context.weights()),
+                    &initial,
+                );
                 let (point, broken, read) = walker.run_to_end();
                 let polish_work = self.context.weights().polish(read);
                 if read > 0 {

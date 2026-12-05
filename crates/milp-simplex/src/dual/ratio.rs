@@ -1611,11 +1611,11 @@ mod breakpoint {
         pub(crate) fn merge_overflow(&mut self) {
             if !self.overflow.is_empty() {
                 self.candidates.append(&mut self.overflow);
-                self.passes = 0;
-                self.sorting = Sorting::Scanning;
-                self.loose = None;
-                self.reach.clear();
             }
+            self.passes = 0;
+            self.sorting = Sorting::Scanning;
+            self.loose = None;
+            self.reach.clear();
         }
 
         fn partition_overflow(&mut self, inner_thresh: f64) {
@@ -2499,6 +2499,31 @@ mod breakpoint {
             assert_eq!(sparse_dirty.tracking(), scattered::Index::Listed);
             assert_eq!(sparse_dirty.count(), 2);
             assert!(scan.eligible <= 2);
+        }
+
+        #[test]
+        fn merge_overflow_with_empty_overflow_resets_sorted_state() {
+            let count = usize::try_from(tolerance::BFRT_PASSES_BEFORE_SORT).unwrap() + 4;
+            let candidates: Vec<_> = (0..count)
+                .map(|idx| candidate((idx + 1) as f64, u32::try_from(idx).unwrap()))
+                .collect();
+            let mut bp = breakpoint::Breakpoints::of(candidates, false);
+            let mut start = 0;
+            while let breakpoint::NextWithin::Group(len) = bp.next_within(start, 100.0) {
+                start += len;
+            }
+            assert!(matches!(bp.sorting, breakpoint::Sorting::Sorted { .. }));
+            assert!(bp.overflow.is_empty());
+
+            bp.merge_overflow();
+            assert_eq!(bp.sorting, breakpoint::Sorting::Scanning);
+            assert_eq!(bp.passes, 0);
+            assert!(bp.loose.is_none());
+            assert!(bp.reach.is_empty());
+            assert!(matches!(
+                bp.next_within(0, 100.0),
+                breakpoint::NextWithin::Group(_)
+            ));
         }
     }
 }

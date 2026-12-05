@@ -450,6 +450,9 @@ impl Etas {
             }
             let new_pivot_idx =
                 u32::try_from(self.row_index.pivot_links.len()).map_err(|_| missing)?;
+            if new_pivot_idx == LINK_NONE {
+                return Err(missing);
+            }
             self.row_index.pivot_links.push(EtaLink {
                 eta: k_u32,
                 next: old_pivot_head,
@@ -467,6 +470,9 @@ impl Etas {
                 }
                 let new_row_idx =
                     u32::try_from(self.row_index.row_links.len()).map_err(|_| missing)?;
+                if new_row_idx == LINK_NONE {
+                    return Err(missing);
+                }
                 self.row_index.row_links.push(EtaLink {
                     eta: k_u32,
                     next: old_row_head,

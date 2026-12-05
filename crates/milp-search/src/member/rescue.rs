@@ -104,9 +104,15 @@ pub(crate) mod cutoff {
             }
         }
 
-        fn record(&mut self, cap: ShotCap, read: u64) -> bool {
+        fn record(
+            &mut self,
+            cap: ShotCap,
+            read: u64,
+            remaining_work: work::Units,
+            weights: work::Weights,
+        ) -> bool {
             self.planned = self.planned.saturating_sub(read);
-            self.room = self.room.saturating_sub(read);
+            self.room = entries_for(remaining_work, weights);
             self.pass = self.pass.saturating_add(1);
             (cap.limit < cap.planned && read >= cap.limit) || self.room == 0
         }
@@ -274,7 +280,7 @@ pub(crate) mod cutoff {
                     (cap, budget.pass),
                 );
                 spent = spent.add(shot.spent);
-                if budget.record(cap, shot.read) {
+                if budget.record(cap, shot.read, room.less(spent), self.weights) {
                     return Ok(polish::PassOutcome::ExhaustedPast(spent));
                 }
                 if !milp_core::space::shared::Shared::open(state) || self.stopped(state) {
@@ -311,7 +317,7 @@ pub(crate) mod cutoff {
                         (cap2, budget.pass),
                     );
                     spent = spent.add(shot2.spent);
-                    if budget.record(cap2, shot2.read) {
+                    if budget.record(cap2, shot2.read, room.less(spent), self.weights) {
                         return Ok(polish::PassOutcome::ExhaustedPast(spent));
                     }
                     if !milp_core::space::shared::Shared::open(state) || self.stopped(state) {
@@ -347,7 +353,8 @@ pub(crate) mod cutoff {
                                 (cap_mid, budget.pass),
                             );
                             spent = spent.add(mid_shot.spent);
-                            if budget.record(cap_mid, mid_shot.read) {
+                            if budget.record(cap_mid, mid_shot.read, room.less(spent), self.weights)
+                            {
                                 return Ok(polish::PassOutcome::ExhaustedPast(spent));
                             }
                             if !milp_core::space::shared::Shared::open(state) || self.stopped(state)
@@ -399,7 +406,7 @@ pub(crate) mod cutoff {
                     (cap, budget.pass),
                 );
                 spent = spent.add(shot.spent);
-                if budget.record(cap, shot.read) {
+                if budget.record(cap, shot.read, room.less(spent), self.weights) {
                     return Ok(polish::PassOutcome::ExhaustedPast(spent));
                 }
                 if self.stopped(state) {
@@ -419,7 +426,7 @@ pub(crate) mod cutoff {
                             (fallback, budget.pass),
                         );
                         spent = spent.add(retry.spent);
-                        if budget.record(fallback, retry.read) {
+                        if budget.record(fallback, retry.read, room.less(spent), self.weights) {
                             return Ok(polish::PassOutcome::ExhaustedPast(spent));
                         }
                         if retry.outcome == ShotOutcome::Unimproved || self.stopped(state) {
@@ -1111,7 +1118,7 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
                 room.less(spent),
             );
             spent = spent.add(pure_outcome.spent());
-            if pure_outcome.is_exhausted_past() {
+            if pure_outcome.is_exhausted_past() || room.less(spent).get() == 0 {
                 return Ok(polish::PassOutcome::ExhaustedPast(spent));
             }
         } else if mix == cutoff::VariableMix::PureInteger
@@ -1140,7 +1147,7 @@ impl<'p, A: lowered::Lowered> Rescue<'p, A> {
                     (threshold, u64::try_from(idx).unwrap_or(0)),
                 );
                 spent = spent.add(seeded_outcome.spent());
-                if seeded_outcome.is_exhausted_past() {
+                if seeded_outcome.is_exhausted_past() || room.less(spent).get() == 0 {
                     return Ok(polish::PassOutcome::ExhaustedPast(spent));
                 }
             }

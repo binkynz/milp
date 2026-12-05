@@ -2691,6 +2691,12 @@ where
                     )
                 })
                 .collect();
+            let cap_entries = cap
+                .less(spent)
+                .get()
+                .saturating_mul(64)
+                .checked_div(u64::from(weights.polish_per_64.max(1)))
+                .unwrap_or(u64::MAX);
             let repair_units = cap
                 .less(spent)
                 .min(work::Units::new(grain.get().saturating_mul(16)));
@@ -2699,60 +2705,77 @@ where
                 .saturating_mul(64)
                 .checked_div(u64::from(weights.polish_per_64.max(1)))
                 .unwrap_or(u64::MAX)
-                .clamp(64_000, 1_000_000);
-            let rows = Arc::new(first::rows::Rows::with_bounds(problem, &full_bounds, &[]));
-            let limits = jump::Limits {
-                sample: 25,
-                idle: (entry_cap / 3).max(16_000),
-                total: entry_cap,
-                weight_cap: 1 << 20,
-            };
-            let seed_words = [
-                0x5055_4d50_5250_0001_u64,
-                u64::from(self.shared.level().id().get()),
-                u64::try_from(self.shared.held().len()).unwrap_or(u64::MAX),
-            ];
-            let mut walker = jump::Jump::seeded(
-                rows,
-                heur::Id::new(16),
-                (limits, draw::Draw::seeded(&seed_words)),
-                (grain, weights),
-                &near_seed,
-            );
-            let (repaired, broken, read) = walker.run_to_end();
-            if read > 0 {
-                self.shared.count(tally::Tally::polished(read));
-                spent = spent.add(weights.polish(read));
-            }
-            if let Some(found) = repaired
-                && broken == 0
-                && pure_integer_broken(found.values()) == Some(0)
-            {
-                let cand = if continuous_slots.is_empty() {
-                    Some(candidate::Candidate::Integral(found))
-                } else {
-                    let (comp, comp_work, comp_pivots) = projection.complete_continuous(
-                        found.values(),
-                        &integer_slots,
-                        &continuous_slots,
-                        weights,
-                    );
-                    spent = spent.add(comp_work);
-                    pivots_total = pivots_total.saturating_add(comp_pivots);
-                    match comp {
-                        projection::ContinuousCompletion::Infeasible => None,
-                        projection::ContinuousCompletion::FeasibleComplete(full) => {
-                            Some(candidate::Candidate::Complete(point::Point::new(full)))
-                        }
-                        projection::ContinuousCompletion::FeasibleIntegral => {
-                            Some(candidate::Candidate::Integral(found))
-                        }
-                    }
+                .clamp(64_000, 1_000_000)
+                .min(cap_entries);
+            if entry_cap > 0 {
+                let rows = Arc::new(first::rows::Rows::with_bounds(problem, &full_bounds, &[]));
+                let limits = jump::Limits {
+                    sample: 25,
+                    idle: (entry_cap / 3).max(16_000),
+                    total: entry_cap,
+                    weight_cap: 1 << 20,
                 };
-                if let Some(cand) = cand {
-                    let (taken, accepting) = self.offer_candidate(cand);
-                    spent = spent.add(accepting);
-                    offered = Some(taken);
+                let seed_words = [
+                    0x5055_4d50_5250_0001_u64,
+                    u64::from(self.shared.level().id().get()),
+                    u64::try_from(self.shared.held().len()).unwrap_or(u64::MAX),
+                ];
+                let mut walker = jump::Jump::seeded(
+                    rows,
+                    heur::Id::new(16),
+                    (limits, draw::Draw::seeded(&seed_words)),
+                    (grain, weights),
+                    &near_seed,
+                );
+                let mut repair_spent = spent;
+                let mut pace = job::Pace::new(
+                    self.shared.job(),
+                    control::Point::Heuristic,
+                    work::Grain::new(grain, grain),
+                );
+                let (repaired, broken, read) = walker.run_paced(|delta| {
+                    let delta_work = weights.polish(delta);
+                    repair_spent = repair_spent.add(delta_work);
+                    pace.meter(
+                        tally::Tally::polished(delta).add(tally::Tally::charged(delta_work)),
+                    );
+                    pace.did() != job::Verdict::Go || self.stopped(since, repair_spent)
+                });
+                drop(pace);
+                if read > 0 {
+                    self.shared.count(tally::Tally::polished(read));
+                    spent = spent.add(weights.polish(read));
+                }
+                if let Some(found) = repaired
+                    && broken == 0
+                    && pure_integer_broken(found.values()) == Some(0)
+                {
+                    let cand = if continuous_slots.is_empty() {
+                        Some(candidate::Candidate::Integral(found))
+                    } else {
+                        let (comp, comp_work, comp_pivots) = projection.complete_continuous(
+                            found.values(),
+                            &integer_slots,
+                            &continuous_slots,
+                            weights,
+                        );
+                        spent = spent.add(comp_work);
+                        pivots_total = pivots_total.saturating_add(comp_pivots);
+                        match comp {
+                            projection::ContinuousCompletion::Infeasible => None,
+                            projection::ContinuousCompletion::FeasibleComplete(full) => {
+                                Some(candidate::Candidate::Complete(point::Point::new(full)))
+                            }
+                            projection::ContinuousCompletion::FeasibleIntegral => {
+                                Some(candidate::Candidate::Integral(found))
+                            }
+                        }
+                    };
+                    if let Some(cand) = cand {
+                        let (taken, accepting) = self.offer_candidate(cand);
+                        spent = spent.add(accepting);
+                        offered = Some(taken);
+                    }
                 }
             }
         }

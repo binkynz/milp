@@ -2603,7 +2603,7 @@ mod stepping {
             } else {
                 separation::RoundReadingPolicy::Full
             };
-            let (more, after) = self.spec.separation.run(
+            let (more, after, cglp_outcome) = self.spec.separation.run_tracked(
                 separation::Run {
                     families,
                     settings: context.gomory(),
@@ -2621,7 +2621,7 @@ mod stepping {
                 lp,
                 &mut self.tableau.pass,
             );
-            if cglp == separation::CglpGate::Once && self.tableau.pass.is_none() {
+            if cglp_outcome == separation::CglpOutcome::Ran {
                 self.tableau.cglp_pass = round::CglpPass::Ran;
             }
             let taken = self.cursor.reading.add(&more, context, shared);

@@ -581,11 +581,18 @@ impl Emit {
         let mut kept_objectives = Vec::with_capacity(constants.capacity());
         let mut shifted_objectives = Vec::new();
         for listed in working.objectives() {
-            let own: Vec<(column::Id, i64)> = listed
-                .iter()
-                .map(|(slot, a)| (column::Id::new(slot), a))
-                .collect();
-            let (terms, folded_constant) = fold(&own)?;
+            let mut folded_constant = 0_i128;
+            let mut terms = Vec::with_capacity(listed.len());
+            for (slot, a) in listed.iter() {
+                let id = column::Id::new(slot);
+                match folded(id) {
+                    Some(value) => {
+                        folded_constant =
+                            folded_constant.checked_add(a.checked_mul(i128::from(value))?)?;
+                    }
+                    None => terms.push((kept_id(id)?, i64::try_from(a).ok()?)),
+                }
+            }
             if folded_constant != 0 {
                 shifted_objectives.push(kept_objectives.len());
             }

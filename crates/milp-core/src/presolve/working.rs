@@ -1401,7 +1401,7 @@ pub(crate) mod reshape {
         // `O((1 + |formula|) * log obj_len)` substitution checks and commits.
         #[derive(Clone, Debug, PartialEq, Eq)]
         pub(crate) struct WorkingObjective {
-            terms: BTreeMap<u32, i64>,
+            terms: BTreeMap<u32, i128>,
             offset: i128,
             guard: ObjectiveGuard,
             activity: Option<ObjectiveActivity>,
@@ -1434,7 +1434,7 @@ pub(crate) mod reshape {
 
         impl ObjectiveActivity {
             fn compute(
-                terms: &BTreeMap<u32, i64>,
+                terms: &BTreeMap<u32, i128>,
                 boxes: &[column::Bounds],
                 opens: &[open::Open],
             ) -> Option<ObjectiveActivity> {
@@ -1455,7 +1455,7 @@ pub(crate) mod reshape {
 
             fn term(
                 slot: u32,
-                coeff: i64,
+                coeff: i128,
                 boxes: &[column::Bounds],
                 opens: &[open::Open],
             ) -> Option<ObjectiveActivity> {
@@ -1467,7 +1467,7 @@ pub(crate) mod reshape {
             }
 
             fn term_state(
-                coeff: i64,
+                coeff: i128,
                 listed: column::Bounds,
                 free: open::Open,
             ) -> Option<ObjectiveActivity> {
@@ -1481,7 +1481,7 @@ pub(crate) mod reshape {
                     });
                 }
                 if listed.lower() == listed.upper() && !free.any() {
-                    let fixed_sum = i128::from(coeff).checked_mul(i128::from(listed.lower()))?;
+                    let fixed_sum = coeff.checked_mul(i128::from(listed.lower()))?;
                     return Some(ObjectiveActivity {
                         fixed_sum,
                         act_min: 0,
@@ -1490,7 +1490,8 @@ pub(crate) mod reshape {
                         open_max: 0,
                     });
                 }
-                let (t_min, t_max) = span::Span::reach(coeff, listed, free);
+                let coeff_i64 = i64::try_from(coeff).ok()?;
+                let (t_min, t_max) = span::Span::reach(coeff_i64, listed, free);
 
                 Some(ObjectiveActivity {
                     fixed_sum: 0,
@@ -1521,7 +1522,7 @@ pub(crate) mod reshape {
                 })
             }
 
-            fn within_limit(self) -> bool {
+            fn exceeds_limit(self) -> bool {
                 let limit = i128::from(column::Bounds::LIMIT).unsigned_abs();
                 (self.open_min == 0 && self.act_min.unsigned_abs() > limit)
                     || (self.open_max == 0 && self.act_max.unsigned_abs() > limit)
@@ -1618,12 +1619,19 @@ pub(crate) mod reshape {
                 }
             }
 
-            fn fold_terms(terms: Vec<(u32, i64)>) -> BTreeMap<u32, i64> {
-                let mut map: BTreeMap<u32, i64> = BTreeMap::new();
+            fn fold_terms(terms: Vec<(u32, i64)>) -> BTreeMap<u32, i128> {
+                let mut map: BTreeMap<u32, i128> = BTreeMap::new();
                 for (slot, coeff) in terms {
-                    map.entry(slot)
-                        .and_modify(|prev| *prev = prev.saturating_add(coeff))
-                        .or_insert(coeff);
+                    let next = map
+                        .get(&slot)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(i128::from(coeff));
+                    if next == 0 {
+                        map.remove(&slot);
+                    } else {
+                        map.insert(slot, next);
+                    }
                 }
 
                 map
@@ -1633,13 +1641,15 @@ pub(crate) mod reshape {
                 self.terms.len()
             }
 
-            pub(crate) fn iter(&self) -> impl Iterator<Item = (u32, i64)> + '_ {
+            pub(crate) fn iter(&self) -> impl Iterator<Item = (u32, i128)> + '_ {
                 self.terms.iter().map(|(&slot, &coeff)| (slot, coeff))
             }
 
             #[cfg(test)]
             pub(crate) fn to_terms(&self) -> Vec<(u32, i64)> {
-                self.iter().collect()
+                self.iter()
+                    .filter_map(|(slot, coeff)| i64::try_from(coeff).ok().map(|c| (slot, c)))
+                    .collect()
             }
 
             pub(crate) fn offset(&self) -> i128 {
@@ -1700,8 +1710,7 @@ pub(crate) mod reshape {
                 }
 
                 let pivot_slot = formula.column.get();
-                let &w_k_i64 = self.terms.get(&pivot_slot)?;
-                let w_k = i128::from(w_k_i64);
+                let &w_k = self.terms.get(&pivot_slot)?;
                 let mut acc = ObjectiveAccum::new();
                 let mut updates = Vec::with_capacity(1_usize.saturating_add(formula.terms.len()));
                 updates.push((pivot_slot, None));
@@ -1718,12 +1727,10 @@ pub(crate) mod reshape {
                         continue;
                     }
                     let delta = formula_deltas.remove(&slot).unwrap_or(0);
-                    let val = i128::from(coeff).checked_add(delta)?;
+                    let val = coeff.checked_add(delta)?;
                     let checked = acc.push(slot, val, boxes, opens)?;
                     if delta != 0 {
                         updates.push((slot, checked));
-                    } else if coeff == 0 {
-                        updates.push((slot, None));
                     }
                 }
                 for (slot, val) in formula_deltas {
@@ -1766,12 +1773,11 @@ pub(crate) mod reshape {
                 level_base_offsets: &[i128],
             ) -> Option<ObjectivePatch> {
                 let pivot_slot = formula.column.get();
-                let &w_k_i64 = self.terms.get(&pivot_slot)?;
-                let w_k = i128::from(w_k_i64);
+                let &w_k = self.terms.get(&pivot_slot)?;
                 let offset_delta = w_k.checked_mul(formula.rhs)?;
                 let new_offset = self.offset.checked_add(offset_delta)?;
                 let mut act =
-                    base_act.sub(ObjectiveActivity::term(pivot_slot, w_k_i64, boxes, opens)?)?;
+                    base_act.sub(ObjectiveActivity::term(pivot_slot, w_k, boxes, opens)?)?;
                 let mut updates = Vec::with_capacity(1_usize.saturating_add(formula.terms.len()));
                 updates.push((pivot_slot, None));
                 if w_k != 0 {
@@ -1785,7 +1791,7 @@ pub(crate) mod reshape {
                             }
                             let old_a = self.terms.get(&j).copied();
                             let delta = w_k.checked_mul(i128::from(c_j))?;
-                            let new_val = i128::from(old_a.unwrap_or(0)).checked_add(delta)?;
+                            let new_val = old_a.unwrap_or(0).checked_add(delta)?;
                             if let Some(old_coeff) = old_a {
                                 act =
                                     act.sub(ObjectiveActivity::term(j, old_coeff, boxes, opens)?)?;
@@ -1797,8 +1803,12 @@ pub(crate) mod reshape {
                                     new_val,
                                     substitute::Limits::Enforced,
                                 )?;
-                                act =
-                                    act.add(ObjectiveActivity::term(j, new_coeff, boxes, opens)?)?;
+                                act = act.add(ObjectiveActivity::term(
+                                    j,
+                                    i128::from(new_coeff),
+                                    boxes,
+                                    opens,
+                                )?)?;
                                 updates.push((j, Some(new_coeff)));
                             }
                         }
@@ -1817,7 +1827,7 @@ pub(crate) mod reshape {
                         }
                         for (j, delta) in formula_deltas {
                             let old_a = self.terms.get(&j).copied();
-                            let new_val = i128::from(old_a.unwrap_or(0)).checked_add(delta)?;
+                            let new_val = old_a.unwrap_or(0).checked_add(delta)?;
                             if let Some(old_coeff) = old_a {
                                 act =
                                     act.sub(ObjectiveActivity::term(j, old_coeff, boxes, opens)?)?;
@@ -1829,14 +1839,18 @@ pub(crate) mod reshape {
                                     new_val,
                                     substitute::Limits::Enforced,
                                 )?;
-                                act =
-                                    act.add(ObjectiveActivity::term(j, new_coeff, boxes, opens)?)?;
+                                act = act.add(ObjectiveActivity::term(
+                                    j,
+                                    i128::from(new_coeff),
+                                    boxes,
+                                    opens,
+                                )?)?;
                                 updates.push((j, Some(new_coeff)));
                             }
                         }
                     }
                 }
-                if act.within_limit() {
+                if act.exceeds_limit() {
                     return None;
                 }
                 let emitted_offset = new_offset.checked_add(act.fixed_sum)?;
@@ -1856,7 +1870,7 @@ pub(crate) mod reshape {
                 for (slot, coeff) in patch.updates {
                     match coeff {
                         Some(val) if val != 0 => {
-                            self.terms.insert(slot, val);
+                            self.terms.insert(slot, i128::from(val));
                             touched.push(slot);
                         }
                         Some(_) | None => {
@@ -1894,12 +1908,11 @@ pub(crate) mod reshape {
                 level_base_offsets: &[i128],
             ) -> Option<RewrittenObjective> {
                 let pivot_slot = formula.column.get();
-                let &w_k_i64 = self.terms.get(&pivot_slot)?;
-                let w_k = i128::from(w_k_i64);
+                let &w_k = self.terms.get(&pivot_slot)?;
                 let mut map: BTreeMap<u32, i128> = BTreeMap::new();
                 for (&slot, &coeff) in &self.terms {
                     if slot != pivot_slot {
-                        map.insert(slot, i128::from(coeff));
+                        map.insert(slot, coeff);
                     }
                 }
                 if w_k != 0 {
@@ -2089,7 +2102,7 @@ pub(crate) mod reshape {
                 assert!(out_rewritten.terms.is_empty());
                 assert_eq!(out_rewritten.offset, 8);
 
-                // w_k == 0 ignores formula terms (even huge ones).
+                // Explicit zero pivot and cancelling duplicate pivot are dropped when folding terms.
                 let huge_formula = substitute::Formula {
                     column: core_column::Id::new(2),
                     rhs: i128::MAX,
@@ -2104,28 +2117,30 @@ pub(crate) mod reshape {
                     unsort_terms(&wk0_terms),
                     objective::ObjectiveGuard::Open,
                 );
-                let wk0_res_fast = wk0_fast.substitute(&boxes, &opens, &huge_formula, &[1]);
-                let wk0_res_slow = wk0_slow.substitute(&boxes, &opens, &huge_formula, &[1]);
-                assert_eq!(wk0_res_fast, wk0_res_slow);
-                assert!(wk0_fast.can_substitute(&boxes, &opens, &huge_formula, &[1]));
-                let Some(wk0_rewritten) = wk0_res_fast else {
-                    return Err("expected w_k == 0 objective rewrite");
-                };
-                assert_eq!(wk0_rewritten.terms, vec![(1, 3), (5, -4)]);
-                assert_eq!(wk0_rewritten.offset, 0);
+                assert!(!wk0_fast.contains(2));
+                assert!(!wk0_slow.contains(2));
+                assert_eq!(wk0_fast.to_terms(), vec![(1, 3), (5, -4)]);
+                assert_eq!(wk0_slow.to_terms(), vec![(1, 3), (5, -4)]);
+                assert!(!wk0_fast.can_substitute(&boxes, &opens, &huge_formula, &[1]));
+                assert_eq!(
+                    wk0_fast.substitute(&boxes, &opens, &huge_formula, &[1]),
+                    None
+                );
 
-                // Cancelling duplicate pivot in unsorted objective sums w_k to 0.
                 let dup_cancel = objective::WorkingObjective::new(
                     vec![(2, 6), (2, -6), (5, 2)],
                     objective::ObjectiveGuard::Open,
                 );
-                assert!(dup_cancel.contains(2));
-                assert!(dup_cancel.can_substitute(&boxes, &opens, &huge_formula, &[1]));
-                let Some(dup_out) = dup_cancel.substitute(&boxes, &opens, &huge_formula, &[1])
-                else {
-                    return Err("expected duplicate cancelling pivot rewrite");
-                };
-                assert_eq!(dup_out.terms, vec![(5, 2)]);
+                assert!(!dup_cancel.contains(2));
+                assert_eq!(dup_cancel.to_terms(), vec![(5, 2)]);
+
+                // Duplicate terms summing past i64::MAX preserve exact i128 accumulation.
+                let wide_dup = objective::WorkingObjective::new(
+                    vec![(0, i64::MAX), (0, 1)],
+                    objective::ObjectiveGuard::Open,
+                );
+                let wide_terms: Vec<(u32, i128)> = wide_dup.iter().collect();
+                assert_eq!(wide_terms, vec![(0, i128::from(i64::MAX) + 1)]);
 
                 // Absent pivot returns None / false.
                 let absent = objective::WorkingObjective::new(
@@ -2329,8 +2344,11 @@ pub(crate) mod reshape {
                     assert_eq!(patch.is_some(), fast.is_some());
                     if let (Some(p), Some(expected)) = (patch, fast) {
                         let _ = obj_act.apply_patch(p);
-                        let actual: Vec<(u32, i64)> =
-                            obj_act.iter().filter(|&(_, c)| c != 0).collect();
+                        let actual: Vec<(u32, i64)> = obj_act
+                            .iter()
+                            .filter(|&(_, c)| c != 0)
+                            .filter_map(|(s, c)| i64::try_from(c).ok().map(|v| (s, v)))
+                            .collect();
                         assert_eq!(actual, expected.terms);
                         assert_eq!(obj_act.offset(), expected.offset);
                     }

@@ -362,7 +362,7 @@ mod table {
 
     // The order U's rows pivot in. A row that moves to the end leaves a hole at its old rank, so
     // ranks only grow and stay comparable within one factorisation.
-    #[derive(Debug, PartialEq)]
+    #[derive(Debug)]
     pub(super) struct Order {
         sequence: Vec<RankPivot>,
         dense: Vec<RankPivot>,
@@ -497,7 +497,16 @@ mod table {
                 return Err(missing);
             }
             pivot.diagonal = diagonal;
+            self.dense_cache = DenseCache::Dirty;
             Ok(())
+        }
+    }
+
+    impl PartialEq for Order {
+        fn eq(&self, other: &Order) -> bool {
+            self.sequence == other.sequence
+                && self.rank == other.rank
+                && self.active == other.active
         }
     }
 

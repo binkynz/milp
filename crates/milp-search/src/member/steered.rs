@@ -853,6 +853,9 @@ impl<'p, A: acceptor::Acceptor + hold::HoldLowering + space::Space> Steered<'p, 
             match (holds, reading, self.config.pass.stop) {
                 (true, _, after::Stop::Rival) => {
                     found.push(solution);
+                    if truncated {
+                        exhausted_past = true;
+                    }
                     break;
                 }
                 (true, _, _) => found.push(solution),
@@ -881,6 +884,9 @@ impl<'p, A: acceptor::Acceptor + hold::HoldLowering + space::Space> Steered<'p, 
                         .is_some();
                     if ranked {
                         found.push(solution);
+                        if truncated {
+                            exhausted_past = true;
+                        }
                         break;
                     }
                 }

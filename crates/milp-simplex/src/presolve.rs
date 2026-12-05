@@ -1818,6 +1818,7 @@ impl Working {
                     red_terms.push((id, checked_coeff));
                 }
             }
+            red_terms.sort_unstable_by_key(|&(id, _)| id);
             let terms = term::Terms::from_values(pairs).ok()?;
             let range = match (row_state.lower, row_state.upper) {
                 (None, None) => continue,

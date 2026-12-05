@@ -217,9 +217,7 @@ where
         let before_spent = self.state.spent();
         let before_apart = self.state.apart();
         if let pre_search::Outcome::Ended(ended) =
-            self.pipeline
-                .pre_search
-                .run(&mut self.state, &mut self.pipeline.first, budget)?
+            self.pipeline.pre_search.run(&mut self.state, budget)?
         {
             self.unreached();
             return Ok(ended);
@@ -308,19 +306,14 @@ where
         schedule: schedule::Weighted,
         budget: work::Units,
     ) -> Result<pre_search::Opened, invariant::Error> {
-        let ran =
-            match self
-                .pipeline
-                .pre_search
-                .run(&mut self.state, &mut self.pipeline.first, budget)?
-            {
-                pre_search::Outcome::Ended(ended) => {
-                    self.unreached();
-                    return Ok(pre_search::Opened::Ended(ended));
-                }
-                pre_search::Outcome::Ran => true,
-                pre_search::Outcome::Skipped => false,
-            };
+        let ran = match self.pipeline.pre_search.run(&mut self.state, budget)? {
+            pre_search::Outcome::Ended(ended) => {
+                self.unreached();
+                return Ok(pre_search::Opened::Ended(ended));
+            }
+            pre_search::Outcome::Ran => true,
+            pre_search::Outcome::Skipped => false,
+        };
         if self.state.reading().closed() == state::Closure::Closed {
             self.unreached();
             return Ok(pre_search::Opened::Ended(portfolio::Ended::Budget));

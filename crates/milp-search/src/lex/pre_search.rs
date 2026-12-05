@@ -8,7 +8,8 @@ use milp_core::space::shared::Shared as _;
 use milp_core::space::{self, acceptor, hold, record};
 
 use crate::ledger::{self, kept};
-use crate::member::{self, blocks, first_point};
+use crate::member;
+use crate::member::blocks;
 use crate::portfolio::method;
 use crate::portfolio::{self, run};
 use crate::state;
@@ -45,12 +46,11 @@ where
         PreSearch { blocks, ran: None }
     }
 
-    // Runs the dedicated pre-search exact/bound pass (and bounded LP-free start on large models)
-    // once per `(level, holds)` when not halted and the level is still open.
+    // Runs the dedicated pre-search exact/bound pass once per `(level, holds)` when not halted and
+    // the level is still open.
     pub(crate) fn run<D>(
         &mut self,
         state: &mut state::MipState<kept::Kept<D>>,
-        first: &mut first_point::FirstPoint<'p, A, D>,
         budget: work::Units,
     ) -> Result<Outcome, invariant::Error>
     where
@@ -62,32 +62,6 @@ where
         if state.reading().closed() == state::Closure::Closed {
             return Ok(Outcome::Skipped);
         }
-        let blocks_outcome = self.run_blocks(state, budget)?;
-        if let Outcome::Ended(ended) = blocks_outcome {
-            return Ok(Outcome::Ended(ended));
-        }
-        if state.reading().closed() == state::Closure::Closed || state.incumbent().is_some() {
-            return Ok(blocks_outcome);
-        }
-        let pre_lp_ran = first.run_pre_lp(state, budget)?;
-        if let Some(ended) = Self::halted(state, control::Point::Level) {
-            return Ok(Outcome::Ended(ended));
-        }
-
-        Ok(match (blocks_outcome, pre_lp_ran) {
-            (Outcome::Ran, _) | (_, true) => Outcome::Ran,
-            _ => Outcome::Skipped,
-        })
-    }
-
-    fn run_blocks<D>(
-        &mut self,
-        state: &mut state::MipState<kept::Kept<D>>,
-        budget: work::Units,
-    ) -> Result<Outcome, invariant::Error>
-    where
-        D: ledger::Hook<Witness = A::Witness>,
-    {
         let key = LevelKey {
             level: state.level().id(),
             holds: state.held().len(),

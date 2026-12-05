@@ -32,7 +32,7 @@ use crate::lp::{self, boxes, column, formulation, map, vertex};
 use crate::model::column as core_column;
 use crate::space::validity;
 
-const MAX_DISJUNCTIONS: usize = 12;
+const MAX_DISJUNCTIONS: usize = 10;
 const MAX_CGLP_ROWS: usize = 64;
 const MAX_CGLP_COLS: usize = 128;
 const MAX_CAND_ROW_LEN: usize = 256;
@@ -70,6 +70,7 @@ struct Disjunction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NormKind {
     Structural,
+    #[cfg(test)]
     AllMultipliers,
 }
 
@@ -736,7 +737,7 @@ impl<'a> Cglp<'a> {
         local_rows: &[LocalRow],
         local_cols: &[column::Id],
         formulation: &formulation::Formulation,
-        norm_kind: NormKind,
+        _norm_kind: NormKind,
     ) -> (Option<cut::Cut>, work::Units, u64) {
         let Some(col_bounds) = local_cols
             .iter()
@@ -956,7 +957,8 @@ impl<'a> Cglp<'a> {
         }
         norm_terms.push((u0, 1));
         norm_terms.push((v0, 1));
-        if norm_kind == NormKind::AllMultipliers {
+        #[cfg(test)]
+        if _norm_kind == NormKind::AllMultipliers {
             for var in s0_lo
                 .iter()
                 .chain(&s0_hi)

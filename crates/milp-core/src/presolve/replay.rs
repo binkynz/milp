@@ -660,9 +660,6 @@ mod chain {
                 let Ok(row_idx) = usize::try_from(row_slot) else {
                     continue;
                 };
-                if !graph.row_live.get(row_idx).copied().unwrap_or(false) {
-                    continue;
-                }
                 let Some(row_flag) = visited_rows.get_mut(row_idx) else {
                     continue;
                 };
@@ -672,6 +669,9 @@ mod chain {
                 *row_flag = true;
                 if let Some(&p) = state.row_at.get(&row_slot) {
                     out.push(p);
+                }
+                if !graph.row_live.get(row_idx).copied().unwrap_or(false) {
+                    continue;
                 }
                 if let Some(cols) = graph.row_cols.get(row_idx) {
                     for &other_col in cols {
