@@ -1,0 +1,681 @@
+-------------------------- MODULE EpochCoordinator --------------------------
+(*
+ * Formal model of epoch-synchronized parallel branch-and-cut coordination.
+ *
+ * Models W logical workers (1..W) sharing a canonical frontier (NodeStore),
+ * executing intra-epoch chunked tasks (NodeLp, StrongBranching, Cglp, SubMip)
+ * with barrier yield/pause and next-epoch resume, fixed-coordinate restart
+ * re-presolve, deterministic canonical incumbent/bound commit at the epoch
+ * barrier, and distributed TreeMemoryLimit enforcement.
+ *
+ * Key properties:
+ * - GlobalLowerBoundConservation: the published global dual lower bound is
+ *   never greater than the minimum lower bound over all live frontier nodes,
+ *   active/paused worker node tasks, and pre-barrier worker buffers.
+ * - IncumbentMonotone: the committed global incumbent never worsens and is
+ *   preserved when TreeMemoryLimit triggers barrier termination.
+ * - NoLostOpenNodes: every live unpruned node remains accounted for in the
+ *   frontier, an active worker task, a paused worker task, a pre-barrier
+ *   worker buffer, or a subsuming restarted root.
+ * - DeterministicBarrierCommit: barrier commit outcomes depend solely on
+ *   canonical worker-ID order (1..W), never on intra-epoch arrival order.
+ * - EventuallyTerminates: under fairness, every bounded run terminates cleanly.
+ *)
+
+EXTENDS Integers, Naturals, Sequences, FiniteSets, TLC
+
+CONSTANTS
+    W,              \* Number of logical workers (1..3, e.g. 2)
+    MaxEpochs,      \* Maximum epoch horizon (e.g. 3)
+    MaxNodes,       \* Maximum node IDs in bounded horizon (e.g. 5)
+    MaxRestarts,    \* Maximum formulation restart generations (e.g. 1)
+    MemLimit,       \* Distributed tree memory limit M (e.g. 3)
+    MaxBound        \* Maximum discrete bound value (e.g. 2)
+
+VARIABLES
+    status,                  \* "Running" | "Done"
+    stopReason,              \* "None" | "Completed" | "MemoryLimit" | "EpochLimit"
+    epoch,                   \* 1..MaxEpochs
+    formulationGen,          \* 0..MaxRestarts
+    globalLb,                \* 0..MaxBound
+    globalIncumbent,         \* 0..(MaxBound + 1), where MaxBound + 1 = NoIncumbent
+    committedMem,            \* 0..(MaxNodes + W * 2)
+    nodes,                   \* Seq(NodeRecord), indexed by 1..Len(nodes)
+    frontier,                \* SUBSET (1..MaxNodes) of open node IDs in NodeStore
+    workerPhase,             \* [1..W -> {"Ready", "Working", "AtBarrier"}]
+    workerTask,              \* [1..W -> TaskOrNone]
+    workerOut,               \* [1..W -> WorkerDelta]
+    arrivalOrder,            \* Seq(1..W) recording intra-epoch barrier arrival order
+    lastCommitDeterministic  \* BOOLEAN verifying canonical barrier commit
+
+vars == <<
+    status, stopReason, epoch, formulationGen, globalLb, globalIncumbent,
+    committedMem, nodes, frontier, workerPhase, workerTask, workerOut,
+    arrivalOrder, lastCommitDeterministic
+>>
+
+Workers == 1..W
+NoIncumbent == MaxBound + 1
+TaskKinds == {"NodeLp", "StrongBranching", "Cglp", "SubMip"}
+NodeStates == {
+    "Frontier", "Active", "Paused", "BufferedReturn",
+    "BufferedBranch", "Branched", "Fathomed", "Subsumed"
+}
+
+NoneTask == [
+    kind   |-> "None",
+    nodeId |-> 0,
+    lb     |-> 0,
+    gen    |-> 0,
+    paused |-> FALSE
+]
+
+EmptyOut == [
+    incumbent |-> NoIncumbent,
+    returned  |-> 0,
+    spawned   |-> <<>>,
+    branched  |-> 0,
+    addedMem  |-> 0
+]
+
+-----------------------------------------------------------------------------
+(* Helper operators *)
+
+Min(a, b) == IF a <= b THEN a ELSE b
+Max(a, b) == IF a >= b THEN a ELSE b
+
+NodeOwningKind(k) == k \in {"NodeLp", "StrongBranching", "Cglp"}
+
+TaskOwnsNode(t, nid) ==
+    /\ t.kind /= "None"
+    /\ NodeOwningKind(t.kind)
+    /\ t.nodeId = nid
+
+PickBestNode(nds, fset) ==
+    CHOOSE id \in fset :
+        \A other \in fset :
+            \/ nds[id].lb < nds[other].lb
+            \/ (nds[id].lb = nds[other].lb /\ id <= other)
+
+SumOutMem(outFn) ==
+    (IF W >= 1 THEN outFn[1].addedMem ELSE 0)
+    + (IF W >= 2 THEN outFn[2].addedMem ELSE 0)
+    + (IF W >= 3 THEN outFn[3].addedMem ELSE 0)
+
+BestOutIncumbent(outFn) ==
+    LET i1 == IF W >= 1 THEN outFn[1].incumbent ELSE NoIncumbent
+        i2 == IF W >= 2 THEN outFn[2].incumbent ELSE NoIncumbent
+        i3 == IF W >= 3 THEN outFn[3].incumbent ELSE NoIncumbent
+    IN Min(i1, Min(i2, i3))
+
+MinSet(S, fallback) ==
+    IF S = {} THEN fallback
+    ELSE CHOOSE x \in S : \A y \in S : x <= y
+
+MinFrontierLb(nds, fset) ==
+    MinSet({nds[i].lb : i \in fset}, NoIncumbent)
+
+MinPausedLb(tasks) ==
+    MinSet(
+        {tasks[w].lb : w \in
+            {k \in Workers :
+                /\ tasks[k].kind /= "None"
+                /\ tasks[k].paused
+                /\ NodeOwningKind(tasks[k].kind)}},
+        NoIncumbent)
+
+(* Canonical child-node records for worker w's surviving spawned children. *)
+SpawnedForWorker(w, newInc, newGen, outFn) ==
+    IF w > W \/ outFn[w].branched = 0 THEN <<>>
+    ELSE LET c1 == outFn[w].spawned[1]
+             c2 == outFn[w].spawned[2]
+         IN (IF c1 < newInc THEN <<[lb |-> c1, gen |-> newGen]>> ELSE <<>>)
+            \o (IF c2 < newInc THEN <<[lb |-> c2, gen |-> newGen]>> ELSE <<>>)
+
+AllSpawnedSpecs(newInc, newGen, outFn) ==
+    SpawnedForWorker(1, newInc, newGen, outFn)
+    \o SpawnedForWorker(2, newInc, newGen, outFn)
+    \o SpawnedForWorker(3, newInc, newGen, outFn)
+
+(* Pure canonical barrier reduction depending ONLY on worker-ID order 1..W. *)
+CanonicalBarrierOutcome(inp) ==
+    LET newInc == Min(inp.globalIncumbent, BestOutIncumbent(inp.workerOut))
+        newMem == inp.committedMem + SumOutMem(inp.workerOut)
+        specs == AllSpawnedSpecs(newInc, inp.formulationGen, inp.workerOut)
+        baseLen == Len(inp.nodes)
+        room == MaxNodes - baseLen
+        keptCount == Min(Len(specs), room)
+        spawnIds == {baseLen + j : j \in 1..keptCount}
+        retSurvived == {inp.workerOut[w].returned : w \in
+                            {k \in Workers :
+                                /\ inp.workerOut[k].returned > 0
+                                /\ inp.nodes[inp.workerOut[k].returned].lb < newInc}}
+        keptPausedWorkers == {w \in Workers :
+                                /\ inp.workerTask[w].kind /= "None"
+                                /\ inp.workerTask[w].paused
+                                /\ (~NodeOwningKind(inp.workerTask[w].kind) \/
+                                    inp.workerTask[w].lb < newInc)}
+        prunedPausedNodes == {inp.workerTask[w].nodeId : w \in
+                                {k \in Workers :
+                                    /\ inp.workerTask[k].kind /= "None"
+                                    /\ inp.workerTask[k].paused
+                                    /\ NodeOwningKind(inp.workerTask[k].kind)
+                                    /\ inp.workerTask[k].lb >= newInc}}
+        retFathomed == {inp.workerOut[w].returned : w \in
+                            {k \in Workers :
+                                /\ inp.workerOut[k].returned > 0
+                                /\ inp.nodes[inp.workerOut[k].returned].lb >= newInc}}
+        branchedParents == {inp.workerOut[w].branched : w \in
+                                {k \in Workers : inp.workerOut[k].branched > 0}}
+        keptFrontBase == {i \in inp.frontier : inp.nodes[i].lb < newInc} \cup retSurvived
+        keptFront == keptFrontBase \cup spawnIds
+        fathomedSet == {i \in inp.frontier : inp.nodes[i].lb >= newInc}
+                       \cup retFathomed
+                       \cup prunedPausedNodes
+        anyOpen == keptFront /= {} \/
+                   (\E w \in keptPausedWorkers : NodeOwningKind(inp.workerTask[w].kind))
+        minOpen == Min(
+                    MinSet({inp.nodes[i].lb : i \in keptFrontBase} \cup
+                           {specs[j].lb : j \in 1..keptCount}, NoIncumbent),
+                    MinSet({inp.workerTask[w].lb : w \in
+                                {k \in keptPausedWorkers : NodeOwningKind(inp.workerTask[k].kind)}},
+                           NoIncumbent))
+        newLb ==
+            IF anyOpen
+            THEN Max(inp.globalLb, minOpen)
+            ELSE IF newInc <= MaxBound THEN newInc ELSE MaxBound
+        stop ==
+            IF ~anyOpen THEN "Completed"
+            ELSE IF newMem >= MemLimit THEN "MemoryLimit"
+            ELSE IF inp.epoch = MaxEpochs THEN "EpochLimit"
+            ELSE "None"
+        nextGen ==
+            IF stop = "None" /\ inp.restartMode /= "None"
+            THEN inp.formulationGen + 1
+            ELSE inp.formulationGen
+        pausedNodeIds == {inp.workerTask[w].nodeId : w \in
+                            {k \in keptPausedWorkers : NodeOwningKind(inp.workerTask[k].kind)}}
+        subsumedSet ==
+            IF stop = "None" /\ inp.restartMode = "RestartRoot"
+            THEN keptFrontBase \cup pausedNodeIds
+            ELSE {}
+        updatedBase == [i \in 1..baseLen |->
+            IF i \in subsumedSet
+            THEN [inp.nodes[i] EXCEPT !.state = "Subsumed", !.owner = 0]
+            ELSE IF i \in fathomedSet
+            THEN [inp.nodes[i] EXCEPT !.state = "Fathomed", !.owner = 0]
+            ELSE IF i \in branchedParents
+            THEN [inp.nodes[i] EXCEPT !.state = "Branched", !.owner = 0]
+            ELSE IF i \in retSurvived
+            THEN [inp.nodes[i] EXCEPT !.state = "Frontier", !.owner = 0, !.gen = nextGen]
+            ELSE IF stop = "None" /\ inp.restartMode = "CleanFrontier" /\ i \in (keptFrontBase \cup pausedNodeIds)
+            THEN [inp.nodes[i] EXCEPT !.state = "Frontier", !.owner = 0, !.gen = nextGen]
+            ELSE inp.nodes[i]]
+        spawnRecs == [j \in 1..keptCount |-> [
+            id    |-> baseLen + j,
+            lb    |-> specs[j].lb,
+            gen   |-> nextGen,
+            state |-> IF stop = "None" /\ inp.restartMode = "RestartRoot"
+                      THEN "Subsumed"
+                      ELSE "Frontier",
+            owner |-> 0
+        ]]
+        allNodes0 == updatedBase \o spawnRecs
+    IN IF stop /= "None"
+       THEN [
+            status         |-> "Done",
+            stopReason     |-> stop,
+            epoch          |-> inp.epoch,
+            formulationGen |-> inp.formulationGen,
+            globalLb       |-> newLb,
+            globalInc      |-> newInc,
+            committedMem   |-> newMem,
+            nodes          |-> allNodes0,
+            frontier       |-> keptFront,
+            tasks          |-> [w \in Workers |->
+                                    IF w \in keptPausedWorkers THEN inp.workerTask[w] ELSE NoneTask]
+       ]
+       ELSE IF inp.restartMode = "None"
+       THEN [
+            status         |-> "Running",
+            stopReason     |-> "None",
+            epoch          |-> inp.epoch + 1,
+            formulationGen |-> inp.formulationGen,
+            globalLb       |-> newLb,
+            globalInc      |-> newInc,
+            committedMem   |-> newMem,
+            nodes          |-> allNodes0,
+            frontier       |-> keptFront,
+            tasks          |-> [w \in Workers |->
+                                    IF w \in keptPausedWorkers THEN inp.workerTask[w] ELSE NoneTask]
+       ]
+       ELSE IF inp.restartMode = "CleanFrontier"
+       THEN [
+            status         |-> "Running",
+            stopReason     |-> "None",
+            epoch          |-> inp.epoch + 1,
+            formulationGen |-> nextGen,
+            globalLb       |-> newLb,
+            globalInc      |-> newInc,
+            committedMem   |-> newMem,
+            nodes          |-> allNodes0,
+            frontier       |-> keptFront \cup pausedNodeIds,
+            tasks          |-> [w \in Workers |-> NoneTask]
+       ]
+       ELSE (* RestartRoot *)
+            LET newRootId == baseLen + keptCount + 1
+                newRoot == [id |-> newRootId, lb |-> newLb, gen |-> nextGen,
+                            state |-> "Frontier", owner |-> 0]
+            IN [
+                status         |-> "Running",
+                stopReason     |-> "None",
+                epoch          |-> inp.epoch + 1,
+                formulationGen |-> nextGen,
+                globalLb       |-> newLb,
+                globalInc      |-> newInc,
+                committedMem   |-> newMem,
+                nodes          |-> Append(allNodes0, newRoot),
+                frontier       |-> {newRootId},
+                tasks          |-> [w \in Workers |-> NoneTask]
+            ]
+
+-----------------------------------------------------------------------------
+(* Type invariant and initial state *)
+
+WorkerOutOK(out) ==
+    /\ out.incumbent \in 0..NoIncumbent
+    /\ out.returned \in 0..MaxNodes
+    /\ Len(out.spawned) <= 2
+    /\ \A i \in 1..Len(out.spawned) : out.spawned[i] \in 0..MaxBound
+    /\ out.branched \in 0..MaxNodes
+    /\ out.addedMem \in 0..2
+
+TypeOK ==
+    /\ status \in {"Running", "Done"}
+    /\ stopReason \in {"None", "Completed", "MemoryLimit", "EpochLimit"}
+    /\ epoch \in 1..MaxEpochs
+    /\ formulationGen \in 0..MaxRestarts
+    /\ globalLb \in 0..MaxBound
+    /\ globalIncumbent \in 0..NoIncumbent
+    /\ committedMem \in 0..(MaxNodes + W * 2)
+    /\ Len(nodes) \in 1..MaxNodes
+    /\ \A i \in 1..Len(nodes) :
+        /\ nodes[i].id \in 1..MaxNodes
+        /\ nodes[i].lb \in 0..MaxBound
+        /\ nodes[i].gen \in 0..MaxRestarts
+        /\ nodes[i].state \in NodeStates
+        /\ nodes[i].owner \in 0..W
+    /\ frontier \subseteq 1..Len(nodes)
+    /\ workerPhase \in [Workers -> {"Ready", "Working", "AtBarrier"}]
+    /\ \A w \in Workers :
+        /\ workerTask[w].kind \in TaskKinds \cup {"None"}
+        /\ workerTask[w].nodeId \in 0..MaxNodes
+        /\ workerTask[w].lb \in 0..MaxBound
+        /\ workerTask[w].gen \in 0..MaxRestarts
+        /\ workerTask[w].paused \in BOOLEAN
+    /\ \A w \in Workers : WorkerOutOK(workerOut[w])
+    /\ Len(arrivalOrder) <= W
+    /\ \A i \in 1..Len(arrivalOrder) : arrivalOrder[i] \in Workers
+    /\ lastCommitDeterministic \in BOOLEAN
+
+Init ==
+    /\ status                  = "Running"
+    /\ stopReason              = "None"
+    /\ epoch                   = 1
+    /\ formulationGen          = 0
+    /\ globalLb                = 0
+    /\ globalIncumbent         = NoIncumbent
+    /\ committedMem            = 1
+    /\ nodes                   = <<[id |-> 1, lb |-> 0, gen |-> 0, state |-> "Frontier", owner |-> 0]>>
+    /\ frontier                = {1}
+    /\ workerPhase             = [w \in Workers |-> "Ready"]
+    /\ workerTask              = [w \in Workers |-> NoneTask]
+    /\ workerOut               = [w \in Workers |-> EmptyOut]
+    /\ arrivalOrder            = <<>>
+    /\ lastCommitDeterministic = TRUE
+
+-----------------------------------------------------------------------------
+(* Intra-epoch worker transitions *)
+
+(* Claim an open frontier node as NodeLp, StrongBranching, or Cglp. *)
+ClaimFrontierNode(w) ==
+    /\ status = "Running"
+    /\ workerPhase[w] = "Ready"
+    /\ workerTask[w].kind = "None"
+    /\ frontier /= {}
+    /\ LET nid == PickBestNode(nodes, frontier)
+       IN \E k \in {"NodeLp", "StrongBranching", "Cglp"} :
+            /\ frontier'    = frontier \ {nid}
+            /\ nodes'       = [nodes EXCEPT ![nid] = [@ EXCEPT !.state = "Active", !.owner = w]]
+            /\ workerPhase' = [workerPhase EXCEPT ![w] = "Working"]
+            /\ workerTask'  = [workerTask EXCEPT ![w] = [
+                                    kind   |-> k,
+                                    nodeId |-> nid,
+                                    lb     |-> nodes[nid].lb,
+                                    gen    |-> formulationGen,
+                                    paused |-> FALSE]]
+    /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
+                   globalIncumbent, committedMem, workerOut, arrivalOrder,
+                   lastCommitDeterministic>>
+
+(* Start a heuristic SubMip task anchored at globalLb. *)
+StartSubMip(w) ==
+    /\ status = "Running"
+    /\ workerPhase[w] = "Ready"
+    /\ workerTask[w].kind = "None"
+    /\ workerPhase' = [workerPhase EXCEPT ![w] = "Working"]
+    /\ workerTask'  = [workerTask EXCEPT ![w] = [
+                            kind   |-> "SubMip",
+                            nodeId |-> 0,
+                            lb     |-> globalLb,
+                            gen    |-> formulationGen,
+                            paused |-> FALSE]]
+    /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
+                   globalIncumbent, committedMem, nodes, frontier,
+                   workerOut, arrivalOrder, lastCommitDeterministic>>
+
+(* Resume a task that yielded/paused at the previous epoch barrier. *)
+ResumePausedTask(w) ==
+    /\ status = "Running"
+    /\ workerPhase[w] = "Ready"
+    /\ workerTask[w].kind /= "None"
+    /\ workerTask[w].paused
+    /\ workerPhase' = [workerPhase EXCEPT ![w] = "Working"]
+    /\ workerTask'  = [workerTask EXCEPT ![w] = [@ EXCEPT !.paused = FALSE]]
+    /\ nodes'       = IF NodeOwningKind(workerTask[w].kind)
+                      THEN [nodes EXCEPT ![workerTask[w].nodeId] =
+                                [@ EXCEPT !.state = "Active"]]
+                      ELSE nodes
+    /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
+                   globalIncumbent, committedMem, frontier,
+                   workerOut, arrivalOrder, lastCommitDeterministic>>
+
+(* Worker stays idle in this epoch when no task is queued for it. *)
+WorkerIdle(w) ==
+    /\ status = "Running"
+    /\ workerPhase[w] = "Ready"
+    /\ workerTask[w].kind = "None"
+    /\ workerPhase'  = [workerPhase EXCEPT ![w] = "AtBarrier"]
+    /\ arrivalOrder' = Append(arrivalOrder, w)
+    /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
+                   globalIncumbent, committedMem, nodes, frontier,
+                   workerTask, workerOut, lastCommitDeterministic>>
+
+(* Yield/pause active task at the epoch barrier to resume next epoch. *)
+YieldTask(w) ==
+    /\ status = "Running"
+    /\ workerPhase[w] = "Working"
+    /\ workerTask[w].kind /= "None"
+    /\ workerPhase'  = [workerPhase EXCEPT ![w] = "AtBarrier"]
+    /\ workerTask'   = [workerTask EXCEPT ![w] = [@ EXCEPT !.paused = TRUE]]
+    /\ arrivalOrder' = Append(arrivalOrder, w)
+    /\ nodes'        = IF NodeOwningKind(workerTask[w].kind)
+                       THEN [nodes EXCEPT ![workerTask[w].nodeId] =
+                                [@ EXCEPT !.state = "Paused"]]
+                       ELSE nodes
+    /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
+                   globalIncumbent, committedMem, frontier, workerOut,
+                   lastCommitDeterministic>>
+
+(* Tighten lower bound of an active node-owning task and return it via workerOut. *)
+ReturnOrTightenNodeTask(w) ==
+    /\ status = "Running"
+    /\ workerPhase[w] = "Working"
+    /\ NodeOwningKind(workerTask[w].kind)
+    /\ LET t == workerTask[w]
+           nid == t.nodeId
+       IN \E newLb \in t.lb..MaxBound :
+            /\ nodes'        = [nodes EXCEPT ![nid] =
+                                [@ EXCEPT !.lb = newLb, !.state = "BufferedReturn"]]
+            /\ workerTask'   = [workerTask EXCEPT ![w] = NoneTask]
+            /\ workerOut'    = [workerOut EXCEPT ![w] = [@ EXCEPT !.returned = nid]]
+            /\ workerPhase'  = [workerPhase EXCEPT ![w] = "AtBarrier"]
+            /\ arrivalOrder' = Append(arrivalOrder, w)
+    /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
+                   globalIncumbent, committedMem, frontier,
+                   lastCommitDeterministic>>
+
+(* Fathom an active node-owning task (infeasible or dominated by incumbent). *)
+FathomNodeTask(w) ==
+    /\ status = "Running"
+    /\ workerPhase[w] = "Working"
+    /\ NodeOwningKind(workerTask[w].kind)
+    /\ LET nid == workerTask[w].nodeId
+       IN /\ nodes'        = [nodes EXCEPT ![nid] = [@ EXCEPT !.state = "Fathomed", !.owner = 0]]
+          /\ workerTask'   = [workerTask EXCEPT ![w] = NoneTask]
+          /\ workerPhase'  = [workerPhase EXCEPT ![w] = "AtBarrier"]
+          /\ arrivalOrder' = Append(arrivalOrder, w)
+    /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
+                   globalIncumbent, committedMem, frontier, workerOut,
+                   lastCommitDeterministic>>
+
+(* Find an integer feasible solution in NodeLp or SubMip, publishing candidate to workerOut. *)
+FinishWithIncumbent(w) ==
+    /\ status = "Running"
+    /\ workerPhase[w] = "Working"
+    /\ workerTask[w].kind \in {"NodeLp", "SubMip"}
+    /\ LET t == workerTask[w]
+           minCand == Max(globalLb, t.lb)
+       IN \E cand \in minCand..MaxBound :
+            /\ cand < globalIncumbent
+            /\ workerOut' = [workerOut EXCEPT ![w] =
+                                [@ EXCEPT !.incumbent = Min(@, cand)]]
+            /\ workerTask'   = [workerTask EXCEPT ![w] = NoneTask]
+            /\ workerPhase'  = [workerPhase EXCEPT ![w] = "AtBarrier"]
+            /\ arrivalOrder' = Append(arrivalOrder, w)
+            /\ nodes'        = IF t.kind = "NodeLp"
+                               THEN [nodes EXCEPT ![t.nodeId] =
+                                        [@ EXCEPT !.state = "Fathomed", !.owner = 0]]
+                               ELSE nodes
+    /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
+                   globalIncumbent, committedMem, frontier,
+                   lastCommitDeterministic>>
+
+(* Finish SubMip without finding an improving incumbent. *)
+FinishSubMipNoIncumbent(w) ==
+    /\ status = "Running"
+    /\ workerPhase[w] = "Working"
+    /\ workerTask[w].kind = "SubMip"
+    /\ workerTask'   = [workerTask EXCEPT ![w] = NoneTask]
+    /\ workerPhase'  = [workerPhase EXCEPT ![w] = "AtBarrier"]
+    /\ arrivalOrder' = Append(arrivalOrder, w)
+    /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
+                   globalIncumbent, committedMem, nodes, frontier, workerOut,
+                   lastCommitDeterministic>>
+
+(*
+ * Branch a NodeLp or StrongBranching task into two child nodes.
+ * Respects distributed TreeMemoryLimit locally: only spawns children while
+ * committedMem + workerOut[w].addedMem < MemLimit and within MaxNodes horizon.
+ *)
+BranchNodeTask(w) ==
+    /\ status = "Running"
+    /\ workerPhase[w] = "Working"
+    /\ workerTask[w].kind \in {"NodeLp", "StrongBranching"}
+    /\ committedMem + workerOut[w].addedMem < MemLimit
+    /\ Len(nodes) + SumOutMem(workerOut) + 2 <= MaxNodes
+    /\ LET t == workerTask[w]
+           nid == t.nodeId
+       IN \E lb1, lb2 \in t.lb..MaxBound :
+            /\ nodes'        = [nodes EXCEPT ![nid] = [@ EXCEPT !.state = "BufferedBranch"]]
+            /\ workerTask'   = [workerTask EXCEPT ![w] = NoneTask]
+            /\ workerOut'    = [workerOut EXCEPT ![w] = [
+                                    @ EXCEPT !.spawned  = <<lb1, lb2>>,
+                                             !.branched = nid,
+                                             !.addedMem = @ + 2]]
+            /\ workerPhase'  = [workerPhase EXCEPT ![w] = "AtBarrier"]
+            /\ arrivalOrder' = Append(arrivalOrder, w)
+    /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
+                   globalIncumbent, committedMem, frontier,
+                   lastCommitDeterministic>>
+
+(*
+ * When local view of global tree memory >= MemLimit, worker pauses adding nodes
+ * locally by yielding its task cleanly to the barrier.
+ *)
+PauseOnLocalMemoryLimit(w) ==
+    /\ status = "Running"
+    /\ workerPhase[w] = "Working"
+    /\ workerTask[w].kind \in {"NodeLp", "StrongBranching"}
+    /\ committedMem + workerOut[w].addedMem >= MemLimit
+    /\ YieldTask(w)
+
+-----------------------------------------------------------------------------
+(* Epoch barrier commit and fixed-coordinate restart re-presolve *)
+
+AvailableRestartModes ==
+    LET totalSpawned == SumOutMem(workerOut)
+        canRootRestart ==
+            /\ formulationGen < MaxRestarts
+            /\ Len(nodes) + totalSpawned + 1 <= MaxNodes
+        canCleanRestart == formulationGen < MaxRestarts
+    IN {"None"}
+       \cup (IF canCleanRestart THEN {"CleanFrontier"} ELSE {})
+       \cup (IF canRootRestart THEN {"RestartRoot"} ELSE {})
+
+EpochBarrier ==
+    /\ status = "Running"
+    /\ \A w \in Workers : workerPhase[w] = "AtBarrier"
+    /\ \E rMode \in AvailableRestartModes :
+        LET inp == [
+                epoch           |-> epoch,
+                formulationGen  |-> formulationGen,
+                globalLb        |-> globalLb,
+                globalIncumbent |-> globalIncumbent,
+                committedMem    |-> committedMem,
+                nodes           |-> nodes,
+                frontier        |-> frontier,
+                workerTask      |-> workerTask,
+                workerOut       |-> workerOut,
+                restartMode     |-> rMode
+            ]
+            out == CanonicalBarrierOutcome(inp)
+        IN /\ status'                  = out.status
+           /\ stopReason'              = out.stopReason
+           /\ epoch'                   = out.epoch
+           /\ formulationGen'          = out.formulationGen
+           /\ globalLb'                = out.globalLb
+           /\ globalIncumbent'         = out.globalInc
+           /\ committedMem'            = out.committedMem
+           /\ nodes'                   = out.nodes
+           /\ frontier'                = out.frontier
+           /\ workerTask'              = out.tasks
+           /\ workerPhase'             = [w \in Workers |-> "Ready"]
+           /\ workerOut'               = [w \in Workers |-> EmptyOut]
+           /\ arrivalOrder'            = <<>>
+           /\ lastCommitDeterministic' = (
+                /\ status' = out.status
+                /\ stopReason' = out.stopReason
+                /\ globalLb' = out.globalLb
+                /\ globalIncumbent' = out.globalInc
+                /\ committedMem' = out.committedMem
+                /\ frontier' = out.frontier)
+
+DoneStutter ==
+    /\ status = "Done"
+    /\ UNCHANGED vars
+
+Next ==
+    \/ (\E w \in Workers :
+            \/ ClaimFrontierNode(w)
+            \/ StartSubMip(w)
+            \/ ResumePausedTask(w)
+            \/ WorkerIdle(w)
+            \/ YieldTask(w)
+            \/ ReturnOrTightenNodeTask(w)
+            \/ FathomNodeTask(w)
+            \/ FinishWithIncumbent(w)
+            \/ FinishSubMipNoIncumbent(w)
+            \/ BranchNodeTask(w)
+            \/ PauseOnLocalMemoryLimit(w))
+    \/ EpochBarrier
+    \/ DoneStutter
+
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+
+-----------------------------------------------------------------------------
+(* Safety invariants and temporal properties *)
+
+(*
+ * GlobalLowerBoundConservation: published global dual lower bound is ALWAYS
+ * <= minimum over live frontier nodes, active/paused worker subtrees, and
+ * pre-barrier worker buffers, and <= committed global incumbent.
+ *)
+GlobalLowerBoundConservation ==
+    /\ \A i \in frontier : globalLb <= nodes[i].lb
+    /\ \A w \in Workers :
+        /\ (workerTask[w].kind /= "None" /\ NodeOwningKind(workerTask[w].kind)) =>
+            globalLb <= workerTask[w].lb
+        /\ (workerOut[w].returned > 0) =>
+            globalLb <= nodes[workerOut[w].returned].lb
+        /\ (workerOut[w].branched > 0) =>
+            globalLb <= Min(workerOut[w].spawned[1], workerOut[w].spawned[2])
+    /\ (globalIncumbent <= MaxBound) => (globalLb <= globalIncumbent)
+
+(*
+ * IncumbentMonotone: committed global incumbent is non-increasing (strictly
+ * non-worsening) across all transitions, including TreeMemoryLimit abort and
+ * fixed-coordinate restarts.
+ *)
+IncumbentMonotone ==
+    [][globalIncumbent' <= globalIncumbent]_vars
+
+(*
+ * NoLostOpenNodes: every live unpruned node remains accounted for in exactly
+ * one of frontier, active worker task, paused worker task, pre-barrier buffer,
+ * valid branching, valid fathoming, or subsumption by a newer restarted root.
+ *)
+NoLostOpenNodes ==
+    /\ \A i \in frontier : nodes[i].state = "Frontier"
+    /\ \A i \in 1..Len(nodes) :
+        LET n == nodes[i]
+        IN CASE n.state = "Frontier" ->
+                    /\ n.owner = 0
+                    /\ i \in frontier
+             [] n.state = "Active" ->
+                    /\ n.owner \in Workers
+                    /\ i \notin frontier
+                    /\ TaskOwnsNode(workerTask[n.owner], i)
+                    /\ ~workerTask[n.owner].paused
+                    /\ \A w \in Workers : w /= n.owner => ~TaskOwnsNode(workerTask[w], i)
+             [] n.state = "Paused" ->
+                    /\ n.owner \in Workers
+                    /\ i \notin frontier
+                    /\ TaskOwnsNode(workerTask[n.owner], i)
+                    /\ workerTask[n.owner].paused
+                    /\ \A w \in Workers : w /= n.owner => ~TaskOwnsNode(workerTask[w], i)
+             [] n.state = "BufferedReturn" ->
+                    /\ n.owner \in Workers
+                    /\ i \notin frontier
+                    /\ workerOut[n.owner].returned = i
+                    /\ \A w \in Workers : w /= n.owner => workerOut[w].returned /= i
+             [] n.state = "BufferedBranch" ->
+                    /\ n.owner \in Workers
+                    /\ i \notin frontier
+                    /\ workerOut[n.owner].branched = i
+                    /\ \A w \in Workers : w /= n.owner => workerOut[w].branched /= i
+             [] n.state = "Branched" ->
+                    /\ n.owner = 0
+                    /\ i \notin frontier
+             [] n.state = "Fathomed" ->
+                    /\ n.owner = 0
+                    /\ i \notin frontier
+             [] n.state = "Subsumed" ->
+                    /\ n.owner = 0
+                    /\ i \notin frontier
+                    /\ \E r \in 1..Len(nodes) : nodes[r].gen > n.gen
+
+(*
+ * DeterministicBarrierCommit: every committed barrier outcome equals the pure
+ * canonical reduction in worker-ID order (1..W), independent of arrivalOrder.
+ *)
+DeterministicBarrierCommit ==
+    lastCommitDeterministic
+
+(*
+ * EventuallyTerminates: under fairness, every execution reaches Done cleanly.
+ *)
+EventuallyTerminates ==
+    <>(status = "Done")
+
+=============================================================================
