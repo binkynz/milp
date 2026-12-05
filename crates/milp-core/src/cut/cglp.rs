@@ -32,11 +32,17 @@ use crate::lp::{self, boxes, column, formulation, map, vertex};
 use crate::model::column as core_column;
 use crate::space::validity;
 
-const MAX_DISJUNCTIONS: usize = 10;
+const MAX_DISJUNCTIONS: usize = 12;
+const MAX_SMALL_DISJUNCTIONS: usize = 10;
 const MAX_CGLP_ROWS: usize = 64;
 const MAX_CGLP_COLS: usize = 128;
+const EXPANDED_CGLP_COLS: usize = 196;
+const MAX_MEDIUM_ROWS: usize = 600;
+const MAX_SMALL_ROWS: usize = 1_000;
 const MAX_CAND_ROW_LEN: usize = 256;
 const MAX_PIVOTS: u32 = 256;
+const MAX_SMALL_PIVOTS: u32 = 128;
+const STALL_AFTER_ZERO: usize = 6;
 const MAX_SLACK: f64 = 0.5;
 const TIGHT_SLACK: f64 = 1e-4;
 const MIN_FRAC: f64 = 0.05;
@@ -72,6 +78,61 @@ enum NormKind {
     Structural,
     #[cfg(test)]
     AllMultipliers,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisjunctionStop {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "policy variant for disabling early stall cutoff")
+    )]
+    Unlimited,
+    StallAfterZero(usize),
+}
+
+impl DisjunctionStop {
+    fn stops(self, zero_streak: usize) -> bool {
+        match self {
+            DisjunctionStop::Unlimited => false,
+            DisjunctionStop::StallAfterZero(limit) => zero_streak >= limit,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColLimit {
+    Standard,
+    Expanded(usize),
+}
+
+impl ColLimit {
+    fn cols(self) -> usize {
+        match self {
+            ColLimit::Standard => MAX_CGLP_COLS,
+            ColLimit::Expanded(limit) => limit,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LpScale {
+    Small,
+    Large,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PivotCap {
+    Standard,
+    Small(u32),
+}
+
+impl PivotCap {
+    fn pivots(self) -> u32 {
+        match self {
+            PivotCap::Standard => MAX_PIVOTS,
+            PivotCap::Small(limit) => limit,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -384,27 +445,64 @@ impl<'a> Cglp<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn separate(&self, lp: &lp::NodeLp) -> separation::Separated {
+        self.separate_with_gomory(lp, &[])
+    }
+
+    pub(crate) fn separate_with_gomory(
+        &self,
+        lp: &lp::NodeLp,
+        gomory_cuts: &[cut::Cut],
+    ) -> separation::Separated {
         let formulation = lp.formulation();
+        let lp_rows = formulation.rows().len();
         let map = formulation.map();
         let (rows, col_to_rows, touched_prep) = self.collect_active_rows(lp);
         if rows.len() < 2 {
             return separation::Separated::charging(Vec::new(), touched_prep, work::Units::new(0));
         }
 
+        let scale = match lp_rows <= MAX_SMALL_ROWS {
+            true => LpScale::Small,
+            false => LpScale::Large,
+        };
+        let col_limit = match lp_rows <= MAX_MEDIUM_ROWS {
+            true => ColLimit::Expanded(EXPANDED_CGLP_COLS),
+            false => ColLimit::Standard,
+        };
+        let pivot_cap = match scale {
+            LpScale::Small => PivotCap::Small(MAX_SMALL_PIVOTS),
+            LpScale::Large => PivotCap::Standard,
+        };
+        let max_disjunctions = match scale {
+            LpScale::Small => MAX_SMALL_DISJUNCTIONS,
+            LpScale::Large => MAX_DISJUNCTIONS,
+        };
+        let stop_policy = DisjunctionStop::StallAfterZero(STALL_AFTER_ZERO);
         let disjunctions = self.select_disjunctions(map, &col_to_rows);
         if disjunctions.is_empty() {
             return separation::Separated::charging(Vec::new(), touched_prep, work::Units::new(0));
         }
 
         let mut cuts = Vec::new();
-        let mut seen: BTreeSet<(Vec<(column::Id, i64)>, i64)> = BTreeSet::new();
+        let mut seen: BTreeSet<(Vec<(column::Id, i64)>, i64)> = match scale {
+            LpScale::Small => gomory_cuts
+                .iter()
+                .map(|cut| (cut.terms().to_vec(), cut.upper()))
+                .collect(),
+            LpScale::Large => BTreeSet::new(),
+        };
         let mut touched = touched_prep;
         let mut engine_work = work::Units::new(0);
+        let mut zero_streak = 0_usize;
 
-        for disjunction in disjunctions {
+        for disjunction in disjunctions.into_iter().take(max_disjunctions) {
+            if stop_policy.stops(zero_streak) {
+                break;
+            }
             let (local_rows, local_cols, local_touched) =
-                self.extract_submatrix(disjunction.column, &rows, &col_to_rows);
+                self.extract_submatrix(disjunction.column, &rows, &col_to_rows, col_limit);
             touched = touched.saturating_add(local_touched);
             if local_rows.len() < 2 || local_cols.len() < 2 {
                 continue;
@@ -414,7 +512,7 @@ impl<'a> Cglp<'a> {
                 &local_rows,
                 &local_cols,
                 formulation,
-                NormKind::Structural,
+                (NormKind::Structural, pivot_cap),
             );
             touched = touched.saturating_add(sub_touched);
             engine_work = engine_work.add(sub_work);
@@ -422,6 +520,9 @@ impl<'a> Cglp<'a> {
                 && seen.insert((cut.terms().to_vec(), cut.upper()))
             {
                 cuts.push(cut);
+                zero_streak = 0;
+            } else {
+                zero_streak = zero_streak.saturating_add(1);
             }
         }
 
@@ -641,7 +742,9 @@ impl<'a> Cglp<'a> {
         disjunction_col: column::Id,
         rows: &[LocalRow],
         col_to_rows: &BTreeMap<column::Id, Vec<usize>>,
+        col_limit: ColLimit,
     ) -> (Vec<LocalRow>, Vec<column::Id>, u64) {
+        let max_cols = col_limit.cols();
         let mut selected_rows: Vec<usize> = Vec::new();
         let mut seen_rows: BTreeSet<usize> = BTreeSet::new();
         let mut local_cols: BTreeSet<column::Id> = BTreeSet::from([disjunction_col]);
@@ -673,7 +776,7 @@ impl<'a> Cglp<'a> {
                     .iter()
                     .filter(|&&(c, _)| !local_cols.contains(&c))
                     .count();
-                if local_cols.len().saturating_add(added) > MAX_CGLP_COLS {
+                if local_cols.len().saturating_add(added) > max_cols {
                     continue;
                 }
                 for &(c, _) in &row.terms {
@@ -737,7 +840,7 @@ impl<'a> Cglp<'a> {
         local_rows: &[LocalRow],
         local_cols: &[column::Id],
         formulation: &formulation::Formulation,
-        _norm_kind: NormKind,
+        (_norm_kind, pivot_cap): (NormKind, PivotCap),
     ) -> (Option<cut::Cut>, work::Units, u64) {
         let Some(col_bounds) = local_cols
             .iter()
@@ -1036,7 +1139,7 @@ impl<'a> Cglp<'a> {
         let vals: Option<BTreeMap<milp_simplex::column::Id, f64>> =
             match sub_engine.solve(solve::Request {
                 budget: solve::Budget {
-                    pivots: solve::Pivots::new(MAX_PIVOTS),
+                    pivots: solve::Pivots::new(pivot_cap.pivots()),
                 },
                 cutoff: None,
                 bound: solve::Bound::Asked,
@@ -1828,6 +1931,73 @@ mod tests {
     }
 
     #[test]
+    fn cglp_expanded_col_limit_and_stall_stop_replay_and_hold() {
+        // Medium continuous-chain style row exceeding standard 128 cols (140 binary vars + 1 row)
+        // combined with tight upper bounds: Expanded(196) admits it while Standard(128) skips.
+        let n = 140_usize;
+        let row0: Vec<i64> = (0..n).map(|j| if j < 2 { 3 } else { 2 }).collect();
+        let row1: Vec<i64> = (0..n).map(|j| i64::from(j < 2)).collect();
+        let row2: Vec<i64> = (0..n).map(|j| if j == 0 { 2 } else { 1 }).collect();
+        let mixed = fixture::Mixed::new(
+            vec![(0, 1, column::Integrality::Integer); n],
+            vec![
+                (row0, row::Range::AtMost(3)),
+                (row1, row::Range::AtLeast(1)),
+                (row2, row::Range::AtLeast(2)),
+            ],
+        );
+        let lp = mixed.lp();
+        let col0 = lp.formulation().column(column::Id::new(0)).unwrap();
+        let boxes = fixture::Mixed::boxes(&lp);
+        let pt: Vec<f64> = (0..n).map(|j| if j < 2 { 0.5 } else { 0.0 }).collect();
+        let point = vertex::Vertex::new(pt);
+        let sep = cglp::Cglp::new(&boxes, &point, work::Weights::default());
+        let (rows, col_to_rows, _) = sep.collect_active_rows(&lp);
+        let (std_rows, std_cols, _) =
+            sep.extract_submatrix(col0, &rows, &col_to_rows, super::ColLimit::Standard);
+        let (exp_rows, exp_cols, _) = sep.extract_submatrix(
+            col0,
+            &rows,
+            &col_to_rows,
+            super::ColLimit::Expanded(super::EXPANDED_CGLP_COLS),
+        );
+        assert!(exp_cols.len() > super::MAX_CGLP_COLS);
+        assert!(exp_rows.len() > std_rows.len() || exp_cols.len() > std_cols.len());
+
+        let (cut_opt, _, _) = sep.solve_disjunction(
+            super::Disjunction {
+                column: col0,
+                domain: super::SplitDomain::BinaryZeroOne,
+            },
+            &exp_rows,
+            &exp_cols,
+            lp.formulation(),
+            (
+                super::NormKind::Structural,
+                super::PivotCap::Small(super::MAX_SMALL_PIVOTS),
+            ),
+        );
+        if let Some(cut) = cut_opt {
+            let pool::Proof::Split(trace) = cut.proof() else {
+                panic!("expected Proof::Split");
+            };
+            let split = trace.stated(lp.formulation()).unwrap();
+            assert_eq!(
+                arm_holds_split(&split, 0, lp.formulation(), &boxes),
+                Some(true)
+            );
+            assert_eq!(
+                arm_holds_split(&split, 1, lp.formulation(), &boxes),
+                Some(true)
+            );
+            assert!(trace.replay_matches(lp.formulation(), &boxes, &cut));
+        }
+        assert!(super::DisjunctionStop::StallAfterZero(super::STALL_AFTER_ZERO).stops(6));
+        assert!(!super::DisjunctionStop::StallAfterZero(super::STALL_AFTER_ZERO).stops(5));
+        assert!(!super::DisjunctionStop::Unlimited.stops(100));
+    }
+
+    #[test]
     fn cglp_all_multipliers_norm_matches_split_replay() {
         let simple = fixture::Mixed::new(
             vec![
@@ -1848,14 +2018,18 @@ mod tests {
         let (rows, col_to_rows, _) = sep.collect_active_rows(&simple_lp);
         let disjunctions = sep.select_disjunctions(simple_lp.formulation().map(), &col_to_rows);
         for disjunction in disjunctions {
-            let (local_rows, local_cols, _) =
-                sep.extract_submatrix(disjunction.column, &rows, &col_to_rows);
+            let (local_rows, local_cols, _) = sep.extract_submatrix(
+                disjunction.column,
+                &rows,
+                &col_to_rows,
+                super::ColLimit::Standard,
+            );
             let (cut_opt, _, _) = sep.solve_disjunction(
                 disjunction,
                 &local_rows,
                 &local_cols,
                 simple_lp.formulation(),
-                super::NormKind::AllMultipliers,
+                (super::NormKind::AllMultipliers, super::PivotCap::Standard),
             );
             if let Some(cut) = cut_opt {
                 simple_enum.cut(&cut).unwrap();

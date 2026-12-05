@@ -40,6 +40,15 @@ pub trait BaseSource {
     }
 }
 
+/// Priority tier for `{0, 1/2}`-Chvátal-Gomory base admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ZeroHalfAdmission {
+    /// Every column has finite non-steering lower and upper bounds.
+    Bounded,
+    /// At least one column has a free upper bound, with finite lower bounds on all columns.
+    OneSidedInequality,
+}
+
 /// Default [`BaseSource`] selecting bases purely from row classifications and excess forms.
 ///
 /// Reads precomputed classes and excess forms from [`slots::Slots`] when present, falling back to
@@ -87,6 +96,45 @@ impl ClassBases {
             }
             BasePurpose::VubOrder => false,
         }
+    }
+
+    pub(crate) fn zero_half_admission(
+        problem: &problem::MipProblem,
+        boxes: &boxes::Boxes,
+        class: &class::Class,
+    ) -> Option<ZeroHalfAdmission> {
+        let shows = |wanted: class::Property| class.properties().has(wanted);
+        if class.standing() != class::Standing::Candidate
+            || !class.integral()
+            || shows(class::Property::VariableBound)
+        {
+            return None;
+        }
+        if !shows(class::Property::Unbounded) {
+            return Some(ZeroHalfAdmission::Bounded);
+        }
+        let row = problem.rows().get(class.row())?;
+        let sides = boxes.problem_row_sides(class.row())?;
+        let is_equality = matches!(
+            sides,
+            (column::Side::Finite(lo), column::Side::Finite(hi)) if lo == hi
+        );
+        if is_equality {
+            let rhs = match sides {
+                (_, column::Side::Finite(hi)) => hi,
+                _ => return None,
+            };
+            if rhs.rem_euclid(2) == 0 {
+                return None;
+            }
+        }
+        let all_finite_lower = row.terms().iter().all(|(col, _)| {
+            boxes.map().column(*col).is_some_and(|id| {
+                !boxes.column_steering(id).lower
+                    && matches!(boxes.column_sides(id), Some((column::Side::Finite(_), _)))
+            })
+        });
+        all_finite_lower.then_some(ZeroHalfAdmission::OneSidedInequality)
     }
 
     // A unit binary packing (`Σ y ≤ 1`) or covering (`Σ y ≥ 1`) side, as written with either sign.
@@ -230,10 +278,25 @@ impl BaseSource for ClassBases {
                     })
                 })
         };
+        let continuous_chain = |class: &class::Class| {
+            purpose == BasePurpose::Aggregation
+                && class.standing() == class::Standing::Candidate
+                && class.integers() == 0
+                && !class.properties().has(class::Property::UnitBinary)
+                && !class.properties().has(class::Property::VariableBound)
+                && class.length() <= 48
+        };
         let bare = classes
             .sides()
             .iter()
-            .filter(|class| ClassBases::proposes(purpose, class, vub_flow(class)))
+            .filter(|class| match purpose {
+                BasePurpose::ZeroHalf => {
+                    ClassBases::zero_half_admission(problem, boxes, class).is_some()
+                }
+                _ => {
+                    ClassBases::proposes(purpose, class, vub_flow(class)) || continuous_chain(class)
+                }
+            })
             .filter(|class| match purpose {
                 BasePurpose::Ceiling => !equality(class.row()),
                 BasePurpose::ZeroHalf => {

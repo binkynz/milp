@@ -352,6 +352,11 @@ impl Separated {
         self.charged
     }
 
+    /// Returns the derived cuts in derivation order.
+    pub(crate) fn cuts(&self) -> &[cut::Cut] {
+        &self.cuts
+    }
+
     /// Consumes the result and returns the derived cuts in derivation order.
     pub fn into_cuts(self) -> Vec<cut::Cut> {
         self.cuts
@@ -788,7 +793,15 @@ impl Separation {
                     knapsack::Cover::new(map, run.boxes, run.point).separate(&self.ceilings)
                 }
                 cut::Family::Mir => {
-                    mir::Cmir::new(map, run.boxes, vubs, run.point).separate(&self.bases)
+                    const MIN_SELECTIVE_CG_ROWS: usize = 16;
+                    const MIN_SELECTIVE_CG_COLS: usize = 16;
+                    let mode = match lp.formulation().rows().len() >= MIN_SELECTIVE_CG_ROWS
+                        && run.boxes.columns().len() >= MIN_SELECTIVE_CG_COLS
+                    {
+                        true => mir::SelectiveStrongCg::On,
+                        false => mir::SelectiveStrongCg::Off,
+                    };
+                    mir::Cmir::new(map, run.boxes, vubs, run.point).separate(&self.bases, mode)
                 }
                 cut::Family::Clique => {
                     clique::Clique::new(map, run.boxes, conflict, run.point).separate(&mut pace)
@@ -804,9 +817,8 @@ impl Separation {
                         FlowBases::Owned(owned) => separator.separate(owned),
                     }
                 }
-                cut::Family::StrongCg => {
-                    strong_cg::StrongCg::new(map, run.boxes, vubs, run.point).separate(&self.bases)
-                }
+                cut::Family::StrongCg => strong_cg::StrongCg::new(map, run.boxes, vubs, run.point)
+                    .separate_selective(&self.bases),
                 cut::Family::Implied => match self.slots.implications() {
                     Some(bounds) => implied::Implied::new(
                         map,
@@ -826,7 +838,7 @@ impl Separation {
                         gomory::Stepped::Done(mut separated) => {
                             if run.cglp == CglpGate::Once {
                                 let cglp_out = cglp::Cglp::new(run.tableau, run.point, run.weights)
-                                    .separate(lp);
+                                    .separate_with_gomory(lp, separated.cuts());
                                 separated.merge_tableau(cglp_out);
                                 cglp_outcome = CglpOutcome::Ran;
                             }

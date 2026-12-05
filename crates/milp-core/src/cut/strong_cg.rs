@@ -5,12 +5,18 @@
 //! - Adam N. Letchford, Andrea Lodi (2002). Strengthening Chvátal-Gomory cuts and Gomory fractional cuts. Operations Research Letters 30(2):74-82.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cut::{self, exact, mir, separation};
 use crate::lp::structure::vub;
 use crate::lp::{boxes, column, map, vertex};
 use crate::model::column as core_column;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowSense {
+    Inequality,
+    Equality,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StrongCg<'a> {
@@ -26,6 +32,9 @@ impl<'a> StrongCg<'a> {
     const MIN_EFFICACY: f64 = 1e-2;
     const MAX_DYNAMISM: u128 = 1_000_000;
     const FRAC_WINDOW_DENOM: i128 = 20;
+    const SELECTIVE_MAX_LEN: usize = 128;
+    const SELECTIVE_TOP_BASES: usize = 64;
+    const SELECTIVE_MIN_MAX_ABS: i128 = 3;
 
     pub(crate) fn new(
         map: &'a map::Map,
@@ -41,6 +50,7 @@ impl<'a> StrongCg<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn separate(&self, bases: &[exact::Derivation]) -> separation::Separated {
         let touched = bases.iter().map(|base| base.len() as u64).sum::<u64>();
         let found: Vec<(cut::Cut, u64)> = bases
@@ -56,6 +66,92 @@ impl<'a> StrongCg<'a> {
             .fold(touched, u64::saturating_add);
 
         separation::Separated::new(found.into_iter().map(|(cut, _)| cut).collect(), touched)
+    }
+
+    pub(crate) fn separate_selective(&self, bases: &[exact::Derivation]) -> separation::Separated {
+        let mut touched = 0_u64;
+        let equalities = StrongCg::detect_equalities(bases);
+        let mut ranked: Vec<(f64, usize, &exact::Derivation)> = bases
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, base)| {
+                if equalities.get(idx).copied() == Some(RowSense::Equality) {
+                    return None;
+                }
+                let len = base.len();
+                if len == 0 || len > StrongCg::SELECTIVE_MAX_LEN {
+                    return None;
+                }
+                let mut pure = true;
+                let mut max_abs = 0_i128;
+                let mut activity = 0.0_f64;
+                for (id, coeff) in base.terms() {
+                    if self.map.integrality(id) != Some(core_column::Integrality::Integer) {
+                        pure = false;
+                        break;
+                    }
+                    max_abs = max_abs.max(coeff.saturating_abs());
+                    activity += coeff as f64 * self.point.value(id);
+                }
+                if !pure || max_abs < StrongCg::SELECTIVE_MIN_MAX_ABS || !activity.is_finite() {
+                    return None;
+                }
+                touched = touched.saturating_add(len as u64);
+                let slack = (base.upper() as f64 - activity).max(0.0);
+                Some((slack, idx, base))
+            })
+            .collect();
+        ranked.sort_by(|left, right| {
+            left.0
+                .total_cmp(&right.0)
+                .then_with(|| left.1.cmp(&right.1))
+        });
+        ranked.truncate(StrongCg::SELECTIVE_TOP_BASES);
+
+        let found: Vec<(cut::Cut, u64)> = ranked
+            .into_iter()
+            .filter_map(|(_, _, base)| {
+                let row = PureRow::new(base, self.map, self.boxes, self.vubs, self.point)?;
+                self.best(&row).map(|cut| (cut, base.len() as u64 * 48))
+            })
+            .collect();
+        let touched = found
+            .iter()
+            .map(|(_, work)| *work)
+            .fold(touched, u64::saturating_add);
+
+        separation::Separated::new(found.into_iter().map(|(cut, _)| cut).collect(), touched)
+    }
+
+    fn detect_equalities(bases: &[exact::Derivation]) -> Vec<RowSense> {
+        let mut keys: BTreeSet<(Vec<(column::Id, i128)>, i128)> = BTreeSet::new();
+        for base in bases {
+            if !base.is_empty() && base.len() <= StrongCg::SELECTIVE_MAX_LEN {
+                keys.insert((base.terms().collect(), base.upper()));
+            }
+        }
+        bases
+            .iter()
+            .map(|base| {
+                if base.is_empty() || base.len() > StrongCg::SELECTIVE_MAX_LEN {
+                    return RowSense::Inequality;
+                }
+                let Some(neg_upper) = base.upper().checked_neg() else {
+                    return RowSense::Inequality;
+                };
+                let Some(neg_terms) = base
+                    .terms()
+                    .map(|(col, coeff)| Some((col, coeff.checked_neg()?)))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return RowSense::Inequality;
+                };
+                match keys.contains(&(neg_terms, neg_upper)) {
+                    true => RowSense::Equality,
+                    false => RowSense::Inequality,
+                }
+            })
+            .collect()
     }
 
     fn best(&self, row: &PureRow) -> Option<cut::Cut> {
@@ -387,6 +483,84 @@ mod tests {
         strong_cg::StrongCg::new(form.map(), &boxes, &vubs, &point)
             .separate(&bases)
             .into_cuts()
+    }
+
+    #[test]
+    fn selective_strong_cg_skips_equalities_and_small_unit_coefficients() {
+        // Row 0: equality 7 x0 + 10 x1 == 16 (both sides -> skipped as equality)
+        // Row 1: inequality x0 - 2 x1 <= 1 (max|a_j| == 2 -> skipped)
+        // Row 2: inequality x0 + x1 <= 1 (max|a_j| == 1 -> skipped)
+        // Row 3: inequality 7 x0 + 10 x1 <= 16 (lo < hi, max|a_j| == 10 >= 3 -> accepted)
+        let lp = fixture::Mixed::new(
+            vec![(0, 3, INTEGER), (0, 2, INTEGER)],
+            vec![
+                (vec![7, 10], row::Range::Equal(15)),
+                (vec![1, -2], row::Range::AtMost(1)),
+                (vec![1, 1], row::Range::AtMost(1)),
+                (vec![7, 10], row::Range::AtMost(16)),
+            ],
+        );
+        let form_lp = lp.lp();
+        let boxes = fixture::Mixed::boxes(&form_lp);
+        let form = form_lp.formulation();
+        let bases: Vec<exact::Derivation> = form
+            .rows()
+            .iter()
+            .flat_map(|listed| {
+                boxes.row_sides(listed.id()).into_iter().flat_map(move |s| {
+                    [
+                        milp_simplex::bound::Side::Upper,
+                        milp_simplex::bound::Side::Lower,
+                    ]
+                    .into_iter()
+                    .filter_map(move |side| exact::Derivation::of_row(listed, side, s))
+                })
+            })
+            .collect();
+        let vubs = vub::Detection::new(form, crate::model::level::Id::new(0), &boxes).run(&[]);
+        let point = vertex::Vertex::new(vec![2.0, 0.2]);
+        let cuts = strong_cg::StrongCg::new(form.map(), &boxes, &vubs, &point)
+            .separate_selective(&bases)
+            .into_cuts();
+        assert_eq!(cuts.len(), 1, "{cuts:?}");
+        fixture::Enumeration::new(&lp)
+            .cut(cuts.first().unwrap())
+            .unwrap();
+
+        // When only rows 0..3 (equalities and max|a_j| <= 2) are present, selective returns empty.
+        let skipped = fixture::Mixed::new(
+            vec![(0, 3, INTEGER), (0, 2, INTEGER)],
+            vec![
+                (vec![7, 10], row::Range::Equal(16)),
+                (vec![1, -2], row::Range::AtMost(1)),
+                (vec![1, 1], row::Range::AtMost(1)),
+            ],
+        );
+        let skipped_lp = skipped.lp();
+        let skipped_boxes = fixture::Mixed::boxes(&skipped_lp);
+        let skipped_form = skipped_lp.formulation();
+        let skipped_bases: Vec<exact::Derivation> = skipped_form
+            .rows()
+            .iter()
+            .flat_map(|listed| {
+                skipped_boxes
+                    .row_sides(listed.id())
+                    .into_iter()
+                    .flat_map(move |s| {
+                        [
+                            milp_simplex::bound::Side::Upper,
+                            milp_simplex::bound::Side::Lower,
+                        ]
+                        .into_iter()
+                        .filter_map(move |side| exact::Derivation::of_row(listed, side, s))
+                    })
+            })
+            .collect();
+        let skipped_cuts =
+            strong_cg::StrongCg::new(skipped_form.map(), &skipped_boxes, &vubs, &point)
+                .separate_selective(&skipped_bases)
+                .into_cuts();
+        assert!(skipped_cuts.is_empty(), "{skipped_cuts:?}");
     }
 
     #[test]

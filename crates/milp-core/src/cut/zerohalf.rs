@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use crate::control::{job, tally};
 use crate::cut;
-use crate::cut::{elimination, exact, mir, parity, separation};
+use crate::cut::{base, elimination, exact, mir, parity, separation};
 use crate::lp::{boxes, column, map, vertex};
 use crate::model::column as core_column;
 
@@ -213,7 +213,7 @@ impl<'a> ZeroHalf<'a> {
     }
 
     fn bases(&self, candidates: &[&exact::Derivation]) -> Vec<(exact::Derivation, f64)> {
-        let mut bases: Vec<(usize, exact::Derivation, f64)> = candidates
+        let mut bases: Vec<(base::ZeroHalfAdmission, usize, exact::Derivation, f64)> = candidates
             .iter()
             .enumerate()
             .map(|(idx, base)| {
@@ -222,22 +222,40 @@ impl<'a> ZeroHalf<'a> {
                     .map(|(id, value)| value as f64 * self.point.value(id))
                     .sum();
                 let slack = (base.upper() as f64 - activity).max(0.0);
-                (idx, *base, slack)
+                let admission = self.admission(base);
+                (admission, idx, *base, slack)
             })
-            .filter(|(_, _, slack)| *slack < 1.0 - 1e-6)
-            .map(|(idx, base, slack)| (idx, base.clone(), slack))
+            .filter(|(_, _, _, slack)| *slack < 1.0 - 1e-6)
+            .map(|(admission, idx, base, slack)| (admission, idx, base.clone(), slack))
             .collect();
         bases.sort_by(|left, right| {
-            left.2
-                .total_cmp(&right.2)
-                .then_with(|| left.0.cmp(&right.0))
+            left.0
+                .cmp(&right.0)
+                .then_with(|| left.3.total_cmp(&right.3))
+                .then_with(|| left.1.cmp(&right.1))
         });
         bases.truncate(ZeroHalf::ROWS);
 
         bases
             .into_iter()
-            .map(|(_, base, slack)| (base, slack))
+            .map(|(_, _, base, slack)| (base, slack))
             .collect()
+    }
+
+    fn admission(&self, base: &exact::Derivation) -> base::ZeroHalfAdmission {
+        let bounded = base.terms().all(|(id, _)| {
+            let steering = self.boxes.column_steering(id);
+            !steering.lower
+                && !steering.upper
+                && matches!(
+                    self.boxes.column_sides(id),
+                    Some((core_column::Side::Finite(_), core_column::Side::Finite(_)))
+                )
+        });
+        match bounded {
+            true => base::ZeroHalfAdmission::Bounded,
+            false => base::ZeroHalfAdmission::OneSidedInequality,
+        }
     }
 
     fn evened(
@@ -589,6 +607,82 @@ mod tests {
             assert_eq!(cut.family(), cut::Family::ZeroHalf);
             assert!(semi_enum.cut(cut).is_ok());
         }
+    }
+
+    #[test]
+    fn class_bases_admit_unbounded_li_inequalities_and_exclude_even_rhs_equalities() {
+        let int = column::Integrality::Integer;
+        // x0, x1 >= 0 (upper Side::Free) with negative coefficients so Classifier sets Property::Unbounded:
+        //   row 0: x0 - x1 <= 1 (inequality, Property::Unbounded -> admitted OneSidedInequality)
+        //   row 1: x0 - x1 == 2 (even-RHS equality, Property::Unbounded -> excluded)
+        //   row 2: x0 - x1 == 1 (odd-RHS equality, Property::Unbounded -> admitted OneSidedInequality)
+        let mixed = fixture::Mixed::new(
+            vec![(0, 4, int), (0, 4, int)],
+            vec![
+                (vec![1, -1], row::Range::AtMost(1)),
+                (vec![1, -1], row::Range::Equal(2)),
+                (vec![1, -1], row::Range::Equal(1)),
+            ],
+        )
+        .freed(vec![(0, bound::Side::Upper), (1, bound::Side::Upper)]);
+        let lp = mixed.lp();
+        let boxes = fixture::Mixed::boxes(&lp);
+        let problem = lp.formulation().problem();
+        let classes =
+            crate::lp::structure::classifier::Classifier::new(problem, &boxes, None).classes();
+        let admissions: Vec<(u32, Option<base::ZeroHalfAdmission>)> = classes
+            .sides()
+            .iter()
+            .map(|class| {
+                (
+                    class.row().get(),
+                    base::ClassBases::zero_half_admission(problem, &boxes, class),
+                )
+            })
+            .collect();
+        assert!(admissions.contains(&(0, Some(base::ZeroHalfAdmission::OneSidedInequality))));
+        assert!(!admissions.iter().any(|(r, a)| *r == 1 && a.is_some()));
+        assert!(admissions.contains(&(2, Some(base::ZeroHalfAdmission::OneSidedInequality))));
+    }
+
+    #[test]
+    fn li_negative_and_positive_coeff_zero_half_cuts_hold_and_sort_after_bounded() {
+        let int = column::Integrality::Integer;
+        // One-sided LI rows (x_j >= 0, upper Side::Free) with mixed positive and negative odd
+        // coefficients: never selects Shift::Upper on Side::Free and stays valid on every feasible
+        // integer assignment.
+        let mixed = fixture::Mixed::new(
+            vec![(0, 4, int), (0, 4, int), (0, 4, int)],
+            vec![
+                (vec![1, -1, 2], row::Range::AtMost(1)),
+                (vec![1, 1, -2], row::Range::AtMost(0)),
+            ],
+        )
+        .freed(vec![
+            (0, bound::Side::Upper),
+            (1, bound::Side::Upper),
+            (2, bound::Side::Upper),
+        ]);
+        let enumeration = fixture::Enumeration::new(&mixed);
+        assert!(enumeration.feasible());
+        let proposed = fixture::Proposed::new(BTreeMap::from([(
+            base::BasePurpose::ZeroHalf,
+            vec![
+                base::BaseRecipe::row(core_row::Id::new(0), 1),
+                base::BaseRecipe::row(core_row::Id::new(1), 1),
+            ],
+        )]));
+        let point = vertex::Vertex::new(vec![0.5, 0.5, 0.5]);
+        let cuts = proposed.cuts(&mixed, &point);
+        assert!(
+            !cuts.is_empty(),
+            "expected ZeroHalf cut on LI mixed-sign rows"
+        );
+        for cut in &cuts {
+            assert_eq!(cut.family(), cut::Family::ZeroHalf);
+            enumeration.cut(cut).unwrap();
+        }
+        assert!(base::ZeroHalfAdmission::Bounded < base::ZeroHalfAdmission::OneSidedInequality);
     }
 
     proptest! {
