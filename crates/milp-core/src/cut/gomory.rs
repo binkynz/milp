@@ -761,15 +761,16 @@ pub(crate) mod attempt {
                 base::ActivityBase::new(multipliers.multipliers(), self.rows, self.boxes, self.map)
                     .map_err(|skip| (skip, zeroed, 0))?;
             let read = base.read();
-            let complements = base::Measure::new(
+            let measure = base::Measure::new(
                 self.boxes,
                 self.rows,
                 self.reading.sittings(),
                 self.point,
                 self.settings.bound_limit.power(),
-            )
-            .complements(&base)
-            .map_err(|skip| (skip, zeroed, read))?;
+            );
+            let complements = measure
+                .complements(&base)
+                .map_err(|skip| (skip, zeroed, read))?;
             let gmi = gmi::Gmi::new(&base, &complements, candidate.var(), self.map)
                 .map_err(|skip| (skip, zeroed, read))?;
 
@@ -866,7 +867,6 @@ pub(crate) mod attempt {
             prepared: &Prepared,
         ) -> Result<cut::Cut, gomory::Skip> {
             let away = self.settings.away_rhs.approximate();
-            let mut last_skip: Option<gomory::Skip> = None;
             let mut best: Option<(
                 i64,
                 Vec<(gomory::Var, i128)>,
@@ -876,10 +876,51 @@ pub(crate) mod attempt {
                 Option<exact::RelaxedTrace>,
                 f64,
             )> = None;
+            let last_skip = self.try_multipliers(
+                &prepared.base,
+                &prepared.gmi,
+                &[1_i64, 2, 3],
+                away,
+                &mut best,
+            );
 
-            for k in [1_i64, 2, 3] {
+            let Some((k, measured, right, row, cut, relaxed, _)) = best else {
+                return Err(last_skip.unwrap_or(gomory::Skip::Window));
+            };
+            let trace = self.trace_with(
+                candidate,
+                (&prepared.multipliers, &prepared.base, &prepared.complements),
+                (prepared.gmi.divisor(), k),
+                &row,
+                relaxed,
+            );
+            #[cfg(any(test, feature = "testing"))]
+            self.check(&trace, (&measured, right, &row, &cut));
+            #[cfg(not(any(test, feature = "testing")))]
+            let _ = (measured, right);
+            Ok(cut.proven(pool::Proof::Mir(std::sync::Arc::new(trace))))
+        }
+
+        fn try_multipliers(
+            &self,
+            base: &base::ActivityBase,
+            gmi: &gmi::Gmi,
+            multipliers: &[i64],
+            away: f64,
+            best: &mut Option<(
+                i64,
+                Vec<(gomory::Var, i128)>,
+                i128,
+                exact::Derivation,
+                cut::Cut,
+                Option<exact::RelaxedTrace>,
+                f64,
+            )>,
+        ) -> Option<gomory::Skip> {
+            let mut last_skip: Option<gomory::Skip> = None;
+            for &k in multipliers {
                 let k_wide = i128::from(k);
-                let Some(fraction) = prepared.gmi.fraction(k_wide) else {
+                let Some(fraction) = gmi.fraction(k_wide) else {
                     last_skip = Some(gomory::Skip::OverflowRound);
                     continue;
                 };
@@ -887,7 +928,7 @@ pub(crate) mod attempt {
                     last_skip.get_or_insert(gomory::Skip::Window);
                     continue;
                 }
-                let (measured, right, row) = match prepared.gmi.round(&prepared.base, k_wide) {
+                let (measured, right, row) = match gmi.round(base, k_wide) {
                     Ok(res) => res,
                     Err(skip) => {
                         last_skip = Some(skip);
@@ -921,33 +962,18 @@ pub(crate) mod attempt {
                     continue;
                 }
                 let efficacy = cut.efficacy(self.point);
-                let replace = match &best {
+                let replace = match best.as_ref() {
                     None => true,
                     Some((_, _, _, _, _, _, prev_eff)) => {
                         efficacy.total_cmp(prev_eff) == std::cmp::Ordering::Greater
                     }
                 };
                 if replace {
-                    best = Some((k, measured, right, row, cut, relaxed, efficacy));
+                    *best = Some((k, measured, right, row, cut, relaxed, efficacy));
                     break;
                 }
             }
-
-            let Some((k, measured, right, row, cut, relaxed, _)) = best else {
-                return Err(last_skip.unwrap_or(gomory::Skip::Window));
-            };
-            let trace = self.trace_with(
-                candidate,
-                (&prepared.multipliers, &prepared.base, &prepared.complements),
-                (prepared.gmi.divisor(), k),
-                &row,
-                relaxed,
-            );
-            #[cfg(any(test, feature = "testing"))]
-            self.check(&trace, (&measured, right, &row, &cut));
-            #[cfg(not(any(test, feature = "testing")))]
-            let _ = (measured, right);
-            Ok(cut.proven(pool::Proof::Mir(std::sync::Arc::new(trace))))
+            last_skip
         }
 
         fn filter(&self, cut: &cut::Cut) -> Result<(), gomory::Skip> {
@@ -1269,7 +1295,11 @@ pub(crate) mod base {
                 .collect()
         }
 
-        fn shift(&self, base: &ActivityBase, var: gomory::Var) -> Result<mir::Shift, gomory::Skip> {
+        pub(crate) fn shift(
+            &self,
+            base: &ActivityBase,
+            var: gomory::Var,
+        ) -> Result<mir::Shift, gomory::Skip> {
             let ((lower, upper), steering) =
                 base.range(var, self.boxes).ok_or(gomory::Skip::Unbounded)?;
             let is_cut = match var {
@@ -1537,14 +1567,15 @@ pub(crate) mod multipliers {
                 return None;
             }
             let spread = fraction * (1.0 - fraction);
+            let score = match weight.filter(|weight| weight.is_finite() && *weight > 0.0) {
+                Some(weight) => spread / weight,
+                None => spread,
+            };
 
             Some(Candidate {
                 position,
                 var,
-                score: match weight.filter(|weight| weight.is_finite() && *weight > 0.0) {
-                    Some(weight) => spread / weight,
-                    None => spread,
-                },
+                score,
             })
         }
 
@@ -1797,8 +1828,9 @@ pub(crate) mod pass {
                     tableau::Basic::Column(_) => None,
                 })
                 .collect();
+            let map = formulation.map();
             let input = multipliers::CandidateInput {
-                map: formulation.map(),
+                map,
                 rows: &rows,
                 boxes,
                 point,

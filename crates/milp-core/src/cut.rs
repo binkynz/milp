@@ -6,6 +6,7 @@
 //! - F. Wesselmann, U. H. Suhl (2012). Implementing cutting plane management and selection techniques. Technical report, University of Paderborn. Optimization Online 2012/12/3714.
 
 pub mod base;
+pub mod cglp;
 pub mod conflict;
 pub mod context;
 pub mod exact;

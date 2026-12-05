@@ -338,10 +338,15 @@ impl Derivation {
         if safe_activity > 0 {
             for (id, value) in &self.terms {
                 let bounds = boxes.column(*id)?;
-                let max_bound = bounds
-                    .lower()
-                    .unsigned_abs()
-                    .max(bounds.upper().unsigned_abs());
+                let steering = boxes.column_steering(*id);
+                let max_bound = [
+                    (!steering.lower).then_some(bounds.lower().unsigned_abs()),
+                    (!steering.upper).then_some(bounds.upper().unsigned_abs()),
+                ]
+                .into_iter()
+                .flatten()
+                .max()
+                .unwrap_or(0);
                 let prod = value.unsigned_abs().saturating_mul(u128::from(max_bound));
                 if prod > safe_activity {
                     divisor = divisor.max(prod.div_ceil(safe_activity));
@@ -805,5 +810,45 @@ mod tests {
             .apply_relaxed_trace(crate::cut::Family::Gomory, map, &boxes, &trace)
             .unwrap();
         assert_eq!(cut, replayed);
+    }
+
+    #[test]
+    fn relaxed_cut_traced_handles_semi_bounded_steering_columns() {
+        let mixed = fixture::Mixed::new(
+            vec![
+                (0, 5, crate::model::column::Integrality::Integer),
+                (0, 3, crate::model::column::Integrality::Integer),
+            ],
+            vec![(vec![1, 1], milp_simplex::row::Range::AtMost(5))],
+        )
+        .freed(vec![(0, milp_simplex::bound::Side::Upper)]);
+        let lp = mixed.lp();
+        let boxes = fixture::Mixed::boxes(&lp);
+        let map = lp.formulation().map();
+        let x0 = boxes.map().column(column::Id::new(0)).unwrap();
+        let x1 = boxes.map().column(column::Id::new(1)).unwrap();
+        let point = vertex::Vertex::new(vec![1.5, 1.5]);
+
+        let deriv =
+            exact::Derivation::new([(x0, 1_i128 << 20), (x1, (1_i128 << 20) + 1)], 1_i128 << 22)
+                .unwrap();
+        let (cut, trace) = deriv
+            .relaxed_cut_traced(
+                crate::cut::Family::Gomory,
+                map,
+                &boxes,
+                &point,
+                1_i128 << 16,
+            )
+            .unwrap();
+        let replayed = deriv
+            .apply_relaxed_trace(crate::cut::Family::Gomory, map, &boxes, &trace)
+            .unwrap();
+        assert_eq!(cut, replayed);
+        assert!(
+            cut.terms()
+                .iter()
+                .all(|&(_, coeff)| coeff.abs() <= 1_i64 << 20)
+        );
     }
 }

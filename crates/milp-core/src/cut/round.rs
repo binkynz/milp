@@ -2026,17 +2026,22 @@ mod gate {
                     if cut.family() != cut::Family::Gomory {
                         return true;
                     }
-                    let pool::Proof::Mir(trace) = cut.proof() else {
-                        return false;
-                    };
-
-                    replay.admitted(trace)
-                        && replay
-                            .cut(trace)
-                            .and_then(|rebuilt| rebuilt.cut)
-                            .is_some_and(|rebuilt| {
-                                rebuilt.terms() == cut.terms() && rebuilt.upper() == cut.upper()
-                            })
+                    match cut.proof() {
+                        pool::Proof::Mir(trace) => {
+                            replay.admitted(trace)
+                                && replay
+                                    .cut(trace)
+                                    .and_then(|rebuilt| rebuilt.cut)
+                                    .is_some_and(|rebuilt| {
+                                        rebuilt.terms() == cut.terms()
+                                            && rebuilt.upper() == cut.upper()
+                                    })
+                        }
+                        pool::Proof::Split(trace) => {
+                            trace.replay_matches(self.formulation, self.boxes, cut)
+                        }
+                        _ => false,
+                    }
                 });
             if !dropped.is_empty() {
                 tracing::debug!(
@@ -2582,6 +2587,13 @@ mod stepping {
                 );
             }
             let tableau = self.tableau.tableau.as_ref().unwrap_or(&self.tableau.boxes);
+            let cglp = match self.spec.place == batch::Place::Root
+                && context.gomory().room == gomory_settings::Room::Stall
+                && self.tableau.gomory_passes == 1
+            {
+                true => separation::CglpGate::Once,
+                false => separation::CglpGate::Off,
+            };
             let (more, after) = self.spec.separation.run(
                 separation::Run {
                     families,
@@ -2594,6 +2606,7 @@ mod stepping {
                     job: shared.job(),
                     at: self.spec.place.point(),
                     weights: context.weights(),
+                    cglp,
                 },
                 lp,
                 &mut self.tableau.pass,
@@ -2769,6 +2782,11 @@ mod stepping {
                 fix_work = fix_work.add(context.weights().fixed(rc_scanned));
             }
             let (chunked, spent) = (solved.chunked, solved.spent);
+            if self.spec.place == batch::Place::Root
+                && self.tableau.resolve_source == round::ResolveSource::Gomory
+            {
+                self.tableau.gomory_work = self.tableau.gomory_work.add(spent.work());
+            }
             let pivots = pivots.saturating_add(spent.pivots());
             match chunked {
                 chunk::Chunked::Unfinished(_) if pivots < self.spec.cap => {
@@ -2786,9 +2804,23 @@ mod stepping {
                         &weighing,
                         pivots,
                     );
+                    let before_bound = self.cursor.standing.bound(objective);
                     self.cursor
                         .standing
                         .solved(objective, vertex, bound, &weighing, settings.gain);
+                    if self.spec.place == batch::Place::Root
+                        && self.tableau.resolve_source == round::ResolveSource::Gomory
+                    {
+                        self.tableau.resolve_source = round::ResolveSource::Standard;
+                        let after_bound = self.cursor.standing.bound(objective);
+                        if matches!(
+                            (before_bound, after_bound),
+                            (Some(was), Some(now)) if now > was
+                        ) || matches!((before_bound, after_bound), (None, Some(_)))
+                        {
+                            self.tableau.gomory_grid = round::GridProgress::Stepped;
+                        }
+                    }
                     resolved.show(lp, self.cursor.standing.stalls() > 0);
                     if self.spec.place == batch::Place::Root {
                         shared.record().event(record::Event::Reached {
@@ -2871,7 +2903,20 @@ mod stepping {
             let allowance = context
                 .gomory()
                 .room
-                .allowance((self.spec.rooted, self.cursor.spent));
+                .allowance((self.spec.rooted, self.cursor.spent))
+                .or_else(|| {
+                    (self.spec.place == batch::Place::Root && self.spec.lp_rooted.get() > 0).then(
+                        || {
+                            work::Units::new(
+                                self.spec
+                                    .lp_rooted
+                                    .portion(1, 4)
+                                    .get()
+                                    .max(round::Round::GOMORY_WORK_FLOOR),
+                            )
+                        },
+                    )
+                });
             Ok(
                 match self.tableau.check.advance(
                     trial::CheckStep {
@@ -2887,6 +2932,7 @@ mod stepping {
                     shared,
                 )? {
                     trial::Checked::Going { pivots, work } => {
+                        self.tableau.gomory_work = self.tableau.gomory_work.add(work);
                         self.cursor.stage = round::Stage::Trying { pivots };
                         (round::Advanced::Continuing, work)
                     }
@@ -2897,6 +2943,7 @@ mod stepping {
                         standard,
                         work,
                     } => {
+                        self.tableau.gomory_work = self.tableau.gomory_work.add(work);
                         let mut taken = cuts.iter().peekable();
                         let purge = context.settings().purge;
                         let lineage = lp.lineage().clone();
@@ -2909,6 +2956,14 @@ mod stepping {
                             round::Round::refused(pool, local.as_deref_mut(), at);
                         }
                         self.append(lp, pool, local, shared, records, context.settings())?;
+                        let stepped = match (self.cursor.standing.bound(objective), raised) {
+                            (Some(was), Some(now)) => now > was,
+                            (None, Some(_)) => true,
+                            _ => false,
+                        };
+                        if stepped {
+                            self.tableau.gomory_grid = round::GridProgress::Stepped;
+                        }
                         if let Some(raised) =
                             raised.filter(|_| self.spec.place == batch::Place::Root)
                         {
@@ -2921,27 +2976,43 @@ mod stepping {
                         if self.spec.place == batch::Place::Root {
                             self.tableau.gomory_passes =
                                 self.tableau.gomory_passes.saturating_add(1);
-                            if self.tableau.gomory_passes < context.gomory().max_passes.get() {
+                            self.tableau.resolve_source = round::ResolveSource::Gomory;
+                            let half_rooted = work::Units::new(
+                                self.spec
+                                    .lp_rooted
+                                    .portion(1, 2)
+                                    .get()
+                                    .max(round::Round::GOMORY_WORK_FLOOR),
+                            );
+                            let within_work = self.spec.lp_rooted.get() == 0
+                                || self.tableau.gomory_grid == round::GridProgress::Stepped
+                                || self.tableau.gomory_work.get() <= half_rooted.get();
+                            if self.tableau.gomory_passes < context.gomory().max_passes.get()
+                                && within_work
+                            {
                                 self.tableau.gate.rearm();
                             }
                         }
                         self.cursor.stage = round::Stage::Resolving { pivots: 0 };
                         (round::Advanced::Continuing, work)
                     }
-                    trial::Checked::Rejected { standard, work } => match standard {
-                        trial::Standard::Appended => (round::Advanced::Continuing, work),
-                        trial::Standard::Empty => (
-                            self.end(
-                                lp,
-                                pool,
-                                objective,
-                                shared,
-                                batch::Ending::Empty,
-                                context.settings(),
-                            )?,
-                            work,
-                        ),
-                    },
+                    trial::Checked::Rejected { standard, work } => {
+                        self.tableau.gomory_work = self.tableau.gomory_work.add(work);
+                        match standard {
+                            trial::Standard::Appended => (round::Advanced::Continuing, work),
+                            trial::Standard::Empty => (
+                                self.end(
+                                    lp,
+                                    pool,
+                                    objective,
+                                    shared,
+                                    batch::Ending::Empty,
+                                    context.settings(),
+                                )?,
+                                work,
+                            ),
+                        }
+                    }
                 },
             )
         }
@@ -3455,6 +3526,7 @@ pub struct Round {
 impl Round {
     const SLACK: u64 = 5;
     const SEPARATION_PER_NONZERO: u64 = 256;
+    pub(crate) const GOMORY_WORK_FLOOR: u64 = 65_536;
 
     /// Opens a root cutting-plane loop by preparing separation immediately from `start`.
     ///
@@ -3564,6 +3636,9 @@ impl Round {
                 tableau: None,
                 gate: gate::Gate::Waiting,
                 gomory_passes: 0,
+                gomory_work: work::Units::new(0),
+                gomory_grid: GridProgress::Unstepped,
+                resolve_source: ResolveSource::Standard,
                 pass: None,
                 check: trial::Check::default(),
             },
@@ -3819,12 +3894,27 @@ struct RoundSpec {
     place: batch::Place,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GridProgress {
+    Unstepped,
+    Stepped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolveSource {
+    Standard,
+    Gomory,
+}
+
 #[derive(Debug)]
 struct TableauState {
     boxes: boxes::Boxes,
     tableau: Option<boxes::Boxes>,
     gate: gate::Gate,
     gomory_passes: u32,
+    gomory_work: work::Units,
+    gomory_grid: GridProgress,
+    resolve_source: ResolveSource,
     pass: Option<gomory::pass::Pass>,
     check: trial::Check,
 }
@@ -4418,7 +4508,7 @@ mod tests {
                             assert_eq!(row.validity().reach(), validity::Reach::AllLevels);
                             match row.proof() {
                                 pool::Proof::Legacy { .. } => legacy += 1,
-                                pool::Proof::Mir(_) => traced += 1,
+                                pool::Proof::Mir(_) | pool::Proof::Split(_) => traced += 1,
                                 pool::Proof::LevelRow { .. } => {
                                     panic!("no row reads a cutoff here")
                                 }

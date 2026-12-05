@@ -225,6 +225,7 @@ mod tests {
                 job: None,
                 at: control::Point::RootRound,
                 weights: work::Weights::default(),
+                cglp: separation::CglpGate::Off,
             },
             &mut lp,
             &mut None,

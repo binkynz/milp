@@ -402,9 +402,9 @@ pub(crate) struct Flow<'a> {
 
 impl<'a> Flow<'a> {
     pub(super) const FRACTIONAL_EPS: f64 = 1e-6;
-    pub(super) const MIN_EFFICACY: f64 = 5e-3;
+    pub(super) const MIN_EFFICACY: f64 = 1e-3;
     pub(super) const MAX_DYNAMISM: u128 = 1_000_000;
-    pub(crate) const MAX_BASE_LEN: usize = 128;
+    pub(crate) const MAX_BASE_LEN: usize = 256;
 
     pub(crate) fn new(
         map: &'a map::Map,

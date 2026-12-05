@@ -1881,7 +1881,7 @@ use crate::certificate::derivation;
 use crate::cut::conflict as learned_conflict;
 use crate::cut::gomory::trace;
 use crate::cut::settings::purge;
-use crate::cut::{local, settings};
+use crate::cut::{cglp, local, settings};
 #[cfg(debug_assertions)]
 use crate::lp::domain;
 use crate::lp::{boxes, column};
@@ -2220,6 +2220,8 @@ pub enum Proof {
     },
     /// Replayable Gomory mixed-integer cut carrying its full [`trace::MirTrace`].
     Mir(Arc<trace::MirTrace>),
+    /// Replayable lift-and-project split cut carrying its full [`cglp::SplitTrace`].
+    Split(Arc<cglp::SplitTrace>),
     /// Non-negative dual combination proving infeasibility over active rows.
     Farkas {
         /// Joined validity of the weighed LP rows.
@@ -2262,7 +2264,7 @@ impl Proof {
     /// Returns the [`cut::CutKind`] corresponding to this proof variant.
     pub fn kind(&self) -> cut::CutKind {
         match self {
-            Proof::Legacy { .. } | Proof::Mir(_) => cut::CutKind::Cut,
+            Proof::Legacy { .. } | Proof::Mir(_) | Proof::Split(_) => cut::CutKind::Cut,
             Proof::Farkas { .. } | Proof::Cutoff { .. } => cut::CutKind::Conflict,
             #[cfg(any(test, feature = "testing"))]
             Proof::LevelRow { .. } => cut::CutKind::Cut,
@@ -2277,6 +2279,7 @@ impl Proof {
         match self {
             Proof::Legacy { boxes } => Some(*boxes),
             Proof::Mir(trace) => trace.validity(),
+            Proof::Split(trace) => Some(trace.validity()),
             Proof::Farkas { rows, cap } => match cap {
                 Some(cap) => rows.join(*cap),
                 None => Some(*rows),

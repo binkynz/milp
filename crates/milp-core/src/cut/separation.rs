@@ -273,7 +273,7 @@ use crate::control::{self, job, tally, work};
 use crate::cut;
 use crate::cut::settings::implied as implied_settings;
 use crate::cut::{
-    base, clique, context, exact, families, flow, gomory, implied, knapsack, mir, strong_cg,
+    base, cglp, clique, context, exact, families, flow, gomory, implied, knapsack, mir, strong_cg,
     unimodular, zerohalf,
 };
 #[cfg(debug_assertions)]
@@ -356,6 +356,13 @@ impl Separated {
     pub fn into_cuts(self) -> Vec<cut::Cut> {
         self.cuts
     }
+
+    pub(crate) fn merge_tableau(&mut self, other: Separated) {
+        self.cuts.extend(other.cuts);
+        self.touched = self.touched.saturating_add(other.touched);
+        self.apart = self.apart.add(other.apart);
+        self.charged = self.charged.add(other.charged);
+    }
 }
 
 /// Input source a separator read its nonzeros from.
@@ -407,6 +414,12 @@ pub(crate) enum Violation {
     Possible,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CglpGate {
+    Off,
+    Once,
+}
+
 pub(crate) struct Run<'a> {
     pub(crate) families: families::Families,
     pub(crate) settings: gomory::settings::Settings,
@@ -418,6 +431,7 @@ pub(crate) struct Run<'a> {
     pub(crate) job: Option<&'a job::Job>,
     pub(crate) at: control::Point,
     pub(crate) weights: work::Weights,
+    pub(crate) cglp: CglpGate,
 }
 
 #[derive(Clone, Debug)]
@@ -776,7 +790,14 @@ impl Separation {
                     match gomory::Gomory::new(run.tableau, run.point, run.settings, run.weights)
                         .step(lp, pass, room)
                     {
-                        gomory::Stepped::Done(separated) => separated,
+                        gomory::Stepped::Done(mut separated) => {
+                            if run.cglp == CglpGate::Once {
+                                let cglp_out = cglp::Cglp::new(run.tableau, run.point, run.weights)
+                                    .separate(lp);
+                                separated.merge_tableau(cglp_out);
+                            }
+                            separated
+                        }
                         gomory::Stepped::Going(separated) => {
                             found.push(separated);
                             return (found, Some(family));
@@ -1197,6 +1218,7 @@ mod tests {
                     job: None,
                     at: control::Point::RootRound,
                     weights: work::Weights::default(),
+                    cglp: separation::CglpGate::Off,
                 },
                 &mut lp,
                 &mut None,
@@ -1438,6 +1460,7 @@ mod tests {
                     job,
                     at: control::Point::RootRound,
                     weights: work::Weights::default(),
+                    cglp: separation::CglpGate::Off,
                 },
                 &mut lp,
                 &mut None,

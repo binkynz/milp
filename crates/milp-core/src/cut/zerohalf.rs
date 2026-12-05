@@ -52,16 +52,33 @@ impl<'a> ZeroHalf<'a> {
             .iter()
             .flat_map(|(base, _)| base.terms())
             .filter_map(|(id, _)| {
-                let range = self.boxes.finite_column(id)?;
+                let (lower_side, upper_side) = self.boxes.column_sides(id)?;
+                let steering = self.boxes.column_steering(id);
+                let lower = match (!steering.lower, lower_side) {
+                    (true, core_column::Side::Finite(lo)) => Some(lo),
+                    _ => None,
+                };
+                let upper = match (!steering.upper, upper_side) {
+                    (true, core_column::Side::Finite(hi)) => Some(hi),
+                    _ => None,
+                };
                 let value = self.point.value(id);
-                let shift = mir::Shift::nearer(range.lower(), range.upper(), value);
+                let shift = match (lower, upper) {
+                    (Some(lo), Some(hi)) => mir::Shift::nearer(lo, hi, value),
+                    (Some(lo), None) => mir::Shift::Lower(lo),
+                    (None, Some(hi)) => mir::Shift::Upper(hi),
+                    (None, None) => return None,
+                };
                 Some((id, (shift, shift.distance(value).max(0.0))))
             })
             .collect();
 
         let valid_bases: Vec<(exact::Derivation, f64)> = bases
             .into_iter()
-            .filter(|(row, _)| row.terms().all(|(id, _)| shifts.contains_key(&id)))
+            .filter(|(row, _)| {
+                row.terms()
+                    .all(|(id, value)| value.rem_euclid(2) == 0 || shifts.contains_key(&id))
+            })
             .collect();
         let mut odd_set: BTreeMap<column::Id, usize> = BTreeMap::new();
         for (row, _) in &valid_bases {
@@ -134,6 +151,9 @@ impl<'a> ZeroHalf<'a> {
                     .filter_map(|(id, _)| slots.get(&id).copied())
                     .collect();
                 let right = row.terms().try_fold(row.upper(), |right, (id, value)| {
+                    if value.rem_euclid(2) == 0 {
+                        return Some(right);
+                    }
                     let (_, constant) = shifts.get(&id)?.0.apply(value)?;
                     right.checked_sub(constant)
                 })?;
@@ -545,6 +565,29 @@ mod tests {
         let small_cuts = proposed.cuts(&small, &vertex::Vertex::new(vec![0.5, 0.5, 0.0, 0.0]));
         for cut in &small_cuts {
             assert!(enumeration.cut(cut).is_ok());
+        }
+
+        // One-sided finite lower bound with odd coefficients and doubly-free even column:
+        // summing x0 + x1 + 2 x2 <= 2 and x0 + x1 - 2 x2 <= 1 gives 2 x0 + 2 x1 <= 3 -> x0 + x1 <= 1.
+        let semi = fixture::Mixed::new(
+            vec![(0, 3, int), (0, 1, int), (0, 2, int)],
+            vec![
+                (vec![1, 1, 2], row::Range::AtMost(2)),
+                (vec![1, 1, -2], row::Range::AtMost(1)),
+            ],
+        )
+        .freed(vec![
+            (0, bound::Side::Upper),
+            (2, bound::Side::Lower),
+            (2, bound::Side::Upper),
+        ]);
+        let semi_enum = fixture::Enumeration::new(&semi);
+        assert!(semi_enum.feasible());
+        let semi_cuts = proposed.cuts(&semi, &vertex::Vertex::new(vec![0.75, 0.75, 0.0]));
+        assert!(!semi_cuts.is_empty());
+        for cut in &semi_cuts {
+            assert_eq!(cut.family(), cut::Family::ZeroHalf);
+            assert!(semi_enum.cut(cut).is_ok());
         }
     }
 

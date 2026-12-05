@@ -50,6 +50,9 @@ impl<'a> Stating<'a> {
     pub(crate) fn cut(&self, cut: &cut::Cut) -> Option<derivation::Derivation> {
         let way = match cut.proof() {
             pool::Proof::Mir(trace) => derivation::Way::Split(trace.stated(self.lp.formulation())?),
+            pool::Proof::Split(trace) => {
+                derivation::Way::Split(trace.stated(self.lp.formulation())?)
+            }
             _ => return None,
         };
         let place = self.place(cut.proof().validity()?)?;
