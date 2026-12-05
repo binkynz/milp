@@ -2,6 +2,8 @@
 /.direnv/
 /result
 /result-*
+/states/
+specs/states/
 *.profraw
 *.profdata
 *.snap.new

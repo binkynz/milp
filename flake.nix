@@ -29,6 +29,7 @@
 
           nonCargoFilter = path: _type:
             (builtins.match ".*\\.(md|snap|stderr|tsv|vipr|txt|toml|json|bin)$" path != null)
+            || (builtins.match ".*/specs/.*\\.(tla|cfg)$" path != null)
             || (builtins.match ".*/LICENSE-(MIT|APACHE)$" path != null)
             || (builtins.match ".*/proptest-regressions(/.*)?$" path != null)
             || (builtins.match ".*/fuzz/corpus(/.*)?$" path != null);
@@ -109,6 +110,7 @@
             pkgs.python3
             pkgs.curl
             pkgs.jq
+            pkgs.tlaplus
           ];
         };
       });
