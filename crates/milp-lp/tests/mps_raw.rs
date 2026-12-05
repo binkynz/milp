@@ -1,16 +1,33 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::One as _;
 use proptest::prelude::*;
+use proptest::test_runner::{Config, FileFailurePersistence, RngSeed};
 
 use milp_core::{domain, raw as core_raw, scale};
 use milp_exact::{decimal, number};
-use milp_format::{entry, instance, mps};
+use milp_format::{entry, instance, mps as format_mps};
+use milp_lp::mps;
 
-use crate::generate;
+const SEED: u64 = 0x5EED_0000_0000_001F;
 
-fn assert_scaler_matches_entry(model: &mps::Mps) {
-    let raw_res = model.to_raw();
+fn config() -> Config {
+    Config {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|cases| cases.parse().ok())
+            .unwrap_or(128),
+        rng_seed: RngSeed::Fixed(SEED),
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("regressions"))),
+        source_file: Some(file!()),
+        ..Config::default()
+    }
+}
+
+fn assert_scaler_matches_entry(model: &format_mps::Mps) {
+    let raw_res = mps::to_raw(model);
     let scaling_res = entry::scaling::Scaling::of(model, entry::Integrality::Kept);
     let entry_res = scaling_res
         .as_ref()
@@ -20,8 +37,6 @@ fn assert_scaler_matches_entry(model: &mps::Mps) {
         });
 
     let Ok(lowered) = entry_res else {
-        // If `entry` failed with a format/duplicate/infinite-row error, `to_raw` must agree
-        // (unless it was only `Unrepresentable` under `entry`'s 2^40/i128 limits).
         if let Err(entry::Error::Format(_)) = scaling_res {
             assert!(raw_res.is_err());
         }
@@ -53,13 +68,10 @@ fn assert_scaler_matches_entry(model: &mps::Mps) {
     };
 
     let inst = lowered.instance();
-
-    // Only compare direct coordinates when ExactScaler did not add synthetic slack/split columns.
     if spec.columns.len() != inst.columns.len() {
         return;
     }
 
-    // 1. Columns: names, kinds, steered bounds, finiteness sides, and scales.
     for (idx, ((sc_col, ent_col), &(ent_lo_side, ent_hi_side))) in spec
         .columns
         .iter()
@@ -97,7 +109,6 @@ fn assert_scaler_matches_entry(model: &mps::Mps) {
         assert_eq!(spec.rescale.column_scales().get(idx), Some(&expected_scale));
     }
 
-    // 2. Constraint rows: names, terms, and ranges.
     assert_eq!(spec.rows.len(), inst.rows.len());
     for (sc_row, ent_row) in spec.rows.iter().zip(&inst.rows) {
         assert_eq!(sc_row.name, ent_row.name);
@@ -123,8 +134,6 @@ fn assert_scaler_matches_entry(model: &mps::Mps) {
             }
         };
         if sc_terms.is_empty() {
-            // For empty rows with fractional sides, `entry` divides the sides by their GCD even
-            // when there are no coefficients, while `ExactScaler` skips GCD when `terms` is empty.
             let norm = |r: domain::Range| -> (Option<i64>, Option<i64>) {
                 let (lo, hi) = r.bounds();
                 let g = [lo, hi].into_iter().flatten().map(i64::unsigned_abs).fold(
@@ -154,7 +163,6 @@ fn assert_scaler_matches_entry(model: &mps::Mps) {
         }
     }
 
-    // 3. Primary objective: terms, sigma, and constant offset.
     if let Some(sc_obj) = spec.objectives.first() {
         let ent_obj = inst.objectives.first().expect("matching primary objective");
         assert_eq!(sc_obj.name, ent_obj.name);
@@ -177,8 +185,6 @@ fn assert_scaler_matches_entry(model: &mps::Mps) {
 
         let zero = number::Rational::zero();
         let sc_offset = obj_rescale.scale(&zero);
-        // `scale(0)` = -constant * sigma (for Minimize) or +constant * sigma (for Maximize).
-        // `lowered.rescale().offset()` is `constant * sigma` (Minimize) or `-constant * sigma` (Maximize).
         assert_eq!(
             -sc_offset,
             number::Rational::from_big(BigRational::from_integer(BigInt::from(
@@ -237,18 +243,15 @@ BOUNDS
  PL BND       X_PLMI
 ENDATA
 ";
-    let parsed = mps::Mps::parse(text).unwrap();
+    let parsed = format_mps::Mps::parse(text).unwrap();
     assert_scaler_matches_entry(&parsed);
 
-    // UP < 0 followed by LO 0 emits (Some(0), Some(-3)) in to_raw(), which ExactScaler::compat
-    // frees to (-inf, -3].
-    let inv_lo = mps::Mps::parse(
+    let inv_lo = format_mps::Mps::parse(
         "NAME INV\nROWS\n N OBJ\n L R\nCOLUMNS\n X OBJ 1 R 1\nRHS\n RHS R 1\nBOUNDS\n UP BND X -3\n LO BND X 0\nENDATA\n",
     )
     .unwrap();
     assert_scaler_matches_entry(&inv_lo);
 
-    // High-precision decimals (12 decimal places) scale identically via both paths.
     let high_prec = "\
 NAME          HIGHPREC
 ROWS
@@ -265,7 +268,7 @@ BOUNDS
  UP BND       X2        4.0
 ENDATA
 ";
-    let parsed_hp = mps::Mps::parse(high_prec).unwrap();
+    let parsed_hp = format_mps::Mps::parse(high_prec).unwrap();
     assert_scaler_matches_entry(&parsed_hp);
 }
 
@@ -296,18 +299,16 @@ BOUNDS
  UP BND       X3        -1.0
 ENDATA
 ";
-    let parsed = mps::Mps::parse(text).unwrap();
-    let base = parsed.to_raw().unwrap();
-    let p1 = parsed.to_raw_permuted(12345).unwrap();
-    let p1_repeat = parsed.to_raw_permuted(12345).unwrap();
-    let p2 = parsed.to_raw_permuted(67890).unwrap();
+    let parsed = format_mps::Mps::parse(text).unwrap();
+    let base = mps::to_raw(&parsed).unwrap();
+    let p1 = mps::to_raw_permuted(&parsed, 12345).unwrap();
+    let p1_repeat = mps::to_raw_permuted(&parsed, 12345).unwrap();
+    let p2 = mps::to_raw_permuted(&parsed, 67890).unwrap();
 
     assert_eq!(p1, p1_repeat);
     assert_ne!(p1, p2);
     assert_ne!(p1, base);
 
-    // Verify a known feasible point (x1 = 3, x2 = 1, x3 = -1) achieves the exact same unscaled
-    // objective and feasibility across base and permuted models after ExactScaler.
     let base_spec = scale::ExactScaler::exact().scale(&base, None).unwrap();
     let perm_spec = scale::ExactScaler::exact().scale(&p1, None).unwrap();
 
@@ -343,7 +344,6 @@ ENDATA
     let base_val = eval_pt(&base_spec, &point);
     let perm_val = eval_pt(&perm_spec, &point);
     assert_eq!(base_val, perm_val);
-    // obj = 2.5*3 - 1.25*1 + 4*(-1) + 1.5 = 7.5 - 1.25 - 4 + 1.5 = 3.75 = 15/4.
     assert_eq!(base_val, number::Rational::new(15, 4).unwrap());
 }
 
@@ -440,31 +440,20 @@ fn raw_model_strategy() -> BoxedStrategy<core_raw::RawModel> {
 }
 
 proptest! {
-    #![proptest_config(super::config())]
+    #![proptest_config(config())]
 
     #[test]
-    fn raw_model_round_trips_through_mps(raw in raw_model_strategy()) {
-        let mps_model = mps::Mps::from_raw(&raw).unwrap();
-        let round_tripped = mps_model.to_raw().unwrap();
+    fn raw_model_round_trips_through_mps(raw in raw_model_strategy(), seed in any::<u64>()) {
+        let mps_model = mps::from_raw(&raw).unwrap();
+        let round_tripped = mps::to_raw(&mps_model).unwrap();
         prop_assert_eq!(&round_tripped, &raw);
-    }
+        assert_scaler_matches_entry(&mps_model);
 
-    #[test]
-    fn generated_mps_matches_entry_and_round_trips_via_raw(model in generate::mps(), seed in any::<u64>()) {
-        assert_scaler_matches_entry(&model);
-
-        if let Ok(raw) = model.to_raw() {
-            let permuted_a = model.to_raw_permuted(seed).unwrap();
-            let permuted_b = model.to_raw_permuted(seed).unwrap();
-            prop_assert_eq!(&permuted_a, &permuted_b);
-            prop_assert_eq!(permuted_a.columns.len(), raw.columns.len());
-            prop_assert_eq!(permuted_a.rows.len(), raw.rows.len());
-            prop_assert_eq!(permuted_a.objectives.len(), raw.objectives.len());
-
-            // Note: `generate::mps` can generate >1 `N` row; `to_raw` drops secondary `N` rows,
-            // so `from_raw(&raw).to_raw()` always matches `raw`.
-            let rebuilt = mps::Mps::from_raw(&raw).unwrap();
-            prop_assert_eq!(rebuilt.to_raw().unwrap(), raw);
-        }
+        let permuted_a = mps::to_raw_permuted(&mps_model, seed).unwrap();
+        let permuted_b = mps::to_raw_permuted(&mps_model, seed).unwrap();
+        prop_assert_eq!(&permuted_a, &permuted_b);
+        prop_assert_eq!(permuted_a.columns.len(), raw.columns.len());
+        prop_assert_eq!(permuted_a.rows.len(), raw.rows.len());
+        prop_assert_eq!(permuted_a.objectives.len(), raw.objectives.len());
     }
 }

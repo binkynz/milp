@@ -344,6 +344,7 @@ mod section {
     pub(super) enum Section {
         Start,
         Sense,
+        ObjName,
         Rows,
         Columns,
         Rhs,
@@ -357,6 +358,7 @@ mod section {
             match keyword {
                 "NAME" => Some(Section::Start),
                 "OBJSENSE" => Some(Section::Sense),
+                "OBJNAME" => Some(Section::ObjName),
                 "ROWS" => Some(Section::Rows),
                 "COLUMNS" => Some(Section::Columns),
                 "RHS" => Some(Section::Rhs),
@@ -410,6 +412,7 @@ impl Reader {
 struct Parser<'a> {
     name: String,
     sense: mps::Sense,
+    objname: Option<String>,
     sections: mps::Sections,
     rows: NameMap<'a>,
     columns: NameMap<'a>,
@@ -426,6 +429,7 @@ impl<'a> Parser<'a> {
         Parser {
             name: String::new(),
             sense: mps::Sense::Minimise,
+            objname: None,
             sections: mps::Sections::default(),
             rows: NameMap::new(),
             columns: NameMap::new(),
@@ -470,7 +474,7 @@ impl<'a> Parser<'a> {
                         self.sections.extend_ranges(self.entries_buf.drain(..));
                     }
                     Section::Bounds => self.bound(number, line, &[])?,
-                    Section::Start | Section::Sense | Section::End => {}
+                    Section::Start | Section::Sense | Section::ObjName | Section::End => {}
                 }
                 continue;
             }
@@ -492,7 +496,8 @@ impl<'a> Parser<'a> {
                 && line.starts_with(|c: char| !c.is_whitespace())
             {
                 if self.header(number, line, &tokens)? {
-                    return Ok(mps::Mps::new(self.name, self.sense, self.sections));
+                    return Ok(mps::Mps::new(self.name, self.sense, self.sections)
+                        .with_objname(self.objname));
                 }
                 continue;
             }
@@ -505,6 +510,7 @@ impl<'a> Parser<'a> {
                     });
                 }
                 Section::Sense => self.sense(number, &tokens)?,
+                Section::ObjName => self.objname(number, &tokens)?,
                 Section::Rows => self.row(number, line, &tokens)?,
                 Section::Columns => self.column(number, line, &tokens)?,
                 Section::Rhs => {
@@ -547,6 +553,16 @@ impl<'a> Parser<'a> {
                 self.sense(number, &[sense])?;
                 Section::Start
             }
+            (Section::ObjName, Some(name)) => {
+                if tokens.len() > 2 {
+                    return Err(mps::Error::Malformed {
+                        line: number,
+                        reason: "unexpected tokens after objective name",
+                    });
+                }
+                self.objname(number, &[name])?;
+                Section::Start
+            }
             (section, _) => section,
         };
 
@@ -565,6 +581,23 @@ impl<'a> Parser<'a> {
             line: number,
             reason: "unknown objective sense",
         })?;
+        Ok(())
+    }
+
+    fn objname(&mut self, number: usize, tokens: &[&str]) -> Result<(), mps::Error> {
+        let [token] = tokens else {
+            return Err(mps::Error::Malformed {
+                line: number,
+                reason: "expected objective row name",
+            });
+        };
+        if self.objname.is_some() {
+            return Err(mps::Error::Malformed {
+                line: number,
+                reason: "duplicate objective name",
+            });
+        }
+        self.objname = Some((*token).to_owned());
         Ok(())
     }
 

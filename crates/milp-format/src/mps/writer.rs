@@ -25,6 +25,10 @@ impl<'m> Writer<'m> {
             lines.push("OBJSENSE".to_owned());
             lines.push("    MAX".to_owned());
         }
+        if let Some(objname) = self.mps.objname() {
+            lines.push("OBJNAME".to_owned());
+            lines.push(format!("    {objname}"));
+        }
 
         lines.push("ROWS".to_owned());
         lines.extend(

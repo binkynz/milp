@@ -35,16 +35,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     println!("same instance: {}", read.instance()? == lp);
 
-    let raw = read.to_raw()?;
-    let rebuilt = mps::Mps::from_raw(&raw)?;
-    println!("same RawModel: {}", rebuilt.to_raw()? == raw);
-    let permuted = read.to_raw_permuted(7)?;
-    println!(
-        "permuted RawModel: {} rows, {} columns",
-        permuted.rows.len(),
-        permuted.columns.len()
-    );
-
     let mut values = BTreeMap::new();
     values.insert(String::from("x"), number::Rational::from(1));
     values.insert(String::from("y"), number::Rational::from(3));

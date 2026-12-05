@@ -21,6 +21,9 @@
 
 pub mod basis;
 pub mod completion;
+#[cfg(feature = "mps")]
+#[cfg_attr(docsrs, doc(cfg(feature = "mps")))]
+pub mod mps;
 pub mod node;
 pub mod propagation;
 pub mod solver;

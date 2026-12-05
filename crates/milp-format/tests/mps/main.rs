@@ -4,7 +4,6 @@ mod convention;
 mod edge;
 mod generate;
 mod malformed;
-mod raw;
 mod round_trip;
 mod text;
 

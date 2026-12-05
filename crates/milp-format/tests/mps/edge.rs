@@ -230,3 +230,31 @@ fn refuses_a_reference_past_the_model() {
         );
     }
 }
+
+#[test]
+fn parses_and_round_trips_objname() {
+    let two_line = "\
+NAME          OBJSEL
+OBJNAME
+    ALT
+ROWS
+ N  FIRST
+ N  ALT
+ L  LIM
+COLUMNS
+    X         FIRST     1     ALT       2     LIM       1
+RHS
+    RHS1      FIRST     9     ALT       -4    LIM       5
+ENDATA
+";
+    let inline = two_line.replace("OBJNAME\n    ALT", "OBJNAME       ALT");
+
+    for text in [two_line, inline.as_str()] {
+        let parsed = mps::Mps::parse(text).unwrap();
+        assert_eq!(parsed.objname(), Some("ALT"));
+        assert_eq!(parsed.objective(), Some(1));
+        assert_eq!(parsed.constant(), decimal::Decimal::integer(4));
+        let written = parsed.text().unwrap();
+        assert_eq!(mps::Mps::parse(&written).unwrap(), parsed);
+    }
+}
