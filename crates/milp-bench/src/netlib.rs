@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use num_rational::BigRational;
-use num_traits::ToPrimitive as _;
+use num_traits::{ToPrimitive as _, Zero as _};
 
 use milp_core::{check, clock, raw, scale};
 use milp_exact::decimal;
@@ -168,6 +168,10 @@ pub fn run_instance(
     let koch = entry.koch_reference();
     let koch_val = koch.as_ref().map(manifest::KochReference::value);
     let sense = parsed.sense();
+    let obj_const = raw_model
+        .objectives
+        .first()
+        .map_or_else(BigRational::zero, |o| o.constant.rational());
 
     match outcome.verdict() {
         lp_solver::LpVerdict::Cancelled if timed_out => crate::BenchRow {
@@ -203,6 +207,7 @@ pub fn run_instance(
                 shape: (orig_rows, orig_cols),
                 sense,
                 raw_model: &raw_model,
+                obj_const: &obj_const,
                 koch: koch.as_ref(),
                 koch_val: koch_val.as_ref(),
                 published_str: &published_str,
@@ -243,11 +248,12 @@ pub fn run_instance(
             }
         }
         other => {
-            let bound = outcome.bound().map(|b| b.to_big_rational());
+            let bound = outcome.bound().map(|b| b.to_big_rational() - &obj_const);
             let mut verdict = "unsolved".to_owned();
             let mut detail = format!("{other:?}");
-            if let (Some(b), Some(k)) = (&bound, &koch_val)
+            if let (Some(b), Some(k), Some(kr)) = (&bound, &koch_val, &koch)
                 && bound_exceeds_optimum(sense, b, k)
+                && !matches!(kr.compare(b), manifest::KochVerdict::Exact { .. })
             {
                 verdict = "wrong".to_owned();
                 detail = "safe bound lies above published optimum".to_owned();
@@ -282,6 +288,7 @@ struct OptimalEvalContext<'a> {
     shape: (usize, usize),
     sense: mps::Sense,
     raw_model: &'a raw::RawModel,
+    obj_const: &'a BigRational,
     koch: Option<&'a manifest::KochReference>,
     koch_val: Option<&'a BigRational>,
     published_str: &'a str,
@@ -299,6 +306,7 @@ fn evaluate_optimal(
         shape: (orig_rows, orig_cols),
         sense,
         raw_model,
+        obj_const,
         koch,
         koch_val,
         published_str,
@@ -394,7 +402,10 @@ fn evaluate_optimal(
         };
     }
 
-    let (mut verdict, mut check_str, mut detail) = match (&exact_obj, koch) {
+    let exact_without_const = exact_obj.as_ref().map(|v| v - obj_const);
+    let bound_without_const = bound.as_ref().map(|b| b - obj_const);
+
+    let (mut verdict, mut check_str, mut detail) = match (&exact_without_const, koch) {
         (Some(exact), Some(k)) => match k.compare(exact) {
             manifest::KochVerdict::Exact { digits } => (
                 "exact".to_owned(),
@@ -404,6 +415,11 @@ fn evaluate_optimal(
             manifest::KochVerdict::Wrong { reason, .. } => {
                 ("wrong".to_owned(), "rejected".to_owned(), reason)
             }
+            _ => (
+                "wrong".to_owned(),
+                "rejected".to_owned(),
+                "unknown Koch verdict".to_owned(),
+            ),
         },
         (Some(_), None) => ("exact".to_owned(), "exact".to_owned(), "-".to_owned()),
         (None, _) => (
@@ -413,8 +429,9 @@ fn evaluate_optimal(
         ),
     };
 
-    if let (Some(b), Some(k)) = (&bound, koch_val)
+    if let (Some(b), Some(k), Some(kr)) = (&bound_without_const, koch_val, koch)
         && bound_exceeds_optimum(sense, b, k)
+        && !matches!(kr.compare(b), manifest::KochVerdict::Exact { .. })
         && verdict != "wrong"
     {
         verdict = "wrong".to_owned();
@@ -430,11 +447,11 @@ fn evaluate_optimal(
         cols: orig_cols,
         status: "optimal".to_owned(),
         verdict,
-        objective: exact_obj.as_ref().map_or_else(
+        objective: exact_without_const.as_ref().map_or_else(
             || "-".to_owned(),
             |v| manifest::format_significant_decimal(v, 20),
         ),
-        bound: bound.as_ref().map_or_else(
+        bound: bound_without_const.as_ref().map_or_else(
             || "-".to_owned(),
             |b| manifest::format_significant_decimal(b, 16),
         ),

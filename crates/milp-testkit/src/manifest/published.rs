@@ -14,6 +14,7 @@ pub struct KochReference {
 }
 
 /// Verdict comparing an exact LP optimum against a [`KochReference`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KochVerdict {
     Exact { digits: u32 },
@@ -105,6 +106,7 @@ pub fn format_significant_decimal(value: &BigRational, digits: u32) -> String {
 }
 
 /// Published MIPLIB 2017 reference status and value in the file's sense.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PublishedBound {
     Optimal(BigRational),
@@ -115,6 +117,7 @@ pub enum PublishedBound {
 }
 
 /// Verdict comparing a MIPLIB run's exact checked claim against a [`PublishedBound`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MiplibVerdict {
     Pass,

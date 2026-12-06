@@ -74,7 +74,7 @@
         milp-bench = milpBench;
       });
 
-      checks = forAll ({ craneLib, src, commonArgs, cargoArtifacts, ... }: {
+      checks = forAll ({ pkgs, craneLib, src, commonArgs, cargoArtifacts, ... }: {
         fmt = craneLib.cargoFmt {
           inherit src;
           pname = "milp";
@@ -106,10 +106,16 @@
           cargoNextestExtraArgs = "--profile ci --workspace --all-features";
         });
 
-        nextest-defaults = craneLib.cargoNextest (commonArgs // {
+        nextest-defaults = craneLib.mkCargoDerivation (commonArgs // {
           inherit cargoArtifacts;
-          CARGO_PROFILE = "ci";
-          cargoNextestExtraArgs = "--profile ci -p milp-exact -p milp-core -p milp-simplex -p milp-format -p milp-lp -p milp-presolve -p milp-cuts -p milp-mip -p milp";
+          pname = "milp-nextest-defaults";
+          doInstallCargoArtifacts = false;
+          nativeBuildInputs = [ pkgs.cargo-nextest ];
+          buildPhaseCargoCommand = ''
+            for crate in milp-exact milp-core milp-simplex milp-format milp-lp milp-presolve milp-cuts milp-mip milp; do
+              cargo nextest run --profile ci --cargo-profile ci -p "$crate" --locked
+            done
+          '';
         });
 
         boundaries = craneLib.mkCargoDerivation (commonArgs // {

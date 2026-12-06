@@ -1,12 +1,13 @@
 //! Exact solution checking (`milp check`) via `milp::check` + `milp_format::sol` and VIPR
 //! proof verification (`milp verify`) via `milp::certificate::verify_vipr`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::process::ExitCode;
 
 use milp::{certificate, check, exact, mps as facade_mps};
 use milp_exact::number;
+use milp_format::vipr as format_vipr;
 use milp_format::{mps, sol};
 /// Executes `milp check <file> <solution>`.
 pub fn run_check(args: crate::CheckArgs) -> Result<ExitCode, crate::CliError> {
@@ -145,32 +146,186 @@ pub fn run_verify(args: crate::VerifyArgs) -> Result<ExitCode, crate::CliError> 
 }
 
 fn verify_vipr_matches_mps(file: &mps::Mps, proof: &str) -> Option<String> {
-    let mut lines = proof
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('%'));
-    while let Some(line) = lines.next() {
-        if let Some(rest) = line.strip_prefix("VAR") {
-            let count = rest.trim().parse::<usize>().ok()?;
-            if count != file.columns().len() {
+    let header = match format_vipr::checker::Checker::new(proof).parse_problem() {
+        Ok(h) => h,
+        Err(e) => return Some(format!("failed to parse VIPR problem header: {e}")),
+    };
+
+    if !file.constant().is_zero() {
+        return Some(format!(
+            "MPS objective has nonzero constant offset {}; standalone VIPR header requires 0 offset",
+            file.constant()
+        ));
+    }
+
+    let expected_cols = file.columns().len();
+    if header.variables.len() != expected_cols {
+        return Some(format!(
+            "VIPR VAR count {} does not match MPS column count {expected_cols}",
+            header.variables.len()
+        ));
+    }
+
+    let canonical_names = header
+        .variables
+        .iter()
+        .enumerate()
+        .all(|(idx, name)| name == &format!("x{idx}"));
+    if !canonical_names {
+        for (idx, (vipr_name, col)) in header
+            .variables
+            .iter()
+            .zip(file.columns().iter())
+            .enumerate()
+        {
+            if vipr_name != &col.name {
                 return Some(format!(
-                    "VIPR VAR count {count} does not match MPS column count {}",
-                    file.columns().len()
+                    "VIPR variable {idx} name '{vipr_name}' does not match MPS column '{}'",
+                    col.name
                 ));
             }
-        } else if line == "OBJ" {
-            let sense_line = lines.next()?;
-            let expected = match file.sense() {
-                mps::Sense::Minimise => "min",
-                mps::Sense::Maximise => "max",
-            };
-            if sense_line != expected {
-                return Some(format!(
-                    "VIPR objective sense '{sense_line}' does not match MPS sense '{expected}'"
-                ));
-            }
-            break;
         }
+    }
+
+    let expected_ints: BTreeSet<usize> = file.integer_indices().into_iter().collect();
+    if header.integer != expected_ints {
+        return Some(format!(
+            "VIPR INT variables {:?} do not match MPS integer variables {expected_ints:?}",
+            header.integer
+        ));
+    }
+
+    let obj_row = file.objective();
+    let mut mps_obj: BTreeMap<usize, number::Rational> = BTreeMap::new();
+    let mut row_terms: Vec<BTreeMap<usize, number::Rational>> =
+        vec![BTreeMap::new(); file.rows().len()];
+    for (col_idx, col) in file.columns().iter().enumerate() {
+        for entry in &col.entries {
+            let val = number::Rational::from_decimal(&entry.value);
+            if val.is_zero() {
+                continue;
+            }
+            if Some(entry.row) == obj_row {
+                let slot = mps_obj
+                    .entry(col_idx)
+                    .or_insert_with(number::Rational::zero);
+                *slot = &*slot + &val;
+            }
+            if let Some(map) = row_terms.get_mut(entry.row) {
+                let slot = map.entry(col_idx).or_insert_with(number::Rational::zero);
+                *slot = &*slot + &val;
+            }
+        }
+    }
+    mps_obj.retain(|_, v| !v.is_zero());
+
+    let vipr_obj = header.objective_rationals();
+    match file.sense() {
+        mps::Sense::Minimise => {
+            if !header.minimise {
+                return Some(
+                    "VIPR objective sense 'max' does not match MPS sense 'min'".to_owned(),
+                );
+            }
+            if vipr_obj != mps_obj {
+                return Some("VIPR objective coefficients do not match MPS objective".to_owned());
+            }
+        }
+        mps::Sense::Maximise => {
+            if header.minimise {
+                let negated_obj: BTreeMap<usize, number::Rational> = mps_obj
+                    .iter()
+                    .map(|(&col, coeff)| (col, coeff.negated()))
+                    .collect();
+                if vipr_obj != negated_obj {
+                    return Some(
+                        "VIPR minimized objective coefficients do not match negated MPS MAXIMIZE objective"
+                            .to_owned(),
+                    );
+                }
+            } else if vipr_obj != mps_obj {
+                return Some(
+                    "VIPR maximized objective coefficients do not match MPS MAXIMIZE objective"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
+    let boxes = match file.boxes() {
+        Ok(b) => b,
+        Err(e) => return Some(format!("resolving MPS column bounds: {e}")),
+    };
+    let sides = match file.sides() {
+        Ok(s) => s,
+        Err(e) => return Some(format!("resolving MPS row sides: {e}")),
+    };
+
+    type CanonicalCon = (i8, number::Rational, BTreeMap<usize, number::Rational>);
+    let mut vipr_counts: BTreeMap<CanonicalCon, usize> = BTreeMap::new();
+    for con in header.constraint_rationals() {
+        *vipr_counts.entry(con).or_insert(0) += 1;
+    }
+
+    let mut mps_counts: BTreeMap<CanonicalCon, usize> = BTreeMap::new();
+    for (col_idx, (lo_opt, hi_opt)) in boxes.into_iter().enumerate() {
+        let mut unit = BTreeMap::new();
+        unit.insert(col_idx, number::Rational::from(1_i64));
+        if let (Some(lo), Some(hi)) = (&lo_opt, &hi_opt) {
+            let lo_r = number::Rational::from_decimal(lo);
+            let hi_r = number::Rational::from_decimal(hi);
+            if lo_r == hi_r && vipr_counts.contains_key(&(0, lo_r.clone(), unit.clone())) {
+                *mps_counts.entry((0, lo_r, unit)).or_insert(0) += 1;
+                continue;
+            }
+        }
+        if let Some(lo) = lo_opt {
+            *mps_counts
+                .entry((1, number::Rational::from_decimal(&lo), unit.clone()))
+                .or_insert(0) += 1;
+        }
+        if let Some(hi) = hi_opt {
+            *mps_counts
+                .entry((-1, number::Rational::from_decimal(&hi), unit))
+                .or_insert(0) += 1;
+        }
+    }
+
+    for (row_idx, (row, (lo_opt, hi_opt))) in file.rows().iter().zip(sides).enumerate() {
+        if row.kind == mps::Kind::Free {
+            continue;
+        }
+        let mut terms = row_terms.get(row_idx).cloned().unwrap_or_default();
+        terms.retain(|_, v| !v.is_zero());
+        match (lo_opt, hi_opt) {
+            (Some(lo), Some(hi)) => {
+                let lo_r = number::Rational::from_decimal(&lo);
+                let hi_r = number::Rational::from_decimal(&hi);
+                if lo_r == hi_r {
+                    *mps_counts.entry((0, lo_r, terms)).or_insert(0) += 1;
+                } else {
+                    *mps_counts.entry((1, lo_r, terms.clone())).or_insert(0) += 1;
+                    *mps_counts.entry((-1, hi_r, terms)).or_insert(0) += 1;
+                }
+            }
+            (Some(lo), None) => {
+                *mps_counts
+                    .entry((1, number::Rational::from_decimal(&lo), terms))
+                    .or_insert(0) += 1;
+            }
+            (None, Some(hi)) => {
+                *mps_counts
+                    .entry((-1, number::Rational::from_decimal(&hi), terms))
+                    .or_insert(0) += 1;
+            }
+            (None, None) => {}
+        }
+    }
+
+    if vipr_counts != mps_counts {
+        return Some(
+            "VIPR CON constraints and variable bounds do not match the MPS formulation".to_owned(),
+        );
     }
 
     None

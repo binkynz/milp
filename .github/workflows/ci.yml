@@ -81,10 +81,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo nextest run --profile ci --cargo-profile ci --workspace --all-features
       # Workspace feature unification enables optional features across crates (for example via
-      # milp-cli). Test the 9 published library crates on their own default features too.
+      # milp-cli). Test each of the 9 published library crates individually on its own default
+      # features so non-default features stay isolated.
       - run: |
-          cargo nextest run --profile ci --cargo-profile ci \
-            -p milp-exact -p milp-core -p milp-simplex -p milp-format -p milp-lp -p milp-presolve -p milp-cuts -p milp-mip -p milp
+          set -euo pipefail
+          for crate in milp-exact milp-core milp-simplex milp-format milp-lp milp-presolve milp-cuts milp-mip milp; do
+            cargo nextest run --profile ci --cargo-profile ci -p "$crate"
+          done
       - name: Crate boundary assertions
         run: |
           set -euo pipefail

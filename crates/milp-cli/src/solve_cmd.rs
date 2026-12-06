@@ -6,8 +6,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use milp::{exact, exec, model, mps as facade_mps, options, solve};
-use milp_core::raw;
-use milp_exact::{decimal, number};
+use milp_exact::number;
 use milp_format::{mps, sol};
 /// Structured summary of solving an MPS file via `milp solve`.
 #[non_exhaustive]
@@ -154,73 +153,16 @@ fn load_mps_for_mode(
 
     let parsed = mps::Mps::read(path)
         .map_err(|e| crate::CliError::Mps(format!("reading MPS {}: {e}", path.display())))?;
-    let has_integers = parsed.kinds().contains(&raw::RawVarKind::Integer);
-    if !has_integers {
+    if !parsed.has_integers() {
         return facade_mps::load_file(path).map_err(|e| crate::CliError::Mps(e.to_string()));
     }
 
-    let relaxed = relax_mps_integrality(&parsed);
+    let relaxed = parsed.relax_integrality();
     let text = relaxed.text().map_err(|e| {
         crate::CliError::Mps(format!("formatting relaxed MPS {}: {e}", path.display()))
     })?;
 
     facade_mps::load_str(&text).map_err(|e| crate::CliError::Mps(e.to_string()))
-}
-
-fn relax_mps_integrality(parsed: &mps::Mps) -> mps::Mps {
-    let columns: Vec<mps::Column> = parsed
-        .columns()
-        .iter()
-        .map(|col| mps::Column {
-            name: col.name.clone(),
-            kind: raw::RawVarKind::Continuous,
-            entries: col.entries.clone(),
-        })
-        .collect();
-
-    let mut bounds = Vec::with_capacity(parsed.bounds().len());
-    for b in parsed.bounds() {
-        match b.kind {
-            mps::Limit::IntegerLower => bounds.push(mps::Bound {
-                column: b.column,
-                kind: mps::Limit::Lower,
-                value: b.value.clone(),
-            }),
-            mps::Limit::IntegerUpper => bounds.push(mps::Bound {
-                column: b.column,
-                kind: mps::Limit::Upper,
-                value: b.value.clone(),
-            }),
-            mps::Limit::Binary => {
-                bounds.push(mps::Bound {
-                    column: b.column,
-                    kind: mps::Limit::Lower,
-                    value: Some(decimal::Decimal::integer(0)),
-                });
-                bounds.push(mps::Bound {
-                    column: b.column,
-                    kind: mps::Limit::Upper,
-                    value: Some(decimal::Decimal::integer(1)),
-                });
-            }
-            other => bounds.push(mps::Bound {
-                column: b.column,
-                kind: other,
-                value: b.value.clone(),
-            }),
-        }
-    }
-
-    let sections = mps::Sections::new(
-        parsed.rows().to_vec(),
-        columns,
-        parsed.rhs().to_vec(),
-        parsed.ranges().to_vec(),
-        bounds,
-    );
-    mps::Mps::new(parsed.name().to_owned(), parsed.sense(), sections)
-        .with_objname(parsed.objname().map(ToOwned::to_owned))
-        .with_infinity(parsed.infinity().clone())
 }
 
 fn build_execution(threads: u16) -> Result<exec::Execution, crate::CliError> {
@@ -268,10 +210,15 @@ fn build_time_limit(secs: Option<f64>) -> Result<Option<options::TimeLimit>, cra
 }
 
 fn build_facade_options(args: &crate::SolveArgs) -> Result<options::Options, crate::CliError> {
+    let dispatch = match args.mode {
+        crate::SolveMode::Milp => options::PureLpDispatch::Off,
+        crate::SolveMode::Auto | crate::SolveMode::Lp => options::PureLpDispatch::Auto,
+    };
     let mut opts = options::Options::default()
         .with_budget(build_budget(args.budget)?)
         .with_execution(build_execution(args.threads)?)
-        .with_seed(args.seed);
+        .with_seed(args.seed)
+        .with_pure_lp_dispatch(dispatch);
     if let Some(limit) = build_time_limit(args.time_limit)? {
         opts = opts.with_time_limit(limit);
     }

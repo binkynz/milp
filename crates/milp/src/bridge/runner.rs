@@ -552,11 +552,17 @@ fn build_standard_engine_config(
         options::Budget::Ticks(ticks) => Some(ticks.get()),
     };
 
+    let pure_lp = match opts.pure_lp_dispatch {
+        options::PureLpDispatch::Auto => config_types::FeatureSwitch::On,
+        options::PureLpDispatch::Off => config_types::FeatureSwitch::Off,
+    };
+
     Ok(cfg
         .with_tree_memory_limit(mem_limit)
         .with_execution(exec_mode)
         .with_work_limit(work_limit)
-        .with_seed(opts.seed))
+        .with_seed(opts.seed)
+        .with_pure_lp(pure_lp))
 }
 
 fn build_level_overrides(
@@ -815,23 +821,18 @@ fn translate_ray(
             *slot = number::Rational::from(step);
         }
     }
-    let unscaled = scale_map.unscale_ray(&dense).map_err(|_| {
+    let unscaled = scale_map.unscale_integral_ray(&dense).map_err(|_| {
         solve::SolveError::Invariant(solve::InvariantError::new(invariant::Error::new(
             &"milp::bridge::unscale_ray",
         )))
     })?;
     let mut entries = Vec::new();
-    for (idx, val) in unscaled.into_iter().enumerate() {
-        if val.is_zero() {
+    for (idx, entry) in unscaled.into_iter().enumerate() {
+        if entry == 0 {
             continue;
         }
         let col_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
         let var = model::Var::from_slot(col_u32);
-        let entry = val.as_i128().ok_or_else(|| {
-            solve::SolveError::Invariant(solve::InvariantError::new(invariant::Error::new(
-                &"milp::bridge::ray_i128",
-            )))
-        })?;
         entries.push((var, entry));
     }
 

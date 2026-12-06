@@ -14,6 +14,7 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Fixed
 
+- `fix(workspace,mip,milp,cli)`: enforced `Budget::Ticks` via `ClockFrame` and post-chunk checking in pure-LP auto-dispatch, cleared denominators via LCM/GCD in `Rescale::unscale_integral_ray` for scaled unbounded MPS rays, enabled `milp solve --vipr` and full problem-header `milp verify` on unscaled `MAXIMIZE` MPS inputs, added `Options::pure_lp_dispatch` so `--mode milp` executes the branch-and-cut executive on pure LPs, dropped `milp-core` from `milp-cli` and unused `milp` from `milp-bench`, disabled default `rayon` on `criterion` and banned `rayon` in `deny.toml`, synchronized `fuzz/Cargo.lock`, isolated default-feature CI test runs per published crate, and tightened `specs/LexHoldAndValidity.tla` for exhaustive TLC verification.
 - `fix(mip,presolve,milp)`: enabled working multi-level `Options::level_overrides`, preserved lazy-family fixed columns in presolve emission, uncrushed/recomputed root recession rays in original coordinates, set exact `dual_bound` upon `LevelVerdict::Optimal`, detected contradictory exact root lazy cuts cleanly, ensured tie-breaking branches unfixed tie columns when vertices are integral, and propagated cumulative work limits across lexicographic levels.
 - `fix(mip)`: tightened parallel VIPR 1.0 certification and coordinator barrier state across
   `is_gap_closed` open leaves, strong-branching `BranchChoice::Prune` dual-side closures,

@@ -101,11 +101,11 @@ mod names {
 }
 
 mod fixed {
+    use milp_core::raw as core_raw;
     use milp_exact::decimal;
 
     use crate::mps;
     use crate::mps::reader::names;
-    use milp_core::raw as core_raw;
 
     pub(super) enum ColumnCard<'a> {
         Marker(core_raw::RawVarKind),

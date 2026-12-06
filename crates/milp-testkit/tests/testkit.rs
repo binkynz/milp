@@ -271,7 +271,7 @@ fn proptest_small_pure_and_mixed_milps_agree_with_brute_force_oracle() {
                     )
                     .unwrap();
                 }
-                oracle::OracleOutcome::Incomplete => {}
+                oracle::OracleOutcome::Incomplete | _ => {}
             }
             Ok(())
         })
@@ -311,7 +311,7 @@ fn proptest_small_pure_and_mixed_milps_agree_with_brute_force_oracle() {
                     )
                     .unwrap();
                 }
-                oracle::OracleOutcome::Incomplete => {}
+                oracle::OracleOutcome::Incomplete | _ => {}
             }
             Ok(())
         })

@@ -45,6 +45,7 @@ pub struct Claim {
 
 /// Whether [`Claim::bound`] must match exact multiplier evaluation or may be floored from a wide
 /// correction pass.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BoundKind {
     #[default]
@@ -53,6 +54,7 @@ pub enum BoundKind {
 }
 
 /// Basis status of a structural column or logical row variable.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Basic,
@@ -69,6 +71,7 @@ pub struct Multiplier {
 }
 
 /// Structural column or constraint row referenced by a checker diagnostic.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Column(usize),
@@ -76,6 +79,7 @@ pub enum Target {
 }
 
 /// Verification failure reported by [`LpChecker`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Error)]
 pub enum Failure {
     #[error("claim dimensions do not match instance shape")]

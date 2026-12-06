@@ -18,6 +18,7 @@ use milp_core::{domain, raw};
 use milp_format::mps;
 
 /// Whether integrality restrictions on variables are enforced or relaxed when checking an MPS model.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Integrality {
     /// Check variable values and recession rays against integrality markers (`INTORG`/`BV`/`LI`/`UI`).
@@ -27,6 +28,7 @@ pub enum Integrality {
 }
 
 /// Reason why a candidate solution, bound, or certificate failed exact verification.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum Rejection {
     /// Solution vector length did not match the model's column count.

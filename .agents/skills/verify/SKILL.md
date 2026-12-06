@@ -34,19 +34,21 @@ every workspace crate with `--no-default-features` and with each individual feat
 
 ```sh
 cargo nextest run --profile ci --cargo-profile ci --workspace --all-features
-cargo nextest run --profile ci --cargo-profile ci \
-  -p milp-exact -p milp-simplex -p milp-format -p milp-core -p milp-search -p milp
+for crate in milp-exact milp-core milp-simplex milp-format milp-lp milp-presolve milp-cuts milp-mip milp; do
+  cargo nextest run --profile ci --cargo-profile ci -p "$crate"
+done
 ```
 
 4. **Crate-boundary checks**
 
 Verify normal dependency isolation with `cargo tree`:
 - `milp-exact` (default) has zero dependencies.
-- `milp-simplex` does not depend on `num-bigint`, `milp-format`, `milp-core`, or `milp-search`.
-- `milp-format` does not depend on `milp-simplex`, `milp-core`, or `milp-search`.
-- `milp-core` does not depend on `milp-format` or `milp-search`.
-- `milp-search` (default) does not depend on `milp-format` or `serde`.
-- `milp` (default) does not depend on `milp-format`, `flate2`, `serde`, `clap`, or `milp-testkit`.
+- `milp-core` (default) does not depend on `num-bigint`, `num-rational`, `milp-simplex`, `milp-format`, or `milp-testkit`.
+- `milp-simplex` does not depend on `num-bigint`, `num-rational`, `milp-format`, or `milp-testkit`.
+- `milp-format` does not depend on `milp-simplex`, `milp-lp`, `milp-presolve`, `milp-cuts`, `milp-mip`, or `milp-testkit`.
+- `milp-presolve` and `milp-mip` have zero direct `milp-simplex` dependencies.
+- `milp` (default) does not depend on `milp-format`, `flate2`, `serde`, `clap`, `milp-testkit`, `rayon`, or `tokio`.
+- `milp-cli` does not depend on `milp-testkit`, `proptest`, or direct `milp-simplex`.
 
 5. **Advisories, MSRV, and Nix**
 

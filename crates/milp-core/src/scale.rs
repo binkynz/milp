@@ -37,6 +37,7 @@ const CONST_SPLIT_MAG: i64 = 1_i64 << 28;
 const SNAPPED_DROP_ORDER: i64 = -10;
 
 /// How [`CompatPolicy`] treats MPS-style `LO 0` paired with a negative `UP` bound.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ZeroLowerNegUpper {
     /// Keep `[0, upper]` verbatim (trivially infeasible when `upper < 0`).
@@ -187,6 +188,7 @@ impl ExactScaler {
 }
 
 /// Semantic origin of a column in [`ScaledSpec`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ColumnRole {
     /// Direct image of original column `index` in [`raw::RawModel`].
@@ -377,11 +379,22 @@ impl Rescale {
     /// Returns `true` when all column scales are `1`, all objective scales are `1`, all constants
     /// are `0`, and all original senses are [`raw::RawSense::Minimize`].
     pub fn is_identity(&self) -> bool {
+        self.is_unscaled_coefficients()
+            && self
+                .objectives
+                .iter()
+                .all(|obj| obj.sense == raw::RawSense::Minimize)
+    }
+
+    /// Returns `true` when all column scales are `1`, all objective scales are `1`, and all
+    /// constants are `0` (regardless of original [`raw::RawSense`]).
+    pub fn is_unscaled_coefficients(&self) -> bool {
         let one = number::Rational::one();
         self.column_scales.iter().all(|s| *s == one)
-            && self.objectives.iter().all(|obj| {
-                obj.sense == raw::RawSense::Minimize && obj.sigma == one && obj.constant.is_zero()
-            })
+            && self
+                .objectives
+                .iter()
+                .all(|obj| obj.sigma == one && obj.constant.is_zero())
     }
 
     /// Maps a scaled primal solution vector back into original [`raw::RawModel`] coordinates,
@@ -439,6 +452,61 @@ impl Rescale {
         scaled_ray: &[number::Rational],
     ) -> Result<Vec<number::Rational>, ScaleError> {
         self.unscale_primal(scaled_ray)
+    }
+
+    /// Maps a scaled recession ray into original [`raw::RawModel`] coordinates, clearing rational
+    /// denominators by LCM and dividing by GCD into a coprime `i128` integer ray.
+    pub fn unscale_integral_ray(
+        &self,
+        scaled_ray: &[number::Rational],
+    ) -> Result<Vec<i128>, ScaleError> {
+        let unscaled = self.unscale_ray(scaled_ray)?;
+        let mut lcm_den = BigInt::one();
+        let mut rationals = Vec::with_capacity(unscaled.len());
+
+        for val in unscaled {
+            let big = val.to_big_rational();
+            if !big.is_zero() {
+                lcm_den = lcm_big(&lcm_den, big.denom());
+            }
+            rationals.push(big);
+        }
+
+        let mut scaled_nums = Vec::with_capacity(rationals.len());
+        let mut g = BigInt::zero();
+        for big in rationals {
+            if big.is_zero() {
+                scaled_nums.push(BigInt::zero());
+                continue;
+            }
+            let factor = &lcm_den / big.denom();
+            let num = big.numer() * factor;
+            g = if g.is_zero() {
+                num.abs()
+            } else {
+                gcd_big(&g, &num)
+            };
+            scaled_nums.push(num);
+        }
+
+        if g.is_zero() {
+            return Ok(vec![0; scaled_nums.len()]);
+        }
+
+        let mut out = Vec::with_capacity(scaled_nums.len());
+        for (idx, num) in scaled_nums.into_iter().enumerate() {
+            let reduced = num / &g;
+            let entry = reduced
+                .to_i128()
+                .ok_or_else(|| ScaleError::Unrepresentable {
+                    what: "ray entry",
+                    name: format!("col_{idx}"),
+                    value: reduced.to_string(),
+                })?;
+            out.push(entry);
+        }
+
+        Ok(out)
     }
 
     /// Maps a scaled column bound pair `(lower, upper)` back to original variable units.
@@ -2086,6 +2154,17 @@ mod tests {
             ray,
             vec![number::Rational::from(2), number::Rational::zero()]
         );
+
+        let integral_ray = spec
+            .rescale
+            .unscale_integral_ray(&[
+                number::Rational::new(1, 3).unwrap(),
+                number::Rational::new(1, 2).unwrap(),
+                number::Rational::zero(),
+                number::Rational::from(5),
+            ])
+            .unwrap();
+        assert_eq!(integral_ray, vec![2, 3]);
     }
 
     #[test]

@@ -307,3 +307,101 @@ fn cli_rejects_invalid_budget_threads_time_limit_and_incompatible_flags() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn solve_vipr_and_verify_work_on_unscaled_maximize_mps_and_reject_mismatched_vipr() {
+    let dir = temp_dir("max_vipr");
+    let max_mps = "\
+NAME          MAXINT
+OBJSENSE
+ MAX
+ROWS
+ N  PROFIT
+ L  CAP
+COLUMNS
+    MARK0000  'MARKER'                 'INTORG'
+    A         PROFIT            5   CAP               2
+    B         PROFIT            7   CAP               3
+    MARK0001  'MARKER'                 'INTEND'
+RHS
+    RHS1      CAP               4
+BOUNDS
+ BV BND       A
+ BV BND       B
+ENDATA
+";
+    let max_path = dir.join("max.mps");
+    let sol_path = dir.join("max.sol");
+    let vipr_path = dir.join("max.vipr");
+    fs::write(&max_path, max_mps).unwrap();
+
+    let solved = run_milp(&[
+        "solve",
+        max_path.to_str().unwrap(),
+        "--solution",
+        sol_path.to_str().unwrap(),
+        "--vipr",
+        vipr_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        solved.status.success(),
+        "max --vipr failed: {}",
+        String::from_utf8_lossy(&solved.stderr)
+    );
+    let solved_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8(solved.stdout).unwrap()).unwrap();
+    assert_eq!(
+        solved_json.get("status"),
+        Some(&serde_json::json!("optimal"))
+    );
+    assert_eq!(solved_json.get("objective"), Some(&serde_json::json!("7")));
+
+    let checked = run_milp(&[
+        "check",
+        max_path.to_str().unwrap(),
+        sol_path.to_str().unwrap(),
+    ]);
+    assert!(checked.status.success());
+
+    let verified = run_milp(&[
+        "verify",
+        max_path.to_str().unwrap(),
+        vipr_path.to_str().unwrap(),
+    ]);
+    assert!(
+        verified.status.success(),
+        "verify max.vipr failed: {}",
+        String::from_utf8_lossy(&verified.stdout)
+    );
+
+    // Mismatched MPS (different RHS/coeff) with same VAR count and sense must fail `verify`.
+    let other_mps = max_mps.replace("CAP               4", "CAP               5");
+    let other_path = dir.join("other.mps");
+    fs::write(&other_path, other_mps).unwrap();
+    let mismatch = run_milp(&[
+        "verify",
+        other_path.to_str().unwrap(),
+        vipr_path.to_str().unwrap(),
+    ]);
+    assert!(!mismatch.status.success());
+
+    // `--mode milp` on a pure LP runs through the MILP executive cleanly.
+    let lp_path = dir.join("pure.mps");
+    fs::write(&lp_path, SAMPLE_LP_MPS).unwrap();
+    let milp_mode = run_milp(&[
+        "solve",
+        lp_path.to_str().unwrap(),
+        "--mode",
+        "milp",
+        "--json",
+    ]);
+    assert!(milp_mode.status.success());
+    let milp_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8(milp_mode.stdout).unwrap()).unwrap();
+    assert_eq!(milp_json.get("mode"), Some(&serde_json::json!("milp")));
+    assert_eq!(milp_json.get("status"), Some(&serde_json::json!("optimal")));
+    assert_eq!(milp_json.get("objective"), Some(&serde_json::json!("8")));
+
+    let _ = fs::remove_dir_all(&dir);
+}

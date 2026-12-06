@@ -1,20 +1,23 @@
 ---
 name: release
-description: Cut a versioned milp release across all 6 published crates in dependency order via tag-gated GitHub Actions Trusted Publishing.
+description: Cut a versioned milp release across all 9 published crates in dependency order via tag-gated GitHub Actions Trusted Publishing.
 ---
 
 # Releasing `milp`
 
-All 6 published workspace crates release together at a single workspace version in dependency order:
+All 9 published workspace crates release together at a single workspace version in dependency order:
 
 1. `milp-exact`
-2. `milp-format`
+2. `milp-core`
 3. `milp-simplex`
-4. `milp-core`
-5. `milp-search`
-6. `milp`
+4. `milp-format`
+5. `milp-lp`
+6. `milp-presolve`
+7. `milp-cuts`
+8. `milp-mip`
+9. `milp`
 
-`milp-testkit` and `milp-cli` have `publish = false` and are never published to crates.io.
+`milp-testkit`, `milp-bench`, and `milp-cli` have `publish = false` and are never published to crates.io.
 
 ## 1. Pre-Release Checklist
 
@@ -23,7 +26,7 @@ All 6 published workspace crates release together at a single workspace version 
    ```sh
    diff -u README.md crates/milp/README.md
    ```
-3. Bump `[workspace.package].version` and the 6 `[workspace.dependencies]` versions in root
+3. Bump `[workspace.package].version` and the 9 `[workspace.dependencies]` versions in root
    `Cargo.toml` from `X.Y.Z-dev` to `X.Y.Z`.
 4. Move entries under `## [Unreleased]` in `CHANGELOG.md` into `## [X.Y.Z] - YYYY-MM-DD` (the exact
    header format enforced by `.github/workflows/release.yml`).
@@ -49,9 +52,10 @@ git push origin main vX.Y.Z
    `## [<version>] - `.
 3. Exchanges GitHub's OIDC token via `rust-lang/crates-io-auth-action@v1` (Trusted Publishing — no
    long-lived crates.io token stored in repository secrets).
-4. Checks the crates.io sparse index for each of the 6 crates, skips any already published at
+4. Checks the crates.io sparse index for each of the 9 crates, skips any already published at
    `<version>`, and publishes the remaining crates in dependency order (`milp-exact` ->
-   `milp-format` -> `milp-simplex` -> `milp-core` -> `milp-search` -> `milp`).
+   `milp-core` -> `milp-simplex` -> `milp-format` -> `milp-lp` -> `milp-presolve` ->
+   `milp-cuts` -> `milp-mip` -> `milp`).
 
 If a transient crates.io error interrupts a release partway, re-run the workflow on the same tag —
 already-published crates are skipped automatically.

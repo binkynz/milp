@@ -734,6 +734,14 @@ pub struct EngineConfig {
     pub execution: types::ExecutionMode,
     /// Exact proof certification / VIPR output policy.
     pub certified: types::CertifiedMode,
+    /// Whether pure-continuous single-level models bypass branch-and-cut via direct dual simplex.
+    #[cfg_attr(feature = "serde", serde(default = "default_pure_lp_switch"))]
+    pub pure_lp: types::FeatureSwitch,
+}
+
+#[cfg(feature = "serde")]
+const fn default_pure_lp_switch() -> types::FeatureSwitch {
+    types::FeatureSwitch::On
 }
 
 impl Default for EngineConfig {
@@ -752,6 +760,7 @@ impl Default for EngineConfig {
             seed: 0,
             execution: types::ExecutionMode::Inline,
             certified: types::CertifiedMode::Off,
+            pure_lp: types::FeatureSwitch::On,
         }
     }
 }
@@ -850,6 +859,13 @@ impl EngineConfig {
     #[must_use]
     pub const fn with_work_limit(mut self, work_limit: Option<u64>) -> Self {
         self.work.work_limit = work_limit;
+        self
+    }
+
+    /// Returns a copy with an updated pure-LP direct dispatch policy.
+    #[must_use]
+    pub const fn with_pure_lp(mut self, pure_lp: types::FeatureSwitch) -> Self {
+        self.pure_lp = pure_lp;
         self
     }
 

@@ -111,7 +111,7 @@ pub mod cut;
 pub mod engine;
 pub mod exact;
 pub mod hot;
-pub use milp_core::index;
+pub(crate) use milp_core::index;
 pub mod invariant;
 pub mod iterate;
 pub mod model;

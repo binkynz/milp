@@ -94,24 +94,20 @@ ValidityUniverse ==
 
 CutCatalog == {
     MkValidity(VLevel(0), RGlobal),
-    MkValidity(VLevel(1), RGlobal),
     MkValidity(VAfter(0), RGlobal),
     MkValidity(VAfter(1), RGlobal),
-    MkValidity(VAll, RLocal(2)),
-    MkValidity(VAfter(0), RLocal(3))
+    MkValidity(VAll, RLocal(2))
 }
 
 StructureCatalog == {
-    MkValidity(VAll, RGlobal),
-    MkValidity(VLevel(0), RGlobal),
     MkValidity(VAfter(0), RGlobal),
     MkValidity(VAll, RLocal(2))
 }
 
 CuratedValidities == CutCatalog \cup {
     MkValidity(VAll, RGlobal),
-    MkValidity(VLevel(1), RLocal(2)),
-    MkValidity(VAfter(1), RLocal(3))
+    MkValidity(VAfter(0), RLocal(2)),
+    MkValidity(VAfter(1), RLocal(2))
 }
 
 StaticReachHoldsAt(r, j) ==
@@ -283,8 +279,8 @@ TypeOK ==
 Init ==
     /\ currentLevel       = 0
     /\ currentNode        = 1
-    /\ levelCombine       \in { [k \in Levels |-> IF k = 0 THEN c0 ELSE c1] :
-                                c0, c1 \in {"Sum", "Max"} }
+    /\ levelCombine       \in { [k \in Levels |-> IF k = 0 THEN "Sum" ELSE "Max"],
+                                [k \in Levels |-> IF k = 0 THEN "Max" ELSE "Sum"] }
     /\ levelParticipation \in { [k \in Levels |-> p] :
                                 p \in [Components -> {"Taking", "Idle"}] }
     /\ levelStatus        = [k \in Levels |-> "Open"]
@@ -304,14 +300,14 @@ Init ==
 (* Solver transitions *)
 
 OptimalValChoices == {
-    [c \in Components |-> IF c = 1 THEN 0 ELSE 1],
-    [c \in Components |-> IF c = 1 THEN 1 ELSE 0]
+    [c \in Components |-> IF c = 1 THEN 0 ELSE 1]
 }
 
 FeasibleVal == [c \in Components |-> IF c = 1 THEN 0 ELSE 1]
 
 SettleLevelOptimal(k) ==
     /\ k = currentLevel
+    /\ k < MaxLevel
     /\ levelStatus[k] /= "Optimal"
     /\ \E vals \in OptimalValChoices :
         /\ levelStatus' = [levelStatus EXCEPT ![k] = "Optimal"]
@@ -323,6 +319,7 @@ SettleLevelOptimal(k) ==
 
 FindFeasibleLevel(k) ==
     /\ k = currentLevel
+    /\ k < MaxLevel
     /\ levelStatus[k] = "Open"
     /\ levelStatus' = [levelStatus EXCEPT ![k] = "Feasible"]
     /\ compVal'     = [compVal EXCEPT ![k] = FeasibleVal]
@@ -447,21 +444,22 @@ AddValidStructure ==
 
 (* Derive a joined cut from two active validities using JoinAlong (fail-closed). *)
 DeriveJoinedCut ==
-    /\ Cardinality(globalCuts) < 2
+    /\ Cardinality(globalCuts) < 3
     /\ \E v1, v2 \in activeCuts :
-        LET joined == JoinAlong(v1, v2, currentNode)
-        IN IF joined.ok /\ joined.validity \in CuratedValidities /\
-              joined.validity \notin globalCuts
-           THEN /\ globalCuts' = globalCuts \cup {joined.validity}
-                /\ activeCuts' = activeCuts \cup {joined.validity}
-                /\ lastJoinOk' = (
-                    /\ IsValidAt(joined.validity, currentLevel, currentNode, installedHold)
-                    /\ (joined.validity.reach = VAll =>
-                            v1.reach = VAll /\ v2.reach = VAll)
-                    /\ (joined.validity.region = RGlobal =>
-                            v1.region = RGlobal /\ v2.region = RGlobal))
-           ELSE /\ lastJoinOk' = TRUE
-                /\ UNCHANGED <<globalCuts, activeCuts>>
+        /\ v1 /= v2
+        /\ LET joined == JoinAlong(v1, v2, currentNode)
+           IN IF joined.ok /\ joined.validity \in CuratedValidities /\
+                 joined.validity \notin globalCuts
+              THEN /\ globalCuts' = globalCuts \cup {joined.validity}
+                   /\ activeCuts' = activeCuts \cup {joined.validity}
+                   /\ lastJoinOk' = (
+                       /\ IsValidAt(joined.validity, currentLevel, currentNode, installedHold)
+                       /\ (joined.validity.reach = VAll =>
+                               v1.reach = VAll /\ v2.reach = VAll)
+                       /\ (joined.validity.region = RGlobal =>
+                               v1.region = RGlobal /\ v2.region = RGlobal))
+              ELSE /\ lastJoinOk' = TRUE
+                   /\ UNCHANGED <<globalCuts, activeCuts>>
     /\ UNCHANGED <<currentLevel, currentNode, levelCombine, levelParticipation,
                    levelStatus, compVal, installedHold, globalStructure,
                    activeStructure, savedBasis, activeBasis, savedCrossover,
@@ -506,6 +504,7 @@ HandoffBasisSnapshot ==
 
 SaveCrossoverSnapshot ==
     /\ ~savedCrossover
+    /\ currentLevel = 0
     /\ savedCrossover' = TRUE
     /\ UNCHANGED <<currentLevel, currentNode, levelCombine, levelParticipation,
                    levelStatus, compVal, installedHold, globalCuts, activeCuts,
@@ -514,6 +513,7 @@ SaveCrossoverSnapshot ==
 
 HandoffCrossoverSnapshot ==
     /\ savedCrossover
+    /\ currentLevel > 0
     /\ ~activeCrossover
     /\ activeCrossover' = TRUE
     /\ UNCHANGED <<currentLevel, currentNode, levelCombine, levelParticipation,

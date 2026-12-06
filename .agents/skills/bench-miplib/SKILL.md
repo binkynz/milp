@@ -1,6 +1,6 @@
 ---
 name: bench-miplib
-description: Fetch, run, and regression-gate the 185-instance MIPLIB 2017 benchmark suite and diagnostic panels via milp bench.
+description: Fetch, run, and regression-gate the 185-instance MIPLIB 2017 benchmark suite and diagnostic panels via milp-bench.
 ---
 
 # MIPLIB 2017 Benchmarking
@@ -14,9 +14,9 @@ and diagnostic panels (`tight-gap`, `no-inc`, `proven`).
 Files are cached in `$MILP_BENCH_CACHE/miplib` (default `~/.cache/milp/benchmarks/miplib`):
 
 ```sh
-cargo run --release -p milp-cli -- bench fetch --suite miplib
+cargo run --release -p milp-bench -- fetch --suite miplib
 # Or fetch only a diagnostic panel:
-cargo run --release -p milp-cli -- bench fetch --suite miplib --only tight-gap,proven
+cargo run --release -p milp-bench -- fetch --suite miplib --only tight-gap,proven
 ```
 
 ## 2. Run Panel or Full Calibrated Sweeps
@@ -25,10 +25,10 @@ Build the release binary once before running timed sweeps. Calibrated runs use d
 budgets (`--budget 16` by default; each unit equals 441,706 deterministic work ticks):
 
 ```sh
-cargo build --release -p milp-cli
+cargo build --release -p milp-bench
 
 # Fast panel sweep for iteration:
-target/release/milp bench run \
+target/release/milp-bench run \
   --suite miplib \
   --only tight-gap,proven \
   --budget 16 \
@@ -36,7 +36,7 @@ target/release/milp bench run \
   --out /tmp/miplib-panel.tsv
 
 # Full 185-instance calibrated sweep:
-target/release/milp bench run \
+target/release/milp-bench run \
   --suite miplib \
   --budget 16 \
   --workers 4 \
@@ -49,7 +49,7 @@ and `--timeout <secs>` as an optional per-instance wall-clock safety net.
 ## 3. Diff and Gate
 
 ```sh
-target/release/milp bench diff /tmp/miplib-base.tsv /tmp/miplib-cand.tsv --gate-miplib
+target/release/milp-bench diff /tmp/miplib-base.tsv /tmp/miplib-cand.tsv --gate-miplib
 ```
 
 ## Acceptance Criteria

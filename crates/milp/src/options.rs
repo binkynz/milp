@@ -86,6 +86,8 @@ pub struct Options {
     /// Unknown keys fail fast with [`crate::solve::SolveError::UnknownLevelOverride`]. Overrides
     /// apply cleanly to both single-level and multi-level lexicographic models.
     pub level_overrides: BTreeMap<model::LevelId, LevelOptions>,
+    /// Dispatch policy for pure-continuous single-level problems.
+    pub pure_lp_dispatch: PureLpDispatch,
 }
 
 impl Default for Options {
@@ -102,6 +104,7 @@ impl Default for Options {
             seed: 0,
             cancel: None,
             level_overrides: BTreeMap::new(),
+            pure_lp_dispatch: PureLpDispatch::Auto,
         }
     }
 }
@@ -229,6 +232,24 @@ impl Options {
         self.level_overrides.insert(level, overrides);
         self
     }
+
+    /// Sets whether pure-continuous single-level models bypass branch-and-cut via dual simplex.
+    #[must_use]
+    pub const fn with_pure_lp_dispatch(mut self, dispatch: PureLpDispatch) -> Self {
+        self.pure_lp_dispatch = dispatch;
+        self
+    }
+}
+
+/// Dispatch policy for pure-continuous single-level models.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PureLpDispatch {
+    /// Dispatch pure-continuous single-level models directly to exact dual simplex (default).
+    #[default]
+    Auto,
+    /// Force execution through the full branch-and-cut executive even on pure LPs.
+    Off,
 }
 
 /// Per-level overrides applied on top of [`Options`] for a specific lexicographic level.

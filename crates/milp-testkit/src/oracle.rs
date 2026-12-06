@@ -39,6 +39,7 @@ pub struct RowSpec {
 }
 
 /// Exact outcome returned by [`BruteForce::solve`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OracleOutcome {
     /// No integer assignment admits an exact feasible completion.

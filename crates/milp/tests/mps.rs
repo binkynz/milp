@@ -107,3 +107,48 @@ ENDATA
     let inf = empty_loaded.solve(&options::Options::default()).unwrap();
     assert_eq!(inf.status(), solve::Status::Infeasible);
 }
+
+#[test]
+fn mps_unbounded_scaled_lp_clears_ray_denominators_into_coprime_integer_ray() {
+    // min -0.3*x - 0.7*y s.t. x >= 0, y >= 0, 0.3*x - 0.2*y >= 0.
+    // Scaled columns clear fractional decimals (e.g. col scale 10), so unscaling the simplex
+    // ray produces fractional rationals that must clear denominators into a coprime integer ray.
+    let unb_mps = "\
+NAME          UNB_SCALED
+ROWS
+ N  OBJ
+ G  R1
+COLUMNS
+    x         OBJ              -0.3   R1                0.3
+    y         OBJ              -0.7   R1               -0.2
+RHS
+    rhs       R1                0.0
+BOUNDS
+ PL bnd       x
+ PL bnd       y
+ENDATA
+";
+    let loaded = mps::load_str(unb_mps).unwrap();
+    assert!(loaded.is_scaled());
+    let out = loaded.solve(&options::Options::default()).unwrap();
+    assert!(
+        matches!(
+            out.status(),
+            solve::Status::Unbounded | solve::Status::InfeasibleOrUnbounded
+        ),
+        "unexpected status: {:?}",
+        out.status()
+    );
+    let ray = out
+        .ray()
+        .expect("scaled unbounded MPS must return an integer ray");
+    assert!(ray.iter().next().is_some());
+    let x = loaded.var("x").unwrap();
+    let y = loaded.var("y").unwrap();
+    let rx = ray.get(x).unwrap_or(0);
+    let ry = ray.get(y).unwrap_or(0);
+    assert!(rx >= 0 && ry >= 0);
+    // R1: 0.3*rx - 0.2*ry >= 0 => 3*rx >= 2*ry; OBJ: -0.3*rx - 0.7*ry < 0 => 3*rx + 7*ry > 0.
+    assert!(3 * rx >= 2 * ry);
+    assert!(3 * rx + 7 * ry > 0);
+}

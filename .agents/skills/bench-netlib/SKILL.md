@@ -1,6 +1,6 @@
 ---
 name: bench-netlib
-description: Fetch, run, and regression-gate the 109-instance Netlib + Kennington exact LP benchmark suite via milp bench.
+description: Fetch, run, and regression-gate the 109-instance Netlib + Kennington exact LP benchmark suite via milp-bench.
 ---
 
 # Netlib + Kennington LP Benchmarking
@@ -14,9 +14,9 @@ Files are cached in `$MILP_BENCH_CACHE/netlib` (default `~/.cache/milp/benchmark
 SHA-256 verified both before and after `emps` expansion:
 
 ```sh
-cargo run --release -p milp-cli -- bench fetch --suite netlib
+cargo run --release -p milp-bench -- fetch --suite netlib
 # Or a subset by instance name or group (`netlib` / `kennington`):
-cargo run --release -p milp-cli -- bench fetch --suite netlib --only afiro,adlittle,kennington
+cargo run --release -p milp-bench -- fetch --suite netlib --only afiro,adlittle,kennington
 ```
 
 ## 2. Run a Paired Sweep
@@ -25,8 +25,8 @@ Avoid running concurrent builds or other heavy workloads during wall-time sweeps
 binary once first, then run:
 
 ```sh
-cargo build --release -p milp-cli
-target/release/milp bench run \
+cargo build --release -p milp-bench
+target/release/milp-bench run \
   --suite netlib \
   --scale equilibrated \
   --workers 4 \
@@ -42,7 +42,7 @@ and the published optimal value.
 Compare baseline and candidate TSV ledgers using the Netlib regression gate:
 
 ```sh
-target/release/milp bench diff /tmp/netlib-base.tsv /tmp/netlib-cand.tsv --gate-netlib
+target/release/milp-bench diff /tmp/netlib-base.tsv /tmp/netlib-cand.tsv --gate-netlib
 ```
 
 ## Acceptance Criteria

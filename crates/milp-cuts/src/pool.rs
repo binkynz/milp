@@ -581,7 +581,7 @@ impl CutPool {
                     row_origin::RowRef::Local(lref) => {
                         self.local.mark_refused(lref);
                     }
-                    row_origin::RowRef::Conflict(_) => {}
+                    row_origin::RowRef::Conflict(_) | _ => {}
                 }
             }
         }

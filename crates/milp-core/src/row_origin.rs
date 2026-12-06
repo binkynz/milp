@@ -88,6 +88,7 @@ impl fmt::Display for ConflictRef {
 }
 
 /// Unified reference to a derived row across global pool, node-local store, and conflict store.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RowRef {
     /// Global or level-scoped cut-pool row.

@@ -21,6 +21,7 @@ use thiserror::Error;
 use milp_exact::number;
 
 /// Supported primal solution serialization formats.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SolutionFormat {
     /// Line-oriented `.sol` text format (`=status=`, `=obj=`, and `<name> <value>` lines).

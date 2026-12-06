@@ -112,14 +112,16 @@ step "Tests (profile.ci, workspace all-features)"
 if command -v cargo-nextest >/dev/null 2>&1; then
   cargo nextest run --profile ci --cargo-profile ci --workspace --all-features
   step "Tests (profile.ci, published crate defaults)"
-  cargo nextest run --profile ci --cargo-profile ci \
-    -p milp-exact -p milp-core -p milp-simplex -p milp-format -p milp-lp -p milp-presolve -p milp-cuts -p milp-mip -p milp
+  for crate in "${PUBLISHED_CRATES[@]}"; do
+    cargo nextest run --profile ci --cargo-profile ci -p "$crate"
+  done
 else
   echo "warning: cargo-nextest not installed; falling back to cargo test" >&2
   cargo test --profile ci --workspace --all-features
   step "Tests (profile.ci, published crate defaults)"
-  cargo test --profile ci \
-    -p milp-exact -p milp-core -p milp-simplex -p milp-format -p milp-lp -p milp-presolve -p milp-cuts -p milp-mip -p milp
+  for crate in "${PUBLISHED_CRATES[@]}"; do
+    cargo test --profile ci -p "$crate"
+  done
 fi
 
 step "Crate boundary assertions"

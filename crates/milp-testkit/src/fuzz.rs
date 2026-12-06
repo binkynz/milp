@@ -16,7 +16,7 @@
 //!   solves with [`milp::model::Model::solve`], and checks exact agreement against
 //!   [`crate::oracle::BruteForce`] and [`crate::checker::MilpChecker`].
 //! - [`check_cut_validity`]: decodes tiny integer and mixed-integer models, runs the root
-//!   cutting-plane loop with all eight cut families enabled, and verifies every generated cut holds
+//!   cutting-plane loop with all nine cut families enabled, and verifies every generated cut holds
 //!   for all brute-force feasible integer points in exact arithmetic.
 //! - [`check_vipr_verify`]: decodes tiny MILPs, solves with [`milp::options::CertifiedOptions`],
 //!   exports VIPR 1.0 certificates, and verifies them with [`milp::certificate::verify_vipr`].
@@ -73,6 +73,7 @@ pub const NEAR_MIN_BASE: i64 = -(1_i64 << 44);
 const MILP_BOUND_LIMIT: i64 = 1_i64 << 44;
 
 /// Invariant violation detected by one of the structure-aware fuzz harnesses.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum FuzzFailure {
     /// Incremental LP solver or simplex engine produced an invalid or inconsistent claim.
@@ -90,6 +91,7 @@ pub enum FuzzFailure {
 }
 
 /// Column bound mode used by [`FuzzLp`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FuzzLpBound {
     /// Finite closed box `[lower, upper]`.
@@ -1254,7 +1256,7 @@ pub fn verify_milp_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
 }
 
 /// Fuzz target 4 (`cut_validity`): builds a small integer/mixed-integer model, solves its root LP,
-/// runs the root cutting-plane loop with all eight cut families enabled, and verifies every
+/// runs the root cutting-plane loop with all nine cut families enabled, and verifies every
 /// generated cut holds for every brute-force feasible integer point.
 pub fn check_cut_validity(data: &[u8]) -> Result<(), FuzzFailure> {
     let mut u = Unstructured::new(data);

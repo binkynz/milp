@@ -48,6 +48,7 @@ pub struct MiplibEntry {
 }
 
 /// Errors returned while reading benchmark manifests or verifying benchmark files.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum ManifestError {
     #[error("reading {path}: {source}")]

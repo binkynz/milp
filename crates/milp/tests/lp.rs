@@ -405,3 +405,30 @@ fn direct_lp_presolve_reduces_and_postsolves_exact_optimum_with_offset() {
     assert_eq!(out.bound(), Some(&exact::Rational::from(109)));
     assert_eq!(out.stats().nodes, 0);
 }
+
+#[test]
+fn pure_lp_auto_dispatch_honors_tight_work_budget_within_one_chunk() {
+    let mut mdl = model::Builder::new();
+    let x0 = mdl.add_continuous(0, 10_000).unwrap();
+    let x1 = mdl.add_continuous(0, 10_000).unwrap();
+    let x2 = mdl.add_continuous(0, 10_000).unwrap();
+    let x3 = mdl.add_continuous(0, 10_000).unwrap();
+
+    mdl.add_ge([(x0, 16_384), (x1, 1)], 32_771).unwrap();
+    mdl.add_le([(x1, 1), (x2, 16_384)], 49_155).unwrap();
+    mdl.add_ge([(x2, 262_144), (x3, 1)], 786_436).unwrap();
+    mdl.add_ge([(x0, 1), (x1, 1), (x2, 1), (x3, 1)], 12)
+        .unwrap();
+    mdl.set_objective(
+        model::Sense::Minimize,
+        [(x0, 16_386), (x1, 2), (x2, 229_379), (x3, 5)],
+    )
+    .unwrap();
+
+    let built = mdl.build().unwrap();
+    let opts =
+        options::Options::default().with_budget(options::Budget::Ticks(options::work_ticks!(1)));
+    let out = built.solve(&opts).unwrap();
+    assert_eq!(out.stop_reason(), solve::StopReason::WorkLimit);
+    assert_eq!(out.status(), solve::Status::Unknown);
+}

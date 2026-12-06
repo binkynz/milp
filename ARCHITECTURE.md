@@ -22,8 +22,8 @@ Published crates (9):
 
 Unpublished workspace crates (3, `publish = false`):
   milp-testkit  ──▶ milp (all features), milp-lp, milp-cuts, milp-format/vipr, proptest, arbitrary
-  milp-bench    ──▶ milp (`mps`, `num-rational-interop`), milp-mip (`serde`), milp-lp, milp-format, milp-testkit, clap
-  milp-cli      ──▶ milp (`mps`, `vipr`, `num-rational-interop`), milp-format/vipr, clap (zero `milp-testkit`/`proptest`/`milp-simplex`)
+  milp-bench    ──▶ milp-lp, milp-mip (`serde`), milp-core (`bigint`), milp-exact (`bigint`), milp-format, milp-testkit, clap, flate2, num-*, serde, serde_json, thiserror
+  milp-cli      ──▶ milp (`mps`, `vipr`, `num-rational-interop`), milp-format/vipr, milp-exact (`bigint`), clap, serde_json, thiserror (zero `milp-testkit`/`proptest`/`milp-core`/`milp-simplex`)
 ```
 
 Published crates release together at a single workspace version (exact `=` internal pins) in

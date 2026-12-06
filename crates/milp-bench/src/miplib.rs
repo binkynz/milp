@@ -313,6 +313,7 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
             manifest::MiplibVerdict::Open => ("open".to_owned(), "-".to_owned()),
             manifest::MiplibVerdict::Refused => ("refused".to_owned(), "-".to_owned()),
             manifest::MiplibVerdict::Wrong(reason) => ("wrong".to_owned(), reason),
+            _ => ("wrong".to_owned(), "unknown verdict".to_owned()),
         }
     } else {
         (
@@ -376,6 +377,7 @@ fn judge_trivial_infeasible(
                 ("refused".to_owned(), "trivially infeasible".to_owned())
             }
             manifest::MiplibVerdict::Wrong(reason) => ("wrong".to_owned(), reason),
+            _ => ("wrong".to_owned(), "unknown verdict".to_owned()),
         },
         None => ("pass".to_owned(), "trivially infeasible".to_owned()),
     };

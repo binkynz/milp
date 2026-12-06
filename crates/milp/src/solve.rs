@@ -182,6 +182,7 @@ pub struct Stats {
 }
 
 /// Complete result of solving a [`model::Model`].
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct Outcome {
     verdict: Verdict,
@@ -358,6 +359,7 @@ pub trait Observer {
 ///
 /// Indicates an unexpected internal condition inside the solver engine; it never exposes internal
 /// crate types.
+#[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct InvariantError {
     inner: core_invariant::Error,

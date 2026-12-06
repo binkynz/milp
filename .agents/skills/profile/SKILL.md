@@ -17,7 +17,7 @@ cargo build --release -p milp-cli
 target/release/milp solve path/to/instance.mps.gz --mode auto --budget 16 --json
 ```
 
-Use `--mode lp` to isolate pure dual simplex (`milp-simplex`) from branch-and-cut (`milp-search`).
+Use `--mode lp` to isolate pure dual simplex (`milp-lp` / `milp-simplex`) from branch-and-cut (`milp-mip`).
 Pass `--vipr /tmp/proof.vipr` and verify with `milp verify` to measure certification overhead.
 
 ## 2. Wall-Time Micro-Comparison with `hyperfine`
@@ -47,4 +47,4 @@ After any performance change:
 - Confirm no decision reads `Instant`, `SystemTime`, or remaining time.
 - Re-run the profiled instance twice and verify identical `work`, `nodes`, `pivots`, `objective`,
   and `bound`.
-- Run `./scripts/ci.sh` and paired `milp bench diff` gates before keeping the change.
+- Run `./scripts/ci.sh` and paired `milp-bench diff` gates before keeping the change.

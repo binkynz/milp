@@ -122,6 +122,7 @@ impl DeterministicRng {
 }
 
 /// The 12 deterministic work-accounting families tracked by [`WorkClock`] and [`GlobalClock`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CounterFamily {
     /// LP simplex solves, pivots, and working-objective or exact-bound passes.
@@ -458,6 +459,7 @@ impl CheckOutcome {
 }
 
 /// Unweighted deterministic operation counts across all 12 [`CounterFamily`] buckets.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct UnweightedStats {
     counts: [u64; CounterFamily::COUNT],

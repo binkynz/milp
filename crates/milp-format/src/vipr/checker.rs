@@ -17,6 +17,8 @@ use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{Signed as _, Zero as _};
 
+use milp_exact::number;
+
 /// Outcome of verifying a VIPR certificate text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -24,6 +26,53 @@ pub enum Verdict {
     Accepted,
     /// Verification failed with a human-readable reason.
     Rejected(String),
+}
+
+/// Parsed problem header from a VIPR 1.0/1.1 proof (`VAR`, `INT`, `OBJ`, `CON`).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedProblem {
+    /// Declared variable names in zero-based VIPR column order.
+    pub variables: Vec<String>,
+    /// Zero-based indices of integer-constrained variables.
+    pub integer: BTreeSet<usize>,
+    /// `true` for `OBJ min`, `false` for `OBJ max`.
+    pub minimise: bool,
+    /// Nonzero objective terms keyed by zero-based variable index.
+    pub objective: BTreeMap<usize, BigRational>,
+    /// Linear axiom constraints in `CON` order.
+    pub constraints: Vec<ParsedLine>,
+}
+
+impl ParsedProblem {
+    /// Returns the objective terms converted to [`number::Rational`].
+    pub fn objective_rationals(&self) -> BTreeMap<usize, number::Rational> {
+        self.objective
+            .iter()
+            .map(|(&col, coeff)| (col, number::Rational::from_big(coeff.clone())))
+            .collect()
+    }
+
+    /// Returns each axiom constraint as `(sense_sign, rhs, nonzero_terms)` in [`number::Rational`].
+    pub fn constraint_rationals(
+        &self,
+    ) -> Vec<(i8, number::Rational, BTreeMap<usize, number::Rational>)> {
+        self.constraints
+            .iter()
+            .map(|line| {
+                let terms = line
+                    .terms()
+                    .iter()
+                    .map(|(&col, coeff)| (col, number::Rational::from_big(coeff.clone())))
+                    .collect();
+                (
+                    line.sign(),
+                    number::Rational::from_big(line.rhs().clone()),
+                    terms,
+                )
+            })
+            .collect()
+    }
 }
 
 /// Independent line-by-line exact verifier for VIPR 1.0/1.1 proof text.
@@ -46,23 +95,30 @@ impl<'t> Checker<'t> {
         }
     }
 
-    fn checked(&self) -> Result<(), String> {
+    /// Parses the VIPR problem header (`VER`, `VAR`, `INT`, `OBJ`, `CON`) without verifying
+    /// downstream derivations.
+    pub fn parse_problem(&self) -> Result<ParsedProblem, String> {
         let mut words = Tokens::new(self.text);
+        Checker::parse_header(&mut words)
+    }
+
+    fn parse_header(words: &mut Tokens<'_>) -> Result<ParsedProblem, String> {
         words.expect("VER")?;
         let version = words.word()?;
         if !matches!(version, "1.0" | "1.1") {
             return Err(format!("version {version} not read"));
         }
         words.expect("VAR")?;
-        let variables = words.index()?;
-        for _ in 0..variables {
-            words.word()?;
+        let var_count = words.index()?;
+        let mut variables = Vec::with_capacity(var_count);
+        for _ in 0..var_count {
+            variables.push(words.word()?.to_owned());
         }
         words.expect("INT")?;
         let count = words.index()?;
         let mut integer = BTreeSet::new();
         for _ in 0..count {
-            integer.insert(Checker::variable(&mut words, variables)?);
+            integer.insert(Checker::variable(words, var_count)?);
         }
         words.expect("OBJ")?;
         let minimise = match words.word()? {
@@ -70,18 +126,41 @@ impl<'t> Checker<'t> {
             "max" => false,
             other => return Err(format!("objective sense {other}")),
         };
-        let objective = Checker::terms(&mut words, variables)?;
+        let objective: BTreeMap<usize, BigRational> = Checker::terms(words, var_count)?
+            .into_iter()
+            .filter(|(_, coeff)| !coeff.is_zero())
+            .collect();
 
         words.expect("CON")?;
-        let constraints = words.index()?;
+        let con_count = words.index()?;
         words.index()?;
-        let mut lines: Vec<(ParsedLine, BTreeSet<usize>)> = Vec::with_capacity(constraints);
-        for _ in 0..constraints {
-            lines.push((
-                Checker::constraint(&mut words, variables, &objective)?,
-                BTreeSet::new(),
-            ));
+        let mut constraints = Vec::with_capacity(con_count);
+        for _ in 0..con_count {
+            constraints.push(Checker::constraint(words, var_count, &objective)?);
         }
+
+        Ok(ParsedProblem {
+            variables,
+            integer,
+            minimise,
+            objective,
+            constraints,
+        })
+    }
+
+    fn checked(&self) -> Result<(), String> {
+        let mut words = Tokens::new(self.text);
+        let header = Checker::parse_header(&mut words)?;
+        let variables = header.variables.len();
+        let integer = header.integer;
+        let minimise = header.minimise;
+        let objective = header.objective;
+        let constraints = header.constraints.len();
+        let mut lines: Vec<(ParsedLine, BTreeSet<usize>)> = header
+            .constraints
+            .into_iter()
+            .map(|line| (line, BTreeSet::new()))
+            .collect();
 
         words.expect("RTP")?;
         let claim = match words.word()? {

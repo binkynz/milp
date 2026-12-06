@@ -2,27 +2,29 @@
 //! problems without indicator or lazy constraints.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use num_bigint::BigInt;
 use num_traits::{One as _, ToPrimitive as _, Zero as _};
 
 use milp_core::certificate::proof;
 use milp_core::model::{column, level, problem};
-use milp_core::{clock, domain, raw};
+use milp_core::{clock, domain, invariant, raw};
 use milp_exact::number;
 use milp_lp::basis;
 use milp_lp::solver as lp_solver;
 use milp_presolve::postsolve;
 
+use crate::config::types;
 use crate::search::state;
 use crate::{candidate, config, executive, telemetry};
 
 /// Returns `true` when `problem` and `cfg` qualify for direct pure-LP dispatch:
-/// zero integer variables, single objective level, no indicators, no lazy families, and
-/// non-certified mode.
+/// enabled in `cfg`, zero integer variables, single objective level, no indicators, no lazy
+/// families, and non-certified mode.
 #[must_use]
 pub fn is_pure_lp(problem: &problem::MipProblem, cfg: &config::EngineConfig) -> bool {
-    if cfg.certified.is_on() {
+    if cfg.pure_lp == types::FeatureSwitch::Off || cfg.certified.is_on() {
         return false;
     }
     if problem.objectives().levels().count() != 1 {
@@ -108,39 +110,110 @@ pub fn solve_pure_lp(
     }
 
     let cancel_atomic = req.cancel.map(clock::CancelToken::as_atomic);
+    let offset_rat = number::Rational::from(lvl.offset());
     let lp_before = work_clock.spent_raw();
     const PURE_LP_CHUNK_PIVOTS: u32 = 2_048;
+    let chunk_pivots = cfg.work.work_limit.map_or(PURE_LP_CHUNK_PIVOTS, |limit| {
+        u32::try_from((limit / 32).max(1))
+            .unwrap_or(PURE_LP_CHUNK_PIVOTS)
+            .min(PURE_LP_CHUNK_PIVOTS)
+    });
+
+    enum ClockHandle<'a> {
+        Direct(&'a mut clock::WorkClock),
+        Framed(clock::ClockFrame<'a>),
+    }
+
+    impl ClockHandle<'_> {
+        fn spent_raw(&self) -> u64 {
+            match self {
+                Self::Direct(clk) => clk.spent_raw(),
+                Self::Framed(frame) => frame.view().spent_raw(),
+            }
+        }
+
+        fn clock_mut(&mut self) -> &mut clock::WorkClock {
+            match self {
+                Self::Direct(clk) => clk,
+                Self::Framed(frame) => frame.clock_mut(),
+            }
+        }
+
+        fn is_expired(&self) -> bool {
+            match self {
+                Self::Direct(_) => false,
+                Self::Framed(frame) => frame.is_expired(),
+            }
+        }
+
+        fn finish(self) {
+            if let Self::Framed(frame) = self {
+                let _ = frame.finish();
+            }
+        }
+    }
+
+    let mut clk_handle = match cfg.work.work_limit {
+        Some(limit) => ClockHandle::Framed(work_clock.push_frame(limit)),
+        None => ClockHandle::Direct(&mut work_clock),
+    };
+
+    let mut work_limit_stopped = None;
+    let mut last_bound: Option<number::Rational> = None;
     let lp_outcome = loop {
-        if let Some(limit) = cfg.work.work_limit
-            && work_clock.spent_raw() >= limit
-        {
-            let mut tel =
-                telemetry::SearchTelemetry::new(cfg.work.family_weights(), cfg.heur.lp_floor);
-            let mut delta = telemetry::TelemetryDelta::new(clock::WorkerId::MAIN);
-            let lp_spent = work_clock.spent_raw().saturating_sub(lp_before);
-            delta.record_phase(telemetry::Phase::RootLp, lp_spent);
-            delta.node_lp_raw = lp_spent;
-            delta.clock_delta = Some(work_clock.take_delta());
-            tel.commit_barrier_epoch([delta], None, None);
-            return Ok(executive::LevelResult::new(
-                executive::LevelVerdict::Unknown,
-                executive::StopReason::WorkLimit,
-                tel,
-            ));
+        let hit_limit = clk_handle.is_expired()
+            || cfg
+                .work
+                .work_limit
+                .is_some_and(|limit| clk_handle.spent_raw() >= limit);
+        if hit_limit {
+            work_limit_stopped = Some(last_bound.take());
+            break None;
         }
         let chunk_out =
-            lp.solve_with_cancel(PURE_LP_CHUNK_PIVOTS, &mut work_clock, cancel_atomic)?;
+            lp.solve_with_cancel(chunk_pivots, clk_handle.clock_mut(), cancel_atomic)?;
+        if chunk_out.verdict() == lp_solver::LpVerdict::Cancelled {
+            break Some(chunk_out);
+        }
+        last_bound = chunk_out.bound().map(|b| b.clone() + &offset_rat);
+        let hit_after = clk_handle.is_expired()
+            || cfg
+                .work
+                .work_limit
+                .is_some_and(|limit| clk_handle.spent_raw() >= limit);
+        if hit_after {
+            work_limit_stopped = Some(last_bound.take());
+            break None;
+        }
         if chunk_out.verdict() != lp_solver::LpVerdict::PivotLimit {
-            break chunk_out;
+            break Some(chunk_out);
         }
     };
-    let lp_spent = work_clock.spent_raw().saturating_sub(lp_before);
+    clk_handle.finish();
 
-    let offset_rat = number::Rational::from(lvl.offset());
+    let lp_spent = work_clock.spent_raw().saturating_sub(lp_before);
     let mut tel = telemetry::SearchTelemetry::new(cfg.work.family_weights(), cfg.heur.lp_floor);
     let mut delta = telemetry::TelemetryDelta::new(clock::WorkerId::MAIN);
     delta.record_phase(telemetry::Phase::RootLp, lp_spent);
     delta.node_lp_raw = lp_spent;
+
+    let Some(lp_outcome) = lp_outcome else {
+        let dual_bound = work_limit_stopped.flatten();
+        if let Some(ref b) = dual_bound {
+            tel.set_root_dual_bound(b.clone());
+        }
+        delta.clock_delta = Some(work_clock.take_delta());
+        tel.commit_barrier_epoch([delta], dual_bound.clone(), None);
+        let mut res = executive::LevelResult::new(
+            executive::LevelVerdict::Unknown,
+            executive::StopReason::WorkLimit,
+            tel,
+        );
+        res.dual_bound = dual_bound;
+        res.basis = Some(lp.basis_snapshot(basis::WeightRetention::Keep));
+        res.crossover = Some(lp.crossover_snapshot());
+        return Ok(res);
+    };
 
     let saved_basis = Some(lp.basis_snapshot(basis::WeightRetention::Keep));
     let saved_crossover = Some(lp.crossover_snapshot());
@@ -148,13 +221,18 @@ pub fn solve_pure_lp(
     match lp_outcome.verdict() {
         lp_solver::LpVerdict::Optimal => {
             let Some(primals) = lp_outcome.primals_slice() else {
-                delta.clock_delta = Some(work_clock.take_delta());
-                tel.commit_barrier_epoch([delta], None, None);
-                return Ok(executive::LevelResult::new(
-                    executive::LevelVerdict::Unknown,
-                    executive::StopReason::WorkLimit,
-                    tel,
-                ));
+                if is_cancelled_atomic(cancel_atomic) {
+                    delta.clock_delta = Some(work_clock.take_delta());
+                    tel.commit_barrier_epoch([delta], None, None);
+                    return Ok(executive::LevelResult::new(
+                        executive::LevelVerdict::Unknown,
+                        executive::StopReason::Cancelled,
+                        tel,
+                    ));
+                }
+                return Err(executive::ExecutiveError::Invariant(invariant::Error::new(
+                    &"milp_mip::executive::pure_lp::missing_primals",
+                )));
             };
             let id_postsolve = postsolve::Postsolve::identity();
             let mut eval_ctx =
@@ -194,15 +272,28 @@ pub fn solve_pure_lp(
                     res.crossover = saved_crossover;
                     Ok(res)
                 }
-                candidate::EvaluationOutcome::Rejected { .. } => {
+                candidate::EvaluationOutcome::Rejected { reason, .. } => {
                     let dual_bound = lp_outcome.bound().map(|b| b.clone() + &offset_rat);
+                    let stop_reason = if matches!(reason, candidate::RejectionReason::Cancelled) {
+                        executive::StopReason::Cancelled
+                    } else if cfg
+                        .work
+                        .work_limit
+                        .is_some_and(|limit| work_clock.spent_raw() >= limit)
+                    {
+                        executive::StopReason::WorkLimit
+                    } else {
+                        return Err(executive::ExecutiveError::Invariant(invariant::Error::new(
+                            &"milp_mip::executive::pure_lp::candidate_rejected",
+                        )));
+                    };
                     if let Some(ref b) = dual_bound {
                         tel.set_root_dual_bound(b.clone());
                     }
                     tel.commit_barrier_epoch([delta], dual_bound.clone(), None);
                     let mut res = executive::LevelResult::new(
                         executive::LevelVerdict::Unknown,
-                        executive::StopReason::WorkLimit,
+                        stop_reason,
                         tel,
                     );
                     res.dual_bound = dual_bound;
@@ -304,6 +395,10 @@ fn infeasible_result(
         executive::StopReason::Completed,
         tel,
     )
+}
+
+fn is_cancelled_atomic(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
 fn integral_ray_from_lp(

@@ -166,6 +166,9 @@ pub enum Violation {
     /// Unscaled MPS check was requested on a trivially infeasible model with no lowered model.
     #[error("loaded MPS model was proven trivially infeasible at load time")]
     TriviallyInfeasible,
+    /// Unclassified core verification failure.
+    #[error("{0}")]
+    Other(String),
 }
 
 impl Violation {
@@ -215,10 +218,7 @@ impl Violation {
             core_check::Violation::UnknownObjective { level, objective } => {
                 Self::UnknownObjective { level, objective }
             }
-            other => Self::UnknownColumn {
-                column: 0,
-                num_columns: usize::from(other.to_string().is_empty()),
-            },
+            other => Self::Other(other.to_string()),
         }
     }
 }

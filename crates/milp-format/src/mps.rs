@@ -194,6 +194,78 @@ impl Mps {
         lowering::boxing::Boxing::new(self).kinds()
     }
 
+    /// Returns `true` if any column is marked integer or binary.
+    pub fn has_integers(&self) -> bool {
+        self.kinds().contains(&core_raw::RawVarKind::Integer)
+    }
+
+    /// Returns the sorted zero-based indices of all integer or binary columns.
+    pub fn integer_indices(&self) -> Vec<usize> {
+        self.kinds()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, kind)| (kind == core_raw::RawVarKind::Integer).then_some(idx))
+            .collect()
+    }
+
+    /// Returns a continuous relaxation copy of this MPS problem with all integer markers and
+    /// `LI`/`UI`/`BV` bounds converted to continuous `LO`/`UP` bounds.
+    pub fn relax_integrality(&self) -> Mps {
+        let columns: Vec<Column> = self
+            .columns()
+            .iter()
+            .map(|col| Column {
+                name: col.name.clone(),
+                kind: core_raw::RawVarKind::Continuous,
+                entries: col.entries.clone(),
+            })
+            .collect();
+
+        let mut bounds = Vec::with_capacity(self.bounds().len());
+        for b in self.bounds() {
+            match b.kind {
+                Limit::IntegerLower => bounds.push(Bound {
+                    column: b.column,
+                    kind: Limit::Lower,
+                    value: b.value.clone(),
+                }),
+                Limit::IntegerUpper => bounds.push(Bound {
+                    column: b.column,
+                    kind: Limit::Upper,
+                    value: b.value.clone(),
+                }),
+                Limit::Binary => {
+                    bounds.push(Bound {
+                        column: b.column,
+                        kind: Limit::Lower,
+                        value: Some(decimal::Decimal::integer(0)),
+                    });
+                    bounds.push(Bound {
+                        column: b.column,
+                        kind: Limit::Upper,
+                        value: Some(decimal::Decimal::integer(1)),
+                    });
+                }
+                other => bounds.push(Bound {
+                    column: b.column,
+                    kind: other,
+                    value: b.value.clone(),
+                }),
+            }
+        }
+
+        let sections = Sections::new(
+            self.rows().to_vec(),
+            columns,
+            self.rhs().to_vec(),
+            self.ranges().to_vec(),
+            bounds,
+        );
+        Mps::new(self.name().to_owned(), self.sense(), sections)
+            .with_objname(self.objname().map(ToOwned::to_owned))
+            .with_infinity(self.infinity().clone())
+    }
+
     /// Returns the objective's constant offset in the file's sense (the negated last `RHS` entry
     /// on the primary objective row, unaffected by `infinity`).
     pub fn constant(&self) -> decimal::Decimal {

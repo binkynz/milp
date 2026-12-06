@@ -19,6 +19,8 @@
     doc = "Enable Cargo feature `vipr` to write `.vipr` proof files, export multi-level proof directories, and run the built-in exact VIPR verifier."
 )]
 
+#[cfg(feature = "vipr")]
+use std::collections::BTreeSet;
 use std::fmt;
 #[cfg(feature = "vipr")]
 use std::fmt::Write as _;
@@ -26,16 +28,12 @@ use std::fmt::Write as _;
 use std::fs;
 #[cfg(feature = "vipr")]
 use std::path::Path;
-
-use thiserror::Error;
-
-#[cfg(feature = "vipr")]
-use std::collections::BTreeSet;
 #[cfg(feature = "vipr")]
 use std::sync::Arc;
 
 #[cfg(feature = "vipr")]
 use sha2::Digest as _;
+use thiserror::Error;
 
 #[cfg(feature = "vipr")]
 use milp_core::model::{column, level, problem};

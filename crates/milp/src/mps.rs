@@ -95,12 +95,14 @@ impl LoadedMps {
         self.raw_model.rows.len()
     }
 
-    /// Returns `true` if lossless rescaling transformed columns, objective offset, or multipliers.
+    /// Returns `true` if lossless rescaling transformed columns, objective offset, or multipliers,
+    /// or introduced synthetic slack/constant columns.
     #[must_use]
     pub fn is_scaled(&self) -> bool {
-        self.lowered
-            .as_ref()
-            .is_some_and(|l| !l.rescale.is_identity())
+        self.lowered.as_ref().is_some_and(|l| {
+            !l.rescale.is_unscaled_coefficients()
+                || l.model.num_vars() != self.raw_model.columns.len()
+        })
     }
 
     /// Looks up a variable handle by exact MPS column name.
