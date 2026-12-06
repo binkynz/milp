@@ -17,52 +17,70 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use rand::{Rng as _, SeedableRng as _};
+use rand_chacha::ChaCha8Rng;
 
-use milp_format::instance;
 use milp_simplex::engine::{self, settings};
 use milp_simplex::model::builder;
 use milp_simplex::{bound, column, outcome, row, solve, term};
-use milp_testkit::generator;
 
 struct BuiltLp {
     model: Arc<milp_simplex::model::Model>,
     cols: Vec<column::Id>,
 }
 
-fn build_simplex_lp(inst: &instance::Instance) -> Option<BuiltLp> {
+fn build_random_simplex_lp(seed: u64, rows: usize, cols: usize) -> Option<BuiltLp> {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut b = builder::Builder::new();
-    let mut cols = Vec::with_capacity(inst.columns.len());
-    for c in &inst.columns {
-        cols.push(b.column(column::Bounds::new(c.lower, c.upper).ok()?).ok()?);
+    let mut col_ids = Vec::with_capacity(cols);
+    let mut witness = Vec::with_capacity(cols);
+    for _ in 0..cols {
+        let lower = rng.gen_range(-2_i64..=1);
+        let upper = lower + rng.gen_range(2_i64..=6);
+        let w = rng.gen_range(lower..=upper);
+        witness.push(w);
+        col_ids.push(b.column(column::Bounds::new(lower, upper).ok()?).ok()?);
     }
-    for r in &inst.rows {
-        let terms = term::Terms::from_values(
-            r.terms
-                .iter()
-                .filter_map(|t| cols.get(t.column as usize).map(|&id| (id, t.value))),
-        )
-        .ok()?;
-        let range = match r.range {
-            instance::Range::Equal(v) => row::Range::Equal(v),
-            instance::Range::AtLeast(v) => row::Range::AtLeast(v),
-            instance::Range::AtMost(v) => row::Range::AtMost(v),
-            instance::Range::Between { lower, upper } => row::Range::between(lower, upper).ok()?,
+
+    for _ in 0..rows {
+        let mut pairs = Vec::new();
+        let mut activity = 0_i128;
+        for (idx, &cid) in col_ids.iter().enumerate() {
+            if rng.gen_bool(0.45) || (pairs.is_empty() && idx + 1 == cols) {
+                let mag = rng.gen_range(1_i64..=5);
+                let coeff = if rng.gen_bool(0.5) { mag } else { -mag };
+                pairs.push((cid, coeff));
+                let w = witness.get(idx).copied().unwrap_or(0);
+                activity += i128::from(coeff) * i128::from(w);
+            }
+        }
+        let act = i64::try_from(activity).ok()?;
+        let slack_lo = rng.gen_range(1_i64..=6);
+        let slack_hi = rng.gen_range(1_i64..=6);
+        let range = match rng.gen_range(0_u8..4) {
+            0 => row::Range::AtMost(act.saturating_add(slack_hi)),
+            1 => row::Range::AtLeast(act.saturating_sub(slack_lo)),
+            2 => row::Range::between(act.saturating_sub(slack_lo), act.saturating_add(slack_hi))
+                .ok()?,
+            _ => row::Range::Equal(act),
         };
+        let terms = term::Terms::from_values(pairs).ok()?;
         b.row(terms, range).ok()?;
     }
-    let obj_terms = term::Terms::from_values(
-        inst.objectives
-            .first()
-            .into_iter()
-            .flat_map(|o| &o.terms)
-            .filter_map(|t| cols.get(t.column as usize).map(|&id| (id, t.value))),
-    )
-    .ok()?;
+
+    let obj_pairs: Vec<(column::Id, i64)> = col_ids
+        .iter()
+        .filter_map(|&cid| {
+            let cost = rng.gen_range(-6_i64..=6);
+            (cost != 0).then_some((cid, cost))
+        })
+        .collect();
+    let obj_terms = term::Terms::from_values(obj_pairs).ok()?;
     let (b, _) = b.objective(obj_terms).ok()?;
 
     Some(BuiltLp {
         model: Arc::new(b.build()),
-        cols,
+        cols: col_ids,
     })
 }
 
@@ -80,8 +98,7 @@ fn bench_cold_solve(c: &mut Criterion) {
     let mut group = c.benchmark_group("simplex_kernels/cold_solve");
 
     for &(rows, cols, seed) in &[(20_usize, 30_usize, 11_u64), (40_usize, 60_usize, 29_u64)] {
-        let inst = generator::random_lp(seed, rows, cols);
-        let Some(built) = build_simplex_lp(&inst) else {
+        let Some(built) = build_random_simplex_lp(seed, rows, cols) else {
             continue;
         };
 
@@ -107,27 +124,21 @@ fn bench_cold_solve(c: &mut Criterion) {
 }
 
 fn bench_warm_branch_and_undo(c: &mut Criterion) {
-    let inst = generator::random_lp(17, 25, 40);
-    let Some(built) = build_simplex_lp(&inst) else {
+    let Some(built) = build_random_simplex_lp(17, 25, 40) else {
         return;
     };
 
     let mut eng = engine::Engine::new(Arc::clone(&built.model), settings::Settings::default());
     let req = default_request(solve::Bound::Each);
-    let solved_values: Vec<(column::Id, f64)> = match eng.solve(req) {
-        Ok(outcome::Outcome::Optimal(view)) => built
-            .cols
-            .iter()
-            .copied()
-            .filter_map(|col| Some((col, view.value(col)?)))
-            .collect(),
-        _ => Vec::new(),
-    };
-    let branch_target = solved_values.into_iter().find_map(|(col, val)| {
+    let branch_target = built.cols.iter().copied().find_map(|col| {
         let bnd = eng.bounds(bound::Target::Column(col))?;
-        let mid = val.floor() as i64;
-        if mid >= bnd.lower() && mid < bnd.upper() {
-            Some((col, mid))
+        let mid = ((i128::from(bnd.lower()) + i128::from(bnd.upper())) / 2).clamp(
+            i128::from(bnd.lower()),
+            i128::from(bnd.upper()).saturating_sub(1),
+        );
+        let split = i64::try_from(mid).ok()?;
+        if split >= bnd.lower() && split < bnd.upper() {
+            Some((col, split))
         } else {
             None
         }
@@ -156,13 +167,11 @@ fn bench_warm_branch_and_undo(c: &mut Criterion) {
 }
 
 fn bench_cut_append_and_resolve(c: &mut Criterion) {
-    let inst = generator::random_lp(31, 20, 30);
-    let Some(built) = build_simplex_lp(&inst) else {
+    let Some(built) = build_random_simplex_lp(31, 20, 30) else {
         return;
     };
     let req = default_request(solve::Bound::Each);
 
-    // Prepare a valid cut term over the first three columns.
     let cut_terms = term::Terms::from_values(
         built
             .cols

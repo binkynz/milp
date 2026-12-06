@@ -278,11 +278,22 @@ pub fn check_mps(
     solution: &solve::Solution,
     mode: CheckMode,
 ) -> Result<Vec<exact::Rational>, Violation> {
-    let raw_point: Vec<number::Rational> = solution
-        .as_slice()
-        .iter()
-        .map(exact::Rational::to_number)
-        .collect();
+    check_mps_point(loaded, solution.as_slice(), mode)
+}
+
+/// Independently verifies a dense rational `point` vector (in canonical MPS variable order) in
+/// exact rational arithmetic against the original unscaled MPS formulation inside `loaded`.
+///
+/// On success, returns the exact unscaled objective values in the MPS file's original sense and
+/// units (including constant offset).
+#[cfg(feature = "mps")]
+#[cfg_attr(docsrs, doc(cfg(feature = "mps")))]
+pub fn check_mps_point(
+    loaded: &mps::LoadedMps,
+    point: &[exact::Rational],
+    mode: CheckMode,
+) -> Result<Vec<exact::Rational>, Violation> {
+    let raw_point: Vec<number::Rational> = point.iter().map(exact::Rational::to_number).collect();
     let vals = core_check::check_raw(loaded.raw_model(), &raw_point, mode.to_core())
         .map_err(Violation::from_core)?;
 

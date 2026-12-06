@@ -1,123 +1,89 @@
-//! Exact solution checking (`milp check`), VIPR proof verification (`milp verify`), and exact
-//! `.sol` / `.json` solution file reading and writing.
+//! Exact solution checking (`milp check`) via `milp::check` + `milp_format::sol` and VIPR
+//! proof verification (`milp verify`) via `milp::certificate::verify_vipr`.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs;
-use std::io::Read as _;
-use std::path::Path;
 use std::process::ExitCode;
-use std::str::FromStr as _;
 
-use flate2::read::GzDecoder;
-use num_rational::BigRational;
-use num_traits::Zero as _;
-use serde::{Deserialize, Serialize};
-
-use milp_exact::decimal;
-use milp_format::entry;
-use milp_format::mps;
-use milp_format::vipr::checker as vipr_checker;
-use milp_testkit::checker;
-
-use crate::{CheckArgs, VerifyArgs};
-
-/// Parsed solution vector and optional claimed objective value.
-#[derive(Clone, Debug)]
-pub struct ParsedSolution {
-    pub claimed_objective: Option<BigRational>,
-    pub assignments: BTreeMap<String, BigRational>,
-}
-
-#[derive(Serialize)]
-struct CheckJson {
-    file: String,
-    solution: String,
-    valid: bool,
-    objective: Option<String>,
-    claimed_objective: Option<String>,
-    error: Option<String>,
-}
-
-#[derive(Serialize)]
-struct VerifyJson {
-    file: String,
-    proof: String,
-    valid: bool,
-    error: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct JsonSolutionFile {
-    objective: Option<String>,
-    values: BTreeMap<String, String>,
-}
-
+use milp::{certificate, check, exact, mps as facade_mps};
+use milp_exact::number;
+use milp_format::{mps, sol};
 /// Executes `milp check <file> <solution>`.
-pub fn run_check(args: CheckArgs) -> Result<ExitCode, String> {
-    let parsed_mps = mps::Mps::read(&args.file)
-        .map_err(|e| format!("reading MPS {}: {e}", args.file.display()))?;
-    let sol = read_solution_file(&args.solution)?;
+pub fn run_check(args: crate::CheckArgs) -> Result<ExitCode, crate::CliError> {
+    let loaded =
+        facade_mps::load_file(&args.file).map_err(|e| crate::CliError::Mps(e.to_string()))?;
+    let record = sol::read_file(&args.solution).map_err(|e| {
+        crate::CliError::Solution(format!("reading solution {}: {e}", args.solution.display()))
+    })?;
 
-    let mut values = Vec::with_capacity(parsed_mps.columns().len());
-    let mut known_cols = BTreeMap::new();
-    for (idx, col) in parsed_mps.columns().iter().enumerate() {
-        known_cols.insert(col.name.as_str(), idx);
-        let val = sol
-            .assignments
-            .get(&col.name)
-            .cloned()
-            .unwrap_or_else(BigRational::zero);
-        values.push(val);
-    }
-    for (name, val) in &sol.assignments {
-        if !known_cols.contains_key(name.as_str()) && !val.is_zero() {
-            let err = format!("unknown nonzero variable '{name}' = {val} in solution");
-            return finish_check(&args, None, sol.claimed_objective.as_ref(), Some(err));
-        }
-    }
-
-    let integrality = if args.relaxed {
-        entry::Integrality::Relaxed
-    } else {
-        entry::Integrality::Kept
-    };
-    let checker = checker::MpsChecker::new(&parsed_mps);
-    match checker.check_feasible_with_integrality(&values, integrality) {
-        Ok(obj) => {
-            if let Some(claimed) = &sol.claimed_objective
-                && *claimed != obj
-            {
-                let err = format!("claimed objective {claimed} differs from recomputed {obj}");
-                return finish_check(&args, Some(&obj), Some(claimed), Some(err));
+    let mut point = vec![exact::Rational::zero(); loaded.num_vars()];
+    let mut known_names = BTreeSet::new();
+    for (name, var) in loaded.vars() {
+        known_names.insert(name.to_owned());
+        if let Some(raw_val) = record.values.get(name) {
+            let val = core_to_facade_rational(raw_val)?;
+            if let Some(slot) = point.get_mut(var.index()) {
+                *slot = val;
             }
-            finish_check(&args, Some(&obj), sol.claimed_objective.as_ref(), None)
         }
-        Err(rej) => finish_check(
-            &args,
-            None,
-            sol.claimed_objective.as_ref(),
-            Some(rej.to_string()),
-        ),
+    }
+
+    for (name, val) in &record.values {
+        if !known_names.contains(name) && !val.is_zero() {
+            let err = format!("unknown nonzero variable '{name}' = {val} in solution");
+            let claimed = record
+                .objective
+                .as_ref()
+                .map(core_to_facade_rational)
+                .transpose()?;
+            return finish_check(&args, None, claimed.as_ref(), Some(err));
+        }
+    }
+
+    let claimed = record
+        .objective
+        .as_ref()
+        .map(core_to_facade_rational)
+        .transpose()?;
+    let mode = if args.relaxed {
+        check::CheckMode::Relaxed
+    } else {
+        check::CheckMode::Integral
+    };
+
+    match check::check_mps_point(&loaded, &point, mode) {
+        Ok(objs) => {
+            let obj = objs.first().cloned().unwrap_or_else(exact::Rational::zero);
+            if let Some(claimed_obj) = &claimed
+                && *claimed_obj != obj
+            {
+                let err = format!("claimed objective {claimed_obj} differs from recomputed {obj}");
+                return finish_check(&args, Some(&obj), Some(claimed_obj), Some(err));
+            }
+            finish_check(&args, Some(&obj), claimed.as_ref(), None)
+        }
+        Err(violation) => finish_check(&args, None, claimed.as_ref(), Some(violation.to_string())),
     }
 }
 
 fn finish_check(
-    args: &CheckArgs,
-    objective: Option<&BigRational>,
-    claimed: Option<&BigRational>,
+    args: &crate::CheckArgs,
+    objective: Option<&exact::Rational>,
+    claimed: Option<&exact::Rational>,
     error: Option<String>,
-) -> Result<ExitCode, String> {
+) -> Result<ExitCode, crate::CliError> {
     let valid = error.is_none();
     if args.json {
-        let doc = CheckJson {
-            file: args.file.display().to_string(),
-            solution: args.solution.display().to_string(),
-            valid,
-            objective: objective.map(ToString::to_string),
-            claimed_objective: claimed.map(ToString::to_string),
-            error,
-        };
-        let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+        let doc = serde_json::json!({
+            "file": args.file.display().to_string(),
+            "solution": args.solution.display().to_string(),
+            "valid": valid,
+            "objective": objective.map(ToString::to_string),
+            "claimed_objective": claimed.map(ToString::to_string),
+            "error": error,
+        });
+        let text = serde_json::to_string_pretty(&doc)
+            .map_err(|e| crate::CliError::Format(format!("serializing JSON output: {e}")))?;
         println!("{text}");
     } else if valid {
         println!(
@@ -136,15 +102,17 @@ fn finish_check(
 }
 
 /// Executes `milp verify <file> <proof.vipr>`.
-pub fn run_verify(args: VerifyArgs) -> Result<ExitCode, String> {
+pub fn run_verify(args: crate::VerifyArgs) -> Result<ExitCode, crate::CliError> {
     let parsed_mps = mps::Mps::read(&args.file)
-        .map_err(|e| format!("reading MPS {}: {e}", args.file.display()))?;
-    let proof_text = fs::read_to_string(&args.proof)
-        .map_err(|e| format!("reading proof {}: {e}", args.proof.display()))?;
+        .map_err(|e| crate::CliError::Mps(format!("reading MPS {}: {e}", args.file.display())))?;
+    let proof_text = fs::read_to_string(&args.proof).map_err(|source| crate::CliError::Io {
+        path: args.proof.display().to_string(),
+        source,
+    })?;
 
-    let mut err = match vipr_checker::Checker::new(&proof_text).check() {
-        vipr_checker::Verdict::Accepted => None,
-        vipr_checker::Verdict::Rejected(reason) => Some(reason),
+    let mut err = match certificate::verify_vipr(&proof_text) {
+        Ok(()) => None,
+        Err(e) => Some(e.to_string()),
     };
 
     // Cross-check the VIPR VAR/OBJ header against the MPS problem's column count and sense.
@@ -154,13 +122,14 @@ pub fn run_verify(args: VerifyArgs) -> Result<ExitCode, String> {
 
     let valid = err.is_none();
     if args.json {
-        let doc = VerifyJson {
-            file: args.file.display().to_string(),
-            proof: args.proof.display().to_string(),
-            valid,
-            error: err,
-        };
-        let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+        let doc = serde_json::json!({
+            "file": args.file.display().to_string(),
+            "proof": args.proof.display().to_string(),
+            "valid": valid,
+            "error": err,
+        });
+        let text = serde_json::to_string_pretty(&doc)
+            .map_err(|e| crate::CliError::Format(format!("serializing JSON output: {e}")))?;
         println!("{text}");
     } else if valid {
         println!("verify: ACCEPTED");
@@ -207,110 +176,13 @@ fn verify_vipr_matches_mps(file: &mps::Mps, proof: &str) -> Option<String> {
     None
 }
 
-/// Writes an exact solution to `path` (`.json` if extension is `json`, otherwise `.sol`).
-pub fn write_solution_file(
-    path: &Path,
-    objective: Option<&BigRational>,
-    assignments: &[(String, BigRational)],
-) -> Result<(), String> {
-    if path.extension().and_then(|e| e.to_str()) == Some("json") {
-        let doc = JsonSolutionFile {
-            objective: objective.map(ToString::to_string),
-            values: assignments
-                .iter()
-                .map(|(k, v)| (k.clone(), v.to_string()))
-                .collect(),
-        };
-        let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
-        return fs::write(path, format!("{text}\n"))
-            .map_err(|e| format!("writing {}: {e}", path.display()));
+fn core_to_facade_rational(val: &number::Rational) -> Result<exact::Rational, crate::CliError> {
+    if let Some((num, den)) = val.as_ratio_i128() {
+        return exact::Rational::new(num, den)
+            .map_err(|e| crate::CliError::Solution(format!("converting rational {val}: {e}")));
     }
 
-    let mut out = String::new();
-    if let Some(obj) = objective {
-        out.push_str(&format!("=obj= {obj}\n"));
-    }
-    for (name, val) in assignments {
-        if !val.is_zero() {
-            out.push_str(&format!("{name} {val}\n"));
-        }
-    }
-    fs::write(path, out).map_err(|e| format!("writing {}: {e}", path.display()))
-}
-
-/// Reads an exact solution from `.sol`, `.sol.gz`, or `.json`.
-pub fn read_solution_file(path: &Path) -> Result<ParsedSolution, String> {
-    let text = if path.extension().and_then(|e| e.to_str()) == Some("gz") {
-        let bytes = fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-        let mut s = String::new();
-        GzDecoder::new(bytes.as_slice())
-            .read_to_string(&mut s)
-            .map_err(|e| format!("decompressing {}: {e}", path.display()))?;
-        s
-    } else {
-        fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?
-    };
-
-    if path.extension().and_then(|e| e.to_str()) == Some("json") {
-        let doc: JsonSolutionFile = serde_json::from_str(&text)
-            .map_err(|e| format!("parsing JSON solution {}: {e}", path.display()))?;
-        let claimed_objective = doc
-            .objective
-            .as_deref()
-            .map(parse_exact_number)
-            .transpose()?;
-        let mut assignments = BTreeMap::new();
-        for (name, raw) in doc.values {
-            assignments.insert(name, parse_exact_number(&raw)?);
-        }
-        return Ok(ParsedSolution {
-            claimed_objective,
-            assignments,
-        });
-    }
-
-    let mut claimed_objective = None;
-    let mut assignments = BTreeMap::new();
-    for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut parts = trimmed.split_whitespace();
-        let Some(name) = parts.next() else {
-            continue;
-        };
-        let Some(raw) = parts.next() else {
-            return Err(format!(
-                "{}:{}: expected `<name> <value>`",
-                path.display(),
-                idx + 1
-            ));
-        };
-        if name == "=obj=" {
-            claimed_objective = Some(parse_exact_number(raw)?);
-        } else if name.starts_with('=') {
-            continue;
-        } else {
-            assignments.insert(name.to_owned(), parse_exact_number(raw)?);
-        }
-    }
-
-    Ok(ParsedSolution {
-        claimed_objective,
-        assignments,
-    })
-}
-
-/// Parses an exact rational (`p/q`) or decimal (`-12.34e-5`) number into [`BigRational`].
-pub fn parse_exact_number(raw: &str) -> Result<BigRational, String> {
-    let trimmed = raw.trim();
-    if trimmed.contains('/') {
-        return BigRational::from_str(trimmed)
-            .map_err(|_| format!("invalid rational value '{trimmed}'"));
-    }
-    trimmed
-        .parse::<decimal::Decimal>()
-        .map(|d| d.rational())
-        .map_err(|_| format!("invalid decimal value '{trimmed}'"))
+    val.to_string()
+        .parse::<exact::Rational>()
+        .map_err(|e| crate::CliError::Solution(format!("converting rational {val}: {e}")))
 }

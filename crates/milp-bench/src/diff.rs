@@ -1,30 +1,48 @@
-//! Paired benchmark ledger comparison (`milp bench diff`) and Netlib/MIPLIB regression gates.
+//! Paired benchmark ledger comparison (`milp-bench diff`) and Netlib/MIPLIB regression gates.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
-
-use crate::DiffArgs;
-use crate::bench_cmd::BenchRow;
-
 /// Aggregate summary counters across a paired set of benchmark rows.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SummaryCounts {
+    /// Total rows tallied.
     pub total: usize,
+    /// Rows with `verdict == "exact"`.
     pub exact: usize,
+    /// Rows with `verdict == "exact"` or `"pass"`.
     pub proven: usize,
+    /// Rows with a finite primal objective.
     pub inc: usize,
+    /// Rows with a finite dual bound.
     pub bnd: usize,
+    /// Rows with `verdict == "wrong"` or `"error"`.
     pub wrong: usize,
+    /// Rows with `timeout` status/verdict.
     pub timeout: usize,
 }
 
 impl SummaryCounts {
-    fn tally(rows: &[&BenchRow]) -> SummaryCounts {
-        let mut c = SummaryCounts {
+    /// Creates zeroed [`SummaryCounts`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            total: 0,
+            exact: 0,
+            proven: 0,
+            inc: 0,
+            bnd: 0,
+            wrong: 0,
+            timeout: 0,
+        }
+    }
+
+    fn tally(rows: &[&crate::BenchRow]) -> Self {
+        let mut c = Self {
             total: rows.len(),
-            ..SummaryCounts::default()
+            ..Self::new()
         };
         for r in rows {
             if r.verdict == "exact" {
@@ -50,10 +68,12 @@ impl SummaryCounts {
     }
 }
 
-/// Parses a unified benchmark TSV ledger file into [`BenchRow`] entries.
-pub fn read_tsv(path: &Path) -> Result<Vec<BenchRow>, String> {
-    let text =
-        fs::read_to_string(path).map_err(|e| format!("reading ledger {}: {e}", path.display()))?;
+/// Parses a unified benchmark TSV ledger file into [`crate::BenchRow`] entries.
+pub fn read_tsv(path: &Path) -> Result<Vec<crate::BenchRow>, crate::BenchError> {
+    let text = fs::read_to_string(path).map_err(|source| crate::BenchError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
     let mut rows = Vec::new();
     let mut saw_header = false;
     for (idx, line) in text.lines().enumerate() {
@@ -65,13 +85,14 @@ pub fn read_tsv(path: &Path) -> Result<Vec<BenchRow>, String> {
             saw_header = true;
             continue;
         }
-        rows.push(BenchRow::parse_tsv_line(line, idx + 1)?);
+        rows.push(crate::BenchRow::parse_tsv_line(line, idx + 1)?);
     }
 
     Ok(rows)
 }
 
 /// Regression gate applied by [`evaluate_diff`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Gate {
     /// Report paired metrics without asserting a suite gate.
@@ -84,6 +105,7 @@ pub enum Gate {
 }
 
 /// Summary of a paired ledger comparison.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct DiffSummary {
     /// Number of paired `(suite, instance)` rows present in both ledgers.
@@ -106,21 +128,23 @@ pub struct DiffSummary {
     pub gains: Vec<String>,
     /// Formatted outcome regressions from base to candidate.
     pub losses: Vec<String>,
+    /// Formatted objective/status flips detected between base and candidate.
+    pub flips: Vec<String>,
     /// Descriptions of violated gate assertions, empty when passing.
     pub gate_failures: Vec<String>,
 }
 
 /// Evaluates paired benchmark rows and optional regression gate checks.
 pub fn evaluate_diff(
-    base_rows: &[BenchRow],
-    cand_rows: &[BenchRow],
+    base_rows: &[crate::BenchRow],
+    cand_rows: &[crate::BenchRow],
     gate: Gate,
-) -> Result<DiffSummary, String> {
-    let base_map: BTreeMap<(String, String), &BenchRow> = base_rows
+) -> Result<DiffSummary, crate::BenchError> {
+    let base_map: BTreeMap<(String, String), &crate::BenchRow> = base_rows
         .iter()
         .map(|r| ((r.suite.clone(), r.instance.clone()), r))
         .collect();
-    let cand_map: BTreeMap<(String, String), &BenchRow> = cand_rows
+    let cand_map: BTreeMap<(String, String), &crate::BenchRow> = cand_rows
         .iter()
         .map(|r| ((r.suite.clone(), r.instance.clone()), r))
         .collect();
@@ -129,6 +153,7 @@ pub fn evaluate_diff(
     let mut paired_cand = Vec::new();
     let mut gains = Vec::new();
     let mut losses = Vec::new();
+    let mut flips = Vec::new();
     let mut wall_log_sum = 0.0_f64;
     let mut wall_pairs = 0_usize;
     let mut common_exact_count = 0_usize;
@@ -157,6 +182,10 @@ pub fn evaluate_diff(
             common_exact_log_sum += ratio_ln;
         }
 
+        if let Some(flip_msg) = detect_flip(&label, b, c) {
+            flips.push(flip_msg);
+        }
+
         let b_rank = row_rank(b);
         let c_rank = row_rank(c);
         if c_rank > b_rank {
@@ -173,7 +202,9 @@ pub fn evaluate_diff(
     }
 
     if paired_base.is_empty() {
-        return Err("no overlapping instances between base and candidate ledgers".to_owned());
+        return Err(crate::BenchError::Ledger(
+            "no overlapping instances between base and candidate ledgers".to_owned(),
+        ));
     }
 
     let base_counts = SummaryCounts::tally(&paired_base);
@@ -191,6 +222,11 @@ pub fn evaluate_diff(
 
     let all_cand_wrong = cand_rows.iter().filter(|r| r.is_wrong()).count();
     let mut gate_failures = Vec::new();
+    for flip in &flips {
+        if gate != Gate::None {
+            gate_failures.push(format!("status/objective flip detected: {}", flip.trim()));
+        }
+    }
     match gate {
         Gate::None => {}
         Gate::Netlib => {
@@ -259,12 +295,13 @@ pub fn evaluate_diff(
         common_exact_geomean_ratio,
         gains,
         losses,
+        flips,
         gate_failures,
     })
 }
 
-/// Executes `milp bench diff <base.tsv> <cand.tsv> [--gate-netlib|--gate-miplib]`.
-pub fn run_diff(args: DiffArgs) -> Result<ExitCode, String> {
+/// Executes `milp-bench diff <base.tsv> <cand.tsv> [--gate-netlib|--gate-miplib]`.
+pub fn run_diff(args: crate::DiffArgs) -> Result<ExitCode, crate::BenchError> {
     let base_rows = read_tsv(&args.base)?;
     let cand_rows = read_tsv(&args.cand)?;
     let gate = if args.gate_netlib {
@@ -330,6 +367,12 @@ pub fn run_diff(args: DiffArgs) -> Result<ExitCode, String> {
             println!("{line}");
         }
     }
+    if !summary.flips.is_empty() {
+        println!("flips ({}):", summary.flips.len());
+        for line in &summary.flips {
+            println!("{line}");
+        }
+    }
 
     if !summary.gate_failures.is_empty() {
         for reason in &summary.gate_failures {
@@ -341,7 +384,31 @@ pub fn run_diff(args: DiffArgs) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn row_rank(row: &BenchRow) -> i32 {
+fn detect_flip(label: &str, base: &crate::BenchRow, cand: &crate::BenchRow) -> Option<String> {
+    let base_inf = base.status == "infeasible";
+    let cand_inf = cand.status == "infeasible";
+    let base_feas = matches!(base.status.as_str(), "optimal" | "feasible" | "unbounded");
+    let cand_feas = matches!(cand.status.as_str(), "optimal" | "feasible" | "unbounded");
+    if (base_inf && cand_feas) || (cand_inf && base_feas) {
+        return Some(format!(
+            "  ! {label}: feasibility flip {} -> {}",
+            base.status, cand.status
+        ));
+    }
+
+    let base_opt = base.status == "optimal" && base.objective != "-";
+    let cand_opt = cand.status == "optimal" && cand.objective != "-";
+    if base_opt && cand_opt && base.objective != cand.objective {
+        return Some(format!(
+            "  ! {label}: optimal objective flip {} -> {}",
+            base.objective, cand.objective
+        ));
+    }
+
+    None
+}
+
+fn row_rank(row: &crate::BenchRow) -> i32 {
     if row.is_wrong() {
         return -2;
     }
@@ -364,11 +431,10 @@ fn row_rank(row: &BenchRow) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use crate::bench_cmd::BenchRow;
-    use crate::bench_cmd::diff::{Gate, evaluate_diff};
+    use crate::diff;
 
-    fn row(name: &str, status: &str, verdict: &str, wall_ms: u128) -> BenchRow {
-        BenchRow {
+    fn row(name: &str, status: &str, verdict: &str, wall_ms: u128) -> crate::BenchRow {
+        crate::BenchRow {
             suite: "netlib".to_owned(),
             instance: name.to_owned(),
             group: "netlib".to_owned(),
@@ -398,7 +464,7 @@ mod tests {
             row("afiro", "optimal", "exact", 50),
             row("ken-18", "unsolved", "unsolved", 2000),
         ];
-        let summary = evaluate_diff(&base, &cand, Gate::Netlib).unwrap();
+        let summary = diff::evaluate_diff(&base, &cand, diff::Gate::Netlib).unwrap();
         assert_eq!(summary.common_exact_count, 1);
         assert_eq!(summary.common_exact_base_ms, 100);
         assert_eq!(summary.common_exact_cand_ms, 50);
@@ -406,14 +472,25 @@ mod tests {
     }
 
     #[test]
-    fn netlib_gate_rejects_lost_exact_and_wrong() {
-        let base = vec![row("afiro", "optimal", "exact", 10)];
+    fn netlib_gate_rejects_lost_exact_wrong_and_objective_flips() {
+        let base = vec![crate::BenchRow {
+            objective: "-464.753".to_owned(),
+            ..row("afiro", "optimal", "exact", 10)
+        }];
         let cand_lost = vec![row("afiro", "unsolved", "unsolved", 10)];
-        let summary_lost = evaluate_diff(&base, &cand_lost, Gate::Netlib).unwrap();
+        let summary_lost = diff::evaluate_diff(&base, &cand_lost, diff::Gate::Netlib).unwrap();
         assert!(!summary_lost.gate_failures.is_empty());
 
         let cand_wrong = vec![row("afiro", "optimal", "wrong", 10)];
-        let summary_wrong = evaluate_diff(&base, &cand_wrong, Gate::Netlib).unwrap();
+        let summary_wrong = diff::evaluate_diff(&base, &cand_wrong, diff::Gate::Netlib).unwrap();
         assert!(!summary_wrong.gate_failures.is_empty());
+
+        let cand_flip = vec![crate::BenchRow {
+            objective: "-460.0".to_owned(),
+            ..row("afiro", "optimal", "exact", 10)
+        }];
+        let summary_flip = diff::evaluate_diff(&base, &cand_flip, diff::Gate::Netlib).unwrap();
+        assert_eq!(summary_flip.flips.len(), 1);
+        assert!(!summary_flip.gate_failures.is_empty());
     }
 }

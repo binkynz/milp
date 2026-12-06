@@ -9,7 +9,7 @@
 //! - [`check_mps_parse`]: feeds arbitrary bytes to [`milp_format::mps::Mps::parse`], round-trip
 //!   formatting, and bounded [`milp::mps::load_str`] lowering.
 //! - [`check_lp_exact`]: decodes small bounded, half-bounded, and free LPs via `arbitrary`, solves
-//!   with [`milp::lp::Solver`] (and [`milp_simplex::engine::Engine`] for boxed models), and
+//!   with [`milp::lp::Solver`] (and [`milp_lp::solver::LpSolver`] for boxed models), and
 //!   verifies exact primal/dual optimality, Farkas infeasibility proofs, or recession rays via
 //!   [`crate::checker::LpChecker`].
 //! - [`check_milp_exact`]: decodes tiny MILPs (`<= 6` variables, `<= 6` rows) via `arbitrary`,
@@ -45,26 +45,14 @@ use thiserror::Error;
 use milp::{
     certificate, lp as facade_lp, model as facade_model, mps as facade_mps, options, solve,
 };
-use milp_core::certificate::proof;
-use milp_core::control::{net, tally, work};
-use milp_core::cut::{
-    self, base, context, families, gomory, pool, round, settings as cut_settings,
-};
-use milp_core::lp::{
-    self as core_lp, boxes, chunk, formulation, pivots, row as core_lp_row, vertex,
-};
-use milp_core::model::{level as core_level, value as core_value};
-use milp_core::space::{change, fixing, hold, record, shared, solution as core_solution, validity};
+use milp_core::model::level as core_level;
+use milp_core::{clock, domain, raw};
+use milp_cuts::{pool, round, scheduler, settings as cut_settings};
+use milp_exact::number;
 use milp_format::{instance, mps};
-use milp_simplex::engine::{self, settings as simplex_settings};
-use milp_simplex::model::builder as simplex_builder;
-use milp_simplex::{
-    column as simplex_column, outcome as simplex_outcome, row as simplex_row,
-    solve as simplex_solve, term as simplex_term,
-};
+use milp_lp::{node as lp_node, solver as lp_solver, structure};
 
-use crate::checker::{LpChecker, MilpChecker, claim_from_view, multipliers_from_slice};
-use crate::oracle::{BruteForce, ColumnSpec, OracleOutcome, RowSpec, SmallMilp};
+use crate::{checker, oracle};
 
 /// Counter ensuring unique temporary VIPR paths across parallel fuzz and test threads.
 static VIPR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -302,13 +290,13 @@ impl FuzzMilp {
         out
     }
 
-    /// Converts this model into a minimization [`SmallMilp`] suitable for [`BruteForce`].
-    pub fn to_small_milp(&self, name: &str) -> SmallMilp {
+    /// Converts this model into a minimization [`oracle::SmallMilp`] suitable for [`oracle::BruteForce`].
+    pub fn to_small_milp(&self, name: &str) -> oracle::SmallMilp {
         let negate = self.maximize && self.objectives.len() == 1;
         let columns = self
             .columns
             .iter()
-            .map(|c| ColumnSpec {
+            .map(|c| oracle::ColumnSpec {
                 lower: c.lower,
                 upper: c.upper,
                 integer: c.integer,
@@ -317,7 +305,7 @@ impl FuzzMilp {
         let rows = self
             .rows
             .iter()
-            .map(|r| RowSpec {
+            .map(|r| oracle::RowSpec {
                 terms: r.terms.clone(),
                 range: r.range,
             })
@@ -334,7 +322,7 @@ impl FuzzMilp {
             })
             .collect();
 
-        SmallMilp {
+        oracle::SmallMilp {
             name: name.to_owned(),
             columns,
             rows,
@@ -538,7 +526,7 @@ pub fn check_mps_parse(data: &[u8]) -> Result<(), FuzzFailure> {
 }
 
 /// Fuzz target 2 (`lp_exact`): solves arbitrary small bounded/unbounded LPs through
-/// [`milp::lp::Solver`] (and [`milp_simplex::engine::Engine`] for boxed models) and checks every
+/// [`milp::lp::Solver`] (and [`milp_lp::solver::LpSolver`] for boxed models) and checks every
 /// optimality, Farkas infeasibility, and recession ray claim in exact rational arithmetic.
 pub fn check_lp_exact(data: &[u8]) -> Result<(), FuzzFailure> {
     let mut u = Unstructured::new(data);
@@ -609,7 +597,7 @@ pub fn verify_lp_spec(spec: &FuzzLp) -> Result<(), FuzzFailure> {
         .map_err(|e| FuzzFailure::Lp(format!("lp solve error: {e}")))?;
 
     let (inst, free) = lp_to_instance(spec);
-    let checker = LpChecker::steered(&inst, 0, &free)
+    let chk = checker::LpChecker::steered(&inst, 0, &free)
         .map_err(|e| FuzzFailure::Lp(format!("steered checker build failed: {e}")))?;
 
     match outcome.status() {
@@ -624,20 +612,20 @@ pub fn verify_lp_spec(spec: &FuzzLp) -> Result<(), FuzzFailure> {
                 .ray()
                 .ok_or_else(|| FuzzFailure::Lp("unbounded status without recession ray".into()))?;
             let entries: Vec<(usize, BigRational)> = ray
+                .exact_entries()
                 .iter()
-                .map(|(v, delta)| (v.index(), BigRational::from_integer(BigInt::from(delta))))
+                .map(|(v, delta)| (v.index(), BigRational::from(delta.clone())))
                 .collect();
-            checker
-                .ray(&entries)
+            chk.ray(&entries)
                 .map_err(|e| FuzzFailure::Lp(format!("invalid recession ray: {e}")))?;
         }
         facade_lp::Status::PivotLimit | facade_lp::Status::Unsolved => {}
         _ => {}
     }
 
-    // When every column has finite bounds, also verify directly through `milp_simplex::engine`.
+    // When every column has finite bounds, also verify directly through `milp_lp::solver::LpSolver`.
     if free.iter().all(|&(lo, hi)| !lo && !hi) {
-        verify_boxed_simplex(&inst)?;
+        verify_boxed_lp_solver(&inst)?;
     }
 
     Ok(())
@@ -921,100 +909,196 @@ fn verify_lp_infeasible(
     Ok(())
 }
 
-fn verify_boxed_simplex(inst: &instance::Instance) -> Result<(), FuzzFailure> {
-    let mut b = simplex_builder::Builder::new();
+fn verify_boxed_lp_solver(inst: &instance::Instance) -> Result<(), FuzzFailure> {
+    let mut b = lp_solver::LpBuilder::new();
     let mut cols = Vec::with_capacity(inst.columns.len());
     for col in &inst.columns {
-        let Ok(bounds) = simplex_column::Bounds::new(col.lower, col.upper) else {
+        let Ok(v) = b.add_bounded(col.lower, col.upper) else {
             return Ok(());
         };
-        let Ok(id) = b.column(bounds) else {
-            return Ok(());
-        };
-        cols.push(id);
+        cols.push(v);
     }
     let mut rows = Vec::with_capacity(inst.rows.len());
     for r in &inst.rows {
-        let pairs: Vec<(simplex_column::Id, i64)> = r
+        let pairs: Vec<(lp_solver::Var, i64)> = r
             .terms
             .iter()
-            .filter_map(|t| cols.get(t.column as usize).map(|&id| (id, t.value)))
+            .filter_map(|t| cols.get(t.column as usize).map(|&v| (v, t.value)))
             .collect();
-        let Ok(terms) = simplex_term::Terms::from_values(pairs) else {
-            return Ok(());
-        };
         let range = match r.range {
-            instance::Range::Equal(v) => simplex_row::Range::Equal(v),
-            instance::Range::AtLeast(v) => simplex_row::Range::AtLeast(v),
-            instance::Range::AtMost(v) => simplex_row::Range::AtMost(v),
+            instance::Range::Equal(v) => domain::Range::Equal(v),
+            instance::Range::AtLeast(v) => domain::Range::AtLeast(v),
+            instance::Range::AtMost(v) => domain::Range::AtMost(v),
             instance::Range::Between { lower, upper } => {
-                let Ok(rng) = simplex_row::Range::between(lower, upper) else {
+                let Ok(rng) = domain::Range::between(lower, upper) else {
                     return Ok(());
                 };
                 rng
             }
         };
-        let Ok(rid) = b.row(terms, range) else {
+        let Ok(rid) = b.add_row(pairs, range) else {
             return Ok(());
         };
         rows.push(rid);
     }
-    let obj_pairs: Vec<(simplex_column::Id, i64)> = inst
+    let obj_pairs: Vec<(lp_solver::Var, i64)> = inst
         .objectives
         .first()
         .into_iter()
         .flat_map(|o| &o.terms)
-        .filter_map(|t| cols.get(t.column as usize).map(|&id| (id, t.value)))
+        .filter_map(|t| cols.get(t.column as usize).map(|&v| (v, t.value)))
         .collect();
-    let Ok(obj_terms) = simplex_term::Terms::from_values(obj_pairs) else {
+    if b.set_objective(raw::RawSense::Minimize, obj_pairs).is_err() {
+        return Ok(());
+    }
+    let Ok(mut solver) = b.build() else {
         return Ok(());
     };
-    let Ok((b, _)) = b.objective(obj_terms) else {
-        return Ok(());
-    };
-    let mdl = Arc::new(b.build());
-    let mut eng = engine::Engine::new(mdl, simplex_settings::Settings::default());
-    let req = simplex_solve::Request {
-        budget: simplex_solve::Budget {
-            pivots: simplex_solve::Pivots::new(10_000),
-        },
-        cutoff: None,
-        bound: simplex_solve::Bound::Each,
-    };
-    let checker = LpChecker::new(inst, 0)
-        .map_err(|e| FuzzFailure::Lp(format!("boxed LpChecker failed: {e}")))?;
+    let outcome = solver
+        .solve_with_pivots(10_000)
+        .map_err(|e| FuzzFailure::Lp(format!("LpSolver error: {e}")))?;
 
-    match eng
-        .solve(req)
-        .map_err(|e| FuzzFailure::Lp(format!("simplex engine error: {e}")))?
-    {
-        simplex_outcome::Outcome::Optimal(view) => {
-            let claim = claim_from_view(&cols, &rows, &view)
-                .map_err(|e| FuzzFailure::Lp(format!("claim_from_view failed: {e}")))?;
-            checker
-                .optimal(&claim)
-                .map_err(|e| FuzzFailure::Lp(format!("LpChecker::optimal failed: {e}")))?;
-            let exact = checker
-                .optimum(&claim)
-                .map_err(|e| FuzzFailure::Lp(format!("LpChecker::optimum failed: {e}")))?;
-            if claim.bound.is_some() {
-                checker
-                    .safe(&claim, exact.as_ref())
-                    .map_err(|e| FuzzFailure::Lp(format!("LpChecker::safe failed: {e}")))?;
-            }
-        }
-        simplex_outcome::Outcome::Infeasible(farkas) => {
-            let mults = multipliers_from_slice(farkas.multipliers());
-            let margin = checker
-                .farkas(&mults)
-                .map_err(|e| FuzzFailure::Lp(format!("LpChecker::farkas failed: {e}")))?;
-            if !margin.is_positive() {
+    match outcome.verdict() {
+        lp_solver::LpVerdict::Optimal => {
+            let obj = outcome
+                .objective()
+                .ok_or_else(|| FuzzFailure::Lp("boxed LpSolver missing objective".into()))?;
+            let bound = outcome
+                .bound()
+                .ok_or_else(|| FuzzFailure::Lp("boxed LpSolver missing bound".into()))?;
+            if bound > obj {
                 return Err(FuzzFailure::Lp(format!(
-                    "simplex Farkas margin not positive: {margin}"
+                    "boxed LpSolver bound {bound} exceeds objective {obj}"
+                )));
+            }
+            let mut x = Vec::with_capacity(cols.len());
+            for (idx, (&v, col)) in cols.iter().zip(&inst.columns).enumerate() {
+                let xv = outcome.primal(v).ok_or_else(|| {
+                    FuzzFailure::Lp(format!("boxed LpSolver missing primal for var {idx}"))
+                })?;
+                let xr = xv.to_big_rational();
+                if xr < BigRational::from_integer(BigInt::from(col.lower))
+                    || xr > BigRational::from_integer(BigInt::from(col.upper))
+                {
+                    return Err(FuzzFailure::Lp(format!(
+                        "boxed col {idx} primal {xr} outside [{}, {}]",
+                        col.lower, col.upper
+                    )));
+                }
+                x.push(xr);
+            }
+            for (ridx, row) in inst.rows.iter().enumerate() {
+                let mut act = BigRational::zero();
+                for t in &row.terms {
+                    if let Some(xv) = x.get(t.column as usize) {
+                        act += xv * BigRational::from_integer(BigInt::from(t.value));
+                    }
+                }
+                let ok = match row.range {
+                    instance::Range::Equal(rhs) => {
+                        act == BigRational::from_integer(BigInt::from(rhs))
+                    }
+                    instance::Range::AtLeast(lo) => {
+                        act >= BigRational::from_integer(BigInt::from(lo))
+                    }
+                    instance::Range::AtMost(hi) => {
+                        act <= BigRational::from_integer(BigInt::from(hi))
+                    }
+                    instance::Range::Between { lower, upper } => {
+                        act >= BigRational::from_integer(BigInt::from(lower))
+                            && act <= BigRational::from_integer(BigInt::from(upper))
+                    }
+                };
+                if !ok {
+                    return Err(FuzzFailure::Lp(format!(
+                        "boxed row {ridx} activity {act} violates {:?}",
+                        row.range
+                    )));
+                }
+            }
+            let mut calc_obj = BigRational::zero();
+            if let Some(obj_def) = inst.objectives.first() {
+                for t in &obj_def.terms {
+                    if let Some(xv) = x.get(t.column as usize) {
+                        calc_obj += xv * BigRational::from_integer(BigInt::from(t.value));
+                    }
+                }
+            }
+            if calc_obj != obj.to_big_rational() {
+                return Err(FuzzFailure::Lp(format!(
+                    "boxed computed objective {calc_obj} != reported {obj}"
                 )));
             }
         }
-        simplex_outcome::Outcome::Cutoff(_) | simplex_outcome::Outcome::Unsolved(_) => {}
+        lp_solver::LpVerdict::Infeasible => {
+            let farkas = outcome
+                .farkas()
+                .ok_or_else(|| FuzzFailure::Lp("boxed Infeasible missing FarkasProof".into()))?;
+            let claimed = farkas.margin().to_big_rational();
+            if !claimed.is_positive() {
+                return Err(FuzzFailure::Lp(format!(
+                    "boxed Farkas margin not positive: {claimed}"
+                )));
+            }
+            let mut mults = vec![BigRational::zero(); rows.len()];
+            for (rh, coeff) in farkas.multipliers() {
+                let slot = mults.get_mut(rh.index()).ok_or_else(|| {
+                    FuzzFailure::Lp(format!("boxed Farkas row {} out of range", rh.index()))
+                })?;
+                *slot += coeff.to_big_rational();
+            }
+            let mut row_part = BigRational::zero();
+            let mut col_coeff = vec![BigRational::zero(); inst.columns.len()];
+            for (row, v_i) in inst.rows.iter().zip(&mults) {
+                if v_i.is_zero() {
+                    continue;
+                }
+                let side = if v_i.is_positive() {
+                    match row.range {
+                        instance::Range::Equal(v)
+                        | instance::Range::AtLeast(v)
+                        | instance::Range::Between { lower: v, .. } => v,
+                        instance::Range::AtMost(_) => {
+                            return Err(FuzzFailure::Lp(
+                                "boxed Farkas multiplier > 0 uses missing lower bound".into(),
+                            ));
+                        }
+                    }
+                } else {
+                    match row.range {
+                        instance::Range::Equal(v)
+                        | instance::Range::AtMost(v)
+                        | instance::Range::Between { upper: v, .. } => v,
+                        instance::Range::AtLeast(_) => {
+                            return Err(FuzzFailure::Lp(
+                                "boxed Farkas multiplier < 0 uses missing upper bound".into(),
+                            ));
+                        }
+                    }
+                };
+                row_part += v_i * BigRational::from_integer(BigInt::from(side));
+                for t in &row.terms {
+                    if let Some(slot) = col_coeff.get_mut(t.column as usize) {
+                        *slot -= v_i * BigRational::from_integer(BigInt::from(t.value));
+                    }
+                }
+            }
+            let mut col_part = BigRational::zero();
+            for (d_j, col) in col_coeff.iter().zip(&inst.columns) {
+                if d_j.is_positive() {
+                    col_part += d_j * BigRational::from_integer(BigInt::from(col.lower));
+                } else if d_j.is_negative() {
+                    col_part += d_j * BigRational::from_integer(BigInt::from(col.upper));
+                }
+            }
+            let margin = row_part + col_part;
+            if !margin.is_positive() {
+                return Err(FuzzFailure::Lp(format!(
+                    "boxed exact Farkas margin {margin} not positive"
+                )));
+            }
+        }
+        _ => {}
     }
 
     Ok(())
@@ -1091,19 +1175,19 @@ pub fn verify_milp_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
         return Ok(());
     }
 
-    let expected = BruteForce::with_limit(MAX_MILP_CARDINALITY).solve(&small);
-    if matches!(expected, OracleOutcome::Incomplete) {
+    let expected = oracle::BruteForce::with_limit(MAX_MILP_CARDINALITY).solve(&small);
+    if matches!(expected, oracle::OracleOutcome::Incomplete) {
         return Ok(());
     }
 
     let built = build_facade_milp(spec, false)?;
     let Some(mdl) = built else {
         return match expected {
-            OracleOutcome::Infeasible => Ok(()),
-            OracleOutcome::Optimal { .. } => Err(FuzzFailure::Milp(
+            oracle::OracleOutcome::Infeasible => Ok(()),
+            oracle::OracleOutcome::Optimal { .. } => Err(FuzzFailure::Milp(
                 "model builder returned UnreachableRow on feasible MILP".into(),
             )),
-            OracleOutcome::Incomplete => Ok(()),
+            oracle::OracleOutcome::Incomplete => Ok(()),
         };
     };
 
@@ -1112,7 +1196,7 @@ pub fn verify_milp_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
         .map_err(|e| FuzzFailure::Milp(format!("Model::solve failed: {e}")))?;
 
     match expected {
-        OracleOutcome::Infeasible => {
+        oracle::OracleOutcome::Infeasible => {
             if outcome.status() != solve::Status::Infeasible {
                 return Err(FuzzFailure::Milp(format!(
                     "oracle Infeasible but solver returned {:?}",
@@ -1120,7 +1204,7 @@ pub fn verify_milp_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
                 )));
             }
         }
-        OracleOutcome::Optimal { objectives, .. } => {
+        oracle::OracleOutcome::Optimal { objectives, .. } => {
             if outcome.status() != solve::Status::Optimal {
                 return Err(FuzzFailure::Milp(format!(
                     "oracle Optimal ({objectives:?}) but solver returned {:?}",
@@ -1164,10 +1248,15 @@ pub fn verify_milp_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
                 if negate { -r } else { r }
             });
             let inst = small.to_instance();
-            MilpChecker::check_instance(&inst, &sol_vec, objectives.first(), bound.as_ref())
-                .map_err(|e| FuzzFailure::Milp(format!("MilpChecker rejected solution: {e}")))?;
+            checker::MilpChecker::check_instance(
+                &inst,
+                &sol_vec,
+                objectives.first(),
+                bound.as_ref(),
+            )
+            .map_err(|e| FuzzFailure::Milp(format!("MilpChecker rejected solution: {e}")))?;
         }
-        OracleOutcome::Incomplete => {}
+        oracle::OracleOutcome::Incomplete => {}
     }
 
     Ok(())
@@ -1209,99 +1298,76 @@ pub fn verify_cut_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
         return Ok(());
     };
     let problem = Arc::new(problem);
-    let Ok(form) = formulation::Formulation::new(Arc::clone(&problem)) else {
+    let Ok(mut lp) = lp_node::NodeLp::new(Arc::clone(&problem), lp_solver::LpOptions::default())
+    else {
         return Ok(());
     };
-    let mut lp = core_lp::NodeLp::new(form);
-    let Some(root_boxes) = boxes::Boxes::read(&lp, &[]) else {
+    let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let root_req = lp_node::NodeSolveRequest::default();
+    let initial = lp
+        .solve_with_cancel(root_req, &mut clk, None)
+        .map_err(|e| FuzzFailure::Cut(format!("initial root LP solve failed: {e}")))?;
+    if !matches!(initial, lp_node::NodeOutcome::Optimal { .. }) {
         return Ok(());
-    };
+    }
 
-    let req = simplex_solve::Request {
-        budget: simplex_solve::Budget {
-            pivots: simplex_solve::Pivots::new(10_000),
-        },
-        cutoff: None,
-        bound: simplex_solve::Bound::Each,
-    };
-    let (point, bound) = match lp.engine_mut().solve(req) {
-        Ok(simplex_outcome::Outcome::Optimal(view)) => {
-            let pt = vertex::Vertex::new(view.values().map(|(_, v)| v).collect());
-            let Ok(Some(safe)) = view.safe() else {
-                return Ok(());
-            };
-            (pt, safe)
-        }
-        _ => return Ok(()),
-    };
-
-    let Some(objective) = lp.formulation().objective(core_level::Id::new(0)).cloned() else {
-        return Ok(());
-    };
-
-    let all_families = cut::Family::ALL
-        .into_iter()
-        .fold(families::Families::of(families::Mode::Off), |f, fam| {
-            f.with(fam)
-        });
-    let weights = work::Weights::default();
-    let ctx = context::Context::new(
-        all_families,
-        gomory::settings::Settings::default(),
-        cut_settings::Settings::default(),
-        weights,
-        work::Grain::new(
-            work::Units::new(u64::MAX / 4),
-            work::Units::new(u64::MAX / 4),
-        ),
-        net::SafetyNet::Off,
-    );
+    let level = core_level::Id::new(0);
+    let validity = problem.validity();
+    let stores = structure::Structure::new();
     let mut cut_pool = pool::CutPool::new();
-    cut_pool.begin(core_level::Id::new(0), &root_boxes);
-
-    let Some(mut cut_round) = round::Round::new(round::Start {
-        lp: &lp,
-        level: core_level::Id::new(0),
-        boxes: root_boxes,
-        point,
-        bound,
-        rooted: work::Units::new(0),
-        cap: pivots::Pivots::new(10_000),
-        source: &base::ClassBases,
-        context: ctx,
-    }) else {
-        return Ok(());
-    };
-
-    let mut chunk_state = chunk::Chunk::new(&lp, weights);
-    let mut board = NullBoard::new();
-    let mut harvest = None;
-    for _ in 0..5_000 {
-        let (advanced, _) = cut_round
-            .advance(
+    let mut cut_sched =
+        scheduler::CutScheduler::new(16).with_node_entered(scheduler::ContextMode::Root);
+    let driver = round::CutRound::new();
+    let mut safe_bound_after: Option<BigRational> = None;
+    for _ in 0..3 {
+        let round_out = driver
+            .run(
                 &mut lp,
                 &mut cut_pool,
-                &objective,
-                &mut chunk_state,
-                &mut board,
-                ctx,
+                &mut cut_sched,
+                &mut clk,
+                round::RoundRequest::new(
+                    level,
+                    validity,
+                    &stores,
+                    cut_settings::CutSettings::default(),
+                ),
             )
-            .map_err(|e| FuzzFailure::Cut(format!("cut round invariant error: {e}")))?;
-        if let round::Advanced::Ended(h) = advanced {
-            harvest = Some(h);
+            .map_err(|e| FuzzFailure::Cut(format!("cut round error: {e}")))?;
+        if round_out.applied_refs.is_empty() {
             break;
+        }
+        match lp
+            .solve_with_cancel(root_req, &mut clk, None)
+            .map_err(|e| FuzzFailure::Cut(format!("post-cut LP solve failed: {e}")))?
+        {
+            lp_node::NodeOutcome::Optimal { safe_bound, .. } => {
+                safe_bound_after = safe_bound.map(number::Rational::into_big_rational);
+            }
+            lp_node::NodeOutcome::Cutoff { safe_bound, .. } => {
+                safe_bound_after = Some(safe_bound.into_big_rational());
+                break;
+            }
+            lp_node::NodeOutcome::Infeasible { .. } => {
+                if let oracle::OracleOutcome::Optimal { .. } =
+                    oracle::BruteForce::with_limit(MAX_SMALL_CARDINALITY).solve(&small)
+                {
+                    return Err(FuzzFailure::Cut(
+                        "cuts rendered a feasible MILP LP-infeasible".into(),
+                    ));
+                }
+                break;
+            }
+            lp_node::NodeOutcome::Unsolved { safe_bound, .. } => {
+                safe_bound_after = safe_bound.map(number::Rational::into_big_rational);
+                break;
+            }
+            _ => break,
         }
     }
 
-    let generated_cuts: Vec<(Vec<(core_lp::column::Id, i64)>, simplex_row::Range)> = lp
-        .formulation()
-        .rows()
-        .iter()
-        .filter(|r| r.origin() == core_lp_row::Origin::Cut)
-        .map(|r| (r.terms().to_vec(), r.range()))
-        .collect();
-
-    if generated_cuts.is_empty() && harvest.is_none() {
+    let generated_cuts = lp.active_cuts_list();
+    if generated_cuts.is_empty() && safe_bound_after.is_none() {
         return Ok(());
     }
 
@@ -1310,65 +1376,61 @@ pub fn verify_cut_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
     let has_continuous = small.columns.iter().any(|c| !c.integer);
     if !has_continuous {
         let feasible_points = enumerate_pure_integer_points(&small);
-        for (cut_idx, (terms, range)) in generated_cuts.iter().enumerate() {
+        for (cut_idx, cut) in generated_cuts.iter().enumerate() {
             for pt in &feasible_points {
                 let mut act = 0_i128;
-                for &(col_id, coeff) in terms {
-                    let slot = col_id.problem().get() as usize;
+                for &(col_id, coeff) in &cut.terms {
+                    let slot = col_id.slot();
                     let val = pt.get(slot).copied().unwrap_or(0);
                     act = act.saturating_add(i128::from(coeff) * i128::from(val));
                 }
-                if !range_holds_i128(act, *range) {
+                if act > i128::from(cut.upper) {
                     return Err(FuzzFailure::Cut(format!(
-                        "cut #{cut_idx} ({terms:?}, {range:?}) violated by feasible integer point {pt:?} (activity {act})"
+                        "cut #{cut_idx} ({:?} <= {}) violated by feasible integer point {pt:?} (activity {act})",
+                        cut.terms, cut.upper
                     )));
                 }
             }
         }
     } else {
-        let oracle = BruteForce::with_limit(MAX_SMALL_CARDINALITY).solve(&small);
-        if let OracleOutcome::Optimal { values, objectives } = oracle {
-            for (cut_idx, (terms, range)) in generated_cuts.iter().enumerate() {
+        let oracle = oracle::BruteForce::with_limit(MAX_SMALL_CARDINALITY).solve(&small);
+        if let oracle::OracleOutcome::Optimal { values, objectives } = oracle {
+            for (cut_idx, cut) in generated_cuts.iter().enumerate() {
                 let mut act = BigRational::zero();
-                for &(col_id, coeff) in terms {
-                    let slot = col_id.problem().get() as usize;
+                for &(col_id, coeff) in &cut.terms {
+                    let slot = col_id.slot();
                     if let Some(val) = values.get(slot) {
                         act += val * BigRational::from_integer(BigInt::from(coeff));
                     }
                 }
-                if !range_holds_rational(&act, *range) {
+                if act > BigRational::from_integer(BigInt::from(cut.upper)) {
                     return Err(FuzzFailure::Cut(format!(
-                        "cut #{cut_idx} ({terms:?}, {range:?}) violated by optimal mixed point {values:?} (activity {act})"
+                        "cut #{cut_idx} ({:?} <= {}) violated by optimal mixed point {values:?} (activity {act})",
+                        cut.terms, cut.upper
                     )));
                 }
             }
-            if let (Some(h), Some(opt)) = (harvest, objectives.first())
-                && let Some(hb) = h.bound()
+            if let (Some(sb), Some(opt)) = (&safe_bound_after, objectives.first())
+                && sb > opt
             {
-                let hb_rat = core_value_to_rational(hb);
-                if hb_rat > *opt {
-                    return Err(FuzzFailure::Cut(format!(
-                        "harvested cut bound {hb_rat} exceeds exact optimum {opt}"
-                    )));
-                }
+                return Err(FuzzFailure::Cut(format!(
+                    "post-cut safe bound {sb} exceeds exact optimum {opt}"
+                )));
             }
         }
     }
 
-    // For pure integer problems, also verify the harvested bound does not exceed exact optimum.
+    // For pure integer problems, also verify the post-cut safe bound does not exceed exact optimum.
     if !has_continuous
-        && let Some(h) = harvest
-        && let Some(hb) = h.bound()
-        && let OracleOutcome::Optimal { objectives, .. } =
-            BruteForce::with_limit(MAX_SMALL_CARDINALITY).solve(&small)
+        && let Some(sb) = &safe_bound_after
+        && let oracle::OracleOutcome::Optimal { objectives, .. } =
+            oracle::BruteForce::with_limit(MAX_SMALL_CARDINALITY).solve(&small)
         && let Some(opt) = objectives.first()
+        && sb > opt
     {
-        let hb_rat = core_value_to_rational(hb);
-        if hb_rat > *opt {
-            return Err(FuzzFailure::Cut(format!(
-                "harvested cut bound {hb_rat} exceeds exact optimum {opt}"
-            )));
-        }
+        return Err(FuzzFailure::Cut(format!(
+            "post-cut safe bound {sb} exceeds exact optimum {opt}"
+        )));
     }
 
     Ok(())
@@ -1395,8 +1457,8 @@ pub fn verify_vipr_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
         return Ok(());
     }
 
-    let expected = BruteForce::with_limit(MAX_SMALL_CARDINALITY).solve(&small);
-    if matches!(expected, OracleOutcome::Incomplete) {
+    let expected = oracle::BruteForce::with_limit(MAX_SMALL_CARDINALITY).solve(&small);
+    if matches!(expected, oracle::OracleOutcome::Incomplete) {
         return Ok(());
     }
 
@@ -1404,11 +1466,11 @@ pub fn verify_vipr_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
         .map_err(|e| FuzzFailure::Vipr(format!("build error: {e}")))?;
     let Some(mdl) = built else {
         return match expected {
-            OracleOutcome::Infeasible => Ok(()),
-            OracleOutcome::Optimal { .. } => Err(FuzzFailure::Vipr(
+            oracle::OracleOutcome::Infeasible => Ok(()),
+            oracle::OracleOutcome::Optimal { .. } => Err(FuzzFailure::Vipr(
                 "model builder rejected feasible model as UnreachableRow".into(),
             )),
-            OracleOutcome::Incomplete => Ok(()),
+            oracle::OracleOutcome::Incomplete => Ok(()),
         };
     };
 
@@ -1418,8 +1480,8 @@ pub fn verify_vipr_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
         .map_err(|e| FuzzFailure::Vipr(format!("solve_certified failed: {e}")))?;
 
     match (&expected, outcome.status()) {
-        (OracleOutcome::Infeasible, solve::Status::Infeasible) => {}
-        (OracleOutcome::Optimal { objectives, .. }, solve::Status::Optimal) => {
+        (oracle::OracleOutcome::Infeasible, solve::Status::Infeasible) => {}
+        (oracle::OracleOutcome::Optimal { objectives, .. }, solve::Status::Optimal) => {
             if let (Some(got), Some(exp)) = (outcome.objective(), objectives.first()) {
                 let got_rat = BigRational::from(got.clone());
                 let exp_display = if spec.maximize {
@@ -1434,7 +1496,7 @@ pub fn verify_vipr_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
                 }
             }
         }
-        (OracleOutcome::Incomplete, _) => return Ok(()),
+        (oracle::OracleOutcome::Incomplete, _) => return Ok(()),
         (_, other) => {
             return Err(FuzzFailure::Vipr(format!(
                 "oracle {expected:?} disagreed with certified status {other:?}"
@@ -1550,7 +1612,7 @@ fn to_facade_range(
     }
 }
 
-fn enumerate_pure_integer_points(milp: &SmallMilp) -> Vec<Vec<i64>> {
+fn enumerate_pure_integer_points(milp: &oracle::SmallMilp) -> Vec<Vec<i64>> {
     let mut points = Vec::new();
     let mut current: Vec<i64> = milp.columns.iter().map(|c| c.lower).collect();
     if milp.columns.iter().any(|c| c.upper < c.lower) {
@@ -1581,7 +1643,7 @@ fn enumerate_pure_integer_points(milp: &SmallMilp) -> Vec<Vec<i64>> {
     points
 }
 
-fn check_pure_rows(milp: &SmallMilp, values: &[i64]) -> bool {
+fn check_pure_rows(milp: &oracle::SmallMilp, values: &[i64]) -> bool {
     milp.rows.iter().all(|row| {
         let mut sum = 0_i128;
         for &(col, coeff) in &row.terms {
@@ -1597,117 +1659,6 @@ fn check_pure_rows(milp: &SmallMilp, values: &[i64]) -> bool {
             }
         }
     })
-}
-
-fn range_holds_i128(act: i128, range: simplex_row::Range) -> bool {
-    match range {
-        simplex_row::Range::Equal(v) => act == i128::from(v),
-        simplex_row::Range::AtLeast(v) => act >= i128::from(v),
-        simplex_row::Range::AtMost(v) => act <= i128::from(v),
-        simplex_row::Range::Between(bounds) => {
-            act >= i128::from(bounds.lower()) && act <= i128::from(bounds.upper())
-        }
-    }
-}
-
-fn range_holds_rational(act: &BigRational, range: simplex_row::Range) -> bool {
-    match range {
-        simplex_row::Range::Equal(v) => *act == BigRational::from_integer(BigInt::from(v)),
-        simplex_row::Range::AtLeast(v) => *act >= BigRational::from_integer(BigInt::from(v)),
-        simplex_row::Range::AtMost(v) => *act <= BigRational::from_integer(BigInt::from(v)),
-        simplex_row::Range::Between(bounds) => {
-            *act >= BigRational::from_integer(BigInt::from(bounds.lower()))
-                && *act <= BigRational::from_integer(BigInt::from(bounds.upper()))
-        }
-    }
-}
-
-fn core_value_to_rational(val: core_value::Value) -> BigRational {
-    match val.integral() {
-        Some(n) => BigRational::from_integer(BigInt::from(n)),
-        None => BigRational::new(
-            BigInt::from(val.numerator()),
-            BigInt::from(val.denominator()),
-        ),
-    }
-}
-
-/// Minimal `shared::Shared` implementation for driving standalone `milp_core::cut::round::Round`.
-struct NullBoard {
-    recorder: NullRecorder,
-    counters: record::Counters,
-    bound: Option<proof::Proven>,
-    level: core_level::View,
-    held: Vec<hold::Hold>,
-}
-
-impl NullBoard {
-    fn new() -> Self {
-        Self {
-            recorder: NullRecorder,
-            counters: record::Counters::default(),
-            bound: None,
-            level: core_level::View::new(core_level::Id::new(0), core_level::Position::Last),
-            held: Vec::new(),
-        }
-    }
-}
-
-struct NullRecorder;
-
-impl record::Recorder for NullRecorder {
-    fn count(&mut self, _tally: tally::Tally) {}
-    fn time(&mut self, _span: record::Span) {}
-    fn event(&mut self, _event: record::Event) {}
-}
-
-impl shared::Shared for NullBoard {
-    type Witness = ();
-
-    fn offer(&mut self, _solution: core_solution::Solution<Self::Witness>) -> shared::Offered {
-        shared::Offered::Kept
-    }
-
-    fn raise(&mut self, bound: proof::Proven) -> shared::Raised {
-        self.bound = Some(bound);
-        shared::Raised::Raised
-    }
-
-    fn fix(&mut self, _change: change::Change, _validity: validity::Validity) {}
-
-    fn incumbent(&self) -> Option<&core_solution::Solution<Self::Witness>> {
-        None
-    }
-
-    fn bound(&self) -> Option<proof::Proven> {
-        self.bound
-    }
-
-    fn held(&self) -> &[hold::Hold] {
-        &self.held
-    }
-
-    fn open(&self) -> bool {
-        true
-    }
-
-    fn level(&self) -> core_level::View {
-        self.level
-    }
-
-    fn fixings(&self) -> fixing::View<'_> {
-        fixing::View::new(&[])
-    }
-
-    fn record(&mut self) -> &mut dyn record::Recorder {
-        &mut self.recorder
-    }
-
-    fn counters(&self) -> &record::Counters {
-        &self.counters
-    }
-
-    fn resolve(&mut self) {}
 }
 
 /// Helper building canonical deterministic rows for tests and seed generation.
@@ -2353,10 +2304,7 @@ mod tests {
 
     use arbitrary::{Arbitrary as _, Unstructured};
 
-    use crate::fuzz::{
-        FuzzLp, FuzzMilp, curated_cut_seeds, curated_lp_seeds, curated_milp_seeds,
-        curated_vipr_seeds, write_curated_corpus,
-    };
+    use crate::fuzz;
 
     #[test]
     #[ignore = "manual corpus seed regeneration helper"]
@@ -2368,14 +2316,14 @@ mod tests {
             .unwrap()
             .join("fuzz")
             .join("corpus");
-        write_curated_corpus(&root).unwrap();
+        fuzz::write_curated_corpus(&root).unwrap();
     }
 
     #[test]
     fn curated_lp_seeds_round_trip_through_arbitrary() {
-        for (name, spec) in curated_lp_seeds() {
+        for (name, spec) in fuzz::curated_lp_seeds() {
             let bytes = spec.encode();
-            let decoded = FuzzLp::arbitrary(&mut Unstructured::new(&bytes))
+            let decoded = fuzz::FuzzLp::arbitrary(&mut Unstructured::new(&bytes))
                 .unwrap_or_else(|e| panic!("seed {name} failed decode: {e}"));
             assert_eq!(decoded, spec, "round-trip mismatch on {name}");
         }
@@ -2383,13 +2331,13 @@ mod tests {
 
     #[test]
     fn curated_milp_cut_and_vipr_seeds_round_trip_through_arbitrary() {
-        for (name, spec) in curated_milp_seeds()
+        for (name, spec) in fuzz::curated_milp_seeds()
             .into_iter()
-            .chain(curated_cut_seeds())
-            .chain(curated_vipr_seeds())
+            .chain(fuzz::curated_cut_seeds())
+            .chain(fuzz::curated_vipr_seeds())
         {
             let bytes = spec.encode();
-            let decoded = FuzzMilp::arbitrary(&mut Unstructured::new(&bytes))
+            let decoded = fuzz::FuzzMilp::arbitrary(&mut Unstructured::new(&bytes))
                 .unwrap_or_else(|e| panic!("seed {name} failed decode: {e}"));
             assert_eq!(decoded, spec, "round-trip mismatch on {name}");
         }

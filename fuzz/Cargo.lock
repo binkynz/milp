@@ -325,8 +325,8 @@ dependencies = [
  "milp-core",
  "milp-exact",
  "milp-format",
- "milp-search",
- "milp-simplex",
+ "milp-lp",
+ "milp-mip",
  "num-bigint",
  "num-rational",
  "num-traits",
@@ -345,6 +345,20 @@ dependencies = [
  "num-traits",
  "thiserror",
  "tracing",
+]
+
+[[package]]
+name = "milp-cuts"
+version = "0.1.0-dev"
+dependencies = [
+ "milp-core",
+ "milp-exact",
+ "milp-lp",
+ "milp-simplex",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
+ "thiserror",
 ]
 
 [[package]]
@@ -379,18 +393,46 @@ dependencies = [
 ]
 
 [[package]]
-name = "milp-search"
+name = "milp-lp"
 version = "0.1.0-dev"
 dependencies = [
  "milp-core",
+ "milp-exact",
+ "milp-format",
  "milp-simplex",
  "num-bigint",
- "num-integer",
  "num-rational",
  "num-traits",
- "sha2",
  "thiserror",
- "tracing",
+]
+
+[[package]]
+name = "milp-mip"
+version = "0.1.0-dev"
+dependencies = [
+ "milp-core",
+ "milp-cuts",
+ "milp-exact",
+ "milp-format",
+ "milp-lp",
+ "milp-presolve",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
+ "thiserror",
+]
+
+[[package]]
+name = "milp-presolve"
+version = "0.1.0-dev"
+dependencies = [
+ "milp-core",
+ "milp-exact",
+ "milp-lp",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
+ "thiserror",
 ]
 
 [[package]]
@@ -409,9 +451,10 @@ dependencies = [
  "flate2",
  "milp",
  "milp-core",
+ "milp-cuts",
  "milp-exact",
  "milp-format",
- "milp-simplex",
+ "milp-lp",
  "num-bigint",
  "num-integer",
  "num-rational",

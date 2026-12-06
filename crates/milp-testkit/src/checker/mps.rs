@@ -12,11 +12,11 @@ use num_rational::BigRational;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 use thiserror::Error;
 
+use milp_core::domain;
 use milp_core::model::column as core_column;
 use milp_core::model::problem;
 use milp_format::entry;
 use milp_format::{instance, mps};
-use milp_simplex::row as simplex_row;
 
 /// Reason why a candidate solution, bound, or certificate failed exact verification.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -497,12 +497,12 @@ impl MilpChecker {
                 row.terms().iter().map(|&(col, coeff)| (col.slot(), coeff)),
                 values,
             );
-            let range = row.range();
+            let range = row.domain_range();
             let (lo, hi) = match range {
-                simplex_row::Range::Equal(v) => (Some(v), Some(v)),
-                simplex_row::Range::AtLeast(v) => (Some(v), None),
-                simplex_row::Range::AtMost(v) => (None, Some(v)),
-                simplex_row::Range::Between(b) => (Some(b.lower()), Some(b.upper())),
+                domain::Range::Equal(v) => (Some(v), Some(v)),
+                domain::Range::AtLeast(v) => (Some(v), None),
+                domain::Range::AtMost(v) => (None, Some(v)),
+                domain::Range::Between(b) => (Some(b.lower()), Some(b.upper())),
             };
             if let Some(lower) = lo {
                 let lower_rat = BigRational::from_integer(BigInt::from(lower));

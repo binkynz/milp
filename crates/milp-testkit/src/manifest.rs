@@ -22,8 +22,7 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 pub use published::{
-    KochReference, KochVerdict, MiplibVerdict, PublishedBound, PublishedMps, PublishedShape,
-    format_significant_decimal,
+    KochReference, KochVerdict, MiplibVerdict, PublishedBound, format_significant_decimal,
 };
 
 /// One entry in `bench/manifests/netlib.tsv`.

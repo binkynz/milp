@@ -22,8 +22,5 @@
 pub mod lp;
 pub mod mps;
 
-pub use lp::{
-    BoundKind, Claim, Failure, LpChecker, Multiplier, Report, Status, Target, claim_from_view,
-    engine_rational, multipliers_from_slice,
-};
+pub use lp::{BoundKind, Claim, Failure, LpChecker, Multiplier, Report, Status, Target};
 pub use mps::{MilpChecker, MpsChecker, Rejection, RowSides};

@@ -1,19 +1,18 @@
 //! Brute-force exact oracle for small pure-integer and mixed-integer linear programs.
 //!
 //! Enumerates every integer assignment in canonical lexicographic order and, when continuous
-//! columns are present, completes each integer assignment exactly using [`milp_core::completion`]
-//! (backed by `milp-simplex` and [`milp_exact::dixon`]) without trusting any branch-and-bound
-//! search, presolve, cutting-plane, or heuristic code.
+//! columns are present, completes each integer assignment exactly using [`milp_lp::completion`]
+//! without trusting any branch-and-bound search, presolve, cutting-plane, or heuristic code.
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::Zero as _;
 
-use milp_core::completion;
+use milp_core::clock;
+use milp_core::domain;
 use milp_core::model::{builder, column, level, problem, row};
-use milp_core::space::point;
 use milp_format::instance;
-use milp_simplex::{column as simplex_column, row as simplex_row};
+use milp_lp::completion;
 
 /// Canonical small MILP description suitable for brute-force enumeration and solver lowering.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,13 +98,13 @@ impl SmallMilp {
         let mut built = builder::Builder::new();
         let mut cols = Vec::with_capacity(self.columns.len());
         for col in &self.columns {
-            let bounds = simplex_column::Bounds::new(col.lower, col.upper).ok()?;
+            let bounds = domain::Bounds::new(col.lower, col.upper).ok()?;
             let integrality = if col.integer {
                 column::Integrality::Integer
             } else {
                 column::Integrality::Continuous
             };
-            cols.push(built.column(bounds, integrality).ok()?);
+            cols.push(built.column_domain(bounds, integrality).ok()?);
         }
 
         for (idx, r) in self.rows.iter().enumerate() {
@@ -115,16 +114,16 @@ impl SmallMilp {
                 .map(|&(c, v)| cols.get(c).map(|&id| (id, v)))
                 .collect::<Option<Vec<_>>>()?;
             let range = match r.range {
-                instance::Range::Equal(v) => simplex_row::Range::Equal(v),
-                instance::Range::AtLeast(v) => simplex_row::Range::AtLeast(v),
-                instance::Range::AtMost(v) => simplex_row::Range::AtMost(v),
+                instance::Range::Equal(v) => domain::Range::Equal(v),
+                instance::Range::AtLeast(v) => domain::Range::AtLeast(v),
+                instance::Range::AtMost(v) => domain::Range::AtMost(v),
                 instance::Range::Between { lower, upper } => {
-                    simplex_row::Range::between(lower, upper).ok()?
+                    domain::Range::between(lower, upper).ok()?
                 }
             };
             let tag = u32::try_from(idx).ok()?;
             built
-                .row(terms, range, row::Origin::Model(row::Tag::new(tag)))
+                .row_domain(terms, range, row::Origin::Model(row::Tag::new(tag)))
                 .ok()?;
         }
 
@@ -211,9 +210,9 @@ impl BruteForce {
     ///
     /// For pure-integer models, every assignment is checked directly in exact `i128` arithmetic.
     /// For mixed-integer models, each integer assignment is completed over continuous variables via
-    /// [`milp_core::completion::Completion`] minimizing the primary objective; note that
-    /// multi-level lexicographic objectives on mixed models are exact when secondary levels price
-    /// only integer columns.
+    /// [`milp_lp::completion::Completion`] minimizing the primary objective; note that multi-level
+    /// lexicographic objectives on mixed models are exact when secondary levels price only integer
+    /// columns.
     pub fn solve(&self, milp: &SmallMilp) -> OracleOutcome {
         let Some(card) = milp.integer_cardinality() else {
             return OracleOutcome::Incomplete;
@@ -277,7 +276,6 @@ impl BruteForce {
             .first()
             .map(|o| o.terms().to_vec())
             .unwrap_or_default();
-        let completer = completion::Completion::new(&prob, &primary_costs);
 
         let int_cols: Vec<usize> = milp
             .columns
@@ -286,27 +284,51 @@ impl BruteForce {
             .filter(|(_, c)| c.integer)
             .map(|(idx, _)| idx)
             .collect();
+        let int_ids: Vec<column::Id> = int_cols
+            .iter()
+            .filter_map(|&idx| u32::try_from(idx).ok().map(column::Id::new))
+            .collect();
         let mut current: Vec<i64> = milp.columns.iter().map(|c| c.lower).collect();
         let mut best_objs: Option<Vec<BigRational>> = None;
         let mut best_vals: Option<Vec<BigRational>> = None;
+        let mut work_clock =
+            clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
 
         loop {
-            let pt = point::Point::new(current.clone());
-            let completed = completer.complete(&pt);
-            match completed.verdict() {
-                completion::Verdict::Met(values) => {
+            let fixed: Vec<completion::FixedVar> = int_cols
+                .iter()
+                .zip(&int_ids)
+                .filter_map(|(&idx, &id)| {
+                    current
+                        .get(idx)
+                        .map(|&val| completion::FixedVar::new(id, val))
+                })
+                .collect();
+            let req = completion::CompletionRequest::single_level(&prob, &fixed, &primary_costs);
+            let completed = completion::Completion::complete(&req, &mut work_clock, None);
+            match completed.status {
+                completion::CompletionStatus::Optimal => {
+                    let Some(raw_vals) = completed.values else {
+                        return OracleOutcome::Incomplete;
+                    };
+                    let values: Vec<BigRational> = raw_vals
+                        .into_iter()
+                        .map(|r| r.into_big_rational())
+                        .collect();
                     let objs = eval_objectives_rational(milp, &values);
                     if best_objs.as_ref().is_none_or(|b| objs < *b) {
                         best_objs = Some(objs);
                         best_vals = Some(values);
                     }
                 }
-                completion::Verdict::Refuted => {}
-                completion::Verdict::Feasible(_)
-                | completion::Verdict::Stopped
-                | completion::Verdict::Undecided => {
+                completion::CompletionStatus::Infeasible | completion::CompletionStatus::Cutoff => {
+                }
+                completion::CompletionStatus::Feasible
+                | completion::CompletionStatus::Aborted
+                | completion::CompletionStatus::Undecided => {
                     return OracleOutcome::Incomplete;
                 }
+                _ => return OracleOutcome::Incomplete,
             }
             if !advance_assignment(&mut current, &int_cols, &milp.columns) {
                 break;

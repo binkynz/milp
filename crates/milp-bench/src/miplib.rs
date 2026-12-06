@@ -1,0 +1,431 @@
+//! MIPLIB 2017 (185) calibrated benchmark runner executing through `milp-mip` (`LexOrchestrator`)
+//! with independent exact checking against the unscaled [`raw::RawModel`] and published-bound
+//! verdicts.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use num_rational::BigRational;
+use num_traits::ToPrimitive as _;
+
+use milp_core::{check, clock, exec as core_exec, model::problem, raw, scale};
+use milp_exact::decimal;
+use milp_format::mps;
+use milp_lp::mps as lp_mps;
+use milp_mip::config::types as config_types;
+use milp_mip::{config, executive, lex};
+use milp_testkit::manifest;
+/// Request parameters for solving a single MIPLIB 2017 benchmark instance.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug)]
+pub struct MiplibRunRequest<'a> {
+    /// Directory containing downloaded `.mps.gz` files.
+    pub data_dir: &'a Path,
+    /// Calibrated deterministic work budget multiplier (each unit = `441_706` ticks).
+    pub budget_multiple: u32,
+    /// Number of parallel solver worker threads (`>= 1`).
+    pub threads: u16,
+    /// Base `milp-mip` engine configuration.
+    pub engine_config: config::EngineConfig,
+    /// Optional per-instance wall-clock safety net.
+    pub timeout: Option<Duration>,
+    /// Optional deterministic row/column permutation index.
+    pub permutation: Option<u32>,
+}
+
+/// Solves and independently checks one MIPLIB 2017 benchmark instance.
+pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -> crate::BenchRow {
+    let started = Instant::now();
+    let group = match &entry.panel {
+        Some(p) => format!("{}/{p}", entry.class),
+        None => entry.class.clone(),
+    };
+    let published_str = match &entry.value {
+        Some(v) => format!("{}:{v}", entry.status),
+        None => entry.status.clone(),
+    };
+
+    let path = match entry.verified_path(req.data_dir) {
+        Ok(p) => p,
+        Err(err) => {
+            return error_row(
+                entry,
+                &group,
+                (0, 0),
+                ("refused", "refused"),
+                &published_str,
+                started,
+                err.to_string(),
+            );
+        }
+    };
+
+    let raw_parsed = match mps::Mps::read(&path) {
+        Ok(m) => m,
+        Err(err) => {
+            return error_row(
+                entry,
+                &group,
+                (0, 0),
+                ("refused", "refused"),
+                &published_str,
+                started,
+                err.to_string(),
+            );
+        }
+    };
+    let parsed = match req.permutation {
+        Some(perm_idx) if perm_idx > 0 => {
+            let seed = mps::PermuteSeed::new(perm_idx, mps::PermuteSeed::hash_name(&entry.name));
+            raw_parsed.permute(seed)
+        }
+        _ => raw_parsed,
+    };
+    let rows = parsed.rows().len();
+    let cols = parsed.columns().len();
+
+    let mut raw_model = match lp_mps::to_raw(&parsed) {
+        Ok(m) => m,
+        Err(err) => {
+            return error_row(
+                entry,
+                &group,
+                (rows, cols),
+                ("refused", "refused"),
+                &published_str,
+                started,
+                err.to_string(),
+            );
+        }
+    };
+    if raw_model.objectives.is_empty() {
+        let raw_sense = match parsed.sense() {
+            mps::Sense::Minimise => raw::RawSense::Minimize,
+            mps::Sense::Maximise => raw::RawSense::Maximize,
+        };
+        raw_model.objectives.push(raw::RawObjective::new(
+            "",
+            raw_sense,
+            Vec::new(),
+            decimal::Decimal::integer(0),
+        ));
+    }
+    let raw_arc = Arc::new(raw_model);
+
+    let spec = match scale::ExactScaler::exact().scale(&raw_arc, None) {
+        Ok(s) => s,
+        Err(scale::ScaleError::TriviallyInfeasible { .. }) => {
+            return judge_trivial_infeasible(
+                entry,
+                &group,
+                (rows, cols),
+                &published_str,
+                parsed.sense(),
+                started,
+            );
+        }
+        Err(err) => {
+            return error_row(
+                entry,
+                &group,
+                (rows, cols),
+                ("refused", "refused"),
+                &published_str,
+                started,
+                format!("entry refused: {err}"),
+            );
+        }
+    };
+
+    let rescale = Arc::new(spec.rescale.clone());
+    let mip_problem = match problem::MipProblem::from_scaled_spec(&spec) {
+        Ok(p) => Arc::new(p),
+        Err(err) => {
+            return error_row(
+                entry,
+                &group,
+                (rows, cols),
+                ("refused", "refused"),
+                &published_str,
+                started,
+                format!("entry refused: {err}"),
+            );
+        }
+    };
+
+    let mut cfg = req.engine_config;
+    cfg.work.work_limit = Some(crate::calibrated_work_ticks(req.budget_multiple));
+    let (cfg_exec, core_exec) = if req.threads <= 1 {
+        (
+            config_types::ExecutionMode::Inline,
+            core_exec::Execution::Inline,
+        )
+    } else {
+        let Ok(cfg_wc) = config_types::WorkerCount::new(req.threads) else {
+            return error_row(
+                entry,
+                &group,
+                (rows, cols),
+                ("error", "error"),
+                &published_str,
+                started,
+                format!("invalid thread count {}", req.threads),
+            );
+        };
+        let Ok(core_wc) = core_exec::WorkerCount::new(req.threads) else {
+            return error_row(
+                entry,
+                &group,
+                (rows, cols),
+                ("error", "error"),
+                &published_str,
+                started,
+                format!("invalid thread count {}", req.threads),
+            );
+        };
+        (
+            config_types::ExecutionMode::Dedicated(cfg_wc),
+            core_exec::Execution::Dedicated(core_wc),
+        )
+    };
+    cfg.execution = cfg_exec;
+
+    let cancel = clock::CancelToken::new();
+    let solve_opts = lex::SolveOptions::new()
+        .with_execution(core_exec)
+        .with_raw(Arc::clone(&raw_arc), Arc::clone(&rescale))
+        .with_cancel(cancel.clone());
+
+    let (lex_res, timed_out) = crate::run_with_timeout(req.timeout, &cancel, || {
+        lex::LexOrchestrator::new().solve(mip_problem, &cfg, &solve_opts)
+    });
+
+    let lex_out = match lex_res {
+        Ok(out) => out,
+        Err(err) => {
+            return error_row(
+                entry,
+                &group,
+                (rows, cols),
+                ("error", "wrong"),
+                &published_str,
+                started,
+                err.to_string(),
+            );
+        }
+    };
+
+    let status = match lex_out.verdict {
+        executive::LevelVerdict::Optimal => "optimal",
+        executive::LevelVerdict::Infeasible => "infeasible",
+        executive::LevelVerdict::Unbounded => "unbounded",
+        executive::LevelVerdict::InfeasibleOrUnbounded => "infeasible-or-unbounded",
+        executive::LevelVerdict::Feasible => "feasible",
+        executive::LevelVerdict::Unknown
+            if timed_out || lex_out.stop_reason == executive::StopReason::Cancelled =>
+        {
+            "timeout"
+        }
+        _ => "unknown",
+    };
+
+    let objective = lex_out
+        .level_values
+        .first()
+        .and_then(|v| rescale.unscale_objective(0, v).ok())
+        .map(|r| r.to_big_rational());
+    let bound = match status {
+        "infeasible" | "unbounded" => None,
+        _ => lex_out
+            .dual_bounds
+            .first()
+            .and_then(Option::as_ref)
+            .and_then(|b| rescale.unscale_objective(0, b).ok())
+            .map(|r| r.to_big_rational()),
+    };
+
+    let unscaled_primals = match &lex_out.incumbent {
+        Some(inc) => match rescale.unscale_primal(&inc.candidate.values) {
+            Ok(vals) => Some(vals),
+            Err(err) => {
+                return error_row(
+                    entry,
+                    &group,
+                    (rows, cols),
+                    ("error", "wrong"),
+                    &published_str,
+                    started,
+                    format!("unscale primal failed: {err}"),
+                );
+            }
+        },
+        None => None,
+    };
+
+    let (check_str, check_err) = match (&unscaled_primals, &objective) {
+        (Some(primals), Some(claimed_obj)) => {
+            match check::check_raw(&raw_arc, primals, check::CheckMode::Integral) {
+                Ok(objs) => {
+                    let recomputed = objs
+                        .first()
+                        .map_or_else(|| claimed_obj.clone(), |o| o.to_big_rational());
+                    if recomputed != *claimed_obj {
+                        (
+                            format!("rejected: objective {recomputed} != {claimed_obj}"),
+                            Some(format!(
+                                "claimed objective {claimed_obj} differs from recomputed {recomputed}"
+                            )),
+                        )
+                    } else if let Some(bnd) = &bound {
+                        let duality_ok = match parsed.sense() {
+                            mps::Sense::Minimise => bnd <= claimed_obj,
+                            mps::Sense::Maximise => bnd >= claimed_obj,
+                        };
+                        if duality_ok {
+                            ("met".to_owned(), None)
+                        } else {
+                            let msg = format!(
+                                "dual bound {bnd} violates weak duality vs objective {claimed_obj}"
+                            );
+                            (format!("rejected: {msg}"), Some(msg))
+                        }
+                    } else {
+                        ("met".to_owned(), None)
+                    }
+                }
+                Err(rej) => (format!("rejected: {rej}"), Some(rej.to_string())),
+            }
+        }
+        (None, Some(_)) => (
+            "missing".to_owned(),
+            Some("objective claimed with no primal solution".to_owned()),
+        ),
+        _ => ("none".to_owned(), None),
+    };
+
+    let (verdict, detail) = if let Some(err) = check_err {
+        ("wrong".to_owned(), err)
+    } else if status == "timeout" {
+        ("timeout".to_owned(), "wall-clock timeout".to_owned())
+    } else if let Some(pub_bound) = entry.published_bound() {
+        match pub_bound.judge(parsed.sense(), status, objective.as_ref(), bound.as_ref()) {
+            manifest::MiplibVerdict::Pass => ("pass".to_owned(), "-".to_owned()),
+            manifest::MiplibVerdict::Open => ("open".to_owned(), "-".to_owned()),
+            manifest::MiplibVerdict::Refused => ("refused".to_owned(), "-".to_owned()),
+            manifest::MiplibVerdict::Wrong(reason) => ("wrong".to_owned(), reason),
+        }
+    } else {
+        (
+            if matches!(status, "optimal" | "infeasible" | "unbounded") {
+                "pass".to_owned()
+            } else {
+                "open".to_owned()
+            },
+            "-".to_owned(),
+        )
+    };
+
+    let fmt_rat = |v: Option<&BigRational>| -> String {
+        match v {
+            None => "-".to_owned(),
+            Some(r) if r.is_integer() => r.numer().to_string(),
+            Some(r) => {
+                let s = r.to_string();
+                if s.len() <= 32 {
+                    s
+                } else {
+                    r.to_f64().map_or(s, |f| format!("{f:.12e}"))
+                }
+            }
+        }
+    };
+
+    crate::BenchRow {
+        suite: "miplib".to_owned(),
+        instance: entry.name.clone(),
+        group,
+        rows,
+        cols,
+        status: status.to_owned(),
+        verdict,
+        objective: fmt_rat(objective.as_ref()),
+        bound: fmt_rat(bound.as_ref()),
+        published: published_str,
+        check: check_str,
+        work: lex_out.telemetry.total_raw(),
+        nodes: lex_out.telemetry.nodes_processed(),
+        pivots: 0,
+        wall_ms: started.elapsed().as_millis(),
+        detail,
+    }
+}
+
+fn judge_trivial_infeasible(
+    entry: &manifest::MiplibEntry,
+    group: &str,
+    (rows, cols): (usize, usize),
+    published_str: &str,
+    sense: mps::Sense,
+    started: Instant,
+) -> crate::BenchRow {
+    let (verdict, detail) = match entry.published_bound() {
+        Some(pub_bound) => match pub_bound.judge(sense, "infeasible", None, None) {
+            manifest::MiplibVerdict::Pass => ("pass".to_owned(), "trivially infeasible".to_owned()),
+            manifest::MiplibVerdict::Open => ("open".to_owned(), "trivially infeasible".to_owned()),
+            manifest::MiplibVerdict::Refused => {
+                ("refused".to_owned(), "trivially infeasible".to_owned())
+            }
+            manifest::MiplibVerdict::Wrong(reason) => ("wrong".to_owned(), reason),
+        },
+        None => ("pass".to_owned(), "trivially infeasible".to_owned()),
+    };
+
+    crate::BenchRow {
+        suite: "miplib".to_owned(),
+        instance: entry.name.clone(),
+        group: group.to_owned(),
+        rows,
+        cols,
+        status: "infeasible".to_owned(),
+        verdict,
+        objective: "-".to_owned(),
+        bound: "-".to_owned(),
+        published: published_str.to_owned(),
+        check: "none".to_owned(),
+        work: 0,
+        nodes: 0,
+        pivots: 0,
+        wall_ms: started.elapsed().as_millis(),
+        detail,
+    }
+}
+
+fn error_row(
+    entry: &manifest::MiplibEntry,
+    group: &str,
+    (rows, cols): (usize, usize),
+    (status, verdict): (&str, &str),
+    published: &str,
+    started: Instant,
+    detail: String,
+) -> crate::BenchRow {
+    crate::BenchRow {
+        suite: "miplib".to_owned(),
+        instance: entry.name.clone(),
+        group: group.to_owned(),
+        rows,
+        cols,
+        status: status.to_owned(),
+        verdict: verdict.to_owned(),
+        objective: "-".to_owned(),
+        bound: "-".to_owned(),
+        published: published.to_owned(),
+        check: "none".to_owned(),
+        work: 0,
+        nodes: 0,
+        pivots: 0,
+        wall_ms: started.elapsed().as_millis(),
+        detail,
+    }
+}

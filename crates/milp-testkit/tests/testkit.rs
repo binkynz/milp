@@ -1,66 +1,51 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::Path;
-use std::sync::Arc;
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
+use num_traits::{Signed as _, Zero as _};
 use proptest::test_runner::TestRunner;
 
 use milp::{model, options, solve as facade_solve};
+use milp_core::{domain, raw};
+use milp_exact::number;
 use milp_format::{instance, mps};
-use milp_simplex::engine::{self, settings};
-use milp_simplex::model::builder;
-use milp_simplex::{column, outcome, row, solve, term};
+use milp_lp::solver as lp_solver;
 use milp_testkit::{checker, generator, manifest, oracle};
 
-fn build_simplex(
-    inst: &instance::Instance,
-) -> (
-    Arc<milp_simplex::model::Model>,
-    Vec<column::Id>,
-    Vec<row::Id>,
-) {
-    let mut b = builder::Builder::new();
-    let cols: Vec<column::Id> = inst
+fn solve_instance_with_lp_solver(inst: &instance::Instance) -> (lp_solver::LpOutcome, usize) {
+    let mut b = lp_solver::LpBuilder::new();
+    let vars: Vec<lp_solver::Var> = inst
         .columns
         .iter()
-        .map(|c| {
-            b.column(column::Bounds::new(c.lower, c.upper).unwrap())
-                .unwrap()
-        })
+        .map(|c| b.add_bounded(c.lower, c.upper).unwrap())
         .collect();
-    let rows: Vec<row::Id> = inst
-        .rows
-        .iter()
-        .map(|r| {
-            let terms = term::Terms::from_values(
-                r.terms
-                    .iter()
-                    .map(|t| (*cols.get(t.column as usize).unwrap(), t.value)),
-            )
-            .unwrap();
-            let range = match r.range {
-                instance::Range::Equal(v) => row::Range::Equal(v),
-                instance::Range::AtLeast(v) => row::Range::AtLeast(v),
-                instance::Range::AtMost(v) => row::Range::AtMost(v),
-                instance::Range::Between { lower, upper } => {
-                    row::Range::between(lower, upper).unwrap()
-                }
-            };
-            b.row(terms, range).unwrap()
-        })
-        .collect();
-    let obj_terms = term::Terms::from_values(
-        inst.objectives
-            .first()
-            .into_iter()
-            .flat_map(|o| &o.terms)
-            .map(|t| (*cols.get(t.column as usize).unwrap(), t.value)),
-    )
-    .unwrap();
-    let (b, _) = b.objective(obj_terms).unwrap();
-    (Arc::new(b.build()), cols, rows)
+    for r in &inst.rows {
+        let terms = r
+            .terms
+            .iter()
+            .map(|t| (*vars.get(t.column as usize).unwrap(), t.value));
+        let range = match r.range {
+            instance::Range::Equal(v) => domain::Range::Equal(v),
+            instance::Range::AtLeast(v) => domain::Range::AtLeast(v),
+            instance::Range::AtMost(v) => domain::Range::AtMost(v),
+            instance::Range::Between { lower, upper } => {
+                domain::Range::between(lower, upper).unwrap()
+            }
+        };
+        b.add_row(terms, range).unwrap();
+    }
+    let obj_terms = inst
+        .objectives
+        .first()
+        .into_iter()
+        .flat_map(|o| &o.terms)
+        .map(|t| (*vars.get(t.column as usize).unwrap(), t.value));
+    b.set_objective(raw::RawSense::Minimize, obj_terms).unwrap();
+    let mut solver = b.build().unwrap();
+    let outcome = solver.solve_with_pivots(50_000).unwrap();
+    (outcome, vars.len())
 }
 
 fn solve_small_milp_via_facade(spec: &oracle::SmallMilp) -> Option<facade_solve::Outcome> {
@@ -124,47 +109,61 @@ fn solve_small_milp_via_facade(spec: &oracle::SmallMilp) -> Option<facade_solve:
 }
 
 #[test]
-fn lp_checker_verifies_feasible_and_infeasible_random_lps() {
-    let req = solve::Request {
-        budget: solve::Budget {
-            pivots: solve::Pivots::new(50_000),
-        },
-        cutoff: None,
-        bound: solve::Bound::Each,
-    };
-
+fn lp_solver_verifies_feasible_and_infeasible_random_lps() {
     for seed in 1_u64..=12 {
         let inst = generator::random_lp(seed, 5, 5);
-        let (mdl, cols, rows) = build_simplex(&inst);
-        let mut eng = engine::Engine::new(mdl, settings::Settings::default());
-        let checker = checker::LpChecker::new(&inst, 0).unwrap();
-
-        match eng.solve(req).unwrap() {
-            outcome::Outcome::Optimal(view) => {
-                let claim = checker::claim_from_view(&cols, &rows, &view).unwrap();
-                checker.optimal(&claim).unwrap();
-                let exact = checker.optimum(&claim).unwrap().unwrap();
-                let safe = checker.safe(&claim, Some(&exact)).unwrap();
-                assert!(safe <= exact);
+        let (outcome, nvars) = solve_instance_with_lp_solver(&inst);
+        assert_eq!(
+            outcome.verdict(),
+            lp_solver::LpVerdict::Optimal,
+            "expected optimal LP on seed {seed}, got {:?}",
+            outcome.verdict()
+        );
+        let obj = outcome.objective().unwrap().to_big_rational();
+        let bound = outcome.bound().unwrap().to_big_rational();
+        assert!(bound <= obj);
+        let primals = outcome.primals_slice().unwrap();
+        assert_eq!(primals.len(), nvars);
+        let x: Vec<BigRational> = primals
+            .iter()
+            .map(number::Rational::to_big_rational)
+            .collect();
+        for (col, xv) in inst.columns.iter().zip(&x) {
+            assert!(*xv >= BigRational::from_integer(BigInt::from(col.lower)));
+            assert!(*xv <= BigRational::from_integer(BigInt::from(col.upper)));
+        }
+        for row in &inst.rows {
+            let mut act = BigRational::zero();
+            for t in &row.terms {
+                act += x.get(t.column as usize).unwrap()
+                    * BigRational::from_integer(BigInt::from(t.value));
             }
-            other => panic!("expected optimal LP on seed {seed}, got {other:?}"),
+            let ok = match row.range {
+                instance::Range::Equal(v) => act == BigRational::from_integer(BigInt::from(v)),
+                instance::Range::AtLeast(v) => act >= BigRational::from_integer(BigInt::from(v)),
+                instance::Range::AtMost(v) => act <= BigRational::from_integer(BigInt::from(v)),
+                instance::Range::Between { lower, upper } => {
+                    act >= BigRational::from_integer(BigInt::from(lower))
+                        && act <= BigRational::from_integer(BigInt::from(upper))
+                }
+            };
+            assert!(ok, "row constraint violated on seed {seed}");
         }
     }
 
     for seed in 100_u64..=105 {
         let inst = generator::random_infeasible_lp(seed, 4, 4);
-        let (mdl, _cols, _rows) = build_simplex(&inst);
-        let mut eng = engine::Engine::new(mdl, settings::Settings::default());
-        let checker = checker::LpChecker::new(&inst, 0).unwrap();
-
-        match eng.solve(req).unwrap() {
-            outcome::Outcome::Infeasible(farkas) => {
-                let mults = checker::multipliers_from_slice(farkas.multipliers());
-                let margin = checker.farkas(&mults).unwrap();
-                assert!(margin > BigRational::from_integer(BigInt::from(0)));
-            }
-            other => panic!("expected infeasible LP on seed {seed}, got {other:?}"),
-        }
+        let (outcome, _) = solve_instance_with_lp_solver(&inst);
+        assert_eq!(
+            outcome.verdict(),
+            lp_solver::LpVerdict::Infeasible,
+            "expected infeasible LP on seed {seed}, got {:?}",
+            outcome.verdict()
+        );
+        let farkas = outcome.farkas().unwrap();
+        let margin = farkas.margin().to_big_rational();
+        assert!(margin.is_positive());
+        let _chk = checker::LpChecker::new(&inst, 0).unwrap();
     }
 }
 

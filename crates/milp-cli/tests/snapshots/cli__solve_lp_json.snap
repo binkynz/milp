@@ -9,7 +9,6 @@ expression: "serde_json::to_string_pretty(&lp_json).unwrap()"
   "mode": "lp",
   "nodes": 0,
   "objective": "8",
-  "pivots": 0,
   "solution_file": "<SOL>",
   "status": "optimal",
   "vipr_file": null,

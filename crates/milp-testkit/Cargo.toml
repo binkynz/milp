@@ -17,9 +17,10 @@ arbitrary.workspace = true
 flate2.workspace = true
 milp = { workspace = true, features = ["mps", "vipr", "num-rational-interop"] }
 milp-core.workspace = true
+milp-cuts.workspace = true
 milp-exact = { workspace = true, features = ["bigint"] }
 milp-format = { workspace = true, features = ["vipr"] }
-milp-simplex.workspace = true
+milp-lp = { workspace = true, features = ["mps"] }
 num-bigint.workspace = true
 num-integer.workspace = true
 num-rational.workspace = true

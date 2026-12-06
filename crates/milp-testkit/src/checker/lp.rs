@@ -20,16 +20,13 @@ use std::cmp::Ordering;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
-use num_bigint::{BigInt, BigUint, Sign};
+use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 use thiserror::Error;
 
-use milp_exact::dixon;
-use milp_exact::rational;
+use milp_exact::{dixon, rational};
 use milp_format::instance;
-use milp_simplex::bound::{self, correction, listing};
-use milp_simplex::{basis, column, exact, row, solution};
 
 /// Claimed LP basis, primal/dual iterate, and safe dual bound witness produced by an LP solve.
 #[derive(Clone, Debug, PartialEq)]
@@ -123,138 +120,7 @@ pub struct Report {
     pub delta: BigRational,
 }
 
-/// Converts a [`milp_simplex::exact::Value`] into an arbitrary-precision [`BigRational`].
-pub fn engine_rational(value: &exact::Value) -> BigRational {
-    let limbs_to_uint = |limbs: [u64; 6]| {
-        let bytes: Vec<u8> = limbs.iter().flat_map(|limb| limb.to_le_bytes()).collect();
-        BigUint::from_bytes_le(&bytes)
-    };
-    let sign = match value.sign() {
-        Ordering::Less => Sign::Minus,
-        Ordering::Equal => Sign::NoSign,
-        Ordering::Greater => Sign::Plus,
-    };
-
-    BigRational::new(
-        BigInt::from_biguint(sign, limbs_to_uint(value.magnitude())),
-        BigInt::from(2).pow(u32::from(value.exponent()))
-            * BigInt::from_biguint(Sign::Plus, limbs_to_uint(value.denominator())),
-    )
-}
-
-/// Converts a slice of engine dyadic row multipliers into [`Multiplier`] entries.
-pub fn multipliers_from_slice(items: &[(row::Id, bound::Multiplier)]) -> Vec<Multiplier> {
-    items
-        .iter()
-        .map(|(row, mult)| Multiplier {
-            row: row.get(),
-            numerator: mult.numerator(),
-            exponent: mult.exponent(),
-        })
-        .collect()
-}
-
-/// Extracts a complete [`Claim`] from a [`solution::View`] for checking with [`LpChecker`].
-pub fn claim_from_view(
-    columns: &[column::Id],
-    rows: &[row::Id],
-    view: &solution::View<'_>,
-) -> Result<Claim, Failure> {
-    let map_status = |s: basis::Status| match s {
-        basis::Status::Basic => Status::Basic,
-        basis::Status::Lower => Status::Lower,
-        basis::Status::Upper => Status::Upper,
-    };
-    let safe_correction = view.safe_correction().map_err(|_| Failure::Shape)?;
-    let safe_wide = match &safe_correction {
-        Some(_) => None,
-        None => view.safe_wide_correction().map_err(|_| Failure::Shape)?,
-    };
-    let correction = match (&safe_correction, &safe_wide) {
-        (Some((_, corr)), _) => corrected_multipliers(corr),
-        (None, Some((_, list))) => listed_multipliers(list),
-        (None, None) => Vec::new(),
-    };
-    let bound_kind = match safe_wide {
-        Some(_) => BoundKind::Floored,
-        None => BoundKind::Exact,
-    };
-
-    let x: Vec<f64> = columns
-        .iter()
-        .map(|&col| view.value(col).ok_or(Failure::Shape))
-        .collect::<Result<_, _>>()?;
-    let y: Vec<f64> = rows
-        .iter()
-        .map(|&r| view.dual(r).ok_or(Failure::Shape))
-        .collect::<Result<_, _>>()?;
-    let d: Vec<f64> = columns
-        .iter()
-        .map(|&col| view.reduced_cost(col).ok_or(Failure::Shape))
-        .collect::<Result<_, _>>()?;
-    let col_statuses: Vec<Status> = columns
-        .iter()
-        .map(|&col| view.status(col).map(map_status).ok_or(Failure::Shape))
-        .collect::<Result<_, _>>()?;
-    let row_statuses: Vec<Status> = rows
-        .iter()
-        .map(|&r| view.row_status(r).map(map_status).ok_or(Failure::Shape))
-        .collect::<Result<_, _>>()?;
-    let multipliers = view
-        .safe_multipliers()
-        .map_err(|_| Failure::Shape)?
-        .map(|(_, listed)| multipliers_from_slice(listed))
-        .unwrap_or_default();
-    let bound = view
-        .safe()
-        .map_err(|_| Failure::Shape)?
-        .map(|safe| engine_rational(&safe.value()));
-
-    Ok(Claim {
-        x,
-        y,
-        d,
-        columns: col_statuses,
-        rows: row_statuses,
-        multipliers,
-        correction,
-        bound,
-        bound_kind,
-    })
-}
-
-fn corrected_multipliers(corr: &correction::Correction) -> Vec<(u32, BigRational)> {
-    corr.multipliers()
-        .iter()
-        .map(|(r, v)| (r.get(), engine_rational(v)))
-        .collect()
-}
-
-fn listed_multipliers(list: &listing::Listing) -> Vec<(u32, BigRational)> {
-    list.multipliers()
-        .iter()
-        .map(|(r, entry)| (r.get(), wide_entry_rational(entry)))
-        .collect()
-}
-
-fn wide_entry_rational(entry: &listing::Entry) -> BigRational {
-    let limbs_to_uint = |limbs: &[u64]| {
-        let bytes: Vec<u8> = limbs.iter().flat_map(|l| l.to_le_bytes()).collect();
-        BigUint::from_bytes_le(&bytes)
-    };
-    let sign = match entry.sign() {
-        Ordering::Less => Sign::Minus,
-        Ordering::Equal => Sign::NoSign,
-        Ordering::Greater => Sign::Plus,
-    };
-    BigRational::new(
-        BigInt::from_biguint(sign, limbs_to_uint(entry.numerator())),
-        BigInt::from(2).pow(entry.exponent())
-            * BigInt::from_biguint(Sign::Plus, limbs_to_uint(entry.denominator())),
-    )
-}
-
-/// Independent exact LP checker sharing no numerical state with the simplex engine.
+/// Independent exact LP checker sharing no numerical state with the LP engine.
 #[derive(Clone, Debug)]
 pub struct LpChecker<'i> {
     instance: &'i instance::Instance,

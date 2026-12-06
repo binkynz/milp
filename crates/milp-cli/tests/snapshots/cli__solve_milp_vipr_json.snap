@@ -9,7 +9,6 @@ expression: "serde_json::to_string_pretty(&mip_json).unwrap()"
   "mode": "milp",
   "nodes": 0,
   "objective": "12",
-  "pivots": 0,
   "solution_file": "<SOL>",
   "status": "optimal",
   "vipr_file": "<VIPR>",

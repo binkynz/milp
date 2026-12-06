@@ -11,7 +11,7 @@ use rand_chacha::ChaCha8Rng;
 
 use milp_format::instance;
 
-use crate::oracle::{ColumnSpec, RowSpec, SmallMilp};
+use crate::oracle;
 
 /// Default number of `proptest` cases when `PROPTEST_CASES` is unset (fast PR CI tier).
 pub const DEFAULT_PROPTEST_CASES: u32 = 64;
@@ -132,7 +132,7 @@ pub fn random_infeasible_lp(seed: u64, cols: usize, rows: usize) -> instance::In
     inst
 }
 
-/// Generates a deterministic small pure-integer or mixed-integer [`SmallMilp`] suitable for
+/// Generates a deterministic small pure-integer or mixed-integer [`oracle::SmallMilp`] suitable for
 /// differential checking against [`crate::oracle::BruteForce`].
 pub fn random_small_milp(
     seed: u64,
@@ -140,7 +140,7 @@ pub fn random_small_milp(
     cont_cols: usize,
     rows: usize,
     levels: usize,
-) -> SmallMilp {
+) -> oracle::SmallMilp {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let total_cols = int_cols + cont_cols;
     let mut columns = Vec::with_capacity(total_cols);
@@ -148,7 +148,7 @@ pub fn random_small_milp(
     for _ in 0..int_cols {
         let lower = rng.gen_range(-1_i64..=0);
         let upper = lower + rng.gen_range(1_i64..=3);
-        columns.push(ColumnSpec {
+        columns.push(oracle::ColumnSpec {
             lower,
             upper,
             integer: true,
@@ -157,7 +157,7 @@ pub fn random_small_milp(
     for _ in 0..cont_cols {
         let lower = rng.gen_range(0_i64..=1);
         let upper = lower + rng.gen_range(2_i64..=8);
-        columns.push(ColumnSpec {
+        columns.push(oracle::ColumnSpec {
             lower,
             upper,
             integer: false,
@@ -182,7 +182,7 @@ pub fn random_small_milp(
             },
             _ => instance::Range::Equal(rhs),
         };
-        row_specs.push(RowSpec { terms, range });
+        row_specs.push(oracle::RowSpec { terms, range });
     }
 
     let level_count = levels.max(1);
@@ -202,7 +202,7 @@ pub fn random_small_milp(
         objectives.push(terms);
     }
 
-    SmallMilp {
+    oracle::SmallMilp {
         name: format!("rand_milp_{seed}"),
         columns,
         rows: row_specs,
@@ -218,7 +218,7 @@ pub fn arb_lp() -> impl Strategy<Value = instance::Instance> {
 
 /// `proptest` strategy producing small pure-integer MILPs (2..=4 integer vars, 1..=5 rows, 1..=2
 /// lexicographic levels) guaranteed to have tiny Cartesian products for fast brute-force checks.
-pub fn arb_small_pure_milp() -> impl Strategy<Value = SmallMilp> {
+pub fn arb_small_pure_milp() -> impl Strategy<Value = oracle::SmallMilp> {
     (any::<u64>(), 2_usize..=4, 1_usize..=5, 1_usize..=2).prop_map(
         |(seed, int_cols, rows, levels)| random_small_milp(seed, int_cols, 0, rows, levels),
     )
@@ -226,7 +226,7 @@ pub fn arb_small_pure_milp() -> impl Strategy<Value = SmallMilp> {
 
 /// `proptest` strategy producing small mixed-integer MILPs (1..=3 integer vars, 1..=3 continuous
 /// vars, 1..=5 rows, single objective).
-pub fn arb_small_mixed_milp() -> impl Strategy<Value = SmallMilp> {
+pub fn arb_small_mixed_milp() -> impl Strategy<Value = oracle::SmallMilp> {
     (any::<u64>(), 1_usize..=3, 1_usize..=3, 1_usize..=5).prop_map(
         |(seed, int_cols, cont_cols, rows)| random_small_milp(seed, int_cols, cont_cols, rows, 1),
     )

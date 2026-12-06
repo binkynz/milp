@@ -103,7 +103,6 @@ fn strip_volatile_json(raw: &str, file_path: &Path) -> serde_json::Value {
         obj.insert("wall_ms".to_owned(), serde_json::json!(0));
         obj.insert("work".to_owned(), serde_json::json!(0));
         obj.insert("nodes".to_owned(), serde_json::json!(0));
-        obj.insert("pivots".to_owned(), serde_json::json!(0));
     }
     let _ = file_path;
     val
@@ -118,10 +117,6 @@ fn help_outputs_match_snapshots() {
     let solve = run_milp(&["solve", "--help"]);
     assert!(solve.status.success());
     insta::assert_snapshot!("help_solve", String::from_utf8(solve.stdout).unwrap());
-
-    let bench = run_milp(&["bench", "--help"]);
-    assert!(bench.status.success());
-    insta::assert_snapshot!("help_bench", String::from_utf8(bench.stdout).unwrap());
 }
 
 #[test]
@@ -180,10 +175,14 @@ fn solve_check_and_verify_roundtrip_on_plain_and_gzipped_mps() {
     ]);
     assert!(!chk_bad.status.success());
 
-    // 4. Solve gzipped MILP with --vipr and --solution .json
+    // 4. Solve gzipped MILP with --vipr, --threads 2, --seed 7, and --solution .json
     let mip_out = run_milp(&[
         "solve",
         mip_gz_path.to_str().unwrap(),
+        "--threads",
+        "2",
+        "--seed",
+        "7",
         "--solution",
         sol_json_path.to_str().unwrap(),
         "--vipr",
@@ -256,80 +255,7 @@ fn solve_check_and_verify_roundtrip_on_plain_and_gzipped_mps() {
 }
 
 #[test]
-fn bench_diff_gates_pass_and_detect_regressions() {
-    let dir = temp_dir("diff");
-    let header = milp_cli::bench_cmd::BenchRow::HEADER;
-    let base_tsv = format!(
-        "{header}\n\
-         netlib\tafiro\tnetlib\t28\t32\toptimal\texact\t-464.753\t-464.753\t-464.753\texact\t0\t0\t12\t10\t-\n\
-         netlib\tadlittle\tnetlib\t57\t97\toptimal\texact\t225494.9\t225494.9\t225494.9\texact\t0\t0\t110\t20\t-\n"
-    );
-    let cand_ok_tsv = format!(
-        "{header}\n\
-         netlib\tafiro\tnetlib\t28\t32\toptimal\texact\t-464.753\t-464.753\t-464.753\texact\t0\t0\t12\t8\t-\n\
-         netlib\tadlittle\tnetlib\t57\t97\toptimal\texact\t225494.9\t225494.9\t225494.9\texact\t0\t0\t110\t15\t-\n"
-    );
-    let cand_reg_tsv = format!(
-        "{header}\n\
-         netlib\tafiro\tnetlib\t28\t32\toptimal\texact\t-464.753\t-464.753\t-464.753\texact\t0\t0\t12\t8\t-\n\
-         netlib\tadlittle\tnetlib\t57\t97\tunsolved\tunsolved\t-\t-\t225494.9\tnone\t0\t0\t1000\t200\tBudget\n"
-    );
-
-    let base_p = dir.join("base.tsv");
-    let ok_p = dir.join("cand_ok.tsv");
-    let reg_p = dir.join("cand_reg.tsv");
-    fs::write(&base_p, base_tsv).unwrap();
-    fs::write(&ok_p, cand_ok_tsv).unwrap();
-    fs::write(&reg_p, cand_reg_tsv).unwrap();
-
-    let pass = run_milp(&[
-        "bench",
-        "diff",
-        base_p.to_str().unwrap(),
-        ok_p.to_str().unwrap(),
-        "--gate-netlib",
-    ]);
-    assert!(pass.status.success());
-
-    let fail = run_milp(&[
-        "bench",
-        "diff",
-        base_p.to_str().unwrap(),
-        reg_p.to_str().unwrap(),
-        "--gate-netlib",
-    ]);
-    assert!(!fail.status.success());
-
-    // MIPLIB gate test: losing an incumbent must fail --gate-miplib.
-    let m_base = format!(
-        "{header}\n\
-         miplib\tdecomp2\tcore/proven\t10765\t13726\toptimal\tpass\t-160\t-160\topt:-160\tmet\t1000\t1\t0\t50\t-\n\
-         miplib\tair05\tcore/tight-gap\t427\t7195\tfeasible\topen\t29834\t25967\topt:26374\tmet\t9000\t24\t0\t500\t-\n"
-    );
-    let m_reg = format!(
-        "{header}\n\
-         miplib\tdecomp2\tcore/proven\t10765\t13726\toptimal\tpass\t-160\t-160\topt:-160\tmet\t1000\t1\t0\t50\t-\n\
-         miplib\tair05\tcore/tight-gap\t427\t7195\tunknown\topen\t-\t25967\topt:26374\tnone\t9000\t24\t0\t500\t-\n"
-    );
-    let mb_p = dir.join("m_base.tsv");
-    let mr_p = dir.join("m_reg.tsv");
-    fs::write(&mb_p, m_base).unwrap();
-    fs::write(&mr_p, m_reg).unwrap();
-
-    let m_fail = run_milp(&[
-        "bench",
-        "diff",
-        mb_p.to_str().unwrap(),
-        mr_p.to_str().unwrap(),
-        "--gate-miplib",
-    ]);
-    assert!(!m_fail.status.success());
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn cli_rejects_invalid_budget_time_limit_and_incompatible_flags() {
+fn cli_rejects_invalid_budget_threads_time_limit_and_incompatible_flags() {
     let dir = temp_dir("invalid_flags");
     let mps_path = dir.join("tiny.mps");
     fs::write(&mps_path, SAMPLE_MILP_MPS).unwrap();
@@ -338,6 +264,10 @@ fn cli_rejects_invalid_budget_time_limit_and_incompatible_flags() {
     // --budget 0 must fail cleanly.
     let bad_budget = run_milp(&["solve", mps_path.to_str().unwrap(), "--budget", "0"]);
     assert!(!bad_budget.status.success());
+
+    // --threads 0 must fail cleanly.
+    let bad_threads = run_milp(&["solve", mps_path.to_str().unwrap(), "--threads", "0"]);
+    assert!(!bad_threads.status.success());
 
     // --budget 1 --time-limit 0 / -1 / NaN must fail cleanly (never panic).
     for bad_tl in ["0", "-1", "NaN", "inf"] {
@@ -371,9 +301,9 @@ fn cli_rejects_invalid_budget_time_limit_and_incompatible_flags() {
     ]);
     assert!(!bad_combo.status.success());
 
-    // --permutations 0 must fail cleanly.
-    let bad_perm = run_milp(&["bench", "run", "--suite", "miplib", "--permutations", "0"]);
-    assert!(!bad_perm.status.success());
+    // Removed `bench` subcommand must be rejected by CLI.
+    let removed_bench = run_milp(&["bench", "--help"]);
+    assert!(!removed_bench.status.success());
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -16,22 +16,29 @@ Options:
 
           Possible values:
           - auto: Automatically solve as LP when no integer variables exist, otherwise as MILP
-          - lp:   Relax integrality and solve as a pure linear program via `milp-simplex`
-          - milp: Solve as a mixed-integer linear program via calibrated branch-and-cut search
+          - lp:   Relax integrality and solve as a pure linear program
+          - milp: Solve as a mixed-integer linear program
           
           [default: auto]
 
       --budget <BUDGET>
-          Calibrated deterministic work budget multiplier (each unit = 441,706 work ticks; default: unlimited)
+          Deterministic work-tick budget (must be >= 1; default: unlimited)
 
       --time-limit <TIME_LIMIT>
           Optional wall-clock safety net in seconds
 
-      --settings <SETTINGS>
-          Optional path to a JSON settings file overriding solver configuration
+      --threads <THREADS>
+          Number of parallel worker threads (`>= 1`)
+          
+          [default: 1]
+
+      --seed <SEED>
+          Deterministic pseudo-random steering seed
+          
+          [default: 0]
 
       --solution <SOLUTION>
-          Write the exact primal solution to `<path>` (`.sol` or `.json`)
+          Write the exact primal solution to `<path>` (`.sol`, `.sol.gz`, or `.json`)
 
       --vipr <VIPR>
           Record and write an exact VIPR 1.0 proof certificate to `<path>`
