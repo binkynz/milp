@@ -2,8 +2,8 @@
 
 use thiserror::Error;
 
+use milp_core::domain;
 use milp_core::model::row as core_row;
-use milp_simplex::{column, row};
 
 use crate::model;
 
@@ -36,11 +36,12 @@ pub struct Bounds {
 
 impl Bounds {
     /// Minimum representable finite variable bound.
-    pub const MIN: i64 = -column::Bounds::LIMIT;
+    pub const MIN: i64 = -domain::BOUND_LIMIT;
     /// Maximum representable finite variable bound.
-    pub const MAX: i64 = column::Bounds::LIMIT;
+    pub const MAX: i64 = domain::BOUND_LIMIT;
 
     /// Binary variable bounds `[0, 1]`.
+    #[must_use]
     pub const fn binary() -> Self {
         Self {
             lower: Some(0),
@@ -49,6 +50,7 @@ impl Bounds {
     }
 
     /// Non-negative bounds `[0, +infinity)`.
+    #[must_use]
     pub const fn nonnegative() -> Self {
         Self {
             lower: Some(0),
@@ -57,6 +59,7 @@ impl Bounds {
     }
 
     /// Unbounded free variable `(-infinity, +infinity)`.
+    #[must_use]
     pub const fn free() -> Self {
         Self {
             lower: None,
@@ -111,11 +114,13 @@ impl Bounds {
     }
 
     /// Returns the finite lower bound, if any.
+    #[must_use]
     pub const fn lower(self) -> Option<i64> {
         self.lower
     }
 
     /// Returns the finite upper bound, if any.
+    #[must_use]
     pub const fn upper(self) -> Option<i64> {
         self.upper
     }
@@ -137,6 +142,7 @@ pub struct Range {
 
 impl Range {
     /// Upper-bounded range `(-infinity, upper]`.
+    #[must_use]
     pub const fn at_most(upper: i64) -> Self {
         Self {
             kind: RangeKind::AtMost(upper),
@@ -144,6 +150,7 @@ impl Range {
     }
 
     /// Lower-bounded range `[lower, +infinity)`.
+    #[must_use]
     pub const fn at_least(lower: i64) -> Self {
         Self {
             kind: RangeKind::AtLeast(lower),
@@ -151,6 +158,7 @@ impl Range {
     }
 
     /// Equality range `[value, value]`.
+    #[must_use]
     pub const fn equal(value: i64) -> Self {
         Self {
             kind: RangeKind::Equal(value),
@@ -172,6 +180,7 @@ impl Range {
     }
 
     /// Returns the finite lower bound of the range, if any.
+    #[must_use]
     pub const fn lower(self) -> Option<i64> {
         match self.kind {
             RangeKind::AtMost(_) => None,
@@ -182,6 +191,7 @@ impl Range {
     }
 
     /// Returns the finite upper bound of the range, if any.
+    #[must_use]
     pub const fn upper(self) -> Option<i64> {
         match self.kind {
             RangeKind::AtLeast(_) => None,
@@ -191,12 +201,15 @@ impl Range {
         }
     }
 
-    pub(crate) fn to_engine(self) -> Option<row::Range> {
+    pub(crate) const fn to_domain(self) -> Option<domain::Range> {
         match self.kind {
-            RangeKind::AtMost(hi) => Some(row::Range::AtMost(hi)),
-            RangeKind::AtLeast(lo) => Some(row::Range::AtLeast(lo)),
-            RangeKind::Equal(v) => Some(row::Range::Equal(v)),
-            RangeKind::Between { lower, upper } => row::Range::between(lower, upper).ok(),
+            RangeKind::AtMost(hi) => Some(domain::Range::AtMost(hi)),
+            RangeKind::AtLeast(lo) => Some(domain::Range::AtLeast(lo)),
+            RangeKind::Equal(v) => Some(domain::Range::Equal(v)),
+            RangeKind::Between { lower, upper } => match domain::Range::between(lower, upper) {
+                Ok(r) => Some(r),
+                Err(_) => None,
+            },
         }
     }
 }
@@ -241,6 +254,7 @@ impl LinearLe {
     }
 
     /// Returns the right-hand side constant.
+    #[must_use]
     pub const fn rhs(&self) -> i64 {
         self.rhs
     }

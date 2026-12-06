@@ -52,6 +52,8 @@ pub struct CoordinatorSpec {
     pub initial_basis: Option<basis::BasisSnapshot>,
     /// Optional warm-start crossover snapshot from an earlier level.
     pub initial_crossover: Option<basis::CrossoverSnapshot>,
+    /// Optional pre-verified initial incumbent for warm-starting search and cutoffs.
+    pub initial_incumbent: Option<state::IncumbentState>,
     /// Optional outer lexicographic [`holds::HoldTable`] for `After(k)` validity filtering.
     pub hold_table: Option<holds::HoldTable>,
 }
@@ -76,8 +78,16 @@ impl CoordinatorSpec {
             solve_id,
             initial_basis: req.initial_basis.clone(),
             initial_crossover: req.initial_crossover,
+            initial_incumbent: None,
             hold_table: None,
         }
+    }
+
+    /// Attaches a pre-verified initial incumbent for warm-starting search and cutoffs.
+    #[must_use]
+    pub fn with_initial_incumbent(mut self, incumbent: Option<state::IncumbentState>) -> Self {
+        self.initial_incumbent = incumbent;
+        self
     }
 
     /// Attaches an outer lexicographic [`holds::HoldTable`] for `After(k)` validity filtering.
@@ -91,16 +101,44 @@ impl CoordinatorSpec {
 /// Optional runtime handles passed into [`EpochCoordinator`].
 #[non_exhaustive]
 #[derive(Default)]
-pub struct CoordinatorRuntime<'a> {
+pub struct CoordinatorRuntime<'c, 'o, 't> {
     /// Optional cooperative cancellation signal.
-    pub cancel: Option<&'a clock::CancelToken>,
+    pub cancel: Option<&'c clock::CancelToken>,
+    /// Optional read-only progress observer.
+    pub observer: Option<&'o mut (dyn executive::ProgressObserver + 't)>,
+    /// Cumulative deterministic work units spent in earlier levels (for progress reporting).
+    pub prior_work: u64,
 }
 
-impl<'a> CoordinatorRuntime<'a> {
+impl<'c, 'o, 't> CoordinatorRuntime<'c, 'o, 't> {
     /// Creates a runtime handle with optional `cancel`.
     #[must_use]
-    pub const fn new(cancel: Option<&'a clock::CancelToken>) -> Self {
-        Self { cancel }
+    pub const fn new(cancel: Option<&'c clock::CancelToken>) -> Self {
+        Self {
+            cancel,
+            observer: None,
+            prior_work: 0,
+        }
+    }
+
+    /// Attaches a read-only progress observer.
+    #[must_use]
+    pub fn with_observer<'n, 'nt>(
+        self,
+        observer: Option<&'n mut (dyn executive::ProgressObserver + 'nt)>,
+    ) -> CoordinatorRuntime<'c, 'n, 'nt> {
+        CoordinatorRuntime {
+            cancel: self.cancel,
+            observer,
+            prior_work: self.prior_work,
+        }
+    }
+
+    /// Sets cumulative work units spent in prior lexicographic levels.
+    #[must_use]
+    pub const fn with_prior_work(mut self, prior_work: u64) -> Self {
+        self.prior_work = prior_work;
+        self
     }
 }
 
@@ -193,6 +231,8 @@ struct CoordinatorState {
     last_restart_nodes: u64,
     next_heur_idx: usize,
     deferred_root: DeferredRootStage,
+    last_observed_inc: Option<number::Rational>,
+    last_observed_bound: Option<number::Rational>,
     #[cfg(feature = "vipr")]
     vipr_recorder: Option<vipr::ViprRecorder>,
     #[cfg(feature = "vipr")]
@@ -215,7 +255,7 @@ impl EpochCoordinator {
     pub fn solve_level(
         &self,
         spec: CoordinatorSpec,
-        runtime: CoordinatorRuntime<'_>,
+        mut runtime: CoordinatorRuntime<'_, '_, '_>,
     ) -> Result<executive::LevelResult, executive::ExecutiveError> {
         if spec
             .original_problem
@@ -271,7 +311,25 @@ impl EpochCoordinator {
             }
             req.initial_basis = spec.initial_basis.clone();
             req.initial_crossover = spec.initial_crossover;
-            return pure_lp::solve_pure_lp(&req, &spec.cfg);
+            let res = pure_lp::solve_pure_lp(&req, &spec.cfg)?;
+            if let Some(obs) = runtime.observer.as_deref_mut() {
+                let total_work = runtime.prior_work.saturating_add(res.telemetry.total_raw());
+                if let Some(ref inc) = res.incumbent {
+                    obs.on_event(&executive::ProgressEvent::Incumbent {
+                        level: spec.active_level,
+                        objective: inc.candidate.active_value.clone(),
+                        work_units: total_work,
+                    });
+                }
+                if let Some(ref bound) = res.dual_bound {
+                    obs.on_event(&executive::ProgressEvent::Bound {
+                        level: spec.active_level,
+                        bound: bound.clone(),
+                        work_units: total_work,
+                    });
+                }
+            }
+            return Ok(res);
         }
 
         let effective_execution = select_effective_execution(&spec);
@@ -348,19 +406,27 @@ impl EpochCoordinator {
             last_restart_nodes: 0,
             next_heur_idx: 0,
             deferred_root: DeferredRootStage::Pending,
+            last_observed_inc: None,
+            last_observed_bound: None,
             #[cfg(feature = "vipr")]
             vipr_recorder,
             #[cfg(feature = "vipr")]
             root_vipr_claim: None,
         };
 
+        if let Some(ref inc) = spec.initial_incumbent {
+            coord_state.shared.offer_incumbent(inc.clone());
+            refresh_after_incumbent(&spec, &mut coord_state);
+            emit_progress(&spec, &mut coord_state, &mut runtime);
+        }
+
         // Step 1: Root LP + root cuts + post-root parallel root heuristics.
-        if let Some(early) = self.run_root_stage(&spec, &mut coord_state, &runtime)? {
+        if let Some(early) = self.run_root_stage(&spec, &mut coord_state, &mut runtime)? {
             return finalize_with_vipr(&spec, &mut coord_state, early);
         }
 
         // Step 2: Epoch barrier search loop.
-        let stop_reason = self.run_epoch_loop(&spec, &mut coord_state, &runtime)?;
+        let stop_reason = self.run_epoch_loop(&spec, &mut coord_state, &mut runtime)?;
 
         let result = assemble_result(&spec, &mut coord_state, stop_reason);
         finalize_with_vipr(&spec, &mut coord_state, result)
@@ -370,7 +436,7 @@ impl EpochCoordinator {
         &self,
         spec: &CoordinatorSpec,
         st: &mut CoordinatorState,
-        runtime: &CoordinatorRuntime<'_>,
+        runtime: &mut CoordinatorRuntime<'_, '_, '_>,
     ) -> Result<Option<executive::LevelResult>, executive::ExecutiveError> {
         let cancel_atomic = runtime.cancel.map(clock::CancelToken::as_atomic);
         let mut root_node = node_store::NodeRecord::new(
@@ -534,10 +600,10 @@ impl EpochCoordinator {
                     root_node.lower_bound = sb.clone();
                 } else {
                     st.unbounded_relaxation = true;
-                    // Check exact LP relaxation for infeasibility or integral recession ray.
+                    // Check exact LP relaxation in original coordinates for infeasibility or an integral recession ray.
                     if let Some(ray_check) = check_root_relaxation_ray(
-                        &st.ctx.problem,
-                        st.ctx.active_level,
+                        &spec.original_problem,
+                        spec.active_level,
                         cancel_atomic,
                     )? {
                         match ray_check {
@@ -635,6 +701,7 @@ impl EpochCoordinator {
                             let out = flush_main_slot(&st.slots);
                             st.shared
                                 .commit_epoch_barrier(vec![out], &st.ctx, &spec.cfg);
+                            emit_progress(spec, st, runtime);
                             let mut res = executive::LevelResult::new(
                                 executive::LevelVerdict::Unbounded,
                                 executive::StopReason::Completed,
@@ -646,17 +713,22 @@ impl EpochCoordinator {
                             res.crossover = st.root_crossover;
                             return Ok(Some(res));
                         }
-                        if tightened_sb.is_some() {
+                        let can_close_root = st.ctx.cutoff_config.position
+                            == level::Position::Earlier
+                            || st.ctx.problem.tie().entries().is_empty();
+                        if tightened_sb.is_some() && can_close_root {
                             let out = flush_main_slot(&st.slots);
                             st.shared
                                 .commit_epoch_barrier(vec![out], &st.ctx, &spec.cfg);
+                            emit_progress(spec, st, runtime);
                             let mut res = executive::LevelResult::new(
                                 executive::LevelVerdict::Optimal,
                                 executive::StopReason::Completed,
                                 st.shared.telemetry.clone(),
                             );
+                            res.dual_bound =
+                                st.shared.incumbent_objective().cloned().or(tightened_sb);
                             res.incumbent = st.shared.incumbent.clone();
-                            res.dual_bound = tightened_sb;
                             res.basis = st.root_basis.clone();
                             res.crossover = st.root_crossover;
                             return Ok(Some(res));
@@ -682,6 +754,18 @@ impl EpochCoordinator {
                         let c_valid = cut_item.validity();
                         let terms = cut_item.terms().to_vec();
                         let upper = cut_item.upper();
+                        if cut_contradicts_exact_trail(&terms, upper, &slot.state.trail) {
+                            drop(slot);
+                            st.verified_ray = None;
+                            let out = flush_main_slot(&st.slots);
+                            st.shared
+                                .commit_epoch_barrier(vec![out], &st.ctx, &spec.cfg);
+                            return Ok(Some(executive::LevelResult::new(
+                                executive::LevelVerdict::Infeasible,
+                                executive::StopReason::Completed,
+                                st.shared.telemetry.clone(),
+                            )));
+                        }
                         if let Some(rref) = st.shared.cut_pool.commit_cut(cut_item, None, 0) {
                             let _ = slot.state.node_lp.append_cut(&terms, upper, c_valid, rref);
                             slot.local_cut_refs.insert(rref);
@@ -782,6 +866,7 @@ impl EpochCoordinator {
                 let root_out = flush_main_slot(&st.slots);
                 st.shared
                     .commit_epoch_barrier(vec![root_out], &st.ctx, &spec.cfg);
+                emit_progress(spec, st, runtime);
 
                 // Post-root-LP parallel root heuristics (when non-certified and not yet closed).
                 if !spec.cfg.certified.is_on()
@@ -790,6 +875,7 @@ impl EpochCoordinator {
                     && !is_cancelled(runtime.cancel)
                 {
                     self.run_root_heuristics(spec, st, runtime)?;
+                    emit_progress(spec, st, runtime);
                     if st.verified_ray.is_some() && st.shared.incumbent.is_some() {
                         let mut res = executive::LevelResult::new(
                             executive::LevelVerdict::Unbounded,
@@ -808,8 +894,12 @@ impl EpochCoordinator {
                             executive::StopReason::Completed,
                             st.shared.telemetry.clone(),
                         );
+                        res.dual_bound = st
+                            .shared
+                            .incumbent_objective()
+                            .cloned()
+                            .or_else(|| st.shared.telemetry.dual_bound().cloned());
                         res.incumbent = st.shared.incumbent.clone();
-                        res.dual_bound = st.shared.telemetry.dual_bound().cloned();
                         res.basis = st.root_basis.clone();
                         res.crossover = st.root_crossover;
                         return Ok(Some(res));
@@ -825,13 +915,14 @@ impl EpochCoordinator {
                     let out = flush_main_slot(&st.slots);
                     st.shared
                         .commit_epoch_barrier(vec![out], &st.ctx, &spec.cfg);
+                    emit_progress(spec, st, runtime);
                     let mut res = executive::LevelResult::new(
                         executive::LevelVerdict::Optimal,
                         executive::StopReason::Completed,
                         st.shared.telemetry.clone(),
                     );
+                    res.dual_bound = st.shared.incumbent_objective().cloned().or(Some(lb));
                     res.incumbent = st.shared.incumbent.clone();
-                    res.dual_bound = Some(lb);
                     return Ok(Some(res));
                 }
             }
@@ -873,6 +964,7 @@ impl EpochCoordinator {
         let root_out = flush_main_slot(&st.slots);
         st.shared
             .commit_epoch_barrier(vec![root_out], &st.ctx, &spec.cfg);
+        emit_progress(spec, st, runtime);
 
         if !st.unbounded_relaxation
             && !spec.cfg.certified.is_on()
@@ -881,14 +973,19 @@ impl EpochCoordinator {
             && !is_cancelled(runtime.cancel)
         {
             self.run_root_heuristics(spec, st, runtime)?;
+            emit_progress(spec, st, runtime);
             if is_gap_closed(st) {
                 let mut res = executive::LevelResult::new(
                     executive::LevelVerdict::Optimal,
                     executive::StopReason::Completed,
                     st.shared.telemetry.clone(),
                 );
+                res.dual_bound = st
+                    .shared
+                    .incumbent_objective()
+                    .cloned()
+                    .or_else(|| st.shared.telemetry.dual_bound().cloned());
                 res.incumbent = st.shared.incumbent.clone();
-                res.dual_bound = st.shared.telemetry.dual_bound().cloned();
                 res.basis = st.root_basis.clone();
                 res.crossover = st.root_crossover;
                 return Ok(Some(res));
@@ -1247,18 +1344,23 @@ impl EpochCoordinator {
                         ) {
                             st.shared.offer_incumbent(inc);
                             refresh_after_incumbent(spec, st);
-                            let out = flush_main_slot(&st.slots);
-                            st.shared
-                                .commit_epoch_barrier(vec![out], &st.ctx, &spec.cfg);
-                            let mut res = executive::LevelResult::new(
-                                executive::LevelVerdict::Optimal,
-                                executive::StopReason::Completed,
-                                st.shared.telemetry.clone(),
-                            );
-                            res.incumbent = st.shared.incumbent.clone();
-                            res.dual_bound = Some(sb);
-                            res.basis = st.root_basis.clone();
-                            return Ok(Some(res));
+                            if st.ctx.cutoff_config.position == level::Position::Earlier
+                                || st.ctx.problem.tie().entries().is_empty()
+                            {
+                                let out = flush_main_slot(&st.slots);
+                                st.shared
+                                    .commit_epoch_barrier(vec![out], &st.ctx, &spec.cfg);
+                                let mut res = executive::LevelResult::new(
+                                    executive::LevelVerdict::Optimal,
+                                    executive::StopReason::Completed,
+                                    st.shared.telemetry.clone(),
+                                );
+                                res.dual_bound =
+                                    st.shared.incumbent_objective().cloned().or(Some(sb));
+                                res.incumbent = st.shared.incumbent.clone();
+                                res.basis = st.root_basis.clone();
+                                return Ok(Some(res));
+                            }
                         }
                     }
                 }
@@ -1273,7 +1375,7 @@ impl EpochCoordinator {
         &self,
         spec: &CoordinatorSpec,
         st: &mut CoordinatorState,
-        runtime: &CoordinatorRuntime<'_>,
+        runtime: &CoordinatorRuntime<'_, '_, '_>,
     ) -> Result<(), executive::ExecutiveError> {
         let Some(relaxed) = st.root_primals.clone() else {
             return Ok(());
@@ -1390,7 +1492,7 @@ impl EpochCoordinator {
         &self,
         spec: &CoordinatorSpec,
         st: &mut CoordinatorState,
-        runtime: &CoordinatorRuntime<'_>,
+        runtime: &mut CoordinatorRuntime<'_, '_, '_>,
     ) -> Result<executive::StopReason, executive::ExecutiveError> {
         let num_workers = st.effective_execution.workers().as_usize();
 
@@ -1438,6 +1540,7 @@ impl EpochCoordinator {
                             (&parent_basis, &relaxed, PreLpIncumbentStatus::None),
                             runtime.cancel,
                         )?;
+                        emit_progress(spec, st, runtime);
                         continue;
                     }
                 }
@@ -1479,6 +1582,7 @@ impl EpochCoordinator {
                         #[cfg(feature = "vipr")]
                         let prev_inc = st.shared.incumbent_objective().cloned();
                         let pruned_ids = commit_worker_results(spec, st, results, runtime.cancel)?;
+                        emit_progress(spec, st, runtime);
                         #[cfg(feature = "vipr")]
                         close_vipr_pruned_leaves(st, prev_inc.as_ref(), pruned_ids)?;
                         #[cfg(not(feature = "vipr"))]
@@ -1735,6 +1839,7 @@ impl EpochCoordinator {
             #[cfg(feature = "vipr")]
             let prev_inc = st.shared.incumbent_objective().cloned();
             let pruned_ids = commit_worker_results(spec, st, results, runtime.cancel)?;
+            emit_progress(spec, st, runtime);
             #[cfg(feature = "vipr")]
             close_vipr_pruned_leaves(st, prev_inc.as_ref(), pruned_ids)?;
             #[cfg(not(feature = "vipr"))]
@@ -2191,14 +2296,6 @@ fn assemble_result(
     stop_reason: executive::StopReason,
 ) -> executive::LevelResult {
     let inc = st.shared.incumbent.clone();
-    let dual_bound = if st.unbounded_relaxation {
-        None
-    } else {
-        st.shared
-            .node_store
-            .global_lower_bound()
-            .or_else(|| st.shared.telemetry.dual_bound().cloned())
-    };
     let verdict = match stop_reason {
         executive::StopReason::Completed => {
             if st.verified_ray.is_some() && inc.is_some() {
@@ -2220,6 +2317,16 @@ fn assemble_result(
                 executive::LevelVerdict::Unknown
             }
         }
+    };
+    let dual_bound = if verdict == executive::LevelVerdict::Optimal {
+        inc.as_ref().map(|i| i.candidate.active_value.clone())
+    } else if st.unbounded_relaxation {
+        None
+    } else {
+        st.shared
+            .node_store
+            .global_lower_bound()
+            .or_else(|| st.shared.telemetry.dual_bound().cloned())
     };
 
     let mut res = executive::LevelResult::new(verdict, stop_reason, st.shared.telemetry.clone());
@@ -2680,11 +2787,84 @@ fn is_gap_closed(st: &CoordinatorState) -> bool {
     }
 }
 
+fn cut_contradicts_exact_trail(
+    terms: &[(column::Id, i64)],
+    upper: i64,
+    trail: &conflict::DomainTrail,
+) -> bool {
+    let mut min_act = 0_i128;
+    for &(col, coeff) in terms {
+        if coeff == 0 {
+            continue;
+        }
+        let Some(bounds) = trail.bounds(col) else {
+            return false;
+        };
+        let Some(origin) = trail.origin(col) else {
+            return false;
+        };
+        let contrib = if coeff > 0 {
+            if origin.lower != conflict::BoundOrigin::Exact {
+                return false;
+            }
+            i128::from(coeff).checked_mul(i128::from(bounds.lower()))
+        } else {
+            if origin.upper != conflict::BoundOrigin::Exact {
+                return false;
+            }
+            i128::from(coeff).checked_mul(i128::from(bounds.upper()))
+        };
+        let Some(c) = contrib else {
+            return false;
+        };
+        let Some(next) = min_act.checked_add(c) else {
+            return false;
+        };
+        min_act = next;
+    }
+
+    min_act > i128::from(upper)
+}
+
 fn work_limit_reached(spec: &CoordinatorSpec, st: &CoordinatorState) -> bool {
     spec.cfg
         .work
         .work_limit
         .is_some_and(|limit| st.shared.telemetry.total_raw() >= limit)
+}
+
+fn emit_progress(
+    spec: &CoordinatorSpec,
+    st: &mut CoordinatorState,
+    runtime: &mut CoordinatorRuntime<'_, '_, '_>,
+) {
+    let Some(obs) = runtime.observer.as_deref_mut() else {
+        return;
+    };
+    let work_units = runtime
+        .prior_work
+        .saturating_add(st.shared.telemetry.total_raw());
+    if let Some(inc) = st.shared.incumbent_objective()
+        && st.last_observed_inc.as_ref() != Some(inc)
+    {
+        st.last_observed_inc = Some(inc.clone());
+        obs.on_event(&executive::ProgressEvent::Incumbent {
+            level: spec.active_level,
+            objective: inc.clone(),
+            work_units,
+        });
+    }
+    if !st.unbounded_relaxation
+        && let Some(bound) = st.shared.telemetry.dual_bound()
+        && st.last_observed_bound.as_ref() != Some(bound)
+    {
+        st.last_observed_bound = Some(bound.clone());
+        obs.on_event(&executive::ProgressEvent::Bound {
+            level: spec.active_level,
+            bound: bound.clone(),
+            work_units,
+        });
+    }
 }
 
 fn is_cancelled(cancel: Option<&clock::CancelToken>) -> bool {

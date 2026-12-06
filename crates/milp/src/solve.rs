@@ -1,4 +1,5 @@
-//! Solve outcomes, exact rational solutions, rays, warm starts, observers, and errors.
+//! Solve outcomes, exact rational solutions, recession rays, warm starts, read-only observers,
+//! deterministic telemetry statistics, and typed solve errors.
 
 use std::fmt;
 
@@ -6,12 +7,12 @@ use thiserror::Error;
 
 use milp_core::invariant as core_invariant;
 
-use crate::{certificate, exact, model};
+use crate::{certificate, exact, exec, model};
 
 /// Final claim of a solve or an individual lexicographic level.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Status {
+pub enum Verdict {
     /// Feasible solution found and optimality proven exactly.
     Optimal,
     /// Proven that no feasible solution exists.
@@ -28,6 +29,9 @@ pub enum Status {
     Unproven,
 }
 
+/// Type alias for [`Verdict`].
+pub type Status = Verdict;
+
 /// Reason why the solve terminated.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -40,6 +44,8 @@ pub enum StopReason {
     TimeLimit,
     /// The branch-and-bound [`crate::options::TreeMemoryLimit`] was reached.
     MemoryLimit,
+    /// Cooperative [`crate::options::CancelToken`] was signaled.
+    Cancelled,
     /// The solve was aborted early.
     Aborted,
     /// An internal numerical or invariant fault prevented continuation.
@@ -65,6 +71,11 @@ impl Solution {
     /// Returns the integer value of `var` if it belongs to this model and its value fits in `i128`.
     pub fn int_value(&self, var: model::Var) -> Option<i128> {
         self.value(var).and_then(exact::Rational::as_i128)
+    }
+
+    /// Returns the dense slice of exact rational values in canonical variable order.
+    pub fn as_slice(&self) -> &[exact::Rational] {
+        &self.values
     }
 
     /// Iterates over all `(Var, &exact::Rational)` pairs in canonical variable order.
@@ -93,6 +104,7 @@ impl Ray {
     }
 
     /// Returns the level whose objective is unbounded along this ray.
+    #[must_use]
     pub const fn level(&self) -> model::LevelId {
         self.level
     }
@@ -118,12 +130,22 @@ impl Ray {
 pub struct LevelOutcome {
     /// Lexicographic level identifier.
     pub level: model::LevelId,
-    /// Status proven or reached at this level.
-    pub status: Status,
+    /// Verdict proven or reached at this level.
+    pub status: Verdict,
     /// Exact objective value of the incumbent at this level (in the level's original `Sense`).
     pub objective: Option<exact::Rational>,
     /// Exact dual bound proven at this level (in the level's original `Sense`).
     pub bound: Option<exact::Rational>,
+    /// Deterministic solve counters accumulated during this level.
+    pub stats: Stats,
+}
+
+impl LevelOutcome {
+    /// Returns the [`Verdict`] proven or reached at this level.
+    #[must_use]
+    pub const fn verdict(&self) -> Verdict {
+        self.status
+    }
 }
 
 /// Deterministic solve statistics.
@@ -135,6 +157,26 @@ pub struct Stats {
     pub work_units: u64,
     /// Total branch-and-bound nodes processed (`0` when solved directly as a pure LP).
     pub nodes: u64,
+    /// Search nodes pruned or fathomed.
+    pub nodes_pruned: u64,
+    /// Search nodes branched.
+    pub nodes_branched: u64,
+    /// Strong-branching child probes executed.
+    pub strong_probes: u64,
+    /// Cutting planes generated.
+    pub cuts_generated: u64,
+    /// Cutting planes applied into LP relaxations.
+    pub cuts_applied: u64,
+    /// Learned conflict clauses or conflict rows.
+    pub conflicts_learned: u64,
+    /// Improving primal incumbents accepted.
+    pub incumbents_found: u64,
+    /// Barrier epochs completed.
+    pub epochs: u64,
+    /// Relative optimality gap in parts per million (`0..=1_000_000`), if both bounds exist.
+    pub optimality_gap_ppm: Option<u64>,
+    /// Root-gap closure in parts per million (`0..=1_000_000`), if root and incumbent bounds exist.
+    pub root_gap_closure_ppm: Option<u64>,
     /// Count of integral candidates whose continuous completion could not be decided.
     pub undecided_points: u64,
 }
@@ -142,7 +184,7 @@ pub struct Stats {
 /// Complete result of solving a [`model::Model`].
 #[derive(Clone, Debug)]
 pub struct Outcome {
-    status: Status,
+    verdict: Verdict,
     stop_reason: StopReason,
     objective: Option<exact::Rational>,
     bound: Option<exact::Rational>,
@@ -155,7 +197,7 @@ pub struct Outcome {
 }
 
 pub(crate) struct OutcomeParts {
-    pub(crate) status: Status,
+    pub(crate) verdict: Verdict,
     pub(crate) stop_reason: StopReason,
     pub(crate) objective: Option<exact::Rational>,
     pub(crate) bound: Option<exact::Rational>,
@@ -170,7 +212,7 @@ pub(crate) struct OutcomeParts {
 impl Outcome {
     pub(crate) fn from_parts(parts: OutcomeParts) -> Self {
         Self {
-            status: parts.status,
+            verdict: parts.verdict,
             stop_reason: parts.stop_reason,
             objective: parts.objective,
             bound: parts.bound,
@@ -183,12 +225,20 @@ impl Outcome {
         }
     }
 
-    /// Overall solve status.
-    pub const fn status(&self) -> Status {
-        self.status
+    /// Overall solve [`Verdict`].
+    #[must_use]
+    pub const fn verdict(&self) -> Verdict {
+        self.verdict
+    }
+
+    /// Overall solve [`Verdict`] (alias for [`Outcome::verdict`]).
+    #[must_use]
+    pub const fn status(&self) -> Verdict {
+        self.verdict
     }
 
     /// Reason the solve stopped.
+    #[must_use]
     pub const fn stop_reason(&self) -> StopReason {
         self.stop_reason
     }
@@ -205,6 +255,7 @@ impl Outcome {
 
     /// Initial (pre-cut) approximate root LP relaxation bound of the first objective level in its
     /// original [`model::Sense`], if a root LP was solved at level 0.
+    #[must_use]
     pub const fn root_bound(&self) -> Option<f64> {
         self.root_bound
     }
@@ -225,6 +276,7 @@ impl Outcome {
     }
 
     /// Deterministic solve counters.
+    #[must_use]
     pub const fn stats(&self) -> Stats {
         self.stats
     }
@@ -287,8 +339,8 @@ pub enum ProgressEvent {
     LevelFinished {
         /// Identifier of the level that finished.
         level: model::LevelId,
-        /// Status reached at this level.
-        status: Status,
+        /// Verdict reached at this level.
+        status: Verdict,
         /// Deterministic work units spent so far.
         work_units: u64,
     },
@@ -361,6 +413,9 @@ pub enum SolveError {
         /// Plain explanation of the incompatibility.
         reason: &'static str,
     },
+    /// Parallel execution backend or worker pool failure.
+    #[error(transparent)]
+    Execution(#[from] exec::ExecError),
     /// An internal solver invariant failed.
     #[error(transparent)]
     Invariant(InvariantError),

@@ -1750,28 +1750,52 @@ fn process_node_in_epoch(
                             emitted_cuts
                                 .extend(lazy_rows_to_cuts(&lazy_rows, shared.ctx.base_validity));
                         }
-                        #[cfg(feature = "vipr")]
-                        if let Some((ref snap, ref frag_bounds, ref mut frag)) = vipr_ctx {
-                            if !lazy_rows.is_empty() {
-                                return Err(vipr::ViprError::CutsEnabled.into());
-                            }
-                            let _ = vipr::derive_exact_leaf_into_fragment(
-                                frag,
+                        if lazy_rows.is_empty()
+                            && let Some(children) = crate::search::tie_branch_children(
                                 &shared.ctx.problem,
-                                shared.ctx.active_level,
-                                snap,
-                                frag_bounds,
-                                node.id,
-                                vipr::CutoffUsage::Disabled,
-                            )?;
+                                &slot.state.trail,
+                                &node,
+                                &node_lb,
+                                shared.ctx.cutoff_config.position,
+                                shared.incumbent_bound.as_ref(),
+                                &mut slot.state.node_allocator,
+                            )
+                        {
+                            spawned_nodes.extend(children);
+                            slot.state.pending_telemetry.nodes_processed = slot
+                                .state
+                                .pending_telemetry
+                                .nodes_processed
+                                .saturating_add(1);
+                            slot.state.pending_telemetry.nodes_branched = slot
+                                .state
+                                .pending_telemetry
+                                .nodes_branched
+                                .saturating_add(1);
+                        } else {
+                            #[cfg(feature = "vipr")]
+                            if let Some((ref snap, ref frag_bounds, ref mut frag)) = vipr_ctx {
+                                if !lazy_rows.is_empty() {
+                                    return Err(vipr::ViprError::CutsEnabled.into());
+                                }
+                                let _ = vipr::derive_exact_leaf_into_fragment(
+                                    frag,
+                                    &shared.ctx.problem,
+                                    shared.ctx.active_level,
+                                    snap,
+                                    frag_bounds,
+                                    node.id,
+                                    vipr::CutoffUsage::Disabled,
+                                )?;
+                            }
+                            slot.state.pending_telemetry.nodes_processed = slot
+                                .state
+                                .pending_telemetry
+                                .nodes_processed
+                                .saturating_add(1);
+                            slot.state.pending_telemetry.nodes_pruned =
+                                slot.state.pending_telemetry.nodes_pruned.saturating_add(1);
                         }
-                        slot.state.pending_telemetry.nodes_processed = slot
-                            .state
-                            .pending_telemetry
-                            .nodes_processed
-                            .saturating_add(1);
-                        slot.state.pending_telemetry.nodes_pruned =
-                            slot.state.pending_telemetry.nodes_pruned.saturating_add(1);
                     } else if !lazy_rows.is_empty() {
                         #[cfg(feature = "vipr")]
                         if vipr_ctx.is_some() {

@@ -470,6 +470,25 @@ impl SearchKernel {
                         ),
                         candidate::EvaluationOutcome::Rejected { .. } => None,
                     };
+                    if let Some(children) = tie_branch_children(
+                        &ctx.problem,
+                        &worker.trail,
+                        node,
+                        &node_lb,
+                        ctx.cutoff_config.position,
+                        incumbent_bound,
+                        &mut worker.node_allocator,
+                    ) {
+                        worker.pending_telemetry.nodes_processed =
+                            worker.pending_telemetry.nodes_processed.saturating_add(1);
+                        worker.pending_telemetry.nodes_branched =
+                            worker.pending_telemetry.nodes_branched.saturating_add(1);
+                        return Ok(NodeProcessOutcome::Branched {
+                            children,
+                            incumbent: acc,
+                            dual_bound: node_lb,
+                        });
+                    }
                     worker.pending_telemetry.nodes_processed =
                         worker.pending_telemetry.nodes_processed.saturating_add(1);
                     worker.pending_telemetry.nodes_pruned =
@@ -724,6 +743,46 @@ fn round_clamped_i64(val: f64) -> i64 {
     })
 }
 
+pub(crate) fn tie_branch_children(
+    problem: &problem::MipProblem,
+    trail: &conflict::DomainTrail,
+    node: &node_store::NodeRecord,
+    node_lb: &number::Rational,
+    cutoff_pos: level::Position,
+    incumbent_bound: Option<&number::Rational>,
+    allocator: &mut node_store::WorkerNodeAllocator,
+) -> Option<Vec<node_store::NodeRecord>> {
+    if cutoff_pos != level::Position::Last || problem.tie().entries().is_empty() {
+        return None;
+    }
+    if incumbent_bound.is_some_and(|inc| node_lb > inc) {
+        return None;
+    }
+    for entry in problem.tie().entries() {
+        if entry.scale() == 0 {
+            continue;
+        }
+        let col_id = entry.column();
+        let Some(col_def) = problem.columns().get(col_id) else {
+            continue;
+        };
+        if col_def.integrality() != column::Integrality::Integer {
+            continue;
+        }
+        let Some(b) = trail.bounds(col_id) else {
+            continue;
+        };
+        if b.is_fixed() {
+            continue;
+        }
+        return Some(build_interval_branch_children(
+            col_id, b, node, node_lb, allocator,
+        ));
+    }
+
+    None
+}
+
 fn fallback_branch_children(
     problem: &problem::MipProblem,
     trail: &conflict::DomainTrail,
@@ -741,60 +800,72 @@ fn fallback_branch_children(
         if b.is_fixed() {
             continue;
         }
-        let sum = i128::from(b.lower()).saturating_add(i128::from(b.upper()));
-        let mid_i128 = sum.div_euclid(2);
-        let below = i64::try_from(mid_i128)
-            .unwrap_or(b.lower())
-            .clamp(b.lower(), b.upper().saturating_sub(1));
-        let next_depth = node.depth.saturating_add(1);
-        let mut children = Vec::with_capacity(2);
-
-        let mut down_deltas = node.deltas.clone();
-        down_deltas.push(node_store::NodeBoundDelta::new(
-            col_id,
-            domain::Side::Upper,
-            below,
+        return Some(build_interval_branch_children(
+            col_id, b, node, node_lb, allocator,
         ));
-        let down_id = allocator.next_id();
-        let down_lin = node
+    }
+
+    None
+}
+
+fn build_interval_branch_children(
+    col_id: column::Id,
+    b: domain::Bounds,
+    node: &node_store::NodeRecord,
+    node_lb: &number::Rational,
+    allocator: &mut node_store::WorkerNodeAllocator,
+) -> Vec<node_store::NodeRecord> {
+    let sum = i128::from(b.lower()).saturating_add(i128::from(b.upper()));
+    let mid_i128 = sum.div_euclid(2);
+    let below = i64::try_from(mid_i128)
+        .unwrap_or(b.lower())
+        .clamp(b.lower(), b.upper().saturating_sub(1));
+    let next_depth = node.depth.saturating_add(1);
+    let mut children = Vec::with_capacity(2);
+
+    let mut down_deltas = node.deltas.clone();
+    down_deltas.push(node_store::NodeBoundDelta::new(
+        col_id,
+        domain::Side::Upper,
+        below,
+    ));
+    let down_id = allocator.next_id();
+    let down_lin = node
+        .lineage
+        .child(down_id.to_space_node_id(u32::from(node.generation)));
+    children.push(node_store::NodeRecord::new(
+        down_id,
+        node_lb.clone(),
+        node.estimate,
+        next_depth,
+        node.generation,
+        down_lin,
+        down_deltas,
+    ));
+
+    if let Some(up_val) = below.checked_add(1) {
+        let mut up_deltas = node.deltas.clone();
+        up_deltas.push(node_store::NodeBoundDelta::new(
+            col_id,
+            domain::Side::Lower,
+            up_val,
+        ));
+        let up_id = allocator.next_id();
+        let up_lin = node
             .lineage
-            .child(down_id.to_space_node_id(u32::from(node.generation)));
+            .child(up_id.to_space_node_id(u32::from(node.generation)));
         children.push(node_store::NodeRecord::new(
-            down_id,
+            up_id,
             node_lb.clone(),
             node.estimate,
             next_depth,
             node.generation,
-            down_lin,
-            down_deltas,
+            up_lin,
+            up_deltas,
         ));
-
-        if let Some(up_val) = below.checked_add(1) {
-            let mut up_deltas = node.deltas.clone();
-            up_deltas.push(node_store::NodeBoundDelta::new(
-                col_id,
-                domain::Side::Lower,
-                up_val,
-            ));
-            let up_id = allocator.next_id();
-            let up_lin = node
-                .lineage
-                .child(up_id.to_space_node_id(u32::from(node.generation)));
-            children.push(node_store::NodeRecord::new(
-                up_id,
-                node_lb.clone(),
-                node.estimate,
-                next_depth,
-                node.generation,
-                up_lin,
-                up_deltas,
-            ));
-        }
-
-        return Some(children);
     }
 
-    None
+    children
 }
 
 fn compute_fractionality_ppm(problem: &problem::MipProblem, primals: &[f64]) -> u64 {

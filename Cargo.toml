@@ -17,7 +17,7 @@ milp-core = { version = "=0.1.0-dev", path = "crates/milp-core" }
 milp-cuts = { version = "=0.1.0-dev", path = "crates/milp-cuts" }
 milp-exact = { version = "=0.1.0-dev", path = "crates/milp-exact", default-features = false }
 milp-format = { version = "=0.1.0-dev", path = "crates/milp-format" }
-milp-lp = { version = "=0.1.0-dev", path = "crates/milp-lp" }
+milp-lp = { version = "=0.1.0-dev", path = "crates/milp-lp", default-features = false }
 milp-mip = { version = "=0.1.0-dev", path = "crates/milp-mip" }
 milp-presolve = { version = "=0.1.0-dev", path = "crates/milp-presolve" }
 milp-search = { version = "=0.1.0-dev", path = "crates/milp-search" }

@@ -2,7 +2,7 @@
 
 use std::str::FromStr as _;
 
-use milp::{exact, model, options, solve};
+use milp::{check, exact, model, options, solve};
 
 #[test]
 fn general_mixed_mip_with_indicator_active_on_zero_and_one() {
@@ -453,4 +453,56 @@ fn end_to_end_implied_integer_and_chained_substituted_equalities() {
     let (z_num, z_den) = sol.value(z).unwrap().as_ratio().unwrap();
     let (u_num, u_den) = sol.value(u).unwrap().as_ratio().unwrap();
     assert_eq!(u_num * z_den, (3 * z_num + s_v * z_den) * u_den);
+}
+
+#[test]
+fn independent_check_model_and_check_point_verify_and_reject_violations() {
+    let mut b = model::Builder::new();
+    let x = b
+        .add_named_var(
+            "x",
+            model::Bounds::between(0, 5).unwrap(),
+            model::VarKind::Integer,
+        )
+        .unwrap();
+    let y = b
+        .add_named_var(
+            "y",
+            model::Bounds::between(0, 5).unwrap(),
+            model::VarKind::Continuous,
+        )
+        .unwrap();
+    b.add_le([(x, 1), (y, 1)], 4).unwrap();
+    b.set_objective(model::Sense::Maximize, [(x, 3), (y, 2)])
+        .unwrap();
+    let mdl = b.build().unwrap();
+
+    let out = mdl.solve(&options::Options::default()).unwrap();
+    assert_eq!(out.verdict(), solve::Verdict::Optimal);
+    let sol = out.solution().unwrap();
+
+    let objs = check::check_model(&mdl, sol, check::CheckMode::Integral).unwrap();
+    assert_eq!(objs, vec![exact::Rational::from(12)]);
+
+    let frac_point = [
+        exact::Rational::new(3, 2).unwrap(),
+        exact::Rational::from(1),
+    ];
+    assert!(matches!(
+        check::check_point(&mdl, &frac_point, check::CheckMode::Integral),
+        Err(check::Violation::Integrality(_))
+    ));
+    assert!(check::check_point(&mdl, &frac_point, check::CheckMode::Relaxed).is_ok());
+
+    let bad_row = [exact::Rational::from(3), exact::Rational::from(3)];
+    assert!(matches!(
+        check::check_point(&mdl, &bad_row, check::CheckMode::Integral),
+        Err(check::Violation::RowUpper(_))
+    ));
+
+    let bad_bound = [exact::Rational::from(6), exact::Rational::from(0)];
+    assert!(matches!(
+        check::check_point(&mdl, &bad_bound, check::CheckMode::Integral),
+        Err(check::Violation::ColumnUpper(_))
+    ));
 }

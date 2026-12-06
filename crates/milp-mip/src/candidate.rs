@@ -297,6 +297,22 @@ impl CandidateEvaluator {
         separated
     }
 
+    /// Evaluates an original-space `candidate` against `problem` at `active_level` without any
+    /// presolve coordinate mapping.
+    pub fn evaluate_original(
+        &self,
+        problem: &problem::MipProblem,
+        active_level: level::Id,
+        candidate: CandidatePoint,
+        clock: &mut clock::WorkClock,
+        cancel: Option<&AtomicBool>,
+    ) -> EvaluationOutcome {
+        let identity = postsolve::Postsolve::identity();
+        let ctx = EvaluationContext::new(problem, &identity, active_level).with_cancel(cancel);
+
+        self.evaluate(&ctx, candidate, clock)
+    }
+
     /// Evaluates `candidate` against `ctx`, returning [`EvaluationOutcome::Accepted`] with exact
     /// rational primal/objective values or [`EvaluationOutcome::Rejected`] with diagnostics.
     pub fn evaluate(

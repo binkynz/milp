@@ -1,8 +1,14 @@
 //! Independently checkable proof certificates (VIPR 1.0 format).
 //!
 //! Solves executed via [`crate::model::Model::solve_certified`] record the exact derivations
-//! underlying every bound and infeasibility claim and attach a [`Certificate`] to
-//! [`crate::solve::Outcome::certificate`].
+//! underlying every bound and infeasibility claim across both single-worker and parallel
+//! execution policies, attaching a [`Certificate`] to [`crate::solve::Outcome::certificate`].
+//!
+//! # References
+//!
+//! - Kevin K. H. Cheung, Ambros Gleixner, Daniel E. Steffy (2017). Verifying integer programming
+//!   results. In Integer Programming and Combinatorial Optimization (IPCO 2017), LNCS 10328,
+//!   Springer, pp. 148-160.
 //!
 #![cfg_attr(
     feature = "vipr",
@@ -15,14 +21,29 @@
 
 use std::fmt;
 #[cfg(feature = "vipr")]
+use std::fmt::Write as _;
+#[cfg(feature = "vipr")]
+use std::fs;
+#[cfg(feature = "vipr")]
 use std::path::Path;
 
 use thiserror::Error;
 
 #[cfg(feature = "vipr")]
+use std::collections::BTreeSet;
+#[cfg(feature = "vipr")]
+use std::sync::Arc;
+
+#[cfg(feature = "vipr")]
+use sha2::Digest as _;
+
+#[cfg(feature = "vipr")]
+use milp_core::model::{column, level, problem};
+#[cfg(feature = "vipr")]
 use milp_format::vipr::checker as vipr_checker;
 
-use crate::engine::cert;
+#[cfg(feature = "vipr")]
+use crate::exact;
 use crate::model;
 
 /// Why a level (or entire solve) could not be certified.
@@ -99,13 +120,35 @@ pub enum CertificateError {
     Io(#[from] std::io::Error),
 }
 
+#[derive(Clone)]
+pub(crate) struct CertifiedLevelData {
+    pub(crate) status: Result<(), UncertifiedReason>,
+    #[cfg(feature = "vipr")]
+    pub(crate) vipr_bytes: Option<Vec<u8>>,
+    #[cfg(feature = "vipr")]
+    pub(crate) value: Option<exact::Rational>,
+    #[cfg(feature = "vipr")]
+    pub(crate) bound: Option<exact::Rational>,
+}
+
+#[cfg(feature = "vipr")]
+#[derive(Clone)]
+pub(crate) struct CertificateContext {
+    pub(crate) problem: Arc<problem::MipProblem>,
+    pub(crate) senses: Vec<model::Sense>,
+    pub(crate) names: Vec<Option<String>>,
+    pub(crate) cap_bytes: u64,
+}
+
 /// Proof certificate produced by [`crate::model::Model::solve_certified`].
 ///
 /// Inspect certification status with [`Certificate::is_certified`] and
 /// [`Certificate::level_status`].
 #[derive(Clone)]
 pub struct Certificate {
-    inner: cert::BuiltCertificate,
+    levels: Vec<CertifiedLevelData>,
+    #[cfg(feature = "vipr")]
+    context: Option<CertificateContext>,
 }
 
 impl fmt::Debug for Certificate {
@@ -117,23 +160,36 @@ impl fmt::Debug for Certificate {
 }
 
 impl Certificate {
-    pub(crate) fn new(inner: cert::BuiltCertificate) -> Self {
-        Self { inner }
+    pub(crate) fn new(
+        levels: Vec<CertifiedLevelData>,
+        #[cfg(feature = "vipr")] context: Option<CertificateContext>,
+    ) -> Self {
+        Self {
+            levels,
+            #[cfg(feature = "vipr")]
+            context,
+        }
     }
 
     /// Returns `true` if every level in the model is certified.
     pub fn is_certified(&self) -> bool {
-        self.inner.is_certified()
+        !self.levels.is_empty() && self.levels.iter().all(|lvl| lvl.status.is_ok())
     }
 
     /// Returns the certification status of a specific lexicographic level.
     pub fn level_status(&self, level: model::LevelId) -> LevelCertification {
-        self.inner.level_status(level)
+        match self.levels.get(level.index()) {
+            Some(lvl) => match lvl.status {
+                Ok(()) => LevelCertification::Certified,
+                Err(reason) => LevelCertification::Uncertified(reason),
+            },
+            None => LevelCertification::Uncertified(UncertifiedReason::NotProven),
+        }
     }
 
     /// Returns the first [`UncertifiedReason`] across levels, or `None` if all levels are certified.
     pub fn uncertified_reason(&self) -> Option<UncertifiedReason> {
-        self.inner.uncertified_reason()
+        self.levels.iter().find_map(|lvl| lvl.status.err())
     }
 
     /// Writes a standalone VIPR 1.0 certificate file for a single-level model.
@@ -144,7 +200,28 @@ impl Certificate {
     #[cfg(feature = "vipr")]
     #[cfg_attr(docsrs, doc(cfg(feature = "vipr")))]
     pub fn write_vipr(&self, path: impl AsRef<Path>) -> Result<(), CertificateError> {
-        self.inner.write_vipr(path.as_ref())
+        if self.levels.len() != 1 {
+            return Err(CertificateError::MultiLevelRequiresDirectory);
+        }
+        let Some(level) = self.levels.first() else {
+            return Err(CertificateError::Uncertified(UncertifiedReason::NotProven));
+        };
+        if let Err(reason) = level.status {
+            return Err(CertificateError::Uncertified(reason));
+        }
+        let Some(bytes) = &level.vipr_bytes else {
+            return Err(CertificateError::Uncertified(UncertifiedReason::NotProven));
+        };
+        if let Some(ref ctx) = self.context
+            && u64::try_from(bytes.len()).unwrap_or(u64::MAX) > ctx.cap_bytes
+        {
+            return Err(CertificateError::Uncertified(
+                UncertifiedReason::BudgetCapped,
+            ));
+        }
+
+        fs::write(path.as_ref(), bytes)?;
+        Ok(())
     }
 
     /// Writes a multi-level VIPR proof directory (`problem.txt`, `manifest.txt`, and
@@ -155,7 +232,115 @@ impl Certificate {
     #[cfg(feature = "vipr")]
     #[cfg_attr(docsrs, doc(cfg(feature = "vipr")))]
     pub fn write_dir(&self, dir: impl AsRef<Path>) -> Result<(), CertificateError> {
-        self.inner.write_dir(dir.as_ref())
+        if let Some(reason) = self.uncertified_reason() {
+            return Err(CertificateError::Uncertified(reason));
+        }
+        let Some(ref ctx) = self.context else {
+            return Err(CertificateError::Uncertified(UncertifiedReason::Internal));
+        };
+        let dir = dir.as_ref();
+        fs::create_dir_all(dir)?;
+
+        let var_names = disambiguate_names(ctx.problem.columns().len(), &ctx.names);
+        let problem_text = format_problem_statement(&ctx.problem, &ctx.senses, &var_names);
+        fs::write(dir.join("problem.txt"), &problem_text)?;
+        let problem_digest = sha256_hex(problem_text.as_bytes());
+
+        let mut manifest = String::new();
+        let _ = writeln!(manifest, "VIPR-MANIFEST 1");
+        let _ = writeln!(manifest, "LEVELS {} COMPONENTS 1", self.levels.len());
+        let _ = writeln!(manifest, "PROBLEM SHA256 {problem_digest}");
+        let num_cols = ctx.problem.columns().len();
+        let _ = write!(manifest, "COMPONENT 0 COLUMNS {num_cols}");
+        for col in 0..num_cols {
+            let _ = write!(manifest, " {col}");
+        }
+        manifest.push('\n');
+
+        let mut prev_holds: Vec<HoldRecord> = Vec::new();
+        let level_defs: Vec<(level::Id, level::Level)> = ctx
+            .problem
+            .objectives()
+            .levels()
+            .map(|(id, lvl)| (id, *lvl))
+            .collect();
+
+        for (idx, (lvl_data, (lvl_id, lvl_def))) in
+            self.levels.iter().zip(level_defs.iter()).enumerate()
+        {
+            let Some(bytes) = &lvl_data.vipr_bytes else {
+                return Err(CertificateError::Uncertified(UncertifiedReason::NotProven));
+            };
+            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > ctx.cap_bytes {
+                return Err(CertificateError::Uncertified(
+                    UncertifiedReason::BudgetCapped,
+                ));
+            }
+            let file_name = format!("level-{idx}.vipr");
+            let file_path = dir.join(&file_name);
+            fs::write(&file_path, bytes)?;
+            let digest = sha256_hex(bytes);
+
+            let sense = ctx
+                .senses
+                .get(idx)
+                .copied()
+                .unwrap_or(model::Sense::Minimize);
+            let orig_constant = match sense {
+                model::Sense::Minimize => lvl_def.offset(),
+                model::Sense::Maximize => -lvl_def.offset(),
+            };
+            let value_str = match &lvl_data.value {
+                Some(v) => v.to_string(),
+                None => String::from("none"),
+            };
+            let rtp = extract_rtp(bytes).unwrap_or_else(|| String::from("range -inf inf"));
+            let proves_line = extract_last_der_line(bytes).unwrap_or(0);
+            let proves_bound = match &lvl_data.bound {
+                Some(b) => b.to_string(),
+                None => String::from("none"),
+            };
+            let _ = writeln!(
+                manifest,
+                "LEVEL {idx} CONSTANT {orig_constant} VALUE {value_str} COMBINE sum FILE {file_name} SHA256 {digest} RTP {rtp}"
+            );
+            let _ = writeln!(
+                manifest,
+                "PROVES {idx} COMPONENT 0 LINE {proves_line} BOUND {proves_bound}"
+            );
+
+            for held in &prev_holds {
+                let _ = writeln!(
+                    manifest,
+                    "HOLD {} COMPONENT 0 VALUE {} TOLERANCE {} LIMIT {} SIDE {} RULE {}",
+                    held.level.slot(),
+                    held.recorded,
+                    held.tolerance,
+                    held.limit,
+                    held.side,
+                    held.rule,
+                );
+            }
+
+            if idx + 1 < self.levels.len()
+                && let Some(ref val) = lvl_data.value
+            {
+                let (limit, tol, side) = compute_hold_summary(val, sense, lvl_def.rule());
+                prev_holds.push(HoldRecord {
+                    level: *lvl_id,
+                    recorded: val.clone(),
+                    tolerance: tol,
+                    limit,
+                    side: String::from(side),
+                    rule: format_rule(lvl_def.rule()),
+                });
+            }
+        }
+
+        let _ = writeln!(manifest, "END");
+        fs::write(dir.join("manifest.txt"), manifest)?;
+
+        Ok(())
     }
 }
 
@@ -173,6 +358,215 @@ pub fn verify_vipr(text: &str) -> Result<(), CertificateError> {
             Err(CertificateError::VerificationFailed { reason })
         }
     }
+}
+
+#[cfg(feature = "vipr")]
+struct HoldRecord {
+    level: level::Id,
+    recorded: exact::Rational,
+    tolerance: exact::Rational,
+    limit: exact::Rational,
+    side: String,
+    rule: String,
+}
+
+#[cfg(feature = "vipr")]
+fn compute_hold_summary(
+    recorded: &exact::Rational,
+    sense: model::Sense,
+    rule: level::Rule,
+) -> (exact::Rational, exact::Rational, &'static str) {
+    let rec_num = recorded.to_number();
+    let tol_num = match rule {
+        level::Rule::Exact => milp_exact::number::Rational::zero(),
+        level::Rule::Absolute { amount } => milp_exact::number::Rational::from(amount),
+        level::Rule::Tolerance {
+            numerator,
+            denominator,
+        } => {
+            let ratio =
+                milp_exact::number::Rational::new(i128::from(numerator), i128::from(denominator))
+                    .unwrap_or_else(|_| milp_exact::number::Rational::zero());
+            let abs_rec = if rec_num < milp_exact::number::Rational::zero() {
+                rec_num.negated()
+            } else {
+                rec_num.clone()
+            };
+            abs_rec * ratio
+        }
+    };
+    let (limit_num, side) = match sense {
+        model::Sense::Minimize => (rec_num + &tol_num, "upper"),
+        model::Sense::Maximize => (rec_num - &tol_num, "lower"),
+    };
+
+    (
+        exact::Rational::from_number(limit_num),
+        exact::Rational::from_number(tol_num),
+        side,
+    )
+}
+
+#[cfg(feature = "vipr")]
+fn disambiguate_names(num_cols: usize, raw_names: &[Option<String>]) -> Vec<String> {
+    let mut used: BTreeSet<String> = raw_names.iter().flatten().cloned().collect();
+    let mut out = Vec::with_capacity(num_cols);
+    for idx in 0..num_cols {
+        if let Some(Some(explicit)) = raw_names.get(idx) {
+            out.push(explicit.clone());
+            continue;
+        }
+        let mut candidate = format!("x{idx}");
+        while !used.insert(candidate.clone()) {
+            candidate = format!("_{candidate}");
+        }
+        out.push(candidate);
+    }
+
+    out
+}
+
+#[cfg(feature = "vipr")]
+fn format_rule(rule: level::Rule) -> String {
+    match rule {
+        level::Rule::Exact => String::from("exact"),
+        level::Rule::Absolute { amount } => format!("absolute {amount}"),
+        level::Rule::Tolerance {
+            numerator,
+            denominator,
+        } => format!("relative {numerator}/{denominator}"),
+    }
+}
+
+#[cfg(feature = "vipr")]
+fn format_problem_statement(
+    problem: &problem::MipProblem,
+    senses: &[model::Sense],
+    var_names: &[String],
+) -> String {
+    let mut out = String::new();
+    let levels: Vec<_> = problem.objectives().levels().collect();
+    let _ = writeln!(out, "VIPR-PROBLEM 1");
+    let _ = writeln!(out, "LEVELS {}", levels.len());
+    for (idx, (_, lvl)) in levels.iter().enumerate() {
+        let sense = senses.get(idx).copied().unwrap_or(model::Sense::Minimize);
+        let (sense_str, sign, orig_const) = match sense {
+            model::Sense::Minimize => ("min", 1_i128, lvl.offset()),
+            model::Sense::Maximize => ("max", -1_i128, -lvl.offset()),
+        };
+        let terms = problem
+            .objectives()
+            .objective(lvl.objective())
+            .map_or(&[][..], |o| o.terms());
+        let _ = write!(
+            out,
+            "LEVEL {idx} CONSTANT {orig_const} RULE {} OBJ {sense_str} {}",
+            format_rule(lvl.rule()),
+            terms.len()
+        );
+        for &(col, coeff) in terms {
+            let scaled = i128::from(coeff) * sign;
+            let _ = write!(out, " {} {scaled}", col.slot());
+        }
+        out.push('\n');
+    }
+
+    let _ = writeln!(out, "VAR {}", var_names.len());
+    for name in var_names {
+        let _ = writeln!(out, "{name}");
+    }
+    let int_cols: Vec<usize> = problem
+        .columns()
+        .iter()
+        .filter(|(_, c)| c.integrality() == column::Integrality::Integer)
+        .map(|(id, _)| id.slot())
+        .collect();
+    let _ = writeln!(out, "INT {}", int_cols.len());
+    for col in int_cols {
+        let _ = writeln!(out, "{col}");
+    }
+
+    let mut con_lines = Vec::new();
+    for (col_id, col_def) in problem.columns().iter() {
+        let slot = col_id.slot();
+        if let column::Side::Finite(lo) = col_def.lower() {
+            con_lines.push(format!("B{slot}L G {lo} 1 {slot} 1"));
+        }
+        if let column::Side::Finite(hi) = col_def.upper() {
+            con_lines.push(format!("B{slot}U L {hi} 1 {slot} 1"));
+        }
+    }
+    let bounds_count = con_lines.len();
+    for (row_id, row_def) in problem.rows().iter() {
+        let r_slot = row_id.slot();
+        let terms_str: String = row_def.terms().iter().fold(
+            format!("{}", row_def.terms().len()),
+            |mut acc, &(c, v)| {
+                let _ = write!(acc, " {} {v}", c.slot());
+                acc
+            },
+        );
+        let (lo, hi) = row_def.bounds();
+        match (lo, hi) {
+            (Some(l), Some(u)) if l == u => con_lines.push(format!("R{r_slot} E {l} {terms_str}")),
+            (Some(l), Some(u)) => {
+                con_lines.push(format!("R{r_slot}L G {l} {terms_str}"));
+                con_lines.push(format!("R{r_slot}U L {u} {terms_str}"));
+            }
+            (Some(l), None) => con_lines.push(format!("R{r_slot} G {l} {terms_str}")),
+            (None, Some(u)) => con_lines.push(format!("R{r_slot} L {u} {terms_str}")),
+            (None, None) => {}
+        }
+    }
+    let _ = writeln!(out, "CON {} {bounds_count}", con_lines.len());
+    for line in con_lines {
+        let _ = writeln!(out, "{line}");
+    }
+    let _ = writeln!(out, "END");
+
+    out
+}
+
+#[cfg(feature = "vipr")]
+fn extract_rtp(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("RTP ") {
+            return Some(rest.trim().to_owned());
+        }
+    }
+
+    None
+}
+
+#[cfg(feature = "vipr")]
+fn extract_last_der_line(bytes: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut con_count: u64 = 0;
+    let mut der_count: u64 = 0;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("CON ") {
+            let first = rest.split_whitespace().next()?;
+            con_count = first.parse().ok()?;
+        } else if let Some(rest) = trimmed.strip_prefix("DER ") {
+            let first = rest.split_whitespace().next()?;
+            der_count = first.parse().ok()?;
+            break;
+        }
+    }
+
+    der_count
+        .checked_sub(1)
+        .map(|off| con_count.saturating_add(off))
+}
+
+#[cfg(feature = "vipr")]
+fn sha256_hex(bytes: &[u8]) -> String {
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 #[cfg(test)]

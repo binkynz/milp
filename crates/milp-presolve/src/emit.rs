@@ -48,10 +48,15 @@ impl Emit {
                     .entries()
                     .iter()
                     .any(|e| e.column().get() == col_slot && e.scale() != 0);
+            let keep_for_lazy = original.families().iter().any(|family| {
+                let col = column::Id::new(col_slot);
+                family.support().contains(&col) || family.owned().contains(&col)
+            });
             let is_fixed_removed = open.both_bounded()
                 && b.is_fixed()
                 && !keep_for_interior_run
                 && !keep_for_nonzero_tie
+                && !keep_for_lazy
                 && working
                     .journal
                     .fixed_reasons

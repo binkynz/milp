@@ -350,3 +350,58 @@ fn lazy_family_preserved_in_unbounded_twin_never_claims_unbounded_if_infeasible(
     assert_ne!(out.status(), solve::Status::Unbounded);
     assert!(out.solution().is_none());
 }
+
+#[test]
+fn lazy_family_fractional_capabilities_and_locks_override() {
+    struct FractionalSum {
+        vars: Vec<model::Var>,
+    }
+    impl lazy::LazyFamily for FractionalSum {
+        fn capabilities(&self) -> lazy::Capabilities {
+            lazy::Capabilities::Fractional
+        }
+
+        fn support(&self) -> &[model::Var] {
+            &self.vars
+        }
+
+        fn check(&self, point: &lazy::Point) -> lazy::LazyVerdict {
+            let sum: i64 = self.vars.iter().filter_map(|&v| point.int_value(v)).sum();
+            if sum <= 1 {
+                lazy::LazyVerdict::Accept
+            } else {
+                lazy::LazyVerdict::Reject(vec![lazy::LazyCut::le(
+                    self.vars.iter().map(|&v| (v, 1)),
+                    1,
+                )])
+            }
+        }
+
+        fn separate(&self, point: &lazy::RelaxedPoint, out: &mut Vec<lazy::LazyCut>) {
+            let sum: f64 = self.vars.iter().filter_map(|&v| point.value(v)).sum();
+            if sum > 1.0 + 1e-6 {
+                out.push(lazy::LazyCut::le(self.vars.iter().map(|&v| (v, 1)), 1));
+            }
+        }
+
+        fn locks(&self, _var: model::Var) -> Option<lazy::Locks> {
+            Some(lazy::Locks::new(0, 1))
+        }
+    }
+
+    let mut b = model::Builder::new();
+    let x = b.add_binary().unwrap();
+    let y = b.add_binary().unwrap();
+    b.set_objective(model::Sense::Maximize, [(x, 3), (y, 2)])
+        .unwrap();
+    b.add_lazy_family(FractionalSum { vars: vec![x, y] })
+        .unwrap();
+
+    let out = b
+        .build()
+        .unwrap()
+        .solve(&options::Options::default())
+        .unwrap();
+    assert_eq!(out.verdict(), solve::Verdict::Optimal);
+    assert_eq!(out.objective(), Some(&exact::Rational::from(3)));
+}

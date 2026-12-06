@@ -158,14 +158,12 @@ fn middle_level_unbounded_marks_later_levels_unknown_and_suppresses_observer_eve
     let l2 = b.add_objective(model::Sense::Minimize, [(z, 1)]).unwrap();
     let mdl = b.build().unwrap();
 
-    let bad_override = options::Options::default().with_level_override(
+    let with_override = options::Options::default().with_level_override(
         l0,
         options::LevelOptions::default().with_cuts(options::Cuts::Off),
     );
-    assert!(matches!(
-        mdl.solve(&bad_override),
-        Err(solve::SolveError::IncompatibleOptions { .. })
-    ));
+    let override_out = mdl.solve(&with_override).unwrap();
+    assert_eq!(override_out.status(), solve::Status::Unbounded);
 
     let mut dummy_b = model::Builder::new();
     let dv = dummy_b.add_binary().unwrap();
@@ -254,5 +252,61 @@ fn root_bound_reflects_level_zero_only_not_later_levels() {
         .solve(&options::Options::default())
         .unwrap();
     assert_eq!(out.status(), solve::Status::Optimal);
-    assert_eq!(out.root_bound(), None);
+    assert_eq!(out.root_bound(), Some(7.0));
+}
+
+#[test]
+fn multi_level_overrides_apply_per_level_cuts_presolve_and_work_budget() {
+    let mut b = model::Builder::new();
+    let n = 16_usize;
+    let vars: Vec<model::Var> = (0..n).map(|_| b.add_binary().unwrap()).collect();
+    let weights = [
+        3_i64, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59,
+    ];
+    b.add_le(vars.iter().copied().zip(weights), 140).unwrap();
+    let l0 = b
+        .add_level(
+            model::Sense::Maximize,
+            vars.iter().copied().zip(weights),
+            0,
+            model::HoldRule::AbsoluteTolerance(5),
+        )
+        .unwrap();
+    let l1 = b
+        .add_level(
+            model::Sense::Minimize,
+            vars.iter().enumerate().map(|(i, &v)| {
+                let c = i64::try_from((i % 5) + 1).unwrap_or(1);
+                (v, c)
+            }),
+            0,
+            model::HoldRule::Exact,
+        )
+        .unwrap();
+    let mdl = b.build().unwrap();
+
+    let override_l0 = options::LevelOptions::new()
+        .with_presolve(options::Presolve::Disabled)
+        .with_cuts(options::Cuts::Off);
+    let override_l1 = options::LevelOptions::new()
+        .with_heuristics(options::Heuristics::Off)
+        .with_budget(options::Budget::Ticks(options::work_ticks!(100_000)));
+    let opts = options::Options::default()
+        .with_level_override(l0, override_l0)
+        .with_level_override(l1, override_l1)
+        .with_seed(5);
+
+    let out = mdl.solve(&opts).unwrap();
+    assert_eq!(out.verdict(), solve::Verdict::Optimal);
+    assert_eq!(out.levels().len(), 2);
+
+    let tight_l1 =
+        options::LevelOptions::new().with_budget(options::Budget::Ticks(options::work_ticks!(1)));
+    let tight_opts = options::Options::default().with_level_override(l1, tight_l1);
+    let tight_out = mdl.solve(&tight_opts).unwrap();
+    assert_eq!(
+        tight_out.levels().first().unwrap().verdict(),
+        solve::Verdict::Optimal
+    );
+    assert_eq!(tight_out.stop_reason(), solve::StopReason::WorkLimit);
 }

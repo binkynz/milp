@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![cfg(feature = "mps")]
 
-use milp::{exact, model, mps, options, solve};
+use milp::{check, exact, model, mps, options, solve};
 
 #[test]
 fn mps_loads_scales_solves_and_rescales_mixed_maximize_with_offset() {
@@ -47,6 +47,8 @@ ENDATA
     let sol = out.solution().unwrap();
     assert_eq!(sol.value(x), Some(&exact::Rational::from(1)));
     assert_eq!(sol.value(y), Some(&exact::Rational::from(3)));
+    let checked = check::check_mps(&loaded, sol, check::CheckMode::Integral).unwrap();
+    assert_eq!(checked, vec![exact::Rational::new(49, 2).unwrap()]);
 }
 
 #[test]

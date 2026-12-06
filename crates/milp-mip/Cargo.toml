@@ -37,6 +37,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 milp-format = { workspace = true, features = ["vipr"] }
+milp-lp = { workspace = true, features = ["mps"] }
 proptest.workspace = true
 sha2.workspace = true
 

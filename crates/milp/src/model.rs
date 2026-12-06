@@ -12,7 +12,7 @@ use milp_core::model::{column as core_column, level, problem};
 
 pub use self::bounds::{Bounds, BoundsError, LinearLe, Range};
 pub use self::builder::Builder;
-use crate::engine::{lazy as lazy_adapter, runner};
+use crate::bridge::{lazy as lazy_adapter, runner};
 use crate::{exact, lp, options, solve};
 
 /// Opaque variable handle minted by [`Builder`].
@@ -127,6 +127,9 @@ pub enum HoldRule {
     RelativeTolerance(options::ToleranceRatio),
 }
 
+/// Type alias for [`HoldRule`].
+pub type LevelRule = HoldRule;
+
 /// Errors returned while constructing a [`Model`] via [`Builder`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -193,6 +196,9 @@ pub enum BuildError {
     Invariant(#[source] solve::InvariantError),
 }
 
+/// Type alias for [`BuildError`].
+pub type Error = BuildError;
+
 /// Immutable, cheaply cloneable exact LP/MILP model ready to solve.
 ///
 /// Models with exclusively continuous variables, a single objective level, and no lazy constraint
@@ -243,11 +249,13 @@ impl Model {
     }
 
     /// Returns the number of user-added linear constraints in this model.
-    pub fn num_rows(&self) -> usize {
+    #[must_use]
+    pub const fn num_rows(&self) -> usize {
         self.user_row_count
     }
 
     /// Returns `true` if `constraint` is within this model's user-added constraint index range.
+    #[must_use]
     pub const fn contains_constraint(&self, constraint: Constraint) -> bool {
         constraint.index() < self.user_row_count
     }
@@ -301,9 +309,18 @@ impl Model {
     ///
     /// Pure LPs (`self.is_pure_lp()`) automatically dispatch directly to the exact dual simplex
     /// engine with zero branch-and-bound overhead. Guarantees identical trajectories and results
-    /// across runs whenever `options.time_limit` is `None`.
+    /// across runs whenever `options.time_limit` and `options.cancel` are `None`.
     pub fn solve(&self, options: &options::Options) -> Result<solve::Outcome, solve::SolveError> {
-        runner::Runner::solve(self, options, &[], None)
+        runner::solve(self, options, &[], None, None)
+    }
+
+    /// Solves the model while observing a cooperative [`options::CancelToken`].
+    pub fn solve_with_cancel(
+        &self,
+        options: &options::Options,
+        cancel: &options::CancelToken,
+    ) -> Result<solve::Outcome, solve::SolveError> {
+        runner::solve(self, options, &[], Some(cancel), None)
     }
 
     /// Solves the model while delivering read-only [`solve::ProgressEvent`] notifications to `observer`.
@@ -312,7 +329,7 @@ impl Model {
         options: &options::Options,
         observer: &mut dyn solve::Observer,
     ) -> Result<solve::Outcome, solve::SolveError> {
-        runner::Runner::solve(self, options, &[], Some(observer))
+        runner::solve(self, options, &[], None, Some(observer))
     }
 
     /// Solves the model starting from one or more caller-supplied integral [`solve::WarmStart`]s.
@@ -325,31 +342,39 @@ impl Model {
         warm_starts: &[solve::WarmStart],
         observer: Option<&mut dyn solve::Observer>,
     ) -> Result<solve::Outcome, solve::SolveError> {
-        runner::Runner::solve(self, options, warm_starts, observer)
+        runner::solve(self, options, warm_starts, None, observer)
     }
 
     /// Solves the model with proof recording enabled and attaches a [`crate::certificate::Certificate`]
     /// to the returned [`solve::Outcome`].
     ///
-    /// Certified solves prove objective levels without running post-proof tie-break resolution.
-    /// Fails fast with [`solve::SolveError::LazyUnsupportedInCertified`] if this model has any
-    /// registered [`crate::lazy::LazyFamily`].
+    /// Supports both single-worker inline execution and deterministic parallel execution via
+    /// [`options::CertifiedOptions::execution`]. Fails fast with
+    /// [`solve::SolveError::LazyUnsupportedInCertified`] if this model has any registered
+    /// [`crate::lazy::LazyFamily`].
     pub fn solve_certified(
         &self,
         options: &options::CertifiedOptions,
     ) -> Result<solve::Outcome, solve::SolveError> {
-        runner::Runner::solve_certified(self, options, None)
+        runner::solve_certified(self, options, None, None)
+    }
+
+    /// Certified solve variant observing a cooperative [`options::CancelToken`].
+    pub fn solve_certified_with_cancel(
+        &self,
+        options: &options::CertifiedOptions,
+        cancel: &options::CancelToken,
+    ) -> Result<solve::Outcome, solve::SolveError> {
+        runner::solve_certified(self, options, Some(cancel), None)
     }
 
     /// Certified solve variant that also streams read-only events to `observer`.
-    ///
-    /// Certified solves prove objective levels without running post-proof tie-break resolution.
     pub fn solve_certified_with_observer(
         &self,
         options: &options::CertifiedOptions,
         observer: &mut dyn solve::Observer,
     ) -> Result<solve::Outcome, solve::SolveError> {
-        runner::Runner::solve_certified(self, options, Some(observer))
+        runner::solve_certified(self, options, None, Some(observer))
     }
 
     pub(crate) fn base_problem(&self) -> &Arc<problem::MipProblem> {
@@ -360,6 +385,7 @@ impl Model {
         &self.senses
     }
 
+    #[cfg(feature = "vipr")]
     pub(crate) fn names(&self) -> &[Option<String>] {
         &self.names
     }

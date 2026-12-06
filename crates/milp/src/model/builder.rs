@@ -4,17 +4,16 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
-use milp_core::invariant;
 use milp_core::model::{builder as inner_builder, column, level, row as core_row, tie};
 use milp_core::space::lazy as core_lazy;
+use milp_core::{domain, invariant};
 use milp_exact::integer;
-use milp_simplex::row;
 
 use super::{
     ActiveOn, Bounds, BuildError, Constraint, HoldRule, LevelId, LinearLe, Model, Range, Sense,
     TieDirection, Var, VarKind,
 };
-use crate::engine::lazy as lazy_adapter;
+use crate::bridge::lazy as lazy_adapter;
 use crate::{exact, lazy, solve};
 
 struct PendingVar {
@@ -31,7 +30,7 @@ struct NativeIndicator {
 
 struct PendingRow {
     terms: Vec<(column::Id, i64)>,
-    range: row::Range,
+    range: domain::Range,
     indicator: Option<NativeIndicator>,
 }
 
@@ -73,6 +72,7 @@ impl fmt::Debug for Builder {
 
 impl Builder {
     /// Creates an empty model builder.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -162,13 +162,13 @@ impl Builder {
         range: Range,
     ) -> Result<Constraint, BuildError> {
         let summed = self.sum_terms(terms)?;
-        let engine_range = range.to_engine().ok_or_else(|| {
+        let domain_range = range.to_domain().ok_or_else(|| {
             BuildError::Invariant(solve::InvariantError::new(invariant::Error::new(
                 &"milp::model::row_range",
             )))
         })?;
 
-        self.push_row(summed, engine_range, None)
+        self.push_row(summed, domain_range, None)
     }
 
     /// Adds a linear inequality `sum(a_i * x_i) <= rhs`.
@@ -354,7 +354,7 @@ impl Builder {
                 .iter()
                 .map(|&(v, c)| (v.to_column(), c))
                 .collect();
-            return self.push_row(terms, row::Range::AtMost(constraint.rhs()), None);
+            return self.push_row(terms, domain::Range::AtMost(constraint.rhs()), None);
         }
 
         let slack_i64 = i64::try_from(slack).map_err(|_| BuildError::Overflow)?;
@@ -364,8 +364,6 @@ impl Builder {
                 let mut terms: Vec<(Var, i64)> = constraint.terms().to_vec();
                 terms.push((literal, slack_i64));
                 let summed = self.sum_terms(terms)?;
-                // Native indicator records in `milp-core` require both bounds on `forced` to be
-                // finite; half-bounded variables still linearize exactly via the big-M row alone.
                 let native = match constraint.terms() {
                     [(forced, 1)] if constraint.rhs() == 0 => {
                         let info = self.var_info(*forced)?;
@@ -380,14 +378,14 @@ impl Builder {
                     }
                     _ => None,
                 };
-                self.push_row(summed, row::Range::AtMost(upper_i64), native)
+                self.push_row(summed, domain::Range::AtMost(upper_i64), native)
             }
             ActiveOn::Zero => {
                 let neg_slack = slack_i64.checked_neg().ok_or(BuildError::Overflow)?;
                 let mut terms: Vec<(Var, i64)> = constraint.terms().to_vec();
                 terms.push((literal, neg_slack));
                 let summed = self.sum_terms(terms)?;
-                self.push_row(summed, row::Range::AtMost(constraint.rhs()), None)
+                self.push_row(summed, domain::Range::AtMost(constraint.rhs()), None)
             }
         }
     }
@@ -556,7 +554,7 @@ impl Builder {
         for (idx, row) in self.rows.iter().enumerate() {
             let row_tag = core_row::Tag::new(u32::try_from(idx).unwrap_or(u32::MAX));
             let row_id = pb
-                .row(
+                .row_domain(
                     row.terms.clone(),
                     row.range,
                     core_row::Origin::Model(row_tag),
@@ -731,7 +729,7 @@ impl Builder {
     fn push_row(
         &mut self,
         terms: Vec<(column::Id, i64)>,
-        range: row::Range,
+        range: domain::Range,
         indicator: Option<NativeIndicator>,
     ) -> Result<Constraint, BuildError> {
         for &(_, coeff) in &terms {
@@ -774,7 +772,7 @@ impl Builder {
     }
 
     fn check_coefficient(coefficient: i64) -> Result<(), BuildError> {
-        if coefficient.unsigned_abs() > core_row::Row::COEFFICIENT_LIMIT.unsigned_abs() {
+        if coefficient.unsigned_abs() > domain::COEFFICIENT_LIMIT.unsigned_abs() {
             return Err(BuildError::CoefficientLimitExceeded { coefficient });
         }
 
@@ -801,8 +799,6 @@ impl Builder {
         Ok(summed.into_terms())
     }
 
-    // Objective grid GCD must divide both every non-zero integer term and the level's offset so
-    // `Objective::bound` rounding up to multiples of `grid` never exceeds the true integer optimum.
     fn derive_grid(&self, terms: &[(column::Id, i64)], min_offset: i128) -> Option<i128> {
         let mut gcd: u128 = 0;
         for &(col, coeff) in terms {
@@ -850,13 +846,13 @@ impl Builder {
         let Ok(upper) = i64::try_from(max_act) else {
             return Ok(None);
         };
-        if upper.unsigned_abs() > (Bounds::MAX as u64) {
+        if upper.unsigned_abs() > Bounds::MAX.unsigned_abs() {
             return Ok(None);
         }
         let row_id = pb
-            .row(
+            .row_domain(
                 terms.to_vec(),
-                row::Range::AtMost(upper),
+                domain::Range::AtMost(upper),
                 core_row::Origin::Level(level_id),
             )
             .map_err(|err| match err {
@@ -873,11 +869,11 @@ impl Builder {
 
 #[cfg(test)]
 mod tests {
-    use milp_core::model::row as core_row;
+    use milp_core::domain;
 
     use crate::{exact, model, options, solve};
 
-    const LIMIT: i64 = core_row::Row::COEFFICIENT_LIMIT;
+    const LIMIT: i64 = domain::COEFFICIENT_LIMIT;
 
     #[test]
     fn row_coefficients_accept_boundary_and_reject_out_of_range() {
@@ -897,7 +893,6 @@ mod tests {
             assert_eq!(out.objective(), Some(&exact::Rational::from(1)));
         }
 
-        // Duplicate terms that sum back into ±LIMIT are valid.
         let mut summed_ok = model::Builder::new();
         let x_ok = summed_ok.add_binary().unwrap();
         summed_ok

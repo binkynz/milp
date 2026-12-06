@@ -6,8 +6,13 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ## [Unreleased]
 
+### Changed
+
+- `refactor(milp)`: replaced `crates/milp` internal solver/LP duplicates (`engine/*`) with a thin public facade delegating directly to `milp-core`, `milp-lp`, `milp-mip`, and `milp-exact`, removing direct `milp-simplex`, `milp-search`, and default `milp-format`/`flate2` dependencies from `milp`.
+
 ### Fixed
 
+- `fix(mip,presolve,milp)`: enabled working multi-level `Options::level_overrides`, preserved lazy-family fixed columns in presolve emission, uncrushed/recomputed root recession rays in original coordinates, set exact `dual_bound` upon `LevelVerdict::Optimal`, detected contradictory exact root lazy cuts cleanly, ensured tie-breaking branches unfixed tie columns when vertices are integral, and propagated cumulative work limits across lexicographic levels.
 - `fix(mip)`: tightened parallel VIPR 1.0 certification and coordinator barrier state across
   `is_gap_closed` open leaves, strong-branching `BranchChoice::Prune` dual-side closures,
   `pending_sb` / `paused_nodes` barrier cutoff pruning, full `StepScope` / ancestor-ownership
@@ -16,6 +21,7 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
+- `feat(milp)`: added `milp::check` (`check_model`, `check_point`, `check_mps`), `milp::exec` (`Execution`, `ThreadPool`, `WorkerCount`), `Options::cancel` / `Options::seed` / `Model::solve_with_cancel`, parallel `CertifiedOptions::execution`, and `examples/check.rs` / `examples/warm_start.rs`.
 - `feat(mip)`: enabled parallel `workers = N` certified VIPR 1.0 subtree stitching in `milp-mip`
   (`vipr::stitch` with worker-local `WorkerProofFragment`s, `ViprEpochSnapshot`, `ProblemBasis`,
   `ProofSink`, and canonical `WorkerId`-ordered epoch-barrier stitching into `ProofDag`), lifting

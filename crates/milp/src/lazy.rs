@@ -1,13 +1,60 @@
-//! Lazy constraint callbacks, exact cuts, and integral/relaxed point views.
+//! Lazy constraint callbacks, separation capabilities, column locks, exact cuts, and
+//! integral/relaxed point views.
 //!
 //! A [`LazyFamily`] represents constraints that are too numerous or implicit to state up front.
-//! During search, the solver invokes [`LazyFamily::check`] on integral candidates.
+//! During search, the solver invokes [`LazyFamily::check`] on integral candidates (and
+//! [`LazyFamily::separate`] on fractional relaxation points when [`LazyFamily::capabilities`]
+//! returns [`Capabilities::Fractional`]).
 //!
 //! Every returned [`LazyCut`] is validated at runtime: empty cuts, variables outside
 //! `support() ∪ owned()`, arithmetic overflow, or cuts returned by `check` that are not violated
 //! by the candidate point abort the solve fail-closed with [`crate::solve::SolveError::InvalidLazyCut`].
 
 use crate::model;
+
+/// Separation capability declared by a [`LazyFamily`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Capabilities {
+    /// Family checks and separates only at integral assignments (default).
+    #[default]
+    IntegralOnly,
+    /// Family also separates globally valid linear cuts at fractional LP relaxation points.
+    Fractional,
+}
+
+/// Conservative downward and upward variable lock counts reported by [`LazyFamily::locks`].
+///
+/// Reporting `None` disables dual presolve reductions on that variable; reporting
+/// `Some(Locks::NONE)` informs presolve that the variable is unconstrained by this family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Locks {
+    down: u32,
+    up: u32,
+}
+
+impl Locks {
+    /// Zero locks (`down = 0, up = 0`), allowing unrestricted dual reductions.
+    pub const NONE: Self = Self { down: 0, up: 0 };
+
+    /// Constructs lock counts `(down, up)`.
+    #[must_use]
+    pub const fn new(down: u32, up: u32) -> Self {
+        Self { down, up }
+    }
+
+    /// Number of implicit constraints potentially violated by decreasing the variable.
+    #[must_use]
+    pub const fn down(self) -> u32 {
+        self.down
+    }
+
+    /// Number of implicit constraints potentially violated by increasing the variable.
+    #[must_use]
+    pub const fn up(self) -> u32 {
+        self.up
+    }
+}
 
 /// Read-only integral variable assignment handed to [`LazyFamily`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,12 +63,10 @@ pub struct Point {
 }
 
 impl Point {
-    /// Creates an integral point from values indexed by variable slot.
     pub(crate) fn from_raw(values: Vec<i64>) -> Self {
         Self { values }
     }
 
-    /// Returns the underlying values slice indexed by variable slot.
     pub(crate) fn as_raw(&self) -> &[i64] {
         &self.values
     }
@@ -65,7 +110,6 @@ pub struct RelaxedPoint {
 }
 
 impl RelaxedPoint {
-    /// Creates a relaxed point from floating-point values indexed by variable slot.
     pub(crate) fn from_raw(values: Vec<f64>) -> Self {
         Self { values }
     }
@@ -174,6 +218,12 @@ pub enum LazyVerdict {
 /// - `evaluate_owned` receives `support_vals` in the exact order of `support()` and an `owned_out`
 ///   slice whose length equals `owned().len()`.
 pub trait LazyFamily: Send + Sync {
+    /// Declares whether this family supports fractional LP separation ([`Capabilities::Fractional`])
+    /// or integral-only checks ([`Capabilities::IntegralOnly`]).
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::IntegralOnly
+    }
+
     /// Variables read by this family (all must be integer).
     fn support(&self) -> &[model::Var];
 
@@ -198,6 +248,15 @@ pub trait LazyFamily: Send + Sync {
         LazyEvaluated::Unsupported
     }
 
-    /// Optionally separates cuts from a fractional LP relaxation point.
+    /// Optionally separates cuts from a fractional LP relaxation point when [`Self::capabilities`]
+    /// returns [`Capabilities::Fractional`].
     fn separate(&self, _point: &RelaxedPoint, _out: &mut Vec<LazyCut>) {}
+
+    /// Conservative lock counts for `var` when `var` belongs to `support() ∪ owned()`.
+    ///
+    /// Returning `None` (the default) disables dual presolve reductions on `var`. Variables outside
+    /// `support() ∪ owned()` are automatically treated as unlocked (`Some(Locks::NONE)`).
+    fn locks(&self, _var: model::Var) -> Option<Locks> {
+        None
+    }
 }

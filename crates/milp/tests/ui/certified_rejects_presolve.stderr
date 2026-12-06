@@ -4,4 +4,4 @@ error[E0609]: no field `presolve` on type `CertifiedOptions`
 6 |     cert.presolve = options::Presolve::Enabled;
   |          ^^^^^^^^ unknown field
   |
-  = note: available fields are: `proof_memory`, `budget`, `time_limit`, `tree_memory`
+  = note: available fields are: `proof_memory`, `budget`, `time_limit`, `tree_memory`, `execution` ... and 2 others

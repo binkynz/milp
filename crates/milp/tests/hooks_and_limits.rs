@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use milp::{exact, model, options, solve};
+use milp::{exact, lp, model, options, solve};
 
 fn knapsack_model() -> (model::Model, Vec<model::Var>) {
     let mut b = model::Builder::new();
@@ -367,4 +367,38 @@ fn doubling_work_ticks_preserves_strict_prefix_determinism_on_multi_level_mip() 
 
     assert_prefix("search_only", options::Options::search_only(), &limits);
     assert_prefix("default", options::Options::default(), &limits);
+}
+
+#[test]
+fn cancel_token_halts_milp_and_lp_promptly() {
+    let mut b = model::Builder::new();
+    let x = b.add_binary().unwrap();
+    let y = b.add_binary().unwrap();
+    b.add_ge([(x, 1), (y, 1)], 1).unwrap();
+    b.set_objective(model::Sense::Minimize, [(x, 2), (y, 3)])
+        .unwrap();
+    let mdl = b.build().unwrap();
+
+    let cancel = options::CancelToken::new();
+    assert!(!cancel.is_cancelled());
+    cancel.cancel();
+    assert!(cancel.is_cancelled());
+
+    let out = mdl
+        .solve_with_cancel(&options::Options::default(), &cancel)
+        .unwrap();
+    assert_eq!(out.stop_reason(), solve::StopReason::Cancelled);
+    assert_eq!(out.verdict(), solve::Verdict::Unknown);
+
+    let mut opt_cancel = options::Options::default();
+    opt_cancel.cancel = Some(cancel.clone());
+    let out2 = mdl.solve(&opt_cancel).unwrap();
+    assert_eq!(out2.stop_reason(), solve::StopReason::Cancelled);
+
+    let mut lb = lp::Builder::new();
+    let v = lb.add_bounded(0, 10).unwrap();
+    lb.set_objective(model::Sense::Minimize, [(v, 1)]).unwrap();
+    let mut lp_solver = lb.build().unwrap();
+    let lp_out = lp_solver.solve_with_cancel(100, &cancel).unwrap();
+    assert_eq!(lp_out.verdict(), lp::Verdict::Cancelled);
 }

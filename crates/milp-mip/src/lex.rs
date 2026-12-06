@@ -84,6 +84,8 @@ pub struct SolveOptions {
     pub raw_model: Option<Arc<raw::RawModel>>,
     /// Optional rescaling map between working problem and `raw_model`.
     pub rescale: Option<Arc<scale::Rescale>>,
+    /// Optional pre-verified initial incumbent for single-component solving.
+    pub initial_incumbent: Option<state::IncumbentState>,
     /// Optional cooperative cancellation token.
     pub cancel: Option<clock::CancelToken>,
 }
@@ -129,6 +131,13 @@ impl SolveOptions {
     pub fn with_raw(mut self, raw_model: Arc<raw::RawModel>, rescale: Arc<scale::Rescale>) -> Self {
         self.raw_model = Some(raw_model);
         self.rescale = Some(rescale);
+        self
+    }
+
+    /// Attaches a pre-verified initial incumbent for single-component solving.
+    #[must_use]
+    pub fn with_initial_incumbent(mut self, incumbent: state::IncumbentState) -> Self {
+        self.initial_incumbent = Some(incumbent);
         self
     }
 
@@ -283,12 +292,23 @@ impl LexOrchestrator {
         cfg: &config::EngineConfig,
         opts: &SolveOptions,
     ) -> Result<SolveOutcome, LexError> {
+        self.solve_with_observer(problem, cfg, opts, None)
+    }
+
+    /// Solves a single-component `problem` while streaming read-only progress events to `observer`.
+    pub fn solve_with_observer(
+        &self,
+        problem: Arc<problem::MipProblem>,
+        cfg: &config::EngineConfig,
+        opts: &SolveOptions,
+        observer: Option<&mut dyn executive::ProgressObserver>,
+    ) -> Result<SolveOutcome, LexError> {
         let mut comp = component::ComponentInput::new(problem);
         if let (Some(rm), Some(rs)) = (&opts.raw_model, &opts.rescale) {
             comp = comp.with_raw(Arc::clone(rm), Arc::clone(rs));
         }
 
-        self.solve_components(&[comp], cfg, opts)
+        self.solve_components_with_observer(&[comp], cfg, opts, observer)
     }
 
     /// Solves one or more independent `components` across all shared lexicographic levels,
@@ -298,6 +318,18 @@ impl LexOrchestrator {
         components: &[component::ComponentInput],
         cfg: &config::EngineConfig,
         opts: &SolveOptions,
+    ) -> Result<SolveOutcome, LexError> {
+        self.solve_components_with_observer(components, cfg, opts, None)
+    }
+
+    /// Solves one or more independent `components` across all shared lexicographic levels while
+    /// delivering read-only progress events to `observer`.
+    pub fn solve_components_with_observer(
+        &self,
+        components: &[component::ComponentInput],
+        cfg: &config::EngineConfig,
+        opts: &SolveOptions,
+        mut observer: Option<&mut dyn executive::ProgressObserver>,
     ) -> Result<SolveOutcome, LexError> {
         let first_comp = components.first().ok_or(LexError::InvalidComponents)?;
         let level_defs: Vec<(level::Id, level::Level)> = first_comp
@@ -330,10 +362,17 @@ impl LexOrchestrator {
         let mut hold_table = holds::HoldTable::new(level_defs.len(), components.len());
         let mut handoffs = vec![component::WarmStartHandoff::new(); components.len()];
         let mut comp_incumbents: Vec<Option<state::IncumbentState>> = vec![None; components.len()];
+        if components.len() == 1
+            && let Some(ref init_inc) = opts.initial_incumbent
+            && let Some(slot) = comp_incumbents.first_mut()
+        {
+            *slot = Some(init_inc.clone());
+        }
         let mut level_records = Vec::with_capacity(level_defs.len());
         let mut dual_bounds = Vec::with_capacity(level_defs.len());
         let mut agg_tel =
             telemetry::SearchTelemetry::new(cfg.work.family_weights(), cfg.heur.lp_floor);
+        let mut level0_root_dual: Option<number::Rational> = None;
 
         #[cfg(feature = "vipr")]
         let mut last_vipr_proof: Option<Vec<u8>> = None;
@@ -346,16 +385,38 @@ impl LexOrchestrator {
         let mut any_unsettled = false;
 
         for (lvl_idx, &(lvl_id, lvl_def)) in level_defs.iter().enumerate() {
-            let level_cfg = opts
+            let has_level_work_override = opts
+                .level_overrides
+                .get(&lvl_id)
+                .and_then(|ov| ov.work_limit)
+                .is_some();
+            let mut level_cfg = opts
                 .level_overrides
                 .get(&lvl_id)
                 .map_or(*cfg, |ov| ov.apply_to(cfg));
+            if !has_level_work_override && let Some(global_limit) = cfg.work.work_limit {
+                let remaining = global_limit.saturating_sub(agg_tel.total_raw());
+                if remaining == 0 {
+                    final_stop = executive::StopReason::WorkLimit;
+                    final_verdict = if comp_incumbents.iter().all(Option::is_some) {
+                        executive::LevelVerdict::Feasible
+                    } else {
+                        executive::LevelVerdict::Unknown
+                    };
+                    break;
+                }
+                level_cfg.work.work_limit = Some(remaining);
+            }
             let level_cfg_arc = Arc::new(level_cfg);
             let combine = opts
                 .level_combinations
                 .get(&lvl_id)
                 .copied()
                 .unwrap_or(holds::Combination::Sum);
+
+            if let Some(obs) = observer.as_deref_mut() {
+                obs.on_event(&executive::ProgressEvent::LevelStarted { level: lvl_id });
+            }
 
             let mut comp_results = Vec::with_capacity(components.len());
             let mut readings = Vec::with_capacity(components.len());
@@ -392,14 +453,25 @@ impl LexOrchestrator {
                     solve_id,
                 )
                 .with_hold_table(hold_table.clone());
+                if lvl_idx == 0 && components.len() == 1 {
+                    spec = spec.with_initial_incumbent(opts.initial_incumbent.clone());
+                }
                 if let (Some(rm), Some(rs)) = (&comp.raw_model, &comp.rescale) {
                     spec.raw_model = Some(Arc::clone(rm));
                     spec.rescale = Some(Arc::clone(rs));
                 }
 
+                let prior_work = agg_tel.total_raw();
+                let runtime_obs = if components.len() == 1 {
+                    observer.as_deref_mut()
+                } else {
+                    None
+                };
                 let mut res = coordinator_drv.solve_level(
                     spec,
-                    coordinator::CoordinatorRuntime::new(opts.cancel.as_ref()),
+                    coordinator::CoordinatorRuntime::new(opts.cancel.as_ref())
+                        .with_prior_work(prior_work)
+                        .with_observer(runtime_obs),
                 )?;
 
                 // Twin verification for Infeasible / Unbounded / InfeasibleOrUnbounded.
@@ -516,6 +588,11 @@ impl LexOrchestrator {
                 comp_results.push(res);
             }
 
+            if lvl_idx == 0 {
+                level0_root_dual = comp_results
+                    .first()
+                    .and_then(|r| r.telemetry.root_dual_bound().cloned());
+            }
             let level_dual = combine_dual_bounds(combine, &comp_results);
             dual_bounds.push(level_dual.clone());
             let level_obj_val = combine_incumbent_values(combine, &readings);
@@ -615,6 +692,14 @@ impl LexOrchestrator {
             let level_rec = level_rec.with_vipr_proof(level_vipr_proof);
             level_records.push(level_rec);
 
+            if let Some(obs) = observer.as_deref_mut() {
+                obs.on_event(&executive::ProgressEvent::LevelFinished {
+                    level: lvl_id,
+                    verdict: level_verdict,
+                    work_units: agg_tel.total_raw(),
+                });
+            }
+
             if any_infeasible {
                 final_verdict = executive::LevelVerdict::Infeasible;
                 final_stop = executive::StopReason::Completed;
@@ -666,12 +751,15 @@ impl LexOrchestrator {
                 .collect()
         };
 
-        if let Some(first_dual) = dual_bounds.first().and_then(|o| o.as_ref()) {
-            agg_tel.set_root_dual_bound(first_dual.clone());
+        if let Some(root_dual) =
+            level0_root_dual.or_else(|| dual_bounds.first().and_then(|o| o.clone()))
+        {
+            agg_tel.set_root_dual_bound(root_dual);
         }
-        if let Some(first_val) = level_values.first() {
-            agg_tel.update_bounds(None, Some(first_val.clone()));
-        }
+        agg_tel.update_bounds(
+            dual_bounds.first().and_then(|o| o.clone()),
+            level_values.first().cloned(),
+        );
 
         Ok(SolveOutcome {
             verdict: final_verdict,

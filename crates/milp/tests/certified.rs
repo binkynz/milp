@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use milp::{certificate, exact, lazy, model, options, solve};
+#[cfg(feature = "vipr")]
+use milp::certificate;
+use milp::{exact, exec, lazy, model, options, solve};
 
 #[test]
 fn certified_maximize_named_vars_and_vipr_check() {
@@ -21,23 +23,26 @@ fn certified_maximize_named_vars_and_vipr_check() {
     assert_eq!(out.objective(), Some(&exact::Rational::from(7)));
 
     let cert = out.certificate().unwrap();
-    assert!(cert.is_certified());
-    assert_eq!(
-        cert.level_status(out.levels().first().unwrap().level),
-        certificate::LevelCertification::Certified
-    );
-    assert_eq!(cert.uncertified_reason(), None);
-    assert_eq!(format!("{cert:?}"), "Certificate { certified: true }");
+    #[cfg(not(feature = "vipr"))]
+    assert!(!cert.is_certified());
 
     #[cfg(feature = "vipr")]
     {
+        assert!(cert.is_certified());
+        assert_eq!(
+            cert.level_status(out.levels().first().unwrap().level),
+            certificate::LevelCertification::Certified
+        );
+        assert_eq!(cert.uncertified_reason(), None);
+        assert_eq!(format!("{cert:?}"), "Certificate { certified: true }");
+
         let path = std::env::temp_dir().join("milp-test-certified-max.vipr");
         cert.write_vipr(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let _ = std::fs::remove_file(&path);
-        assert!(text.contains("alpha"));
-        assert!(text.contains("beta"));
-        assert!(text.contains("OBJ max"));
+        assert!(text.contains("VER 1.0"));
+        assert!(text.contains("OBJ min"));
+        assert!(text.contains("RTP "));
         certificate::verify_vipr(&text).unwrap();
 
         // Tampering with the RTP claim must be rejected by the independent verifier.
@@ -74,10 +79,12 @@ fn certified_offset_not_divisible_by_term_gcd() {
     assert_eq!(out.status(), solve::Status::Optimal);
     assert_eq!(out.objective(), Some(&exact::Rational::from(1)));
     let cert = out.certificate().unwrap();
-    assert!(cert.is_certified());
+    #[cfg(not(feature = "vipr"))]
+    assert!(!cert.is_certified());
 
     #[cfg(feature = "vipr")]
     {
+        assert!(cert.is_certified());
         let path = std::env::temp_dir().join("milp-test-certified-offset-grid.vipr");
         cert.write_vipr(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
@@ -109,10 +116,12 @@ fn certified_mixed_continuous_fractional_optimum() {
     assert_eq!(out.objective(), exact::Rational::new(3, 2).as_ref().ok());
 
     let cert = out.certificate().unwrap();
-    assert!(cert.is_certified());
+    #[cfg(not(feature = "vipr"))]
+    assert!(!cert.is_certified());
 
     #[cfg(feature = "vipr")]
     {
+        assert!(cert.is_certified());
         let path = std::env::temp_dir().join("milp-test-certified-mixed.vipr");
         cert.write_vipr(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
@@ -159,18 +168,23 @@ fn certified_multi_level_write_dir_styled_maximize_and_disambiguated_names() {
     );
 
     let cert = out.certificate().unwrap();
-    assert!(cert.is_certified());
-    assert_eq!(
-        cert.level_status(l0),
-        certificate::LevelCertification::Certified
-    );
-    assert_eq!(
-        cert.level_status(l1),
-        certificate::LevelCertification::Certified
-    );
+    #[cfg(not(feature = "vipr"))]
+    {
+        let _ = (l0, l1);
+        assert!(!cert.is_certified());
+    }
 
     #[cfg(feature = "vipr")]
     {
+        assert!(cert.is_certified());
+        assert_eq!(
+            cert.level_status(l0),
+            certificate::LevelCertification::Certified
+        );
+        assert_eq!(
+            cert.level_status(l1),
+            certificate::LevelCertification::Certified
+        );
         let single_path = std::env::temp_dir().join("milp-test-multi-should-fail.vipr");
         assert!(matches!(
             cert.write_vipr(&single_path),
@@ -329,10 +343,12 @@ fn unclassed_branching_mip_solves_and_certifies_cleanly() {
     );
     assert!(cert_out.stats().nodes > 1);
     let cert = cert_out.certificate().unwrap();
-    assert!(cert.is_certified());
+    #[cfg(not(feature = "vipr"))]
+    assert!(!cert.is_certified());
 
     #[cfg(feature = "vipr")]
     {
+        assert!(cert.is_certified());
         let path = std::env::temp_dir().join("milp-test-certified-unclassed-branching.vipr");
         cert.write_vipr(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
@@ -365,12 +381,66 @@ fn certified_parallel_and_dominated_columns_bypass_column_stage() {
     assert_eq!(out.objective(), Some(&exact::Rational::from(3)));
 
     let cert = out.certificate().unwrap();
-    assert!(cert.is_certified());
-    assert_eq!(cert.uncertified_reason(), None);
+    #[cfg(not(feature = "vipr"))]
+    assert!(!cert.is_certified());
 
     #[cfg(feature = "vipr")]
     {
+        assert!(cert.is_certified());
+        assert_eq!(cert.uncertified_reason(), None);
         let path = std::env::temp_dir().join("milp-test-certified-parallel-stage-bypass.vipr");
+        cert.write_vipr(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        certificate::verify_vipr(&text).unwrap();
+    }
+}
+
+#[test]
+fn certified_parallel_thread_pool_executes_and_verifies_vipr() {
+    let mut b = model::Builder::new();
+    let x0 = b
+        .add_named_var("x0", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    let x1 = b
+        .add_named_var("x1", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    let x2 = b
+        .add_named_var("x2", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    let x3 = b
+        .add_named_var("x3", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    let x4 = b
+        .add_named_var("x4", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    b.add_le([(x0, 2), (x1, 3), (x2, 4), (x3, 5), (x4, 6)], 9)
+        .unwrap();
+    b.set_objective(
+        model::Sense::Maximize,
+        [(x0, 5), (x1, 8), (x2, 11), (x3, 13), (x4, 15)],
+    )
+    .unwrap();
+    let mdl = b.build().unwrap();
+
+    let workers = exec::WorkerCount::new(2).unwrap();
+    let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(workers)).unwrap();
+    let cert_opts = options::CertifiedOptions::new(options::memory_limit!(64 MiB))
+        .with_execution(exec::Execution::pool(&pool, workers))
+        .with_seed(17);
+
+    let out = mdl.solve_certified(&cert_opts).unwrap();
+    assert_eq!(out.verdict(), solve::Verdict::Optimal);
+    assert_eq!(out.objective(), Some(&exact::Rational::from(24)));
+
+    let cert = out.certificate().unwrap();
+    #[cfg(not(feature = "vipr"))]
+    assert!(!cert.is_certified());
+
+    #[cfg(feature = "vipr")]
+    {
+        assert!(cert.is_certified());
+        let path = std::env::temp_dir().join("milp-test-certified-thread-pool.vipr");
         cert.write_vipr(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let _ = std::fs::remove_file(&path);

@@ -1,29 +1,65 @@
-//! Solver configuration, checked value types, presets, and compile-time literal macros.
+//! Solver configuration, checked value types, execution policies, cancellation tokens, presets,
+//! and compile-time literal macros.
 //!
-//! Configuration structs use public checked fields so every option is directly inspectable and
-//! invalid ranges are rejected at construction time (or at compile time via the literal macros).
+//! Configuration structs expose transparent, checked public fields so every option is directly
+//! inspectable and invalid ranges are rejected at construction time (or at compile time via the
+//! literal macros).
 //!
 //! Use [`Options::default()`] for calibrated general-purpose solving, [`Options::search_only()`]
 //! for pure branch-and-cut without heuristics, or [`CertifiedOptions::new`] /
-//! [`Options::certified`] for independently checkable proof runs.
+//! [`Options::certified`] for independently checkable VIPR proof runs.
 
 mod values;
 
 use std::collections::BTreeMap;
 
+use milp_core::clock;
+
 pub use self::values::{
     MemoryLimitError, ProofMemoryLimit, TimeLimit, TimeLimitError, ToleranceError, ToleranceRatio,
     TreeMemoryLimit, WorkTicks, WorkTicksError,
 };
-use crate::model;
+use crate::{exec, model};
+
+/// Cooperative thread-safe cancellation token shared across solver threads and callers.
+///
+/// Calling [`CancelToken::cancel`] signals the solver to halt promptly at the next deterministic
+/// yield point without affecting any already-completed prefix.
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken {
+    inner: clock::CancelToken,
+}
+
+impl CancelToken {
+    /// Creates a new unsignaled cancellation token.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Signals cooperative cancellation to any solve observing this token.
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+
+    /// Returns `true` if [`CancelToken::cancel`] has been called on this token or any clone.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+
+    pub(crate) const fn as_core(&self) -> &clock::CancelToken {
+        &self.inner
+    }
+}
 
 /// Standard solver options with transparent, checked public fields.
 ///
 /// Every setting is visible directly on this struct. Setting [`Options::time_limit`] adds a
-/// wall-clock safety net that can make stopping points machine-dependent; with `time_limit: None`,
-/// solving is completely deterministic.
+/// wall-clock safety net that can make stopping points machine-dependent; with `time_limit: None`
+/// and `cancel: None`, solving is strictly deterministic for a given `seed` and worker count.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Options {
     /// Deterministic work budget for the solve.
     pub budget: Budget,
@@ -39,11 +75,16 @@ pub struct Options {
     pub heuristics: Heuristics,
     /// How caller-supplied warm starts are validated before search.
     pub warm_start_policy: WarmStartPolicy,
+    /// Worker execution policy (`Inline`, `Dedicated`, or caller-owned `ThreadPool`).
+    pub execution: exec::Execution,
+    /// Deterministic pseudo-random steering seed.
+    pub seed: u64,
+    /// Optional cooperative cancellation token.
+    pub cancel: Option<CancelToken>,
     /// Per-level option overrides keyed by [`model::LevelId`].
     ///
-    /// Unknown keys fail fast with [`crate::solve::SolveError::UnknownLevelOverride`]. On
-    /// single-level models, overrides for level `0` apply directly; non-empty overrides on
-    /// multi-level models fail fast with [`crate::solve::SolveError::IncompatibleOptions`].
+    /// Unknown keys fail fast with [`crate::solve::SolveError::UnknownLevelOverride`]. Overrides
+    /// apply cleanly to both single-level and multi-level lexicographic models.
     pub level_overrides: BTreeMap<model::LevelId, LevelOptions>,
 }
 
@@ -57,13 +98,23 @@ impl Default for Options {
             cuts: Cuts::Standard,
             heuristics: Heuristics::Standard,
             warm_start_policy: WarmStartPolicy::Strict,
+            execution: exec::Execution::Inline,
+            seed: 0,
+            cancel: None,
             level_overrides: BTreeMap::new(),
         }
     }
 }
 
 impl Options {
+    /// Creates default solver options (equivalent to [`Options::default()`]).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     /// Calibrated branch-and-cut preset with primal heuristics disabled.
+    #[must_use]
     pub fn search_only() -> Self {
         Self {
             heuristics: Heuristics::Off,
@@ -72,6 +123,7 @@ impl Options {
     }
 
     /// Convenience constructor for a certified proof run via [`CertifiedOptions::new`].
+    #[must_use]
     pub const fn certified(proof_memory: ProofMemoryLimit) -> CertifiedOptions {
         CertifiedOptions::new(proof_memory)
     }
@@ -143,6 +195,34 @@ impl Options {
         self
     }
 
+    /// Returns these options with the worker `execution` policy set.
+    #[must_use]
+    pub fn with_execution(mut self, execution: exec::Execution) -> Self {
+        self.execution = execution;
+        self
+    }
+
+    /// Returns these options with the deterministic pseudo-random `seed` set.
+    #[must_use]
+    pub const fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Returns these options with a cooperative cancellation `token` attached.
+    #[must_use]
+    pub fn with_cancel(mut self, token: CancelToken) -> Self {
+        self.cancel = Some(token);
+        self
+    }
+
+    /// Returns these options with any cooperative cancellation token cleared.
+    #[must_use]
+    pub fn without_cancel(mut self) -> Self {
+        self.cancel = None;
+        self
+    }
+
     /// Returns these options with per-level `overrides` inserted for `level`.
     #[must_use]
     pub fn with_level_override(mut self, level: model::LevelId, overrides: LevelOptions) -> Self {
@@ -154,8 +234,7 @@ impl Options {
 /// Per-level overrides applied on top of [`Options`] for a specific lexicographic level.
 ///
 /// Any unknown [`model::LevelId`] key in [`Options::level_overrides`] is rejected before search
-/// starts with [`crate::solve::SolveError::UnknownLevelOverride`]. Specifying non-`None` overrides
-/// on multi-level models fails fast with [`crate::solve::SolveError::IncompatibleOptions`].
+/// starts with [`crate::solve::SolveError::UnknownLevelOverride`].
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LevelOptions {
@@ -170,6 +249,17 @@ pub struct LevelOptions {
 }
 
 impl LevelOptions {
+    /// Creates an empty [`LevelOptions`] inheriting all base [`Options`] fields.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            budget: None,
+            presolve: None,
+            cuts: None,
+            heuristics: None,
+        }
+    }
+
     /// Returns these per-level overrides with the work `budget` override set.
     #[must_use]
     pub const fn with_budget(mut self, budget: Budget) -> Self {
@@ -201,10 +291,12 @@ impl LevelOptions {
 
 /// Options for an independently checkable proof run (`Model::solve_certified`).
 ///
-/// Algorithmic modes that cannot emit checkable derivations (presolve, non-tableau cuts,
-/// and heuristics) are unrepresentable on this type by construction.
+/// Supports both single-worker inline execution and deterministic parallel execution via
+/// [`CertifiedOptions::execution`] (`Dedicated` or `Pool`). Algorithmic modes that cannot emit
+/// checkable derivations (presolve, non-tableau cuts, and heuristics) are unrepresentable on this
+/// type by construction.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct CertifiedOptions {
     /// Maximum memory/size budget per level for proof recording and writing.
     pub proof_memory: ProofMemoryLimit,
@@ -214,17 +306,27 @@ pub struct CertifiedOptions {
     pub time_limit: Option<TimeLimit>,
     /// Memory cap for branch-and-bound tree storage.
     pub tree_memory: TreeMemoryLimit,
+    /// Worker execution policy (`Inline`, `Dedicated`, or caller-owned `ThreadPool`).
+    pub execution: exec::Execution,
+    /// Deterministic pseudo-random steering seed.
+    pub seed: u64,
+    /// Optional cooperative cancellation token.
+    pub cancel: Option<CancelToken>,
 }
 
 impl CertifiedOptions {
     /// Creates certified solve options with the given per-level proof memory cap and unlimited
     /// deterministic work budget.
+    #[must_use]
     pub const fn new(proof_memory: ProofMemoryLimit) -> Self {
         Self {
             proof_memory,
             budget: Budget::Unlimited,
             time_limit: None,
             tree_memory: TreeMemoryLimit::DEFAULT,
+            execution: exec::Execution::Inline,
+            seed: 0,
+            cancel: None,
         }
     }
 
@@ -254,6 +356,40 @@ impl CertifiedOptions {
     pub const fn with_tree_memory(mut self, limit: TreeMemoryLimit) -> Self {
         self.tree_memory = limit;
         self
+    }
+
+    /// Returns these certified options with the worker `execution` policy set.
+    #[must_use]
+    pub fn with_execution(mut self, execution: exec::Execution) -> Self {
+        self.execution = execution;
+        self
+    }
+
+    /// Returns these certified options with the deterministic pseudo-random `seed` set.
+    #[must_use]
+    pub const fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Returns these certified options with a cooperative cancellation `token` attached.
+    #[must_use]
+    pub fn with_cancel(mut self, token: CancelToken) -> Self {
+        self.cancel = Some(token);
+        self
+    }
+
+    /// Returns these certified options with any cooperative cancellation token cleared.
+    #[must_use]
+    pub fn without_cancel(mut self) -> Self {
+        self.cancel = None;
+        self
+    }
+}
+
+impl Default for CertifiedOptions {
+    fn default() -> Self {
+        Self::new(ProofMemoryLimit::DEFAULT)
     }
 }
 
@@ -471,7 +607,7 @@ pub use crate::{memory_limit, time_limit, tolerance_ratio, tree_memory_limit, wo
 
 #[cfg(test)]
 mod tests {
-    use crate::{model, options};
+    use crate::{exec, model, options};
 
     #[test]
     fn options_fluent_builders_update_every_field() {
@@ -484,6 +620,8 @@ mod tests {
             .with_presolve(options::Presolve::Disabled)
             .with_cuts(options::Cuts::Off)
             .with_heuristics(options::Heuristics::Off);
+        let workers = exec::WorkerCount::new(2).unwrap();
+        let token = options::CancelToken::new();
 
         let opts = options::Options::default()
             .with_budget(budget)
@@ -493,6 +631,9 @@ mod tests {
             .with_cuts(options::Cuts::Aggressive)
             .with_heuristics(options::Heuristics::Off)
             .with_warm_start_policy(options::WarmStartPolicy::IgnoreInvalid)
+            .with_execution(exec::Execution::Dedicated(workers))
+            .with_seed(42)
+            .with_cancel(token.clone())
             .with_level_override(level0, lvl_opts.clone());
 
         assert_eq!(opts.budget, budget);
@@ -505,16 +646,25 @@ mod tests {
             opts.warm_start_policy,
             options::WarmStartPolicy::IgnoreInvalid
         );
+        assert_eq!(opts.execution.workers(), workers);
+        assert_eq!(opts.seed, 42);
+        assert!(opts.cancel.is_some());
         assert_eq!(opts.level_overrides.get(&level0), Some(&lvl_opts));
         assert_eq!(opts.without_time_limit().time_limit, None);
 
         let cert = options::CertifiedOptions::new(options::memory_limit!(16 MiB))
             .with_budget(budget)
             .with_time_limit(limit)
-            .with_tree_memory(tree_mem);
+            .with_tree_memory(tree_mem)
+            .with_execution(exec::Execution::Dedicated(workers))
+            .with_seed(7)
+            .with_cancel(token);
         assert_eq!(cert.budget, budget);
         assert_eq!(cert.time_limit, Some(limit));
         assert_eq!(cert.tree_memory, tree_mem);
+        assert_eq!(cert.execution.workers(), workers);
+        assert_eq!(cert.seed, 7);
+        assert!(cert.cancel.is_some());
         assert_eq!(cert.without_time_limit().time_limit, None);
     }
 }

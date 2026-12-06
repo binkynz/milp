@@ -157,6 +157,51 @@ pub enum ExecutiveError {
     Vipr(#[from] vipr::ViprError),
 }
 
+/// Read-only deterministic progress event emitted by [`coordinator::EpochCoordinator`] and
+/// [`lex::LexOrchestrator`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProgressEvent {
+    /// A lexicographic level has started.
+    LevelStarted {
+        /// Identifier of the level starting.
+        level: level::Id,
+    },
+    /// A strictly better verified incumbent was accepted at the active level.
+    Incumbent {
+        /// Level at which the incumbent was recorded.
+        level: level::Id,
+        /// Exact objective value in `MipProblem` coordinates.
+        objective: number::Rational,
+        /// Cumulative deterministic raw work units spent so far.
+        work_units: u64,
+    },
+    /// A strictly stronger exact dual lower bound was proven at the active level.
+    Bound {
+        /// Level at which the bound was raised.
+        level: level::Id,
+        /// Exact dual lower bound in `MipProblem` coordinates.
+        bound: number::Rational,
+        /// Cumulative deterministic raw work units spent so far.
+        work_units: u64,
+    },
+    /// A lexicographic level has finished.
+    LevelFinished {
+        /// Identifier of the level that finished.
+        level: level::Id,
+        /// Verdict reached at this level.
+        verdict: LevelVerdict,
+        /// Cumulative deterministic raw work units spent so far.
+        work_units: u64,
+    },
+}
+
+/// Strictly read-only progress observer notified at deterministic epoch and level boundaries.
+pub trait ProgressObserver {
+    /// Receives a read-only [`ProgressEvent`].
+    fn on_event(&mut self, event: &ProgressEvent);
+}
+
 /// Request parameters for solving a single lexicographic level through [`coordinator::EpochCoordinator`].
 #[non_exhaustive]
 pub struct SolveRequest<'a> {

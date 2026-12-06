@@ -1,4 +1,5 @@
-//! Multi-objective lexicographic solve with relative hold tolerance and deterministic tie-breaking.
+//! Multi-objective lexicographic solve with relative hold tolerance, per-level option
+//! overrides, and deterministic tie-breaking.
 
 use milp::{model, options, solve};
 
@@ -13,7 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     b.add_le([(q0, 1), (f0, -5)], 0)?;
     b.add_le([(q1, 1), (f1, -5)], 0)?;
 
-    let _cost = b.add_level(
+    let cost_lvl = b.add_level(
         model::Sense::Minimize,
         [(q0, 100), (q1, 105)],
         0,
@@ -27,16 +28,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     b.add_tie_break(f0, model::TieDirection::Maximize)?;
 
+    let mut level_cost_opts = options::LevelOptions::new();
+    level_cost_opts.cuts = Some(options::Cuts::Standard);
+
     let opts = options::Options::default()
         .with_budget(options::Budget::Ticks(options::work_ticks!(50_000)))
+        .with_level_override(cost_lvl, level_cost_opts)
         .with_time_limit(options::time_limit!(10 s));
 
     let out = b.build()?.solve(&opts)?;
-    if out.status() == solve::Status::Optimal {
+    if out.verdict() == solve::Verdict::Optimal {
         for lvl in out.levels() {
             println!(
                 "level {:?}: {:?} = {:?}",
-                lvl.level, lvl.status, lvl.objective
+                lvl.level,
+                lvl.verdict(),
+                lvl.objective
             );
         }
     }
