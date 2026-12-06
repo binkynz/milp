@@ -752,6 +752,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "milp-mip"
+version = "0.1.0-dev"
+dependencies = [
+ "milp-core",
+ "milp-cuts",
+ "milp-exact",
+ "milp-format",
+ "milp-lp",
+ "milp-presolve",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "milp-presolve"
 version = "0.1.0-dev"
 dependencies = [
