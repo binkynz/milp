@@ -13,8 +13,8 @@
 //!   programming problems. ORSA Journal on Computing 6(4):445-454.
 //! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020).
 //!   Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
-//! - Ambrose Gleixner, Gottfried Gamrath, et al. (2018). The SCIP Optimization Suite 6.0 / VIPR
-//!   exact verification certificates for mixed integer linear programs.
+//! - K. K. H. Cheung, A. Gleixner, D. E. Steffy (2017). Verifying integer programming results. In
+//!   IPCO 2017, Lecture Notes in Computer Science 10328, Springer, pp. 148-160.
 
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]

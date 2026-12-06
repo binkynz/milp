@@ -9,11 +9,12 @@
 
 use std::collections::BTreeMap;
 
+use num_traits::ToPrimitive as _;
+
 use milp_core::domain;
 use milp_core::model::column;
 use milp_core::space::point;
 use milp_exact::number;
-use num_traits::ToPrimitive as _;
 
 use crate::postsolve;
 
@@ -152,13 +153,13 @@ pub(crate) struct Run {
 impl Run {
     pub(crate) fn new(
         head: column::Id,
-        listed: Vec<(column::Id, i64, Option<(u32, i64)>)>,
+        mut listed: Vec<(column::Id, i64, Option<(u32, i64)>)>,
     ) -> Self {
+        listed.sort_by_key(|&(col, _, tie)| (tie.map(|(coordinate, _)| coordinate), col));
         let mut coordinates: Vec<u32> = listed
             .iter()
             .filter_map(|(_, _, tie)| tie.map(|(coordinate, _)| coordinate))
             .collect();
-        coordinates.sort_unstable();
         coordinates.dedup();
         let mut coordinates = coordinates.into_iter();
 

@@ -1,3 +1,5 @@
+use std::cmp::Reverse;
+
 use milp_core::model::{column, row};
 use milp_core::{clock, domain};
 
@@ -6,6 +8,10 @@ use crate::clique::graph;
 use crate::record;
 use crate::scheduler;
 use crate::working::{probe, row as working_row, strengthen};
+
+const REPLAY_CLIQUE_CAP: usize = 32_768;
+const REPLAY_MAX_PROBE_COLUMNS: usize = 512;
+const REPLAY_PROBE_STEP_CAP: u64 = 512;
 
 pub(crate) fn live_row_slices<'a>(
     rows: &'a [working_row::Row],
@@ -131,15 +137,20 @@ pub(crate) fn verify_probed_fix(
         return true;
     }
 
-    // Also allow SCC forced implied literal verification.
+    // Also allow SCC forced implied literal verification (including `Witness::Probing` edges).
     let col_view = working_row::ColumnView::new(boxes, opens, kinds);
-    let Some(cliques) =
-        clique::CliqueTable::extract(live_row_slices(rows), col_view, 16_384, None, None)
-    else {
+    let Some(cliques) = clique::CliqueTable::extract(
+        live_row_slices(rows),
+        col_view,
+        REPLAY_CLIQUE_CAP,
+        None,
+        None,
+    ) else {
         return false;
     };
     let mut impls = graph::ImplicationGraph::new(boxes.len());
     impls.populate_from(live_row_slices(rows), &cliques, col_view, None, None);
+    add_probing_edges(rows, by_column, col_view, &mut impls);
     let Some(scc) = impls.analyze(|_| true, None) else {
         return false;
     };
@@ -156,21 +167,67 @@ pub(crate) fn verify_probed_fix(
 
 pub(crate) fn verify_probed_substituted(
     rows: &[working_row::Row],
-    boxes: &[domain::Bounds],
-    opens: &[working_row::Open],
-    kinds: &[column::Integrality],
-    col_id: column::Id,
-    target_id: column::Id,
-    relation: record::Relation,
+    by_column: &[Vec<(u32, i64)>],
+    col_view: working_row::ColumnView<'_>,
+    (col_id, target_id, relation): (column::Id, column::Id, record::Relation),
 ) -> bool {
+    let (boxes, opens, kinds) = (col_view.boxes, col_view.opens, col_view.kinds);
+    if col_id == target_id {
+        return false;
+    }
+    if !strengthen::RowMath::is_unit_span_integer(col_id.slot(), boxes, opens, kinds)
+        || !strengthen::RowMath::is_unit_span_integer(target_id.slot(), boxes, opens, kinds)
+    {
+        return false;
+    }
+    let (Some(&cb), Some(&rb)) = (boxes.get(col_id.slot()), boxes.get(target_id.slot())) else {
+        return false;
+    };
+    if cb.is_fixed() || rb.is_fixed() {
+        return false;
+    }
+
+    // Direct propagation verification: setting `target` to lower/upper forces `col` accordingly.
+    let mut work_clock =
+        clock::WorkClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+    let engine = probe::ProbeEngine::new(rows, by_column, boxes, opens, kinds);
+    let (exp_on_lo, exp_on_hi) = match relation {
+        record::Relation::Direct => (cb.lower(), cb.upper()),
+        record::Relation::Complemented => (cb.upper(), cb.lower()),
+    };
+    let mut implies = |target_val: i64, expected_col: i64| -> bool {
+        let mut sched = scheduler::PresolveScheduler::new(&mut work_clock, None);
+        match engine.probe_branch(
+            target_id.get(),
+            target_val,
+            REPLAY_PROBE_STEP_CAP,
+            &mut sched,
+            None,
+        ) {
+            probe::BranchOutcome::Infeasible { .. } => true,
+            probe::BranchOutcome::Feasible { changes, .. } => changes.iter().any(|&(c, b, o)| {
+                c == col_id.get() && o.both_bounded() && b.is_fixed() && b.lower() == expected_col
+            }),
+            probe::BranchOutcome::Interrupted => false,
+        }
+    };
+    if implies(rb.lower(), exp_on_lo) && implies(rb.upper(), exp_on_hi) {
+        return true;
+    }
+
     let col_view = working_row::ColumnView::new(boxes, opens, kinds);
-    let Some(cliques) =
-        clique::CliqueTable::extract(live_row_slices(rows), col_view, 16_384, None, None)
-    else {
+    let Some(cliques) = clique::CliqueTable::extract(
+        live_row_slices(rows),
+        col_view,
+        REPLAY_CLIQUE_CAP,
+        None,
+        None,
+    ) else {
         return false;
     };
     let mut impls = graph::ImplicationGraph::new(boxes.len());
     impls.populate_from(live_row_slices(rows), &cliques, col_view, None, None);
+    add_probing_edges(rows, by_column, col_view, &mut impls);
     let Some(scc) = impls.analyze(|_| true, None) else {
         return false;
     };
@@ -183,4 +240,100 @@ pub(crate) fn verify_probed_substituted(
         (c == col_id.get() && rep == target_id.get() && pol == expected_pol)
             || (c == target_id.get() && rep == col_id.get() && pol == expected_pol)
     })
+}
+
+fn add_probing_edges(
+    rows: &[working_row::Row],
+    by_column: &[Vec<(u32, i64)>],
+    col_view: working_row::ColumnView<'_>,
+    impls: &mut graph::ImplicationGraph,
+) {
+    let mut candidates: Vec<(Reverse<usize>, u32)> = Vec::new();
+    for (col_idx, inc) in by_column.iter().enumerate() {
+        let Ok(col_slot) = u32::try_from(col_idx) else {
+            break;
+        };
+        if !strengthen::RowMath::is_unit_span_integer(
+            col_idx,
+            col_view.boxes,
+            col_view.opens,
+            col_view.kinds,
+        ) {
+            continue;
+        }
+        let deg = inc
+            .iter()
+            .filter(|&&(r, a)| {
+                a != 0
+                    && usize::try_from(r)
+                        .ok()
+                        .and_then(|ri| rows.get(ri))
+                        .is_some_and(|listed| listed.liveness() == working_row::Liveness::Live)
+            })
+            .count();
+        if deg >= 2 {
+            candidates.push((Reverse(deg), col_slot));
+        }
+    }
+    candidates.sort_unstable();
+    candidates.truncate(REPLAY_MAX_PROBE_COLUMNS);
+
+    let mut work_clock =
+        clock::WorkClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+    let mut sched = scheduler::PresolveScheduler::new(&mut work_clock, None);
+    let engine = probe::ProbeEngine::new(
+        rows,
+        by_column,
+        col_view.boxes,
+        col_view.opens,
+        col_view.kinds,
+    );
+
+    for (_, col_slot) in candidates {
+        let Ok(col_idx) = usize::try_from(col_slot) else {
+            continue;
+        };
+        let Some(&bounds) = col_view.boxes.get(col_idx) else {
+            continue;
+        };
+        for branch_val in [bounds.lower(), bounds.upper()] {
+            let probe::BranchOutcome::Feasible { changes, .. } = engine.probe_branch(
+                col_slot,
+                branch_val,
+                REPLAY_PROBE_STEP_CAP,
+                &mut sched,
+                None,
+            ) else {
+                continue;
+            };
+            let Some(from_pol) = clique::unit_polarity(col_view, col_slot, branch_val) else {
+                continue;
+            };
+            let Some(from_lit) = clique::Literal::new(col_slot, from_pol) else {
+                continue;
+            };
+            for (other_slot, new_b, new_o) in changes {
+                if other_slot == col_slot {
+                    continue;
+                }
+                let Ok(o_idx) = usize::try_from(other_slot) else {
+                    continue;
+                };
+                if new_o.both_bounded()
+                    && new_b.is_fixed()
+                    && strengthen::RowMath::is_unit_span_integer(
+                        o_idx,
+                        col_view.boxes,
+                        col_view.opens,
+                        col_view.kinds,
+                    )
+                    && let Some(to_pol) = clique::unit_polarity(col_view, other_slot, new_b.lower())
+                    && let Some(to_lit) = clique::Literal::new(other_slot, to_pol)
+                {
+                    impls.add_implication(from_lit, to_lit, graph::Witness::Probing);
+                }
+            }
+        }
+    }
+    impls.normalize();
 }

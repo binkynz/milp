@@ -9,11 +9,12 @@
 
 use std::sync::Arc;
 
+use thiserror::Error;
+
 use milp_core::invariant;
 use milp_core::model::{column, problem, row};
 use milp_core::space::lazy as core_lazy;
 use milp_lp::structure as lp_structure;
-use thiserror::Error;
 
 use crate::{postsolve, record, scheduler};
 

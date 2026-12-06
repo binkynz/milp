@@ -1,7 +1,7 @@
 use std::sync::atomic::AtomicBool;
 
-use milp_core::domain;
 use milp_core::model::{column, row};
+use milp_core::space::acceptor;
 
 use crate::outcome;
 use crate::protected;
@@ -18,10 +18,11 @@ impl DualFix {
     pub(crate) fn run(
         working: &mut working::Working,
         mode: settings::DualFixMode,
+        acceptance: acceptor::Acceptance,
         scheduler: &mut scheduler::PresolveScheduler<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, outcome::Contradiction> {
-        if mode == settings::DualFixMode::Off {
+        if mode == settings::DualFixMode::Off || acceptance == acceptor::Acceptance::Refusing {
             return Ok(true);
         }
         working.recompute_locks();
@@ -38,6 +39,7 @@ impl DualFix {
             };
             if working.is_eliminated(col_slot)
                 || working.guards.protected.column(col_idx) != protected::Guard::Open
+                || objective::touches_pinned(&working.matrix.objectives, column::Id::new(col_slot))
             {
                 continue;
             }
@@ -69,7 +71,6 @@ impl DualFix {
                 None
             };
             if let Some(target) = fix_target {
-                let _unused = domain::Side::Lower;
                 match working.fix_column(col_slot, target, record::Fixing::Dual, None) {
                     rewrite::BoundUpdate::Updated => {
                         scheduler.record_yield(scheduler::ReductionYield::Fix, 1);

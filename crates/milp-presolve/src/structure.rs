@@ -164,8 +164,8 @@ pub(crate) fn extract(
         }
     }
 
-    // Extract VUB records `variable <= / >= factor * binary + offset` from 2-var rows.
-    for &(r_id, ref terms, lo_opt, hi_opt, aside) in &owned_rows {
+    // Extract VUB records `variable <= factor * binary + offset` from 2-var rows.
+    for &(_, ref terms, lo_opt, hi_opt, aside) in &owned_rows {
         if aside {
             continue;
         }
@@ -203,20 +203,26 @@ pub(crate) fn extract(
         };
         let bin_id = column::Id::new(bin_slot);
         let var_id = column::Id::new(var_slot);
-        let _keep_r = r_id;
-        for bound_rhs in [lo_opt, hi_opt].into_iter().flatten() {
-            if a_var != 0
-                && bound_rhs % a_var == 0
-                && a_bin % a_var == 0
-                && let (Some(factor), Some(offset)) = (
-                    a_bin.checked_neg().and_then(|n| n.checked_div(a_var)),
-                    bound_rhs.checked_div(a_var),
-                )
-            {
-                out.vubs.insert(tables::VubEntry::new(
-                    var_id, bin_id, factor, offset, validity,
-                ));
-            }
+        // Only an upper bound on `var` (`a_var * var + a_bin * bin <= hi` with `a_var > 0`, or
+        // `a_var * var + a_bin * bin >= lo` with `a_var < 0`) produces `var <= factor * bin + offset`.
+        let upper_rhs = if a_var > 0 {
+            hi_opt
+        } else if a_var < 0 {
+            lo_opt
+        } else {
+            None
+        };
+        if let Some(bound_rhs) = upper_rhs
+            && bound_rhs % a_var == 0
+            && a_bin % a_var == 0
+            && let (Some(factor), Some(offset)) = (
+                a_bin.checked_neg().and_then(|n| n.checked_div(a_var)),
+                bound_rhs.checked_div(a_var),
+            )
+        {
+            out.vubs.insert(tables::VubEntry::new(
+                var_id, bin_id, factor, offset, validity,
+            ));
         }
     }
 

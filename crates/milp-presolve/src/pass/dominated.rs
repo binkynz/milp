@@ -1,8 +1,6 @@
-use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 
-use milp_core::domain;
 use milp_core::model::column;
 use milp_core::space::acceptor;
 
@@ -43,6 +41,7 @@ impl Dominated {
             };
             if working.is_eliminated(col_i)
                 || working.guards.protected.column(c_i) != protected::Guard::Open
+                || objective::touches_pinned(&working.matrix.objectives, column::Id::new(col_i))
             {
                 continue;
             }
@@ -117,25 +116,34 @@ impl Dominated {
                 if o_j.both_bounded() && b_j.is_fixed() {
                     continue;
                 }
-                // Check positive substitution dominance: decreasing `i` by `d > 0` and increasing
-                // `j` by `d` preserves or improves objective (`obj_j <= obj_i`) and never violates
-                // any row where `j` and `i` appear (`A_rj <= A_ri` for `<=`, etc.) when `j` has room!
-                if !o_i.is_lower_open() && !o_j.is_upper_open() && obj_j <= obj_i {
-                    // Wait: for shifting `(x_i -> x_i - d, x_j -> x_j + d)` to ALWAYS be valid as long
-                    // as `x_j + d <= u_j`: `x_j` needs enough slack above it OR `u_j == +inf` (`o_j.upper`)!
-                    if o_j.is_upper_open() && Self::shift_dominates(working, col_i, col_j, true) {
-                        if working.fix_column(col_i, b_i.lower(), record::Fixing::Dominated, None)
-                            == rewrite::BoundUpdate::Updated
-                        {
-                            scheduler.record_yield(scheduler::ReductionYield::Fix, 1);
-                        }
-                        break;
+                // Decreasing `i` (`x_i -> x_i - d`, `x_j -> x_j + d`): preserves or improves
+                // objective (`obj_j <= obj_i`) and feasibility whenever `j` has an open upper bound.
+                if !o_i.is_lower_open()
+                    && obj_j <= obj_i
+                    && o_j.is_upper_open()
+                    && Self::shift_dominates(working, col_i, col_j, true)
+                {
+                    if working.fix_column(col_i, b_i.lower(), record::Fixing::Dominated, None)
+                        == rewrite::BoundUpdate::Updated
+                    {
+                        scheduler.record_yield(scheduler::ReductionYield::Fix, 1);
                     }
+                    break;
                 }
-                // Also handle when `x_i` can increase (`obj_i <= obj_j`, move toward `u_i` while `x_j`
-                // moves toward `-inf`): symmetric check on `(x_i -> x_i + d, x_j -> x_j - d)` when `j`
-                // has open lower bound (`o_j.is_lower_open()`).
-                let _unused = (Ordering::Less, domain::Side::Lower, b_j);
+                // Increasing `i` (`x_i -> x_i + d`, `x_j -> x_j - d`): preserves or improves
+                // objective (`obj_i <= obj_j`) and feasibility whenever `j` has an open lower bound.
+                if !o_i.is_upper_open()
+                    && obj_i <= obj_j
+                    && o_j.is_lower_open()
+                    && Self::shift_dominates(working, col_i, col_j, false)
+                {
+                    if working.fix_column(col_i, b_i.upper(), record::Fixing::Dominated, None)
+                        == rewrite::BoundUpdate::Updated
+                    {
+                        scheduler.record_yield(scheduler::ReductionYield::Fix, 1);
+                    }
+                    break;
+                }
             }
         }
 

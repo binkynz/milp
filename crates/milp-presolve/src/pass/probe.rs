@@ -72,7 +72,7 @@ impl Probe {
             if scheduler::PresolveScheduler::flag_cancelled(cancel)
                 || !scheduler.poll().is_continue()
             {
-                return Ok(true);
+                return Ok(false);
             }
             let Ok(col_idx) = usize::try_from(col_slot) else {
                 continue;

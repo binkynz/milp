@@ -65,30 +65,33 @@ fn check_integral_exact(
 }
 
 fn brute_force_binary_optimum(mip: &problem::MipProblem) -> Option<Vec<i64>> {
-    let n = mip.columns().len();
-    if n > 8 {
+    let ranges: Vec<Vec<i64>> = mip
+        .columns()
+        .iter()
+        .map(|(_, col)| {
+            let b = col.domain_bounds();
+            let span = b.upper().saturating_sub(b.lower()).saturating_add(1);
+            if span <= 0 || span > 16 {
+                return None;
+            }
+            Some((b.lower()..=b.upper()).collect())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let total_points: usize = ranges
+        .iter()
+        .try_fold(1_usize, |acc, r| acc.checked_mul(r.len()))?;
+    if total_points > 4_096 {
         return None;
     }
+
     let mut best_pt: Option<Vec<i64>> = None;
     let mut best_obj: Option<number::Rational> = None;
-    for mask in 0..(1_usize << n) {
-        let mut pt = Vec::with_capacity(n);
-        let mut valid_box = true;
-        for (i, (_, col)) in mip.columns().iter().enumerate() {
-            let b = col.domain_bounds();
-            let bit = i64::from(((mask >> i) & 1) == 1);
-            let val = if b.lower() == b.upper() {
-                b.lower()
-            } else if b.contains(bit) {
-                bit
-            } else {
-                valid_box = false;
-                break;
-            };
-            pt.push(val);
-        }
-        if !valid_box {
-            continue;
+    for mut combo in 0..total_points {
+        let mut pt = Vec::with_capacity(ranges.len());
+        for col_vals in &ranges {
+            let len = col_vals.len();
+            pt.push(*col_vals.get(combo % len)?);
+            combo /= len;
         }
         let Ok(levels) = check_integral_exact(mip, &pt) else {
             continue;
@@ -504,4 +507,288 @@ proptest! {
             }
         }
     }
+}
+
+#[test]
+fn vub_extraction_respects_bound_direction_and_sign() -> Result<(), Box<dyn std::error::Error>> {
+    // y in {0, 1}; x, z, w in [0, 5] integers.
+    // Row 0: x - 2*y >= 1 (lower bound x >= 1 + 2y: NOT a VUB!).
+    // Row 1: -z + 3*y >= -1 (lo_opt, a_z = -1 < 0 => z <= 1 + 3y: valid VUB!).
+    // Add coupling constraints + Refusing acceptance so x, y, z stay unfixed.
+    let mut pb = builder::Builder::new();
+    let y = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x = pb.column_domain(domain::Bounds::new(0, 5)?, column::Integrality::Integer)?;
+    let z = pb.column_domain(domain::Bounds::new(0, 5)?, column::Integrality::Integer)?;
+    let tag = row::Tag::new(10);
+    pb.row_domain(
+        vec![(x, 1), (y, -2)],
+        domain::Range::AtLeast(1),
+        row::Origin::Model(tag),
+    )?;
+    pb.row_domain(
+        vec![(z, -1), (y, 3)],
+        domain::Range::AtLeast(-1),
+        row::Origin::Model(tag),
+    )?;
+    pb.row_domain(
+        vec![(x, 1), (z, 1)],
+        domain::Range::AtMost(6),
+        row::Origin::Model(tag),
+    )?;
+    pb.objective(vec![(y, 1), (x, 1), (z, -1)])?;
+    let mip = pb.build();
+
+    let out = primal::Presolve::run(
+        &mip,
+        settings::Settings::strengthened(),
+        &primal::NoHold::new(),
+        acceptor::Acceptance::Refusing,
+    );
+    let reduced = match out {
+        outcome::Outcome::Reduced(r) => r,
+        other => return Err(format!("expected Reduced, got {other:?}").into()),
+    };
+    let (red_prob, post) = (reduced.problem(), reduced.postsolve());
+    for entry in reduced.structure().vubs.iter() {
+        // Check every reduced integral point satisfying red_prob also satisfies var <= scale * bin + offset.
+        for yv in 0..=1_i128 {
+            for xv in 0..=5_i128 {
+                for zv in 0..=5_i128 {
+                    let pt = [yv, xv, zv];
+                    // If `var` came from `x` (`a_x = 1 > 0` in AtLeast), it must NEVER be a VUB on x!
+                    if let Some(milp_presolve::postsolve::Fate::Kept(vx)) = post.status(x) {
+                        assert_ne!(entry.variable, vx, "lower-bound row must not emit VUB on x");
+                    }
+                    let _ = pt;
+                }
+            }
+        }
+        for orig_var in [x, z] {
+            if let Some(milp_presolve::postsolve::Fate::Kept(vk)) = post.status(orig_var)
+                && entry.variable == vk
+                && let Some(milp_presolve::postsolve::Fate::Kept(vy)) = post.status(y)
+                && entry.binary == vy
+            {
+                let bin_bounds = red_prob
+                    .columns()
+                    .get(entry.binary)
+                    .unwrap()
+                    .domain_bounds();
+                let var_bounds = red_prob
+                    .columns()
+                    .get(entry.variable)
+                    .unwrap()
+                    .domain_bounds();
+                for bv in bin_bounds.lower()..=bin_bounds.upper() {
+                    let rhs_limit = entry.factor * i128::from(bv) + entry.offset;
+                    // Test feasible original points projected to reduced columns
+                    for vv in var_bounds.lower()..=var_bounds.upper() {
+                        let ok = if entry.variable
+                            == match post.status(z) {
+                                Some(milp_presolve::postsolve::Fate::Kept(vz)) => vz,
+                                _ => unreachable!(),
+                            } {
+                            -vv + 3 * bv >= -1
+                        } else {
+                            false
+                        };
+                        if ok {
+                            assert!(
+                                i128::from(vv) <= rhs_limit,
+                                "extracted VUB violated on feasible point ({vv}, {bv}): limit={rhs_limit}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn column_stage_rejects_mismatched_tie_scales_and_refusing_keeps_aside_and_duals()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut pb = builder::Builder::new();
+    let x0 = pb.column_domain(domain::Bounds::new(0, 2)?, column::Integrality::Integer)?;
+    let x1 = pb.column_domain(domain::Bounds::new(0, 2)?, column::Integrality::Integer)?;
+    let x2 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Continuous)?;
+    let x3 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let tag = row::Tag::new(11);
+    pb.row_domain(
+        vec![(x0, 1), (x1, 1)],
+        domain::Range::AtMost(3),
+        row::Origin::Model(tag),
+    )?;
+    // Protected level-origin equality linking integer x3 and continuous x2.
+    pb.row_domain(
+        vec![(x2, 1), (x3, 1)],
+        domain::Range::Equal(1),
+        row::Origin::Level(level::Id::new(0)),
+    )?;
+    // Same tie coordinate (0) but DIFFERENT tie coefficients (1 vs 2): must NOT merge!
+    pb.tie(tie::Entry::new(tie::Coordinate::new(0), x0, 1))?;
+    pb.tie(tie::Entry::new(tie::Coordinate::new(0), x1, 2))?;
+    pb.objective(vec![(x0, 2), (x1, 2), (x3, 5)])?;
+    let mip = pb.build();
+
+    let stage_out = stage::ColumnStage::run(
+        &mip,
+        settings::ColumnSettings::on(),
+        acceptor::Acceptance::Every,
+    );
+    if let outcome::Outcome::Reduced(r) = stage_out {
+        assert_ne!(
+            r.postsolve()
+                .status(x0)
+                .map(|f| matches!(f, milp_presolve::postsolve::Fate::Merged { .. })),
+            Some(true),
+            "columns with different tie coefficients must not merge"
+        );
+    }
+
+    let full_refusing = primal::Presolve::run(
+        &mip,
+        settings::Settings::strengthened(),
+        &primal::NoHold::new(),
+        acceptor::Acceptance::Refusing,
+    );
+    match full_refusing {
+        outcome::Outcome::Unchanged(_) => {}
+        outcome::Outcome::Reduced(r) => {
+            // Protected Level row must keep continuous x2 Continuous (ImpliedInt must skip Protected rows)
+            if let Some(milp_presolve::postsolve::Fate::Kept(k)) = r.postsolve().status(x2) {
+                assert_eq!(
+                    r.problem().columns().get(k).unwrap().integrality(),
+                    column::Integrality::Continuous
+                );
+            }
+            for rec in r.postsolve().records() {
+                assert!(
+                    !matches!(
+                        rec,
+                        record::Record::Fixed {
+                            fixing: record::Fixing::Dual | record::Fixing::Chosen,
+                            ..
+                        }
+                    ),
+                    "Acceptance::Refusing must not apply Dual/Chosen fixing: {rec:?}"
+                );
+            }
+        }
+        other => return Err(format!("unexpected outcome: {other:?}").into()),
+    }
+
+    Ok(())
+}
+
+#[test]
+fn emit_objective_offset_accounts_for_fixed_and_substituted_columns()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut pb = builder::Builder::new();
+    let x0 = pb.column_domain(domain::Bounds::new(3, 3)?, column::Integrality::Integer)?;
+    let x1 = pb.column_domain(domain::Bounds::new(0, 4)?, column::Integrality::Integer)?;
+    let x2 = pb.column_domain(domain::Bounds::new(0, 4)?, column::Integrality::Integer)?;
+    let x3 = pb.column_domain(domain::Bounds::new(0, 2)?, column::Integrality::Integer)?;
+    let tag = row::Tag::new(12);
+    pb.row_domain(
+        vec![(x1, 1), (x2, 1)],
+        domain::Range::Equal(4),
+        row::Origin::Model(tag),
+    )?;
+    pb.row_domain(
+        vec![(x1, 1), (x3, 2)],
+        domain::Range::AtLeast(2),
+        row::Origin::Model(tag),
+    )?;
+    let obj = pb.objective(vec![(x0, 5), (x1, 3), (x2, 1), (x3, 1)])?;
+    pb.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))?;
+    let mip = pb.build();
+
+    let orig_best = brute_force_binary_optimum(&mip).expect("original feasible");
+    let orig_val = check_integral_exact(&mip, &orig_best).expect("exact eval");
+
+    match primal::Presolve::run(
+        &mip,
+        settings::Settings::strengthened(),
+        &primal::NoHold::new(),
+        acceptor::Acceptance::Every,
+    ) {
+        outcome::Outcome::Reduced(r) => {
+            let red_best = brute_force_binary_optimum(r.problem()).expect("reduced feasible");
+            let red_pt = point::Point::new(red_best.clone());
+            let uncrushed = r.postsolve().uncrush(&red_pt);
+            let red_val =
+                check_integral_exact(&mip, uncrushed.values()).expect("uncrushed feasible");
+            assert_eq!(red_val, orig_val);
+            let red_eval = check_integral_exact(r.problem(), &red_best).unwrap();
+            assert_eq!(red_eval, orig_val);
+        }
+        outcome::Outcome::Unchanged(_) => {}
+        other => return Err(format!("unexpected outcome: {other:?}").into()),
+    }
+
+    Ok(())
+}
+
+#[test]
+fn free_column_implied_bounds_and_bound_substitution_replay()
+-> Result<(), Box<dyn std::error::Error>> {
+    // `free` is unbounded on both sides (`Side::Free`) and coupled via `-free + 2*y = 1` (`y in [0, 3]`)
+    // plus `free + y >= 2`. Feasible points have `y in {1, 2, 3}`, `free = 2y - 1 in {1, 3, 5}`, min obj 5 at (y=1, free=1).
+    let mut pb = builder::Builder::new();
+    let y = pb.column_domain(domain::Bounds::new(0, 3)?, column::Integrality::Integer)?;
+    let free = pb.add_column(column::Column::sided(
+        column::Side::Free,
+        column::Side::Free,
+        column::Integrality::Integer,
+    )?)?;
+    let tag = row::Tag::new(13);
+    pb.row_domain(
+        vec![(free, -1), (y, 2)],
+        domain::Range::Equal(1),
+        row::Origin::Model(tag),
+    )?;
+    pb.row_domain(
+        vec![(free, 1), (y, 1)],
+        domain::Range::AtLeast(2),
+        row::Origin::Model(tag),
+    )?;
+    pb.objective(vec![(y, 1), (free, 2)])?;
+    let mip = pb.build();
+
+    let expected_opt = check_integral_exact(&mip, &[1, 1]).expect("feasible (y=1, free=1)");
+
+    match primal::Presolve::run(
+        &mip,
+        settings::Settings::strengthened(),
+        &primal::NoHold::new(),
+        acceptor::Acceptance::Every,
+    ) {
+        outcome::Outcome::Reduced(r) => {
+            if let Some(red_best) = brute_force_binary_optimum(r.problem()) {
+                let red_pt = point::Point::new(red_best);
+                let uncrushed = r.postsolve().uncrush(&red_pt);
+                assert_eq!(
+                    check_integral_exact(&mip, uncrushed.values()).unwrap(),
+                    expected_opt
+                );
+            }
+        }
+        outcome::Outcome::Infeasible(_) => {
+            return Err("feasible free-column problem falsely proven infeasible".into());
+        }
+        outcome::Outcome::Unchanged(_) => {}
+        other => return Err(format!("unexpected outcome: {other:?}").into()),
+    }
+
+    Ok(())
 }

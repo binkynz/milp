@@ -157,7 +157,7 @@ impl CliquePass {
             if scheduler::PresolveScheduler::flag_cancelled(cancel)
                 || !scheduler.poll().is_continue()
             {
-                return Ok(true);
+                return Ok(false);
             }
             let Ok(row_slot) = u32::try_from(row_idx) else {
                 break;

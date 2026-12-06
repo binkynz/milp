@@ -116,22 +116,26 @@ impl Span {
             let lo = i128::from(bounds.lower());
             let hi = i128::from(bounds.upper());
             if coeff > 0 {
-                least = least.checked_add(a.checked_mul(lo)?)?;
-                most = most.checked_add(a.checked_mul(hi)?)?;
                 if open.is_lower_open() {
                     open_least = open_least.saturating_add(1);
+                } else {
+                    least = least.checked_add(a.checked_mul(lo)?)?;
                 }
                 if open.is_upper_open() {
                     open_most = open_most.saturating_add(1);
+                } else {
+                    most = most.checked_add(a.checked_mul(hi)?)?;
                 }
             } else if coeff < 0 {
-                least = least.checked_add(a.checked_mul(hi)?)?;
-                most = most.checked_add(a.checked_mul(lo)?)?;
                 if open.is_upper_open() {
                     open_least = open_least.saturating_add(1);
+                } else {
+                    least = least.checked_add(a.checked_mul(hi)?)?;
                 }
                 if open.is_lower_open() {
                     open_most = open_most.saturating_add(1);
+                } else {
+                    most = most.checked_add(a.checked_mul(lo)?)?;
                 }
             }
         }

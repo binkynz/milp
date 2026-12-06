@@ -3,6 +3,7 @@ use milp_core::model::{annotation, builder, column, key, level, problem, row, ti
 
 use crate::postsolve;
 use crate::postsolve::map;
+use crate::protected;
 use crate::record;
 use crate::working;
 use crate::working::row as working_row;
@@ -37,8 +38,20 @@ impl Emit {
             ) else {
                 continue;
             };
+            let is_merged_head = working.is_merged_head(col_slot);
+            let keep_for_interior_run = is_merged_head && b.lower() != 0;
+            let keep_for_nonzero_tie = working.guards.protected.column(col_idx)
+                == protected::Guard::Ranked
+                && b.lower() != 0
+                && original
+                    .tie()
+                    .entries()
+                    .iter()
+                    .any(|e| e.column().get() == col_slot && e.scale() != 0);
             let is_fixed_removed = open.both_bounded()
                 && b.is_fixed()
+                && !keep_for_interior_run
+                && !keep_for_nonzero_tie
                 && working
                     .journal
                     .fixed_reasons
@@ -144,9 +157,14 @@ impl Emit {
             }
         }
 
+        let mut fixed_obj_shifts = Vec::with_capacity(working.matrix.objectives.len());
         for obj in &working.matrix.objectives {
             let mut terms: Vec<(column::Id, i64)> = Vec::new();
+            let mut fixed_shift = 0_i128;
             for (col_slot, coeff) in obj.terms() {
+                if coeff == 0 {
+                    continue;
+                }
                 let Ok(ci) = usize::try_from(col_slot) else {
                     return (original.clone(), postsolve::Postsolve::identity());
                 };
@@ -155,8 +173,23 @@ impl Emit {
                         return (original.clone(), postsolve::Postsolve::identity());
                     }
                     terms.push((red_col, coeff));
+                } else if let (Some(&b), Some(&o)) =
+                    (working.columns.boxes.get(ci), working.columns.opens.get(ci))
+                    && o.both_bounded()
+                    && b.is_fixed()
+                {
+                    let Some(prod) = i128::from(coeff).checked_mul(i128::from(b.lower())) else {
+                        return (original.clone(), postsolve::Postsolve::identity());
+                    };
+                    let Some(next) = fixed_shift.checked_add(prod) else {
+                        return (original.clone(), postsolve::Postsolve::identity());
+                    };
+                    fixed_shift = next;
+                } else {
+                    return (original.clone(), postsolve::Postsolve::identity());
                 }
             }
+            fixed_obj_shifts.push(fixed_shift);
             if builder.objective(terms).is_err() {
                 return (original.clone(), postsolve::Postsolve::identity());
             }
@@ -170,18 +203,19 @@ impl Emit {
                     None => return (original.clone(), postsolve::Postsolve::identity()),
                 },
             };
-            let shift = working
-                .matrix
-                .objectives
+            let fixed_shift = fixed_obj_shifts
                 .get(lvl.objective().slot())
-                .map_or(0_i128, |o| o.constant_shift());
-            let new_offset = working
+                .copied()
+                .unwrap_or(0);
+            let base_offset = working
                 .guards
                 .level_offsets
                 .get(lvl_idx)
                 .copied()
-                .unwrap_or_else(|| lvl.offset())
-                .saturating_add(shift);
+                .unwrap_or_else(|| lvl.offset());
+            let Some(new_offset) = base_offset.checked_add(fixed_shift) else {
+                return (original.clone(), postsolve::Postsolve::identity());
+            };
             let new_lvl = level::Level::new(
                 lvl.objective(),
                 new_offset,
@@ -274,18 +308,51 @@ impl Emit {
                     return (original.clone(), postsolve::Postsolve::identity());
                 };
                 postsolve::Fate::Substituted(idx_u32)
-            } else if let Some((into_slot, upper)) =
+            } else if let Some((mut into_slot, upper)) =
                 working.journal.merged_into.get(col_idx).copied().flatten()
             {
+                let mut hops = 0_usize;
+                while let Some((next_slot, _)) = usize::try_from(into_slot)
+                    .ok()
+                    .and_then(|idx| working.journal.merged_into.get(idx))
+                    .copied()
+                    .flatten()
+                {
+                    if hops >= num_cols {
+                        return (original.clone(), postsolve::Postsolve::identity());
+                    }
+                    into_slot = next_slot;
+                    hops = hops.saturating_add(1);
+                }
                 let Ok(into_idx) = usize::try_from(into_slot) else {
                     return (original.clone(), postsolve::Postsolve::identity());
                 };
-                let Some(red_into) = kept_col_map.get(into_idx).copied().flatten() else {
+                if let Some(red_into) = kept_col_map.get(into_idx).copied().flatten() {
+                    postsolve::Fate::Merged {
+                        into: red_into,
+                        upper,
+                    }
+                } else if working
+                    .columns
+                    .opens
+                    .get(into_idx)
+                    .is_some_and(|o| o.both_bounded())
+                    && working
+                        .columns
+                        .boxes
+                        .get(into_idx)
+                        .is_some_and(|b| b.is_fixed() && b.lower() == 0)
+                {
+                    let fixing = working
+                        .journal
+                        .fixed_reasons
+                        .get(into_idx)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(record::Fixing::Forced);
+                    postsolve::Fate::Fixed { value: 0, fixing }
+                } else {
                     return (original.clone(), postsolve::Postsolve::identity());
-                };
-                postsolve::Fate::Merged {
-                    into: red_into,
-                    upper,
                 }
             } else {
                 let value = working.columns.boxes.get(col_idx).map_or(0, |b| b.lower());
@@ -330,11 +397,25 @@ impl Emit {
             let Ok(h_idx) = usize::try_from(*head_slot) else {
                 return (original.clone(), postsolve::Postsolve::identity());
             };
-            let Some(red_head) = kept_col_map.get(h_idx).copied().flatten() else {
+            if let Some(red_head) = kept_col_map.get(h_idx).copied().flatten() {
+                runs.push(map::Run::new(red_head, members.clone()));
+            } else if working
+                .columns
+                .opens
+                .get(h_idx)
+                .is_some_and(|o| o.both_bounded())
+                && working
+                    .columns
+                    .boxes
+                    .get(h_idx)
+                    .is_some_and(|b| b.is_fixed() && b.lower() == 0)
+            {
+                continue;
+            } else {
                 return (original.clone(), postsolve::Postsolve::identity());
-            };
-            runs.push(map::Run::new(red_head, members.clone()));
+            }
         }
+        runs.sort_by_key(map::Run::head);
 
         let map = map::Map::new(
             col_fates,

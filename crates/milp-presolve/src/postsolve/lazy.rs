@@ -18,6 +18,7 @@ use crate::postsolve;
 /// Every point presented to the family is uncrushed back to original columns, emitted rows are
 /// crushed onto reduced columns, and completions are crushed back. Support and owned columns map
 /// directly to their kept reduced column identifiers.
+#[non_exhaustive]
 #[derive(Clone)]
 pub struct ReducedFamily {
     family: Arc<dyn lazy::LazyFamily + Send + Sync>,

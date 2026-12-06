@@ -61,12 +61,14 @@ impl ScheduleStatus {
 /// Shared deterministic multi-round pass scheduler reading only [`clock::WorkClock`] spent work
 /// (`ClockFrame` / `ClockView::spent_*`) and polling an optional cooperative [`AtomicBool`] cancel
 /// token.
+#[non_exhaustive]
 #[derive(Debug)]
 pub struct PresolveScheduler<'a> {
     clock: &'a mut clock::WorkClock,
     cancel: Option<&'a AtomicBool>,
     start_raw: u64,
     tick_cap: Option<clock::WorkTicks>,
+    weighted_yield: u64,
 }
 
 impl<'a> PresolveScheduler<'a> {
@@ -80,6 +82,7 @@ impl<'a> PresolveScheduler<'a> {
             cancel,
             start_raw,
             tick_cap: None,
+            weighted_yield: 0,
         }
     }
 
@@ -193,7 +196,17 @@ impl<'a> PresolveScheduler<'a> {
         self.step(clock::CounterFamily::Detection, count)
     }
 
-    pub(crate) fn record_yield(&mut self, _kind: ReductionYield, _count: u64) {}
+    /// Returns cumulative weighted reduction yield recorded by presolve passes.
+    #[must_use]
+    pub const fn weighted_yield(&self) -> u64 {
+        self.weighted_yield
+    }
+
+    pub(crate) fn record_yield(&mut self, kind: ReductionYield, count: u64) {
+        self.weighted_yield = self
+            .weighted_yield
+            .saturating_add(kind.weight().saturating_mul(count));
+    }
 }
 
 /// Presolve pass family governed by a [`YieldController`].
@@ -409,6 +422,7 @@ fn effective_nonzeros(nonzeros: u64) -> u64 {
 }
 
 /// Deterministic complexity-metered budget and marginal-yield gate for a presolve pass.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct YieldController {
     pass: PassKind,

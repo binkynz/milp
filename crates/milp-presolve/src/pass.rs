@@ -20,6 +20,7 @@ use std::sync::atomic::AtomicBool;
 
 use milp_core::domain;
 use milp_core::model::{column, row};
+use milp_core::space::acceptor;
 
 use crate::implied;
 use crate::outcome;
@@ -53,7 +54,9 @@ impl Clean {
             let Some(listed) = working.matrix.rows.get(row_idx) else {
                 continue;
             };
-            if listed.liveness() != working_row::Liveness::Live {
+            if listed.liveness() != working_row::Liveness::Live
+                || listed.guard() == working_row::Guard::Protected
+            {
                 continue;
             }
             let row_id = row::Id::new(row_slot);
@@ -217,7 +220,9 @@ impl Activity {
             let Some(listed) = working.matrix.rows.get(row_idx) else {
                 continue;
             };
-            if listed.liveness() != working_row::Liveness::Live {
+            if listed.liveness() != working_row::Liveness::Live
+                || listed.guard() == working_row::Guard::Protected
+            {
                 continue;
             }
             let row_id = row::Id::new(row_slot);
@@ -346,6 +351,7 @@ pub(crate) struct Empty;
 impl Empty {
     pub(crate) fn run(
         working: &mut working::Working,
+        acceptance: acceptor::Acceptance,
         scheduler: &mut scheduler::PresolveScheduler<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, outcome::Contradiction> {
@@ -361,6 +367,7 @@ impl Empty {
             if working.is_eliminated(col_slot)
                 || working.guards.protected.column(col_idx) != protected::Guard::Open
                 || working.live_column_degree(col_slot) != 0
+                || objective::touches_pinned(&working.matrix.objectives, column::Id::new(col_slot))
             {
                 continue;
             }
@@ -371,6 +378,10 @@ impl Empty {
             ) else {
                 continue;
             };
+            let is_forced = open.both_bounded() && bounds.is_fixed();
+            if !is_forced && acceptance == acceptor::Acceptance::Refusing {
+                continue;
+            }
             if working
                 .guards
                 .steered
@@ -408,7 +419,7 @@ impl Empty {
                 }
                 objective::Cost::Named => continue,
             };
-            let reason = if open.both_bounded() && bounds.is_fixed() {
+            let reason = if is_forced {
                 record::Fixing::Forced
             } else {
                 record::Fixing::Chosen
@@ -533,7 +544,9 @@ impl ImpliedInt {
             let Some(listed) = working.matrix.rows.get(row_idx) else {
                 continue;
             };
-            if listed.liveness() != working_row::Liveness::Live {
+            if listed.liveness() != working_row::Liveness::Live
+                || listed.guard() == working_row::Guard::Protected
+            {
                 continue;
             }
             let (Some(lo), Some(hi)) = (listed.lower(), listed.upper()) else {

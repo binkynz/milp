@@ -12,11 +12,12 @@ pub(crate) mod map;
 
 use std::borrow::Cow;
 
+use num_traits::ToPrimitive as _;
+
 use milp_core::domain;
 use milp_core::model::{column, row};
 use milp_core::space::{self, point, solution};
 use milp_exact::number;
-use num_traits::ToPrimitive as _;
 
 use crate::record;
 
@@ -26,6 +27,7 @@ use crate::record;
 /// columns by restoring fixed values, splitting merged runs in tie order, and evaluating
 /// substituted columns in reverse (LIFO) order. Also crushes original points, linear rows, row
 /// multipliers, and lexicographic ranks onto the reduced problem.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Postsolve {
     map: Option<map::Map>,

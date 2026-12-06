@@ -96,6 +96,7 @@ impl Substitute {
                 continue;
             };
             if working.is_eliminated(col_slot)
+                || working.is_merged_head(col_slot)
                 || working.guards.protected.column(col_idx) != protected::Guard::Open
                 || objective::touches_pinned(&working.matrix.objectives, column::Id::new(col_slot))
             {

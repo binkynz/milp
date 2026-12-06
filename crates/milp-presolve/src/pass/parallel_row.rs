@@ -31,7 +31,9 @@ impl ParallelRow {
             let Some(listed) = working.matrix.rows.get(row_idx) else {
                 continue;
             };
-            if listed.liveness() != working_row::Liveness::Live {
+            if listed.liveness() != working_row::Liveness::Live
+                || listed.guard() != working_row::Guard::Open
+            {
                 continue;
             }
             let Some(norm) = canonical::Canonical::normalize(
@@ -76,11 +78,8 @@ impl ParallelRow {
                     };
                     if surv_row.liveness() != working_row::Liveness::Live
                         || cur_row.liveness() != working_row::Liveness::Live
-                    {
-                        continue;
-                    }
-                    if surv_row.guard() == working_row::Guard::Protected
-                        && cur_row.guard() == working_row::Guard::Protected
+                        || surv_row.guard() != working_row::Guard::Open
+                        || cur_row.guard() != working_row::Guard::Open
                     {
                         continue;
                     }
@@ -107,28 +106,20 @@ impl ParallelRow {
                             lower,
                             upper,
                         } => {
-                            let (keep_slot, drop_slot) =
-                                if cur_row.guard() == working_row::Guard::Protected {
-                                    (row_slot, surv_slot)
-                                } else {
-                                    (surv_slot, row_slot)
-                                };
-                            let keep_id = row::Id::new(keep_slot);
-                            let drop_id = row::Id::new(drop_slot);
-                            if drop_slot == row_slot {
-                                working.rewrite_row(keep_id, terms, lower, upper);
-                                if working.remove_row(
-                                    drop_id,
-                                    record::Record::RowMerged {
-                                        row: drop_id,
-                                        into: keep_id,
-                                    },
-                                ) {
-                                    scheduler.record_yield(scheduler::ReductionYield::RowElim, 1);
-                                }
-                                merged_into_existing = true;
-                                break;
+                            let keep_id = row::Id::new(surv_slot);
+                            let drop_id = row::Id::new(row_slot);
+                            working.rewrite_row(keep_id, terms, lower, upper);
+                            if working.remove_row(
+                                drop_id,
+                                record::Record::RowMerged {
+                                    row: drop_id,
+                                    into: keep_id,
+                                },
+                            ) {
+                                scheduler.record_yield(scheduler::ReductionYield::RowElim, 1);
                             }
+                            merged_into_existing = true;
+                            break;
                         }
                     }
                 }

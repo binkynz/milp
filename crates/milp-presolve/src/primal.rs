@@ -66,6 +66,12 @@ impl hold::HoldLowering for NoHold {
 pub struct Presolve;
 
 impl Presolve {
+    /// Creates a [`Presolve`] driver.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
     /// Presolves `problem` under `settings`, honoring `lowering` holds and `acceptance` semantics,
     /// using an internal worker clock.
     #[must_use]
@@ -134,7 +140,7 @@ impl Presolve {
             }
 
             // 2. Empty column elimination + GCD scaling + Implied integers.
-            match pass::Empty::run(&mut working, scheduler, cancel) {
+            match pass::Empty::run(&mut working, acceptance, scheduler, cancel) {
                 Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
                 Ok(false) => return stopped_outcome(problem, &working, rounds_done, scheduler),
                 Ok(true) => {}
@@ -292,8 +298,11 @@ impl Presolve {
                 Ok(false) => return stopped_outcome(problem, &working, rounds_done, scheduler),
                 Ok(true) => {}
             }
-            match dual_fix::DualFix::run(&mut working, settings::DualFixMode::On, scheduler, cancel)
-            {
+            let dual_mode = match acceptance {
+                acceptor::Acceptance::Every => settings::DualFixMode::On,
+                acceptor::Acceptance::Refusing => settings::DualFixMode::Off,
+            };
+            match dual_fix::DualFix::run(&mut working, dual_mode, acceptance, scheduler, cancel) {
                 Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
                 Ok(false) => return stopped_outcome(problem, &working, rounds_done, scheduler),
                 Ok(true) => {}

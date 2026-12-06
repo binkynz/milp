@@ -52,12 +52,11 @@ pub(crate) struct ObjectivePatch {
     pub(crate) touched: Vec<u32>,
 }
 
-/// Working copy of one objective function with accumulated constant shift from substitutions/fixes.
+/// Working copy of one objective function.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Objective {
     terms: BTreeMap<u32, i64>,
     guard: ObjectiveGuard,
-    constant_shift: i128,
 }
 
 impl Objective {
@@ -71,11 +70,7 @@ impl Objective {
         }
         terms.retain(|_, coeff| *coeff != 0);
 
-        Self {
-            terms,
-            guard,
-            constant_shift: 0,
-        }
+        Self { terms, guard }
     }
 
     pub(crate) fn terms(&self) -> impl Iterator<Item = (u32, i64)> + '_ {
@@ -96,10 +91,6 @@ impl Objective {
 
     pub(crate) const fn guard(&self) -> ObjectiveGuard {
         self.guard
-    }
-
-    pub(crate) const fn constant_shift(&self) -> i128 {
-        self.constant_shift
     }
 
     pub(crate) fn remove_col(&mut self, col_slot: u32) -> i64 {
@@ -172,7 +163,6 @@ impl Objective {
 
     pub(crate) fn apply_patch(&mut self, patch: ObjectivePatch) -> Vec<u32> {
         self.terms = patch.next_terms;
-        self.constant_shift = self.constant_shift.saturating_add(patch.constant_shift);
 
         patch.touched
     }

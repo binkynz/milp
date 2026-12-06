@@ -190,6 +190,10 @@ impl Working {
             .is_some_and(Option::is_some)
     }
 
+    pub(crate) fn is_merged_head(&self, col_slot: u32) -> bool {
+        self.journal.runs.iter().any(|&(h, _)| h == col_slot)
+    }
+
     pub(crate) fn is_eliminated(&self, col_slot: u32) -> bool {
         self.is_substituted(col_slot) || self.is_merged(col_slot)
     }

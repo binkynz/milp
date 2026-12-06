@@ -21,7 +21,6 @@ use crate::scheduler;
 use crate::settings;
 use crate::structure;
 use crate::working;
-use crate::working::row as working_row;
 
 /// Standalone driver for column-stage reductions (`Parallel`, `Dominated`, `DualFix`).
 #[non_exhaustive]
@@ -29,6 +28,12 @@ use crate::working::row as working_row;
 pub struct ColumnStage;
 
 impl ColumnStage {
+    /// Creates a [`ColumnStage`] driver.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
     /// Runs column-stage reductions on `problem` using a standalone worker clock.
     #[must_use]
     pub fn run(
@@ -79,7 +84,13 @@ impl ColumnStage {
             )? {
                 return Ok(false);
             }
-            if !dual_fix::DualFix::run(&mut working, settings.dual_fix, scheduler, cancel)? {
+            if !dual_fix::DualFix::run(
+                &mut working,
+                settings.dual_fix,
+                acceptance,
+                scheduler,
+                cancel,
+            )? {
                 return Ok(false);
             }
             let dirty = working.journal.dirty_rows.clone();
@@ -108,7 +119,8 @@ impl ColumnStage {
                     .poll()
                     .cause()
                     .unwrap_or(scheduler::StopCause::WorkLimit);
-                let counts = primal::tally_counts(problem, &working, 1);
+                let mut counts = primal::tally_counts(problem, &working, 1);
+                counts.entries = counts.entries.max(scheduler.elapsed_raw());
                 outcome::Outcome::Stopped(outcome::Stopped::new(cause, counts))
             }
             Ok(true) => {
@@ -124,7 +136,8 @@ impl ColumnStage {
                         .poll()
                         .cause()
                         .unwrap_or(scheduler::StopCause::WorkLimit);
-                    let counts = primal::tally_counts(problem, &working, 1);
+                    let mut counts = primal::tally_counts(problem, &working, 1);
+                    counts.entries = counts.entries.max(scheduler.elapsed_raw());
                     return outcome::Outcome::Stopped(outcome::Stopped::new(cause, counts));
                 };
                 let mut counts = primal::tally_counts(problem, &working, 1);
@@ -154,7 +167,6 @@ impl ColumnStage {
                 {
                     return outcome::Outcome::Unchanged(counts);
                 }
-                let _unused = working_row::Liveness::Live;
                 match outcome::Reduced::new(
                     reduced,
                     postsolve,
