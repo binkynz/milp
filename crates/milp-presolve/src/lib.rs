@@ -38,7 +38,6 @@ pub(crate) mod implied;
 pub(crate) mod pass;
 pub(crate) mod protected;
 pub(crate) mod structure;
-pub(crate) mod view;
 pub(crate) mod working;
 
 const _: fn() = || {

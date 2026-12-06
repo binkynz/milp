@@ -86,7 +86,7 @@ fn level_context_filters_stale_structure_and_shared_barrier_is_order_independent
     let mut out1 = w1.flush_epoch_output();
     out0.nodes.spawned.push(store::NodeRecord::new(
         w0.runtime.node_allocator.next_id(),
-        number::Rational::from(2),
+        Some(number::Rational::from(2)),
         2.0,
         1,
         0,
@@ -222,4 +222,68 @@ fn safe_reduced_cost_table_fixes_within_exact_rational_gap() {
     .unwrap();
     let early_fixes = tbl_early.derive_fixings(&number::Rational::new(29, 2).unwrap());
     assert_eq!(early_fixes.first().map(|f| f.value), Some(1));
+}
+
+#[test]
+fn incumbent_exact_comparison_beats_truncated_i128_and_handles_negative_overflow() {
+    let mut b = builder::Builder::new();
+    let x = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let obj = b.objective(vec![(x, 1)]).unwrap();
+    b.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let prob = b.build();
+
+    let huge = number::Rational::from(1_i128 << 80) * number::Rational::from(1_i128 << 80);
+    let tiny = number::Rational::new(1, 1_i128 << 100).unwrap();
+
+    // Two candidates differing by 2^(-100) above 2^160 (far past i128 Value precision).
+    let worse_hi = state::IncumbentState::from_accepted(
+        &prob,
+        candidate::AcceptedCandidate::new(
+            vec![number::Rational::from(1)],
+            vec![huge.clone() + tiny.clone() + tiny.clone()],
+            huge.clone() + tiny.clone() + tiny,
+            certificate::Optimality::Proved,
+        ),
+    );
+    let better_hi = state::IncumbentState::from_accepted(
+        &prob,
+        candidate::AcceptedCandidate::new(
+            vec![number::Rational::from(1)],
+            vec![huge.clone() + number::Rational::new(1, 1_i128 << 100).unwrap()],
+            huge + number::Rational::new(1, 1_i128 << 100).unwrap(),
+            certificate::Optimality::Proved,
+        ),
+    );
+    assert!(better_hi.is_better_than(&worse_hi));
+    assert!(!worse_hi.is_better_than(&better_hi));
+
+    // Negative overflow beyond i128::MIN stays ordered against large negative values.
+    let very_neg = state::IncumbentState::from_accepted(
+        &prob,
+        candidate::AcceptedCandidate::new(
+            vec![number::Rational::from(0)],
+            vec![-(number::Rational::from(1_i128 << 80) * number::Rational::from(1_i128 << 80))],
+            -(number::Rational::from(1_i128 << 80) * number::Rational::from(1_i128 << 80)),
+            certificate::Optimality::Proved,
+        ),
+    );
+    let mod_neg = state::IncumbentState::from_accepted(
+        &prob,
+        candidate::AcceptedCandidate::new(
+            vec![number::Rational::from(0)],
+            vec![number::Rational::from(i128::MIN + 1)],
+            number::Rational::from(i128::MIN + 1),
+            certificate::Optimality::Proved,
+        ),
+    );
+    assert!(very_neg.is_better_than(&mod_neg));
+    assert!(!mod_neg.is_better_than(&very_neg));
 }

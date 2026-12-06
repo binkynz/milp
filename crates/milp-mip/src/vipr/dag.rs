@@ -29,6 +29,7 @@ use crate::node::store;
 use crate::vipr::{self, basis, derive};
 
 /// Ownership scope of one step committed inside [`ProofDag`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepScope {
     /// Unconditionally valid across the entire search tree.

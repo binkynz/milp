@@ -381,11 +381,12 @@ impl model::Builder {
         terms: impl IntoIterator<Item = (model::Var, i64)>,
         offset: i64,
     ) -> Result<model::LevelId, model::BuildError> {
-        if self.single_objective_set || !self.levels.is_empty() {
+        if self.single_objective == model::ObjectiveRegistration::Single || !self.levels.is_empty()
+        {
             return Err(model::BuildError::ObjectiveAlreadySet);
         }
         let id = self.push_level(sense, terms, offset, model::HoldRule::Exact)?;
-        self.single_objective_set = true;
+        self.single_objective = model::ObjectiveRegistration::Single;
 
         Ok(id)
     }
@@ -413,7 +414,7 @@ impl model::Builder {
         offset: i64,
         hold: model::HoldRule,
     ) -> Result<model::LevelId, model::BuildError> {
-        if self.single_objective_set {
+        if self.single_objective == model::ObjectiveRegistration::Single {
             return Err(model::BuildError::ObjectiveAlreadySet);
         }
 

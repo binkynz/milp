@@ -16,6 +16,10 @@ use crate::{cut, exact, separate};
 const MAX_SETS: usize = 64;
 const MIN_EFFICACY: f64 = 1e-4;
 const MIN_ELIM_BUDGET: u64 = 4_096;
+const SLACK_TOL: f64 = 1e-6;
+const SHIFT_DIST_TOL: f64 = 1e-6;
+const ELIM_COST_ROW_DIVISOR: u64 = 32;
+const MIN_ODD_DEGREE: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RhsParity {
@@ -90,7 +94,7 @@ pub fn separate(
                 })
                 .sum();
             let slack = ((base.derivation.upper() as f64) - act).max(0.0);
-            (slack.is_finite() && slack < 1.0 - 1e-6).then_some((base, slack))
+            (slack.is_finite() && slack < 1.0 - SLACK_TOL).then_some((base, slack))
         })
         .collect();
     ranked.sort_by(|l, r| {
@@ -119,8 +123,10 @@ pub fn separate(
         for (col, coeff) in base.derivation.terms() {
             if coeff.rem_euclid(2) == 1
                 && !active_odd.contains(&col)
-                && odd_deg.get(&col).copied().unwrap_or(0) >= 2
-                && shifts.get(&col).is_some_and(|&(_, dist)| dist > 1e-6)
+                && odd_deg.get(&col).copied().unwrap_or(0) >= MIN_ODD_DEGREE
+                && shifts
+                    .get(&col)
+                    .is_some_and(|&(_, dist)| dist > SHIFT_DIST_TOL)
             {
                 new_cols = new_cols.saturating_add(1);
             }
@@ -130,12 +136,12 @@ pub fn separate(
             u64::try_from(active_odd.len().saturating_add(new_cols)).unwrap_or(u64::MAX);
         let cost = next_rows
             .saturating_mul(next_cols)
-            .saturating_mul(1_u64.saturating_add(next_rows / 32));
+            .saturating_mul(1_u64.saturating_add(next_rows / ELIM_COST_ROW_DIVISOR));
         if !selected_bases.is_empty() && cost > elim_budget {
             let cur_cols = u64::try_from(active_odd.len()).unwrap_or(u64::MAX);
             if next_rows
                 .saturating_mul(cur_cols)
-                .saturating_mul(1_u64.saturating_add(next_rows / 32))
+                .saturating_mul(1_u64.saturating_add(next_rows / ELIM_COST_ROW_DIVISOR))
                 > elim_budget
             {
                 break;
@@ -144,8 +150,10 @@ pub fn separate(
         }
         for (col, coeff) in base.derivation.terms() {
             if coeff.rem_euclid(2) == 1
-                && odd_deg.get(&col).copied().unwrap_or(0) >= 2
-                && shifts.get(&col).is_some_and(|&(_, dist)| dist > 1e-6)
+                && odd_deg.get(&col).copied().unwrap_or(0) >= MIN_ODD_DEGREE
+                && shifts
+                    .get(&col)
+                    .is_some_and(|&(_, dist)| dist > SHIFT_DIST_TOL)
             {
                 active_odd.insert(col);
             }
@@ -190,7 +198,7 @@ pub fn separate(
                 excluded_dist += dist;
             }
         }
-        if !valid || slack + excluded_dist >= 1.0 - 1e-6 {
+        if !valid || slack + excluded_dist >= 1.0 - SLACK_TOL {
             continue;
         }
         let base_idx = usable_bases.len();
@@ -212,7 +220,7 @@ pub fn separate(
 
     // Collect singletons already having empty odd-column set and odd RHS.
     for row in &active_rows {
-        if row.cols.is_empty() && row.rhs_parity == RhsParity::Odd && row.slack < 1.0 - 1e-6 {
+        if row.cols.is_empty() && row.rhs_parity == RhsParity::Odd && row.slack < 1.0 - SLACK_TOL {
             let set: Vec<usize> = row.bases.iter().copied().collect();
             if seen_sets.insert(set.clone()) {
                 candidate_sets.push(set);
@@ -247,7 +255,7 @@ pub fn separate(
             }
             work = work.saturating_add(1);
             let new_slack = row.slack + pivot.slack;
-            if new_slack >= 1.0 - 1e-6 {
+            if new_slack >= 1.0 - SLACK_TOL {
                 continue;
             }
             xor_sets(&mut row.cols, &pivot.cols);

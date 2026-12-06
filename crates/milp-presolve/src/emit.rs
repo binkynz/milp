@@ -303,7 +303,12 @@ pub(crate) fn run(
     for col_idx in 0..num_cols {
         let fate = if let Some(red_col) = kept_col_map.get(col_idx).copied().flatten() {
             postsolve::Fate::Kept(red_col)
-        } else if let Some(sub_idx) = working.columns.substituted.get(col_idx).copied().flatten() {
+        } else if let Some(sub_idx) = working
+            .columns
+            .meta
+            .get(col_idx)
+            .and_then(|meta| meta.substituted)
+        {
             let Ok(idx_u32) = u32::try_from(sub_idx) else {
                 return (original.clone(), postsolve::Postsolve::identity());
             };

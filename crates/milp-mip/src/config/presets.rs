@@ -252,8 +252,9 @@ impl config::LpConfig {
             .with_pivot_limit(Some(lp_solver::PivotLimit::new(
                 self.pivots.max_node_pivots.get(),
             )));
-        opts.refactor_amortised_rows =
-            usize::try_from(self.refactor_amortised_rows.get()).unwrap_or(10_000);
+        const DEFAULT_REFACTOR_AMORTISED_ROWS: usize = 10_000;
+        opts.refactor_amortised_rows = usize::try_from(self.refactor_amortised_rows.get())
+            .unwrap_or(DEFAULT_REFACTOR_AMORTISED_ROWS);
 
         opts
     }
@@ -331,7 +332,7 @@ impl config::EngineConfig {
             search: config::SearchConfig {
                 branch: config::BranchConfig {
                     lookahead: config::LookaheadConfig {
-                        cap: types::LookaheadCap::new(0).unwrap_or_default(),
+                        cap: types::LookaheadCap::ZERO,
                         schedule: types::LookaheadSchedule::DepthDecayed,
                         ..config::LookaheadConfig::default()
                     },

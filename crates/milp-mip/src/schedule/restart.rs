@@ -39,11 +39,15 @@ pub enum RestartOutcome {
         new_ctx: Arc<state::LevelContext>,
         /// Deterministic presolve work units consumed during re-presolve.
         presolve_raw: u64,
+        /// Monotonic worker clock delta recording the re-presolve work for [`clock::GlobalClock`].
+        clock_delta: clock::ClockDelta,
     },
     /// Tightened global fixings proved the level infeasible during re-presolve.
     ProvenInfeasible {
         /// Deterministic presolve work units consumed before contradiction.
         presolve_raw: u64,
+        /// Monotonic worker clock delta recording the re-presolve work for [`clock::GlobalClock`].
+        clock_delta: clock::ClockDelta,
     },
 }
 
@@ -103,6 +107,7 @@ pub fn execute_restart(
     cfg: &config::EngineConfig,
     ctx: &state::LevelContext,
     shared: &mut state::SharedState,
+    remaining_work: Option<u64>,
     cancel: Option<&clock::CancelToken>,
 ) -> RestartOutcome {
     let mut work_clock =
@@ -116,15 +121,21 @@ pub fn execute_restart(
                 .node_store
                 .apply_restart(scope, &cfg.control.memory, inc_bound.as_ref());
             shared.tree.pseudocosts.clear_restart_updates();
+            let clock_delta = work_clock.take_delta();
             RestartOutcome::Restarted {
                 new_ctx: Arc::new(ctx.clone()),
                 presolve_raw: 0,
+                clock_delta,
             }
         }
         types::RestartScope::RestartRoot => {
             let Some(tightened_orig) = apply_lifted_fixings(ctx, &shared.tree.global_fixings)
             else {
-                return RestartOutcome::ProvenInfeasible { presolve_raw: 0 };
+                let clock_delta = work_clock.take_delta();
+                return RestartOutcome::ProvenInfeasible {
+                    presolve_raw: 0,
+                    clock_delta,
+                };
             };
             let tightened_orig_arc = Arc::new(tightened_orig);
 
@@ -132,25 +143,33 @@ pub fn execute_restart(
                 if cfg.relaxation.presolve.enabled.is_on() && !cfg.runtime.certified.is_on() {
                     if let Ok(pset) = cfg.relaxation.presolve.to_presolve_settings() {
                         let cancel_atom = cancel.map(clock::CancelToken::as_atomic);
-                        let mut sched =
-                            presolve_sched::PresolveScheduler::new(&mut work_clock, cancel_atom);
+                        let mut limit_frame =
+                            work_clock.push_frame(remaining_work.unwrap_or(u64::MAX / 2));
+                        let mut sched = presolve_sched::PresolveScheduler::new(
+                            limit_frame.clock_mut(),
+                            cancel_atom,
+                        );
                         let no_hold = primal::NoHold::new();
                         let acceptance = if tightened_orig_arc.families().is_empty() {
                             acceptor::Acceptance::Every
                         } else {
                             acceptor::Acceptance::Refusing
                         };
-                        match primal::Presolve::run_scheduled(
+                        let presolve_out = primal::Presolve::run_scheduled(
                             &tightened_orig_arc,
                             pset,
                             &no_hold,
                             acceptance,
                             &mut sched,
-                        ) {
+                        );
+                        let _ = limit_frame.finish();
+                        match presolve_out {
                             presolve_outcome::Outcome::Infeasible(_) => {
-                                let spent = work_clock.spent_raw();
+                                let clock_delta = work_clock.take_delta();
+                                let spent = clock_delta.raw_units();
                                 return RestartOutcome::ProvenInfeasible {
                                     presolve_raw: spent,
+                                    clock_delta,
                                 };
                             }
                             presolve_outcome::Outcome::Reduced(reduced) => (
@@ -188,7 +207,8 @@ pub fn execute_restart(
                 &new_structure,
                 ctx.objective.active_level,
                 ctx.objective.held_limits.clone(),
-            );
+            )
+            .with_exact_held_limits(ctx.objective.exact_held_limits.clone());
             if let (Some(rm), Some(rs)) = (&ctx.raw.raw_model, &ctx.raw.rescale) {
                 new_ctx = new_ctx.with_raw(Arc::clone(rm), Arc::clone(rs));
             }
@@ -208,11 +228,13 @@ pub fn execute_restart(
             shared.tree.pseudocosts =
                 pseudocost::PseudocostTable::new(new_ctx.problems.problem.columns().len());
 
-            let presolve_raw = work_clock.spent_raw();
+            let clock_delta = work_clock.take_delta();
+            let presolve_raw = clock_delta.raw_units();
 
             RestartOutcome::Restarted {
                 new_ctx: Arc::new(new_ctx),
                 presolve_raw,
+                clock_delta,
             }
         }
     }

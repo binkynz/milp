@@ -42,14 +42,15 @@ pub(crate) fn run(
         {
             continue;
         }
-        let (Some(&bounds), Some(&open), Some(&locks), Some(&cost)) = (
+        let (Some(&bounds), Some(&open), Some(meta), Some(&cost)) = (
             working.columns.boxes.get(col_idx),
             working.columns.opens.get(col_idx),
-            working.columns.locks.get(col_idx),
+            working.columns.meta.get(col_idx),
             working.columns.costs.get(col_idx),
         ) else {
             continue;
         };
+        let locks = meta.locks;
         if open.both_bounded() && bounds.is_fixed() {
             continue;
         }

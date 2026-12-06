@@ -13,6 +13,21 @@ pub(crate) enum RoundOrder {
 }
 
 pub(crate) const BASE_MIN_EFFICACY: f64 = 1e-4;
+pub(crate) const PRESSURE_MILLE_U64: u64 = 1_000;
+pub(crate) const PRESSURE_MILLE_U32: u32 = 1_000;
+const PRESSURE_MILLE_F64: f64 = 1_000.0;
+const EFFICACY_SEGMENT_SPAN_U32: u32 = 100;
+const EFFICACY_SEGMENT_SPAN_F64: f64 = 100.0;
+const EFFICACY_MAX_SEGMENT: usize = 10;
+const MAX_EFFICACY: f64 = 1e-2;
+const COSINE_SCALE_SLOPE: f64 = 0.5;
+const COSINE_SCALE_MIN: f64 = 0.5;
+const COSINE_SCALE_MAX: f64 = 1.0;
+const ROUND_CAP_MIN_MILLE: u32 = 350;
+const ROUND_CAP_SPAN_MILLE: u64 = 650;
+const REL_GAIN_SCORE_SCALE: f64 = 100_000.0;
+const MAX_REL_GAIN_SCORE: f64 = 1_000_000.0;
+const GRID_STEP_BONUS: u64 = 500;
 const EXPLORATION_FLOOR_WORK: u64 = 16_384;
 const EXPLORATION_ROUNDS: u64 = 2;
 const EXPLORATION_WEIGHT: u64 = 1_000;
@@ -24,6 +39,11 @@ const COOLDOWN_ZERO_ROUNDS: u16 = 2;
 const RETIRE_ZERO_ROUNDS: u16 = 10;
 const MAX_COOLDOWN_EXP: u16 = 3;
 const WAKE_REL_GAIN: f64 = 5e-3;
+const MIN_ROUND_CAP_SCALE: ratio::Ratio =
+    match ratio::Ratio::new(ROUND_CAP_MIN_MILLE, PRESSURE_MILLE_U32) {
+        Ok(r) => r,
+        Err(_) => ratio::Ratio::ZERO,
+    };
 const EFFICACY_KNOTS: [f64; 11] = [
     1e-4,
     1.584_893_192_461_113_4e-4,
@@ -41,21 +61,35 @@ const EFFICACY_KNOTS: [f64; 11] = [
 pub(crate) fn density_from_pressure(pressure: ratio::Ratio) -> (f64, f64, ratio::Ratio) {
     let num = u64::from(pressure.numerator());
     let den = u64::from(pressure.denominator().get());
-    let clamped = (num.saturating_mul(1_000) / den).min(1_000);
-    let segment = usize::try_from(clamped / 100).unwrap_or(10).min(10);
-    let min_efficacy = if segment >= 10 {
-        1e-2
+    let clamped = (num.saturating_mul(PRESSURE_MILLE_U64) / den).min(PRESSURE_MILLE_U64);
+    let clamped_u32 = u32::try_from(clamped).unwrap_or(PRESSURE_MILLE_U32);
+    let segment = usize::try_from(clamped_u32 / EFFICACY_SEGMENT_SPAN_U32)
+        .unwrap_or(EFFICACY_MAX_SEGMENT)
+        .min(EFFICACY_MAX_SEGMENT);
+    let min_efficacy = if segment >= EFFICACY_MAX_SEGMENT {
+        MAX_EFFICACY
     } else {
-        let lo = EFFICACY_KNOTS.get(segment).copied().unwrap_or(1e-4);
-        let hi = EFFICACY_KNOTS.get(segment + 1).copied().unwrap_or(1e-2);
-        let t = (clamped % 100) as f64 / 100.0;
+        let lo = EFFICACY_KNOTS
+            .get(segment)
+            .copied()
+            .unwrap_or(BASE_MIN_EFFICACY);
+        let hi = EFFICACY_KNOTS
+            .get(segment + 1)
+            .copied()
+            .unwrap_or(MAX_EFFICACY);
+        let t = f64::from(clamped_u32 % EFFICACY_SEGMENT_SPAN_U32) / EFFICACY_SEGMENT_SPAN_F64;
         lo + (hi - lo) * t
     };
-    let frac = (clamped as f64) / 1_000.0;
-    let max_cosine_scale = (1.0 - 0.5 * frac).clamp(0.5, 1.0);
-    let scale_milli =
-        u32::try_from(1_000_u64.saturating_sub(clamped.saturating_mul(650) / 1_000)).unwrap_or(350);
-    let round_cap_scale = ratio::Ratio::new(scale_milli, 1_000).unwrap_or(ratio::Ratio::ZERO);
+    let frac = f64::from(clamped_u32) / PRESSURE_MILLE_F64;
+    let max_cosine_scale =
+        (COSINE_SCALE_MAX - COSINE_SCALE_SLOPE * frac).clamp(COSINE_SCALE_MIN, COSINE_SCALE_MAX);
+    let scale_milli = u32::try_from(
+        PRESSURE_MILLE_U64
+            .saturating_sub(clamped.saturating_mul(ROUND_CAP_SPAN_MILLE) / PRESSURE_MILLE_U64),
+    )
+    .unwrap_or(ROUND_CAP_MIN_MILLE);
+    let round_cap_scale =
+        ratio::Ratio::new(scale_milli, PRESSURE_MILLE_U32).unwrap_or(MIN_ROUND_CAP_SCALE);
 
     (min_efficacy, max_cosine_scale, round_cap_scale)
 }
@@ -196,9 +230,11 @@ impl SchedulerTotals {
             1.0
         };
         let rel_gain = clean_delta / clean_ref;
-        let base_score = (rel_gain * 100_000.0).round().clamp(0.0, 1_000_000.0) as u64;
+        let base_score = (rel_gain * REL_GAIN_SCORE_SCALE)
+            .round()
+            .clamp(0.0, MAX_REL_GAIN_SCORE) as u64;
         let step_bonus = match summary.grid_step {
-            scheduler::GridStep::Stepped => 500_u64,
+            scheduler::GridStep::Stepped => GRID_STEP_BONUS,
             scheduler::GridStep::None => 0_u64,
         };
         let total_score = base_score.saturating_add(step_bonus);

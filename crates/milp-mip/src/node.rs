@@ -12,6 +12,7 @@
 //!   Berlin. Published by Cuvillier, Göttingen, 2009.
 
 pub mod branch;
+mod branch_select;
 pub mod candidate;
 pub mod conflict;
 pub mod learn;
@@ -21,6 +22,7 @@ pub mod reduced_costs;
 pub mod spawn;
 pub mod state;
 pub mod store;
+mod store_ops;
 pub mod trail;
 pub mod worker;
 
@@ -94,19 +96,52 @@ pub enum NodeStepError {
     Vipr(#[from] vipr::ViprError),
 }
 
+/// Worker topology visible during one search-tree node step.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExecutionTopology {
+    SingleWorker,
+    Parallel,
+}
+
+/// LP pivot chunking policy for one search-tree node step.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SliceMode {
+    Whole,
+    Chunked,
+}
+
+/// Whether in-tree cutting planes are permitted after a node LP solve.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TreeCutsMode {
+    Off,
+    On,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkBudgetOutcome {
+    WithinLimit,
+    Exhausted,
+}
+
+struct NodeLpStep {
+    lp_outcome: lp_node::NodeOutcome,
+    chunk_pivots: u32,
+    budget_outcome: WorkBudgetOutcome,
+}
+
 /// Shared read-only frontier slices supplied to a node step.
 #[derive(Clone, Copy)]
 pub(crate) struct NodeSharedSlice<'a> {
     pub global_fixings: &'a [reduced_costs::GlobalFixing],
     pub incumbent_bound: Option<&'a number::Rational>,
-    pub parallel_workers: bool,
+    pub topology: ExecutionTopology,
 }
 
 /// Feature and work-budget toggles governing one node step.
 #[derive(Clone, Copy)]
 pub(crate) struct NodeRunLimits {
-    pub chunked_slice: bool,
-    pub run_tree_cuts: bool,
+    pub slice_mode: SliceMode,
+    pub tree_cuts: TreeCutsMode,
     pub effective_cut_families: u16,
     pub single_work_remaining: Option<u64>,
 }
@@ -129,7 +164,7 @@ pub(crate) struct NodeSolveTables<'a> {
 
 /// Relaxation solution values extracted from an optimal non-integral node LP.
 pub(crate) struct FractionalLpSummary {
-    pub node_lb: number::Rational,
+    pub node_lb: Option<number::Rational>,
     pub objective_approx: f64,
     pub primals_approx: Vec<f64>,
     pub lp_cutoff: Option<i64>,
@@ -271,13 +306,16 @@ where
         .shared
         .incumbent_bound
         .and_then(|inc| spec.ctx.objective.cutoff_config.safe_lp_cutoff(inc));
-    let (mut lp_outcome, chunk_pivots, hit_work_limit) =
-        solve_node_lp_relaxation(spec, worker, tables.cancel, epoch_start_raw, lp_cutoff)?;
+    let NodeLpStep {
+        mut lp_outcome,
+        chunk_pivots,
+        budget_outcome,
+    } = solve_node_lp_relaxation(spec, worker, tables.cancel, epoch_start_raw, lp_cutoff)?;
 
     let mut emitted_cuts = Vec::new();
     let mut applied_cut_refs = Vec::new();
-    if spec.limits.run_tree_cuts
-        && !hit_work_limit
+    if spec.limits.tree_cuts == TreeCutsMode::On
+        && budget_outcome == WorkBudgetOutcome::WithinLimit
         && matches!(lp_outcome, lp_node::NodeOutcome::Optimal { .. })
         && spec.cfg.relaxation.cuts.policy.enabled.is_on()
         && !spec.cfg.runtime.certified.is_on()
@@ -287,7 +325,7 @@ where
             .clock
             .spent_raw()
             .saturating_sub(epoch_start_raw);
-        let within_slice = !spec.limits.chunked_slice
+        let within_slice = spec.limits.slice_mode == SliceMode::Whole
             || slice_elapsed < spec.cfg.control.work.slice.epoch_slice.get();
         if within_slice && let Some(pool) = tables.cut_pool.as_deref_mut() {
             let cut_before = worker.runtime.clock.spent_raw();
@@ -296,7 +334,7 @@ where
                 .relaxation
                 .cuts
                 .to_cut_settings_with_families(spec.limits.effective_cut_families);
-            if spec.shared.parallel_workers {
+            if spec.shared.topology == ExecutionTopology::Parallel {
                 cut_settings.cglp.stall_limit = cut_settings::Count::new(1);
             }
             let round_req = round::RoundRequest::new(
@@ -404,7 +442,7 @@ where
             tables.cancel,
             UnsolvedNodeStatus {
                 epoch_start_raw,
-                hit_work_limit,
+                budget_outcome,
                 chunk_pivots,
                 cause,
                 safe_bound,
@@ -418,25 +456,19 @@ where
             ..
         } => {
             let node_lb = safe_bound
-                .map(|b| {
-                    spec.ctx
-                        .objective
-                        .cutoff_config
-                        .bound_from_safe(&b)
-                        .max(node.bound.lower.clone())
-                })
-                .unwrap_or_else(|| node.bound.lower.clone());
+                .map(|b| spec.ctx.objective.cutoff_config.bound_from_safe(&b))
+                .max(node.bound.lower.clone());
 
-            let dominated = spec.shared.incumbent_bound.is_some_and(|inc| {
-                match spec.ctx.objective.cutoff_config.position {
-                    level::Position::Earlier => node_lb >= *inc,
+            let dominated = match (&node_lb, spec.shared.incumbent_bound) {
+                (Some(lb), Some(inc)) => match spec.ctx.objective.cutoff_config.position {
+                    level::Position::Earlier => lb >= inc,
                     level::Position::Last => {
-                        node_lb > *inc
-                            || (node_lb == *inc
-                                && spec.ctx.problems.problem.tie().entries().is_empty())
+                        lb > inc
+                            || (lb == inc && spec.ctx.problems.problem.tie().entries().is_empty())
                     }
-                }
-            });
+                },
+                _ => false,
+            };
 
             if dominated {
                 worker.pending.metrics.tree.processed =
@@ -465,7 +497,7 @@ where
                             node,
                             worker,
                             tables.cancel,
-                            &node_lb,
+                            node_lb.as_ref(),
                             &primals_approx,
                             &mut emitted_cuts,
                         )
@@ -644,15 +676,15 @@ fn solve_node_lp_relaxation(
     cancel: Option<&AtomicBool>,
     epoch_start_raw: u64,
     lp_cutoff: Option<i64>,
-) -> Result<(lp_node::NodeOutcome, u32, bool), NodeStepError> {
+) -> Result<NodeLpStep, NodeStepError> {
     let max_pivots = spec.cfg.relaxation.lp.pivots.max_node_pivots.get();
-    let chunk_pivots = if spec.shared.parallel_workers {
+    let chunk_pivots = if spec.shared.topology == ExecutionTopology::Parallel {
         max_pivots.min(PARALLEL_CHUNK_MAX_PIVOTS)
     } else {
         max_pivots
     };
 
-    if !spec.limits.chunked_slice {
+    if spec.limits.slice_mode == SliceMode::Whole {
         let mut req = lp_node::NodeSolveRequest::default();
         req.pivot_limit = solver::PivotLimit::new(chunk_pivots);
         req.cutoff = lp_cutoff;
@@ -665,12 +697,16 @@ fn solve_node_lp_relaxation(
                 .solve_with_cancel(req, &mut worker.runtime.clock, cancel)?;
         let lp_spent = worker.runtime.clock.spent_raw().saturating_sub(lp_before);
         worker.pending.metrics.record_node_lp(lp_spent);
-        return Ok((out, chunk_pivots, false));
+        return Ok(NodeLpStep {
+            lp_outcome: out,
+            chunk_pivots,
+            budget_outcome: WorkBudgetOutcome::WithinLimit,
+        });
     }
 
     let slice_cap = spec.cfg.control.work.slice.epoch_slice.get();
     let mut pivots_rem = chunk_pivots;
-    let mut hit_work_limit = false;
+    let mut budget_outcome = WorkBudgetOutcome::WithinLimit;
     let lp_before = worker.runtime.clock.spent_raw();
     let lp_outcome = loop {
         let step_pivots = pivots_rem.clamp(1, NODE_LP_STEP_PIVOTS);
@@ -689,13 +725,13 @@ fn solve_node_lp_relaxation(
             .clock
             .spent_raw()
             .saturating_sub(epoch_start_raw);
-        if !spec.shared.parallel_workers
+        if spec.shared.topology == ExecutionTopology::SingleWorker
             && spec
                 .limits
                 .single_work_remaining
                 .is_some_and(|rem| worker.runtime.clock.unflushed_raw() >= rem)
         {
-            hit_work_limit = true;
+            budget_outcome = WorkBudgetOutcome::Exhausted;
         }
         let stop_chunk = !matches!(
             step_out,
@@ -704,9 +740,9 @@ fn solve_node_lp_relaxation(
                 ..
             }
         ) || pivots_rem == 0
-            || hit_work_limit
+            || budget_outcome == WorkBudgetOutcome::Exhausted
             || cancel.is_some_and(|c| c.load(Ordering::Acquire))
-            || (spec.shared.parallel_workers && elapsed_slice >= slice_cap);
+            || (spec.shared.topology == ExecutionTopology::Parallel && elapsed_slice >= slice_cap);
         if stop_chunk {
             break step_out;
         }
@@ -714,12 +750,16 @@ fn solve_node_lp_relaxation(
     let lp_spent = worker.runtime.clock.spent_raw().saturating_sub(lp_before);
     worker.pending.metrics.record_node_lp(lp_spent);
 
-    Ok((lp_outcome, chunk_pivots, hit_work_limit))
+    Ok(NodeLpStep {
+        lp_outcome,
+        chunk_pivots,
+        budget_outcome,
+    })
 }
 
 struct UnsolvedNodeStatus {
     epoch_start_raw: u64,
-    hit_work_limit: bool,
+    budget_outcome: WorkBudgetOutcome,
     chunk_pivots: u32,
     cause: lp_node::NodeUnsolvedCause,
     safe_bound: Option<number::Rational>,
@@ -735,23 +775,17 @@ fn handle_unsolved_node(
 ) -> NodeStepKind {
     let lb = status
         .safe_bound
-        .map(|b| {
-            spec.ctx
-                .objective
-                .cutoff_config
-                .bound_from_safe(&b)
-                .max(node.bound.lower.clone())
-        })
-        .unwrap_or_else(|| node.bound.lower.clone());
+        .map(|b| spec.ctx.objective.cutoff_config.bound_from_safe(&b))
+        .max(node.bound.lower.clone());
     let slice_cap = spec.cfg.control.work.slice.epoch_slice.get();
     let elapsed_slice = worker
         .runtime
         .clock
         .spent_raw()
         .saturating_sub(status.epoch_start_raw);
-    let should_pause = status.hit_work_limit
+    let should_pause = status.budget_outcome == WorkBudgetOutcome::Exhausted
         || status.cause == lp_node::NodeUnsolvedCause::Cancelled
-        || (spec.limits.chunked_slice
+        || (spec.limits.slice_mode == SliceMode::Chunked
             && status.cause == lp_node::NodeUnsolvedCause::Budget
             && (elapsed_slice >= slice_cap
                 || status.chunk_pivots < spec.cfg.relaxation.lp.pivots.max_node_pivots.get()));
@@ -784,7 +818,7 @@ fn evaluate_integral_node(
     node: &store::NodeRecord,
     worker: &mut worker::WorkerState,
     cancel: Option<&AtomicBool>,
-    node_lb: &number::Rational,
+    node_lb: Option<&number::Rational>,
     primals_approx: &[f64],
     emitted_cuts: &mut Vec<cut::Cut>,
 ) -> NodeStepKind {
@@ -795,12 +829,18 @@ fn evaluate_integral_node(
         .columns()
         .iter()
         .map(|(col_id, col_def)| {
-            let raw_val = primals_approx.get(col_id.slot()).copied().unwrap_or(0.0);
-            if col_def.integrality() == column::Integrality::Integer {
-                spawn::round_clamped_i64(raw_val)
-            } else {
-                0
+            if col_def.integrality() != column::Integrality::Integer {
+                return 0;
             }
+            if let Some(b) = worker.relaxation.trail.bounds(col_id) {
+                if b.is_fixed() {
+                    return b.lower();
+                }
+                let raw_val = primals_approx.get(col_id.slot()).copied().unwrap_or(0.0);
+                return spawn::round_clamped_i64(raw_val).clamp(b.lower(), b.upper());
+            }
+            let raw_val = primals_approx.get(col_id.slot()).copied().unwrap_or(0.0);
+            spawn::round_clamped_i64(raw_val)
         })
         .collect();
     let res = eval::evaluate_candidate_with_limit(
@@ -840,6 +880,38 @@ fn evaluate_integral_node(
                 lazy_cuts,
             };
         }
+        let dominated_by_new_inc =
+            node_lb.is_some_and(|lb| match spec.ctx.objective.cutoff_config.position {
+                level::Position::Earlier => *lb >= inc.candidate.active_value,
+                level::Position::Last => {
+                    *lb > inc.candidate.active_value
+                        || (*lb == inc.candidate.active_value
+                            && spec.ctx.problems.problem.tie().entries().is_empty())
+                }
+            });
+        if res.lazy_rows.is_empty()
+            && !dominated_by_new_inc
+            && let Some(children) = spawn::fallback_branch_children_around(
+                &spec.ctx.problems.problem,
+                &worker.relaxation.trail,
+                node,
+                node_lb,
+                Some(primals_approx),
+                &mut worker.runtime.node_allocator,
+            )
+            && (children.len() == 2
+                || (!spec.cfg.runtime.certified.is_on() && !children.is_empty()))
+        {
+            worker.pending.metrics.tree.processed =
+                worker.pending.metrics.tree.processed.saturating_add(1);
+            worker.pending.metrics.tree.branched =
+                worker.pending.metrics.tree.branched.saturating_add(1);
+            return NodeStepKind::IntegralAccepted {
+                children,
+                incumbent: Some(inc),
+                lazy_cuts,
+            };
+        }
         worker.pending.metrics.tree.processed =
             worker.pending.metrics.tree.processed.saturating_add(1);
         worker.pending.metrics.tree.pruned = worker.pending.metrics.tree.pruned.saturating_add(1);
@@ -863,7 +935,7 @@ fn evaluate_integral_node(
             .save_basis(basis::WeightRetention::Keep);
         let child = store::NodeRecord::new(
             child_id,
-            node.bound.lower.clone(),
+            node_lb.cloned(),
             node.bound.estimate,
             node.tree.depth.saturating_add(1),
             node.tree.generation,
@@ -879,12 +951,18 @@ fn evaluate_integral_node(
 
     if matches!(res.rejection, Some(candidate::RejectionReason::Cancelled)) {
         let mut updated = node.clone();
-        updated.bound.lower = node_lb.clone();
+        updated.bound.lower = node_lb.cloned();
+        updated.payload.basis = Some(
+            worker
+                .relaxation
+                .node_lp
+                .save_basis(basis::WeightRetention::Keep),
+        );
         return NodeStepKind::Paused {
             task: store::PausedTask::new(
                 worker.runtime.worker_id,
                 node.id,
-                node_lb.clone(),
+                node_lb.cloned(),
                 node.tree.depth,
                 node.tree.generation,
                 store::PausedTaskKind::NodeLp,
@@ -893,7 +971,46 @@ fn evaluate_integral_node(
         };
     }
 
-    worker.pending.metrics.tree.processed = worker.pending.metrics.tree.processed.saturating_add(1);
-    worker.pending.metrics.tree.pruned = worker.pending.metrics.tree.pruned.saturating_add(1);
-    NodeStepKind::IntegralRejected
+    if let Some(children) = spawn::fallback_branch_children_around(
+        &spec.ctx.problems.problem,
+        &worker.relaxation.trail,
+        node,
+        node_lb,
+        Some(primals_approx),
+        &mut worker.runtime.node_allocator,
+    ) && (children.len() == 2 || (!spec.cfg.runtime.certified.is_on() && !children.is_empty()))
+    {
+        worker.pending.metrics.tree.processed =
+            worker.pending.metrics.tree.processed.saturating_add(1);
+        worker.pending.metrics.tree.branched =
+            worker.pending.metrics.tree.branched.saturating_add(1);
+        return NodeStepKind::FallbackBranched { children };
+    }
+
+    if eval::is_exact_integral_rejection(spec.cfg.runtime.certified, res.rejection.as_ref()) {
+        worker.pending.metrics.tree.processed =
+            worker.pending.metrics.tree.processed.saturating_add(1);
+        worker.pending.metrics.tree.pruned = worker.pending.metrics.tree.pruned.saturating_add(1);
+        return NodeStepKind::IntegralRejected;
+    }
+
+    let mut updated = node.clone();
+    updated.bound.lower = node_lb.cloned();
+    updated.payload.basis = Some(
+        worker
+            .relaxation
+            .node_lp
+            .save_basis(basis::WeightRetention::Keep),
+    );
+    NodeStepKind::Paused {
+        task: store::PausedTask::new(
+            worker.runtime.worker_id,
+            node.id,
+            node_lb.cloned(),
+            node.tree.depth,
+            node.tree.generation,
+            store::PausedTaskKind::NodeLp,
+        ),
+        updated_node: updated,
+    }
 }

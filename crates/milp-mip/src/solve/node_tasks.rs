@@ -238,11 +238,17 @@ pub(crate) fn process_node_in_epoch(
         shared: node::NodeSharedSlice {
             global_fixings: view.snapshot.global_fixings,
             incumbent_bound: view.snapshot.incumbent_bound,
-            parallel_workers: matches!(view.env.concurrency, barrier::EpochConcurrency::Parallel),
+            topology: match view.env.concurrency {
+                barrier::EpochConcurrency::Parallel => node::ExecutionTopology::Parallel,
+                barrier::EpochConcurrency::Inline => node::ExecutionTopology::SingleWorker,
+            },
         },
         limits: node::NodeRunLimits {
-            chunked_slice: true,
-            run_tree_cuts: options.tree_cuts == schedule::TreeCutDirective::Separate,
+            slice_mode: node::SliceMode::Chunked,
+            tree_cuts: match options.tree_cuts {
+                schedule::TreeCutDirective::Separate => node::TreeCutsMode::On,
+                schedule::TreeCutDirective::Skip => node::TreeCutsMode::Off,
+            },
             effective_cut_families: view.cuts.effective_node_cuts,
             single_work_remaining: view.env.single_work_remaining,
         },

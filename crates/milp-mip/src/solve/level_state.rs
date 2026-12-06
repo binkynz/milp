@@ -9,7 +9,7 @@ use milp_core::clock;
 use milp_core::invariant;
 use milp_core::model::{level, problem};
 use milp_core::row_origin;
-use milp_core::space::{acceptor, solution};
+use milp_core::space::acceptor;
 use milp_cuts::{cut, pool};
 use milp_exact::number;
 use milp_lp::{basis, node as lp_node, structure};
@@ -19,14 +19,14 @@ use crate::config;
 use crate::metrics;
 use crate::node::{conflict, pseudocost, reduced_costs, state, store};
 use crate::schedule;
+use crate::solve;
 #[cfg(feature = "vipr")]
 use crate::vipr::{self, basis as vipr_basis, leaf};
 
-use crate::solve;
-
 #[derive(Clone, Default)]
 pub(crate) struct IncumbentArcSnapshot {
-    pub rank: Option<solution::Rank>,
+    pub level_values: Option<Vec<number::Rational>>,
+    pub exact_tie: Option<Vec<number::Rational>>,
     pub values: Option<Arc<Vec<i64>>>,
 }
 
@@ -124,6 +124,7 @@ pub(crate) struct LevelRootWarm {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum RelaxationBoundedness {
     #[default]
+    Unproven,
     Bounded,
     Unbounded,
 }
@@ -176,13 +177,45 @@ pub(crate) struct LevelState {
 }
 
 #[cfg(feature = "vipr")]
+pub(crate) fn emit_vipr_into_result(
+    rec: &mut vipr::ViprRecorder,
+    inc_vals: Option<&[number::Rational]>,
+    inc_obj: Option<&number::Rational>,
+    fallback_root_claim: Option<&vipr_basis::ProvedClaim>,
+    res: &mut solve::LevelResult,
+) -> Result<(), solve::SolveError> {
+    match rec.finish_and_emit_status(inc_vals, inc_obj, fallback_root_claim) {
+        Ok(emitted) => {
+            let proven_level = res.stop_reason == solve::StopReason::Completed
+                && matches!(
+                    res.verdict,
+                    solve::LevelVerdict::Optimal | solve::LevelVerdict::Infeasible
+                );
+            res.vipr_status =
+                if proven_level && emitted.claim_state == vipr::ProofClaimState::Proven {
+                    vipr::ViprStatus::Certified
+                } else {
+                    vipr::ViprStatus::NotProven
+                };
+            res.vipr_proof = Some(emitted.bytes);
+            Ok(())
+        }
+        Err(vipr::ViprError::ProofCapExceeded { .. }) => {
+            res.vipr_status = vipr::ViprStatus::BudgetCapped;
+            res.vipr_proof = None;
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(feature = "vipr")]
 pub(crate) fn attach_early_presolve_vipr(
     recorder: Option<&mut vipr::ViprRecorder>,
     mut res: solve::LevelResult,
 ) -> Result<solve::LevelResult, solve::SolveError> {
     if let Some(rec) = recorder {
-        let bytes = rec.finish_and_emit(None, None)?;
-        res.vipr_proof = Some(bytes);
+        emit_vipr_into_result(rec, None, None, None, &mut res)?;
     }
 
     Ok(res)
@@ -269,7 +302,8 @@ pub(crate) fn apply_root_reduced_cost_fixings(spec: &solve::LevelSpec, st: &mut 
 pub(crate) fn refresh_after_incumbent(spec: &solve::LevelSpec, st: &mut LevelState) {
     apply_root_reduced_cost_fixings(spec, st);
     if let Some(inc) = st.shared.state.incumbent.as_ref()
-        && st.shared.cache.incumbent.rank.as_ref() != Some(&inc.rank)
+        && (st.shared.cache.incumbent.level_values.as_ref() != Some(&inc.candidate.level_values)
+            || st.shared.cache.incumbent.exact_tie.as_ref() != Some(&inc.exact_tie))
     {
         let vals = st
             .shared
@@ -292,8 +326,22 @@ pub(crate) fn refresh_after_incumbent(spec: &solve::LevelSpec, st: &mut LevelSta
                     })
             })
             .collect();
-        st.shared.cache.incumbent.rank = Some(inc.rank.clone());
+        st.shared.cache.incumbent.level_values = Some(inc.candidate.level_values.clone());
+        st.shared.cache.incumbent.exact_tie = Some(inc.exact_tie.clone());
         st.shared.cache.incumbent.values = Some(Arc::new(vals));
+    }
+}
+
+pub(crate) fn bound_closes_incumbent(
+    ctx: &state::LevelContext,
+    bound: &number::Rational,
+    inc: &number::Rational,
+) -> bool {
+    match ctx.objective.cutoff_config.position {
+        level::Position::Earlier => bound >= inc,
+        level::Position::Last => {
+            bound > inc || (bound == inc && ctx.problems.problem.tie().entries().is_empty())
+        }
     }
 }
 
@@ -359,12 +407,12 @@ pub(crate) fn finalize_with_vipr(
             .witnesses
             .incumbent
             .as_ref()
-            .map(|i| i.candidate.values.as_slice());
+            .map(|i| i.candidate.values.clone());
         let inc_obj = res
             .witnesses
             .incumbent
             .as_ref()
-            .map(|i| &i.candidate.active_value);
+            .map(|i| i.candidate.active_value.clone());
 
         if st.root.status.relaxation_status != RelaxationBoundedness::Unbounded {
             let open_leaves = rec.open_leaf_ids();
@@ -375,7 +423,7 @@ pub(crate) fn finalize_with_vipr(
                 {
                     rec.record_leaf(store::NodeId::ROOT, root_claim.clone())?;
                 } else {
-                    if let Some(obj) = inc_obj {
+                    if let Some(obj) = inc_obj.as_ref() {
                         let _ = rec.assume_gridded_cutoff(obj)?;
                     }
                     for nid in open_leaves {
@@ -393,8 +441,7 @@ pub(crate) fn finalize_with_vipr(
                         &"milp_mip::solve::vipr::open_leaves_on_completed",
                     )));
                 }
-                let bytes = rec.finish_and_emit(inc_vals, inc_obj)?;
-                res.vipr_proof = Some(bytes);
+                emit_vipr_into_result(rec, inc_vals.as_deref(), inc_obj.as_ref(), None, &mut res)?;
                 return Ok(res);
             }
 
@@ -402,27 +449,34 @@ pub(crate) fn finalize_with_vipr(
                 && !open_leaves.is_empty()
                 && open_leaves.len() <= 256
             {
-                if let Some(obj) = inc_obj {
+                if let Some(obj) = inc_obj.as_ref() {
                     let _ = rec.assume_gridded_cutoff(obj)?;
                 }
                 for nid in open_leaves {
-                    let _ = leaf::derive_exact_leaf_into_dag(
+                    match leaf::derive_exact_leaf_into_dag(
                         rec,
                         &st.shared.ctx.problems.problem,
                         st.shared.ctx.objective.active_level,
                         nid,
                         vipr::CutoffUsage::Allowed,
-                    )?;
+                    ) {
+                        Ok(_) => {}
+                        Err(vipr::ViprError::NonCertifiableLeafLp(_)) => break,
+                        Err(err) => return Err(err.into()),
+                    }
                 }
             }
-            let bytes =
-                rec.finish_and_emit_with_fallback(inc_vals, inc_obj, st.proof.root_claim.as_ref())?;
-            res.vipr_proof = Some(bytes);
+            emit_vipr_into_result(
+                rec,
+                inc_vals.as_deref(),
+                inc_obj.as_ref(),
+                st.proof.root_claim.as_ref(),
+                &mut res,
+            )?;
             return Ok(res);
         }
 
-        let bytes = rec.finish_and_emit(inc_vals, inc_obj)?;
-        res.vipr_proof = Some(bytes);
+        emit_vipr_into_result(rec, inc_vals.as_deref(), inc_obj.as_ref(), None, &mut res)?;
     }
 
     Ok(res)

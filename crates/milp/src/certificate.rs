@@ -32,6 +32,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 #[cfg(feature = "vipr")]
+use num_bigint::BigInt;
+#[cfg(feature = "vipr")]
+use num_rational::BigRational;
+#[cfg(feature = "vipr")]
 use sha2::Digest as _;
 use thiserror::Error;
 
@@ -381,17 +385,18 @@ fn compute_hold_summary(
         level::Rule::Tolerance {
             numerator,
             denominator,
-        } => {
-            let ratio =
-                milp_exact::number::Rational::new(i128::from(numerator), i128::from(denominator))
-                    .unwrap_or_else(|_| milp_exact::number::Rational::zero());
+        } if denominator > 0 => {
             let abs_rec = if rec_num < milp_exact::number::Rational::zero() {
                 rec_num.negated()
             } else {
                 rec_num.clone()
             };
-            abs_rec * ratio
+            let abs_big = abs_rec.to_big_rational();
+            let slack_big = (abs_big.numer() * BigInt::from(numerator))
+                / (abs_big.denom() * BigInt::from(denominator));
+            milp_exact::number::Rational::from_big(BigRational::from_integer(slack_big))
         }
+        level::Rule::Tolerance { .. } => milp_exact::number::Rational::zero(),
     };
     let (limit_num, side) = match sense {
         model::Sense::Minimize => (rec_num + &tol_num, "upper"),

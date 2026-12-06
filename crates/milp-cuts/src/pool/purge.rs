@@ -10,6 +10,11 @@ use milp_lp::{basis, node as lp_node, structure};
 
 use crate::{cut, pool, settings};
 
+pub(crate) struct ReofferScan {
+    pub(crate) rows: Vec<(row_origin::PoolRef, cut::Cut)>,
+    pub(crate) scanned: Vec<(row_origin::PoolRef, pool::ScanStatus)>,
+}
+
 /// Scans deactivated (`Parked` / `Pooled`) records whose [`validity::Validity`] holds at
 /// `(level, lineage)` and returns those violated above `min_efficacy`.
 pub(crate) fn scan_reoffered(
@@ -19,12 +24,12 @@ pub(crate) fn scan_reoffered(
     point: &[f64],
     min_efficacy: f64,
     config: settings::PurgeConfig,
-) -> (
-    Vec<(row_origin::PoolRef, cut::Cut)>,
-    Vec<(row_origin::PoolRef, pool::ScanStatus)>,
-) {
+) -> ReofferScan {
     if config.reoffer != settings::ReofferMode::On {
-        return (Vec::new(), Vec::new());
+        return ReofferScan {
+            rows: Vec::new(),
+            scanned: Vec::new(),
+        };
     }
     let mut rows = Vec::new();
     let mut scanned = Vec::new();
@@ -48,7 +53,7 @@ pub(crate) fn scan_reoffered(
         }
     }
 
-    (rows, scanned)
+    ReofferScan { rows, scanned }
 }
 
 /// Updates pool ages after a re-offer scan and retires cuts exceeding `config.pool_age`.

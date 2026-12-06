@@ -43,6 +43,7 @@ pub(crate) const EARLY_DIVE_NODE_WINDOW: u64 = 256;
 pub(crate) const DUAL_RESET_FAILED_WORK_FLOOR: u64 = 100_000;
 /// Minimum heuristic budget floor cap in raw work units (`4_096`).
 pub(crate) const HEUR_BUDGET_FLOOR_CAP: u64 = 4_096;
+const DEFERRED_ROOT_PHASE_MULT: u64 = 6;
 /// Upper bound on failed-cost proportional heuristic cooldown (`16_000_000`).
 pub(crate) const MAX_FAILED_COST_COOLDOWN_RAW: u64 = 16_000_000;
 
@@ -346,8 +347,8 @@ pub struct PendingStrongBranchState {
     pub worker: clock::WorkerId,
     /// Full paused parent node record.
     pub node: store::NodeRecord,
-    /// Proven exact dual lower bound of the paused node.
-    pub dual_bound: number::Rational,
+    /// Proven exact dual lower bound of the paused node (`None` represents `-inf`).
+    pub dual_bound: Option<number::Rational>,
     /// Approximate LP relaxation objective of the paused node.
     pub parent_obj: f64,
 }
@@ -688,8 +689,8 @@ pub fn plan_deferred_root_heuristics(
     cfg: &config::EngineConfig,
     metrics_state: &metrics::SearchMetrics,
     deferred_root: DeferredRootStage,
-    has_incumbent: bool,
-    has_root_state: bool,
+    incumbent: heuristics::IncumbentPresence,
+    root_point: heuristics::RootPointStatus,
 ) -> Option<RootHeurPlan> {
     if deferred_root != DeferredRootStage::Pending
         || metrics_state.nodes_processed() < DEFERRED_ROOT_MIN_NODES
@@ -698,7 +699,9 @@ pub fn plan_deferred_root_heuristics(
     }
 
     let mut roles = Vec::new();
-    if !has_incumbent && has_root_state {
+    if incumbent == heuristics::IncumbentPresence::Absent
+        && root_point == heuristics::RootPointStatus::Available
+    {
         if cfg.search.dive.pump.mode != types::PumpMode::Off {
             roles.push(RootHeurRole::Pump);
         }
@@ -711,7 +714,7 @@ pub fn plan_deferred_root_heuristics(
         .phase_raw(metrics::Phase::RootLp)
         .max(cfg.search.heur.pace.lp_floor.get());
     let phase_cap = root_lp_raw
-        .saturating_mul(6)
+        .saturating_mul(DEFERRED_ROOT_PHASE_MULT)
         .clamp(ROOT_HEUR_PHASE_MIN, ROOT_HEUR_PHASE_MAX);
 
     Some(RootHeurPlan {

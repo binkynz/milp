@@ -12,7 +12,7 @@ use crate::metrics;
 use crate::node::{candidate, eval, state};
 use crate::primal::{self, jump, lock_fixing, neighborhood, submip};
 use crate::schedule;
-use crate::solve::{self, barrier, commit, coordinator, level_state};
+use crate::solve::{self, barrier, commit, epoch_exec, level_state};
 
 pub(crate) fn run_pre_lp_first_point(
     spec: &solve::LevelSpec,
@@ -43,9 +43,7 @@ pub(crate) fn run_pre_lp_first_point(
     if rem_budget == Some(0) {
         drop(slot);
         let pre_out = runner.flush_main_slot();
-        st.shared
-            .state
-            .commit_epoch_barrier(vec![pre_out], &st.shared.ctx, cfg);
+        st.shared.state.metrics.merge_delta(pre_out.metrics);
         return Ok(None);
     }
 
@@ -208,9 +206,7 @@ pub(crate) fn run_pre_lp_first_point(
     }
     drop(slot);
     let pre_out = runner.flush_main_slot();
-    st.shared
-        .state
-        .commit_epoch_barrier(vec![pre_out], &st.shared.ctx, cfg);
+    st.shared.state.metrics.merge_delta(pre_out.metrics);
 
     Ok(found)
 }
@@ -306,7 +302,7 @@ pub(crate) fn dispatch_root_plan(
                     lock_scan,
                 },
             };
-            let results = coordinator::run_epoch_dispatch(
+            let results = epoch_exec::run_epoch_dispatch(
                 spec,
                 st,
                 runner,
@@ -347,7 +343,7 @@ pub(crate) fn dispatch_root_plan(
             None => schedule::EpochTask::Idle,
         })
         .collect();
-    let results = coordinator::run_epoch_dispatch(
+    let results = epoch_exec::run_epoch_dispatch(
         spec,
         st,
         runner,

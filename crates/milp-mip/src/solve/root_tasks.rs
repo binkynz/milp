@@ -140,7 +140,7 @@ fn run_root_sprint_role(
             &mut slot.state.relaxation.node_lp,
             wl_frame.clock_mut(),
             &mut slot.state.runtime.rng,
-            |pass, pass_spent, succeeded| {
+            |pass, pass_spent, pass_outcome| {
                 let hid = match pass {
                     sprint::RootSprintPass::ShiftPropagate => {
                         heuristics::HeuristicId::ShiftPropagate
@@ -150,10 +150,11 @@ fn run_root_sprint_role(
                         heuristics::HeuristicId::FeasibilityJump
                     }
                 };
-                let outcome = if succeeded {
-                    heuristics::HeuristicOutcome::ProducedCandidate
-                } else {
-                    heuristics::HeuristicOutcome::NoProgress
+                let outcome = match pass_outcome {
+                    sprint::PassOutcome::Candidate => {
+                        heuristics::HeuristicOutcome::ProducedCandidate
+                    }
+                    sprint::PassOutcome::NoCandidate => heuristics::HeuristicOutcome::NoProgress,
                 };
                 pass_events.push(SprintPassEvent {
                     hid,

@@ -42,7 +42,14 @@ pub(super) struct Disjunction {
     pub(super) col: model_col::Id,
     pub(super) floor: i64,
     pub(super) ceil: i64,
-    pub(super) domain: DomainKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RankedDisjunction {
+    disj: Disjunction,
+    domain: DomainKind,
+    dist_mid: f64,
+    tight_deg: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -105,12 +112,12 @@ pub fn separate(
         if sub.rows.len() < 2 || sub.cols.len() < 2 {
             continue;
         }
-        let (cut_opt, sub_work, cancelled) = cglp_solve::solve_disjunction(env, disj, &sub);
-        work = work.saturating_add(sub_work);
-        if cancelled {
+        let outcome = cglp_solve::solve_disjunction(env, disj, &sub);
+        work = work.saturating_add(outcome.work);
+        if outcome.status == separate::SeparationStatus::Cancelled {
             return separate::SeparationResult::cancelled(cuts, work);
         }
-        if let Some(cut) = cut_opt {
+        if let Some(cut) = outcome.cut {
             let key = (cut.terms().to_vec(), cut.upper());
             if seen.insert(key) {
                 cuts.push(cut);
@@ -294,7 +301,7 @@ fn select_disjunctions(
     col_to_rows: &BTreeMap<model_col::Id, Vec<usize>>,
 ) -> Vec<Disjunction> {
     let min_frac = env.control.settings.cglp.min_frac.approximate();
-    let mut ranked: Vec<(Disjunction, (DomainKind, f64, usize))> = Vec::new();
+    let mut ranked: Vec<RankedDisjunction> = Vec::new();
     for (col, info) in env.model.problem.columns().iter() {
         if info.integrality() != model_col::Integrality::Integer {
             continue;
@@ -339,26 +346,23 @@ fn select_disjunctions(
             DomainKind::General
         };
         let dist_mid = (frac - 0.5).abs();
-        ranked.push((
-            Disjunction {
-                col,
-                floor,
-                ceil,
-                domain,
-            },
-            (domain, dist_mid, tight_deg),
-        ));
+        ranked.push(RankedDisjunction {
+            disj: Disjunction { col, floor, ceil },
+            domain,
+            dist_mid,
+            tight_deg,
+        });
     }
 
     ranked.sort_by(|l, r| {
-        r.1.0
-            .cmp(&l.1.0)
-            .then_with(|| l.1.1.total_cmp(&r.1.1))
-            .then_with(|| r.1.2.cmp(&l.1.2))
-            .then_with(|| l.0.col.cmp(&r.0.col))
+        r.domain
+            .cmp(&l.domain)
+            .then_with(|| l.dist_mid.total_cmp(&r.dist_mid))
+            .then_with(|| r.tight_deg.cmp(&l.tight_deg))
+            .then_with(|| l.disj.col.cmp(&r.disj.col))
     });
 
-    ranked.into_iter().map(|(d, _)| d).collect()
+    ranked.into_iter().map(|entry| entry.disj).collect()
 }
 
 fn extract_submatrix(

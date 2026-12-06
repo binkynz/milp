@@ -10,8 +10,9 @@ use milp_lp::solver as lp_solver;
 use crate::config;
 use crate::metrics;
 use crate::node::state;
-
 use crate::solve::{self, holds};
+#[cfg(feature = "vipr")]
+use crate::vipr;
 
 pub(crate) fn solve_components_with_observer(
     components: &[holds::ComponentInput],
@@ -119,17 +120,21 @@ pub(crate) fn solve_components_with_observer(
         let mut all_optimal = true;
         #[cfg(feature = "vipr")]
         let mut level_vipr_proof: Option<Vec<u8>> = None;
+        #[cfg(feature = "vipr")]
+        let mut level_vipr_status = vipr::ViprStatus::NotRequested;
 
         for (c_idx, comp) in components.iter().enumerate() {
             let held_limits = hold_table.active_holds_for_component(c_idx, lvl_idx);
-            let held_problem = match holds::apply_holds_to_problem(&comp.problem, &held_limits) {
-                Ok(p) => Arc::new(p),
-                Err(holds::HoldError::Infeasible) => {
-                    any_infeasible = true;
-                    break;
-                }
-                Err(err) => return Err(err.into()),
-            };
+            let exact_held_limits = hold_table.active_exact_holds_for_component(c_idx, lvl_idx);
+            let held_problem =
+                match holds::apply_exact_holds_to_problem(&comp.problem, &exact_held_limits) {
+                    Ok(p) => Arc::new(p),
+                    Err(holds::HoldError::Infeasible) => {
+                        any_infeasible = true;
+                        break;
+                    }
+                    Err(err) => return Err(err.into()),
+                };
 
             let (warm_basis, warm_cross) = handoffs
                 .get(c_idx)
@@ -138,6 +143,7 @@ pub(crate) fn solve_components_with_observer(
             let mut spec = solve::LevelSpec::from_request(
                 &solve::SolveRequest::new(Arc::clone(&held_problem), lvl_id)
                     .with_held(held_limits)
+                    .with_exact_held(exact_held_limits)
                     .with_warm_start(warm_basis, warm_cross),
                 Arc::clone(&level_cfg_arc),
                 base_execution.clone(),
@@ -215,11 +221,16 @@ pub(crate) fn solve_components_with_observer(
             }
 
             #[cfg(feature = "vipr")]
-            if let Some(bytes) = res.vipr_proof.take() {
+            {
                 if components.len() == 1 {
-                    level_vipr_proof = Some(bytes.clone());
+                    level_vipr_status = res.vipr_status;
                 }
-                last_vipr_proof = Some(bytes);
+                if let Some(bytes) = res.vipr_proof.take() {
+                    if components.len() == 1 {
+                        level_vipr_proof = Some(bytes.clone());
+                    }
+                    last_vipr_proof = Some(bytes);
+                }
             }
 
             if let Some(ref inc) = res.witnesses.incumbent {
@@ -386,7 +397,7 @@ pub(crate) fn solve_components_with_observer(
             level_metrics,
         );
         #[cfg(feature = "vipr")]
-        let level_rec = level_rec.with_vipr_proof(level_vipr_proof);
+        let level_rec = level_rec.with_vipr_outcome(level_vipr_status, level_vipr_proof);
         level_records.push(level_rec);
 
         if let Some(obs) = observer.as_deref_mut() {

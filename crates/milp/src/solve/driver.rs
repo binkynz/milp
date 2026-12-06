@@ -436,7 +436,7 @@ fn evaluate_warm_starts(
         match res {
             candidate::EvaluationOutcome::Accepted { candidate: acc, .. } => {
                 let state = state::IncumbentState::from_accepted(problem, acc);
-                let better = best.as_ref().is_none_or(|prev| state.rank < prev.rank);
+                let better = best.as_ref().is_none_or(|prev| state.is_better_than(prev));
                 if better {
                     best = Some(state);
                 }

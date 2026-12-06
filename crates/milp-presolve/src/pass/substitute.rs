@@ -230,8 +230,8 @@ fn commit_singleton_bound(
         .matrix
         .substitutions
         .push(map::Substitution::new(col_id, formula.rhs, sub_terms));
-    if let Some(slot) = working.columns.substituted.get_mut(col_id.slot()) {
-        *slot = Some(sub_idx);
+    if let Some(meta) = working.columns.meta.get_mut(col_id.slot()) {
+        meta.substituted = Some(sub_idx);
     }
     working
         .journal

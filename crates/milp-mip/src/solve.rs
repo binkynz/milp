@@ -14,7 +14,9 @@
 pub mod barrier;
 mod commit;
 mod coordinator;
+mod epoch_exec;
 pub mod holds;
+mod holds_apply;
 mod level_state;
 mod levels;
 mod node_tasks;
@@ -117,6 +119,10 @@ pub struct LevelResult {
     pub witnesses: LevelWitnesses,
     /// Aggregated deterministic search metrics and work clock.
     pub metrics: metrics::SearchMetrics,
+    /// Outcome of VIPR proof generation for this level.
+    #[cfg(feature = "vipr")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "vipr")))]
+    pub vipr_status: vipr::ViprStatus,
     /// Serialized VIPR 1.0 certificate bytes when `certified` mode and `vipr` feature are active.
     #[cfg(feature = "vipr")]
     #[cfg_attr(docsrs, doc(cfg(feature = "vipr")))]
@@ -137,6 +143,8 @@ impl LevelResult {
             stop_reason,
             witnesses: LevelWitnesses::default(),
             metrics,
+            #[cfg(feature = "vipr")]
+            vipr_status: vipr::ViprStatus::NotRequested,
             #[cfg(feature = "vipr")]
             vipr_proof: None,
         }
@@ -246,6 +254,8 @@ pub struct SolveRequestInput {
     pub active_level: level::Id,
     /// Held limits from earlier settled lexicographic levels.
     pub held_limits: Vec<hold::Hold>,
+    /// Exact arbitrary-precision held limits paired with [`Self::held_limits`].
+    pub(crate) exact_held_limits: Vec<(level::Id, number::Rational)>,
 }
 
 /// Optional unscaled raw model handles inside [`SolveRequest`] and [`SolveOptions`].
@@ -290,6 +300,7 @@ impl<'a> SolveRequest<'a> {
                 problem,
                 active_level,
                 held_limits: Vec::new(),
+                exact_held_limits: Vec::new(),
             },
             raw: SolveRawHandles::default(),
             warm_start: SolveWarmStart::default(),
@@ -301,6 +312,16 @@ impl<'a> SolveRequest<'a> {
     #[must_use]
     pub fn with_held(mut self, held_limits: Vec<hold::Hold>) -> Self {
         self.input.held_limits = held_limits;
+        self
+    }
+
+    /// Attaches exact arbitrary-precision held earlier-level limits.
+    #[must_use]
+    pub(crate) fn with_exact_held(
+        mut self,
+        exact_held_limits: Vec<(level::Id, number::Rational)>,
+    ) -> Self {
+        self.input.exact_held_limits = exact_held_limits;
         self
     }
 
@@ -342,6 +363,8 @@ pub struct LevelInput {
     pub active_level: level::Id,
     /// Active held limits from earlier levels.
     pub held_limits: Vec<hold::Hold>,
+    /// Exact arbitrary-precision held limits paired with [`Self::held_limits`].
+    pub(crate) exact_held_limits: Vec<(level::Id, number::Rational)>,
     /// Optional outer lexicographic [`holds::HoldTable`] for cross-level validity filtering.
     pub hold_table: Option<holds::HoldTable>,
 }
@@ -398,6 +421,7 @@ impl LevelSpec {
                 problem: Arc::clone(&req.input.problem),
                 active_level: req.input.active_level,
                 held_limits: req.input.held_limits.clone(),
+                exact_held_limits: req.input.exact_held_limits.clone(),
                 hold_table: None,
             },
             raw: req.raw.clone(),
@@ -637,6 +661,10 @@ pub struct LevelOutcomeRecord {
     pub bounds: LevelRecordBounds,
     /// Deterministic search metrics accumulated during this level.
     pub metrics: metrics::SearchMetrics,
+    /// Certification outcome for this level when `certified` mode and `vipr` feature are active.
+    #[cfg(feature = "vipr")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "vipr")))]
+    pub vipr_status: vipr::ViprStatus,
     /// Serialized VIPR 1.0 certificate bytes for this level when single-component `certified` mode
     /// and the `vipr` feature are active.
     #[cfg(feature = "vipr")]
@@ -657,8 +685,20 @@ impl LevelOutcomeRecord {
             bounds,
             metrics,
             #[cfg(feature = "vipr")]
+            vipr_status: vipr::ViprStatus::NotRequested,
+            #[cfg(feature = "vipr")]
             vipr_proof: None,
         }
+    }
+
+    /// Attaches a serialized per-level VIPR certificate and status to this record.
+    #[cfg(feature = "vipr")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "vipr")))]
+    #[must_use]
+    pub fn with_vipr_outcome(mut self, status: vipr::ViprStatus, proof: Option<Vec<u8>>) -> Self {
+        self.vipr_status = status;
+        self.vipr_proof = proof;
+        self
     }
 
     /// Attaches a serialized per-level VIPR certificate to this record.
@@ -666,6 +706,9 @@ impl LevelOutcomeRecord {
     #[cfg_attr(docsrs, doc(cfg(feature = "vipr")))]
     #[must_use]
     pub fn with_vipr_proof(mut self, proof: Option<Vec<u8>>) -> Self {
+        if proof.is_some() {
+            self.vipr_status = vipr::ViprStatus::Certified;
+        }
         self.vipr_proof = proof;
         self
     }

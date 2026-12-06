@@ -103,6 +103,34 @@ pub enum ViprError {
     Lp(#[from] lp_solver::LpError),
 }
 
+/// Certification outcome recorded for a single level solve.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ViprStatus {
+    /// Proof recording was not requested for this level.
+    #[default]
+    NotRequested,
+    /// Proof certifies optimality, infeasibility, or a finite dual lower bound within `proof_cap`.
+    Certified,
+    /// Proof size exceeded the configured `proof_cap` byte budget.
+    BudgetCapped,
+    /// Solve stopped without deriving an infeasibility or finite dual lower bound proof.
+    NotProven,
+}
+
+/// Whether an emitted VIPR document carries a proved infeasibility or finite lower bound claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProofClaimState {
+    Unproven,
+    Proven,
+}
+
+/// Emitted VIPR bytes paired with whether the proof establishes a non-trivial claim.
+pub(crate) struct EmittedProof {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) claim_state: ProofClaimState,
+}
+
 /// Policy controlling whether an active gridded `CutoffRef` premise may be combined at a leaf.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -404,15 +432,16 @@ impl ViprRecorder {
         incumbent_values: Option<&[number::Rational]>,
         incumbent_active_value: Option<&number::Rational>,
     ) -> Result<Vec<u8>, ViprError> {
-        self.finish_and_emit_with_fallback(incumbent_values, incumbent_active_value, None)
+        self.finish_and_emit_status(incumbent_values, incumbent_active_value, None)
+            .map(|out| out.bytes)
     }
 
-    pub(crate) fn finish_and_emit_with_fallback(
+    pub(crate) fn finish_and_emit_status(
         &mut self,
         incumbent_values: Option<&[number::Rational]>,
         incumbent_active_value: Option<&number::Rational>,
         fallback_root_claim: Option<&basis::ProvedClaim>,
-    ) -> Result<Vec<u8>, ViprError> {
+    ) -> Result<EmittedProof, ViprError> {
         let root_claim = self.collapse_tree_iteratively(store::NodeId::ROOT)?;
         let discharged = match root_claim {
             Some(claim) => {
@@ -421,6 +450,11 @@ impl ViprRecorder {
                 Some(self.dag.discharge_cutoff(claim, inc_ref)?)
             }
             None => fallback_root_claim.cloned(),
+        };
+        let claim_state = if discharged.is_some() {
+            ProofClaimState::Proven
+        } else {
+            ProofClaimState::Unproven
         };
 
         let witness: Option<Vec<(usize, BigRational)>> = incumbent_values.map(|vals| {
@@ -432,12 +466,14 @@ impl ViprRecorder {
                 .collect()
         });
 
-        emit::emit_vipr_bytes(
+        let bytes = emit::emit_vipr_bytes(
             &self.dag,
             discharged.as_ref(),
             witness.as_deref(),
             self.proof_cap,
-        )
+        )?;
+
+        Ok(EmittedProof { bytes, claim_state })
     }
 
     fn collapse_tree_iteratively(

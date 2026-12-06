@@ -10,6 +10,8 @@ use milp_core::{invariant, scale};
 use milp_exact::number;
 use milp_mip::metrics;
 use milp_mip::solve as mip_solve;
+#[cfg(feature = "vipr")]
+use milp_mip::vipr;
 
 use crate::{certificate, exact, exec, model, solve};
 
@@ -339,24 +341,22 @@ fn build_vipr_level_data(
         .as_ref()
         .map(|r| orient_rational(r, idx, senses, None));
 
-    let status = match rec.vipr_proof.as_ref() {
-        Some(bytes) => {
-            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > cap_bytes {
-                Err(certificate::UncertifiedReason::BudgetCapped)
-            } else {
-                Ok(())
+    let status = match rec.vipr_status {
+        vipr::ViprStatus::Certified => match rec.vipr_proof.as_ref() {
+            Some(bytes) => {
+                if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > cap_bytes {
+                    Err(certificate::UncertifiedReason::BudgetCapped)
+                } else {
+                    Ok(())
+                }
             }
+            None => Err(certificate::UncertifiedReason::Internal),
+        },
+        vipr::ViprStatus::BudgetCapped => Err(certificate::UncertifiedReason::BudgetCapped),
+        vipr::ViprStatus::NotProven | vipr::ViprStatus::NotRequested => {
+            Err(certificate::UncertifiedReason::NotProven)
         }
-        None => {
-            if matches!(
-                rec.status.verdict,
-                mip_solve::LevelVerdict::Optimal | mip_solve::LevelVerdict::Infeasible
-            ) {
-                Err(certificate::UncertifiedReason::Internal)
-            } else {
-                Err(certificate::UncertifiedReason::NotProven)
-            }
-        }
+        _ => Err(certificate::UncertifiedReason::NotProven),
     };
 
     certificate::CertifiedLevelData {

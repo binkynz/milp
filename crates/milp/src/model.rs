@@ -428,6 +428,13 @@ pub(super) struct PendingLazy {
     pub(super) family: Arc<dyn lazy::LazyFamily>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum ObjectiveRegistration {
+    #[default]
+    Unset,
+    Single,
+}
+
 /// Incremental builder for an exact [`Model`].
 #[derive(Default)]
 pub struct Builder {
@@ -435,7 +442,7 @@ pub struct Builder {
     pub(super) used_names: BTreeSet<String>,
     pub(super) rows: Vec<PendingRow>,
     pub(super) levels: Vec<PendingLevel>,
-    pub(super) single_objective_set: bool,
+    pub(super) single_objective: ObjectiveRegistration,
     pub(super) ties: Vec<tie::Entry>,
     pub(super) next_tie_coord: u32,
     pub(super) lazy_families: Vec<PendingLazy>,

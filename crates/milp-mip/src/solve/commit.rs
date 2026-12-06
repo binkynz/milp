@@ -12,10 +12,9 @@ use milp_exact::number;
 use crate::node::state;
 use crate::node::{branch, spawn, store};
 use crate::schedule::{self, heuristics};
+use crate::solve::{self, barrier, epoch_exec, level_state};
 #[cfg(feature = "vipr")]
 use crate::vipr::{self, leaf};
-
-use crate::solve::{self, barrier, coordinator, level_state};
 
 pub(crate) fn run_pending_strong_branch(
     spec: &solve::LevelSpec,
@@ -53,7 +52,7 @@ pub(crate) fn run_pending_strong_branch(
         })
         .collect();
 
-    let results = coordinator::run_epoch_dispatch(
+    let results = epoch_exec::run_epoch_dispatch(
         spec,
         st,
         runner,

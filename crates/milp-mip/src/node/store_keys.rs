@@ -31,7 +31,7 @@ impl Ord for EstimateKey {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct BestBoundKey {
-    pub lower_bound: number::Rational,
+    pub lower_bound: Option<number::Rational>,
     pub depth: Reverse<u32>,
     pub estimate: EstimateKey,
     pub id: store::NodeId,
@@ -41,7 +41,7 @@ pub(crate) struct BestBoundKey {
 pub(crate) struct SoftDfsKey {
     pub depth: Reverse<u32>,
     pub estimate: EstimateKey,
-    pub lower_bound: number::Rational,
+    pub lower_bound: Option<number::Rational>,
     pub id: Reverse<store::NodeId>,
 }
 
@@ -50,7 +50,7 @@ pub(crate) struct PlungeUpKey {
     pub depth: Reverse<u32>,
     pub id: Reverse<store::NodeId>,
     pub estimate: EstimateKey,
-    pub lower_bound: number::Rational,
+    pub lower_bound: Option<number::Rational>,
 }
 
 pub(crate) fn best_bound_key(node: &store::NodeRecord) -> BestBoundKey {

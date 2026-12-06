@@ -27,7 +27,6 @@ use crate::outcome;
 use crate::protected;
 use crate::record;
 use crate::scheduler;
-use crate::view;
 use crate::working;
 use crate::working::{objective, rewrite, row as working_row, strengthen};
 
@@ -61,7 +60,7 @@ pub(crate) struct ScanTrigger {
 }
 
 impl ScanTrigger {
-    pub(crate) fn scan(primal: &view::Primal<'_>) -> Self {
+    pub(crate) fn scan(primal: &working::Primal<'_>) -> Self {
         let mut live_rows = LiveRowPresence::None;
         let mut binaries = BinaryPresence::None;
         let mut equalities = EqualityPresence::None;

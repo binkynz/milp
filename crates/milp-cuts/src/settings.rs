@@ -7,6 +7,22 @@ use milp_core::model::ratio;
 
 use crate::cut;
 
+const STANDARD_COSINE: f64 = 0.90;
+const ORTHOGONAL_COSINE: f64 = 0.75;
+const PERMISSIVE_COSINE: f64 = 0.99;
+const NEAR_BEST_SCORE_RATIO: f64 = 0.95;
+const NEAR_BEST_COSINE_BONUS: f64 = 0.05;
+const NEAR_BEST_COSINE_CAP: f64 = 0.98;
+const MIN_COSINE_THRESHOLD: f64 = 0.1;
+const MAX_COSINE_THRESHOLD: f64 = 0.99;
+
+const fn const_ratio(numerator: u32, denominator: u32) -> ratio::Ratio {
+    match ratio::Ratio::new(numerator, denominator) {
+        Ok(r) => r,
+        Err(_) => ratio::Ratio::ZERO,
+    }
+}
+
 /// Bitmask selecting which of the nine [`cut::SeparatorSlot`] families are enabled.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -287,21 +303,21 @@ impl ParallelPolicy {
     #[must_use]
     pub const fn base_cosine(self) -> f64 {
         match self {
-            Self::Standard => 0.90,
-            Self::Orthogonal => 0.75,
-            Self::Permissive => 0.99,
+            Self::Standard => STANDARD_COSINE,
+            Self::Orthogonal => ORTHOGONAL_COSINE,
+            Self::Permissive => PERMISSIVE_COSINE,
         }
     }
 
     /// Returns `true` if `cosine` exceeds the scaled threshold for `(score, best)`.
     #[must_use]
     pub fn rejects(self, cosine: f64, score: f64, best: f64, max_cosine_scale: f64) -> bool {
-        let base = if best > 0.0 && score >= 0.95 * best {
-            (self.base_cosine() + 0.05).min(0.98)
+        let base = if best > 0.0 && score >= NEAR_BEST_SCORE_RATIO * best {
+            (self.base_cosine() + NEAR_BEST_COSINE_BONUS).min(NEAR_BEST_COSINE_CAP)
         } else {
             self.base_cosine()
         };
-        let threshold = (base * max_cosine_scale).clamp(0.1, 0.99);
+        let threshold = (base * max_cosine_scale).clamp(MIN_COSINE_THRESHOLD, MAX_COSINE_THRESHOLD);
 
         cosine > threshold
     }
@@ -342,7 +358,7 @@ impl Default for SelectionConfig {
             score: ScoreRule::Integral,
             parallel: ParallelPolicy::Standard,
             per_column: PerColumnPolicy::Off,
-            min_efficacy: ratio::Ratio::new(1, 10_000).unwrap_or(ratio::Ratio::ZERO),
+            min_efficacy: const { const_ratio(1, 10_000) },
             round_cap: Count::new(64),
             pool_capacity: Count::new(4_096),
         }
@@ -494,17 +510,15 @@ pub struct GomoryConfig {
 
 impl Default for GomoryConfig {
     fn default() -> Self {
-        let mk_ratio = |num, den| ratio::Ratio::new(num, den).unwrap_or(ratio::Ratio::ZERO);
-
         Self {
             fractions: GomoryFractions {
-                away: mk_ratio(1, 100),
-                away_rhs: mk_ratio(1, 100),
+                away: const { const_ratio(1, 100) },
+                away_rhs: const { const_ratio(1, 100) },
                 candidates: Count::new(100),
                 scope: GomoryScope::Level,
             },
             multipliers: GomoryMultipliers {
-                min_weight: mk_ratio(1, 10_000),
+                min_weight: const { const_ratio(1, 10_000) },
                 weight_range: Factor::new(10_000),
                 multiplier_bits: Bits::new(20),
                 bound_limit: Bits::new(30),
@@ -512,7 +526,7 @@ impl Default for GomoryConfig {
             limits: GomoryCutLimits {
                 max_range: Factor::new(1_000_000),
                 max_support: Count::new(1_000),
-                min_efficacy: mk_ratio(1, 1_000_000),
+                min_efficacy: const { const_ratio(1, 1_000_000) },
             },
         }
     }
@@ -553,7 +567,7 @@ impl Default for ImpliedConfig {
     fn default() -> Self {
         Self {
             per_side: ImpliedPerSide::Tightest,
-            min_efficacy: ratio::Ratio::new(1, 10_000).unwrap_or(ratio::Ratio::ZERO),
+            min_efficacy: const { const_ratio(1, 10_000) },
             per_round: Count::new(200),
         }
     }
@@ -591,8 +605,6 @@ pub struct CglpConfig {
 
 impl Default for CglpConfig {
     fn default() -> Self {
-        let mk_ratio = |num, den| ratio::Ratio::new(num, den).unwrap_or(ratio::Ratio::ZERO);
-
         Self {
             max_rows: Count::new(64),
             max_cols: Count::new(160),
@@ -600,8 +612,8 @@ impl Default for CglpConfig {
             stall_limit: Count::new(6),
             max_support: Count::new(250),
             max_dynamism: Factor::new(1_000_000),
-            min_frac: mk_ratio(5, 100),
-            min_efficacy: mk_ratio(1, 1_000),
+            min_frac: const { const_ratio(5, 100) },
+            min_efficacy: const { const_ratio(1, 1_000) },
         }
     }
 }
@@ -659,5 +671,44 @@ impl CutSettings {
             families: FamilyMask::standard(),
             ..Self::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::model::ratio;
+
+    use crate::settings;
+
+    #[test]
+    fn default_ratios_match_exact_constructors() {
+        let cfg = settings::CutSettings::default();
+
+        assert_eq!(
+            cfg.selection.min_efficacy,
+            ratio::Ratio::new(1, 10_000).unwrap()
+        );
+        assert_eq!(
+            cfg.gomory.fractions.away,
+            ratio::Ratio::new(1, 100).unwrap()
+        );
+        assert_eq!(
+            cfg.gomory.fractions.away_rhs,
+            ratio::Ratio::new(1, 100).unwrap()
+        );
+        assert_eq!(
+            cfg.gomory.multipliers.min_weight,
+            ratio::Ratio::new(1, 10_000).unwrap()
+        );
+        assert_eq!(
+            cfg.gomory.limits.min_efficacy,
+            ratio::Ratio::new(1, 1_000_000).unwrap()
+        );
+        assert_eq!(
+            cfg.implied.min_efficacy,
+            ratio::Ratio::new(1, 10_000).unwrap()
+        );
+        assert_eq!(cfg.cglp.min_frac, ratio::Ratio::new(5, 100).unwrap());
+        assert_eq!(cfg.cglp.min_efficacy, ratio::Ratio::new(1, 1_000).unwrap());
     }
 }

@@ -9,22 +9,52 @@ use milp_cuts::cut;
 use milp_exact::number;
 use milp_lp::{basis, completion, solver};
 
+use crate::config::types;
 use crate::metrics;
 use crate::node::{self, candidate, spawn, state, store, worker};
+
+pub(crate) fn is_exact_integral_rejection(
+    certified: types::CertifiedMode,
+    rejection: Option<&candidate::RejectionReason>,
+) -> bool {
+    let exact_rejected = matches!(
+        rejection,
+        Some(
+            candidate::RejectionReason::Completion(
+                completion::CompletionStatus::Infeasible | completion::CompletionStatus::Cutoff
+            ) | candidate::RejectionReason::ProblemViolation(_)
+                | candidate::RejectionReason::Cutoff
+                | candidate::RejectionReason::HeldLevelViolated { .. }
+                | candidate::RejectionReason::LazyViolated
+        )
+    );
+    exact_rejected
+        && (!certified.is_on()
+            || matches!(
+                rejection,
+                Some(
+                    candidate::RejectionReason::Completion(
+                        completion::CompletionStatus::Infeasible
+                            | completion::CompletionStatus::Cutoff
+                    ) | candidate::RejectionReason::Cutoff
+                        | candidate::RejectionReason::ProblemViolation(_)
+                )
+            ))
+}
 
 pub(crate) fn fallback_or_pause_node(
     spec: &node::NodeRunSpec<'_>,
     node: &store::NodeRecord,
     worker: &mut worker::WorkerState,
     cancel: Option<&AtomicBool>,
-    node_lb: number::Rational,
+    node_lb: Option<number::Rational>,
     emitted_cuts: &mut Vec<cut::Cut>,
 ) -> node::NodeStepKind {
     if let Some(children) = spawn::fallback_branch_children(
         &spec.ctx.problems.problem,
         &worker.relaxation.trail,
         node,
-        &node_lb,
+        node_lb.as_ref(),
         &mut worker.runtime.node_allocator,
     ) && (children.len() == 2 || (!spec.cfg.runtime.certified.is_on() && !children.is_empty()))
     {
@@ -104,30 +134,7 @@ pub(crate) fn fallback_or_pause_node(
             worker.pending.metrics.tree.processed.saturating_add(1);
         return node::NodeStepKind::LazyReenqueue { child };
     }
-    let exact_rejected = matches!(
-        res.rejection,
-        Some(
-            candidate::RejectionReason::Completion(
-                completion::CompletionStatus::Infeasible | completion::CompletionStatus::Cutoff
-            ) | candidate::RejectionReason::ProblemViolation(_)
-                | candidate::RejectionReason::Cutoff
-                | candidate::RejectionReason::HeldLevelViolated { .. }
-                | candidate::RejectionReason::LazyViolated
-        )
-    );
-    if exact_rejected
-        && (!spec.cfg.runtime.certified.is_on()
-            || matches!(
-                res.rejection,
-                Some(
-                    candidate::RejectionReason::Completion(
-                        completion::CompletionStatus::Infeasible
-                            | completion::CompletionStatus::Cutoff
-                    ) | candidate::RejectionReason::Cutoff
-                        | candidate::RejectionReason::ProblemViolation(_)
-                )
-            ))
-    {
+    if is_exact_integral_rejection(spec.cfg.runtime.certified, res.rejection.as_ref()) {
         worker.pending.metrics.tree.processed =
             worker.pending.metrics.tree.processed.saturating_add(1);
         worker.pending.metrics.tree.pruned = worker.pending.metrics.tree.pruned.saturating_add(1);
@@ -170,6 +177,7 @@ pub(crate) fn evaluate_candidate_with_limit(
         ctx.objective.active_level,
     )
     .with_held(&ctx.objective.held_limits)
+    .with_exact_held(&ctx.objective.exact_held_limits)
     .with_cancel(cancel);
     eval_ctx.limits.pivot_limit = pivot_limit;
     if let (Some(rm), Some(rs)) = (&ctx.raw.raw_model, &ctx.raw.rescale) {

@@ -21,8 +21,8 @@ use milp_core::{clock, domain};
 use milp_exact::number;
 use milp_lp::basis;
 
-use crate::config::{self, types};
-use crate::node::store_keys;
+use crate::config;
+use crate::node::{store_keys, store_ops};
 
 const NODE_HEADER_BYTES: u64 = 128;
 const BOUND_DELTA_BYTES: u64 = 24;
@@ -78,7 +78,7 @@ pub enum NodeStatus {
     Branched,
     /// Closed by infeasibility, cutoff, or integrality.
     Fathomed,
-    /// Subsumed by a [`types::RestartScope::RestartRoot`] formulation restart.
+    /// Subsumed by a [`config::types::RestartScope::RestartRoot`] formulation restart.
     Subsumed,
 }
 
@@ -144,8 +144,8 @@ impl NodeBoundDelta {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeBound {
-    /// Exact dual lower bound inherited or computed for this node.
-    pub lower: number::Rational,
+    /// Exact dual lower bound inherited or computed for this node (`None` represents `-inf`).
+    pub lower: Option<number::Rational>,
     /// Floating-point pseudo-objective estimate used purely for steering/plunging.
     pub estimate: f64,
 }
@@ -193,7 +193,7 @@ impl NodeRecord {
     #[must_use]
     pub fn new(
         id: NodeId,
-        lower_bound: number::Rational,
+        lower_bound: Option<number::Rational>,
         estimate: f64,
         depth: u32,
         generation: u16,
@@ -270,8 +270,8 @@ pub struct PausedTask {
     pub worker: clock::WorkerId,
     /// Owned node identifier.
     pub node_id: NodeId,
-    /// Exact dual lower bound on the paused node.
-    pub lower_bound: number::Rational,
+    /// Exact dual lower bound on the paused node (`None` represents `-inf`).
+    pub lower_bound: Option<number::Rational>,
     /// Depth of the paused node.
     pub depth: u32,
     /// Restart generation in which the paused node was opened.
@@ -288,7 +288,7 @@ impl PausedTask {
     pub fn new(
         worker: clock::WorkerId,
         node_id: NodeId,
-        lower_bound: number::Rational,
+        lower_bound: Option<number::Rational>,
         depth: u32,
         generation: u16,
         kind: PausedTaskKind,
@@ -332,41 +332,41 @@ impl WorkerNodeAllocator {
 }
 
 #[derive(Clone, Debug, Default)]
-struct FrontierQueues {
-    frontier: BTreeMap<NodeId, NodeRecord>,
-    best_bound_idx: BTreeSet<store_keys::BestBoundKey>,
-    soft_dfs_idx: BTreeSet<store_keys::SoftDfsKey>,
-    plunge_up_idx: BTreeSet<store_keys::PlungeUpKey>,
+pub(super) struct FrontierQueues {
+    pub(super) frontier: BTreeMap<NodeId, NodeRecord>,
+    pub(super) best_bound_idx: BTreeSet<store_keys::BestBoundKey>,
+    pub(super) soft_dfs_idx: BTreeSet<store_keys::SoftDfsKey>,
+    pub(super) plunge_up_idx: BTreeSet<store_keys::PlungeUpKey>,
 }
 
 #[derive(Clone, Debug, Default)]
-struct InFlightNodes {
-    active: BTreeMap<NodeId, NodeRecord>,
-    paused: BTreeMap<clock::WorkerId, PausedTask>,
+pub(super) struct InFlightNodes {
+    pub(super) active: BTreeMap<NodeId, NodeRecord>,
+    pub(super) paused: BTreeMap<clock::WorkerId, PausedTask>,
 }
 
 #[derive(Clone, Debug, Default)]
-struct StoreBounds {
-    order: SelectionOrder,
-    published_global_lb: Option<number::Rational>,
+pub(super) struct StoreBounds {
+    pub(super) order: SelectionOrder,
+    pub(super) published_global_lb: Option<number::Rational>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct StoreAccounting {
-    tree_bytes: u64,
-    peak_bytes: u64,
-    generation: u16,
-    plunge_switches: u64,
+pub(super) struct StoreAccounting {
+    pub(super) tree_bytes: u64,
+    pub(super) peak_bytes: u64,
+    pub(super) generation: u16,
+    pub(super) plunge_switches: u64,
 }
 
 /// Memory-aware open-node frontier and paused-task store conserving the global dual lower bound.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct NodeStore {
-    queues: FrontierQueues,
-    in_flight: InFlightNodes,
-    bounds: StoreBounds,
-    accounting: StoreAccounting,
+    pub(super) queues: FrontierQueues,
+    pub(super) in_flight: InFlightNodes,
+    pub(super) bounds: StoreBounds,
+    pub(super) accounting: StoreAccounting,
 }
 
 impl Default for NodeStore {
@@ -449,30 +449,30 @@ impl NodeStore {
         self.accounting.tree_bytes >= memory.limit.bytes()
     }
 
-    /// Returns the minimum exact lower bound across all open frontier, active, and paused nodes.
+    /// Returns the minimum exact lower bound across all open frontier, active, and paused nodes
+    /// (`None` if the store is empty or any open node still has an unproven `-inf` lower bound).
     #[must_use]
     pub fn min_open_lower_bound(&self) -> Option<number::Rational> {
-        self.queues
-            .best_bound_idx
-            .first()
-            .map(|k| &k.lower_bound)
-            .into_iter()
-            .chain(self.in_flight.active.values().map(|n| &n.bound.lower))
-            .chain(self.in_flight.paused.values().map(|t| &t.lower_bound))
-            .min()
-            .cloned()
+        match self.open_lower_bound_status() {
+            store_ops::OpenLowerBound::OpenFinite(lb) => Some(lb),
+            store_ops::OpenLowerBound::EmptyTree | store_ops::OpenLowerBound::OpenUnproven => None,
+        }
     }
 
     /// Returns the published global dual lower bound obeying `GlobalLowerBoundConservation`.
     #[must_use]
     pub fn global_lower_bound(&self) -> Option<number::Rational> {
-        match (
-            &self.bounds.published_global_lb,
-            self.min_open_lower_bound(),
-        ) {
-            (Some(sealed), Some(min_open)) => Some(sealed.clone().max(min_open)),
-            (Some(sealed), None) => Some(sealed.clone()),
-            (None, min_open) => min_open,
+        match self.open_lower_bound_status() {
+            store_ops::OpenLowerBound::OpenUnproven => None,
+            store_ops::OpenLowerBound::OpenFinite(min_open) => Some(
+                self.bounds
+                    .published_global_lb
+                    .as_ref()
+                    .filter(|sealed| **sealed > min_open)
+                    .cloned()
+                    .unwrap_or(min_open),
+            ),
+            store_ops::OpenLowerBound::EmptyTree => self.bounds.published_global_lb.clone(),
         }
     }
 
@@ -607,238 +607,5 @@ impl NodeStore {
         self.add_bytes(bytes);
 
         Some(task)
-    }
-
-    /// Moves a paused task back into the open frontier (e.g., on restart or cancellation),
-    /// conserving `published_global_lb`.
-    pub fn return_paused_to_frontier(
-        &mut self,
-        worker: clock::WorkerId,
-        mut node: NodeRecord,
-        memory: &config::MemoryConfig,
-    ) -> Option<PausedTask> {
-        let task = self.in_flight.paused.remove(&worker)?;
-        self.sub_bytes(task.declared_bytes);
-        node.tree.status = NodeStatus::Frontier;
-        self.push_frontier(node, memory);
-
-        Some(task)
-    }
-
-    /// Clears and returns a worker's paused task when resumed or completed.
-    pub fn take_paused(&mut self, worker: clock::WorkerId) -> Option<PausedTask> {
-        let task = self.in_flight.paused.remove(&worker)?;
-        self.sub_bytes(task.declared_bytes);
-        self.recompute_global_lb(None);
-
-        Some(task)
-    }
-
-    /// Prunes all frontier and paused nodes dominated by `cutoff`, returning the count pruned and
-    /// conserving the global lower bound.
-    pub fn prune_above(&mut self, cutoff: &number::Rational, mode: CutPruneMode) -> usize {
-        self.prune_above_collecting(cutoff, mode).len()
-    }
-
-    /// Prunes all frontier and paused nodes dominated by `cutoff`, returning the pruned [`NodeId`]s
-    /// in deterministic order while conserving the global lower bound.
-    pub fn prune_above_collecting(
-        &mut self,
-        cutoff: &number::Rational,
-        mode: CutPruneMode,
-    ) -> Vec<NodeId> {
-        let is_dominated = |lb: &number::Rational| -> bool {
-            match mode {
-                CutPruneMode::AtOrAbove => lb >= cutoff,
-                CutPruneMode::StrictlyAbove => lb > cutoff,
-            }
-        };
-
-        let mut drop_frontier: Vec<NodeId> = self
-            .queues
-            .best_bound_idx
-            .iter()
-            .rev()
-            .take_while(|k| is_dominated(&k.lower_bound))
-            .map(|k| k.id)
-            .collect();
-        drop_frontier.sort();
-        let mut pruned_ids = Vec::with_capacity(drop_frontier.len());
-        for id in drop_frontier {
-            if let Some(node) = self.queues.frontier.remove(&id) {
-                self.queues
-                    .best_bound_idx
-                    .remove(&store_keys::best_bound_key(&node));
-                self.queues
-                    .soft_dfs_idx
-                    .remove(&store_keys::soft_dfs_key(&node));
-                self.queues
-                    .plunge_up_idx
-                    .remove(&store_keys::plunge_up_key(&node));
-                self.sub_bytes(node.declared_bytes());
-                pruned_ids.push(id);
-            }
-        }
-
-        let drop_paused: Vec<clock::WorkerId> = self
-            .in_flight
-            .paused
-            .iter()
-            .filter(|(_, task)| is_dominated(&task.lower_bound))
-            .map(|(&w, _)| w)
-            .collect();
-        for w in drop_paused {
-            if let Some(task) = self.in_flight.paused.remove(&w) {
-                self.sub_bytes(task.declared_bytes);
-                pruned_ids.push(task.node_id);
-            }
-        }
-
-        self.recompute_global_lb(Some(cutoff));
-
-        pruned_ids
-    }
-
-    /// Recomputes and returns the conserved global lower bound using optional `incumbent_bound`
-    /// when no open or paused nodes remain.
-    pub fn conserve_global_lower_bound(
-        &mut self,
-        incumbent_bound: Option<&number::Rational>,
-    ) -> Option<number::Rational> {
-        self.recompute_global_lb(incumbent_bound);
-        self.bounds.published_global_lb.clone()
-    }
-
-    /// Applies a search-tree restart transition (`CleanFrontier` or `RestartRoot`), returning the
-    /// number of nodes subsumed or refreshed.
-    pub fn apply_restart(
-        &mut self,
-        scope: types::RestartScope,
-        memory: &config::MemoryConfig,
-        incumbent_bound: Option<&number::Rational>,
-    ) -> usize {
-        self.recompute_global_lb(incumbent_bound);
-        self.accounting.generation = self.accounting.generation.saturating_add(1);
-
-        match scope {
-            types::RestartScope::CleanFrontier => {
-                let mut touched = 0_usize;
-                for node in self.queues.frontier.values_mut() {
-                    node.tree.generation = self.accounting.generation;
-                    touched = touched.saturating_add(1);
-                }
-                for task in self.in_flight.paused.values_mut() {
-                    task.generation = self.accounting.generation;
-                    touched = touched.saturating_add(1);
-                }
-                touched
-            }
-            types::RestartScope::RestartRoot => {
-                let subsumed = self
-                    .queues
-                    .frontier
-                    .len()
-                    .saturating_add(self.in_flight.paused.len())
-                    .saturating_add(self.in_flight.active.len());
-                let conserved_lb = self
-                    .bounds
-                    .published_global_lb
-                    .clone()
-                    .or_else(|| incumbent_bound.cloned())
-                    .unwrap_or_else(number::Rational::zero);
-
-                self.queues.frontier.clear();
-                self.queues.best_bound_idx.clear();
-                self.queues.soft_dfs_idx.clear();
-                self.queues.plunge_up_idx.clear();
-                self.in_flight.active.clear();
-                self.in_flight.paused.clear();
-                self.accounting.tree_bytes = 0;
-
-                let root = NodeRecord::new(
-                    NodeId::new(
-                        clock::WorkerId::MAIN,
-                        u64::from(self.accounting.generation) << 32,
-                    ),
-                    conserved_lb,
-                    0.0,
-                    0,
-                    self.accounting.generation,
-                    space_node::Lineage::default(),
-                    Vec::new(),
-                );
-                self.push_frontier(root, memory);
-                subsumed
-            }
-        }
-    }
-
-    /// Returns whether warm-start basis snapshots should be kept given current declared bytes.
-    #[must_use]
-    pub fn should_retain_basis(&self, memory: &config::MemoryConfig) -> bool {
-        match memory.warm_retention {
-            types::WarmBasisPolicy::Always => true,
-            types::WarmBasisPolicy::Never => false,
-            types::WarmBasisPolicy::BelowSoft => self.accounting.tree_bytes <= memory.soft_bytes(),
-        }
-    }
-
-    fn pick_next_id_with(&self, order: SelectionOrder) -> Option<NodeId> {
-        match order {
-            SelectionOrder::BestBound => self.queues.best_bound_idx.first().map(|k| k.id),
-            SelectionOrder::SoftDfs => self.queues.soft_dfs_idx.first().map(|k| k.id.0),
-        }
-    }
-
-    fn update_selection_order(&mut self, memory: &config::MemoryConfig) {
-        let soft = memory.soft_bytes();
-        match (self.bounds.order, memory.switch_policy) {
-            (_, types::DfsSwitchPolicy::Off) => {
-                self.bounds.order = SelectionOrder::BestBound;
-            }
-            (
-                SelectionOrder::BestBound,
-                types::DfsSwitchPolicy::OneWay | types::DfsSwitchPolicy::Hysteretic,
-            ) if self.accounting.tree_bytes > soft => {
-                self.bounds.order = SelectionOrder::SoftDfs;
-                self.accounting.plunge_switches = self.accounting.plunge_switches.saturating_add(1);
-            }
-            (SelectionOrder::SoftDfs, types::DfsSwitchPolicy::Hysteretic)
-                if self.accounting.tree_bytes < soft / 2 =>
-            {
-                self.bounds.order = SelectionOrder::BestBound;
-            }
-            _ => {}
-        }
-    }
-
-    fn add_bytes(&mut self, bytes: u64) {
-        self.accounting.tree_bytes = self.accounting.tree_bytes.saturating_add(bytes);
-        if self.accounting.tree_bytes > self.accounting.peak_bytes {
-            self.accounting.peak_bytes = self.accounting.tree_bytes;
-        }
-    }
-
-    fn sub_bytes(&mut self, bytes: u64) {
-        self.accounting.tree_bytes = self.accounting.tree_bytes.saturating_sub(bytes);
-    }
-
-    fn recompute_global_lb(&mut self, incumbent_bound: Option<&number::Rational>) {
-        let candidate = match (self.min_open_lower_bound(), incumbent_bound) {
-            (Some(min_open), Some(inc)) => Some(min_open.min(inc.clone())),
-            (Some(min_open), None) => Some(min_open),
-            (None, Some(inc)) => Some(inc.clone()),
-            (None, None) => None,
-        };
-        if let Some(next_lb) = candidate {
-            let tighter = self
-                .bounds
-                .published_global_lb
-                .as_ref()
-                .is_none_or(|cur| next_lb > *cur);
-            if tighter {
-                self.bounds.published_global_lb = Some(next_lb);
-            }
-        }
     }
 }

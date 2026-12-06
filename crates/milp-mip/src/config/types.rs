@@ -86,6 +86,8 @@ impl FeatureSwitch {
 pub struct PerMille(u32);
 
 impl PerMille {
+    /// Zero per mille (`0`).
+    pub const ZERO: Self = Self(0);
     /// Minimum permitted value (`0`).
     pub const MIN: u32 = 0;
     /// Maximum permitted value (`1_000`).
@@ -98,6 +100,13 @@ impl PerMille {
         }
 
         Ok(Self(value))
+    }
+
+    pub(crate) const fn const_or_zero(value: u32) -> Self {
+        match Self::new(value) {
+            Ok(v) => v,
+            Err(_) => Self::ZERO,
+        }
     }
 
     /// Returns the raw `u32` value in `0..=1_000`.
@@ -140,6 +149,13 @@ impl RatioPpm {
         }
 
         Ok(Self(value))
+    }
+
+    pub(crate) const fn const_or_one(value: u32) -> Self {
+        match Self::new(value) {
+            Ok(v) => v,
+            Err(_) => Self::ONE,
+        }
     }
 
     /// Returns the raw `u32` value in `0..=1_000_000`.
@@ -303,6 +319,26 @@ macro_rules! checked_bounded_int {
             }
         }
     };
+    (
+        $(#[$meta:meta])*
+        pub struct $Name:ident($ty:ty), field = $field:literal, min = $min:expr, max = $max:expr, default = $default:expr;
+    ) => {
+        checked_bounded_int! {
+            $(#[$meta])*
+            pub struct $Name($ty), field = $field, min = $min, max = $max;
+        }
+
+        impl $Name {
+            /// Default calibrated value.
+            pub const DEFAULT: Self = Self($default);
+        }
+
+        impl Default for $Name {
+            fn default() -> Self {
+                Self::DEFAULT
+            }
+        }
+    };
 }
 
 checked_bounded_int! {
@@ -370,201 +406,34 @@ checked_bounded_int! {
     pub struct ShiftCap(u32), field = "shift_cap", min = 0, max = 30;
 }
 
-/// Checked positive observation threshold (`1..=1_000`) for pseudocost reliability.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct ReliabilityThreshold(u32);
-
-impl ReliabilityThreshold {
-    /// Minimum threshold (`0`, disabling reliability probing).
-    pub const MIN: u32 = 0;
-    /// Maximum threshold (`1_000`).
-    pub const MAX: u32 = 1_000;
-    /// Default threshold (`4` observations per side).
-    pub const DEFAULT: Self = Self(4);
-
-    /// Constructs a checked reliability observation threshold in `0..=1_000`.
-    pub const fn new(observations: u32) -> Result<Self, ConfigError> {
-        if observations > Self::MAX {
-            return Err(ConfigError::CountOutOfRange {
-                field: "reliability",
-                value: observations as u64,
-                min: Self::MIN as u64,
-                max: Self::MAX as u64,
-            });
-        }
-
-        Ok(Self(observations))
-    }
-
-    /// Returns the raw `u32` observation count.
-    #[must_use]
-    pub const fn get(self) -> u32 {
-        self.0
-    }
+checked_bounded_int! {
+    /// Checked positive observation threshold (`0..=1_000`) for pseudocost reliability.
+    pub struct ReliabilityThreshold(u32), field = "reliability", min = 0, max = 1_000, default = 4;
 }
 
-impl Default for ReliabilityThreshold {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
+checked_bounded_int! {
+    /// Checked non-negative candidate count for branching lookahead (`0..=1_024`).
+    pub struct LookaheadCap(u32), field = "lookahead", min = 0, max = 1_024, default = 8;
 }
-
-/// Checked non-negative candidate count for branching lookahead (`0..=1_024`).
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct LookaheadCap(u32);
 
 impl LookaheadCap {
-    /// Minimum lookahead (`0`, disabling strong-branching lookahead).
-    pub const MIN: u32 = 0;
-    /// Maximum lookahead (`1_024`).
-    pub const MAX: u32 = 1_024;
-    /// Default lookahead (`8` consecutive non-improving probes).
-    pub const DEFAULT: Self = Self(8);
-
-    /// Constructs a checked lookahead cap in `0..=1_024`.
-    pub const fn new(candidates: u32) -> Result<Self, ConfigError> {
-        if candidates > Self::MAX {
-            return Err(ConfigError::CountOutOfRange {
-                field: "lookahead",
-                value: candidates as u64,
-                min: Self::MIN as u64,
-                max: Self::MAX as u64,
-            });
-        }
-
-        Ok(Self(candidates))
-    }
-
-    /// Returns the raw candidate cap.
-    #[must_use]
-    pub const fn get(self) -> u32 {
-        self.0
-    }
+    /// Zero lookahead (`0`, disabling strong-branching lookahead).
+    pub const ZERO: Self = Self(0);
 }
 
-impl Default for LookaheadCap {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
+checked_bounded_int! {
+    /// Checked simplex pivot cap (`0..=10_000_000`).
+    pub struct PivotCap(u32), field = "pivot_cap", min = 0, max = 10_000_000;
 }
 
-/// Checked simplex pivot cap (`0..=10_000_000`).
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct PivotCap(u32);
-
-impl PivotCap {
-    /// Minimum pivot cap (`0`).
-    pub const MIN: u32 = 0;
-    /// Maximum pivot cap (`10_000_000`).
-    pub const MAX: u32 = 10_000_000;
-
-    /// Constructs a checked pivot cap in `0..=10_000_000`.
-    pub const fn new(pivots: u32) -> Result<Self, ConfigError> {
-        if pivots > Self::MAX {
-            return Err(ConfigError::CountOutOfRange {
-                field: "pivot_cap",
-                value: pivots as u64,
-                min: Self::MIN as u64,
-                max: Self::MAX as u64,
-            });
-        }
-
-        Ok(Self(pivots))
-    }
-
-    /// Returns the raw `u32` pivot cap.
-    #[must_use]
-    pub const fn get(self) -> u32 {
-        self.0
-    }
+checked_bounded_int! {
+    /// Checked presolve round cap (`1..=1_024`).
+    pub struct PresolveRounds(u32), field = "presolve_rounds", min = 1, max = 1_024, default = 32;
 }
 
-/// Checked presolve round cap (`1..=1_024`).
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct PresolveRounds(u32);
-
-impl PresolveRounds {
-    /// Minimum permitted round cap (`1`).
-    pub const MIN: u32 = 1;
-    /// Maximum permitted round cap (`1_024`).
-    pub const MAX: u32 = 1_024;
-    /// Default round cap (`32`).
-    pub const DEFAULT: Self = Self(32);
-
-    /// Constructs a checked presolve round cap in `1..=1_024`.
-    pub const fn new(rounds: u32) -> Result<Self, ConfigError> {
-        if rounds < Self::MIN || rounds > Self::MAX {
-            return Err(ConfigError::CountOutOfRange {
-                field: "presolve_rounds",
-                value: rounds as u64,
-                min: Self::MIN as u64,
-                max: Self::MAX as u64,
-            });
-        }
-
-        Ok(Self(rounds))
-    }
-
-    /// Returns the raw round cap.
-    #[must_use]
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-}
-
-impl Default for PresolveRounds {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
-
-/// Checked presolve nonzero effort multiplier (`1..=1_024`).
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct PresolveEffort(u32);
-
-impl PresolveEffort {
-    /// Minimum permitted effort multiplier (`1`).
-    pub const MIN: u32 = 1;
-    /// Maximum permitted effort multiplier (`1_024`).
-    pub const MAX: u32 = 1_024;
-    /// Default effort multiplier (`24`).
-    pub const DEFAULT: Self = Self(24);
-
-    /// Constructs a checked effort multiplier in `1..=1_024`.
-    pub const fn new(effort: u32) -> Result<Self, ConfigError> {
-        if effort < Self::MIN || effort > Self::MAX {
-            return Err(ConfigError::CountOutOfRange {
-                field: "presolve_effort",
-                value: effort as u64,
-                min: Self::MIN as u64,
-                max: Self::MAX as u64,
-            });
-        }
-
-        Ok(Self(effort))
-    }
-
-    /// Returns the raw effort multiplier.
-    #[must_use]
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-}
-
-impl Default for PresolveEffort {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
+checked_bounded_int! {
+    /// Checked presolve nonzero effort multiplier (`1..=1_024`).
+    pub struct PresolveEffort(u32), field = "presolve_effort", min = 1, max = 1_024, default = 24;
 }
 
 /// Policy controlling hybrid branching signals when combining pseudocosts with conflict/closure scores.

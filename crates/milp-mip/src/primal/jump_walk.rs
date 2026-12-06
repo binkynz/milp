@@ -521,9 +521,9 @@ pub(crate) fn run_jump_walk(
         }
 
         // Local minimum (`good_cols` empty): increment weights on violated rows only and escape.
-        let (halved, bump_cost) = inc_rows.bump_broken_weights(cfg.weight_cap.max(2));
-        frame.record(clock::CounterFamily::Polish, bump_cost.max(1));
-        if halved {
+        let bump = inc_rows.bump_broken_weights(cfg.weight_cap.max(2));
+        frame.record(clock::CounterFamily::Polish, bump.reads.max(1));
+        if bump.cap_action == row_eval::WeightCapAction::Halved {
             for &col_slot in &movable_slots {
                 if let Some(shift) = scores.landings.get(col_slot).copied().flatten() {
                     let s = landing_score(&inc_rows, col_slot, shift);

@@ -106,7 +106,7 @@ impl Default for config::PresolveConfig {
             enabled: types::FeatureSwitch::On,
             rounds: types::PresolveRounds::DEFAULT,
             effort: types::PresolveEffort::DEFAULT,
-            least_removed: types::PerMille::new(100).unwrap_or_default(),
+            least_removed: const { types::PerMille::const_or_zero(100) },
             strengthen: types::FeatureSwitch::On,
             structure: types::FeatureSwitch::On,
         }
@@ -198,8 +198,8 @@ impl Default for config::ProbeConfig {
         Self {
             pivots: config::ProbePivotCaps::default(),
             budget: config::ProbeBudgetConfig::default(),
-            observation_target_ppm: types::RatioPpm::new(750_000).unwrap_or(types::RatioPpm::ONE),
-            min_sb_scale_ppm: types::RatioPpm::new(250_000).unwrap_or(types::RatioPpm::ONE),
+            observation_target_ppm: const { types::RatioPpm::const_or_one(750_000) },
+            min_sb_scale_ppm: const { types::RatioPpm::const_or_one(250_000) },
         }
     }
 }
@@ -342,7 +342,7 @@ impl Default for config::RinsPolicy {
     fn default() -> Self {
         Self {
             enabled: types::FeatureSwitch::On,
-            floor_per_mille: types::PerMille::new(250).unwrap_or_default(),
+            floor_per_mille: const { types::PerMille::const_or_zero(250) },
         }
     }
 }
@@ -360,7 +360,7 @@ impl Default for config::LocalSearchPolicy {
 impl Default for config::SubMipBudgetConfig {
     fn default() -> Self {
         Self {
-            share_per_mille: types::PerMille::new(250).unwrap_or_default(),
+            share_per_mille: const { types::PerMille::const_or_zero(250) },
             max_grains: const_work_factor(128),
             chunk_work: const_positive_work(16_384),
         }
@@ -372,7 +372,7 @@ impl Default for config::RestartConfig {
         Self {
             rule: types::RestartRule::default(),
             scope: types::RestartScope::CleanFrontier,
-            plunge_gap_per_mille: types::PerMille::new(20).unwrap_or_default(),
+            plunge_gap_per_mille: const { types::PerMille::const_or_zero(20) },
         }
     }
 }
@@ -426,7 +426,7 @@ impl Default for config::MemoryConfig {
     fn default() -> Self {
         Self {
             limit: types::TreeMemoryLimit::DEFAULT,
-            soft_per_mille: types::PerMille::new(500).unwrap_or_default(),
+            soft_per_mille: const { types::PerMille::const_or_zero(500) },
             switch_policy: types::DfsSwitchPolicy::Hysteretic,
             warm_retention: types::WarmBasisPolicy::BelowSoft,
         }

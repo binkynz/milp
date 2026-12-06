@@ -2,12 +2,24 @@
 
 use std::sync::Arc;
 
+use milp_core::domain;
+#[cfg(feature = "vipr")]
+use milp_core::exec;
 use milp_core::model::{builder, column, level, row};
 use milp_core::space::{node as space_node, validity};
 use milp_exact::number;
+use milp_lp::structure;
+use milp_presolve::postsolve;
 
 use crate::config;
+use crate::config::types;
+#[cfg(feature = "vipr")]
+use crate::metrics;
+use crate::node::{reduced_costs, state};
+use crate::schedule::restart;
 use crate::solve::{self, holds};
+#[cfg(feature = "vipr")]
+use crate::vipr;
 
 #[test]
 fn hold_table_enforces_drop_cascade_and_no_stale_cut_leakage() {
@@ -142,4 +154,156 @@ fn lex_orchestrator_solves_two_level_mip_with_exact_hold() {
         outcome.levels.level_values.get(1),
         Some(&number::Rational::from(0))
     );
+}
+
+#[test]
+fn restart_root_accounts_for_represolve_clock_delta() {
+    let mut b = builder::Builder::new();
+    let x = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let y = b.add_column(column::Column::binary().unwrap()).unwrap();
+    b.add_row(row::Row::at_least(
+        vec![(x, 1), (y, 1)],
+        1,
+        row::Origin::Model(row::Tag::new(0)),
+    ))
+    .unwrap();
+    b.add_row(row::Row::at_most(
+        vec![(x, 2), (y, 3)],
+        4,
+        row::Origin::Model(row::Tag::new(1)),
+    ))
+    .unwrap();
+    let obj = b.objective(vec![(x, 1), (y, 2)]).unwrap();
+    b.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let prob = Arc::new(b.build());
+    let l0 = level::Id::new(0);
+    let ctx = state::LevelContext::new(
+        Arc::clone(&prob),
+        prob,
+        Arc::new(postsolve::Postsolve::identity()),
+        &structure::Structure::new(),
+        l0,
+        Vec::new(),
+    );
+    let cfg = config::EngineConfig::default();
+    let mut shared = state::SharedState::new(ctx.problems.problem.columns().len(), &cfg);
+    shared
+        .tree
+        .global_fixings
+        .push(reduced_costs::GlobalFixing {
+            column: x,
+            side: domain::Side::Lower,
+            value: 1,
+            validity: ctx.problems.problem.validity(),
+        });
+
+    let out = restart::execute_restart(
+        types::RestartScope::RestartRoot,
+        &cfg,
+        &ctx,
+        &mut shared,
+        None,
+        None,
+    );
+    match out {
+        restart::RestartOutcome::Restarted {
+            presolve_raw,
+            clock_delta,
+            ..
+        }
+        | restart::RestartOutcome::ProvenInfeasible {
+            presolve_raw,
+            clock_delta,
+        } => {
+            assert!(presolve_raw > 0);
+            assert_eq!(clock_delta.raw_units(), presolve_raw);
+        }
+    }
+}
+
+#[test]
+fn hold_table_enforces_exact_rational_limits_without_i128_loss() {
+    let huge = number::Rational::from(1_i128 << 80) * number::Rational::from(1_i128 << 80);
+    let frac = number::Rational::new(1, 2).unwrap();
+    let val = huge.clone() + frac;
+
+    let mut table = holds::HoldTable::new(2, 1);
+    let rec = table
+        .install_hold(
+            0,
+            level::Rule::Exact,
+            holds::LevelStatus::Optimal,
+            holds::Combination::Sum,
+            &[(Some(val.clone()), holds::Participation::Taking)],
+        )
+        .unwrap();
+    assert_eq!(rec.limits.first(), Some(&val));
+
+    let exact_pairs = table.active_exact_holds_for_component(0, 1);
+    assert_eq!(exact_pairs.len(), 1);
+    assert_eq!(exact_pairs.first().map(|(_, limit)| limit), Some(&val));
+
+    // Negative exact overflow below i128::MIN preserves exact rational held limit.
+    let mut neg_table = holds::HoldTable::new(2, 1);
+    let neg_val = -huge - number::Rational::from(5);
+    let neg_rec = neg_table
+        .install_hold(
+            0,
+            level::Rule::Absolute { amount: 2 },
+            holds::LevelStatus::Optimal,
+            holds::Combination::Sum,
+            &[(Some(neg_val.clone()), holds::Participation::Taking)],
+        )
+        .unwrap();
+    let expected_limit = neg_val + number::Rational::from(2);
+    assert_eq!(neg_rec.limits.first(), Some(&expected_limit));
+    let neg_pairs = neg_table.active_exact_holds_for_component(0, 1);
+    assert_eq!(
+        neg_pairs.first().map(|(_, limit)| limit),
+        Some(&expected_limit)
+    );
+}
+
+#[cfg(feature = "vipr")]
+#[test]
+fn budget_capped_vipr_emission_reports_budget_capped_without_error() {
+    let mut b = builder::Builder::new();
+    let x = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let obj = b.objective(vec![(x, 1)]).unwrap();
+    b.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let problem = b.build();
+
+    let cfg = config::EngineConfig::certified_with_cap(8);
+    let mut rec = vipr::ViprRecorder::new(
+        &problem,
+        level::Id::new(0),
+        &cfg,
+        &exec::Execution::Inline,
+        None,
+    )
+    .unwrap();
+    let mut res = solve::LevelResult::new(
+        solve::LevelVerdict::Unknown,
+        solve::StopReason::WorkLimit,
+        metrics::SearchMetrics::default(),
+    );
+    super::level_state::emit_vipr_into_result(&mut rec, None, None, None, &mut res).unwrap();
+    assert_eq!(res.vipr_status, vipr::ViprStatus::BudgetCapped);
+    assert!(res.vipr_proof.is_none());
 }

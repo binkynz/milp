@@ -26,6 +26,21 @@ const BANDIT_EXPLORE_NUM: u64 = 250_000_000_000;
 const GUIDED_INCUMBENT_BONUS: u64 = 150_000;
 const EFFICIENCY_BONUS: u64 = 50_000;
 const DEFAULT_LEDGER: HeuristicLedger = HeuristicLedger::with_prior(1, 2);
+const STALL_BOOST_BASE: u64 = 100;
+const STALL_BOOST_STEP: u64 = 25;
+const STALL_MIN_COOLDOWN_DIVISOR: u64 = 4;
+const AGILE_COOLDOWN_NUM: u64 = 3;
+const AGILE_COOLDOWN_DEN: u64 = 4;
+const FAIL_BACKOFF_MAX_SHIFT: u32 = 4;
+const PER_MILLE_SCALE: u128 = 1_000;
+const WALK_LP_MULT: u64 = 2;
+const WALK_GRAIN_MIN_MULT: u64 = 16;
+const PUMP_GRAIN_ADD_MULT: u64 = 8;
+const PUMP_GRAIN_MIN_MULT: u64 = 16;
+const JUMP_GRAIN_MULT: u64 = 128;
+const SHIFT_GRAIN_MULT: u64 = 32;
+const DEFAULT_HEUR_GRAIN_MULT: u64 = 4;
+const BUDGET_MISS_BACKOFF_CAP: u32 = 3;
 
 /// Identifiers of all primal heuristics managed by [`HeuristicManager`].
 #[non_exhaustive]
@@ -98,22 +113,8 @@ impl HeuristicId {
 
     /// Resolves a dense index back into a [`HeuristicId`].
     #[must_use]
-    pub const fn from_index(index: usize) -> Option<Self> {
-        match index {
-            0 => Some(Self::Rounding),
-            1 => Some(Self::ShiftPropagate),
-            2 => Some(Self::FeasibilityJump),
-            3 => Some(Self::CutoffJump),
-            4 => Some(Self::Breakout),
-            5 => Some(Self::Diving),
-            6 => Some(Self::RootSprint),
-            7 => Some(Self::FeasibilityPump),
-            8 => Some(Self::Rins),
-            9 => Some(Self::Rens),
-            10 => Some(Self::LocalBranching),
-            11 => Some(Self::Proximity),
-            _ => None,
-        }
+    pub fn from_index(index: usize) -> Option<Self> {
+        Self::ALL.get(index).copied()
     }
 
     /// Returns `true` when this heuristic relies solely on integer propagation or local walks
@@ -457,8 +458,10 @@ impl HeuristicManager {
             .stall_epochs()
             .min(schedule::STALL_BOOST_MAX_EPOCHS);
         if stall > 0 {
-            let denom = 100_u64.saturating_add(stall.saturating_mul(25));
-            cooldown = (cooldown.saturating_mul(100) / denom).max(base / 4).max(1);
+            let denom = STALL_BOOST_BASE.saturating_add(stall.saturating_mul(STALL_BOOST_STEP));
+            cooldown = (cooldown.saturating_mul(STALL_BOOST_BASE) / denom)
+                .max(base / STALL_MIN_COOLDOWN_DIVISOR)
+                .max(1);
         }
 
         // LP-pressure shift: throttle LP-heavy heuristics when heuristic LP share rises,
@@ -472,7 +475,7 @@ impl HeuristicManager {
                 .saturating_mul(u128::from(metrics::PPM_SCALE.saturating_add(pressure)));
             cooldown = u64::try_from(num / u128::from(metrics::PPM_SCALE)).unwrap_or(u64::MAX);
         } else if id.is_lp_free() && pressure > schedule::LP_PRESSURE_AGILE_PPM {
-            cooldown = (cooldown.saturating_mul(3) / 4).max(1);
+            cooldown = (cooldown.saturating_mul(AGILE_COOLDOWN_NUM) / AGILE_COOLDOWN_DEN).max(1);
         }
 
         // Failed-cost proportional cooldown: never let repeated failed calls consume
@@ -486,7 +489,7 @@ impl HeuristicManager {
                 || metrics_state.nodes_processed() >= schedule::EARLY_DIVE_NODE_WINDOW)
         {
             let avg_fail = ledger.work.failed_work_raw / ledger.counts.calls;
-            let mult = 1_u64 << ledger.counts.consecutive_misses.min(4);
+            let mult = 1_u64 << ledger.counts.consecutive_misses.min(FAIL_BACKOFF_MAX_SHIFT);
             cooldown = cooldown.max(
                 avg_fail
                     .saturating_mul(mult)
@@ -551,31 +554,41 @@ impl HeuristicManager {
             | HeuristicId::Rens
             | HeuristicId::LocalBranching
             | HeuristicId::Proximity => {
-                let scaled = u128::from(lp_context) * u128::from(share_num) / 1_000_u128;
+                let scaled = u128::from(lp_context) * u128::from(share_num) / PER_MILLE_SCALE;
                 u64::try_from(scaled)
                     .unwrap_or(u64::MAX)
                     .max(grain_raw)
                     .min(grain_raw.saturating_mul(cfg.submip.budget.max_grains.get()))
             }
-            HeuristicId::RootSprint | HeuristicId::Diving => lp_context
-                .saturating_mul(2)
-                .clamp(grain_raw.saturating_mul(16), schedule::ROOT_WALK_WORK_CAP),
-            HeuristicId::FeasibilityPump => lp_context
-                .saturating_mul(2)
-                .saturating_add(grain_raw.saturating_mul(8))
-                .clamp(grain_raw.saturating_mul(16), schedule::PUMP_WORK_CAP),
-            HeuristicId::FeasibilityJump | HeuristicId::CutoffJump => {
-                grain_raw.saturating_mul(128).min(schedule::JUMP_BUDGET_CAP)
+            HeuristicId::RootSprint | HeuristicId::Diving => {
+                lp_context.saturating_mul(WALK_LP_MULT).clamp(
+                    grain_raw.saturating_mul(WALK_GRAIN_MIN_MULT),
+                    schedule::ROOT_WALK_WORK_CAP,
+                )
             }
+            HeuristicId::FeasibilityPump => lp_context
+                .saturating_mul(WALK_LP_MULT)
+                .saturating_add(grain_raw.saturating_mul(PUMP_GRAIN_ADD_MULT))
+                .clamp(
+                    grain_raw.saturating_mul(PUMP_GRAIN_MIN_MULT),
+                    schedule::PUMP_WORK_CAP,
+                ),
+            HeuristicId::FeasibilityJump | HeuristicId::CutoffJump => grain_raw
+                .saturating_mul(JUMP_GRAIN_MULT)
+                .min(schedule::JUMP_BUDGET_CAP),
             HeuristicId::ShiftPropagate => grain_raw
-                .saturating_mul(32)
+                .saturating_mul(SHIFT_GRAIN_MULT)
                 .min(schedule::SHIFT_PROP_BUDGET_CAP),
-            _ => grain_raw.saturating_mul(4),
+            _ => grain_raw.saturating_mul(DEFAULT_HEUR_GRAIN_MULT),
         };
         let boosted = u128::from(base)
             .saturating_mul(u128::from(metrics::PPM_SCALE.saturating_add(rate_ppm)))
             / u128::from(metrics::PPM_SCALE);
-        let shift = ledger.counts.consecutive_misses.saturating_sub(1).min(3);
+        let shift = ledger
+            .counts
+            .consecutive_misses
+            .saturating_sub(1)
+            .min(BUDGET_MISS_BACKOFF_CAP);
 
         (u64::try_from(boosted).unwrap_or(u64::MAX) >> shift)
             .max(grain_raw.min(schedule::HEUR_BUDGET_FLOOR_CAP))

@@ -53,13 +53,15 @@ pub(crate) fn extract(
         .map(|ind| ind.row().get())
         .collect();
 
-    let owned_rows: Vec<(
-        row::Id,
-        Vec<(u32, i64)>,
-        Option<i128>,
-        Option<i128>,
-        clique::RowPlacement,
-    )> = problem
+    struct OwnedRowSlice {
+        id: row::Id,
+        terms: Vec<(u32, i64)>,
+        lower: Option<i128>,
+        upper: Option<i128>,
+        placement: clique::RowPlacement,
+    }
+
+    let owned_rows: Vec<OwnedRowSlice> = problem
         .rows()
         .iter()
         .map(|(r_id, listed)| {
@@ -75,27 +77,25 @@ pub(crate) fn extract(
                 clique::RowPlacement::Active
             };
 
-            (
-                r_id,
+            OwnedRowSlice {
+                id: r_id,
                 terms,
-                lo.map(i128::from),
-                hi.map(i128::from),
+                lower: lo.map(i128::from),
+                upper: hi.map(i128::from),
                 placement,
-            )
+            }
         })
         .collect();
 
     let col_view = working_row::ColumnView::new(&boxes, &opens, &kinds);
     let slices = || {
-        owned_rows
-            .iter()
-            .map(|(id, terms, lo, hi, placement)| clique::RowSlice {
-                id: *id,
-                terms,
-                lower: *lo,
-                upper: *hi,
-                placement: *placement,
-            })
+        owned_rows.iter().map(|slice| clique::RowSlice {
+            id: slice.id,
+            terms: &slice.terms,
+            lower: slice.lower,
+            upper: slice.upper,
+            placement: slice.placement,
+        })
     };
     let cancel = scheduler.cancel_token();
     let clique_table =
@@ -187,8 +187,11 @@ pub(crate) fn extract(
     }
 
     // Extract VUB records `variable <= factor * binary + offset` from 2-var rows.
-    for &(_, ref terms, lo_opt, hi_opt, placement) in &owned_rows {
-        if placement == clique::RowPlacement::Aside {
+    for slice in &owned_rows {
+        let terms = &slice.terms;
+        let lo_opt = slice.lower;
+        let hi_opt = slice.upper;
+        if slice.placement == clique::RowPlacement::Aside {
             continue;
         }
         if !scheduler.step_detection(1).is_continue() {
@@ -254,10 +257,10 @@ pub(crate) fn extract(
 
     // Export constraint locks per column.
     let mut locks = vec![working_row::Locks::default(); boxes.len()];
-    for &(_, ref terms, lo_opt, hi_opt, _) in &owned_rows {
-        let has_lo = working_row::SideBound::from_present(lo_opt.is_some());
-        let has_hi = working_row::SideBound::from_present(hi_opt.is_some());
-        for &(col_slot, coeff) in terms {
+    for slice in &owned_rows {
+        let has_lo = working_row::SideBound::from_present(slice.lower.is_some());
+        let has_hi = working_row::SideBound::from_present(slice.upper.is_some());
+        for &(col_slot, coeff) in &slice.terms {
             if let Ok(idx) = usize::try_from(col_slot)
                 && let Some(entry) = locks.get_mut(idx)
             {

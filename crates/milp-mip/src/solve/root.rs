@@ -13,7 +13,6 @@
 
 use std::sync::atomic::AtomicBool;
 
-use milp_core::model::level;
 use milp_core::space::{node as space_node, point};
 use milp_core::{clock, invariant};
 use milp_exact::number;
@@ -40,7 +39,7 @@ pub(crate) fn run_root_stage(
     let cancel_atomic = runtime.cancel.map(clock::CancelToken::as_atomic);
     let mut root_node = store::NodeRecord::new(
         store::NodeId::ROOT,
-        number::Rational::from(0),
+        None,
         0.0,
         0,
         0,
@@ -63,8 +62,19 @@ pub(crate) fn run_root_stage(
         st.shared.state.offer_incumbent(inc);
         level_state::refresh_after_incumbent(spec, st);
     }
+    if clock::CancelToken::any_cancelled(runtime.cancel) {
+        return Ok(Some(level_state::assemble_result(
+            spec,
+            st,
+            solve::StopReason::Cancelled,
+        )));
+    }
     if level_state::work_limit_reached(spec, st) {
-        return Ok(None);
+        return Ok(Some(level_state::assemble_result(
+            spec,
+            st,
+            solve::StopReason::WorkLimit,
+        )));
     }
 
     let root_lp_result = match solve_initial_root_lp(spec, st, runner, cancel_atomic)? {
@@ -106,16 +116,20 @@ pub(crate) fn run_root_stage(
         }
         lp_node::NodeOutcome::Unsolved {
             cause: lp_node::NodeUnsolvedCause::Cancelled,
+            safe_bound,
             ..
         } => {
+            if let Some(sb) = safe_bound {
+                let lb = st.shared.ctx.objective.cutoff_config.bound_from_safe(&sb);
+                st.root.status.relaxation_status = level_state::RelaxationBoundedness::Bounded;
+                st.shared.state.metrics.set_root_dual_bound(lb);
+            }
             let out = runner.flush_main_slot();
-            st.shared
-                .state
-                .commit_epoch_barrier(vec![out], &st.shared.ctx, cfg);
-            return Ok(Some(solve::LevelResult::new(
-                solve::LevelVerdict::Unknown,
+            st.shared.state.metrics.merge_delta(out.metrics);
+            return Ok(Some(level_state::assemble_result(
+                spec,
+                st,
                 solve::StopReason::Cancelled,
-                st.shared.state.metrics.clone(),
             )));
         }
         lp_node::NodeOutcome::Optimal {
@@ -140,6 +154,7 @@ pub(crate) fn run_root_stage(
             );
         }
         lp_node::NodeOutcome::Cutoff { safe_bound, .. } => {
+            st.root.status.relaxation_status = level_state::RelaxationBoundedness::Bounded;
             let lb = st
                 .shared
                 .ctx
@@ -147,8 +162,14 @@ pub(crate) fn run_root_stage(
                 .cutoff_config
                 .bound_from_safe(&safe_bound);
             st.shared.state.metrics.set_root_dual_bound(lb.clone());
-            root_node.bound.lower = lb.clone();
-            if st.shared.state.incumbent.is_some() {
+            root_node.bound.lower = Some(lb.clone());
+            if let Some(inc) = st.shared.state.incumbent.as_ref()
+                && level_state::bound_closes_incumbent(
+                    &st.shared.ctx,
+                    &lb,
+                    &inc.candidate.active_value,
+                )
+            {
                 let out = runner.flush_main_slot();
                 st.shared
                     .state
@@ -169,9 +190,10 @@ pub(crate) fn run_root_stage(
             safe_bound: Some(lb),
             ..
         } => {
+            st.root.status.relaxation_status = level_state::RelaxationBoundedness::Bounded;
             let lb = st.shared.ctx.objective.cutoff_config.bound_from_safe(&lb);
             st.shared.state.metrics.set_root_dual_bound(lb.clone());
-            root_node.bound.lower = lb;
+            root_node.bound.lower = Some(lb);
             if let Some(slot_arc) = runner.slots.first() {
                 let mut slot = slot_arc
                     .lock()
@@ -188,13 +210,32 @@ pub(crate) fn run_root_stage(
                 ));
             }
         }
-        _ => {
-            st.root.status.relaxation_status = level_state::RelaxationBoundedness::Unbounded;
+        lp_node::NodeOutcome::Unsolved {
+            safe_bound: None, ..
+        } => {
+            if let Some(slot_arc) = runner.slots.first() {
+                let mut slot = slot_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.root.warm.basis = Some(
+                    slot.state
+                        .relaxation
+                        .node_lp
+                        .save_basis(basis::WeightRetention::Keep),
+                );
+                st.root.primals = slot
+                    .state
+                    .relaxation
+                    .node_lp
+                    .iterate()
+                    .map(|it| it.col_values());
+            }
         }
+        _ => {}
     }
 
     if let Some(ref sb) = st.shared.state.metrics.dual_bound().cloned() {
-        root_node.bound.lower = root_node.bound.lower.max(sb.clone());
+        root_node.bound.lower = root_node.bound.lower.clone().max(Some(sb.clone()));
     }
     root_node.payload.basis = st.root.warm.basis.clone();
     st.shared
@@ -371,10 +412,10 @@ pub(crate) fn handle_optimal_root_lp(
         );
     }
     if let Some(ref sb) = tightened_sb {
+        st.root.status.relaxation_status = level_state::RelaxationBoundedness::Bounded;
         st.shared.state.metrics.set_root_dual_bound(sb.clone());
-        root_node.bound.lower = sb.clone();
+        root_node.bound.lower = Some(sb.clone());
     } else {
-        st.root.status.relaxation_status = level_state::RelaxationBoundedness::Unbounded;
         let rem_ray = cfg.control.work.work_limit.map(|lim| {
             lim.saturating_sub(runner.slots.first().and_then(|s| s.lock().ok()).map_or(
                 st.shared.state.metrics.total_raw(),
@@ -431,6 +472,8 @@ pub(crate) fn handle_optimal_root_lp(
                     )));
                 }
                 root_cuts::RootRayCheck::Ray(ray) => {
+                    st.root.status.relaxation_status =
+                        level_state::RelaxationBoundedness::Unbounded;
                     st.root.status.verified_ray = Some(ray);
                 }
             }
@@ -538,10 +581,10 @@ pub(crate) fn handle_optimal_root_lp(
                 res.witnesses.warm_start.crossover = st.root.warm.crossover;
                 return Ok(Some(res));
             }
-            let can_close_root = st.shared.ctx.objective.cutoff_config.position
-                == level::Position::Earlier
-                || st.shared.ctx.problems.problem.tie().entries().is_empty();
-            if tightened_sb.is_some() && can_close_root {
+            if let Some(ref sb) = tightened_sb
+                && let Some(ref inc_obj) = st.shared.state.incumbent_objective().cloned()
+                && level_state::bound_closes_incumbent(&st.shared.ctx, sb, inc_obj)
+            {
                 let out = runner.flush_main_slot();
                 st.shared
                     .state
@@ -647,7 +690,8 @@ pub(crate) fn handle_optimal_root_lp(
                 }
                 if let Some(sb) = &next_sb {
                     let tightened = st.shared.ctx.objective.cutoff_config.bound_from_safe(sb);
-                    root_node.bound.lower = tightened.clone();
+                    root_node.bound.lower =
+                        root_node.bound.lower.clone().max(Some(tightened.clone()));
                     st.shared
                         .state
                         .metrics
@@ -677,7 +721,7 @@ pub(crate) fn handle_optimal_root_lp(
         .refresh_cuts(&st.shared.state, st.shared.ctx.objective.active_level);
 
     if let Some(ref sb) = st.shared.state.metrics.dual_bound().cloned() {
-        root_node.bound.lower = sb.clone();
+        root_node.bound.lower = root_node.bound.lower.clone().max(Some(sb.clone()));
     }
     root_node.payload.basis = st.root.warm.basis.clone();
     st.shared

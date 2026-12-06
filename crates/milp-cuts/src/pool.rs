@@ -10,14 +10,13 @@
 
 pub(crate) mod purge;
 pub(crate) mod selection;
+mod storage;
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use milp_core::model::{column as model_col, level as model_level, problem};
+use milp_core::model::{level as model_level, problem};
 use milp_core::row_origin;
 use milp_core::space::{node as space_node, validity};
-use milp_exact::integer;
 use milp_lp::node::{self as lp_node, view as lp_view};
 
 use crate::{cut, settings};
@@ -71,48 +70,6 @@ pub enum StickyMode {
 pub(crate) enum ScanStatus {
     Violated,
     Satisfied,
-}
-
-/// Canonical primitive normal `(terms / gcd, upper, gcd)` used for exact dominance comparison.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct DirectionKey {
-    nonzeros: usize,
-    direction: Vec<(model_col::Id, i64)>,
-}
-
-impl DirectionKey {
-    fn of(terms: &[(model_col::Id, i64)]) -> (Self, i64) {
-        let gcd_u64 = terms.iter().fold(0_u64, |acc, &(_, v)| {
-            integer::gcd_u64(acc, v.unsigned_abs())
-        });
-        let divisor = i64::try_from(gcd_u64).ok().filter(|&d| d > 0).unwrap_or(1);
-        let direction: Vec<(model_col::Id, i64)> =
-            terms.iter().map(|&(col, v)| (col, v / divisor)).collect();
-
-        (
-            Self {
-                nonzeros: direction.len(),
-                direction,
-            },
-            divisor,
-        )
-    }
-}
-
-/// Exact `(terms, upper)` deduplication key for [`CutPool`].
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct ExactKey {
-    terms: Vec<(model_col::Id, i64)>,
-    upper: i64,
-}
-
-impl ExactKey {
-    fn of_cut(cut: &cut::Cut) -> Self {
-        Self {
-            terms: cut.terms().to_vec(),
-            upper: cut.upper(),
-        }
-    }
 }
 
 /// One live record stored inside [`CutPool`].
@@ -319,25 +276,11 @@ pub struct PoolSelection {
     pub filtered_parallel: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LocalEntryStatus {
-    Active,
-    Refused,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct LocalEntry {
-    cut: cut::Cut,
-    divisor: i64,
-    regions: Vec<(space_node::NodeId, cut::CutProof)>,
-    status: LocalEntryStatus,
-}
-
 /// Subtree-local cut store keyed by [`row_origin::LocalRef`].
 #[derive(Clone, Debug, Default)]
 pub struct LocalCutStore {
-    entries: Vec<LocalEntry>,
-    by_direction: BTreeMap<DirectionKey, Vec<row_origin::LocalRef>>,
+    entries: Vec<storage::LocalEntry>,
+    by_direction: BTreeMap<storage::DirectionKey, Vec<row_origin::LocalRef>>,
 }
 
 impl LocalCutStore {
@@ -374,7 +317,7 @@ impl LocalCutStore {
     ) -> Vec<(row_origin::LocalRef, validity::Validity, &cut::Cut)> {
         (0_u32..)
             .zip(&self.entries)
-            .filter(|(_, entry)| entry.status == LocalEntryStatus::Active)
+            .filter(|(_, entry)| entry.status == storage::LocalEntryStatus::Active)
             .filter_map(|(slot, entry)| {
                 let best_validity = entry
                     .regions
@@ -393,59 +336,6 @@ impl LocalCutStore {
             })
             .collect()
     }
-
-    fn insert_local(
-        &mut self,
-        cut: cut::Cut,
-        lineage: Option<&space_node::Lineage>,
-    ) -> Option<row_origin::LocalRef> {
-        let node_id = match cut.validity().region() {
-            validity::Region::Below(n) => n,
-            validity::Region::Global => return None,
-        };
-        if let Some(lin) = lineage
-            && !lin.holds(node_id)
-        {
-            return None;
-        }
-        let (key, divisor) = DirectionKey::of(cut.terms());
-        let existing = self.by_direction.get(&key).map_or(&[][..], Vec::as_slice);
-        for &lref in existing {
-            if let Some(entry) = self.entries.get_mut(lref.slot()) {
-                if entry.status == LocalEntryStatus::Refused {
-                    continue;
-                }
-                let lhs = i128::from(cut.upper()).checked_mul(i128::from(entry.divisor));
-                let rhs = i128::from(entry.cut.upper()).checked_mul(i128::from(divisor));
-                if let (Some(lhs), Some(rhs)) = (lhs, rhs)
-                    && lhs == rhs
-                    && entry.cut.terms() == cut.terms()
-                {
-                    entry.regions.push((node_id, cut.proof().clone()));
-                    return Some(lref);
-                }
-            }
-        }
-
-        let slot = u32::try_from(self.entries.len()).ok()?;
-        let lref = row_origin::LocalRef::new(slot);
-        let proof = cut.proof().clone();
-        self.entries.push(LocalEntry {
-            cut,
-            divisor,
-            regions: vec![(node_id, proof)],
-            status: LocalEntryStatus::Active,
-        });
-        self.by_direction.entry(key).or_default().push(lref);
-
-        Some(lref)
-    }
-
-    fn mark_refused(&mut self, lref: row_origin::LocalRef) {
-        if let Some(entry) = self.entries.get_mut(lref.slot()) {
-            entry.status = LocalEntryStatus::Refused;
-        }
-    }
 }
 
 /// Persistent cross-node cutting-plane pool with `Validity`-scoped filtering and eviction-safe
@@ -453,8 +343,8 @@ impl LocalCutStore {
 #[derive(Clone, Debug, Default)]
 pub struct CutPool {
     records: Vec<Option<PoolRecord>>,
-    exact_index: BTreeMap<ExactKey, row_origin::PoolRef>,
-    direction_index: BTreeMap<DirectionKey, Vec<row_origin::PoolRef>>,
+    exact_index: BTreeMap<storage::ExactKey, row_origin::PoolRef>,
+    direction_index: BTreeMap<storage::DirectionKey, Vec<row_origin::PoolRef>>,
     local: LocalCutStore,
     proofs: BTreeMap<row_origin::RowRef, cut::CutProof>,
     counts: PoolCounts,
@@ -482,7 +372,10 @@ impl CutPool {
             .overrides
             .min_efficacy
             .unwrap_or_else(|| req.config.selection.min_efficacy.approximate());
-        let (reoffered_rows, scanned) = purge::scan_reoffered(
+        let purge::ReofferScan {
+            rows: reoffered_rows,
+            scanned,
+        } = purge::scan_reoffered(
             self,
             req.target.level,
             req.target.lineage,
@@ -561,8 +454,8 @@ impl CutPool {
 
         let slot = u32::try_from(self.records.len()).ok()?;
         let pref = row_origin::PoolRef::new(slot);
-        let (dir_key, divisor) = DirectionKey::of(cut.terms());
-        let exact_key = ExactKey::of_cut(&cut);
+        let (dir_key, divisor) = storage::DirectionKey::of(cut.terms());
+        let exact_key = storage::ExactKey::of_cut(&cut);
         let rref = row_origin::RowRef::Pool(pref);
 
         self.check_and_mark_dominated(pref, &dir_key, divisor, &cut);
@@ -733,123 +626,5 @@ impl CutPool {
     #[must_use]
     pub fn proof_count(&self) -> usize {
         self.proofs.len()
-    }
-
-    pub(crate) fn is_fresh_candidate(&self, cut: &cut::Cut) -> bool {
-        let exact = ExactKey::of_cut(cut);
-        if let Some(&pref) = self.exact_index.get(&exact)
-            && let Some(rec) = self.get(pref)
-            && rec.life().is_active_in_lp()
-            && rec.cut().validity().reach().covers(cut.validity().reach())
-        {
-            return false;
-        }
-        let (dir_key, divisor) = DirectionKey::of(cut.terms());
-        let Some(refs) = self.direction_index.get(&dir_key) else {
-            return true;
-        };
-        for &pref in refs {
-            let Some(rec) = self.get(pref) else {
-                continue;
-            };
-            if !rec.life().is_active_in_lp()
-                || !rec.cut().validity().reach().covers(cut.validity().reach())
-            {
-                continue;
-            }
-            let lhs = i128::from(cut.upper()).checked_mul(i128::from(rec.divisor));
-            let rhs = i128::from(rec.cut.upper()).checked_mul(i128::from(divisor));
-            if let (Some(lhs), Some(rhs)) = (lhs, rhs) {
-                if lhs >= rhs {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-        }
-
-        true
-    }
-
-    pub(crate) fn active_cuts_for_parallel_check(&self, point: &[f64]) -> Vec<(&cut::Cut, f64)> {
-        self.records
-            .iter()
-            .rev()
-            .filter_map(|entry| entry.as_ref())
-            .filter(|rec| rec.life() == CutLife::ActiveInLp || rec.life() == CutLife::Sticky)
-            .take(512)
-            .map(|rec| (rec.cut(), rec.cut().efficacy(point)))
-            .collect()
-    }
-
-    pub(crate) fn records_iter(&self) -> impl Iterator<Item = (u32, &Option<PoolRecord>)> + '_ {
-        (0_u32..).zip(self.records.iter())
-    }
-
-    pub(crate) fn records_iter_mut(
-        &mut self,
-    ) -> impl Iterator<Item = (u32, &mut Option<PoolRecord>)> + '_ {
-        (0_u32..).zip(self.records.iter_mut())
-    }
-
-    pub(crate) fn record_mut(&mut self, pref: row_origin::PoolRef) -> Option<&mut PoolRecord> {
-        self.records.get_mut(pref.slot())?.as_mut()
-    }
-
-    pub(crate) fn evict_record(&mut self, pref: row_origin::PoolRef) -> bool {
-        let Some(slot) = self.records.get_mut(pref.slot()) else {
-            return false;
-        };
-        let Some(rec) = slot.take() else {
-            return false;
-        };
-        let exact_key = ExactKey::of_cut(&rec.cut);
-        if self.exact_index.get(&exact_key).copied() == Some(pref) {
-            self.exact_index.remove(&exact_key);
-        }
-        let (dir_key, _) = DirectionKey::of(rec.cut.terms());
-        let mut remove_dir = false;
-        if let Some(list) = self.direction_index.get_mut(&dir_key) {
-            list.retain(|&p| p != pref);
-            remove_dir = list.is_empty();
-        }
-        if remove_dir {
-            self.direction_index.remove(&dir_key);
-        }
-        self.live_records = self.live_records.saturating_sub(1);
-        self.evicted_records = self.evicted_records.saturating_add(1);
-        self.counts.evicted = self.counts.evicted.saturating_add(1);
-
-        true
-    }
-
-    fn check_and_mark_dominated(
-        &mut self,
-        new_pref: row_origin::PoolRef,
-        dir_key: &DirectionKey,
-        new_divisor: i64,
-        new_cut: &cut::Cut,
-    ) {
-        let Some(existing) = self.direction_index.get(dir_key).cloned() else {
-            return;
-        };
-        let new_reach = new_cut.validity().reach();
-        for old_pref in existing {
-            if old_pref == new_pref {
-                continue;
-            }
-            if let Some(old_rec) = self.record_mut(old_pref)
-                && old_rec.life() == CutLife::ActiveInLp
-                && new_reach.covers(old_rec.cut().validity().reach())
-            {
-                let lhs = i128::from(new_cut.upper()).checked_mul(i128::from(old_rec.divisor));
-                let rhs = i128::from(old_rec.cut().upper()).checked_mul(i128::from(new_divisor));
-                if let (Some(lhs), Some(rhs)) = (lhs, rhs)
-                    && lhs.cmp(&rhs) == Ordering::Less
-                {
-                    old_rec.set_life(CutLife::Dominated);
-                }
-            }
-        }
     }
 }

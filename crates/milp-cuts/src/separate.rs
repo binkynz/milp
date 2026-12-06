@@ -7,9 +7,11 @@
 
 pub mod cglp;
 mod cglp_solve;
+mod cglp_strengthen;
 pub mod clique;
 pub mod flow;
 pub mod gomory;
+mod gomory_tableau;
 pub mod implied;
 pub mod knapsack;
 pub mod mir;

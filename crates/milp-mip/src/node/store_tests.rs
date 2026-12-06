@@ -15,7 +15,7 @@ fn global_lower_bound_conserves_across_frontier_and_paused_tasks() {
 
     let n1 = store::NodeRecord::new(
         store::NodeId::new(clock::WorkerId::new(0), 1),
-        number::Rational::from(10),
+        Some(number::Rational::from(10)),
         10.0,
         1,
         0,
@@ -24,7 +24,7 @@ fn global_lower_bound_conserves_across_frontier_and_paused_tasks() {
     );
     let n2 = store::NodeRecord::new(
         store::NodeId::new(clock::WorkerId::new(1), 1),
-        number::Rational::from(6),
+        Some(number::Rational::from(6)),
         6.0,
         2,
         0,
@@ -37,11 +37,11 @@ fn global_lower_bound_conserves_across_frontier_and_paused_tasks() {
 
     // Pop the lb=6 node onto worker 1 and pause it: global_lb MUST remain 6, NOT jump to 10!
     let popped = s.pop_next(&mem).unwrap();
-    assert_eq!(popped.bound.lower, number::Rational::from(6));
+    assert_eq!(popped.bound.lower, Some(number::Rational::from(6)));
     s.record_paused(store::PausedTask::new(
         clock::WorkerId::new(1),
         popped.id,
-        popped.bound.lower,
+        popped.bound.lower.clone(),
         popped.tree.depth,
         0,
         store::PausedTaskKind::NodeLp,
@@ -69,7 +69,7 @@ fn memory_pressure_switches_to_soft_dfs_and_restart_conserves_bound() {
     for seq in 1..=5_u32 {
         let n = store::NodeRecord::new(
             store::NodeId::new(clock::WorkerId::MAIN, u64::from(seq)),
-            number::Rational::from(i128::from(seq)),
+            Some(number::Rational::from(i128::from(seq))),
             f64::from(seq),
             seq,
             0,
@@ -91,4 +91,52 @@ fn memory_pressure_switches_to_soft_dfs_and_restart_conserves_bound() {
     assert_eq!(subsumed, 5);
     assert_eq!(s.frontier_len(), 1);
     assert_eq!(s.global_lower_bound(), Some(number::Rational::from(1)));
+}
+
+#[test]
+fn unproven_root_and_negative_bounds_conserve_global_lb() {
+    let mem = config::MemoryConfig::default();
+    let mut s = store::NodeStore::new();
+
+    // Open node with unknown dual bound (`None`) prevents false global LB promotion and pruning.
+    let unproven = store::NodeRecord::new(
+        store::NodeId::ROOT,
+        None,
+        0.0,
+        0,
+        0,
+        space_node::Lineage::default(),
+        Vec::new(),
+    );
+    s.push_frontier(unproven, &mem);
+    assert_eq!(s.global_lower_bound(), None);
+
+    let neg_inc = number::Rational::from(-10);
+    assert_eq!(s.conserve_global_lower_bound(Some(&neg_inc)), None);
+    assert_eq!(s.global_lower_bound(), None);
+    let pruned = s.prune_above_collecting(&neg_inc, store::CutPruneMode::AtOrAbove);
+    assert!(pruned.is_empty());
+    assert_eq!(s.frontier_len(), 1);
+
+    // Popping and replacing with a negative proven child keeps negative LB without clamping to 0.
+    let popped = s.pop_next(&mem).unwrap();
+    assert_eq!(popped.bound.lower, None);
+    let neg_child = store::NodeRecord::new(
+        store::NodeId::new(clock::WorkerId::MAIN, 1),
+        Some(number::Rational::from(-7)),
+        -7.0,
+        1,
+        0,
+        space_node::Lineage::default(),
+        Vec::new(),
+    );
+    s.push_frontier(neg_child, &mem);
+    // Still None while popped unproven node remains active.
+    assert_eq!(s.global_lower_bound(), None);
+    let _ = s.complete_active(popped.id);
+    assert_eq!(
+        s.conserve_global_lower_bound(Some(&number::Rational::from(-3))),
+        Some(number::Rational::from(-7))
+    );
+    assert_eq!(s.global_lower_bound(), Some(number::Rational::from(-7)));
 }

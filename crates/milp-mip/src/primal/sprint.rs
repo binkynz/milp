@@ -23,6 +23,16 @@ pub enum RootSprintPass {
     FeasibilityJump,
 }
 
+/// Outcome reported for a single sub-pass executed inside [`RootSprint`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PassOutcome {
+    /// Sub-pass produced a verified integral candidate.
+    Candidate,
+    /// Sub-pass finished without producing an integral candidate.
+    NoCandidate,
+}
+
 /// Request bundle for [`RootSprint::run`] and [`RootSprint::run_with_recorder`].
 #[non_exhaustive]
 #[derive(Clone, Copy)]
@@ -92,7 +102,7 @@ impl RootSprint {
         self.run_with_recorder(req, lp, clock, rng, |_, _, _| {})
     }
 
-    /// Executes up to 4 sprint cycles metered on `clock`, invoking `on_pass(pass, spent, succeeded)`
+    /// Executes up to 4 sprint cycles metered on `clock`, invoking `on_pass(pass, spent, outcome)`
     /// after each sub-pass so callers can update heuristic portfolio statistics without coupling
     /// [`crate::primal`] to [`crate::schedule`].
     pub fn run_with_recorder(
@@ -101,7 +111,7 @@ impl RootSprint {
         lp: &mut lp_node::NodeLp,
         clock: &mut clock::WorkClock,
         rng: &mut clock::DeterministicRng,
-        mut on_pass: impl FnMut(RootSprintPass, u64, bool),
+        mut on_pass: impl FnMut(RootSprintPass, u64, PassOutcome),
     ) -> dive::DiveOutcome {
         let problem = req.problem;
         let structure_store = req.structure;
@@ -155,7 +165,11 @@ impl RootSprint {
                 on_pass(
                     RootSprintPass::ShiftPropagate,
                     used,
-                    matches!(res, dive::DiveOutcome::Candidate(_)),
+                    if matches!(res, dive::DiveOutcome::Candidate(_)) {
+                        PassOutcome::Candidate
+                    } else {
+                        PassOutcome::NoCandidate
+                    },
                 );
                 total_elapsed = total_elapsed.saturating_add(used);
                 if !matches!(res, dive::DiveOutcome::NoPoint) {
@@ -187,7 +201,11 @@ impl RootSprint {
                 on_pass(
                     RootSprintPass::Diving,
                     used,
-                    matches!(res, dive::DiveOutcome::Candidate(_)),
+                    if matches!(res, dive::DiveOutcome::Candidate(_)) {
+                        PassOutcome::Candidate
+                    } else {
+                        PassOutcome::NoCandidate
+                    },
                 );
                 total_elapsed = total_elapsed.saturating_add(used);
                 if !matches!(res, dive::DiveOutcome::NoPoint) {
@@ -228,7 +246,11 @@ impl RootSprint {
                 on_pass(
                     RootSprintPass::FeasibilityJump,
                     used,
-                    matches!(res, dive::DiveOutcome::Candidate(_)),
+                    if matches!(res, dive::DiveOutcome::Candidate(_)) {
+                        PassOutcome::Candidate
+                    } else {
+                        PassOutcome::NoCandidate
+                    },
                 );
                 total_elapsed = total_elapsed.saturating_add(used);
                 if !matches!(res, dive::DiveOutcome::NoPoint) {
@@ -251,8 +273,19 @@ pub(crate) fn round_with_propagation(
     lp_vals: &[f64],
     frame: &mut clock::ClockFrame<'_>,
 ) -> Vec<i64> {
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum ColumnPriority {
+        Binary,
+        General,
+    }
+    struct RoundingCand {
+        priority: ColumnPriority,
+        frac: f64,
+        col: column::Id,
+    }
+
     let mut prop = propagation::activity::ActivityPropagator::with_bounds(problem, boxes);
-    let mut order: Vec<(bool, f64, column::Id)> = problem
+    let mut order: Vec<RoundingCand> = problem
         .columns()
         .iter()
         .filter(|(_, c)| c.integrality() == column::Integrality::Integer)
@@ -261,26 +294,36 @@ pub(crate) fn round_with_propagation(
                 .get(id.slot())
                 .copied()
                 .unwrap_or(domain::Bounds::ZERO);
-            let is_bin = b.lower() >= 0 && b.upper() <= 1;
+            let priority = if b.lower() >= 0 && b.upper() <= 1 {
+                ColumnPriority::Binary
+            } else {
+                ColumnPriority::General
+            };
             let v = lp_vals.get(id.slot()).copied().unwrap_or(0.0);
             let frac = if v.is_finite() {
                 (v - v.round()).abs()
             } else {
                 0.5
             };
-            (!is_bin, frac, id)
+            RoundingCand {
+                priority,
+                frac,
+                col: id,
+            }
         })
         .collect();
     order.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.total_cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| a.frac.total_cmp(&b.frac))
+            .then_with(|| a.col.cmp(&b.col))
     });
 
     let mut chosen_vals: Vec<i64> = boxes.iter().map(|b| b.lower()).collect();
     let mut backtracks = 0_usize;
 
-    for (_, _, col) in order {
+    for cand in order {
+        let col = cand.col;
         let Some((lo_ep, hi_ep)) = prop.bounds(col) else {
             continue;
         };

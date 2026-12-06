@@ -241,6 +241,7 @@ pub fn solve_pure_lp(
             let mut eval_ctx =
                 candidate::EvaluationContext::new(problem, &id_postsolve, active_level)
                     .with_held(&req.input.held_limits)
+                    .with_exact_held(&req.input.exact_held_limits)
                     .with_cancel(cancel_atomic);
             if let (Some(rm), Some(rs)) = (&req.raw.raw_model, &req.raw.rescale) {
                 eval_ctx = eval_ctx.with_raw(rm, rs);

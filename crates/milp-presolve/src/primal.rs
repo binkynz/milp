@@ -28,7 +28,6 @@ use crate::replay;
 use crate::scheduler;
 use crate::settings;
 use crate::structure;
-use crate::view;
 use crate::working;
 use crate::working::row as working_row;
 
@@ -155,7 +154,7 @@ impl Presolve {
                 Ok(true) => {}
             }
 
-            let trigger_state = pass::ScanTrigger::scan(&view::Primal::new(&working));
+            let trigger_state = pass::ScanTrigger::scan(&working::Primal::new(&working));
             if trigger_state.live_rows == pass::LiveRowPresence::None {
                 // Only empty/clean column pass may still run, check remaining.
             }
@@ -183,13 +182,15 @@ impl Presolve {
                 && trigger_state.binaries == pass::BinaryPresence::Present
             {
                 let col_view = working.column_view();
-                let live_slices: Vec<(
-                    u32,
-                    Vec<(u32, i64)>,
-                    Option<i128>,
-                    Option<i128>,
-                    clique::RowPlacement,
-                )> = working
+                struct LiveRowSlice {
+                    id: row::Id,
+                    terms: Vec<(u32, i64)>,
+                    lower: Option<i128>,
+                    upper: Option<i128>,
+                    placement: clique::RowPlacement,
+                }
+
+                let live_slices: Vec<LiveRowSlice> = working
                     .matrix
                     .rows
                     .iter()
@@ -197,29 +198,27 @@ impl Presolve {
                     .filter(|&(_, listed)| listed.liveness() == working_row::Liveness::Live)
                     .map(|(r_i, listed)| {
                         let r_slot = u32::try_from(r_i).unwrap_or(0);
-                        (
-                            r_slot,
-                            listed.terms().to_vec(),
-                            listed.lower(),
-                            listed.upper(),
-                            if listed.guard() == working_row::Guard::Protected {
+                        LiveRowSlice {
+                            id: row::Id::new(r_slot),
+                            terms: listed.terms().to_vec(),
+                            lower: listed.lower(),
+                            upper: listed.upper(),
+                            placement: if listed.guard() == working_row::Guard::Protected {
                                 clique::RowPlacement::Aside
                             } else {
                                 clique::RowPlacement::Active
                             },
-                        )
+                        }
                     })
                     .collect();
                 let iter_slices = || {
-                    live_slices
-                        .iter()
-                        .map(|(r, terms, lo, hi, placement)| clique::RowSlice {
-                            id: row::Id::new(*r),
-                            terms,
-                            lower: *lo,
-                            upper: *hi,
-                            placement: *placement,
-                        })
+                    live_slices.iter().map(|slice| clique::RowSlice {
+                        id: slice.id,
+                        terms: &slice.terms,
+                        lower: slice.lower,
+                        upper: slice.upper,
+                        placement: slice.placement,
+                    })
                 };
                 let Some(clique_table) = clique::CliqueTable::extract(
                     iter_slices(),
@@ -312,7 +311,7 @@ impl Presolve {
             }
             let dual_mode = match acceptance {
                 acceptor::Acceptance::Every => settings::DualFixMode::On,
-                acceptor::Acceptance::Refusing => settings::DualFixMode::Off,
+                acceptor::Acceptance::Refusing | _ => settings::DualFixMode::Off,
             };
             match dual_fix::run(&mut working, dual_mode, acceptance, scheduler, cancel) {
                 Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),

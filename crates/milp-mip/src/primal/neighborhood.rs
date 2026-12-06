@@ -83,7 +83,7 @@ impl<'a> NeighborhoodSpec<'a> {
                 fixed_assignments: None,
             },
             params: NeighborhoodParams {
-                floor_per_mille: types::PerMille::new(250).unwrap_or_default(),
+                floor_per_mille: const { types::PerMille::const_or_zero(250) },
                 radius: 20,
                 proximity_target_linear: None,
             },

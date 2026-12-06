@@ -175,6 +175,8 @@ pub struct EvaluationLevel<'a> {
     pub active_level: level::Id,
     /// Held limits from completed higher-priority lexicographic levels.
     pub held: &'a [hold::Hold],
+    /// Exact arbitrary-precision held limits (`(level, limit)`), taking precedence over [`Self::held`].
+    pub(crate) exact_held: &'a [(level::Id, number::Rational)],
     /// Optional exact rational cutoff on `active_level`.
     pub cutoff: Option<number::Rational>,
     /// Rule applied when comparing against `cutoff`.
@@ -223,6 +225,7 @@ impl<'a> EvaluationContext<'a> {
             level: EvaluationLevel {
                 active_level,
                 held: &[],
+                exact_held: &[],
                 cutoff: None,
                 cutoff_rule: CutoffRule::AtMost,
             },
@@ -250,6 +253,16 @@ impl<'a> EvaluationContext<'a> {
     #[must_use]
     pub const fn with_held(mut self, held: &'a [hold::Hold]) -> Self {
         self.level.held = held;
+        self
+    }
+
+    /// Attaches exact arbitrary-precision held earlier-level limits.
+    #[must_use]
+    pub(crate) const fn with_exact_held(
+        mut self,
+        exact_held: &'a [(level::Id, number::Rational)],
+    ) -> Self {
+        self.level.exact_held = exact_held;
         self
     }
 
@@ -499,23 +512,40 @@ impl CandidateEvaluator {
             u64::try_from(ctx.model.problem.rows().len().saturating_add(1)).unwrap_or(u64::MAX),
         );
 
-        for hold_limit in ctx.level.held {
-            let Some(val) = level_values.get(hold_limit.level().slot()) else {
-                return EvaluationOutcome::Rejected {
-                    reason: RejectionReason::HeldLevelViolated {
-                        level: hold_limit.level(),
-                    },
-                    violated_lazy_rows: separated_lazy_rows,
+        if !ctx.level.exact_held.is_empty() {
+            for (held_lvl, limit) in ctx.level.exact_held {
+                let Some(val) = level_values.get(held_lvl.slot()) else {
+                    return EvaluationOutcome::Rejected {
+                        reason: RejectionReason::HeldLevelViolated { level: *held_lvl },
+                        violated_lazy_rows: separated_lazy_rows,
+                    };
                 };
-            };
-            let limit = candidate_lazy::value_to_rational(hold_limit.limit());
-            if *val > limit {
-                return EvaluationOutcome::Rejected {
-                    reason: RejectionReason::HeldLevelViolated {
-                        level: hold_limit.level(),
-                    },
-                    violated_lazy_rows: separated_lazy_rows,
+                if val > limit {
+                    return EvaluationOutcome::Rejected {
+                        reason: RejectionReason::HeldLevelViolated { level: *held_lvl },
+                        violated_lazy_rows: separated_lazy_rows,
+                    };
+                }
+            }
+        } else {
+            for hold_limit in ctx.level.held {
+                let Some(val) = level_values.get(hold_limit.level().slot()) else {
+                    return EvaluationOutcome::Rejected {
+                        reason: RejectionReason::HeldLevelViolated {
+                            level: hold_limit.level(),
+                        },
+                        violated_lazy_rows: separated_lazy_rows,
+                    };
                 };
+                let limit = candidate_lazy::value_to_rational(hold_limit.limit());
+                if *val > limit {
+                    return EvaluationOutcome::Rejected {
+                        reason: RejectionReason::HeldLevelViolated {
+                            level: hold_limit.level(),
+                        },
+                        violated_lazy_rows: separated_lazy_rows,
+                    };
+                }
             }
         }
 
@@ -600,17 +630,32 @@ fn complete_from_integral(
         fixed.push(completion::FixedVar::new(col_id, val));
     }
 
-    let mut held_constraints = Vec::with_capacity(ctx.level.held.len());
-    for hold_item in ctx.level.held {
-        if let Some(lvl) = ctx.model.problem.objectives().level(hold_item.level())
-            && let Some(obj) = ctx.model.problem.objectives().objective(lvl.objective())
-        {
-            let upper = candidate_lazy::value_to_rational(hold_item.limit())
-                - number::Rational::from(lvl.offset());
-            held_constraints.push(completion::HeldConstraint::at_most(
-                obj.terms().to_vec(),
-                upper,
-            ));
+    let mut held_constraints =
+        Vec::with_capacity(ctx.level.exact_held.len().max(ctx.level.held.len()));
+    if !ctx.level.exact_held.is_empty() {
+        for (held_lvl, limit) in ctx.level.exact_held {
+            if let Some(lvl) = ctx.model.problem.objectives().level(*held_lvl)
+                && let Some(obj) = ctx.model.problem.objectives().objective(lvl.objective())
+            {
+                let upper = limit.clone() - number::Rational::from(lvl.offset());
+                held_constraints.push(completion::HeldConstraint::at_most(
+                    obj.terms().to_vec(),
+                    upper,
+                ));
+            }
+        }
+    } else {
+        for hold_item in ctx.level.held {
+            if let Some(lvl) = ctx.model.problem.objectives().level(hold_item.level())
+                && let Some(obj) = ctx.model.problem.objectives().objective(lvl.objective())
+            {
+                let upper = candidate_lazy::value_to_rational(hold_item.limit())
+                    - number::Rational::from(lvl.offset());
+                held_constraints.push(completion::HeldConstraint::at_most(
+                    obj.terms().to_vec(),
+                    upper,
+                ));
+            }
         }
     }
 

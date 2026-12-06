@@ -25,6 +25,7 @@ pub mod jump_walk;
 pub mod lock_fixing;
 pub mod neighborhood;
 pub mod pump;
+mod pump_lp;
 pub mod rounding;
 #[cfg(test)]
 mod rounding_tests;
@@ -32,6 +33,7 @@ pub mod row_eval;
 pub mod shift;
 pub mod sprint;
 pub mod submip;
+mod submip_build;
 #[cfg(test)]
 mod submip_tests;
 #[cfg(test)]
@@ -115,7 +117,8 @@ pub fn submit_candidate(
         &ctx.problems.postsolve,
         ctx.objective.active_level,
     )
-    .with_held(&ctx.objective.held_limits);
+    .with_held(&ctx.objective.held_limits)
+    .with_exact_held(&ctx.objective.exact_held_limits);
     if let (Some(rm), Some(rs)) = (&ctx.raw.raw_model, &ctx.raw.rescale) {
         eval_ctx = eval_ctx.with_raw(rm, rs);
     }

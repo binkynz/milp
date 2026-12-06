@@ -1,8 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-#[cfg(feature = "vipr")]
-use milp::certificate;
-use milp::{exact, exec, lazy, model, options, solve};
+use milp::{certificate, exact, exec, lazy, model, options, solve};
 
 #[test]
 fn certified_maximize_named_vars_and_vipr_check() {
@@ -446,4 +444,119 @@ fn certified_parallel_thread_pool_executes_and_verifies_vipr() {
         let _ = std::fs::remove_file(&path);
         certificate::verify_vipr(&text).unwrap();
     }
+}
+
+#[test]
+fn certified_relative_tolerance_uses_floored_integer_slack_and_unproven_stays_uncertified() {
+    // L0 maximizes 10*x + c <= 15 (x in {0, 1}, c in [0, 5] continuous), opt = 15.
+    // RelativeTolerance(1/10) has floored slack floor(15 * 1 / 10) = 1 -> L1 holds 10*x + c >= 14.
+    // L1 minimizes 10*x + c -> exact optimum 14 (would be 13.5 without integer flooring).
+    let mut b = model::Builder::new();
+    let x = b
+        .add_named_var("x", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    let c = b
+        .add_named_var(
+            "c",
+            model::Bounds::between(0, 5).unwrap(),
+            model::VarKind::Continuous,
+        )
+        .unwrap();
+    let l0 = b
+        .add_level(
+            model::Sense::Maximize,
+            [(x, 10), (c, 1)],
+            0,
+            model::HoldRule::RelativeTolerance(options::tolerance_ratio!(1 / 10)),
+        )
+        .unwrap();
+    let l1 = b
+        .add_level(
+            model::Sense::Minimize,
+            [(x, 10), (c, 1)],
+            0,
+            model::HoldRule::Exact,
+        )
+        .unwrap();
+    let mdl = b.build().unwrap();
+
+    let cert_opts = options::CertifiedOptions::new(options::memory_limit!(64 MiB));
+    let out = mdl.solve_certified(&cert_opts).unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    assert_eq!(
+        out.levels().first().unwrap().bound,
+        Some(exact::Rational::from(15))
+    );
+    assert_eq!(
+        out.levels().first().unwrap().objective,
+        Some(exact::Rational::from(14))
+    );
+    assert_eq!(
+        out.levels().get(1).unwrap().objective,
+        Some(exact::Rational::from(14))
+    );
+
+    let cert = out.certificate().unwrap();
+    #[cfg(feature = "vipr")]
+    {
+        assert!(cert.is_certified());
+        let dir = std::env::temp_dir().join("milp-test-rel-tol-floor");
+        let _ = std::fs::remove_dir_all(&dir);
+        cert.write_dir(&dir).unwrap();
+        let manifest = std::fs::read_to_string(dir.join("manifest.txt")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(manifest.contains("HOLD 0 COMPONENT 0 VALUE 15 TOLERANCE 1 LIMIT 14 SIDE "));
+    }
+    #[cfg(not(feature = "vipr"))]
+    let _ = cert;
+
+    // Early budget stop on a nontrivial knapsack must never mark unproven levels as Certified.
+    let mut kb = model::Builder::new();
+    let mut kvars = Vec::new();
+    for i in 0..8 {
+        kvars.push(
+            kb.add_named_var(
+                format!("k{i}"),
+                model::Bounds::binary(),
+                model::VarKind::Integer,
+            )
+            .unwrap(),
+        );
+    }
+    kb.add_le(
+        kvars
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, v)| (v, i64::try_from(i + 2).unwrap())),
+        15,
+    )
+    .unwrap();
+    kb.set_objective(
+        model::Sense::Maximize,
+        kvars
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, v)| (v, i64::try_from(2 * i + 3).unwrap())),
+    )
+    .unwrap();
+    let kmdl = kb.build().unwrap();
+    let tight_budget = options::CertifiedOptions::new(options::memory_limit!(64 MiB))
+        .with_budget(options::Budget::Units(options::work_units!(1)));
+    let early_out = kmdl.solve_certified(&tight_budget).unwrap();
+    assert_ne!(early_out.status(), solve::Status::Optimal);
+    let early_cert = early_out.certificate().unwrap();
+    assert!(!early_cert.is_certified());
+    #[cfg(feature = "vipr")]
+    assert_eq!(
+        early_cert.uncertified_reason(),
+        Some(certificate::UncertifiedReason::NotProven)
+    );
+    #[cfg(not(feature = "vipr"))]
+    assert_eq!(
+        early_cert.uncertified_reason(),
+        Some(certificate::UncertifiedReason::NotRequested)
+    );
+    let _ = (l0, l1);
 }

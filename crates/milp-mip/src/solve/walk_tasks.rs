@@ -13,6 +13,20 @@ use crate::primal::{self, jump, lock_fixing, shift};
 use crate::schedule::{self, heuristics};
 use crate::solve::{barrier, root_tasks, tree_heur};
 
+const WALK_SHIFT_GRAIN_MULT: u64 = 32;
+const WALK_CUTOFF_GRAIN_MULT: u64 = 64;
+const WALK_PHASE_LP_MULT: u64 = 6;
+const WALK_LOCK_NNZ_MULT: u64 = 4;
+const WALK_JUMP_IDLE_NNZ_MULT: u64 = 64;
+const WALK_JUMP_SAMPLE: u32 = 25;
+const WALK_JUMP_GRAIN_MULT: u64 = 128;
+const WALK_JUMP_NNZ_MULT: u64 = 16;
+const WALK_DEEP_NNZ_MULT: u64 = 64;
+const WALK_UNWIDENED_IDLE_NNZ_MULT: u64 = 512;
+const WALK_DEEP_SAMPLE: u32 = 35;
+const WALK_PURE_IDLE_NNZ_MULT: u64 = 128;
+const WALK_BREAKOUT_GRAIN_MULT: u64 = 32;
+
 pub(crate) fn run_root_lp_free_walk_role(
     slot: &mut barrier::WorkerSlot,
     ctx: &root_tasks::RootHeuristicExec<'_>,
@@ -28,7 +42,7 @@ pub(crate) fn run_root_lp_free_walk_role(
     let walk_start = slot.state.runtime.clock.spent_raw();
     let walk_cap = root_tasks::cap_with_phase(
         lp_raw
-            .saturating_mul(6)
+            .saturating_mul(WALK_PHASE_LP_MULT)
             .clamp(schedule::ROOT_WALK_WORK_CAP, schedule::ROOT_WALK_PHASE_MAX),
         ctx.phase_budget,
     );
@@ -66,7 +80,7 @@ pub(crate) fn run_root_lp_free_walk_role(
                     .slice
                     .grain
                     .get()
-                    .saturating_mul(32),
+                    .saturating_mul(WALK_SHIFT_GRAIN_MULT),
             )
             .min(walk_cap);
         let mut frame_s = slot.state.runtime.clock.push_frame(shift_budget);
@@ -157,7 +171,7 @@ pub(crate) fn run_root_lp_free_walk_role(
             .slice
             .grain
             .get()
-            .saturating_mul(64)
+            .saturating_mul(WALK_CUTOFF_GRAIN_MULT)
             .min(schedule::TREE_JUMP_IDLE_LIMIT);
         let mut frame_c = slot.state.runtime.clock.push_frame(cj_budget);
         let cj_out =
@@ -220,7 +234,7 @@ fn run_root_walk_repair_sequence(
                 .saturating_sub(walk_start),
         );
         let fix_budget = nnz
-            .saturating_mul(4)
+            .saturating_mul(WALK_LOCK_NNZ_MULT)
             .clamp(
                 schedule::ROOT_WALK_FIXING_FLOOR,
                 schedule::ROOT_WALK_FIXING_CAP,
@@ -284,11 +298,11 @@ fn run_root_walk_repair_sequence(
     };
 
     let jump_cfg = jump::JumpConfig {
-        idle_limit: nnz.saturating_mul(64).clamp(
+        idle_limit: nnz.saturating_mul(WALK_JUMP_IDLE_NNZ_MULT).clamp(
             schedule::ROOT_WALK_JUMP_IDLE_MIN,
             schedule::ROOT_WALK_WORK_CAP,
         ),
-        sample: 25,
+        sample: WALK_JUMP_SAMPLE,
         ..jump::JumpConfig::default()
     };
     let freq = jump::JumpRequest::new(
@@ -325,9 +339,9 @@ fn run_root_walk_repair_sequence(
                 .slice
                 .grain
                 .get()
-                .saturating_mul(128),
+                .saturating_mul(WALK_JUMP_GRAIN_MULT),
         )
-        .max(nnz.saturating_mul(16))
+        .max(nnz.saturating_mul(WALK_JUMP_NNZ_MULT))
         .min(schedule::ROOT_WALK_WORK_CAP)
         .min(rem_walk0);
     let mut frame_f = slot.state.runtime.clock.push_frame(jump_budget);
@@ -381,7 +395,7 @@ fn run_root_walk_repair_sequence(
         let rem_walk = walk_cap.saturating_sub(walk_spent);
         if rem_walk > 0 {
             let deep_budget = nnz
-                .saturating_mul(64)
+                .saturating_mul(WALK_DEEP_NNZ_MULT)
                 .clamp(schedule::SUBMIP_BUDGET_FLOOR, schedule::PUMP_WORK_CAP)
                 .min(rem_walk);
             let zero_seed: Vec<i64> = ctx
@@ -391,9 +405,9 @@ fn run_root_walk_repair_sequence(
                 .collect();
             let uw_cfg = jump::JumpConfig {
                 idle_limit: nnz
-                    .saturating_mul(512)
+                    .saturating_mul(WALK_UNWIDENED_IDLE_NNZ_MULT)
                     .clamp(schedule::SHIFT_PROP_EXT_FLOOR, schedule::PUMP_WORK_CAP),
-                sample: 35,
+                sample: WALK_DEEP_SAMPLE,
                 row_mode: primal::JumpRowMode::UnwidenedAllColumns,
                 ..jump::JumpConfig::default()
             };
@@ -460,15 +474,15 @@ fn run_root_walk_repair_sequence(
         let rem_pure = walk_cap.saturating_sub(walk_spent2);
         if rem_pure > 0 {
             let pure_budget = nnz
-                .saturating_mul(64)
+                .saturating_mul(WALK_DEEP_NNZ_MULT)
                 .clamp(schedule::PRE_LP_SUBMIP_FLOOR, schedule::ROOT_WALK_WORK_CAP)
                 .min(rem_pure);
             let pure_cfg = jump::JumpConfig {
-                idle_limit: nnz.saturating_mul(128).clamp(
+                idle_limit: nnz.saturating_mul(WALK_PURE_IDLE_NNZ_MULT).clamp(
                     schedule::SHIFT_PROP_WIDE_IDLE_MIN,
                     schedule::SHIFT_PROP_WIDE_IDLE_MAX,
                 ),
-                sample: 35,
+                sample: WALK_DEEP_SAMPLE,
                 row_mode: primal::JumpRowMode::PureIntegerRows,
                 ..jump::JumpConfig::default()
             };
@@ -536,7 +550,7 @@ fn run_root_walk_repair_sequence(
             .slice
             .grain
             .get()
-            .saturating_mul(32)
+            .saturating_mul(WALK_BREAKOUT_GRAIN_MULT)
             .min(schedule::TREE_HEUR_ROUND_CAP)
             .min(rem_b);
         let mut frame_b = slot.state.runtime.clock.push_frame(breakout_budget);

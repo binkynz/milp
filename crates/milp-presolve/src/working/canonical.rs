@@ -282,9 +282,9 @@ impl Canonical {
             coeff_guard,
         ) {
             return MergeResult::Merged {
-                terms: built.0,
-                lower: built.1,
-                upper: built.2,
+                terms: built.terms,
+                lower: built.lower,
+                upper: built.upper,
             };
         }
         if let Some(built) = pack_scaled(
@@ -296,9 +296,9 @@ impl Canonical {
             coeff_guard,
         ) {
             return MergeResult::Merged {
-                terms: built.0,
-                lower: built.1,
-                upper: built.2,
+                terms: built.terms,
+                lower: built.lower,
+                upper: built.upper,
             };
         }
 
@@ -336,6 +336,12 @@ impl Canonical {
     }
 }
 
+struct PackedRow {
+    terms: Vec<(u32, i64)>,
+    lower: Option<i128>,
+    upper: Option<i128>,
+}
+
 fn pack_scaled(
     key: &[(u32, i128)],
     k: i128,
@@ -343,7 +349,7 @@ fn pack_scaled(
     upper_pos: Option<i128>,
     orientation: Orientation,
     coeff_guard: CoeffGuard,
-) -> Option<(Vec<(u32, i64)>, Option<i128>, Option<i128>)> {
+) -> Option<PackedRow> {
     let mut terms = Vec::with_capacity(key.len());
     for &(slot, c) in key {
         let scaled = c.checked_mul(k)?;
@@ -379,7 +385,11 @@ fn pack_scaled(
         return None;
     }
 
-    Some((terms, lower, upper))
+    Some(PackedRow {
+        terms,
+        lower,
+        upper,
+    })
 }
 
 fn mul_wide(a: u128, b: u128) -> (u128, u128) {

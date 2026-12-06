@@ -166,7 +166,7 @@ impl Default for DensityControl {
         Self {
             min_efficacy: scheduler_state::BASE_MIN_EFFICACY,
             max_cosine_scale: 1.0,
-            round_cap_scale: ratio::Ratio::new(1, 1).unwrap_or(ratio::Ratio::ZERO),
+            round_cap_scale: ratio::Ratio::ONE,
         }
     }
 }
@@ -595,8 +595,10 @@ impl CutScheduler {
                 .saturating_mul(1_000)
                 / span
         };
-        let num = u32::try_from(pressure_milli.min(1_000)).unwrap_or(1_000);
-        let pressure = ratio::Ratio::new(num, 1_000).unwrap_or(ratio::Ratio::ZERO);
+        let num = u32::try_from(pressure_milli.min(scheduler_state::PRESSURE_MILLE_U64))
+            .unwrap_or(scheduler_state::PRESSURE_MILLE_U32);
+        let pressure = ratio::Ratio::new(num, scheduler_state::PRESSURE_MILLE_U32)
+            .unwrap_or(ratio::Ratio::ONE);
 
         DensityControl::from_pressure(pressure)
     }

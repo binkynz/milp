@@ -251,7 +251,11 @@ fn separate_knapsack(
                         env,
                         base,
                         knapsack,
-                        (&cand, &f0, &f1),
+                        CoverPartition {
+                            cand: &cand,
+                            f0: &f0,
+                            f1: &f1,
+                        },
                         res_cap,
                         order,
                     ));
@@ -267,7 +271,11 @@ fn separate_knapsack(
                 env,
                 base,
                 knapsack,
-                (&all_cand, &f0, &[]),
+                CoverPartition {
+                    cand: &all_cand,
+                    f0: &f0,
+                    f1: &[],
+                },
                 capacity,
                 order,
             ));
@@ -277,21 +285,24 @@ fn separate_knapsack(
     best.map(|(_, _, cut)| cut)
 }
 
+struct CoverPartition<'a> {
+    cand: &'a [(graph::BinaryLiteral, i128)],
+    f0: &'a [(graph::BinaryLiteral, i128)],
+    f1: &'a [(graph::BinaryLiteral, i128)],
+}
+
 fn lift_cover(
     env: &separate::SeparationEnv<'_>,
     base: &separate::BaseInequality,
     knapsack: &BinaryKnapsack,
-    (cand, f0, f1): (
-        &[(graph::BinaryLiteral, i128)],
-        &[(graph::BinaryLiteral, i128)],
-        &[(graph::BinaryLiteral, i128)],
-    ),
+    part: CoverPartition<'_>,
     capacity: i128,
     order: CoverOrder,
 ) -> Option<cut::Cut> {
     if capacity < 0 {
         return None;
     }
+    let CoverPartition { cand, f0, f1 } = part;
     let mut ordered = cand.to_vec();
     match order {
         CoverOrder::Density => ordered.sort_by(|left, right| {

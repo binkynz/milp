@@ -237,13 +237,13 @@ pub(crate) fn run_root_cuts(
                     level_state::record_root_reduced_costs(spec, st, Some(&sb), &reduced_costs);
                 }
                 let sb = st.shared.ctx.objective.cutoff_config.bound_from_safe(&sb);
-                root_node.bound.lower = root_node.bound.lower.clone().max(sb.clone());
+                root_node.bound.lower = root_node.bound.lower.clone().max(Some(sb.clone()));
                 root_node.bound.estimate = objective_approx;
                 st.shared
                     .state
                     .metrics
                     .update_bounds(Some(sb.clone()), None);
-                if sb <= prev_lb {
+                if Some(&sb) <= prev_lb.as_ref() {
                     break;
                 }
                 let all_int = {
@@ -309,9 +309,13 @@ pub(crate) fn run_root_cuts(
                     if let Some(inc) = eval_res.incumbent {
                         st.shared.state.offer_incumbent(inc);
                         level_state::refresh_after_incumbent(spec, st);
-                        if st.shared.ctx.objective.cutoff_config.position
-                            == level::Position::Earlier
-                            || st.shared.ctx.problems.problem.tie().entries().is_empty()
+                        if st
+                            .shared
+                            .state
+                            .incumbent_objective()
+                            .is_some_and(|inc_obj| {
+                                level_state::bound_closes_incumbent(&st.shared.ctx, &sb, inc_obj)
+                            })
                         {
                             let out = runner.flush_main_slot();
                             st.shared

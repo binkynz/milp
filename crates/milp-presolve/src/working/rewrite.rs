@@ -300,8 +300,8 @@ impl working::Working {
             return false;
         }
         *kind = column::Integrality::Integer;
-        if let Some(flag) = self.columns.implied_integral.get_mut(col_id.slot()) {
-            *flag = super::ImpliedStatus::Implied;
+        if let Some(meta) = self.columns.meta.get_mut(col_id.slot()) {
+            meta.implied_integral = super::ImpliedStatus::Implied;
         }
         self.journal
             .log
@@ -463,8 +463,8 @@ impl working::Working {
         self.matrix
             .substitutions
             .push(map::Substitution::new(column, formula.rhs, sub_terms));
-        if let Some(slot) = self.columns.substituted.get_mut(column.slot()) {
-            *slot = Some(sub_idx);
+        if let Some(meta) = self.columns.meta.get_mut(column.slot()) {
+            meta.substituted = Some(sub_idx);
         }
         self.mark_column_dirty(column.get());
 

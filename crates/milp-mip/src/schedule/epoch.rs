@@ -11,7 +11,12 @@ use crate::node::{state, store};
 use crate::primal::submip;
 use crate::schedule::{self, heuristics};
 
+const SUBMIP_SHARE_DENOM: u64 = 1_000;
+const TIGHT_GAP_SUBMIP_SHARE_PM: u64 = 62;
+const INCUMBENT_SUBMIP_SHARE_PM: u64 = 125;
+
 /// Scheduling action assigned to a single worker slot in an epoch plan.
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub enum SlotPlan {
     /// Resume the worker's already-paused strong-branching parent node.
@@ -429,13 +434,14 @@ pub fn maybe_make_submip_task(
     };
     let base_share = u64::from(cfg.search.heur.submip.budget.share_per_mille.get());
     let share_pm = if has_tight_gap(shared, metrics_state) {
-        base_share.min(62)
+        base_share.min(TIGHT_GAP_SUBMIP_SHARE_PM)
     } else if has_inc {
-        base_share.min(125)
+        base_share.min(INCUMBENT_SUBMIP_SHARE_PM)
     } else {
         base_share
     };
-    let max_submip = lp_ref.saturating_mul(share_pm) / 1_000 + schedule::SUBMIP_BUDGET_FLOOR;
+    let max_submip =
+        lp_ref.saturating_mul(share_pm) / SUBMIP_SHARE_DENOM + schedule::SUBMIP_BUDGET_FLOOR;
     if submip_raw >= max_submip {
         return None;
     }

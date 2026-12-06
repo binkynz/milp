@@ -10,6 +10,7 @@
 //! - Tobias Achterberg, Daniel Junglas, Roland Wunderling (2012). Deterministic parallelization
 //!   through atomic task computation. US Patent 8,601,486 B2.
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -153,6 +154,8 @@ pub struct LevelObjective {
     pub active_level: level::Id,
     /// Held limits from earlier settled lexicographic levels.
     pub held_limits: Vec<hold::Hold>,
+    /// Exact arbitrary-precision held limits paired with [`Self::held_limits`].
+    pub(crate) exact_held_limits: Vec<(level::Id, number::Rational)>,
     /// Active-level cutoff and dominance metadata.
     pub cutoff_config: LevelCutoffConfig,
     /// Base level-entry validity (problem validity joined with after-hold reaches).
@@ -232,6 +235,7 @@ impl LevelContext {
             objective: LevelObjective {
                 active_level,
                 held_limits,
+                exact_held_limits: Vec::new(),
                 cutoff_config,
                 base_validity,
             },
@@ -249,6 +253,16 @@ impl LevelContext {
     ) -> Self {
         self.problems.structure = filtered_structure;
         self.objective.base_validity = base_validity;
+        self
+    }
+
+    /// Attaches exact arbitrary-precision held earlier-level limits.
+    #[must_use]
+    pub fn with_exact_held_limits(
+        mut self,
+        exact_held: Vec<(level::Id, number::Rational)>,
+    ) -> Self {
+        self.objective.exact_held_limits = exact_held;
         self
     }
 
@@ -276,11 +290,13 @@ pub struct IncumbentState {
     pub candidate: candidate::AcceptedCandidate,
     /// Canonical lexicographic comparison rank (smaller is better).
     pub rank: solution::Rank,
+    /// Exact rational tie-breaking vector for lossless comparison beyond `i128` `Rank`.
+    pub exact_tie: Vec<number::Rational>,
 }
 
 impl IncumbentState {
     /// Constructs an [`IncumbentState`] from an accepted candidate, deriving its lexicographic
-    /// [`solution::Rank`] and tie-breaking vector over `problem`.
+    /// [`solution::Rank`] and exact tie-breaking vector over `problem`.
     #[must_use]
     pub fn from_accepted(
         problem: &problem::MipProblem,
@@ -292,9 +308,30 @@ impl IncumbentState {
             .map(worker::rational_to_value_floor)
             .collect();
         let tie = worker::compute_tie_vector(problem, &candidate.values);
+        let exact_tie = worker::compute_tie_vector_exact(problem, &candidate.values);
         let rank = solution::Rank::new(levels, tie);
 
-        Self { candidate, rank }
+        Self {
+            candidate,
+            rank,
+            exact_tie,
+        }
+    }
+
+    /// Compares two verified incumbents using exact arbitrary-precision level values and tie
+    /// coordinates (`Ordering::Less` means `self` is strictly better than `other`).
+    #[must_use]
+    pub fn cmp_exact(&self, other: &Self) -> Ordering {
+        self.candidate
+            .level_values
+            .cmp(&other.candidate.level_values)
+            .then_with(|| other.exact_tie.cmp(&self.exact_tie))
+    }
+
+    /// Returns `true` iff `self` strictly improves on `other` in exact lexicographic order.
+    #[must_use]
+    pub fn is_better_than(&self, other: &Self) -> bool {
+        self.cmp_exact(other) == Ordering::Less
     }
 }
 
@@ -475,12 +512,12 @@ impl SharedState {
             .map(|inc| &inc.candidate.active_value)
     }
 
-    /// Offers a candidate incumbent, keeping the strictly better [`solution::Rank`].
+    /// Offers a candidate incumbent, keeping the strictly better exact incumbent.
     pub fn offer_incumbent(&mut self, cand: IncumbentState) -> bool {
         let better = self
             .incumbent
             .as_ref()
-            .is_none_or(|cur| cand.rank < cur.rank);
+            .is_none_or(|cur| cand.is_better_than(cur));
         if better {
             self.incumbent = Some(cand);
             true

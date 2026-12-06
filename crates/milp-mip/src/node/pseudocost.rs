@@ -11,6 +11,16 @@ const HYBRID_SCORE_TIE_WEIGHT: f64 = 1e-6;
 const CONFLICT_GROWTH: f64 = 1.05;
 const RESCALE_LIMIT: f64 = 1e100;
 const RESCALE_FACTOR: f64 = 1e-100;
+const MAX_FRAC_DISTANCE: f64 = 0.5;
+const AUX_SCORE_SCALE: f64 = 1e-13;
+const ALWAYS_BASE_SCORE_THRESHOLD: f64 = 1e-11;
+const UNOBS_CLOSURE_WEIGHT: f64 = 0.2;
+const UNOBS_INFERENCE_WEIGHT: f64 = 0.1;
+const UNOBS_FRAC_WEIGHT: f64 = 0.01;
+const ALWAYS_CONFLICT_WEIGHT: f64 = 0.45;
+const ALWAYS_CLOSURE_WEIGHT: f64 = 0.25;
+const ALWAYS_INFERENCE_WEIGHT: f64 = 0.20;
+const ALWAYS_FRAC_WEIGHT: f64 = 0.10;
 /// Direction of a branching child tightening.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -360,7 +370,7 @@ impl PseudocostTable {
         mode: types::HybridBranchMode,
     ) -> f64 {
         let base = Self::product_score(est_down, est_up);
-        let frac = dist_down.min(dist_up).clamp(SCORE_FLOOR, 0.5);
+        let frac = dist_down.min(dist_up).clamp(SCORE_FLOOR, MAX_FRAC_DISTANCE);
         let conflict = self.conflict_norm(col);
         let entry = self.columns.get(col.slot());
         let closure = f64::from(entry.map_or(0, |c| c.closure_hits));
@@ -377,17 +387,23 @@ impl PseudocostTable {
                     let factor = 1.0
                         + HYBRID_SCORE_TIE_WEIGHT * conflict
                         + HYBRID_SCORE_TIE_WEIGHT * closure_bonus;
-                    let aux =
-                        1e-13 * (conflict + 0.2 * closure_bonus + 0.1 * inference + 0.01 * frac);
+                    let aux = AUX_SCORE_SCALE
+                        * (conflict
+                            + UNOBS_CLOSURE_WEIGHT * closure_bonus
+                            + UNOBS_INFERENCE_WEIGHT * inference
+                            + UNOBS_FRAC_WEIGHT * frac);
                     base * factor + aux
                 }
             }
             types::HybridBranchMode::Always => {
-                if base > 1e-11 {
+                if base > ALWAYS_BASE_SCORE_THRESHOLD {
                     base
                 } else {
-                    base + 1e-13
-                        * (0.45 * conflict + 0.25 * closure_bonus + 0.20 * inference + 0.10 * frac)
+                    base + AUX_SCORE_SCALE
+                        * (ALWAYS_CONFLICT_WEIGHT * conflict
+                            + ALWAYS_CLOSURE_WEIGHT * closure_bonus
+                            + ALWAYS_INFERENCE_WEIGHT * inference
+                            + ALWAYS_FRAC_WEIGHT * frac)
                 }
             }
         }

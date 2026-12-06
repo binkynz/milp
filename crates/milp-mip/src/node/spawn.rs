@@ -17,8 +17,8 @@ use crate::node::{self, branch, pseudocost, state, store, trail, worker};
 pub struct SpawnParent<'a> {
     /// Parent search-tree node record.
     pub parent: &'a store::NodeRecord,
-    /// Exact dual lower bound valid for spawned children.
-    pub node_lb: number::Rational,
+    /// Exact dual lower bound valid for spawned children (`None` represents `-inf`).
+    pub node_lb: Option<number::Rational>,
     /// Parent LP relaxation floating-point objective for pseudocost estimation.
     pub parent_obj: f64,
     /// Saved parent LP basis snapshot for child warm-starting.
@@ -30,7 +30,7 @@ impl<'a> SpawnParent<'a> {
     #[must_use]
     pub const fn new(
         parent: &'a store::NodeRecord,
-        node_lb: number::Rational,
+        node_lb: Option<number::Rational>,
         parent_obj: f64,
         parent_basis: basis::BasisSnapshot,
     ) -> Self {
@@ -133,9 +133,7 @@ pub fn spawn_from_choice(
             spawned.push(
                 store::NodeRecord::new(
                     down_id,
-                    down_bound
-                        .unwrap_or_else(|| node_lb.clone())
-                        .max(node_lb.clone()),
+                    down_bound.max(node_lb.clone()),
                     est_down,
                     next_depth,
                     parent.tree.generation,
@@ -166,7 +164,7 @@ pub fn spawn_from_choice(
                 spawned.push(
                     store::NodeRecord::new(
                         up_id,
-                        up_bound.unwrap_or_else(|| node_lb.clone()).max(node_lb),
+                        up_bound.max(node_lb),
                         est_up,
                         next_depth,
                         parent.tree.generation,
@@ -281,7 +279,7 @@ pub(crate) fn tie_branch_children(
     problem: &problem::MipProblem,
     trail: &trail::DomainTrail,
     node: &store::NodeRecord,
-    node_lb: &number::Rational,
+    node_lb: Option<&number::Rational>,
     cutoff_pos: level::Position,
     incumbent_bound: Option<&number::Rational>,
     allocator: &mut store::WorkerNodeAllocator,
@@ -289,7 +287,9 @@ pub(crate) fn tie_branch_children(
     if cutoff_pos != level::Position::Last || problem.tie().entries().is_empty() {
         return None;
     }
-    if incumbent_bound.is_some_and(|inc| node_lb > inc) {
+    if let (Some(lb), Some(inc)) = (node_lb, incumbent_bound)
+        && lb > inc
+    {
         return None;
     }
     for entry in problem.tie().entries() {
@@ -310,20 +310,21 @@ pub(crate) fn tie_branch_children(
             continue;
         }
         return Some(build_interval_branch_children(
-            col_id, b, node, node_lb, allocator,
+            col_id, b, None, node, node_lb, allocator,
         ));
     }
 
     None
 }
 
-/// Falls back to interval bisection on the first unfixed integer variable when no simplex
-/// iterate or branching candidate is available.
-pub(crate) fn fallback_branch_children(
+/// Falls back to interval branching on the first unfixed integer variable, splitting near
+/// `primals_approx` when provided so wide domains isolate a rejected vertex quickly.
+pub(crate) fn fallback_branch_children_around(
     problem: &problem::MipProblem,
     trail: &trail::DomainTrail,
     node: &store::NodeRecord,
-    node_lb: &number::Rational,
+    node_lb: Option<&number::Rational>,
+    primals_approx: Option<&[f64]>,
     allocator: &mut store::WorkerNodeAllocator,
 ) -> Option<Vec<store::NodeRecord>> {
     for (col_id, col_def) in problem.columns().iter() {
@@ -336,12 +337,33 @@ pub(crate) fn fallback_branch_children(
         if b.is_fixed() {
             continue;
         }
+        let target_split = primals_approx
+            .and_then(|p| p.get(col_id.slot()).copied())
+            .filter(|v| v.is_finite())
+            .map(round_clamped_i64);
         return Some(build_interval_branch_children(
-            col_id, b, node, node_lb, allocator,
+            col_id,
+            b,
+            target_split,
+            node,
+            node_lb,
+            allocator,
         ));
     }
 
     None
+}
+
+/// Falls back to interval bisection on the first unfixed integer variable when no simplex
+/// iterate or branching candidate is available.
+pub(crate) fn fallback_branch_children(
+    problem: &problem::MipProblem,
+    trail: &trail::DomainTrail,
+    node: &store::NodeRecord,
+    node_lb: Option<&number::Rational>,
+    allocator: &mut store::WorkerNodeAllocator,
+) -> Option<Vec<store::NodeRecord>> {
+    fallback_branch_children_around(problem, trail, node, node_lb, None, allocator)
 }
 
 /// Records canonical [`clock::NODE_BASE_OPS`], path delta ops, and child spawn ops once per processed
@@ -373,15 +395,21 @@ pub(crate) fn record_node_clock_ops(
 fn build_interval_branch_children(
     col_id: column::Id,
     b: domain::Bounds,
+    target_split: Option<i64>,
     node: &store::NodeRecord,
-    node_lb: &number::Rational,
+    node_lb: Option<&number::Rational>,
     allocator: &mut store::WorkerNodeAllocator,
 ) -> Vec<store::NodeRecord> {
-    let sum = i128::from(b.lower()).saturating_add(i128::from(b.upper()));
-    let mid_i128 = sum.div_euclid(2);
-    let below = i64::try_from(mid_i128)
-        .unwrap_or(b.lower())
-        .clamp(b.lower(), b.upper().saturating_sub(1));
+    let below = match target_split {
+        Some(v) => v.clamp(b.lower(), b.upper().saturating_sub(1)),
+        None => {
+            let sum = i128::from(b.lower()).saturating_add(i128::from(b.upper()));
+            let mid_i128 = sum.div_euclid(2);
+            i64::try_from(mid_i128)
+                .unwrap_or(b.lower())
+                .clamp(b.lower(), b.upper().saturating_sub(1))
+        }
+    };
     let next_depth = node.tree.depth.saturating_add(1);
     let mut children = Vec::with_capacity(2);
 
@@ -398,7 +426,7 @@ fn build_interval_branch_children(
         .child(down_id.to_space_node_id(u32::from(node.tree.generation)));
     children.push(store::NodeRecord::new(
         down_id,
-        node_lb.clone(),
+        node_lb.cloned(),
         node.bound.estimate,
         next_depth,
         node.tree.generation,
@@ -420,7 +448,7 @@ fn build_interval_branch_children(
             .child(up_id.to_space_node_id(u32::from(node.tree.generation)));
         children.push(store::NodeRecord::new(
             up_id,
-            node_lb.clone(),
+            node_lb.cloned(),
             node.bound.estimate,
             next_depth,
             node.tree.generation,

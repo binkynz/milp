@@ -6,12 +6,11 @@ use milp_core::model::{builder, column, level, problem, row};
 use milp_core::space::{lazy, point};
 use milp_core::{clock, domain, exec};
 use milp_exact::number;
+#[cfg(feature = "vipr")]
+use milp_format::vipr as format_vipr;
 use milp_mip::config;
 use milp_mip::config::types;
 use milp_mip::solve::{self, holds};
-
-#[cfg(feature = "vipr")]
-use milp_format::vipr as format_vipr;
 
 fn build_branching_knapsack(n: usize) -> Arc<problem::MipProblem> {
     let mut mb = builder::Builder::new();

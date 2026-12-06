@@ -14,6 +14,9 @@ use crate::settings;
 use crate::working;
 use crate::working::{objective, rewrite, row as working_row};
 
+const MAX_DOMINATED_PAIRS_CHECKED: usize = 65_536;
+const MAX_DOMINATED_PARTNERS_PER_COLUMN: usize = 256;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShiftDirection {
     DecreaseFirst,
@@ -66,7 +69,7 @@ pub(crate) fn run(
         if working.matrix.objectives.len() > 1 {
             continue;
         }
-        if pairs_checked >= 65_536 {
+        if pairs_checked >= MAX_DOMINATED_PAIRS_CHECKED {
             return Ok(true);
         }
         // Collect candidate partner columns sharing at least one live row with `c_i`.
@@ -88,18 +91,18 @@ pub(crate) fn run(
                 for &(col_j, coeff_j) in listed.terms() {
                     if col_j != col_i && coeff_j != 0 {
                         partners.insert(col_j);
-                        if partners.len() >= 256 {
+                        if partners.len() >= MAX_DOMINATED_PARTNERS_PER_COLUMN {
                             break;
                         }
                     }
                 }
-                if partners.len() >= 256 {
+                if partners.len() >= MAX_DOMINATED_PARTNERS_PER_COLUMN {
                     break;
                 }
             }
         }
         for col_j in partners {
-            if pairs_checked >= 65_536 {
+            if pairs_checked >= MAX_DOMINATED_PAIRS_CHECKED {
                 return Ok(true);
             }
             pairs_checked = pairs_checked.saturating_add(1);

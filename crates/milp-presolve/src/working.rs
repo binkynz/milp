@@ -49,16 +49,56 @@ pub(crate) struct MergeRun {
     pub(crate) members: Vec<map::RunMember>,
 }
 
-/// Column domain state, integrality, cost flags, and constraint locks.
+/// Cold per-column substitution index, implied-integrality flag, and constraint lock state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ColumnMeta {
+    pub(crate) substituted: Option<usize>,
+    pub(crate) implied_integral: ImpliedStatus,
+    pub(crate) locks: row::Locks,
+}
+
+impl Default for ColumnMeta {
+    fn default() -> Self {
+        Self {
+            substituted: None,
+            implied_integral: ImpliedStatus::Original,
+            locks: row::Locks::default(),
+        }
+    }
+}
+
+/// Column domain state, integrality, objective cost flags, and cold column metadata.
 #[derive(Clone, Debug)]
 pub(crate) struct Columns {
     pub(crate) boxes: Vec<domain::Bounds>,
     pub(crate) opens: Vec<row::Open>,
     pub(crate) kinds: Vec<column::Integrality>,
     pub(crate) costs: Vec<objective::Cost>,
-    pub(crate) substituted: Vec<Option<usize>>,
-    pub(crate) implied_integral: Vec<ImpliedStatus>,
-    pub(crate) locks: Vec<row::Locks>,
+    pub(crate) meta: Vec<ColumnMeta>,
+}
+
+/// Read-only view over live presolve rows and column bounds passed to screening passes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Primal<'a> {
+    pub(crate) working: &'a Working,
+}
+
+impl<'a> Primal<'a> {
+    pub(crate) const fn new(working: &'a Working) -> Self {
+        Self { working }
+    }
+
+    pub(crate) fn rows(&self) -> &[row::Row] {
+        &self.working.matrix.rows
+    }
+
+    pub(crate) fn boxes(&self) -> &[domain::Bounds] {
+        &self.working.columns.boxes
+    }
+
+    pub(crate) fn opens(&self) -> &[row::Open] {
+        &self.working.columns.opens
+    }
 }
 
 /// Model-derived protection guards and objective-level metadata.
@@ -188,9 +228,7 @@ impl Working {
                 opens,
                 kinds,
                 costs,
-                substituted: vec![None; num_cols],
-                implied_integral: vec![ImpliedStatus::Original; num_cols],
-                locks: vec![row::Locks::default(); num_cols],
+                meta: vec![ColumnMeta::default(); num_cols],
             },
             guards: Guards {
                 protected: protected_map,
@@ -228,8 +266,8 @@ impl Working {
     pub(crate) fn is_substituted(&self, col_slot: u32) -> bool {
         usize::try_from(col_slot)
             .ok()
-            .and_then(|idx| self.columns.substituted.get(idx))
-            .is_some_and(Option::is_some)
+            .and_then(|idx| self.columns.meta.get(idx))
+            .is_some_and(|meta| meta.substituted.is_some())
     }
 
     pub(crate) fn is_merged(&self, col_slot: u32) -> bool {
@@ -274,7 +312,9 @@ impl Working {
     }
 
     pub(crate) fn recompute_locks(&mut self) {
-        self.columns.locks.fill(row::Locks::default());
+        for meta in &mut self.columns.meta {
+            meta.locks = row::Locks::default();
+        }
         for listed in &self.matrix.rows {
             if listed.liveness() != row::Liveness::Live {
                 continue;
@@ -283,13 +323,13 @@ impl Working {
             let has_hi = row::SideBound::from_present(listed.upper().is_some());
             for &(col_slot, coeff) in listed.terms() {
                 if let Ok(idx) = usize::try_from(col_slot)
-                    && let Some(lock) = self.columns.locks.get_mut(idx)
+                    && let Some(meta) = self.columns.meta.get_mut(idx)
                 {
-                    lock.add_term(coeff, has_lo, has_hi);
+                    meta.locks.add_term(coeff, has_lo, has_hi);
                 }
             }
         }
-        self.charge(u64::try_from(self.columns.locks.len()).unwrap_or(u64::MAX));
+        self.charge(u64::try_from(self.columns.meta.len()).unwrap_or(u64::MAX));
     }
 
     pub(crate) fn record_contradiction(&mut self, contradiction: outcome::Contradiction) {

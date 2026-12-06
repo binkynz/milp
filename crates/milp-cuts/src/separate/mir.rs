@@ -110,26 +110,33 @@ enum SlackOrigin {
     },
 }
 
+struct RestoredSlack {
+    terms: Vec<(model_col::Id, i128)>,
+    constant: i128,
+    premise: cut::ColumnPremise,
+}
+
 impl SlackOrigin {
-    fn restore(
-        self,
-        coeff: i128,
-    ) -> Option<(Vec<(model_col::Id, i128)>, i128, cut::ColumnPremise)> {
+    fn restore(self, coeff: i128) -> Option<RestoredSlack> {
         match self {
             Self::Bound { col, shift } => {
                 let (v, c) = shift.restore(coeff)?;
-                Some((vec![(col, v)], c, shift.premise(col)))
+                Some(RestoredSlack {
+                    terms: vec![(col, v)],
+                    constant: c,
+                    premise: shift.premise(col),
+                })
             }
             Self::Vub { col, vub } => {
                 // s = factor * binary + offset - x >= 0, coeff * s = coeff*factor*y - coeff*x + coeff*offset
                 let by = coeff.checked_mul(vub.factor)?;
                 let neg_x = coeff.checked_neg()?;
                 let constant = coeff.checked_mul(vub.offset)?;
-                Some((
-                    vec![(col, neg_x), (vub.binary, by)],
+                Some(RestoredSlack {
+                    terms: vec![(col, neg_x), (vub.binary, by)],
                     constant,
-                    cut::ColumnPremise::new(col, domain::Side::Upper, i64::MAX),
-                ))
+                    premise: cut::ColumnPremise::new(col, domain::Side::Upper, i64::MAX),
+                })
             }
         }
     }
@@ -296,11 +303,11 @@ impl MirTransformed {
             }
         }
         for &(s_coeff, origin) in &self.slacks {
-            let (terms, constant, premise) = origin.restore(s_coeff)?;
-            final_upper = final_upper.checked_sub(constant)?;
-            restored_terms.extend(terms);
+            let restored = origin.restore(s_coeff)?;
+            final_upper = final_upper.checked_sub(restored.constant)?;
+            restored_terms.extend(restored.terms);
             if !matches!(origin, SlackOrigin::Vub { .. }) {
-                col_premises.push((premise, s_coeff.abs()));
+                col_premises.push((restored.premise, s_coeff.abs()));
             }
         }
 

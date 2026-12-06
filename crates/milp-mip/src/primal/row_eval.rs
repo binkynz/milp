@@ -5,6 +5,18 @@ use milp_core::model::{column, problem};
 
 use crate::primal;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WeightCapAction {
+    Retained,
+    Halved,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WeightBumpOutcome {
+    pub(crate) cap_action: WeightCapAction,
+    pub(crate) reads: u64,
+}
+
 struct RowMatrixTables {
     bounds: Vec<(Option<i128>, Option<i128>)>,
     col_rows: Vec<Vec<(usize, i64)>>,
@@ -415,8 +427,8 @@ impl IncrementalRows {
             .saturating_add(added_p);
     }
 
-    pub(crate) fn bump_broken_weights(&mut self, weight_cap: u64) -> (bool, u64) {
-        let mut hit_cap = false;
+    pub(crate) fn bump_broken_weights(&mut self, weight_cap: u64) -> WeightBumpOutcome {
+        let mut hit_cap = WeightCapAction::Retained;
         let mut reads = 0_u64;
         for &r_idx in &self.broken.rows {
             let act = self.state.activities.get(r_idx).copied().unwrap_or(0);
@@ -433,7 +445,7 @@ impl IncrementalRows {
             if let Some(w) = self.state.weights.get_mut(r_idx) {
                 *w = w.saturating_add(1);
                 if *w >= weight_cap {
-                    hit_cap = true;
+                    hit_cap = WeightCapAction::Halved;
                 }
             }
             self.state.penalty = self
@@ -444,7 +456,7 @@ impl IncrementalRows {
                 u64::try_from(self.matrix.row_cols.get(r_idx).map_or(0, Vec::len)).unwrap_or(1),
             );
         }
-        if hit_cap {
+        if hit_cap == WeightCapAction::Halved {
             for w in &mut self.state.weights {
                 *w = w.div_ceil(2).max(1);
             }
@@ -469,11 +481,14 @@ impl IncrementalRows {
             reads = reads.saturating_add(u64::try_from(self.state.activities.len()).unwrap_or(1));
         }
 
-        (hit_cap, reads.max(1))
+        WeightBumpOutcome {
+            cap_action: hit_cap,
+            reads: reads.max(1),
+        }
     }
 
     pub(crate) fn bump_violated_weights(&mut self, weight_cap: u64) -> u64 {
-        let mut hit_cap = false;
+        let mut hit_cap = WeightCapAction::Retained;
         for (r_idx, (&act, &b)) in self
             .state
             .activities
@@ -486,11 +501,11 @@ impl IncrementalRows {
             {
                 *w = w.saturating_add(1);
                 if *w >= weight_cap {
-                    hit_cap = true;
+                    hit_cap = WeightCapAction::Halved;
                 }
             }
         }
-        if hit_cap {
+        if hit_cap == WeightCapAction::Halved {
             for w in &mut self.state.weights {
                 *w = w.div_ceil(2).max(1);
             }

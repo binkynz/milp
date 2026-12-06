@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use num_traits::ToPrimitive as _;
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_core::clock;
 use milp_core::model::{problem, value};
@@ -252,10 +254,46 @@ pub(crate) fn rational_to_value_floor(r: &number::Rational) -> value::Value {
     {
         return val;
     }
-    let big = r.to_big_rational();
-    let floored = big.numer() / big.denom();
+    let floored = r.to_big_rational().floor().to_integer();
+    let clamped = floored.to_i128().unwrap_or_else(|| {
+        if floored.is_negative() {
+            i128::MIN
+        } else {
+            i128::MAX
+        }
+    });
 
-    value::Value::from(floored.to_i128().unwrap_or(i128::MAX))
+    value::Value::from(clamped)
+}
+
+pub(crate) fn compute_tie_vector_exact(
+    problem: &problem::MipProblem,
+    values: &[number::Rational],
+) -> Vec<number::Rational> {
+    let entries = problem.tie().entries();
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let max_coord = entries
+        .iter()
+        .map(|e| e.coordinate().get())
+        .max()
+        .unwrap_or(0);
+    let len = usize::try_from(max_coord).unwrap_or(0).saturating_add(1);
+    let mut acc = vec![BigRational::zero(); len];
+    for entry in entries {
+        let Some(val) = values.get(entry.column().slot()) else {
+            continue;
+        };
+        let coord = usize::try_from(entry.coordinate().get()).unwrap_or(0);
+        if let Some(slot) = acc.get_mut(coord) {
+            let term =
+                BigRational::from_integer(BigInt::from(entry.scale())) * val.to_big_rational();
+            *slot += term;
+        }
+    }
+
+    acc.into_iter().map(number::Rational::from_big).collect()
 }
 
 pub(crate) fn compute_tie_vector(
