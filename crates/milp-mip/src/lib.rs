@@ -1,7 +1,7 @@
 //! Exact, deterministic mixed-integer linear programming executive, lexicographic
 //! multi-objective orchestrator, branch-and-cut search kernel, configuration, work telemetry,
 //! continuous-completion candidate verification, unified primal heuristics, and optional
-//! single-worker iterative VIPR 1.0 proof emission.
+//! single-worker and parallel iterative VIPR 1.0 proof emission.
 //!
 //! Built exclusively over [`milp_core`], [`milp_lp`], [`milp_presolve`], and [`milp_cuts`] without
 //! direct simplex-engine dependencies. Floating-point arithmetic steers search order, scoring,
@@ -118,4 +118,7 @@ const _: fn() = || {
 
     assert_send_sync::<vipr::ViprRecorder>();
     assert_send_sync::<vipr::ViprError>();
+    assert_send_sync::<vipr::CutoffUsage>();
+    assert_send_sync::<vipr::stitch::WorkerProofFragment>();
+    assert_send_sync::<vipr::stitch::ViprEpochSnapshot>();
 };

@@ -692,6 +692,283 @@ fn certified_branching_mip_emits_checker_accepted_vipr_certificate() {
     );
 }
 
+#[cfg(feature = "vipr")]
+fn assert_vipr_accepted(bytes: &[u8]) -> &str {
+    let text = std::str::from_utf8(bytes).unwrap();
+    assert_eq!(
+        format_vipr::checker::Checker::new(text).check(),
+        format_vipr::checker::Verdict::Accepted
+    );
+    text
+}
+
+#[cfg(feature = "vipr")]
+fn make_constrained_pool_4() -> exec::Execution {
+    let pool_threads = exec::WorkerCount::new(2).unwrap();
+    let logical_workers = exec::WorkerCount::new(4).unwrap();
+    let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(pool_threads)).unwrap();
+    exec::Execution::Pool {
+        pool,
+        workers: logical_workers,
+    }
+}
+
+#[cfg(feature = "vipr")]
+fn build_certified_gridded_partial_mip() -> Arc<problem::MipProblem> {
+    // 10-variable binary MIP with gridded integer objective (grid = 2):
+    // 2 * x0 + 2 * x1 + 2 * x2 + 2 * x3 + 2 * x4 + 2 * x5 + 2 * x6 + 2 * x7 + 2 * x8 + 2 * x9 <= 9
+    // Root LP optimum is 4.5 (-18 before rounding), integer optimum is 4 (-8 / weighted),
+    // and downward/upward branches discover incumbents early while open branches remain.
+    let mut mb = builder::Builder::new();
+    let mut cols = Vec::with_capacity(10);
+    for _ in 0..10 {
+        cols.push(
+            mb.column_domain(
+                domain::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap(),
+        );
+    }
+    mb.row_domain(
+        cols.iter().map(|&c| (c, 2)).collect(),
+        domain::Range::AtMost(9),
+        row::Origin::Model(row::Tag::new(0)),
+    )
+    .unwrap();
+    let obj_terms: Vec<(column::Id, i64)> = cols
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| (c, -2_i64 * (1 + i64::try_from(i % 3).unwrap())))
+        .collect();
+    let obj = mb.objective(obj_terms).unwrap();
+    mb.level(level::Level::new(
+        obj,
+        0,
+        Some(2),
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+
+    Arc::new(mb.build())
+}
+
+#[cfg(feature = "vipr")]
+fn build_certified_two_level_lex_mip() -> Arc<problem::MipProblem> {
+    let mut mb = builder::Builder::new();
+    let mut cols = Vec::with_capacity(8);
+    for _ in 0..8 {
+        cols.push(
+            mb.column_domain(
+                domain::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap(),
+        );
+    }
+    // Non-TU capacity 2 * sum <= 7 forces fractional root LP (3.5) and branching at level 0
+    // (optimum sum = 3), then level 1 breaks ties among all size-3 subsets via branching.
+    mb.row_domain(
+        cols.iter().map(|&c| (c, 2)).collect(),
+        domain::Range::AtMost(7),
+        row::Origin::Model(row::Tag::new(0)),
+    )
+    .unwrap();
+    mb.row_domain(
+        cols.iter().map(|&c| (c, 1)).collect(),
+        domain::Range::AtLeast(2),
+        row::Origin::Model(row::Tag::new(1)),
+    )
+    .unwrap();
+
+    let o0 = mb
+        .objective(cols.iter().map(|&c| (c, -1)).collect())
+        .unwrap();
+    let o1 = mb
+        .objective(
+            cols.iter()
+                .enumerate()
+                .map(|(i, &c)| (c, 2_i64 * i64::try_from(i + 1).unwrap()))
+                .collect(),
+        )
+        .unwrap();
+    mb.level(level::Level::new(
+        o0,
+        0,
+        Some(1),
+        level::Rule::Exact,
+        None,
+        level::Position::Earlier,
+    ))
+    .unwrap();
+    mb.level(level::Level::new(
+        o1,
+        0,
+        Some(2),
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+
+    Arc::new(mb.build())
+}
+
+#[cfg(feature = "vipr")]
+#[test]
+fn parallel_workers_4_vipr_verifies_and_is_byte_exact_deterministic() {
+    let workers4 = exec::WorkerCount::new(4).unwrap();
+    let ded_exec = exec::Execution::Dedicated(workers4);
+    let mut base_cfg = config::EngineConfig::certified().with_execution(
+        types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap()),
+    );
+    base_cfg.work.epoch_slice = types::PositiveWork::new(64).unwrap();
+
+    // (a) Multi-node branching optimal MILP across Dedicated(4) repeated runs & Pool(2 threads, 4 workers).
+    let opt_prob = build_deep_branching_pigeonhole(8);
+    let opt_ded_0 =
+        executive::solve_with(Arc::clone(&opt_prob), &base_cfg, ded_exec.clone(), None).unwrap();
+    let opt_ded_1 =
+        executive::solve_with(Arc::clone(&opt_prob), &base_cfg, ded_exec.clone(), None).unwrap();
+    let opt_pool = executive::solve_with(
+        Arc::clone(&opt_prob),
+        &base_cfg,
+        make_constrained_pool_4(),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(opt_ded_0.verdict, executive::LevelVerdict::Optimal);
+    assert_eq!(opt_pool.verdict, executive::LevelVerdict::Optimal);
+    assert!(
+        opt_ded_0.telemetry.nodes_processed() > 3 && opt_ded_0.telemetry.nodes_branched() >= 2,
+        "expected genuine multi-worker tree split, got processed={} branched={}",
+        opt_ded_0.telemetry.nodes_processed(),
+        opt_ded_0.telemetry.nodes_branched()
+    );
+    let opt_bytes_0 = opt_ded_0.vipr_proof.as_deref().unwrap();
+    let opt_bytes_1 = opt_ded_1.vipr_proof.as_deref().unwrap();
+    let opt_bytes_pool = opt_pool.vipr_proof.as_deref().unwrap();
+    assert_vipr_accepted(opt_bytes_0);
+    assert_eq!(opt_bytes_0, opt_bytes_1, "Dedicated(4) VIPR bytes drifted");
+    assert_eq!(
+        opt_bytes_0, opt_bytes_pool,
+        "Dedicated(4) vs Pool(2 threads, 4 workers) VIPR bytes drifted"
+    );
+
+    // (b) Infeasible MILP requiring branching.
+    let inf_prob = build_infeasible_parity_mip();
+    let inf_ded =
+        executive::solve_with(Arc::clone(&inf_prob), &base_cfg, ded_exec.clone(), None).unwrap();
+    let inf_pool = executive::solve_with(
+        Arc::clone(&inf_prob),
+        &base_cfg,
+        make_constrained_pool_4(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(inf_ded.verdict, executive::LevelVerdict::Infeasible);
+    assert_eq!(inf_pool.verdict, executive::LevelVerdict::Infeasible);
+    assert!(inf_ded.telemetry.nodes_processed() > 1);
+    let inf_bytes_ded = inf_ded.vipr_proof.as_deref().unwrap();
+    let inf_bytes_pool = inf_pool.vipr_proof.as_deref().unwrap();
+    let inf_text = assert_vipr_accepted(inf_bytes_ded);
+    assert!(inf_text.contains("RTP infeas"));
+    assert_eq!(inf_bytes_ded, inf_bytes_pool);
+
+    // (c) Work-limited partial lower-bound MILP proving gridded CutoffRef discharge cleanly.
+    let part_prob = build_certified_gridded_partial_mip();
+    let full_part =
+        executive::solve_with(Arc::clone(&part_prob), &base_cfg, ded_exec.clone(), None).unwrap();
+    assert_eq!(full_part.verdict, executive::LevelVerdict::Optimal);
+    let full_work = full_part.telemetry.total_raw();
+    // Pick a deterministic budget after an incumbent is found (activating gridded CutoffRef)
+    // while open branches remain so WorkLimit stops with a partial lower bound.
+    let mut chosen_part = None;
+    for frac in [8_u64, 7, 6, 5, 4, 3, 2] {
+        let cand_limit = (full_work * frac / 10).max(1);
+        let cand_cfg = base_cfg.with_work_limit(Some(cand_limit));
+        let probe =
+            executive::solve_with(Arc::clone(&part_prob), &cand_cfg, ded_exec.clone(), None)
+                .unwrap();
+        if probe.stop_reason == executive::StopReason::WorkLimit && probe.incumbent.is_some() {
+            chosen_part = Some((cand_cfg, probe));
+            break;
+        }
+    }
+    let (part_cfg, part_ded) = chosen_part.expect("expected WorkLimit stop with incumbent");
+    let part_pool = executive::solve_with(
+        Arc::clone(&part_prob),
+        &part_cfg,
+        make_constrained_pool_4(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(part_ded.stop_reason, executive::StopReason::WorkLimit);
+    assert_eq!(part_pool.stop_reason, executive::StopReason::WorkLimit);
+    assert_eq!(part_ded.verdict, executive::LevelVerdict::Feasible);
+    assert!(part_ded.dual_bounds.first().is_some_and(Option::is_some));
+    let part_bytes_ded = part_ded.vipr_proof.as_deref().unwrap();
+    let part_bytes_pool = part_pool.vipr_proof.as_deref().unwrap();
+    let part_text = assert_vipr_accepted(part_bytes_ded);
+    assert!(part_text.contains("RTP range "));
+    assert!(part_text.contains("{ asm }"));
+    assert!(part_text.contains("{ uns "));
+    assert_eq!(part_bytes_ded, part_bytes_pool);
+
+    // Also verify MemoryLimit and Cancelled outcomes discharge all assumptions cleanly.
+    let mem_cfg = base_cfg
+        .with_tree_memory_limit(types::TreeMemoryLimit::new(types::TreeMemoryLimit::MIN).unwrap());
+    let mem_out =
+        executive::solve_with(Arc::clone(&part_prob), &mem_cfg, ded_exec.clone(), None).unwrap();
+    assert_eq!(mem_out.stop_reason, executive::StopReason::MemoryLimit);
+    assert_vipr_accepted(mem_out.vipr_proof.as_deref().unwrap());
+
+    let cancel = clock::CancelToken::new();
+    let cancel_clone = cancel.clone();
+    let cancel_thread = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        cancel_clone.cancel();
+    });
+    let deep_prob = build_deep_branching_pigeonhole(18);
+    let cancel_out =
+        executive::solve_with(deep_prob, &base_cfg, ded_exec.clone(), Some(&cancel)).unwrap();
+    let _ = cancel_thread.join();
+    assert!(matches!(
+        cancel_out.stop_reason,
+        executive::StopReason::Cancelled | executive::StopReason::Completed
+    ));
+    assert_vipr_accepted(cancel_out.vipr_proof.as_deref().unwrap());
+
+    // (d) Multi-level lexicographic certified solve across Dedicated(4) and Pool(2 threads, 4 workers).
+    let lex_prob = build_certified_two_level_lex_mip();
+    let lex_opts_ded = lex::SolveOptions::new().with_execution(ded_exec);
+    let lex_opts_pool = lex::SolveOptions::new().with_execution(make_constrained_pool_4());
+    let lex_ded = lex::LexOrchestrator::new()
+        .solve(Arc::clone(&lex_prob), &base_cfg, &lex_opts_ded)
+        .unwrap();
+    let lex_pool = lex::LexOrchestrator::new()
+        .solve(lex_prob, &base_cfg, &lex_opts_pool)
+        .unwrap();
+    assert_eq!(lex_ded.verdict, executive::LevelVerdict::Optimal);
+    assert_eq!(lex_pool.verdict, executive::LevelVerdict::Optimal);
+    assert_eq!(
+        lex_ded.level_values,
+        vec![
+            number::Rational::from(-3_i64),
+            number::Rational::from(12_i64)
+        ]
+    );
+    assert_eq!(lex_ded.level_values, lex_pool.level_values);
+    assert!(lex_ded.telemetry.nodes_processed() > 3);
+    let lex_bytes_ded = lex_ded.vipr_proof.as_deref().unwrap();
+    let lex_bytes_pool = lex_pool.vipr_proof.as_deref().unwrap();
+    assert_vipr_accepted(lex_bytes_ded);
+    assert_eq!(lex_bytes_ded, lex_bytes_pool);
+}
+
 #[test]
 fn restarts_parallel_shallow_sb_and_relative_drop_lex_are_deterministic() {
     // 1. CleanFrontier & RestartRoot restarts + parallel shallow SB stay deterministic w=1 vs w=4.

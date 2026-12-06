@@ -23,6 +23,9 @@ use crate::heur::{diving, lp_free, manager, submip};
 use crate::search::{branch, conflict, node_store, state};
 use crate::{candidate, config, executive, telemetry};
 
+#[cfg(feature = "vipr")]
+use crate::vipr::{self, stitch};
+
 /// Role assigned to a worker during post-root parallel root heuristics fanout.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -226,6 +229,10 @@ pub struct EpochSharedInput {
     pub allow_shallow_sb: bool,
     /// Optional cooperative cancellation token.
     pub cancel: Option<clock::CancelToken>,
+    /// Immutable epoch VIPR snapshot when `certified` mode and `vipr` feature are active.
+    #[cfg(feature = "vipr")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "vipr")))]
+    pub vipr_snapshot: Option<Arc<stitch::ViprEpochSnapshot>>,
 }
 
 impl EpochSharedInput {
@@ -259,6 +266,8 @@ impl EpochSharedInput {
             tasks: Vec::new(),
             allow_shallow_sb: false,
             cancel: None,
+            #[cfg(feature = "vipr")]
+            vipr_snapshot: None,
         }
     }
 }
@@ -310,6 +319,10 @@ pub struct EpochWorkerResult {
     pub paused_node: Option<node_store::NodeRecord>,
     /// Whether a `SubMipChunk` yielded and remains paused on this worker for next epoch.
     pub paused_submip: bool,
+    /// Worker-local VIPR proof fragment recorded during this epoch, if any.
+    #[cfg(feature = "vipr")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "vipr")))]
+    pub vipr_fragment: Option<stitch::WorkerProofFragment>,
 }
 
 impl EpochWorkerResult {
@@ -324,6 +337,8 @@ impl EpochWorkerResult {
             dive_outcomes: Vec::new(),
             paused_node: None,
             paused_submip: false,
+            #[cfg(feature = "vipr")]
+            vipr_fragment: None,
         }
     }
 }
@@ -436,6 +451,8 @@ fn run_task_on_slot(
                 dive_outcomes: Vec::new(),
                 paused_node: None,
                 paused_submip: false,
+                #[cfg(feature = "vipr")]
+                vipr_fragment: None,
             })
         }
         EpochTask::RootHeuristic {
@@ -1033,6 +1050,8 @@ fn run_task_on_slot(
                 dive_outcomes,
                 paused_node: None,
                 paused_submip: false,
+                #[cfg(feature = "vipr")]
+                vipr_fragment: None,
             })
         }
         EpochTask::SubMipChunk { spec, cutoff } => {
@@ -1145,6 +1164,8 @@ fn run_task_on_slot(
                 dive_outcomes: Vec::new(),
                 paused_node: None,
                 paused_submip,
+                #[cfg(feature = "vipr")]
+                vipr_fragment: None,
             })
         }
         EpochTask::ProcessNode {
@@ -1198,8 +1219,23 @@ fn process_node_in_epoch(
             dive_outcomes: Vec::new(),
             paused_node: Some(node),
             paused_submip: false,
+            #[cfg(feature = "vipr")]
+            vipr_fragment: None,
         });
     }
+
+    #[cfg(feature = "vipr")]
+    let mut vipr_ctx = match shared.vipr_snapshot.as_ref() {
+        Some(snap) => {
+            let global_bounds = snap
+                .task_bounds(slot.state.worker_id)
+                .ok_or(vipr::ViprError::UnknownReference)?;
+            let frag_bounds = stitch::FragmentActiveBounds::from_global(global_bounds);
+            let frag = stitch::WorkerProofFragment::new(slot.state.worker_id);
+            Some((Arc::clone(snap), frag_bounds, frag))
+        }
+        None => None,
+    };
 
     let mut local_clauses =
         (!shared.conflict_clauses.is_empty()).then(|| (*shared.conflict_clauses).clone());
@@ -1313,6 +1349,13 @@ fn process_node_in_epoch(
             .saturating_add(1);
         slot.state.pending_telemetry.nodes_pruned =
             slot.state.pending_telemetry.nodes_pruned.saturating_add(1);
+        #[cfg(feature = "vipr")]
+        let vipr_fragment = if let Some((_, ref frag_bounds, mut frag)) = vipr_ctx {
+            let _ = vipr::derive_crossed_leaf_into_fragment(&mut frag, frag_bounds, node.id)?;
+            Some(frag)
+        } else {
+            None
+        };
         let mut out = slot.state.flush_epoch_output();
         out.completed_nodes.push(node.id);
         return Ok(EpochWorkerResult {
@@ -1323,6 +1366,8 @@ fn process_node_in_epoch(
             dive_outcomes,
             paused_node: None,
             paused_submip: false,
+            #[cfg(feature = "vipr")]
+            vipr_fragment,
         });
     }
 
@@ -1458,6 +1503,18 @@ fn process_node_in_epoch(
                 .saturating_add(1);
             slot.state.pending_telemetry.nodes_pruned =
                 slot.state.pending_telemetry.nodes_pruned.saturating_add(1);
+            #[cfg(feature = "vipr")]
+            if let Some((ref snap, ref frag_bounds, ref mut frag)) = vipr_ctx {
+                let _ = vipr::derive_exact_leaf_into_fragment(
+                    frag,
+                    &shared.ctx.problem,
+                    shared.ctx.active_level,
+                    snap,
+                    frag_bounds,
+                    node.id,
+                    vipr::CutoffUsage::Disabled,
+                )?;
+            }
         }
         lp_node::NodeOutcome::Cutoff { .. } => {
             slot.state.pending_telemetry.nodes_processed = slot
@@ -1467,6 +1524,18 @@ fn process_node_in_epoch(
                 .saturating_add(1);
             slot.state.pending_telemetry.nodes_pruned =
                 slot.state.pending_telemetry.nodes_pruned.saturating_add(1);
+            #[cfg(feature = "vipr")]
+            if let Some((ref snap, ref frag_bounds, ref mut frag)) = vipr_ctx {
+                let _ = vipr::derive_exact_leaf_into_fragment(
+                    frag,
+                    &shared.ctx.problem,
+                    shared.ctx.active_level,
+                    snap,
+                    frag_bounds,
+                    node.id,
+                    vipr::CutoffUsage::Allowed,
+                )?;
+            }
         }
         lp_node::NodeOutcome::Unsolved {
             cause, safe_bound, ..
@@ -1502,8 +1571,12 @@ fn process_node_in_epoch(
                 // on any unfixed integer variable or pausing back cleanly.
                 let fallback =
                     fallback_branch_children(&shared.ctx.problem, &node, &lb, &mut slot.state);
-                if !fallback.is_empty() {
+                if fallback.len() == 2 || (!shared.cfg.certified.is_on() && !fallback.is_empty()) {
                     spawned_nodes = fallback;
+                    #[cfg(feature = "vipr")]
+                    if let Some((_, _, ref mut frag)) = vipr_ctx {
+                        record_binary_branch_fragment(frag, node.id, &spawned_nodes)?;
+                    }
                     slot.state.pending_telemetry.nodes_processed = slot
                         .state
                         .pending_telemetry
@@ -1563,6 +1636,18 @@ fn process_node_in_epoch(
                     .saturating_add(1);
                 slot.state.pending_telemetry.nodes_pruned =
                     slot.state.pending_telemetry.nodes_pruned.saturating_add(1);
+                #[cfg(feature = "vipr")]
+                if let Some((ref snap, ref frag_bounds, ref mut frag)) = vipr_ctx {
+                    let _ = vipr::derive_exact_leaf_into_fragment(
+                        frag,
+                        &shared.ctx.problem,
+                        shared.ctx.active_level,
+                        snap,
+                        frag_bounds,
+                        node.id,
+                        vipr::CutoffUsage::Allowed,
+                    )?;
+                }
             } else {
                 let cands_opt = {
                     slot.state.node_lp.iterate().map(|iter| {
@@ -1586,8 +1671,14 @@ fn process_node_in_epoch(
                         &node_lb,
                         &mut slot.state,
                     );
-                    if !fallback.is_empty() {
+                    if fallback.len() == 2
+                        || (!shared.cfg.certified.is_on() && !fallback.is_empty())
+                    {
                         spawned_nodes = fallback;
+                        #[cfg(feature = "vipr")]
+                        if let Some((_, _, ref mut frag)) = vipr_ctx {
+                            record_binary_branch_fragment(frag, node.id, &spawned_nodes)?;
+                        }
                         slot.state.pending_telemetry.nodes_processed = slot
                             .state
                             .pending_telemetry
@@ -1618,6 +1709,8 @@ fn process_node_in_epoch(
                     if out.paused_task.is_none() {
                         out.completed_nodes.push(node.id);
                     }
+                    #[cfg(feature = "vipr")]
+                    let vipr_fragment = vipr_ctx.and_then(|(_, _, f)| (!f.is_empty()).then_some(f));
                     return Ok(EpochWorkerResult {
                         output: out,
                         probe_results: Vec::new(),
@@ -1626,6 +1719,8 @@ fn process_node_in_epoch(
                         dive_outcomes,
                         paused_node,
                         paused_submip: false,
+                        #[cfg(feature = "vipr")]
+                        vipr_fragment,
                     });
                 };
 
@@ -1656,6 +1751,21 @@ fn process_node_in_epoch(
                             emitted_cuts
                                 .extend(lazy_rows_to_cuts(&lazy_rows, shared.ctx.base_validity));
                         }
+                        #[cfg(feature = "vipr")]
+                        if let Some((ref snap, ref frag_bounds, ref mut frag)) = vipr_ctx {
+                            if !lazy_rows.is_empty() {
+                                return Err(vipr::ViprError::CutsEnabled.into());
+                            }
+                            let _ = vipr::derive_exact_leaf_into_fragment(
+                                frag,
+                                &shared.ctx.problem,
+                                shared.ctx.active_level,
+                                snap,
+                                frag_bounds,
+                                node.id,
+                                vipr::CutoffUsage::Disabled,
+                            )?;
+                        }
                         slot.state.pending_telemetry.nodes_processed = slot
                             .state
                             .pending_telemetry
@@ -1664,6 +1774,10 @@ fn process_node_in_epoch(
                         slot.state.pending_telemetry.nodes_pruned =
                             slot.state.pending_telemetry.nodes_pruned.saturating_add(1);
                     } else if !lazy_rows.is_empty() {
+                        #[cfg(feature = "vipr")]
+                        if vipr_ctx.is_some() {
+                            return Err(vipr::ViprError::CutsEnabled.into());
+                        }
                         emitted_cuts
                             .extend(lazy_rows_to_cuts(&lazy_rows, shared.ctx.base_validity));
                         let child_id = slot.state.node_allocator.next_id();
@@ -1698,6 +1812,18 @@ fn process_node_in_epoch(
                         ));
                         paused_node = Some(node.clone());
                     } else {
+                        #[cfg(feature = "vipr")]
+                        if let Some((ref snap, ref frag_bounds, ref mut frag)) = vipr_ctx {
+                            let _ = vipr::derive_exact_leaf_into_fragment(
+                                frag,
+                                &shared.ctx.problem,
+                                shared.ctx.active_level,
+                                snap,
+                                frag_bounds,
+                                node.id,
+                                vipr::CutoffUsage::Allowed,
+                            )?;
+                        }
                         slot.state.pending_telemetry.nodes_processed = slot
                             .state
                             .pending_telemetry
@@ -1855,6 +1981,17 @@ fn process_node_in_epoch(
                             &mut slot.state,
                             &mut spawned_nodes,
                         );
+                        #[cfg(feature = "vipr")]
+                        if let Some((ref snap, ref frag_bounds, ref mut frag)) = vipr_ctx {
+                            record_spawn_fragment(
+                                frag,
+                                &shared.ctx,
+                                snap,
+                                frag_bounds,
+                                node.id,
+                                (&spawned_nodes, &mut slot.state.node_allocator),
+                            )?;
+                        }
                     }
                 }
             }
@@ -1863,8 +2000,12 @@ fn process_node_in_epoch(
             let lb = node.lower_bound.clone();
             let fallback =
                 fallback_branch_children(&shared.ctx.problem, &node, &lb, &mut slot.state);
-            if !fallback.is_empty() {
+            if fallback.len() == 2 || (!shared.cfg.certified.is_on() && !fallback.is_empty()) {
                 spawned_nodes = fallback;
+                #[cfg(feature = "vipr")]
+                if let Some((_, _, ref mut frag)) = vipr_ctx {
+                    record_binary_branch_fragment(frag, node.id, &spawned_nodes)?;
+                }
                 slot.state.pending_telemetry.nodes_processed = slot
                     .state
                     .pending_telemetry
@@ -1900,6 +2041,8 @@ fn process_node_in_epoch(
     if out.paused_task.is_none() {
         out.completed_nodes.push(node.id);
     }
+    #[cfg(feature = "vipr")]
+    let vipr_fragment = vipr_ctx.and_then(|(_, _, f)| (!f.is_empty()).then_some(f));
 
     Ok(EpochWorkerResult {
         output: out,
@@ -1909,6 +2052,8 @@ fn process_node_in_epoch(
         dive_outcomes,
         paused_node,
         paused_submip: false,
+        #[cfg(feature = "vipr")]
+        vipr_fragment,
     })
 }
 
@@ -2565,7 +2710,106 @@ fn empty_result(
         dive_outcomes: Vec::new(),
         paused_node: None,
         paused_submip: false,
+        #[cfg(feature = "vipr")]
+        vipr_fragment: None,
     }
+}
+
+#[cfg(feature = "vipr")]
+fn record_binary_branch_fragment(
+    frag: &mut stitch::WorkerProofFragment,
+    parent_id: node_store::NodeId,
+    spawned: &[node_store::NodeRecord],
+) -> Result<(), executive::ExecutiveError> {
+    let (Some(c0), Some(c1)) = (spawned.first(), spawned.get(1)) else {
+        return Err(vipr::ViprError::UnknownReference.into());
+    };
+    let Some(last_delta) = c0.deltas.last() else {
+        return Err(vipr::ViprError::UnknownReference.into());
+    };
+    let below = match last_delta.side {
+        domain::Side::Upper => last_delta.value,
+        domain::Side::Lower => last_delta
+            .value
+            .checked_sub(1)
+            .ok_or(vipr::ViprError::CapacityOverflow)?,
+    };
+    let (down_id, up_id) = match last_delta.side {
+        domain::Side::Upper => (c0.id, c1.id),
+        domain::Side::Lower => (c1.id, c0.id),
+    };
+    let _ = frag.record_branch(parent_id, last_delta.column, below, down_id, up_id)?;
+
+    Ok(())
+}
+
+#[cfg(feature = "vipr")]
+fn record_spawn_fragment(
+    frag: &mut stitch::WorkerProofFragment,
+    ctx: &state::LevelContext,
+    snap: &stitch::ViprEpochSnapshot,
+    parent_bounds: &stitch::FragmentActiveBounds,
+    parent_id: node_store::NodeId,
+    (spawned, allocator): (
+        &[node_store::NodeRecord],
+        &mut node_store::WorkerNodeAllocator,
+    ),
+) -> Result<(), executive::ExecutiveError> {
+    if spawned.len() == 2 {
+        return record_binary_branch_fragment(frag, parent_id, spawned);
+    }
+    if spawned.len() == 1
+        && let Some(c0) = spawned.first()
+        && let Some(last_delta) = c0.deltas.last()
+    {
+        let closed_id = allocator.next_id();
+        let below = match last_delta.side {
+            domain::Side::Upper => last_delta.value,
+            domain::Side::Lower => last_delta
+                .value
+                .checked_sub(1)
+                .ok_or(vipr::ViprError::CapacityOverflow)?,
+        };
+        let (down_id, up_id) = match last_delta.side {
+            domain::Side::Upper => (c0.id, closed_id),
+            domain::Side::Lower => (closed_id, c0.id),
+        };
+        let (down_bounds, up_bounds) = frag.record_branch_with_bounds(
+            parent_id,
+            last_delta.column,
+            below,
+            down_id,
+            up_id,
+            parent_bounds,
+        )?;
+        let closed_bounds = if closed_id == down_id {
+            &down_bounds
+        } else {
+            &up_bounds
+        };
+        let _ = vipr::derive_exact_leaf_into_fragment(
+            frag,
+            &ctx.problem,
+            ctx.active_level,
+            snap,
+            closed_bounds,
+            closed_id,
+            vipr::CutoffUsage::Allowed,
+        )?;
+        return Ok(());
+    }
+
+    let _ = vipr::derive_exact_leaf_into_fragment(
+        frag,
+        &ctx.problem,
+        ctx.active_level,
+        snap,
+        parent_bounds,
+        parent_id,
+        vipr::CutoffUsage::Allowed,
+    )?;
+
+    Ok(())
 }
 
 fn default_bounds(problem: &problem::MipProblem) -> Vec<domain::Bounds> {

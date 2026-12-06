@@ -2,8 +2,8 @@
 
 Exact, deterministic mixed-integer linear programming executive, lexicographic multi-level
 orchestrator, branch-and-cut search kernel, configuration, work telemetry, continuous-completion
-candidate verification, unified primal heuristics, and optional single-worker iterative VIPR 1.0
-proof emission built over `milp-core`, `milp-lp`, `milp-presolve`, and `milp-cuts`.
+candidate verification, unified primal heuristics, and optional single-worker and parallel iterative
+VIPR 1.0 proof emission built over `milp-core`, `milp-lp`, `milp-presolve`, and `milp-cuts`.
 
 ## Architecture
 
@@ -16,8 +16,10 @@ proof emission built over `milp-core`, `milp-lp`, `milp-presolve`, and `milp-cut
   `Relative`, and `Drop` holds across `Sum` and `Max` components, opaque basis/crossover
   warm-start handoff, `Validity` filtering, and exact twin infeasibility/unboundedness
   verification.
-- `vipr` (feature `"vipr"`): Single-worker iterative VIPR 1.0 proof recorder and stack-safe byte
-  emitter with strict prerequisite validation and gridded cutoff discharge.
+- `vipr` (feature `"vipr"`): Single-worker and parallel (`workers = N`) iterative VIPR 1.0 proof
+  recorder (`ViprRecorder`), worker-local `WorkerProofFragment`s with canonical `WorkerId`-ordered
+  epoch-barrier stitching, and stack-safe explicit-workstack byte emission with strict
+  prerequisite validation and gridded `CutoffRef` discharge.
 - `config`: Validated solver configuration (`EngineConfig`) covering presolve, cutting planes,
   reliability and strong branching, LP-guided diving, adaptive heuristics, restarts, deterministic
   tree memory limits, work pricing weights, execution policy, and exact certification mode.

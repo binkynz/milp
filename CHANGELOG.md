@@ -8,6 +8,14 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
+- `feat(mip)`: enabled parallel `workers = N` certified VIPR 1.0 subtree stitching in `milp-mip`
+  (`vipr::stitch` with worker-local `WorkerProofFragment`s, `ViprEpochSnapshot`, `ProblemBasis`,
+  `ProofSink`, and canonical `WorkerId`-ordered epoch-barrier stitching into `ProofDag`), lifting
+  the single-worker prerequisite restriction across `Inline`, `Dedicated(N)`, and `Pool`
+  backends while preserving gridded `CutoffRef` discharge across `Optimal`, `Infeasible`,
+  `WorkLimit`, `MemoryLimit`, and `Cancelled` outcomes and byte-exact determinism across worker
+  schedules.
+
 - `feat(mip,lp,cuts,presolve)`: hardened executive concurrency/conservation invariants and expanded
   root/tree separation and primal heuristics:
   - Conserved global lower bounds across `NodeStore::take_paused`/`resume_paused` and

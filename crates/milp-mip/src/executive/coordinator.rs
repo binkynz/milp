@@ -478,12 +478,12 @@ impl EpochCoordinator {
             lp_node::NodeOutcome::Infeasible { .. } => {
                 #[cfg(feature = "vipr")]
                 if let Some(rec) = &mut st.vipr_recorder {
-                    record_exact_leaf_vipr(
+                    let _ = vipr::derive_exact_leaf_into_dag(
                         rec,
                         &st.ctx.problem,
                         st.ctx.active_level,
                         node_store::NodeId::ROOT,
-                        &[],
+                        vipr::CutoffUsage::Disabled,
                     )?;
                 }
                 let out = flush_main_slot(&st.slots);
@@ -537,12 +537,12 @@ impl EpochCoordinator {
                             RootRayCheck::Infeasible => {
                                 #[cfg(feature = "vipr")]
                                 if let Some(rec) = &mut st.vipr_recorder {
-                                    record_exact_leaf_vipr(
+                                    let _ = vipr::derive_exact_leaf_into_dag(
                                         rec,
                                         &st.ctx.problem,
                                         st.ctx.active_level,
                                         node_store::NodeId::ROOT,
-                                        &[],
+                                        vipr::CutoffUsage::Disabled,
                                     )?;
                                 }
                                 let out = flush_main_slot(&st.slots);
@@ -566,12 +566,12 @@ impl EpochCoordinator {
                 if let Some(rec) = &mut st.vipr_recorder
                     && tightened_sb.is_some()
                 {
-                    let claim = record_exact_leaf_vipr(
+                    let claim = vipr::derive_exact_leaf_into_dag(
                         rec,
                         &st.ctx.problem,
                         st.ctx.active_level,
                         node_store::NodeId::ROOT,
-                        &[],
+                        vipr::CutoffUsage::Disabled,
                     )?;
                     st.root_vipr_claim = Some(claim);
                 }
@@ -1521,7 +1521,18 @@ impl EpochCoordinator {
                         })?
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let choice = epoch::tighten_branch_choice(&st.ctx.cutoff_config, choice);
+                    let mut choice = epoch::tighten_branch_choice(&st.ctx.cutoff_config, choice);
+                    if spec.cfg.certified.is_on()
+                        && let Some(branch::BranchChoice::Fix(ref fixes)) = choice
+                        && fixes.len() > 1
+                        && let Some(&(first_cand, _)) = pending.ordered.first()
+                    {
+                        choice = Some(branch::BranchChoice::Branch {
+                            candidate: first_cand,
+                            down_bound: None,
+                            up_bound: None,
+                        });
+                    }
                     epoch::spawn_from_choice(
                         choice,
                         epoch::SpawnParent {
@@ -1534,6 +1545,16 @@ impl EpochCoordinator {
                         &mut slot.state,
                         &mut spawned,
                     );
+                    #[cfg(feature = "vipr")]
+                    if let Some(rec) = &mut st.vipr_recorder {
+                        record_coordinator_spawn_vipr(
+                            rec,
+                            &st.ctx,
+                            pending.node.id,
+                            &spawned,
+                            &mut slot.state.node_allocator,
+                        )?;
+                    }
                     let mut d = slot.state.flush_epoch_output();
                     d.telemetry.nodes_processed = d.telemetry.nodes_processed.saturating_add(1);
                     d.spawned_nodes = spawned;
@@ -1654,6 +1675,10 @@ impl EpochCoordinator {
                 }
             }
 
+            #[cfg(feature = "vipr")]
+            let mut results =
+                run_epoch_dispatch(spec, st, &tasks, allow_shallow_sb, runtime.cancel)?;
+            #[cfg(not(feature = "vipr"))]
             let results = run_epoch_dispatch(spec, st, &tasks, allow_shallow_sb, runtime.cancel)?;
             if is_cancelled(runtime.cancel) && results.is_empty() {
                 for task in tasks {
@@ -1667,17 +1692,34 @@ impl EpochCoordinator {
                 return Ok(executive::StopReason::Cancelled);
             }
 
-            // In certified VIPR single-worker mode, extract exact leaf & branch records.
+            // Stitch worker-local VIPR fragments in canonical ascending WorkerId order (0..W).
             #[cfg(feature = "vipr")]
-            if st.vipr_recorder.is_some() {
-                record_certified_epoch_events(st, &results)?;
+            if let Some(rec) = &mut st.vipr_recorder {
+                let fragments: Vec<vipr::stitch::WorkerProofFragment> = results
+                    .iter_mut()
+                    .filter_map(|r| r.vipr_fragment.take())
+                    .collect();
+                rec.stitch_fragments(fragments)?;
             }
 
+            #[cfg(feature = "vipr")]
+            let prev_inc = st.shared.incumbent_objective().cloned();
             let pruned_ids = commit_worker_results(spec, st, results, runtime.cancel)?;
             #[cfg(feature = "vipr")]
             if let Some(rec) = &mut st.vipr_recorder {
+                if let Some(new_inc) = st.shared.incumbent_objective()
+                    && Some(new_inc) != prev_inc.as_ref()
+                {
+                    let _ = rec.assume_gridded_cutoff(new_inc)?;
+                }
                 for pid in pruned_ids {
-                    record_exact_leaf_vipr(rec, &st.ctx.problem, st.ctx.active_level, pid, &[])?;
+                    let _ = vipr::derive_exact_leaf_into_dag(
+                        rec,
+                        &st.ctx.problem,
+                        st.ctx.active_level,
+                        pid,
+                        vipr::CutoffUsage::Allowed,
+                    )?;
                 }
             }
             #[cfg(not(feature = "vipr"))]
@@ -1770,6 +1812,17 @@ fn run_epoch_dispatch(
 ) -> Result<Vec<epoch::EpochWorkerResult>, executive::ExecutiveError> {
     let mut shared_input = make_shared_input(spec, st, allow_shallow_sb, cancel);
     shared_input.tasks = tasks.to_vec();
+    #[cfg(feature = "vipr")]
+    if let Some(ref rec) = st.vipr_recorder {
+        let task_nodes: Vec<Option<node_store::NodeId>> = tasks
+            .iter()
+            .map(|t| match t {
+                epoch::EpochTask::ProcessNode { node, .. } => Some(node.id),
+                _ => None,
+            })
+            .collect();
+        shared_input.vipr_snapshot = Some(Arc::new(rec.snapshot_for_nodes(&task_nodes)?));
+    }
     let shared_arc = Arc::new(shared_input);
 
     if st.effective_execution.workers().get() == 1 {
@@ -1868,252 +1921,63 @@ fn commit_worker_results(
 }
 
 #[cfg(feature = "vipr")]
-fn record_certified_epoch_events(
-    st: &mut CoordinatorState,
-    results: &[epoch::EpochWorkerResult],
+fn record_coordinator_spawn_vipr(
+    rec: &mut vipr::ViprRecorder,
+    ctx: &state::LevelContext,
+    parent_id: node_store::NodeId,
+    spawned: &[node_store::NodeRecord],
+    allocator: &mut node_store::WorkerNodeAllocator,
 ) -> Result<(), executive::ExecutiveError> {
-    let Some(rec) = &mut st.vipr_recorder else {
+    if spawned.len() == 2
+        && let (Some(c0), Some(c1)) = (spawned.first(), spawned.get(1))
+        && let Some(last_delta) = c0.deltas.last()
+    {
+        let below = match last_delta.side {
+            domain::Side::Upper => last_delta.value,
+            domain::Side::Lower => last_delta
+                .value
+                .checked_sub(1)
+                .ok_or(vipr::ViprError::CapacityOverflow)?,
+        };
+        let (down_id, up_id) = match last_delta.side {
+            domain::Side::Upper => (c0.id, c1.id),
+            domain::Side::Lower => (c1.id, c0.id),
+        };
+        rec.record_branch(parent_id, last_delta.column, below, down_id, up_id)?;
         return Ok(());
-    };
-    let problem = &st.ctx.problem;
-    let active_level = st.ctx.active_level;
-
-    for res in results {
-        if res.output.spawned_nodes.len() == 2
-            && let (Some(c0), Some(c1)) = (
-                res.output.spawned_nodes.first(),
-                res.output.spawned_nodes.get(1),
-            )
-            && let Some(parent_id) = res.output.completed_nodes.first().copied()
-            && let Some(last_delta) = c0.deltas.last()
-        {
-            let below = match last_delta.side {
-                domain::Side::Upper => last_delta.value,
-                domain::Side::Lower => last_delta.value.saturating_sub(1),
-            };
-            let (down_id, up_id) = match last_delta.side {
-                domain::Side::Upper => (c0.id, c1.id),
-                domain::Side::Lower => (c1.id, c0.id),
-            };
-            rec.record_branch(parent_id, last_delta.column, below, down_id, up_id)?;
-        } else if res.output.spawned_nodes.len() == 1
-            && let Some(c0) = res.output.spawned_nodes.first()
-            && let Some(parent_id) = res.output.completed_nodes.first().copied()
-            && let Some(last_delta) = c0.deltas.last()
-        {
-            let closed_id = st
-                .slots
-                .first()
-                .map(|s| {
-                    s.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .state
-                        .node_allocator
-                        .next_id()
-                })
-                .ok_or_else(|| {
-                    executive::ExecutiveError::Invariant(invariant::Error::new(
-                        &"executive::vipr::slot",
-                    ))
-                })?;
-            let below = match last_delta.side {
-                domain::Side::Upper => last_delta.value,
-                domain::Side::Lower => last_delta.value.saturating_sub(1),
-            };
-            let (down_id, up_id) = match last_delta.side {
-                domain::Side::Upper => (c0.id, closed_id),
-                domain::Side::Lower => (closed_id, c0.id),
-            };
-            rec.record_branch(parent_id, last_delta.column, below, down_id, up_id)?;
-            let _ = record_exact_leaf_vipr(rec, problem, active_level, closed_id, &[])?;
-        } else if res.output.spawned_nodes.is_empty() && res.output.paused_task.is_none() {
-            for &leaf_id in &res.output.completed_nodes {
-                let claim = record_exact_leaf_vipr(rec, problem, active_level, leaf_id, &[])?;
-                rec.record_leaf(leaf_id, claim)?;
-            }
-        }
     }
+    if spawned.len() == 1
+        && let Some(c0) = spawned.first()
+        && let Some(last_delta) = c0.deltas.last()
+    {
+        let closed_id = allocator.next_id();
+        rec.record_unary_branch(
+            parent_id,
+            last_delta.column,
+            last_delta.side,
+            last_delta.value,
+            c0.id,
+            closed_id,
+        )?;
+        let _ = vipr::derive_exact_leaf_into_dag(
+            rec,
+            &ctx.problem,
+            ctx.active_level,
+            closed_id,
+            vipr::CutoffUsage::Allowed,
+        )?;
+        return Ok(());
+    }
+
+    let _ = vipr::derive_exact_leaf_into_dag(
+        rec,
+        &ctx.problem,
+        ctx.active_level,
+        parent_id,
+        vipr::CutoffUsage::Allowed,
+    )?;
 
     Ok(())
-}
-
-#[cfg(feature = "vipr")]
-fn record_exact_leaf_vipr(
-    rec: &mut vipr::ViprRecorder,
-    problem: &problem::MipProblem,
-    active_level: level::Id,
-    node_id: node_store::NodeId,
-    extra_deltas: &[node_store::NodeBoundDelta],
-) -> Result<dag::ProvedClaim, executive::ExecutiveError> {
-    let active_bounds = rec
-        .node_bounds(node_id)
-        .cloned()
-        .ok_or(vipr::ViprError::UnknownReference)?;
-
-    let lvl = problem
-        .objectives()
-        .level(active_level)
-        .ok_or(executive::ExecutiveError::InvalidLevel(active_level))?;
-    let obj = problem
-        .objectives()
-        .objective(lvl.objective())
-        .ok_or(executive::ExecutiveError::InvalidLevel(active_level))?;
-
-    let mut builder = lp_solver::LpBuilder::new();
-    let mut vars = Vec::with_capacity(problem.columns().len());
-    for (col_id, col_def) in problem.columns().iter() {
-        let mut lo = match col_def.lower() {
-            column::Side::Finite(v) => domain::Endpoint::Finite(v),
-            column::Side::Free => domain::Endpoint::Free,
-        };
-        let mut hi = match col_def.upper() {
-            column::Side::Finite(v) => domain::Endpoint::Finite(v),
-            column::Side::Free => domain::Endpoint::Free,
-        };
-        if let Some(Some(b)) = active_bounds.lower.get(col_id.slot())
-            && let Some(v) = b.value.to_integer().to_i64()
-        {
-            lo = match lo {
-                domain::Endpoint::Free => domain::Endpoint::Finite(v),
-                domain::Endpoint::Finite(cur) => domain::Endpoint::Finite(cur.max(v)),
-            };
-        }
-        if let Some(Some(b)) = active_bounds.upper.get(col_id.slot())
-            && let Some(v) = b.value.to_integer().to_i64()
-        {
-            hi = match hi {
-                domain::Endpoint::Free => domain::Endpoint::Finite(v),
-                domain::Endpoint::Finite(cur) => domain::Endpoint::Finite(cur.min(v)),
-            };
-        }
-        for d in extra_deltas {
-            if d.column == col_id {
-                match d.side {
-                    domain::Side::Lower => {
-                        lo = match lo {
-                            domain::Endpoint::Free => domain::Endpoint::Finite(d.value),
-                            domain::Endpoint::Finite(cur) => {
-                                domain::Endpoint::Finite(cur.max(d.value))
-                            }
-                        };
-                    }
-                    domain::Side::Upper => {
-                        hi = match hi {
-                            domain::Endpoint::Free => domain::Endpoint::Finite(d.value),
-                            domain::Endpoint::Finite(cur) => {
-                                domain::Endpoint::Finite(cur.min(d.value))
-                            }
-                        };
-                    }
-                }
-            }
-        }
-        match builder.add_var(lo, hi) {
-            Ok(v) => vars.push(v),
-            Err(err) => {
-                if let Ok(claim) = rec
-                    .dag_mut()
-                    .derive_crossed_bound_leaf(&active_bounds, col_id.slot())
-                {
-                    rec.record_leaf(node_id, claim.clone())?;
-                    return Ok(claim);
-                }
-                return Err(err.into());
-            }
-        }
-    }
-
-    let mut row_map = Vec::with_capacity(problem.rows().len());
-    for (row_id, row_def) in problem.rows().iter() {
-        let terms: Vec<(lp_solver::Var, i64)> = row_def
-            .terms()
-            .iter()
-            .filter(|&&(_, c)| c != 0)
-            .filter_map(|&(c, coeff)| vars.get(c.slot()).copied().map(|v| (v, coeff)))
-            .collect();
-        if terms.is_empty() {
-            continue;
-        }
-        match builder.add_row(terms, row_def.domain_range()) {
-            Ok(r) => row_map.push((r, row_id)),
-            Err(lp_solver::LpError::UnreachableRow | lp_solver::LpError::CrossedRange) => {
-                let claim =
-                    rec.dag_mut()
-                        .derive_unreachable_row_leaf(problem, &active_bounds, row_id)?;
-                rec.record_leaf(node_id, claim.clone())?;
-                return Ok(claim);
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-
-    let obj_terms: Vec<(lp_solver::Var, i64)> = obj
-        .terms()
-        .iter()
-        .filter(|&&(_, c)| c != 0)
-        .filter_map(|&(c, coeff)| vars.get(c.slot()).copied().map(|v| (v, coeff)))
-        .collect();
-    builder.set_objective(raw::RawSense::Minimize, obj_terms)?;
-
-    let opts = lp_solver::LpOptions::new()
-        .with_presolve(lp_solver::PresolveMode::Off)
-        .with_polish(lp_solver::PolishMode::Auto);
-    let mut lp = match builder.build_with_options(opts) {
-        Ok(lp) => lp,
-        Err(lp_solver::LpError::UnreachableRow | lp_solver::LpError::CrossedRange) => {
-            for &(_, row_id) in &row_map {
-                if let Ok(claim) =
-                    rec.dag_mut()
-                        .derive_unreachable_row_leaf(problem, &active_bounds, row_id)
-                {
-                    rec.record_leaf(node_id, claim.clone())?;
-                    return Ok(claim);
-                }
-            }
-            return Err(lp_solver::LpError::UnreachableRow.into());
-        }
-        Err(err) => return Err(err.into()),
-    };
-    let lp_out = lp.solve()?;
-
-    match lp_out.verdict() {
-        lp_solver::LpVerdict::Infeasible => {
-            let farkas = lp_out
-                .farkas()
-                .ok_or(vipr::ViprError::NonContradictoryFarkas)?;
-            let mut mults = Vec::with_capacity(farkas.multipliers().len());
-            for (r, m) in farkas.multipliers() {
-                if let Some(&(_, pid)) = row_map.get(r.index()) {
-                    mults.push((pid, m.clone()));
-                }
-            }
-            let claim = rec
-                .dag_mut()
-                .derive_farkas_leaf(problem, &active_bounds, &mults)?;
-            rec.record_leaf(node_id, claim.clone())?;
-            Ok(claim)
-        }
-        lp_solver::LpVerdict::Optimal => {
-            let mut duals = Vec::new();
-            if let Some(d_iter) = lp_out.duals() {
-                for (r, d) in d_iter {
-                    if !d.is_zero()
-                        && let Some(&(_, pid)) = row_map.get(r.index())
-                    {
-                        duals.push((pid, d.clone()));
-                    }
-                }
-            }
-            let claim = rec
-                .dag_mut()
-                .derive_dual_bound_leaf(problem, &active_bounds, &duals)?;
-            rec.record_leaf(node_id, claim.clone())?;
-            Ok(claim)
-        }
-        _ => Err(executive::ExecutiveError::Vipr(
-            vipr::ViprError::NonContradictoryFarkas,
-        )),
-    }
 }
 
 fn set_root_primals(st: &mut CoordinatorState, primals: Option<Vec<f64>>) {
@@ -2233,6 +2097,8 @@ fn make_shared_input(
         tasks: Vec::new(),
         allow_shallow_sb,
         cancel: cancel.cloned(),
+        #[cfg(feature = "vipr")]
+        vipr_snapshot: None,
     }
 }
 
@@ -2291,10 +2157,27 @@ fn finalize_with_vipr(
     mut res: executive::LevelResult,
 ) -> Result<executive::LevelResult, executive::ExecutiveError> {
     if let Some(rec) = &mut st.vipr_recorder {
-        if res.stop_reason != executive::StopReason::Completed
-            && let Some(ref root_claim) = st.root_vipr_claim
-        {
-            rec.record_leaf(node_store::NodeId::ROOT, root_claim.clone())?;
+        if res.stop_reason != executive::StopReason::Completed {
+            let open_leaves = rec.open_leaf_ids();
+            if !st.unbounded_relaxation
+                && res.stop_reason != executive::StopReason::Cancelled
+                && !open_leaves.is_empty()
+                && open_leaves.len() <= 256
+            {
+                for nid in open_leaves {
+                    let _ = vipr::derive_exact_leaf_into_dag(
+                        rec,
+                        &st.ctx.problem,
+                        st.ctx.active_level,
+                        nid,
+                        vipr::CutoffUsage::Allowed,
+                    )?;
+                }
+            } else if !rec.has_leaf_claim(node_store::NodeId::ROOT)
+                && let Some(ref root_claim) = st.root_vipr_claim
+            {
+                rec.record_leaf(node_store::NodeId::ROOT, root_claim.clone())?;
+            }
         }
         let inc_vals = res
             .incumbent
@@ -2318,7 +2201,7 @@ fn finalize_with_vipr(
 }
 
 fn select_effective_execution(spec: &CoordinatorSpec) -> exec::Execution {
-    if spec.cfg.certified.is_on() || spec.execution.workers().get() == 1 {
+    if spec.execution.workers().get() == 1 {
         return exec::Execution::Inline;
     }
     let tiny_model = spec.original_problem.columns().len() <= 2

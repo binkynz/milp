@@ -1,11 +1,13 @@
 //! End-to-end demonstration of single-worker inline solving, multi-worker shared
-//! `ThreadPool` solving, and lexicographic multi-objective solving via `milp_mip`.
+//! `ThreadPool` solving, lexicographic multi-objective solving, and (with `--features vipr`)
+//! parallel certified VIPR 1.0 proof emission via `milp_mip`.
 
 use std::error::Error;
 use std::sync::Arc;
 
 use milp_core::model::{builder, column, level, problem, row};
 use milp_core::{domain, exec};
+use milp_mip::config::types;
 use milp_mip::{config, executive, lex};
 
 fn build_single_level_knapsack() -> Result<Arc<problem::MipProblem>, Box<dyn Error>> {
@@ -105,7 +107,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let workers = exec::WorkerCount::new(4)?;
     let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(workers))?;
     let pool_exec = exec::Execution::Pool { pool, workers };
-    let pool_out = executive::solve_with(knapsack, &single_cfg, pool_exec, None)?;
+    let pool_out =
+        executive::solve_with(Arc::clone(&knapsack), &single_cfg, pool_exec.clone(), None)?;
     println!(
         "pool-4-worker: verdict={:?} obj={:?} work={}",
         pool_out.verdict,
@@ -121,6 +124,26 @@ fn main() -> Result<(), Box<dyn Error>> {
         "lexicographic: verdict={:?} levels={:?}",
         lex_out.verdict, lex_out.level_values
     );
+
+    // 4. Parallel certified VIPR 1.0 proof emission (enabled with `--features vipr`).
+    #[cfg(feature = "vipr")]
+    {
+        let cert_cfg = config::EngineConfig::certified()
+            .with_execution(types::ExecutionMode::Dedicated(types::WorkerCount::new(4)?));
+        let cert_out = executive::solve_with(knapsack, &cert_cfg, pool_exec, None)?;
+        if let Some(bytes) = cert_out.vipr_proof.as_deref() {
+            println!(
+                "certified-vipr-4-worker: verdict={:?} obj={:?} vipr_bytes={}",
+                cert_out.verdict,
+                cert_out.level_values,
+                bytes.len()
+            );
+        }
+    }
+    #[cfg(not(feature = "vipr"))]
+    {
+        let _ = (knapsack, pool_exec, types::FeatureSwitch::On);
+    }
 
     Ok(())
 }
