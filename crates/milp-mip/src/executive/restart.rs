@@ -1,0 +1,284 @@
+//! Deterministic fixed-coordinate restart evaluation and formulation re-presolve.
+//!
+//! Decides restarts exclusively from deterministic [`telemetry::SearchTelemetry`] counters and
+//! committed global fixings at epoch barriers (never inspecting wall clocks or remaining budgets),
+//! lifts valid global fixings back to original coordinates, and re-presolves via `milp-presolve`
+//! while preserving valid incumbents and conserving global dual lower bounds.
+
+use std::sync::Arc;
+
+use milp_core::model::{column, problem};
+use milp_core::space::{acceptor, validity};
+use milp_core::{clock, domain};
+use milp_cuts::pool;
+use milp_presolve::{outcome as presolve_outcome, postsolve, primal, scheduler as presolve_sched};
+
+use crate::config;
+use crate::config::types;
+use crate::search::{branch, conflict, state};
+use crate::telemetry;
+
+/// Deterministic barrier decision on whether to trigger a formulation restart.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RestartDecision {
+    /// Continue the current formulation without restarting.
+    None,
+    /// Trigger a restart with the specified [`types::RestartScope`].
+    Apply(types::RestartScope),
+}
+
+/// Outcome of executing a restart transition at an epoch barrier.
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub enum RestartOutcome {
+    /// Restart completed with an updated [`state::LevelContext`] for the next generation.
+    Restarted {
+        /// New level context (freshly presolved on `RestartRoot`, or refreshed on `CleanFrontier`).
+        new_ctx: Arc<state::LevelContext>,
+        /// Deterministic presolve work units consumed during re-presolve.
+        presolve_raw: u64,
+    },
+    /// Tightened global fixings proved the level infeasible during re-presolve.
+    ProvenInfeasible {
+        /// Deterministic presolve work units consumed before contradiction.
+        presolve_raw: u64,
+    },
+}
+
+/// Evaluates deterministically at an epoch barrier whether a restart should fire.
+#[must_use]
+pub fn evaluate_restart(
+    cfg: &config::EngineConfig,
+    shared: &state::SharedState,
+    ctx: &state::LevelContext,
+    restarts_done: u16,
+    last_restart_nodes: u64,
+) -> RestartDecision {
+    if cfg.certified.is_on() || shared.node_store.is_empty() {
+        return RestartDecision::None;
+    }
+    let types::RestartRule::Bounded {
+        max_restarts,
+        cooldown_nodes,
+        min_fixings,
+    } = cfg.restart.rule
+    else {
+        return RestartDecision::None;
+    };
+
+    if restarts_done >= max_restarts {
+        return RestartDecision::None;
+    }
+    if shared
+        .telemetry
+        .nodes_processed()
+        .saturating_sub(last_restart_nodes)
+        < cooldown_nodes
+    {
+        return RestartDecision::None;
+    }
+
+    let valid_fixings = shared
+        .global_fixings
+        .iter()
+        .filter(|f| {
+            f.validity.region() == validity::Region::Global
+                && f.validity.reach().holds_at(ctx.active_level)
+        })
+        .count();
+    if valid_fixings < usize::try_from(min_fixings).unwrap_or(usize::MAX) {
+        return RestartDecision::None;
+    }
+
+    RestartDecision::Apply(cfg.restart.scope)
+}
+
+/// Applies the requested [`types::RestartScope`] at an epoch barrier, lifting valid global fixings
+/// to original coordinates and re-presolving on `RestartRoot` while conserving global dual bounds.
+pub fn execute_restart(
+    scope: types::RestartScope,
+    cfg: &config::EngineConfig,
+    ctx: &state::LevelContext,
+    shared: &mut state::SharedState,
+    cancel: Option<&clock::CancelToken>,
+) -> RestartOutcome {
+    let mut work_clock = clock::WorkClock::new(clock::WorkerId::MAIN, cfg.work.family_weights());
+    let inc_bound = shared.incumbent_objective().cloned();
+
+    match scope {
+        types::RestartScope::CleanFrontier => {
+            shared
+                .node_store
+                .apply_restart(scope, &cfg.memory, inc_bound.as_ref());
+            shared.pseudocosts.clear_restart_updates();
+            RestartOutcome::Restarted {
+                new_ctx: Arc::new(ctx.clone()),
+                presolve_raw: 0,
+            }
+        }
+        types::RestartScope::RestartRoot => {
+            let Some(tightened_orig) = apply_lifted_fixings(ctx, &shared.global_fixings) else {
+                return RestartOutcome::ProvenInfeasible { presolve_raw: 0 };
+            };
+
+            let (new_prob, new_postsolve, new_structure) =
+                if cfg.presolve.enabled.is_on() && !cfg.certified.is_on() {
+                    if let Ok(pset) = cfg.presolve.to_presolve_settings() {
+                        let cancel_atom = cancel.map(clock::CancelToken::as_atomic);
+                        let mut sched =
+                            presolve_sched::PresolveScheduler::new(&mut work_clock, cancel_atom);
+                        let no_hold = primal::NoHold::new();
+                        let acceptance = if tightened_orig.families().is_empty() {
+                            acceptor::Acceptance::Every
+                        } else {
+                            acceptor::Acceptance::Refusing
+                        };
+                        match primal::Presolve::run_scheduled(
+                            &tightened_orig,
+                            pset,
+                            &no_hold,
+                            acceptance,
+                            &mut sched,
+                        ) {
+                            presolve_outcome::Outcome::Infeasible(_) => {
+                                let spent = work_clock.spent_raw();
+                                return RestartOutcome::ProvenInfeasible {
+                                    presolve_raw: spent,
+                                };
+                            }
+                            presolve_outcome::Outcome::Reduced(reduced) => (
+                                Arc::clone(reduced.problem()),
+                                Arc::clone(reduced.postsolve()),
+                                reduced.structure().clone(),
+                            ),
+                            presolve_outcome::Outcome::Unchanged(_)
+                            | presolve_outcome::Outcome::Stopped { .. }
+                            | _ => (
+                                Arc::new(tightened_orig),
+                                Arc::new(postsolve::Postsolve::identity()),
+                                milp_lp::structure::Structure::new(),
+                            ),
+                        }
+                    } else {
+                        (
+                            Arc::new(tightened_orig),
+                            Arc::new(postsolve::Postsolve::identity()),
+                            milp_lp::structure::Structure::new(),
+                        )
+                    }
+                } else {
+                    (
+                        Arc::new(tightened_orig),
+                        Arc::new(postsolve::Postsolve::identity()),
+                        milp_lp::structure::Structure::new(),
+                    )
+                };
+
+            let mut new_ctx = state::LevelContext::new(
+                new_prob,
+                Arc::clone(&ctx.original_problem),
+                new_postsolve,
+                &new_structure,
+                ctx.active_level,
+                ctx.held_limits.clone(),
+            );
+            if let (Some(rm), Some(rs)) = (&ctx.raw_model, &ctx.rescale) {
+                new_ctx = new_ctx.with_raw(Arc::clone(rm), Arc::clone(rs));
+            }
+
+            shared
+                .node_store
+                .apply_restart(scope, &cfg.memory, inc_bound.as_ref());
+            shared.global_fixings.clear();
+            shared.cut_pool = pool::CutPool::new();
+            shared.conflict_clauses = conflict::ConflictClauseStore::new(
+                usize::try_from(cfg.conflict.max_clauses).unwrap_or(conflict::DEFAULT_MAX_CLAUSES),
+                usize::try_from(cfg.conflict.max_width).unwrap_or(conflict::DEFAULT_MAX_WIDTH),
+            );
+            shared.pseudocosts = branch::PseudocostTable::new(new_ctx.problem.columns().len());
+
+            let presolve_raw = work_clock.spent_raw();
+            let _ = &mut telemetry::TelemetryDelta::new(clock::WorkerId::MAIN);
+
+            RestartOutcome::Restarted {
+                new_ctx: Arc::new(new_ctx),
+                presolve_raw,
+            }
+        }
+    }
+}
+
+fn apply_lifted_fixings(
+    ctx: &state::LevelContext,
+    fixings: &[state::GlobalFixing],
+) -> Option<problem::MipProblem> {
+    let orig = &ctx.original_problem;
+    let mut cols: Vec<column::Column> = orig.columns().iter().map(|(_, c)| *c).collect();
+
+    for fixing in fixings {
+        if fixing.validity.region() != validity::Region::Global
+            || !fixing.validity.reach().holds_at(ctx.active_level)
+        {
+            continue;
+        }
+        let Some(orig_col) = ctx.postsolve.original(fixing.column) else {
+            continue;
+        };
+        if !matches!(
+            ctx.postsolve.status(orig_col),
+            Some(postsolve::Fate::Kept(mapped)) if mapped == fixing.column
+        ) {
+            continue;
+        }
+        let Some(col_def) = cols.get_mut(orig_col.slot()) else {
+            continue;
+        };
+        let (mut lo, mut hi) = (col_def.lower(), col_def.upper());
+        match fixing.side {
+            domain::Side::Lower => {
+                let tighten = match lo {
+                    column::Side::Free => true,
+                    column::Side::Finite(cur) => fixing.value > cur,
+                };
+                if tighten {
+                    lo = column::Side::Finite(fixing.value);
+                }
+            }
+            domain::Side::Upper => {
+                let tighten = match hi {
+                    column::Side::Free => true,
+                    column::Side::Finite(cur) => fixing.value < cur,
+                };
+                if tighten {
+                    hi = column::Side::Finite(fixing.value);
+                }
+            }
+        }
+        if let (column::Side::Finite(l), column::Side::Finite(u)) = (lo, hi)
+            && l > u
+        {
+            return None;
+        }
+        if let Ok(updated) = column::Column::sided(lo, hi, col_def.integrality()) {
+            *col_def = updated;
+        }
+    }
+
+    let mut tightened = problem::MipProblem::new(
+        column::Columns::new(cols),
+        orig.rows().clone(),
+        orig.indicators().clone(),
+        orig.objectives().clone(),
+        orig.tie().clone(),
+        orig.priorities().clone(),
+        orig.annotations().clone(),
+    );
+    if !orig.families().is_empty()
+        && let Ok(with_fam) = tightened.clone().with_families(orig.families().clone())
+    {
+        tightened = with_fam;
+    }
+
+    Some(tightened)
+}

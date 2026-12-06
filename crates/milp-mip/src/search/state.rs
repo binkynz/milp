@@ -447,7 +447,10 @@ impl WorkerState {
         cfg: &config::EngineConfig,
     ) -> Result<Self, lp_node::NodeError> {
         let lp_opts = cfg.lp.to_lp_options();
-        let node_lp = lp_node::NodeLp::new(Arc::clone(&ctx.problem), lp_opts)?;
+        let mut node_lp = lp_node::NodeLp::new(Arc::clone(&ctx.problem), lp_opts)?;
+        if let Some(lvl) = ctx.problem.objectives().level(ctx.active_level) {
+            node_lp.activate_objective(lvl.objective())?;
+        }
         let trail = conflict::DomainTrail::from_problem(&ctx.problem);
         let clock = clock::WorkClock::new(worker_id, cfg.work.family_weights());
         let rng = clock::DeterministicRng::new(

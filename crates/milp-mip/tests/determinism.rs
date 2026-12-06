@@ -1,0 +1,630 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::Arc;
+
+use milp_core::control::work;
+use milp_core::model::{builder, column, level, problem, row};
+use milp_core::space::{lazy, point};
+use milp_core::{clock, domain, exec};
+use milp_exact::number;
+use milp_mip::config::types;
+use milp_mip::lex::{component, holds};
+use milp_mip::{config, executive, lex};
+
+#[cfg(feature = "vipr")]
+use milp_format::vipr as format_vipr;
+
+fn build_branching_knapsack(n: usize) -> Arc<problem::MipProblem> {
+    let mut mb = builder::Builder::new();
+    let mut cols = Vec::with_capacity(n);
+    for _ in 0..n {
+        cols.push(
+            mb.column_domain(
+                domain::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap(),
+        );
+    }
+
+    let mut weights = Vec::with_capacity(n);
+    let mut obj_terms = Vec::with_capacity(n);
+    for (i, &c) in cols.iter().enumerate() {
+        let w = 2_i64 + i64::try_from((i * 3) % 7).unwrap();
+        let p = 5_i64 + i64::try_from((i * 5) % 9).unwrap();
+        weights.push((c, w));
+        obj_terms.push((c, -p));
+    }
+
+    mb.row_domain(
+        weights,
+        domain::Range::AtMost(i64::try_from(n * 2 + 1).unwrap()),
+        row::Origin::Model(row::Tag::new(0)),
+    )
+    .unwrap();
+
+    // Conflicting cliques forcing fractional LP solutions and genuine branching.
+    for (idx, win) in cols.windows(3).enumerate() {
+        let terms: Vec<(column::Id, i64)> = win.iter().map(|&c| (c, 1)).collect();
+        let tag = u32::try_from(idx + 1).unwrap();
+        mb.row_domain(
+            terms,
+            domain::Range::AtMost(1),
+            row::Origin::Model(row::Tag::new(tag)),
+        )
+        .unwrap();
+    }
+
+    let obj = mb.objective(obj_terms).unwrap();
+    mb.level(level::Level::new(
+        obj,
+        0,
+        Some(1),
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+
+    Arc::new(mb.build())
+}
+
+fn build_infeasible_parity_mip() -> Arc<problem::MipProblem> {
+    // Pigeonhole-style fractional-feasible but integer-infeasible problem with 10 binary variables.
+    let mut mb = builder::Builder::new();
+    let mut cols = Vec::with_capacity(10);
+    for _ in 0..10 {
+        cols.push(
+            mb.column_domain(
+                domain::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap(),
+        );
+    }
+
+    // Sum of variables >= 5, while pairwise edges of 5 odd cycles force <= 4.
+    let all_sum: Vec<(column::Id, i64)> = cols.iter().map(|&c| (c, 1)).collect();
+    mb.row_domain(
+        all_sum,
+        domain::Range::AtLeast(5),
+        row::Origin::Model(row::Tag::new(0)),
+    )
+    .unwrap();
+
+    // Pairwise clique on consecutive pairs modulo 9 inside 0..9 forces <= 4 from first 9 vars,
+    // plus x9 <= 0 in pairs with x0? Let's make 5 disjoint cliques of size 2? Wait: 5 disjoint edges
+    // allows 5. An odd 5-cycle only allows 2 from {0..4} and odd 5-cycle allows 2 from {5..9} => max 4!
+    let mut tag = 1_u32;
+    for base in [0_usize, 5_usize] {
+        for off in 0..5_usize {
+            let a = cols.get(base + off).copied().unwrap();
+            let b = cols.get(base + (off + 1) % 5).copied().unwrap();
+            mb.row_domain(
+                vec![(a, 1), (b, 1)],
+                domain::Range::AtMost(1),
+                row::Origin::Model(row::Tag::new(tag)),
+            )
+            .unwrap();
+            tag += 1;
+        }
+    }
+
+    let obj = mb
+        .objective(cols.iter().map(|&c| (c, 1)).collect())
+        .unwrap();
+    mb.level(level::Level::new(
+        obj,
+        0,
+        Some(1),
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+
+    Arc::new(mb.build())
+}
+
+fn build_unbounded_mip() -> Arc<problem::MipProblem> {
+    let mut mb = builder::Builder::new();
+    let mut cols = Vec::with_capacity(8);
+    for _ in 0..8 {
+        cols.push(
+            mb.sided(
+                column::Column::sided(
+                    column::Side::Finite(0),
+                    column::Side::Free,
+                    column::Integrality::Integer,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+    }
+
+    // x0 >= 1, all variables coupled minimally, minimizing -x0 allows recession ray +e0.
+    let x0 = cols.first().copied().unwrap();
+    mb.row_domain(
+        vec![(x0, 1)],
+        domain::Range::AtLeast(1),
+        row::Origin::Model(row::Tag::new(0)),
+    )
+    .unwrap();
+    let obj = mb.objective(vec![(x0, -1)]).unwrap();
+    mb.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+
+    Arc::new(mb.build())
+}
+
+struct MaxTwoSumLazyFamily {
+    support: Vec<column::Id>,
+    owned: Vec<column::Id>,
+    limit: i64,
+}
+
+impl lazy::LazyFamily for MaxTwoSumLazyFamily {
+    fn id(&self) -> lazy::Id {
+        lazy::Id::new(1)
+    }
+
+    fn capabilities(&self) -> lazy::Capabilities {
+        lazy::Capabilities::IntegralOnly
+    }
+
+    fn support(&self) -> &[column::Id] {
+        &self.support
+    }
+
+    fn owned(&self) -> &[column::Id] {
+        &self.owned
+    }
+
+    fn check(&self, point: &point::Point, _meter: &mut work::Meter) -> lazy::Verdict {
+        let total: i64 = self.support.iter().filter_map(|&c| point.value(c)).sum();
+        if total <= self.limit {
+            lazy::Verdict::Holds
+        } else {
+            let terms: Vec<(column::Id, i64)> = self.support.iter().map(|&c| (c, 1)).collect();
+            let row = row::Row::from_domain(
+                terms,
+                domain::Range::AtMost(self.limit),
+                row::Origin::Model(row::Tag::new(900)),
+            );
+            lazy::Verdict::Violated { rows: vec![row] }
+        }
+    }
+
+    fn complete(&self, point: &point::Point, meter: &mut work::Meter) -> Option<point::Point> {
+        match self.check(point, meter) {
+            lazy::Verdict::Holds => Some(point.clone()),
+            lazy::Verdict::Violated { .. } => None,
+        }
+    }
+
+    fn separate(
+        &self,
+        _point: &point::Relaxed,
+        _out: &mut Vec<row::Row>,
+        _meter: &mut work::Meter,
+    ) {
+    }
+
+    fn locks(&self, column: column::Id) -> Option<lazy::Locks> {
+        if self.support.contains(&column) {
+            Some(lazy::Locks::new(0, 1))
+        } else {
+            None
+        }
+    }
+}
+
+fn build_lazy_family_mip() -> Arc<problem::MipProblem> {
+    let mut mb = builder::Builder::new();
+    let mut cols = Vec::with_capacity(8);
+    for _ in 0..8 {
+        cols.push(
+            mb.column_domain(
+                domain::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap(),
+        );
+    }
+
+    let obj = mb
+        .objective(cols.iter().map(|&c| (c, -1)).collect())
+        .unwrap();
+    mb.level(level::Level::new(
+        obj,
+        0,
+        Some(1),
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+
+    let fam = Arc::new(MaxTwoSumLazyFamily {
+        support: cols,
+        owned: Vec::new(),
+        limit: 3,
+    });
+    Arc::new(
+        mb.build()
+            .with_families(lazy::Families::new(vec![fam]))
+            .unwrap(),
+    )
+}
+
+fn build_deep_branching_pigeonhole(n: usize) -> Arc<problem::MipProblem> {
+    // Non-TU fractional knapsack: 2 * sum(x_i) <= n + 1 with integer x_i in [0, 1] and
+    // unit objective -1 (grid = None) gives fractional LP optimum -(n+1)/2 against integer
+    // optimum -(n/2), inducing a deep branching tree when presolve/cuts/heuristics are off.
+    let mut mb = builder::Builder::new();
+    let mut cols = Vec::with_capacity(n);
+    for _ in 0..n {
+        cols.push(
+            mb.column_domain(
+                domain::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap(),
+        );
+    }
+    let rhs = i64::try_from(n + 1).unwrap();
+    mb.row_domain(
+        cols.iter().map(|&c| (c, 2)).collect(),
+        domain::Range::AtMost(rhs),
+        row::Origin::Model(row::Tag::new(0)),
+    )
+    .unwrap();
+    let obj_terms: Vec<(column::Id, i64)> = cols.iter().map(|&c| (c, -1)).collect();
+    let obj = mb.objective(obj_terms).unwrap();
+    mb.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+
+    Arc::new(mb.build())
+}
+
+fn run_signature(
+    out: &lex::SolveOutcome,
+) -> (
+    executive::LevelVerdict,
+    executive::StopReason,
+    Vec<number::Rational>,
+    Vec<Option<number::Rational>>,
+    u64,
+    u64,
+) {
+    (
+        out.verdict,
+        out.stop_reason,
+        out.level_values.clone(),
+        out.dual_bounds.clone(),
+        out.telemetry.nodes_processed(),
+        out.telemetry.total_ticks().get(),
+    )
+}
+
+#[test]
+fn dedicated_four_workers_is_bit_exact_repeatable_across_five_runs() {
+    let prob = build_branching_knapsack(14);
+    let mut cfg = config::EngineConfig::default().with_execution(types::ExecutionMode::Dedicated(
+        types::WorkerCount::new(4).unwrap(),
+    ));
+    cfg.work.epoch_slice = types::PositiveWork::new(64).unwrap();
+
+    let first = executive::solve(Arc::clone(&prob), &cfg).unwrap();
+    let baseline = run_signature(&first);
+    assert_eq!(first.verdict, executive::LevelVerdict::Optimal);
+
+    for run in 1..5 {
+        let again = executive::solve(Arc::clone(&prob), &cfg).unwrap();
+        assert_eq!(
+            run_signature(&again),
+            baseline,
+            "Dedicated(4) run {run} diverged from run 0"
+        );
+    }
+}
+
+#[test]
+fn thread_pool_four_workers_is_bit_exact_repeatable_across_five_runs() {
+    let prob = build_branching_knapsack(14);
+    let mut cfg = config::EngineConfig::default();
+    cfg.work.epoch_slice = types::PositiveWork::new(64).unwrap();
+
+    let workers = exec::WorkerCount::new(4).unwrap();
+    let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(workers)).unwrap();
+
+    let first = executive::solve_with(
+        Arc::clone(&prob),
+        &cfg,
+        exec::Execution::Pool {
+            pool: pool.clone(),
+            workers,
+        },
+        None,
+    )
+    .unwrap();
+    let baseline = run_signature(&first);
+    assert_eq!(first.verdict, executive::LevelVerdict::Optimal);
+
+    for run in 1..5 {
+        let again = executive::solve_with(
+            Arc::clone(&prob),
+            &cfg,
+            exec::Execution::Pool {
+                pool: pool.clone(),
+                workers,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            run_signature(&again),
+            baseline,
+            "Pool(4) run {run} diverged from run 0"
+        );
+    }
+}
+
+#[test]
+fn parity_one_worker_vs_four_workers_zero_wrong_across_problem_classes() {
+    let cfg_w1 = config::EngineConfig::default();
+    let mut cfg_w4 = config::EngineConfig::default().with_execution(
+        types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap()),
+    );
+    cfg_w4.work.epoch_slice = types::PositiveWork::new(64).unwrap();
+
+    // 1. Branching knapsack MILP.
+    let knap = build_branching_knapsack(14);
+    let r1 = executive::solve(Arc::clone(&knap), &cfg_w1).unwrap();
+    let r4 = executive::solve(Arc::clone(&knap), &cfg_w4).unwrap();
+    assert_eq!(r1.verdict, executive::LevelVerdict::Optimal);
+    assert_eq!(r4.verdict, executive::LevelVerdict::Optimal);
+    assert_eq!(r1.level_values, r4.level_values);
+
+    // 2. Integer-infeasible MIP.
+    let inf = build_infeasible_parity_mip();
+    let r1_inf = executive::solve(Arc::clone(&inf), &cfg_w1).unwrap();
+    let r4_inf = executive::solve(Arc::clone(&inf), &cfg_w4).unwrap();
+    assert_eq!(r1_inf.verdict, executive::LevelVerdict::Infeasible);
+    assert_eq!(r4_inf.verdict, executive::LevelVerdict::Infeasible);
+
+    // 3. Unbounded MIP.
+    let unb = build_unbounded_mip();
+    let r1_unb = executive::solve(Arc::clone(&unb), &cfg_w1).unwrap();
+    let r4_unb = executive::solve(Arc::clone(&unb), &cfg_w4).unwrap();
+    assert!(matches!(
+        r1_unb.verdict,
+        executive::LevelVerdict::Unbounded | executive::LevelVerdict::InfeasibleOrUnbounded
+    ));
+    assert_eq!(r1_unb.verdict, r4_unb.verdict);
+    assert!(r1_unb.ray.is_some());
+    assert!(r4_unb.ray.is_some());
+
+    // 4. Lazy-family MIP (disable presolve so lazy family cuts remain active across search).
+    let lazy_prob = build_lazy_family_mip();
+    let mut cfg_lazy_1 = cfg_w1;
+    cfg_lazy_1.presolve = config::PresolveConfig::off();
+    let mut cfg_lazy_4 = cfg_w4;
+    cfg_lazy_4.presolve = config::PresolveConfig::off();
+
+    let r1_lazy = executive::solve(Arc::clone(&lazy_prob), &cfg_lazy_1).unwrap();
+    let r4_lazy = executive::solve(Arc::clone(&lazy_prob), &cfg_lazy_4).unwrap();
+    assert_eq!(r1_lazy.verdict, executive::LevelVerdict::Optimal);
+    assert_eq!(r4_lazy.verdict, executive::LevelVerdict::Optimal);
+    assert_eq!(r1_lazy.level_values, vec![number::Rational::from(-3_i64)]);
+    assert_eq!(r1_lazy.level_values, r4_lazy.level_values);
+}
+
+#[test]
+fn parity_max_lex_multi_component_w1_vs_w4() {
+    let make_comp = |min_sum: i64| {
+        let mut mb = builder::Builder::new();
+        let mut cols = Vec::with_capacity(8);
+        for _ in 0..8 {
+            cols.push(
+                mb.column_domain(
+                    domain::Bounds::new(0, 1).unwrap(),
+                    column::Integrality::Integer,
+                )
+                .unwrap(),
+            );
+        }
+        let all: Vec<(column::Id, i64)> = cols.iter().map(|&c| (c, 1)).collect();
+        mb.row_domain(
+            all.clone(),
+            domain::Range::AtLeast(min_sum),
+            row::Origin::Model(row::Tag::new(0)),
+        )
+        .unwrap();
+        let o0 = mb.objective(all).unwrap();
+        let o1 = mb
+            .objective(vec![(cols.first().copied().unwrap(), 2)])
+            .unwrap();
+        mb.level(level::Level::new(
+            o0,
+            0,
+            Some(1),
+            level::Rule::Exact,
+            None,
+            level::Position::Earlier,
+        ))
+        .unwrap();
+        mb.level(level::Level::new(
+            o1,
+            0,
+            Some(1),
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        component::ComponentInput::new(Arc::new(mb.build()))
+    };
+
+    let comps = vec![make_comp(2), make_comp(4)];
+    let mut opts = lex::SolveOptions::new()
+        .with_level_combination(level::Id::new(0), holds::Combination::Max)
+        .with_level_combination(level::Id::new(1), holds::Combination::Sum);
+
+    let cfg_w1 = config::EngineConfig::default();
+    let cfg_w4 = config::EngineConfig::default().with_execution(types::ExecutionMode::Dedicated(
+        types::WorkerCount::new(4).unwrap(),
+    ));
+
+    let out1 = lex::LexOrchestrator::new()
+        .solve_components(&comps, &cfg_w1, &opts)
+        .unwrap();
+    opts.execution = None;
+    let out4 = lex::LexOrchestrator::new()
+        .solve_components(&comps, &cfg_w4, &opts)
+        .unwrap();
+
+    assert_eq!(out1.verdict, executive::LevelVerdict::Optimal);
+    assert_eq!(out4.verdict, executive::LevelVerdict::Optimal);
+    assert_eq!(
+        out1.level_values,
+        vec![number::Rational::from(4_i64), number::Rational::from(0_i64)]
+    );
+    assert_eq!(out1.level_values, out4.level_values);
+}
+
+#[test]
+fn parity_tree_memory_limit_halts_cleanly_on_w1_and_w4() {
+    let prob = build_deep_branching_pigeonhole(18);
+    let tiny_mem = types::TreeMemoryLimit::new(types::TreeMemoryLimit::MIN).unwrap();
+
+    let mut cfg1 = config::EngineConfig::without_heuristics().with_tree_memory_limit(tiny_mem);
+    cfg1.presolve = config::PresolveConfig::off();
+    cfg1.cuts = config::CutConfig::off();
+    cfg1.work.epoch_slice = types::PositiveWork::new(16).unwrap();
+
+    let mut cfg4 = cfg1.with_execution(types::ExecutionMode::Dedicated(
+        types::WorkerCount::new(4).unwrap(),
+    ));
+    cfg4.work.epoch_slice = types::PositiveWork::new(16).unwrap();
+
+    let out1 = executive::solve(Arc::clone(&prob), &cfg1).unwrap();
+    let out4 = executive::solve(Arc::clone(&prob), &cfg4).unwrap();
+
+    assert_eq!(out1.stop_reason, executive::StopReason::MemoryLimit);
+    assert_eq!(out4.stop_reason, executive::StopReason::MemoryLimit);
+
+    // Conserved dual bound must remain sound (<= true optimum).
+    if let (Some(lb), Some(ub)) = (
+        out1.dual_bounds.first().and_then(|b| b.as_ref()),
+        out1.level_values.first(),
+    ) {
+        assert!(lb <= ub);
+    }
+    if let (Some(lb), Some(ub)) = (
+        out4.dual_bounds.first().and_then(|b| b.as_ref()),
+        out4.level_values.first(),
+    ) {
+        assert!(lb <= ub);
+    }
+}
+
+#[test]
+fn strict_prefix_invariance_and_cancel_token_stop() {
+    let prob = build_deep_branching_pigeonhole(16);
+    let mut base = config::EngineConfig::without_heuristics();
+    base.presolve = config::PresolveConfig::off();
+    base.cuts = config::CutConfig::off();
+    base.work.epoch_slice = types::PositiveWork::new(32).unwrap();
+
+    let limit_l = 128_u64;
+    let cfg_l1 = base.with_work_limit(Some(limit_l));
+    let cfg_l2 = base.with_work_limit(Some(limit_l * 2));
+
+    let run_a = executive::solve(Arc::clone(&prob), &cfg_l1).unwrap();
+    let run_b = executive::solve(Arc::clone(&prob), &cfg_l1).unwrap();
+    assert_eq!(run_signature(&run_a), run_signature(&run_b));
+
+    let run_2l = executive::solve(Arc::clone(&prob), &cfg_l2).unwrap();
+    assert!(run_2l.telemetry.total_ticks().get() >= run_a.telemetry.total_ticks().get());
+    if let (Some(Some(b1)), Some(Some(b2))) =
+        (run_a.dual_bounds.first(), run_2l.dual_bounds.first())
+    {
+        assert!(
+            b2 >= b1,
+            "2*L dual bound {b2} must be at least as tight as L bound {b1}"
+        );
+    }
+
+    // Cooperative CancelToken stops cleanly with StopReason::Cancelled.
+    let cancel = clock::CancelToken::new();
+    cancel.cancel();
+    let cancelled =
+        executive::solve_with(prob, &base, exec::Execution::Inline, Some(&cancel)).unwrap();
+    assert_eq!(cancelled.stop_reason, executive::StopReason::Cancelled);
+}
+
+#[cfg(feature = "vipr")]
+#[test]
+fn certified_branching_mip_emits_checker_accepted_vipr_certificate() {
+    // Small fractional-LP branching knapsack solved under certified prerequisites.
+    let mut mb = builder::Builder::new();
+    let mut cols = Vec::with_capacity(6);
+    for _ in 0..6 {
+        cols.push(
+            mb.column_domain(
+                domain::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap(),
+        );
+    }
+    mb.row_domain(
+        cols.iter().map(|&c| (c, 2)).collect(),
+        domain::Range::AtMost(5),
+        row::Origin::Model(row::Tag::new(0)),
+    )
+    .unwrap();
+    let obj = mb
+        .objective(cols.iter().map(|&c| (c, -3)).collect())
+        .unwrap();
+    mb.level(level::Level::new(
+        obj,
+        0,
+        Some(1),
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+
+    let prob = Arc::new(mb.build());
+    let cfg = config::EngineConfig::certified();
+    let out = executive::solve(prob, &cfg).unwrap();
+
+    assert_eq!(out.verdict, executive::LevelVerdict::Optimal);
+    assert_eq!(out.level_values, vec![number::Rational::from(-6_i64)]);
+    let proof_bytes = out
+        .vipr_proof
+        .expect("certified solve must emit VIPR bytes");
+    let text = std::str::from_utf8(&proof_bytes).unwrap();
+    assert_eq!(
+        format_vipr::checker::Checker::new(text).check(),
+        format_vipr::checker::Verdict::Accepted
+    );
+}

@@ -407,6 +407,11 @@ impl CancelToken {
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
+
+    /// Borrows the underlying atomic flag for downstream cooperative cancellation checks.
+    pub fn as_atomic(&self) -> &AtomicBool {
+        &self.0
+    }
 }
 
 /// Reason a solve or barrier check halted.

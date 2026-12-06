@@ -1,11 +1,23 @@
 # milp-mip
 
-Exact, deterministic mixed-integer linear programming search kernel, configuration, work
-telemetry, continuous-completion candidate verification, and unified primal heuristics built over
-`milp-core`, `milp-lp`, `milp-presolve`, and `milp-cuts`.
+Exact, deterministic mixed-integer linear programming executive, lexicographic multi-level
+orchestrator, branch-and-cut search kernel, configuration, work telemetry, continuous-completion
+candidate verification, unified primal heuristics, and optional single-worker iterative VIPR 1.0
+proof emission built over `milp-core`, `milp-lp`, `milp-presolve`, and `milp-cuts`.
 
 ## Architecture
 
+- `executive`: Epoch-synchronized single-level branch-and-cut coordinator (`EpochCoordinator`),
+  pure-LP direct dispatch, inline fast-path, post-root parallel root heuristics, intra-epoch
+  chunking with global lower-bound conservation, shallow parallel strong branching, cutting-plane
+  barrier merging, distributed `TreeMemoryLimit` halting, and fixed-coordinate restart
+  re-presolve.
+- `lex`: Outer lexicographic multi-level orchestrator (`LexOrchestrator`) managing `Exact`,
+  `Relative`, and `Drop` holds across `Sum` and `Max` components, opaque basis/crossover
+  warm-start handoff, `Validity` filtering, and exact twin infeasibility/unboundedness
+  verification.
+- `vipr` (feature `"vipr"`): Single-worker iterative VIPR 1.0 proof recorder and stack-safe byte
+  emitter with strict prerequisite validation and gridded cutoff discharge.
 - `config`: Validated solver configuration (`EngineConfig`) covering presolve, cutting planes,
   reliability and strong branching, LP-guided diving, adaptive heuristics, restarts, deterministic
   tree memory limits, work pricing weights, execution policy, and exact certification mode.
@@ -23,11 +35,90 @@ telemetry, continuous-completion candidate verification, and unified primal heur
   5-strategy LP-guided diving with multi-armed bandit selection, `RootSprint`, `FeasibilityPump`,
   and chunked inline `SubMipRunner` neighborhoods (`Rins`, `Rens`, `LocalBranching`, `Proximity`).
 
-## Example
+## Examples
+
+### Single-Level Solve
 
 ```rust
-use milp_mip::config;
+use std::sync::Arc;
 
+use milp_core::model::{builder, column, level, row};
+use milp_core::domain;
+use milp_exact::number;
+use milp_mip::{config, executive};
+
+let mut mb = builder::Builder::new();
+let x = mb.column_domain(domain::Bounds::new(0, 5)?, column::Integrality::Integer)?;
+let y = mb.column_domain(domain::Bounds::new(0, 5)?, column::Integrality::Integer)?;
+mb.row_domain(
+    vec![(x, 1), (y, 1)],
+    domain::Range::AtLeast(3),
+    row::Origin::Model(row::Tag::new(0)),
+)?;
+let obj = mb.objective(vec![(x, 2), (y, 5)])?;
+mb.level(level::Level::new(
+    obj,
+    0,
+    Some(1),
+    level::Rule::Exact,
+    None,
+    level::Position::Last,
+))?;
+
+let problem = Arc::new(mb.build());
 let cfg = config::EngineConfig::default();
-assert_eq!(cfg.seed(), 0);
+let outcome = executive::solve(problem, &cfg)?;
+
+assert_eq!(outcome.verdict, executive::LevelVerdict::Optimal);
+assert_eq!(outcome.level_values, vec![number::Rational::from(6_i64)]);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+### Multi-Level Lexicographic Solve
+
+```rust
+use std::sync::Arc;
+
+use milp_core::model::{builder, column, level, row};
+use milp_core::domain;
+use milp_exact::number;
+use milp_mip::{config, executive, lex};
+
+let mut mb = builder::Builder::new();
+let x = mb.column_domain(domain::Bounds::new(0, 4)?, column::Integrality::Integer)?;
+let y = mb.column_domain(domain::Bounds::new(0, 4)?, column::Integrality::Integer)?;
+mb.row_domain(
+    vec![(x, 1), (y, 1)],
+    domain::Range::AtLeast(3),
+    row::Origin::Model(row::Tag::new(0)),
+)?;
+let o0 = mb.objective(vec![(x, 1), (y, 1)])?;
+let o1 = mb.objective(vec![(x, 1)])?;
+mb.level(level::Level::new(
+    o0,
+    0,
+    Some(1),
+    level::Rule::Exact,
+    None,
+    level::Position::Earlier,
+))?;
+mb.level(level::Level::new(
+    o1,
+    0,
+    Some(1),
+    level::Rule::Exact,
+    None,
+    level::Position::Last,
+))?;
+
+let problem = Arc::new(mb.build());
+let cfg = config::EngineConfig::default();
+let outcome = lex::LexOrchestrator::new().solve(problem, &cfg, &lex::SolveOptions::new())?;
+
+assert_eq!(outcome.verdict, executive::LevelVerdict::Optimal);
+assert_eq!(
+    outcome.level_values,
+    vec![number::Rational::from(3_i64), number::Rational::from(0_i64)]
+);
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```

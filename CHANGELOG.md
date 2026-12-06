@@ -8,6 +8,19 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
+- `feat(mip)`: completed `milp-mip` with the deterministic epoch-synchronized branch-and-cut
+  executive (`executive` with `EpochCoordinator`, inline fast-path, pure-LP direct dispatch,
+  parallel root heuristics and shallow strong branching, intra-epoch chunking with lower-bound
+  conservation, `CutPool`/`CutScheduler` barrier synchronization, fixed-coordinate restarts,
+  distributed `TreeMemoryLimit` halting, worker-strided `NodeId` allocation, and cooperative
+  `CancelToken` propagation via `milp_core::clock::CancelToken::as_atomic`), outer
+  lexicographic orchestrator (`lex::LexOrchestrator` with `Exact`/`Relative`/`Drop` holds over
+  `Sum`/`Max` components, `Validity` filtering, basis/crossover handoff, and exact twin
+  verification), optional single-worker iterative VIPR 1.0 proof emission (`vipr` behind the
+  `vipr` feature flag, with explicit workstacks and stack-safe 25,000-depth emission),
+  doctested `README.md`, `examples/executive.rs`, `tests/determinism.rs`, and
+  `tests/miplib_gate.rs`.
+
 - `fix(presolve,cuts,lp,simplex,spec)`: resolved soundness, validity-join, slot-alignment,
   replay, deterministic work-accounting, clean-room citation, module-level import hygiene, and
   TLA+ invariant/state-space findings across `milp-presolve` (VUB direction/sign extraction,
