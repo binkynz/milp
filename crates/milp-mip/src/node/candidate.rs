@@ -857,7 +857,7 @@ mod tests {
     use milp_exact::{decimal, number};
     use milp_presolve::{postsolve, primal, settings};
 
-    use crate::candidate;
+    use crate::node::{self, candidate};
 
     struct ParityLazy {
         id: lazy::Id,
@@ -921,7 +921,7 @@ mod tests {
             let own = self.owned.first().copied().unwrap_or(column::Id::new(0));
             let x = pt.value(sup).unwrap_or(0.0);
             let y = pt.value(own).unwrap_or(0.0);
-            if y + 1e-6 < x {
+            if y + node::INTEGRALITY_EPS < x {
                 out.push(row::Row::at_least(
                     vec![(own, 1), (sup, -1)],
                     0,

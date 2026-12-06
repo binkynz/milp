@@ -270,7 +270,7 @@ fn pure_lp_auto_dispatch_is_prefix_deterministic_with_time_limit() {
         .unwrap();
 
     let mut opts_timed = options::Options::default();
-    opts_timed.time_limit = Some(options::TimeLimit::from_secs(60).unwrap());
+    opts_timed.limits.time_limit = Some(options::TimeLimit::from_secs(60).unwrap());
     let mut log_b = EventLog(Vec::new());
     let out_b = mdl.solve_with_observer(&opts_timed, &mut log_b).unwrap();
 
@@ -361,7 +361,7 @@ fn wide_row_spread_pure_lp_solves_via_model_and_lp_solver() {
     let out = built.solve(&options::Options::default()).unwrap();
     assert_eq!(out.status(), solve::Status::Optimal);
     assert_eq!(out.objective(), Some(&exact::Rational::from(720_935)));
-    assert_eq!(out.stats().nodes, 0);
+    assert_eq!(out.stats().tree.nodes, 0);
 
     let mut lp_solver = built.into_lp_solver().unwrap();
     let lp_out = lp_solver.solve().unwrap();
@@ -403,7 +403,7 @@ fn direct_lp_presolve_reduces_and_postsolves_exact_optimum_with_offset() {
     // fixed=3 (30) + free=4,p1+p2=3 (12+30? 3*4 + 10*3 = 42) + 16*(2*1) (32) + offset(5) = 109
     assert_eq!(out.objective(), Some(&exact::Rational::from(109)));
     assert_eq!(out.bound(), Some(&exact::Rational::from(109)));
-    assert_eq!(out.stats().nodes, 0);
+    assert_eq!(out.stats().tree.nodes, 0);
 }
 
 #[test]

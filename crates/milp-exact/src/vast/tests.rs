@@ -4,11 +4,10 @@ use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{Signed as _, Zero as _};
 use proptest::prelude::*;
 
-use crate::integer::{self, Division, Integer as _};
-use crate::vast::{LIMBS, Vast};
-use crate::wide::Wide;
+use crate::integer::{self, Integer as _};
+use crate::{vast as vast_mod, wide};
 
-fn big(value: Vast) -> BigInt {
+fn big(value: vast_mod::Vast) -> BigInt {
     let bytes: Vec<u8> = value
         .magnitude()
         .iter()
@@ -23,16 +22,16 @@ fn big(value: Vast) -> BigInt {
 }
 
 // The value, where it lies in the 3,584-bit range.
-fn vast(value: &BigInt) -> Option<Vast> {
+fn vast(value: &BigInt) -> Option<vast_mod::Vast> {
     let digits = value.magnitude().to_u64_digits();
-    if digits.len() > LIMBS {
+    if digits.len() > vast_mod::LIMBS {
         return None;
     }
-    let mut limbs = [0; LIMBS];
+    let mut limbs = [0; vast_mod::LIMBS];
     for (limb, digit) in limbs.iter_mut().zip(digits) {
         *limb = digit;
     }
-    Vast::signed(limbs, value.is_negative())
+    vast_mod::Vast::signed(limbs, value.is_negative())
 }
 
 fn modulo(value: &BigInt, bits: u32) -> BigInt {
@@ -41,7 +40,7 @@ fn modulo(value: &BigInt, bits: u32) -> BigInt {
 }
 
 // A value of up to `limbs` limbs, of either sign, often with long runs of zero or one bits.
-fn value(limbs: usize) -> impl Strategy<Value = Vast> {
+fn value(limbs: usize) -> impl Strategy<Value = vast_mod::Vast> {
     (
         prop::collection::vec(
             prop_oneof![any::<u64>(), Just(0_u64), Just(u64::MAX), 1_u64..16],
@@ -60,27 +59,30 @@ fn value(limbs: usize) -> impl Strategy<Value = Vast> {
                 ),
             );
             let value = if negative { -magnitude } else { magnitude };
-            vast(&value).unwrap_or(Vast::ONE)
+            vast(&value).unwrap_or(vast_mod::Vast::ONE)
         })
 }
 
 #[test]
 fn small_values_agree_with_i128_and_wide() {
     for a in [0_i128, 1, -1, 7, -12_345_678_901_234, i128::MAX, i128::MIN] {
-        let x = Vast::from_i128(a);
+        let x = vast_mod::Vast::from_i128(a);
         assert_eq!(x.to_i128(), Some(a));
         assert_eq!(x.signum(), a.cmp(&0));
-        assert_eq!(Vast::from_wide(Wide::from_i128(a)), x);
-        assert_eq!(x.narrow(), Some(Wide::from_i128(a)));
+        assert_eq!(vast_mod::Vast::from_wide(wide::Wide::from_i128(a)), x);
+        assert_eq!(x.narrow(), Some(wide::Wide::from_i128(a)));
         assert_eq!(big(x), BigInt::from(a));
     }
-    assert_eq!(Vast::ONE.checked_shl(3583), None);
+    assert_eq!(vast_mod::Vast::ONE.checked_shl(3583), None);
     assert_eq!(
-        Vast::ONE.checked_shl(3582).as_ref().map(Vast::bit_length),
+        vast_mod::Vast::ONE
+            .checked_shl(3582)
+            .as_ref()
+            .map(vast_mod::Vast::bit_length),
         Some(3583)
     );
-    assert_eq!(Vast::ZERO.trailing_zeros(), 3584);
-    assert_eq!(Vast::ZERO.bit_length(), 0);
+    assert_eq!(vast_mod::Vast::ZERO.trailing_zeros(), 3584);
+    assert_eq!(vast_mod::Vast::ZERO.bit_length(), 0);
 }
 
 #[test]
@@ -95,7 +97,7 @@ fn narrowing_keeps_exactly_the_384_bit_range() {
         let narrowed = vast(&value).unwrap().narrow();
         assert_eq!(narrowed.is_some(), fits, "{value}");
         if let Some(narrowed) = narrowed {
-            assert_eq!(Vast::from_wide(narrowed), vast(&value).unwrap());
+            assert_eq!(vast_mod::Vast::from_wide(narrowed), vast(&value).unwrap());
         }
     }
 }
@@ -106,10 +108,10 @@ fn the_extremes_overflow_where_big_integers_leave_the_range() {
     let least = half.checked_add(&half).unwrap();
     assert_eq!(big(least), -(BigInt::from(1_u32) << 3583_u32));
     assert_eq!(least.checked_neg(), None);
-    assert_eq!(least.checked_sub(&Vast::ONE), None);
-    assert_eq!(least.gcd(&Vast::ZERO), None);
+    assert_eq!(least.checked_sub(&vast_mod::Vast::ONE), None);
+    assert_eq!(least.gcd(&vast_mod::Vast::ZERO), None);
     let most = vast(&((BigInt::from(1_u32) << 3583_u32) - 1)).unwrap();
-    assert_eq!(most.checked_add(&Vast::ONE), None);
+    assert_eq!(most.checked_add(&vast_mod::Vast::ONE), None);
     assert_eq!(most.checked_mul_i128(2), None);
     assert_eq!(most.checked_mul(&most), None);
 }
@@ -121,17 +123,20 @@ fn checked_sub_handles_signs_equal_operands_and_max_span_boundaries() {
     let half = vast(&-&two_to_3582).unwrap();
     let least = half.checked_add(&half).unwrap();
     let most = vast(&(&two_to_3583 - 1_u32)).unwrap();
-    let one = Vast::ONE;
-    let neg_one = Vast::from_i128(-1);
-    let boundary_neg_limb = vast(&(-(BigInt::from(1_u32) << (64 * (LIMBS - 1) - 1)))).unwrap();
-    let boundary_pos_limb = vast(&((BigInt::from(1_u32) << (64 * (LIMBS - 1) - 1)) - 1)).unwrap();
-    let below_max_span = vast(&((BigInt::from(1_u32) << (64 * (LIMBS - 2) - 1)) - 1)).unwrap();
-    let cross_64 = Vast::from_i128(1).checked_shl(64).unwrap();
+    let one = vast_mod::Vast::ONE;
+    let neg_one = vast_mod::Vast::from_i128(-1);
+    let boundary_neg_limb =
+        vast(&(-(BigInt::from(1_u32) << (64 * (vast_mod::LIMBS - 1) - 1)))).unwrap();
+    let boundary_pos_limb =
+        vast(&((BigInt::from(1_u32) << (64 * (vast_mod::LIMBS - 1) - 1)) - 1)).unwrap();
+    let below_max_span =
+        vast(&((BigInt::from(1_u32) << (64 * (vast_mod::LIMBS - 2) - 1)) - 1)).unwrap();
+    let cross_64 = vast_mod::Vast::from_i128(1).checked_shl(64).unwrap();
     let cross_64_plus = cross_64.checked_add(&one).unwrap();
 
     // Equal operands of every sign and span yield zero.
     for value in [
-        Vast::ZERO,
+        vast_mod::Vast::ZERO,
         one,
         neg_one,
         cross_64,
@@ -141,14 +146,14 @@ fn checked_sub_handles_signs_equal_operands_and_max_span_boundaries() {
         most,
         least,
     ] {
-        assert_eq!(value.checked_sub(&value), Some(Vast::ZERO));
+        assert_eq!(value.checked_sub(&value), Some(vast_mod::Vast::ZERO));
     }
 
     // (-1) - (-2^3583) = 2^3583 - 1 (fits even though -(-2^3583) overflows), while 0 - (-2^3583) overflows.
     assert_eq!(neg_one.checked_sub(&least), Some(most));
-    assert_eq!(Vast::ZERO.checked_sub(&least), None);
+    assert_eq!(vast_mod::Vast::ZERO.checked_sub(&least), None);
     assert_eq!(
-        Vast::from_i128(-2).checked_sub(&least),
+        vast_mod::Vast::from_i128(-2).checked_sub(&least),
         vast(&(&two_to_3583 - 2_u32))
     );
     assert_eq!(most.checked_sub(&neg_one), None);
@@ -157,11 +162,11 @@ fn checked_sub_handles_signs_equal_operands_and_max_span_boundaries() {
 
     // Sign flips, negative operands, and span = LIMBS - 1 / LIMBS / LIMBS + 1 boundaries.
     let samples = [
-        Vast::ZERO,
+        vast_mod::Vast::ZERO,
         one,
         neg_one,
-        Vast::from_i128(7),
-        Vast::from_i128(-7),
+        vast_mod::Vast::from_i128(7),
+        vast_mod::Vast::from_i128(-7),
         cross_64,
         cross_64_plus,
         cross_64.checked_neg().unwrap(),
@@ -193,35 +198,50 @@ fn checked_mul_handles_signs_zeros_and_limb_boundaries() {
     let half = vast(&-(BigInt::from(1_u32) << 3582_u32)).unwrap();
     let least = half.checked_add(&half).unwrap();
     let most = vast(&(&two_to_3583 - 1_u32)).unwrap();
-    let neg_one = Vast::from_i128(-1);
+    let neg_one = vast_mod::Vast::from_i128(-1);
 
     // Zero absorbs any operand, including least and most.
-    for value in [Vast::ZERO, Vast::ONE, neg_one, most, least] {
-        assert_eq!(Vast::ZERO.checked_mul(&value), Some(Vast::ZERO));
-        assert_eq!(value.checked_mul(&Vast::ZERO), Some(Vast::ZERO));
+    for value in [
+        vast_mod::Vast::ZERO,
+        vast_mod::Vast::ONE,
+        neg_one,
+        most,
+        least,
+    ] {
+        assert_eq!(
+            vast_mod::Vast::ZERO.checked_mul(&value),
+            Some(vast_mod::Vast::ZERO)
+        );
+        assert_eq!(
+            value.checked_mul(&vast_mod::Vast::ZERO),
+            Some(vast_mod::Vast::ZERO)
+        );
     }
 
     // Sign and extreme-value boundaries: magnitude 2^3583 overflows Vast::signed even when
     // negative, while ±(2^3583 - 1) fits in both signs.
-    assert_eq!(least.checked_mul(&Vast::ONE), None);
+    assert_eq!(least.checked_mul(&vast_mod::Vast::ONE), None);
     assert_eq!(least.checked_mul(&neg_one), None);
     assert_eq!(most.checked_mul(&neg_one), vast(&-(&two_to_3583 - 1_u32)));
     assert_eq!(
-        least.checked_add(&Vast::ONE).unwrap().checked_mul(&neg_one),
+        least
+            .checked_add(&vast_mod::Vast::ONE)
+            .unwrap()
+            .checked_mul(&neg_one),
         Some(most)
     );
 
     // Exact 2^3583 boundary from two half-width factors overflows in either sign, while
     // (2^1792 - 1) * 2^1791 fits in both signs.
-    let p_1792 = Vast::ONE.checked_shl(1792).unwrap();
-    let p_1791 = Vast::ONE.checked_shl(1791).unwrap();
+    let p_1792 = vast_mod::Vast::ONE.checked_shl(1792).unwrap();
+    let p_1791 = vast_mod::Vast::ONE.checked_shl(1791).unwrap();
     let n_1792 = p_1792.checked_neg().unwrap();
     let n_1791 = p_1791.checked_neg().unwrap();
     assert_eq!(p_1792.checked_mul(&p_1791), None);
     assert_eq!(n_1792.checked_mul(&n_1791), None);
     assert_eq!(n_1792.checked_mul(&p_1791), None);
     assert_eq!(p_1792.checked_mul(&n_1791), None);
-    let below_1792 = p_1792.checked_sub(&Vast::ONE).unwrap();
+    let below_1792 = p_1792.checked_sub(&vast_mod::Vast::ONE).unwrap();
     let neg_below_1792 = below_1792.checked_neg().unwrap();
     let expected_below = ((BigInt::from(1_u32) << 1792_u32) - 1_u32) << 1791_u32;
     assert_eq!(below_1792.checked_mul(&p_1791), vast(&expected_below));
@@ -233,8 +253,8 @@ fn checked_mul_handles_signs_zeros_and_limb_boundaries() {
 
     // Limb-count guard: used_first + used_second - 2 == LIMBS overflows immediately, while
     // used_first + used_second - 2 == LIMBS - 1 checks the high limb.
-    let half_limbs = Vast::ONE.checked_shl(64 * 28).unwrap(); // 29 limbs used
-    let high_limbs = Vast::ONE.checked_shl(64 * 27).unwrap(); // 28 limbs used: 29 + 28 - 2 = 55 == LIMBS - 1
+    let half_limbs = vast_mod::Vast::ONE.checked_shl(64 * 28).unwrap(); // 29 limbs used
+    let high_limbs = vast_mod::Vast::ONE.checked_shl(64 * 27).unwrap(); // 28 limbs used: 29 + 28 - 2 = 55 == LIMBS - 1
     assert_eq!(half_limbs.checked_mul(&half_limbs), None);
     assert_eq!(
         half_limbs.checked_mul(&high_limbs),
@@ -253,7 +273,7 @@ fn checked_mul_handles_signs_zeros_and_limb_boundaries() {
     let overflow_sign = vast(&(BigInt::from(1_u32) << (64 * 28 + 63))).unwrap();
     assert_eq!(overflow_sign.checked_mul(&high_limbs), None);
     let overflow_high = vast(&((BigInt::from(1_u32) << (64 * 29)) - 1_u32)).unwrap();
-    let high_two = Vast::ONE.checked_shl(64 * 27 + 1).unwrap();
+    let high_two = vast_mod::Vast::ONE.checked_shl(64 * 27 + 1).unwrap();
     assert_eq!(overflow_high.checked_mul(&high_two), None);
 }
 
@@ -319,9 +339,9 @@ proptest! {
 
         if !y.is_zero() {
             if let Some(product) = a.checked_mul(&b) {
-                prop_assert_eq!(Division::exact(&product, &b), Some(a));
+                prop_assert_eq!(integer::Division::exact(&product, &b), Some(a));
             }
-            let exact = Division::exact(&a, &b);
+            let exact = integer::Division::exact(&a, &b);
             prop_assert_eq!(exact.is_some(), (&x % &y).is_zero());
             if let Some(quotient) = exact {
                 prop_assert_eq!(big(quotient), &x / &y);
@@ -329,7 +349,7 @@ proptest! {
             let positive = vast(&y.abs()).unwrap();
             let quotient = &x / y.abs();
             let floor = if (&x - &quotient * y.abs()).is_negative() { quotient - 1_u32 } else { quotient };
-            prop_assert_eq!(Division::floor(&a, &positive).map(big), Some(floor));
+            prop_assert_eq!(integer::Division::floor(&a, &positive).map(big), Some(floor));
         }
     }
 
@@ -356,7 +376,7 @@ fn wrapping_mul_low_agrees_with_big_integers() {
     let a = vast(&((BigInt::from(1_u32) << 300_u32) + 123_456_789_u32)).unwrap();
     let b = vast(&-((BigInt::from(1_u32) << 250_u32) + 987_654_321_u32)).unwrap();
     let (x, y) = (big(a), big(b));
-    assert_eq!(a.wrapping_mul_low(&b, 0), Vast::ZERO);
+    assert_eq!(a.wrapping_mul_low(&b, 0), vast_mod::Vast::ZERO);
     for bits in [1_u32, 63, 64, 65, 192, 513, 1280, 3584] {
         assert_eq!(
             modulo(&big(a.wrapping_mul_low(&b, bits)), bits),

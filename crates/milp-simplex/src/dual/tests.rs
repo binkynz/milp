@@ -338,7 +338,6 @@ mod cycle {
     }
 }
 mod perturbing {
-    use super::covering;
     use crate::dual::{iteration, perturbation};
     use crate::engine::settings;
     use crate::tolerance;
@@ -356,7 +355,7 @@ mod perturbing {
     // A solve raises its spread once and never again.
     #[test]
     fn the_default_rule_raises_once() {
-        let (mut state, scaling) = covering();
+        let (mut state, scaling) = super::covering();
         let spread = tolerance::Tolerances::default().perturbation;
         let mut perturbation = started();
 
@@ -378,7 +377,7 @@ mod perturbing {
     // objective on every pivot until it raises once, and stops reading it afterwards.
     #[test]
     fn the_steps_rule_raises_on_degenerate_pivots_without_reading_the_objective() {
-        let (mut state, scaling) = covering();
+        let (mut state, scaling) = super::covering();
         let tolerances = tolerance::Tolerances::default();
         let limit = tolerances.perturbation.stall_pivots;
         let mut tally = perturbation::Tally::default();
@@ -427,7 +426,7 @@ mod perturbing {
 
     #[test]
     fn the_objective_rule_raises_once_the_working_objective_stalls() {
-        let (mut state, scaling) = covering();
+        let (mut state, scaling) = super::covering();
         let tolerances = tolerance::Tolerances::default();
         let limit = tolerances.perturbation.stall_pivots;
         let mut tally = perturbation::Tally::default();
@@ -483,7 +482,7 @@ mod perturbing {
     #[cfg(debug_assertions)]
     #[test]
     fn a_change_of_spread_mid_solve_checks_the_reduced_costs() {
-        let (mut state, scaling) = covering();
+        let (mut state, scaling) = super::covering();
         super::reduced(&mut state, [1.0, 2.0, -1.0, 0.0]);
         let tolerances = tolerance::Tolerances::default();
         let mut tally = perturbation::Tally::default();

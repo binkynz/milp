@@ -21,19 +21,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ws = solve::WarmStart::new([(x, 1), (y, 1)]);
     let out = mdl.solve_with_warm_starts(&opts, &[ws], None)?;
     println!(
-        "warm-started solve: verdict={:?}, obj={:?}, nodes={}",
-        out.verdict(),
+        "warm-started solve: status={:?}, obj={:?}, nodes={}",
+        out.status(),
         out.objective(),
-        out.stats().nodes,
+        out.stats().tree.nodes,
     );
 
     // Demonstrate prompt cooperative cancellation via `CancelToken`.
-    let cancel = options::CancelToken::new();
+    let cancel = exec::CancelToken::new();
     cancel.cancel();
     let cancelled = mdl.solve_with_cancel(&opts, &cancel)?;
     println!(
-        "cancelled solve: verdict={:?}, stop_reason={:?}",
-        cancelled.verdict(),
+        "cancelled solve: status={:?}, stop_reason={:?}",
+        cancelled.status(),
         cancelled.stop_reason(),
     );
 

@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         println!(
             "unified pure LP (nodes={}): optimal = {obj} (~{:.4}), x={:?}, y={:?}",
-            unified.stats().nodes,
+            unified.stats().tree.nodes,
             obj.to_f64_lossy(),
             sol.value(x),
             sol.value(y),

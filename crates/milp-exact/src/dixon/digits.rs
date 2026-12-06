@@ -698,7 +698,7 @@ fn sub_base_p_in_place(acc: &mut [u64], rhs: &[u64]) {
 mod tests {
     use num_bigint::BigInt;
 
-    use super::*;
+    use crate::dixon::{digits, modular};
 
     #[test]
     fn karatsuba_mul_mod_pk_matches_bigint() {
@@ -723,11 +723,11 @@ mod tests {
                 b.push(state % modular::PRIME);
             }
             let mut out = vec![0_u64; n + m];
-            mul_base_p_full(&a, &b, &mut out);
-            modulus_pow(n + m + 2, &mut p_powers);
+            digits::mul_base_p_full(&a, &b, &mut out);
+            digits::modulus_pow(n + m + 2, &mut p_powers);
             assert_eq!(
-                eval_slice(&out, &p_powers),
-                eval_slice(&a, &p_powers) * eval_slice(&b, &p_powers),
+                digits::eval_slice(&out, &p_powers),
+                digits::eval_slice(&a, &p_powers) * digits::eval_slice(&b, &p_powers),
                 "mul_base_p_full failed at ({n}, {m})"
             );
         }
@@ -750,12 +750,12 @@ mod tests {
                 b.push(state % modular::PRIME);
             }
             let mut out = vec![0_u64; k];
-            mul_mod_pk_le(&a, &b, &mut out);
+            digits::mul_mod_pk_le(&a, &b, &mut out);
 
-            let modulus = modulus_pow(k, &mut p_powers);
-            let a_big = eval_slice(&a, &p_powers);
-            let b_big = eval_slice(&b, &p_powers);
-            let out_big = eval_slice(&out, &p_powers);
+            let modulus = digits::modulus_pow(k, &mut p_powers);
+            let a_big = digits::eval_slice(&a, &p_powers);
+            let b_big = digits::eval_slice(&b, &p_powers);
+            let out_big = digits::eval_slice(&out, &p_powers);
             assert_eq!(
                 out_big,
                 (a_big * b_big) % &modulus,
@@ -766,11 +766,11 @@ mod tests {
         let a = vec![modular::PRIME - 1; 100];
         let b = vec![modular::PRIME - 1; 90];
         let mut out = vec![0_u64; 105];
-        mul_mod_pk_le(&a, &b, &mut out);
-        let modulus = modulus_pow(105, &mut p_powers);
+        digits::mul_mod_pk_le(&a, &b, &mut out);
+        let modulus = digits::modulus_pow(105, &mut p_powers);
         assert_eq!(
-            eval_slice(&out, &p_powers),
-            (eval_slice(&a, &p_powers) * eval_slice(&b, &p_powers)) % modulus
+            digits::eval_slice(&out, &p_powers),
+            (digits::eval_slice(&a, &p_powers) * digits::eval_slice(&b, &p_powers)) % modulus
         );
     }
 }

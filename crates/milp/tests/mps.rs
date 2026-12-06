@@ -76,7 +76,7 @@ ENDATA
 
     let out = loaded.solve(&options::Options::default()).unwrap();
     assert_eq!(out.status(), solve::Status::Optimal);
-    assert_eq!(out.stats().nodes, 0, "pure LP MPS must auto-dispatch");
+    assert_eq!(out.stats().tree.nodes, 0, "pure LP MPS must auto-dispatch");
     assert_eq!(out.objective(), exact::Rational::new(7, 2).as_ref().ok());
     let sol = out.solution().unwrap();
     assert_eq!(

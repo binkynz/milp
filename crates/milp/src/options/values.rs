@@ -19,7 +19,7 @@ pub enum WorkTicksError {
 }
 
 /// Checked positive deterministic work budget (`1 ..= i64::MAX`), counted 1:1 in raw
-/// deterministic work units matching [`crate::solve::Stats::work_units`] and
+/// deterministic work units matching [`crate::solve::WorkStats::work_units`] and
 /// [`crate::solve::ProgressEvent`] `work_units`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WorkTicks(NonZeroU64);

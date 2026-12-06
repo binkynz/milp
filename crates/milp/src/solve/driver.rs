@@ -1,4 +1,5 @@
-//! Bridge executing [`crate::model::Model`] solves via [`milp_mip::lex::LexOrchestrator`].
+//! Internal solve driver lowering [`crate::model::Model`] solves onto
+//! [`milp_mip::solve::LexOrchestrator`].
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,33 +9,31 @@ use std::time::{Duration, Instant};
 use milp_core::certificate as core_certificate;
 use milp_core::model::{column, level, problem};
 use milp_core::space::point;
-use milp_core::{clock, exec as core_exec, invariant, raw, scale};
+use milp_core::{clock, invariant, raw, scale};
 use milp_exact::number;
 use milp_mip::config::types as config_types;
-use milp_mip::lex::component as lex_component;
-use milp_mip::search::state;
-use milp_mip::{candidate, config, executive, lex, telemetry};
+use milp_mip::node::{candidate, state};
+use milp_mip::solve::{self as mip_solve, holds};
+use milp_mip::{config, metrics};
 
-use crate::bridge::lazy as lazy_adapter;
+use super::lazy as lazy_adapter;
 use crate::{certificate, exact, exec, model, options, solve};
 
 pub(crate) fn solve(
     mdl: &model::Model,
     opts: &options::Options,
     warm_starts: &[solve::WarmStart],
-    cancel: Option<&options::CancelToken>,
+    cancel: Option<&exec::CancelToken>,
     observer: Option<&mut dyn solve::Observer>,
 ) -> Result<solve::Outcome, solve::SolveError> {
-    let request = StandardRequest {
+    run_standard(StandardRequest {
         mdl,
         opts,
         warm_starts,
         raw_pair: None,
         cancel,
         observer,
-    };
-
-    run_standard(request)
+    })
 }
 
 #[cfg(feature = "mps")]
@@ -45,22 +44,20 @@ pub(crate) fn solve_with_raw(
     opts: &options::Options,
     observer: Option<&mut dyn solve::Observer>,
 ) -> Result<solve::Outcome, solve::SolveError> {
-    let request = StandardRequest {
+    run_standard(StandardRequest {
         mdl,
         opts,
         warm_starts: &[],
         raw_pair: Some((raw_model, rescale)),
         cancel: None,
         observer,
-    };
-
-    run_standard(request)
+    })
 }
 
 pub(crate) fn solve_certified(
     mdl: &model::Model,
     opts: &options::CertifiedOptions,
-    cancel: Option<&options::CancelToken>,
+    cancel: Option<&exec::CancelToken>,
     observer: Option<&mut dyn solve::Observer>,
 ) -> Result<solve::Outcome, solve::SolveError> {
     if !mdl.lazy_specs().is_empty() {
@@ -91,19 +88,24 @@ pub(crate) fn solve_certified(
         option: opts.cancel.as_ref(),
         time_limit: opts.time_limit,
     };
+    let internal_cancel = select_initial_cancel(&cancel_sources);
     let fault = Arc::new(Mutex::new(None));
     let problem = Arc::clone(mdl.base_problem());
+    let solve_opts = mip_solve::SolveOptions::new()
+        .with_execution(exec_core)
+        .with_cancel(internal_cancel.clone());
 
     let (lex_out, time_fired) = execute_with_cancel(
-        &problem,
-        mdl.senses(),
-        None,
-        &cfg,
-        exec_core,
-        BTreeMap::new(),
-        None,
-        cancel_sources,
-        &fault,
+        ExecuteEnv {
+            problem: &problem,
+            senses: mdl.senses(),
+            rescale: None,
+            cfg: &cfg,
+            internal_cancel: &internal_cancel,
+            fault: &fault,
+        },
+        &solve_opts,
+        &cancel_sources,
         observer,
     )?;
 
@@ -119,14 +121,23 @@ struct StandardRequest<'a, 'b> {
     opts: &'a options::Options,
     warm_starts: &'a [solve::WarmStart],
     raw_pair: Option<(Arc<raw::RawModel>, Arc<scale::Rescale>)>,
-    cancel: Option<&'a options::CancelToken>,
+    cancel: Option<&'a exec::CancelToken>,
     observer: Option<&'b mut dyn solve::Observer>,
 }
 
 struct CancelSources<'a> {
-    param: Option<&'a options::CancelToken>,
-    option: Option<&'a options::CancelToken>,
+    param: Option<&'a exec::CancelToken>,
+    option: Option<&'a exec::CancelToken>,
     time_limit: Option<options::TimeLimit>,
+}
+
+struct ExecuteEnv<'a> {
+    problem: &'a Arc<problem::MipProblem>,
+    senses: &'a [model::Sense],
+    rescale: Option<&'a scale::Rescale>,
+    cfg: &'a config::EngineConfig,
+    internal_cancel: &'a clock::CancelToken,
+    fault: &'a Arc<Mutex<Option<&'static str>>>,
 }
 
 fn run_standard(request: StandardRequest<'_, '_>) -> Result<solve::Outcome, solve::SolveError> {
@@ -145,15 +156,15 @@ fn run_standard(request: StandardRequest<'_, '_>) -> Result<solve::Outcome, solv
         }
     }
 
-    let exec_core = opts.execution.to_core();
+    let exec_core = opts.runtime.execution.to_core();
     let base_cfg = build_standard_engine_config(opts)?;
     let overrides = build_level_overrides(&opts.level_overrides);
 
     let fault = Arc::new(Mutex::new(None));
     let cancel_sources = CancelSources {
         param: cancel,
-        option: opts.cancel.as_ref(),
-        time_limit: opts.time_limit,
+        option: opts.runtime.cancel.as_ref(),
+        time_limit: opts.limits.time_limit,
     };
 
     let internal_cancel = select_initial_cancel(&cancel_sources);
@@ -169,7 +180,7 @@ fn run_standard(request: StandardRequest<'_, '_>) -> Result<solve::Outcome, solv
                 .with_families(families)
                 .map_err(|_| {
                     solve::SolveError::Invariant(solve::InvariantError::new(invariant::Error::new(
-                        &"milp::bridge::with_families",
+                        &"milp::solve::with_families",
                     )))
                 })?,
         )
@@ -178,13 +189,13 @@ fn run_standard(request: StandardRequest<'_, '_>) -> Result<solve::Outcome, solv
     let initial_incumbent = evaluate_warm_starts(
         &problem,
         warm_starts,
-        opts.warm_start_policy,
+        opts.strategy.warm_start_policy,
         internal_cancel.as_atomic(),
         &fault,
     )?;
 
     let rescale_ref = raw_pair.as_ref().map(|(_, r)| r.as_ref());
-    let mut solve_opts = lex::SolveOptions::new()
+    let mut solve_opts = mip_solve::SolveOptions::new()
         .with_execution(exec_core)
         .with_cancel(internal_cancel.clone());
     if let Some((ref raw_model, ref rescale)) = raw_pair {
@@ -197,67 +208,33 @@ fn run_standard(request: StandardRequest<'_, '_>) -> Result<solve::Outcome, solv
         solve_opts = solve_opts.with_level_override(lvl_id, lvl_cfg);
     }
 
-    let time_fired = Arc::new(AtomicBool::new(false));
-    let res = run_with_timer_and_observer(
-        &problem,
-        mdl.senses(),
-        rescale_ref,
-        &base_cfg,
+    let (lex_out, fired) = execute_with_cancel(
+        ExecuteEnv {
+            problem: &problem,
+            senses: mdl.senses(),
+            rescale: rescale_ref,
+            cfg: &base_cfg,
+            internal_cancel: &internal_cancel,
+            fault: &fault,
+        },
         &solve_opts,
-        &internal_cancel,
         &cancel_sources,
-        &time_fired,
         observer,
-    );
-
-    check_lazy_fault(&fault)?;
-    let lex_out = res.map_err(map_lex_error)?;
-    let fired = time_fired.load(Ordering::Acquire);
+    )?;
 
     translate_outcome(mdl, rescale_ref, &lex_out, fired, None)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper bundling lex solve execution with cancel/timer/observer bridge"
-)]
 fn execute_with_cancel(
-    problem: &Arc<problem::MipProblem>,
-    senses: &[model::Sense],
-    rescale: Option<&scale::Rescale>,
-    cfg: &config::EngineConfig,
-    exec_core: core_exec::Execution,
-    overrides: BTreeMap<level::Id, lex_component::LevelOptions>,
-    initial_incumbent: Option<state::IncumbentState>,
-    cancel_sources: CancelSources<'_>,
-    fault: &Arc<Mutex<Option<&'static str>>>,
+    env: ExecuteEnv<'_>,
+    solve_opts: &mip_solve::SolveOptions,
+    cancel_sources: &CancelSources<'_>,
     observer: Option<&mut dyn solve::Observer>,
-) -> Result<(lex::SolveOutcome, bool), solve::SolveError> {
-    let internal_cancel = select_initial_cancel(&cancel_sources);
-    let mut solve_opts = lex::SolveOptions::new()
-        .with_execution(exec_core)
-        .with_cancel(internal_cancel.clone());
-    if let Some(inc) = initial_incumbent {
-        solve_opts = solve_opts.with_initial_incumbent(inc);
-    }
-    for (lvl_id, lvl_cfg) in overrides {
-        solve_opts = solve_opts.with_level_override(lvl_id, lvl_cfg);
-    }
-
+) -> Result<(mip_solve::SolveOutcome, bool), solve::SolveError> {
     let time_fired = Arc::new(AtomicBool::new(false));
-    let res = run_with_timer_and_observer(
-        problem,
-        senses,
-        rescale,
-        cfg,
-        &solve_opts,
-        &internal_cancel,
-        &cancel_sources,
-        &time_fired,
-        observer,
-    );
+    let res = run_with_timer_and_observer(&env, solve_opts, cancel_sources, &time_fired, observer);
 
-    check_lazy_fault(fault)?;
+    check_lazy_fault(env.fault)?;
     let lex_out = res.map_err(map_lex_error)?;
 
     Ok((lex_out, time_fired.load(Ordering::Acquire)))
@@ -274,12 +251,8 @@ fn select_initial_cancel(sources: &CancelSources<'_>) -> clock::CancelToken {
             clock::CancelToken::new()
         };
 
-    if sources
-        .param
-        .is_some_and(options::CancelToken::is_cancelled)
-        || sources
-            .option
-            .is_some_and(options::CancelToken::is_cancelled)
+    if sources.param.is_some_and(exec::CancelToken::is_cancelled)
+        || sources.option.is_some_and(exec::CancelToken::is_cancelled)
     {
         token.cancel();
     }
@@ -287,37 +260,29 @@ fn select_initial_cancel(sources: &CancelSources<'_>) -> clock::CancelToken {
     token
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper tying together timer scope, observer adapter, and orchestrator"
-)]
 fn run_with_timer_and_observer(
-    problem: &Arc<problem::MipProblem>,
-    senses: &[model::Sense],
-    rescale: Option<&scale::Rescale>,
-    cfg: &config::EngineConfig,
-    solve_opts: &lex::SolveOptions,
-    internal_cancel: &clock::CancelToken,
+    env: &ExecuteEnv<'_>,
+    solve_opts: &mip_solve::SolveOptions,
     cancel_sources: &CancelSources<'_>,
     time_fired: &Arc<AtomicBool>,
     observer: Option<&mut dyn solve::Observer>,
-) -> Result<lex::SolveOutcome, lex::LexError> {
+) -> Result<mip_solve::SolveOutcome, mip_solve::LexError> {
     let mut bridge = observer.map(|obs| ObserverBridge {
         inner: obs,
-        senses,
-        rescale,
+        senses: env.senses,
+        rescale: env.rescale,
     });
-    let dyn_obs: Option<&mut dyn executive::ProgressObserver> = bridge
+    let dyn_obs: Option<&mut dyn mip_solve::ProgressObserver> = bridge
         .as_mut()
-        .map(|b| b as &mut dyn executive::ProgressObserver);
+        .map(|b| b as &mut dyn mip_solve::ProgressObserver);
 
     let needs_watcher = cancel_sources.time_limit.is_some()
         || (cancel_sources.param.is_some() && cancel_sources.option.is_some());
 
     if !needs_watcher {
-        return lex::LexOrchestrator::new().solve_with_observer(
-            Arc::clone(problem),
-            cfg,
+        return mip_solve::LexOrchestrator::new().solve_with_observer(
+            Arc::clone(env.problem),
+            env.cfg,
             solve_opts,
             dyn_obs,
         );
@@ -341,19 +306,19 @@ fn run_with_timer_and_observer(
             while !*done {
                 if cancel_sources
                     .param
-                    .is_some_and(options::CancelToken::is_cancelled)
+                    .is_some_and(exec::CancelToken::is_cancelled)
                     || cancel_sources
                         .option
-                        .is_some_and(options::CancelToken::is_cancelled)
+                        .is_some_and(exec::CancelToken::is_cancelled)
                 {
-                    internal_cancel.cancel();
+                    env.internal_cancel.cancel();
                     break;
                 }
                 if let Some(end) = deadline {
                     let now = Instant::now();
                     if now >= end {
                         time_fired.store(true, Ordering::Release);
-                        internal_cancel.cancel();
+                        env.internal_cancel.cancel();
                         break;
                     }
                     let remaining = end.saturating_duration_since(now);
@@ -376,9 +341,9 @@ fn run_with_timer_and_observer(
             }
         });
 
-        let outcome = lex::LexOrchestrator::new().solve_with_observer(
-            Arc::clone(problem),
-            cfg,
+        let outcome = mip_solve::LexOrchestrator::new().solve_with_observer(
+            Arc::clone(env.problem),
+            env.cfg,
             solve_opts,
             dyn_obs,
         );
@@ -522,37 +487,35 @@ fn describe_rejection(reason: &candidate::RejectionReason) -> &'static str {
 fn build_standard_engine_config(
     opts: &options::Options,
 ) -> Result<config::EngineConfig, solve::SolveError> {
-    let mut cfg = match opts.heuristics {
+    let mut cfg = match opts.strategy.heuristics {
         options::Heuristics::Off => config::EngineConfig::without_heuristics(),
         options::Heuristics::Standard => config::EngineConfig::default(),
     };
-    cfg.presolve = match opts.presolve {
+    cfg.presolve = match opts.strategy.presolve {
         options::Presolve::Enabled => config::PresolveConfig::default(),
         options::Presolve::Disabled => config::PresolveConfig::off(),
     };
-    cfg.cuts = match opts.cuts {
+    cfg.cuts = match opts.strategy.cuts {
         options::Cuts::Off => config::CutConfig::off(),
         options::Cuts::Standard => config::CutConfig::default(),
         options::Cuts::Aggressive => {
             let mut cuts = config::CutConfig::default();
-            cuts.family_bits = 0x1ff;
+            cuts.policy.family_bits = 0x1ff;
             cuts
         }
     };
 
-    let mem_limit =
-        config_types::TreeMemoryLimit::new(opts.tree_memory.as_bytes()).map_err(|_| {
-            solve::SolveError::IncompatibleOptions {
-                reason: "tree_memory exceeds engine configuration bounds",
-            }
+    let mem_limit = config_types::TreeMemoryLimit::new(opts.limits.tree_memory.as_bytes())
+        .map_err(|_| solve::SolveError::IncompatibleOptions {
+            reason: "tree_memory exceeds engine configuration bounds",
         })?;
-    let exec_mode = to_config_exec_mode(&opts.execution)?;
-    let work_limit = match opts.budget {
+    let exec_mode = to_config_exec_mode(&opts.runtime.execution)?;
+    let work_limit = match opts.limits.budget {
         options::Budget::Unlimited => None,
         options::Budget::Ticks(ticks) => Some(ticks.get()),
     };
 
-    let pure_lp = match opts.pure_lp_dispatch {
+    let pure_lp = match opts.strategy.pure_lp_dispatch {
         options::PureLpDispatch::Auto => config_types::FeatureSwitch::On,
         options::PureLpDispatch::Off => config_types::FeatureSwitch::Off,
     };
@@ -561,42 +524,42 @@ fn build_standard_engine_config(
         .with_tree_memory_limit(mem_limit)
         .with_execution(exec_mode)
         .with_work_limit(work_limit)
-        .with_seed(opts.seed)
+        .with_seed(opts.runtime.seed)
         .with_pure_lp(pure_lp))
 }
 
 fn build_level_overrides(
     overrides: &BTreeMap<model::LevelId, options::LevelOptions>,
-) -> BTreeMap<level::Id, lex_component::LevelOptions> {
+) -> BTreeMap<level::Id, holds::LevelOptions> {
     let mut mapped = BTreeMap::new();
     for (lvl_id, lvl) in overrides {
-        let mut out = lex_component::LevelOptions::new();
-        out.work_limit = lvl.budget.map(|b| match b {
+        let mut out = holds::LevelOptions::new();
+        out.resources.work_limit = lvl.budget.map(|b| match b {
             options::Budget::Unlimited => u64::MAX,
             options::Budget::Ticks(ticks) => ticks.get(),
         });
-        out.presolve = lvl.presolve.map(|p| match p {
+        out.resources.presolve = lvl.presolve.map(|p| match p {
             options::Presolve::Enabled => config::PresolveConfig::default(),
             options::Presolve::Disabled => config::PresolveConfig::off(),
         });
-        out.cuts = lvl.cuts.map(|c| match c {
+        out.resources.cuts = lvl.cuts.map(|c| match c {
             options::Cuts::Off => config::CutConfig::off(),
             options::Cuts::Standard => config::CutConfig::default(),
             options::Cuts::Aggressive => {
                 let mut cuts = config::CutConfig::default();
-                cuts.family_bits = 0x1ff;
+                cuts.policy.family_bits = 0x1ff;
                 cuts
             }
         });
         if let Some(h) = lvl.heuristics {
             match h {
                 options::Heuristics::Off => {
-                    out.heur = Some(config::HeurConfig::off());
-                    out.dive = Some(config::DiveConfig::off());
+                    out.search.heur = Some(config::HeurConfig::off());
+                    out.search.dive = Some(config::DiveConfig::off());
                 }
                 options::Heuristics::Standard => {
-                    out.heur = Some(config::HeurConfig::default());
-                    out.dive = Some(config::DiveConfig::default());
+                    out.search.heur = Some(config::HeurConfig::default());
+                    out.search.dive = Some(config::DiveConfig::default());
                 }
             }
         }
@@ -630,24 +593,24 @@ fn to_config_exec_mode(
     }
 }
 
-fn map_lex_error(err: lex::LexError) -> solve::SolveError {
+fn map_lex_error(err: mip_solve::LexError) -> solve::SolveError {
     match err {
-        lex::LexError::Executive(inner) => match *inner {
-            executive::ExecutiveError::Exec(exec_err) => {
+        mip_solve::LexError::Solve(inner) => match *inner {
+            mip_solve::SolveError::Exec(exec_err) => {
                 solve::SolveError::Execution(exec::ExecError::from_core(exec_err))
             }
-            executive::ExecutiveError::Config(_) => solve::SolveError::IncompatibleOptions {
+            mip_solve::SolveError::Config(_) => solve::SolveError::IncompatibleOptions {
                 reason: "invalid engine configuration",
             },
-            executive::ExecutiveError::Invariant(inv) => {
+            mip_solve::SolveError::Invariant(inv) => {
                 solve::SolveError::Invariant(solve::InvariantError::new(inv))
             }
             _ => solve::SolveError::Invariant(solve::InvariantError::new(invariant::Error::new(
-                &"milp::bridge::executive",
+                &"milp::solve::single_level",
             ))),
         },
         _ => solve::SolveError::Invariant(solve::InvariantError::new(invariant::Error::new(
-            &"milp::bridge::lex",
+            &"milp::solve::lex",
         ))),
     }
 }
@@ -676,53 +639,55 @@ fn orient_rational(
 fn translate_outcome(
     mdl: &model::Model,
     rescale: Option<&scale::Rescale>,
-    lex_out: &lex::SolveOutcome,
+    lex_out: &mip_solve::SolveOutcome,
     time_fired: bool,
     cert: Option<certificate::Certificate>,
 ) -> Result<solve::Outcome, solve::SolveError> {
     let senses = mdl.senses();
-    let verdict = map_verdict(lex_out.verdict);
-    let stop_reason = match lex_out.stop_reason {
-        executive::StopReason::Completed => solve::StopReason::Completed,
-        executive::StopReason::WorkLimit => solve::StopReason::WorkLimit,
-        executive::StopReason::MemoryLimit => solve::StopReason::MemoryLimit,
-        executive::StopReason::Cancelled if time_fired => solve::StopReason::TimeLimit,
-        executive::StopReason::Cancelled => solve::StopReason::Cancelled,
+    let status = map_status(lex_out.verdict());
+    let stop_reason = match lex_out.stop_reason() {
+        mip_solve::StopReason::Completed => solve::StopReason::Completed,
+        mip_solve::StopReason::WorkLimit => solve::StopReason::WorkLimit,
+        mip_solve::StopReason::MemoryLimit => solve::StopReason::MemoryLimit,
+        mip_solve::StopReason::Cancelled if time_fired => solve::StopReason::TimeLimit,
+        mip_solve::StopReason::Cancelled => solve::StopReason::Cancelled,
         _ => solve::StopReason::Completed,
     };
 
     let mut level_outcomes = Vec::with_capacity(mdl.num_levels());
-    for (idx, rec) in lex_out.levels.iter().enumerate() {
+    for (idx, rec) in lex_out.levels.records.iter().enumerate() {
         let final_or_level_obj = if matches!(
-            rec.verdict,
-            executive::LevelVerdict::Optimal | executive::LevelVerdict::Feasible
+            rec.status.verdict,
+            mip_solve::LevelVerdict::Optimal | mip_solve::LevelVerdict::Feasible
         ) {
             lex_out
+                .levels
                 .level_values
                 .get(idx)
-                .or(rec.objective_value.as_ref())
+                .or(rec.bounds.objective_value.as_ref())
         } else {
-            rec.objective_value.as_ref()
+            rec.bounds.objective_value.as_ref()
         };
         let obj = final_or_level_obj.map(|r| orient_rational(r, idx, senses, rescale));
         let bnd = rec
+            .bounds
             .dual_bound
             .as_ref()
             .map(|r| orient_rational(r, idx, senses, rescale));
-        let level_idx = rec.level.get();
+        let level_idx = rec.status.level.get();
         level_outcomes.push(solve::LevelOutcome {
             level: model::LevelId::from_slot(level_idx),
-            status: map_verdict(rec.verdict),
+            status: map_status(rec.status.verdict),
             objective: obj,
             bound: bnd,
-            stats: map_stats(&rec.telemetry),
+            stats: map_stats(&rec.metrics),
         });
     }
-    for idx in lex_out.levels.len()..mdl.num_levels() {
+    for idx in lex_out.levels.records.len()..mdl.num_levels() {
         let slot = u32::try_from(idx).unwrap_or(u32::MAX);
         level_outcomes.push(solve::LevelOutcome {
             level: model::LevelId::from_slot(slot),
-            status: solve::Verdict::Unknown,
+            status: solve::Status::Unknown,
             objective: None,
             bound: None,
             stats: solve::Stats::default(),
@@ -730,26 +695,28 @@ fn translate_outcome(
     }
 
     let top_objective = lex_out
+        .levels
         .level_values
         .first()
         .map(|r| orient_rational(r, 0, senses, rescale));
     let top_bound = lex_out
+        .levels
         .dual_bounds
         .first()
         .and_then(Option::as_ref)
         .map(|r| orient_rational(r, 0, senses, rescale));
     let root_bound = lex_out
-        .telemetry
+        .metrics
         .root_dual_bound()
         .map(|r| orient_rational(r, 0, senses, rescale).to_f64_lossy());
 
-    let solution = if let Some(ref inc) = lex_out.incumbent {
+    let solution = if let Some(ref inc) = lex_out.witnesses.incumbent {
         let values: Vec<exact::Rational> = if let Some(scale_map) = rescale {
             let unscaled = scale_map
                 .unscale_primal(&inc.candidate.values)
                 .map_err(|_| {
                     solve::SolveError::Invariant(solve::InvariantError::new(invariant::Error::new(
-                        &"milp::bridge::unscale_primal",
+                        &"milp::solve::unscale_primal",
                     )))
                 })?;
             unscaled
@@ -770,13 +737,14 @@ fn translate_outcome(
     };
 
     let ray = lex_out
+        .witnesses
         .ray
         .as_ref()
-        .map(|raw_ray| translate_ray(raw_ray, lex_out.ray_level, rescale))
+        .map(|rw| translate_ray(&rw.ray, rw.level, rescale))
         .transpose()?;
 
-    Ok(solve::Outcome::from_parts(solve::OutcomeParts {
-        verdict,
+    Ok(solve::Outcome {
+        status,
         stop_reason,
         objective: top_objective,
         bound: top_bound,
@@ -784,19 +752,17 @@ fn translate_outcome(
         solution,
         ray,
         levels: level_outcomes,
-        stats: map_stats(&lex_out.telemetry),
+        stats: map_stats(&lex_out.metrics),
         certificate: cert,
-    }))
+    })
 }
 
 fn translate_ray(
     raw_ray: &core_certificate::Ray,
-    ray_level: Option<level::Id>,
+    ray_level: level::Id,
     rescale: Option<&scale::Rescale>,
 ) -> Result<solve::Ray, solve::SolveError> {
-    let lvl = ray_level.map_or(model::LevelId::from_slot(0), |id| {
-        model::LevelId::from_slot(id.get())
-    });
+    let lvl = model::LevelId::from_slot(ray_level.get());
     let Some(scale_map) = rescale else {
         let entries = raw_ray
             .entries()
@@ -823,7 +789,7 @@ fn translate_ray(
     }
     let unscaled = scale_map.unscale_integral_ray(&dense).map_err(|_| {
         solve::SolveError::Invariant(solve::InvariantError::new(invariant::Error::new(
-            &"milp::bridge::unscale_ray",
+            &"milp::solve::unscale_ray",
         )))
     })?;
     let mut entries = Vec::new();
@@ -839,44 +805,52 @@ fn translate_ray(
     Ok(solve::Ray::new(lvl, entries))
 }
 
-fn map_verdict(v: executive::LevelVerdict) -> solve::Verdict {
+fn map_status(v: mip_solve::LevelVerdict) -> solve::Status {
     match v {
-        executive::LevelVerdict::Optimal => solve::Verdict::Optimal,
-        executive::LevelVerdict::Infeasible => solve::Verdict::Infeasible,
-        executive::LevelVerdict::Unbounded => solve::Verdict::Unbounded,
-        executive::LevelVerdict::InfeasibleOrUnbounded => solve::Verdict::InfeasibleOrUnbounded,
-        executive::LevelVerdict::Feasible => solve::Verdict::Feasible,
-        executive::LevelVerdict::Unknown => solve::Verdict::Unknown,
-        _ => solve::Verdict::Unknown,
+        mip_solve::LevelVerdict::Optimal => solve::Status::Optimal,
+        mip_solve::LevelVerdict::Infeasible => solve::Status::Infeasible,
+        mip_solve::LevelVerdict::Unbounded => solve::Status::Unbounded,
+        mip_solve::LevelVerdict::InfeasibleOrUnbounded => solve::Status::InfeasibleOrUnbounded,
+        mip_solve::LevelVerdict::Feasible => solve::Status::Feasible,
+        mip_solve::LevelVerdict::Unknown => solve::Status::Unknown,
+        _ => solve::Status::Unknown,
     }
 }
 
-fn map_stats(t: &telemetry::SearchTelemetry) -> solve::Stats {
+fn map_stats(m: &metrics::SearchMetrics) -> solve::Stats {
     solve::Stats {
-        work_units: t.total_raw(),
-        nodes: t.nodes_processed(),
-        nodes_pruned: t.nodes_pruned(),
-        nodes_branched: t.nodes_branched(),
-        strong_probes: t.strong_probes(),
-        cuts_generated: t.cuts_generated(),
-        cuts_applied: t.cuts_applied(),
-        conflicts_learned: t.conflicts_learned(),
-        incumbents_found: t.incumbents_found(),
-        epochs: t.epochs(),
-        optimality_gap_ppm: t.optimality_gap_ppm(),
-        root_gap_closure_ppm: t.root_gap_closure_ppm(),
-        ..solve::Stats::default()
+        work: solve::WorkStats {
+            work_units: m.total_raw(),
+            epochs: m.epochs(),
+        },
+        tree: solve::TreeStats {
+            nodes: m.nodes_processed(),
+            nodes_pruned: m.nodes_pruned(),
+            nodes_branched: m.nodes_branched(),
+            strong_probes: m.strong_probes(),
+            incumbents_found: m.incumbents_found(),
+            undecided_points: 0,
+        },
+        cuts: solve::CutStats {
+            cuts_generated: m.cuts_generated(),
+            cuts_applied: m.cuts_applied(),
+            conflicts_learned: m.conflicts_learned(),
+        },
+        gap: solve::GapStats {
+            optimality_gap_ppm: m.optimality_gap_ppm(),
+            root_gap_closure_ppm: m.root_gap_closure_ppm(),
+        },
     }
 }
 
 fn build_certificate(
     mdl: &model::Model,
-    lex_out: &lex::SolveOutcome,
+    lex_out: &mip_solve::SolveOutcome,
     cap_bytes: u64,
 ) -> certificate::Certificate {
     let mut cert_levels = Vec::with_capacity(mdl.num_levels());
     for idx in 0..mdl.num_levels() {
-        let lvl_rec = lex_out.levels.get(idx);
+        let lvl_rec = lex_out.levels.records.get(idx);
         #[cfg(feature = "vipr")]
         let data = build_vipr_level_data(mdl.senses(), idx, lvl_rec, cap_bytes);
         #[cfg(not(feature = "vipr"))]
@@ -908,7 +882,7 @@ fn build_certificate(
 fn build_vipr_level_data(
     senses: &[model::Sense],
     idx: usize,
-    lvl_rec: Option<&lex::LevelOutcomeRecord>,
+    lvl_rec: Option<&mip_solve::LevelOutcomeRecord>,
     cap_bytes: u64,
 ) -> certificate::CertifiedLevelData {
     let Some(rec) = lvl_rec else {
@@ -921,10 +895,12 @@ fn build_vipr_level_data(
     };
 
     let value = rec
+        .bounds
         .objective_value
         .as_ref()
         .map(|r| orient_rational(r, idx, senses, None));
     let bound = rec
+        .bounds
         .dual_bound
         .as_ref()
         .map(|r| orient_rational(r, idx, senses, None));
@@ -939,8 +915,8 @@ fn build_vipr_level_data(
         }
         None => {
             if matches!(
-                rec.verdict,
-                executive::LevelVerdict::Optimal | executive::LevelVerdict::Infeasible
+                rec.status.verdict,
+                mip_solve::LevelVerdict::Optimal | mip_solve::LevelVerdict::Infeasible
             ) {
                 Err(certificate::UncertifiedReason::Internal)
             } else {
@@ -963,15 +939,15 @@ struct ObserverBridge<'a> {
     rescale: Option<&'a scale::Rescale>,
 }
 
-impl executive::ProgressObserver for ObserverBridge<'_> {
-    fn on_event(&mut self, event: &executive::ProgressEvent) {
+impl mip_solve::ProgressObserver for ObserverBridge<'_> {
+    fn on_event(&mut self, event: &mip_solve::ProgressEvent) {
         let translated = match event {
-            executive::ProgressEvent::LevelStarted { level } => {
+            mip_solve::ProgressEvent::LevelStarted { level } => {
                 solve::ProgressEvent::LevelStarted {
                     level: model::LevelId::from_slot(level.get()),
                 }
             }
-            executive::ProgressEvent::Incumbent {
+            mip_solve::ProgressEvent::Incumbent {
                 level,
                 objective,
                 work_units,
@@ -980,7 +956,7 @@ impl executive::ProgressObserver for ObserverBridge<'_> {
                 objective: orient_rational(objective, level.slot(), self.senses, self.rescale),
                 work_units: *work_units,
             },
-            executive::ProgressEvent::Bound {
+            mip_solve::ProgressEvent::Bound {
                 level,
                 bound,
                 work_units,
@@ -989,13 +965,13 @@ impl executive::ProgressObserver for ObserverBridge<'_> {
                 bound: orient_rational(bound, level.slot(), self.senses, self.rescale),
                 work_units: *work_units,
             },
-            executive::ProgressEvent::LevelFinished {
+            mip_solve::ProgressEvent::LevelFinished {
                 level,
                 verdict,
                 work_units,
             } => solve::ProgressEvent::LevelFinished {
                 level: model::LevelId::from_slot(level.get()),
-                status: map_verdict(*verdict),
+                status: map_status(*verdict),
                 work_units: *work_units,
             },
             _ => return,

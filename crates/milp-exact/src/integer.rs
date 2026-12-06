@@ -607,13 +607,12 @@ mod tests {
     use num_traits::{Signed as _, Zero as _};
     use proptest::prelude::*;
 
-    use crate::integer::{self, Division, Divisor, Integer as _};
-    use crate::vast::Vast;
-    use crate::wide::Wide;
+    use crate::integer::{self, Integer as _};
+    use crate::{vast, wide as wide_mod};
 
-    type Fraction = integer::Fraction<Wide>;
+    type Fraction = integer::Fraction<wide_mod::Wide>;
 
-    fn big(value: Wide) -> BigInt {
+    fn big(value: wide_mod::Wide) -> BigInt {
         let bytes: Vec<u8> = value
             .magnitude()
             .iter()
@@ -628,9 +627,9 @@ mod tests {
     }
 
     // A value of up to about 380 bits, as a product of up to three i128 factors.
-    fn wide() -> impl Strategy<Value = Wide> {
+    fn wide() -> impl Strategy<Value = wide_mod::Wide> {
         (any::<i128>(), any::<i128>(), any::<i128>(), 0_usize..3).prop_map(|(a, b, c, factors)| {
-            let mut value = Wide::from_i128(a);
+            let mut value = wide_mod::Wide::from_i128(a);
             for factor in [b >> 2, c >> 2].into_iter().take(factors) {
                 value = value.checked_mul_i128(factor).unwrap_or(value);
             }
@@ -655,10 +654,10 @@ mod tests {
         (any::<i64>(), 1_i64..1_000_000, any::<i64>()).prop_map(
             |(numerator, denominator, scale)| {
                 Fraction::new(
-                    Wide::from_i128(i128::from(numerator))
+                    wide_mod::Wide::from_i128(i128::from(numerator))
                         .checked_mul_i128(i128::from(scale))
                         .unwrap(),
-                    Wide::from_i128(i128::from(denominator)),
+                    wide_mod::Wide::from_i128(i128::from(denominator)),
                 )
                 .unwrap()
             },
@@ -677,22 +676,31 @@ mod tests {
             (i128::MAX - (i128::MAX % 9), 9),
             (1 << 100, 1 << 60),
         ] {
-            let quotient = Division::exact(&Wide::from_i128(numerator), &Wide::from_i128(divisor));
+            let quotient = integer::Division::exact(
+                &wide_mod::Wide::from_i128(numerator),
+                &wide_mod::Wide::from_i128(divisor),
+            );
             assert_eq!(
-                quotient.and_then(Wide::to_i128),
+                quotient.and_then(wide_mod::Wide::to_i128),
                 Some(numerator / divisor),
                 "{numerator} / {divisor}"
             );
         }
         assert_eq!(
-            Division::exact(&Wide::from_i128(22), &Wide::from_i128(7)),
+            integer::Division::exact(
+                &wide_mod::Wide::from_i128(22),
+                &wide_mod::Wide::from_i128(7)
+            ),
             None
         );
         assert_eq!(
-            Division::exact(&Wide::from_i128(6), &Wide::from_i128(4)),
+            integer::Division::exact(&wide_mod::Wide::from_i128(6), &wide_mod::Wide::from_i128(4)),
             None
         );
-        assert_eq!(Division::exact(&Wide::from_i128(6), &Wide::ZERO), None);
+        assert_eq!(
+            integer::Division::exact(&wide_mod::Wide::from_i128(6), &wide_mod::Wide::ZERO),
+            None
+        );
     }
 
     #[test]
@@ -700,42 +708,55 @@ mod tests {
         for numerator in [-7_i128, -6, -1, 0, 1, 6, 7] {
             for divisor in [1_i128, 2, 3, 7] {
                 assert_eq!(
-                    Division::floor(&Wide::from_i128(numerator), &Wide::from_i128(divisor))
-                        .and_then(Wide::to_i128),
+                    integer::Division::floor(
+                        &wide_mod::Wide::from_i128(numerator),
+                        &wide_mod::Wide::from_i128(divisor)
+                    )
+                    .and_then(wide_mod::Wide::to_i128),
                     Some(numerator.div_euclid(divisor))
                 );
             }
         }
         assert_eq!(
-            Division::floor(&Wide::from_i128(5), &Wide::from_i128(-2)),
+            integer::Division::floor(
+                &wide_mod::Wide::from_i128(5),
+                &wide_mod::Wide::from_i128(-2)
+            ),
             None
         );
     }
 
     #[test]
     fn zero_has_no_divisor() {
-        assert!(Divisor::new(&Wide::ZERO).is_none());
-        assert!(Divisor::new(&Vast::ZERO).is_none());
+        assert!(integer::Divisor::new(&wide_mod::Wide::ZERO).is_none());
+        assert!(integer::Divisor::new(&vast::Vast::ZERO).is_none());
     }
 
     #[test]
     fn a_fraction_is_kept_in_lowest_terms_with_a_positive_denominator() {
-        let half = Fraction::new(Wide::from_i128(-6), Wide::from_i128(-12)).unwrap();
-        assert_eq!(half.numerator(), Wide::from_i128(1));
-        assert_eq!(half.denominator(), Wide::from_i128(2));
-        let zero = Fraction::new(Wide::ZERO, Wide::from_i128(-5)).unwrap();
+        let half = Fraction::new(
+            wide_mod::Wide::from_i128(-6),
+            wide_mod::Wide::from_i128(-12),
+        )
+        .unwrap();
+        assert_eq!(half.numerator(), wide_mod::Wide::from_i128(1));
+        assert_eq!(half.denominator(), wide_mod::Wide::from_i128(2));
+        let zero = Fraction::new(wide_mod::Wide::ZERO, wide_mod::Wide::from_i128(-5)).unwrap();
         assert_eq!(zero, Fraction::ZERO);
-        assert_eq!(Fraction::new(Wide::ONE, Wide::ZERO), None);
+        assert_eq!(
+            Fraction::new(wide_mod::Wide::ONE, wide_mod::Wide::ZERO),
+            None
+        );
     }
 
     proptest! {
         #[test]
         fn exact_division_and_floor_agree_with_big_integers(a in wide(), b in wide()) {
-            if b != Wide::ZERO {
+            if b != wide_mod::Wide::ZERO {
                 if let Some(product) = a.checked_mul(b) {
-                    prop_assert_eq!(Division::exact(&product, &b), Some(a));
+                    prop_assert_eq!(integer::Division::exact(&product, &b), Some(a));
                 }
-                let exact = Division::exact(&a, &b);
+                let exact = integer::Division::exact(&a, &b);
                 prop_assert_eq!(exact.is_some(), (big(a) % big(b)).is_zero());
                 if let Some(quotient) = exact {
                     prop_assert_eq!(big(quotient), big(a) / big(b));
@@ -745,7 +766,7 @@ mod tests {
                     && a.checked_neg().is_some()
                 {
                     prop_assert_eq!(
-                        Division::floor(&a, &positive).map(big),
+                        integer::Division::floor(&a, &positive).map(big),
                         Some(floor(&big(a), &big(positive)))
                     );
                 }
@@ -778,18 +799,18 @@ mod tests {
         fn a_prepared_divisor_divides_as_the_division_does(
             a in any::<i128>(), b in any::<i128>(), c in 1_i128..i128::MAX, d in any::<i64>(), shift in 0_u32..300,
         ) {
-            let (x, y) = (Wide::from_i128(a), Wide::from_i128(c));
+            let (x, y) = (wide_mod::Wide::from_i128(a), wide_mod::Wide::from_i128(c));
             let product = x.checked_mul_i128(b >> 2).unwrap_or(x);
-            let divisor = Divisor::new(&y).unwrap();
-            prop_assert_eq!(divisor.exact(&product), Division::exact(&product, &y));
+            let divisor = integer::Divisor::new(&y).unwrap();
+            prop_assert_eq!(divisor.exact(&product), integer::Division::exact(&product, &y));
             if let Some(multiple) = product.checked_mul(y) {
                 prop_assert_eq!(divisor.exact(&multiple), Some(product));
             }
 
-            let wide = Vast::from_i128(a).checked_mul_i128(b).unwrap().checked_shl(shift).unwrap();
-            let odd = Vast::from_i128(c).checked_mul_i128(i128::from(d)).unwrap();
-            if let Some(divisor) = Divisor::new(&odd) {
-                prop_assert_eq!(divisor.exact(&wide), Division::exact(&wide, &odd));
+            let wide = vast::Vast::from_i128(a).checked_mul_i128(b).unwrap().checked_shl(shift).unwrap();
+            let odd = vast::Vast::from_i128(c).checked_mul_i128(i128::from(d)).unwrap();
+            if let Some(divisor) = integer::Divisor::new(&odd) {
+                prop_assert_eq!(divisor.exact(&wide), integer::Division::exact(&wide, &odd));
                 prop_assert_eq!(divisor.exact(&wide.checked_mul(&odd).unwrap()), Some(wide));
             }
         }
@@ -825,30 +846,36 @@ mod tests {
             37,
             -123_457,
         ] {
-            let divisor_val = Vast::from_i128(d);
-            let prepared = Divisor::new(&divisor_val).unwrap();
-            assert_eq!(prepared.exact(&Vast::ZERO), Some(Vast::ZERO));
-            assert_eq!(Division::exact(&Vast::ZERO, &divisor_val), Some(Vast::ZERO));
+            let divisor_val = vast::Vast::from_i128(d);
+            let prepared = integer::Divisor::new(&divisor_val).unwrap();
+            assert_eq!(prepared.exact(&vast::Vast::ZERO), Some(vast::Vast::ZERO));
+            assert_eq!(
+                integer::Division::exact(&vast::Vast::ZERO, &divisor_val),
+                Some(vast::Vast::ZERO)
+            );
             if d.abs() > 1 {
-                assert_eq!(prepared.exact(&Vast::ONE), None);
-                assert_eq!(Division::exact(&Vast::ONE, &divisor_val), None);
+                assert_eq!(prepared.exact(&vast::Vast::ONE), None);
+                assert_eq!(
+                    integer::Division::exact(&vast::Vast::ONE, &divisor_val),
+                    None
+                );
             }
             for q in [0_i128, 1, -1, 17, -99, i128::MAX >> 40, i128::MIN >> 40] {
-                let num = Vast::from_i128(q).checked_mul(&divisor_val).unwrap();
-                assert_eq!(prepared.exact(&num), Some(Vast::from_i128(q)));
+                let num = vast::Vast::from_i128(q).checked_mul(&divisor_val).unwrap();
+                assert_eq!(prepared.exact(&num), Some(vast::Vast::from_i128(q)));
                 assert_eq!(
-                    Division::exact(&num, &divisor_val),
-                    Some(Vast::from_i128(q))
+                    integer::Division::exact(&num, &divisor_val),
+                    Some(vast::Vast::from_i128(q))
                 );
             }
         }
-        let big_odd = Vast::from_i128(999_983).checked_shl(300).unwrap();
-        let big_q = Vast::from_i128(-777_777).checked_shl(250).unwrap();
+        let big_odd = vast::Vast::from_i128(999_983).checked_shl(300).unwrap();
+        let big_q = vast::Vast::from_i128(-777_777).checked_shl(250).unwrap();
         let big_prod = big_q.checked_mul(&big_odd).unwrap();
-        let prepared = Divisor::new(&big_odd).unwrap();
+        let prepared = integer::Divisor::new(&big_odd).unwrap();
         assert_eq!(prepared.exact(&big_prod), Some(big_q));
         assert_eq!(
-            prepared.exact(&big_prod.checked_add(&Vast::ONE).unwrap()),
+            prepared.exact(&big_prod.checked_add(&vast::Vast::ONE).unwrap()),
             None
         );
     }
@@ -856,22 +883,25 @@ mod tests {
     #[test]
     fn bounded_divisor_exact_bareiss_and_fraction_factor_fast_paths_agree() {
         for d in [1_i128, -1, 7, -19, 1_i128 << 70, -(3_i128 << 90), 999_983] {
-            let div = Vast::from_i128(d);
-            let bounded = Divisor::new_up_to(&div, 320).unwrap();
+            let div = vast::Vast::from_i128(d);
+            let bounded = integer::Divisor::new_up_to(&div, 320).unwrap();
             for q in [0_i128, 1, -1, 42, -1337, i128::MAX >> 50, i128::MIN >> 50] {
-                let num = Vast::from_i128(q).checked_mul(&div).unwrap();
-                assert_eq!(bounded.exact(&num), Some(Vast::from_i128(q)));
-                assert_eq!(bounded.exact_bareiss(&num), Some(Vast::from_i128(q)));
+                let num = vast::Vast::from_i128(q).checked_mul(&div).unwrap();
+                assert_eq!(bounded.exact(&num), Some(vast::Vast::from_i128(q)));
+                assert_eq!(bounded.exact_bareiss(&num), Some(vast::Vast::from_i128(q)));
                 if d.abs() > 1 {
-                    let off = num.checked_add(&Vast::ONE).unwrap();
+                    let off = num.checked_add(&vast::Vast::ONE).unwrap();
                     assert_eq!(bounded.exact(&off), None);
                     assert_eq!(bounded.exact_bareiss(&off), None);
                 }
             }
         }
 
-        let frac =
-            super::Fraction::new(Vast::from_i128(15_i128 << 80), Vast::from_i128(21)).unwrap();
+        let frac = super::Fraction::new(
+            vast::Vast::from_i128(15_i128 << 80),
+            vast::Vast::from_i128(21),
+        )
+        .unwrap();
         for factor in [1_i64, -1, 3, -7, 14, -49, i64::MAX, i64::MIN] {
             let scaled = frac.scaled(factor).unwrap();
             let divided = scaled.divided(factor).unwrap();
@@ -899,10 +929,10 @@ mod tests {
         ];
 
         for d in odd_divisors {
-            let wide_d = Wide::from_i128(d);
-            let vast_d = Vast::from_i128(d);
-            let wide_div = Divisor::new(&wide_d).unwrap();
-            let vast_div = Divisor::new(&vast_d).unwrap();
+            let wide_d = wide_mod::Wide::from_i128(d);
+            let vast_d = vast::Vast::from_i128(d);
+            let wide_div = integer::Divisor::new(&wide_d).unwrap();
+            let vast_div = integer::Divisor::new(&vast_d).unwrap();
 
             for q in [
                 0_i128,
@@ -913,31 +943,31 @@ mod tests {
                 i128::MAX >> 65,
                 i128::MIN >> 65,
             ] {
-                let wide_q = Wide::from_i128(q);
+                let wide_q = wide_mod::Wide::from_i128(q);
                 let wide_prod = wide_q.checked_mul(wide_d).unwrap();
                 assert_eq!(wide_div.exact(&wide_prod), Some(wide_q));
-                assert_eq!(Division::exact(&wide_prod, &wide_d), Some(wide_q));
+                assert_eq!(integer::Division::exact(&wide_prod, &wide_d), Some(wide_q));
 
                 // Multi-limb Wide product (crossing 3..5 limbs).
-                let shifted_q = Wide::from_i128(q)
-                    .checked_mul(Wide::from_i128(1_i128 << 100))
+                let shifted_q = wide_mod::Wide::from_i128(q)
+                    .checked_mul(wide_mod::Wide::from_i128(1_i128 << 100))
                     .unwrap();
                 if let Some(big_prod) = shifted_q.checked_mul(wide_d) {
                     assert_eq!(wide_div.exact(&big_prod), Some(shifted_q));
                     if d.abs() > 1
-                        && let Some(off) = big_prod.checked_add(Wide::ONE)
+                        && let Some(off) = big_prod.checked_add(wide_mod::Wide::ONE)
                     {
                         assert_eq!(wide_div.exact(&off), None);
                     }
                 }
 
                 // Multi-limb Vast product (crossing 6+ limbs).
-                let vast_q = Vast::from_i128(q).checked_shl(320).unwrap();
+                let vast_q = vast::Vast::from_i128(q).checked_shl(320).unwrap();
                 let vast_prod = vast_q.checked_mul(&vast_d).unwrap();
                 assert_eq!(vast_div.exact(&vast_prod), Some(vast_q));
-                assert_eq!(Division::exact(&vast_prod, &vast_d), Some(vast_q));
+                assert_eq!(integer::Division::exact(&vast_prod, &vast_d), Some(vast_q));
                 if d.abs() > 1 {
-                    let off = vast_prod.checked_add(&Vast::ONE).unwrap();
+                    let off = vast_prod.checked_add(&vast::Vast::ONE).unwrap();
                     assert_eq!(vast_div.exact(&off), None);
                 }
             }

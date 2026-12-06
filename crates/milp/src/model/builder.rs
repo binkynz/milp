@@ -9,16 +9,12 @@ use milp_core::space::lazy as core_lazy;
 use milp_core::{domain, invariant};
 use milp_exact::integer;
 
-use super::{
-    ActiveOn, Bounds, BuildError, Constraint, HoldRule, LevelId, LinearLe, Model, Range, Sense,
-    TieDirection, Var, VarKind,
-};
-use crate::bridge::lazy as lazy_adapter;
-use crate::{exact, lazy, solve};
+use crate::solve::{self, lazy as lazy_adapter};
+use crate::{exact, lazy, model};
 
 struct PendingVar {
-    bounds: Bounds,
-    kind: VarKind,
+    bounds: model::Bounds,
+    kind: model::VarKind,
     name: Option<String>,
 }
 
@@ -35,17 +31,17 @@ struct PendingRow {
 }
 
 struct PendingLevel {
-    sense: Sense,
+    sense: model::Sense,
     terms: Vec<(column::Id, i64)>,
     offset: i64,
-    hold: HoldRule,
+    hold: model::HoldRule,
 }
 
 struct PendingLazy {
     family: Arc<dyn lazy::LazyFamily>,
 }
 
-/// Incremental builder for an exact [`Model`].
+/// Incremental builder for an exact [`model::Model`].
 #[derive(Default)]
 pub struct Builder {
     vars: Vec<PendingVar>,
@@ -77,29 +73,33 @@ impl Builder {
         Self::default()
     }
 
-    /// Adds a variable with validated [`Bounds`] and [`VarKind`].
-    pub fn add_var(&mut self, bounds: Bounds, kind: VarKind) -> Result<Var, BuildError> {
+    /// Adds a variable with validated [`model::Bounds`] and [`model::VarKind`].
+    pub fn add_var(
+        &mut self,
+        bounds: model::Bounds,
+        kind: model::VarKind,
+    ) -> Result<model::Var, model::BuildError> {
         self.push_var(None, bounds, kind)
     }
 
     /// Adds a uniquely named variable (used in exported proof files).
     ///
     /// Rejects empty names, duplicate names, whitespace, and non-printable ASCII characters with
-    /// [`BuildError::InvalidName`].
+    /// [`model::BuildError::InvalidName`].
     pub fn add_named_var(
         &mut self,
         name: impl Into<String>,
-        bounds: Bounds,
-        kind: VarKind,
-    ) -> Result<Var, BuildError> {
+        bounds: model::Bounds,
+        kind: model::VarKind,
+    ) -> Result<model::Var, model::BuildError> {
         let name = name.into();
         if name.is_empty() {
-            return Err(BuildError::InvalidName {
+            return Err(model::BuildError::InvalidName {
                 reason: "name must not be empty",
             });
         }
         if name.chars().any(char::is_whitespace) {
-            return Err(BuildError::InvalidName {
+            return Err(model::BuildError::InvalidName {
                 reason: "name must not contain whitespace",
             });
         }
@@ -107,12 +107,12 @@ impl Builder {
             .chars()
             .any(|c| c.is_control() || !c.is_ascii_graphic())
         {
-            return Err(BuildError::InvalidName {
+            return Err(model::BuildError::InvalidName {
                 reason: "name must contain only printable ASCII characters",
             });
         }
         if !self.used_names.insert(name.clone()) {
-            return Err(BuildError::InvalidName {
+            return Err(model::BuildError::InvalidName {
                 reason: "variable name must be unique",
             });
         }
@@ -121,49 +121,59 @@ impl Builder {
     }
 
     /// Adds a binary variable (`VarKind::Integer` on `[0, 1]`).
-    pub fn add_binary(&mut self) -> Result<Var, BuildError> {
-        self.add_var(Bounds::binary(), VarKind::Integer)
+    pub fn add_binary(&mut self) -> Result<model::Var, model::BuildError> {
+        self.add_var(model::Bounds::binary(), model::VarKind::Integer)
     }
 
     /// Adds an integer variable bounded on `[lower, upper]`.
-    pub fn add_integer(&mut self, lower: i64, upper: i64) -> Result<Var, BuildError> {
-        self.add_var(Bounds::between(lower, upper)?, VarKind::Integer)
+    pub fn add_integer(&mut self, lower: i64, upper: i64) -> Result<model::Var, model::BuildError> {
+        self.add_var(
+            model::Bounds::between(lower, upper)?,
+            model::VarKind::Integer,
+        )
     }
 
     /// Adds a non-negative integer variable on `[0, +infinity)`.
-    pub fn add_nonnegative_integer(&mut self) -> Result<Var, BuildError> {
-        self.add_var(Bounds::nonnegative(), VarKind::Integer)
+    pub fn add_nonnegative_integer(&mut self) -> Result<model::Var, model::BuildError> {
+        self.add_var(model::Bounds::nonnegative(), model::VarKind::Integer)
     }
 
     /// Adds an unbounded free integer variable on `(-infinity, +infinity)`.
-    pub fn add_free_integer(&mut self) -> Result<Var, BuildError> {
-        self.add_var(Bounds::free(), VarKind::Integer)
+    pub fn add_free_integer(&mut self) -> Result<model::Var, model::BuildError> {
+        self.add_var(model::Bounds::free(), model::VarKind::Integer)
     }
 
     /// Adds a continuous variable bounded on `[lower, upper]`.
-    pub fn add_continuous(&mut self, lower: i64, upper: i64) -> Result<Var, BuildError> {
-        self.add_var(Bounds::between(lower, upper)?, VarKind::Continuous)
+    pub fn add_continuous(
+        &mut self,
+        lower: i64,
+        upper: i64,
+    ) -> Result<model::Var, model::BuildError> {
+        self.add_var(
+            model::Bounds::between(lower, upper)?,
+            model::VarKind::Continuous,
+        )
     }
 
     /// Adds a non-negative continuous variable on `[0, +infinity)`.
-    pub fn add_nonnegative_continuous(&mut self) -> Result<Var, BuildError> {
-        self.add_var(Bounds::nonnegative(), VarKind::Continuous)
+    pub fn add_nonnegative_continuous(&mut self) -> Result<model::Var, model::BuildError> {
+        self.add_var(model::Bounds::nonnegative(), model::VarKind::Continuous)
     }
 
     /// Adds an unbounded free continuous variable on `(-infinity, +infinity)`.
-    pub fn add_free_continuous(&mut self) -> Result<Var, BuildError> {
-        self.add_var(Bounds::free(), VarKind::Continuous)
+    pub fn add_free_continuous(&mut self) -> Result<model::Var, model::BuildError> {
+        self.add_var(model::Bounds::free(), model::VarKind::Continuous)
     }
 
     /// Adds a ranged linear constraint `range.lower <= sum(a_i * x_i) <= range.upper`.
     pub fn add_row(
         &mut self,
-        terms: impl IntoIterator<Item = (Var, i64)>,
-        range: Range,
-    ) -> Result<Constraint, BuildError> {
+        terms: impl IntoIterator<Item = (model::Var, i64)>,
+        range: model::Range,
+    ) -> Result<model::Constraint, model::BuildError> {
         let summed = self.sum_terms(terms)?;
         let domain_range = range.to_domain().ok_or_else(|| {
-            BuildError::Invariant(solve::InvariantError::new(invariant::Error::new(
+            model::BuildError::Invariant(solve::InvariantError::new(invariant::Error::new(
                 &"milp::model::row_range",
             )))
         })?;
@@ -174,47 +184,47 @@ impl Builder {
     /// Adds a linear inequality `sum(a_i * x_i) <= rhs`.
     pub fn add_le(
         &mut self,
-        terms: impl IntoIterator<Item = (Var, i64)>,
+        terms: impl IntoIterator<Item = (model::Var, i64)>,
         rhs: i64,
-    ) -> Result<Constraint, BuildError> {
-        self.add_row(terms, Range::at_most(rhs))
+    ) -> Result<model::Constraint, model::BuildError> {
+        self.add_row(terms, model::Range::at_most(rhs))
     }
 
     /// Adds a linear inequality `sum(a_i * x_i) >= rhs`.
     pub fn add_ge(
         &mut self,
-        terms: impl IntoIterator<Item = (Var, i64)>,
+        terms: impl IntoIterator<Item = (model::Var, i64)>,
         rhs: i64,
-    ) -> Result<Constraint, BuildError> {
-        self.add_row(terms, Range::at_least(rhs))
+    ) -> Result<model::Constraint, model::BuildError> {
+        self.add_row(terms, model::Range::at_least(rhs))
     }
 
     /// Adds a linear equality `sum(a_i * x_i) == rhs`.
     pub fn add_eq(
         &mut self,
-        terms: impl IntoIterator<Item = (Var, i64)>,
+        terms: impl IntoIterator<Item = (model::Var, i64)>,
         rhs: i64,
-    ) -> Result<Constraint, BuildError> {
-        self.add_row(terms, Range::equal(rhs))
+    ) -> Result<model::Constraint, model::BuildError> {
+        self.add_row(terms, model::Range::equal(rhs))
     }
 
     /// Adds a two-sided ranged linear constraint `lower <= sum(a_i * x_i) <= upper`.
     pub fn add_range(
         &mut self,
-        terms: impl IntoIterator<Item = (Var, i64)>,
+        terms: impl IntoIterator<Item = (model::Var, i64)>,
         lower: i64,
         upper: i64,
-    ) -> Result<Constraint, BuildError> {
-        self.add_row(terms, Range::between(lower, upper)?)
+    ) -> Result<model::Constraint, model::BuildError> {
+        self.add_row(terms, model::Range::between(lower, upper)?)
     }
 
     /// Adds a linear inequality `sum(a_i * x_i) <= rhs` over exact [`exact::Rational`] values by
     /// losslessly clearing denominators to minimal coprime `i64` integers.
     pub fn add_le_rational(
         &mut self,
-        terms: impl IntoIterator<Item = (Var, exact::Rational)>,
+        terms: impl IntoIterator<Item = (model::Var, exact::Rational)>,
         rhs: exact::Rational,
-    ) -> Result<Constraint, BuildError> {
+    ) -> Result<model::Constraint, model::BuildError> {
         self.add_scaled_rational_row(terms, None, Some(rhs))
     }
 
@@ -222,9 +232,9 @@ impl Builder {
     /// losslessly clearing denominators to minimal coprime `i64` integers.
     pub fn add_ge_rational(
         &mut self,
-        terms: impl IntoIterator<Item = (Var, exact::Rational)>,
+        terms: impl IntoIterator<Item = (model::Var, exact::Rational)>,
         rhs: exact::Rational,
-    ) -> Result<Constraint, BuildError> {
+    ) -> Result<model::Constraint, model::BuildError> {
         self.add_scaled_rational_row(terms, Some(rhs), None)
     }
 
@@ -232,9 +242,9 @@ impl Builder {
     /// losslessly clearing denominators to minimal coprime `i64` integers.
     pub fn add_eq_rational(
         &mut self,
-        terms: impl IntoIterator<Item = (Var, exact::Rational)>,
+        terms: impl IntoIterator<Item = (model::Var, exact::Rational)>,
         rhs: exact::Rational,
-    ) -> Result<Constraint, BuildError> {
+    ) -> Result<model::Constraint, model::BuildError> {
         self.add_scaled_rational_row(terms, Some(rhs.clone()), Some(rhs))
     }
 
@@ -242,10 +252,10 @@ impl Builder {
     /// values by losslessly clearing denominators to minimal coprime `i64` integers.
     pub fn add_range_rational(
         &mut self,
-        terms: impl IntoIterator<Item = (Var, exact::Rational)>,
+        terms: impl IntoIterator<Item = (model::Var, exact::Rational)>,
         lower: exact::Rational,
         upper: exact::Rational,
-    ) -> Result<Constraint, BuildError> {
+    ) -> Result<model::Constraint, model::BuildError> {
         self.add_scaled_rational_row(terms, Some(lower), Some(upper))
     }
 
@@ -253,9 +263,9 @@ impl Builder {
     /// losslessly clearing denominators to minimal coprime `i64` integers.
     pub fn add_le_decimal(
         &mut self,
-        terms: impl IntoIterator<Item = (Var, exact::Decimal)>,
+        terms: impl IntoIterator<Item = (model::Var, exact::Decimal)>,
         rhs: exact::Decimal,
-    ) -> Result<Constraint, BuildError> {
+    ) -> Result<model::Constraint, model::BuildError> {
         self.add_le_rational(
             terms.into_iter().map(|(v, d)| (v, d.to_rational())),
             rhs.to_rational(),
@@ -266,9 +276,9 @@ impl Builder {
     /// losslessly clearing denominators to minimal coprime `i64` integers.
     pub fn add_ge_decimal(
         &mut self,
-        terms: impl IntoIterator<Item = (Var, exact::Decimal)>,
+        terms: impl IntoIterator<Item = (model::Var, exact::Decimal)>,
         rhs: exact::Decimal,
-    ) -> Result<Constraint, BuildError> {
+    ) -> Result<model::Constraint, model::BuildError> {
         self.add_ge_rational(
             terms.into_iter().map(|(v, d)| (v, d.to_rational())),
             rhs.to_rational(),
@@ -279,9 +289,9 @@ impl Builder {
     /// losslessly clearing denominators to minimal coprime `i64` integers.
     pub fn add_eq_decimal(
         &mut self,
-        terms: impl IntoIterator<Item = (Var, exact::Decimal)>,
+        terms: impl IntoIterator<Item = (model::Var, exact::Decimal)>,
         rhs: exact::Decimal,
-    ) -> Result<Constraint, BuildError> {
+    ) -> Result<model::Constraint, model::BuildError> {
         let rat = rhs.to_rational();
         self.add_eq_rational(terms.into_iter().map(|(v, d)| (v, d.to_rational())), rat)
     }
@@ -290,10 +300,10 @@ impl Builder {
     /// values by losslessly clearing denominators to minimal coprime `i64` integers.
     pub fn add_range_decimal(
         &mut self,
-        terms: impl IntoIterator<Item = (Var, exact::Decimal)>,
+        terms: impl IntoIterator<Item = (model::Var, exact::Decimal)>,
         lower: exact::Decimal,
         upper: exact::Decimal,
-    ) -> Result<Constraint, BuildError> {
+    ) -> Result<model::Constraint, model::BuildError> {
         self.add_range_rational(
             terms.into_iter().map(|(v, d)| (v, d.to_rational())),
             lower.to_rational(),
@@ -308,21 +318,21 @@ impl Builder {
     /// exact big-M linearization.
     pub fn add_indicator(
         &mut self,
-        literal: Var,
-        active_on: ActiveOn,
-        constraint: LinearLe,
-    ) -> Result<Constraint, BuildError> {
+        literal: model::Var,
+        active_on: model::ActiveOn,
+        constraint: model::LinearLe,
+    ) -> Result<model::Constraint, model::BuildError> {
         let lit_var = self.var_info(literal)?;
-        let is_binary = lit_var.kind == VarKind::Integer
+        let is_binary = lit_var.kind == model::VarKind::Integer
             && lit_var.bounds.lower() == Some(0)
             && lit_var.bounds.upper() == Some(1);
         if !is_binary {
-            return Err(BuildError::InvalidIndicator {
+            return Err(model::BuildError::InvalidIndicator {
                 reason: "indicator literal must be an integer variable on [0, 1]",
             });
         }
         if constraint.terms().iter().any(|&(v, _)| v == literal) {
-            return Err(BuildError::InvalidIndicator {
+            return Err(model::BuildError::InvalidIndicator {
                 reason: "indicator literal must not appear in the implied constraint",
             });
         }
@@ -336,18 +346,22 @@ impl Builder {
                 false => info.bounds.lower(),
             };
             let Some(bound) = bound else {
-                return Err(BuildError::InvalidIndicator {
+                return Err(model::BuildError::InvalidIndicator {
                     reason: "indicator implied constraint requires finite bounds on active side",
                 });
             };
             let term = i128::from(coeff)
                 .checked_mul(i128::from(bound))
-                .ok_or(BuildError::Overflow)?;
-            max_activity = max_activity.checked_add(term).ok_or(BuildError::Overflow)?;
+                .ok_or(model::BuildError::Overflow)?;
+            max_activity = max_activity
+                .checked_add(term)
+                .ok_or(model::BuildError::Overflow)?;
         }
 
         let rhs = i128::from(constraint.rhs());
-        let slack = max_activity.checked_sub(rhs).ok_or(BuildError::Overflow)?;
+        let slack = max_activity
+            .checked_sub(rhs)
+            .ok_or(model::BuildError::Overflow)?;
         if slack <= 0 {
             let terms: Vec<(column::Id, i64)> = constraint
                 .terms()
@@ -357,11 +371,12 @@ impl Builder {
             return self.push_row(terms, domain::Range::AtMost(constraint.rhs()), None);
         }
 
-        let slack_i64 = i64::try_from(slack).map_err(|_| BuildError::Overflow)?;
+        let slack_i64 = i64::try_from(slack).map_err(|_| model::BuildError::Overflow)?;
         match active_on {
-            ActiveOn::One => {
-                let upper_i64 = i64::try_from(max_activity).map_err(|_| BuildError::Overflow)?;
-                let mut terms: Vec<(Var, i64)> = constraint.terms().to_vec();
+            model::ActiveOn::One => {
+                let upper_i64 =
+                    i64::try_from(max_activity).map_err(|_| model::BuildError::Overflow)?;
+                let mut terms: Vec<(model::Var, i64)> = constraint.terms().to_vec();
                 terms.push((literal, slack_i64));
                 let summed = self.sum_terms(terms)?;
                 let native = match constraint.terms() {
@@ -380,9 +395,9 @@ impl Builder {
                 };
                 self.push_row(summed, domain::Range::AtMost(upper_i64), native)
             }
-            ActiveOn::Zero => {
-                let neg_slack = slack_i64.checked_neg().ok_or(BuildError::Overflow)?;
-                let mut terms: Vec<(Var, i64)> = constraint.terms().to_vec();
+            model::ActiveOn::Zero => {
+                let neg_slack = slack_i64.checked_neg().ok_or(model::BuildError::Overflow)?;
+                let mut terms: Vec<(model::Var, i64)> = constraint.terms().to_vec();
                 terms.push((literal, neg_slack));
                 let summed = self.sum_terms(terms)?;
                 self.push_row(summed, domain::Range::AtMost(constraint.rhs()), None)
@@ -392,60 +407,60 @@ impl Builder {
 
     /// Sets a single objective with zero offset.
     ///
-    /// Fails with [`BuildError::ObjectiveAlreadySet`] if called more than once or after
+    /// Fails with [`model::BuildError::ObjectiveAlreadySet`] if called more than once or after
     /// `add_level` / `add_objective`.
     pub fn set_objective(
         &mut self,
-        sense: Sense,
-        terms: impl IntoIterator<Item = (Var, i64)>,
-    ) -> Result<LevelId, BuildError> {
+        sense: model::Sense,
+        terms: impl IntoIterator<Item = (model::Var, i64)>,
+    ) -> Result<model::LevelId, model::BuildError> {
         self.set_objective_with_offset(sense, terms, 0)
     }
 
     /// Sets a single objective with an exact constant offset.
     ///
-    /// Fails with [`BuildError::ObjectiveAlreadySet`] if called more than once or after
+    /// Fails with [`model::BuildError::ObjectiveAlreadySet`] if called more than once or after
     /// `add_level` / `add_objective`.
     pub fn set_objective_with_offset(
         &mut self,
-        sense: Sense,
-        terms: impl IntoIterator<Item = (Var, i64)>,
+        sense: model::Sense,
+        terms: impl IntoIterator<Item = (model::Var, i64)>,
         offset: i64,
-    ) -> Result<LevelId, BuildError> {
+    ) -> Result<model::LevelId, model::BuildError> {
         if self.single_objective_set || !self.levels.is_empty() {
-            return Err(BuildError::ObjectiveAlreadySet);
+            return Err(model::BuildError::ObjectiveAlreadySet);
         }
-        let id = self.push_level(sense, terms, offset, HoldRule::Exact)?;
+        let id = self.push_level(sense, terms, offset, model::HoldRule::Exact)?;
         self.single_objective_set = true;
 
         Ok(id)
     }
 
     /// Appends a lexicographic objective level with zero offset and exact hold rule
-    /// ([`HoldRule::Exact`]).
+    /// ([`model::HoldRule::Exact`]).
     ///
     /// Shorthand for `add_level(sense, terms, 0, HoldRule::Exact)`. Fails with
-    /// [`BuildError::ObjectiveAlreadySet`] if [`Builder::set_objective`] was already used.
+    /// [`model::BuildError::ObjectiveAlreadySet`] if [`Builder::set_objective`] was already used.
     pub fn add_objective(
         &mut self,
-        sense: Sense,
-        terms: impl IntoIterator<Item = (Var, i64)>,
-    ) -> Result<LevelId, BuildError> {
-        self.add_level(sense, terms, 0, HoldRule::Exact)
+        sense: model::Sense,
+        terms: impl IntoIterator<Item = (model::Var, i64)>,
+    ) -> Result<model::LevelId, model::BuildError> {
+        self.add_level(sense, terms, 0, model::HoldRule::Exact)
     }
 
     /// Appends a lexicographic objective level in priority order.
     ///
-    /// Fails with [`BuildError::ObjectiveAlreadySet`] if [`Builder::set_objective`] was already used.
+    /// Fails with [`model::BuildError::ObjectiveAlreadySet`] if [`Builder::set_objective`] was already used.
     pub fn add_level(
         &mut self,
-        sense: Sense,
-        terms: impl IntoIterator<Item = (Var, i64)>,
+        sense: model::Sense,
+        terms: impl IntoIterator<Item = (model::Var, i64)>,
         offset: i64,
-        hold: HoldRule,
-    ) -> Result<LevelId, BuildError> {
+        hold: model::HoldRule,
+    ) -> Result<model::LevelId, model::BuildError> {
         if self.single_objective_set {
-            return Err(BuildError::ObjectiveAlreadySet);
+            return Err(model::BuildError::ObjectiveAlreadySet);
         }
 
         self.push_level(sense, terms, offset, hold)
@@ -454,33 +469,37 @@ impl Builder {
     /// Appends a single-variable deterministic tie-break coordinate.
     ///
     /// Requires `var` to be a bounded integer variable.
-    pub fn add_tie_break(&mut self, var: Var, direction: TieDirection) -> Result<(), BuildError> {
+    pub fn add_tie_break(
+        &mut self,
+        var: model::Var,
+        direction: model::TieDirection,
+    ) -> Result<(), model::BuildError> {
         self.add_tie_coordinate([(var, 1)], direction)
     }
 
     /// Appends a linear deterministic tie-break coordinate over bounded integer variables.
     ///
-    /// Fails with [`BuildError::InvalidTieBreak`] if any variable is continuous or has a free bound.
+    /// Fails with [`model::BuildError::InvalidTieBreak`] if any variable is continuous or has a free bound.
     pub fn add_tie_coordinate(
         &mut self,
-        terms: impl IntoIterator<Item = (Var, i64)>,
-        direction: TieDirection,
-    ) -> Result<(), BuildError> {
+        terms: impl IntoIterator<Item = (model::Var, i64)>,
+        direction: model::TieDirection,
+    ) -> Result<(), model::BuildError> {
         let summed = self.sum_terms(terms)?;
         if summed.is_empty() {
-            return Err(BuildError::InvalidTieBreak {
+            return Err(model::BuildError::InvalidTieBreak {
                 reason: "tie-break coordinate must contain at least one non-zero term",
             });
         }
         for &(col, _) in &summed {
-            let info = self.var_info(Var::from_column(col))?;
-            if info.kind != VarKind::Integer {
-                return Err(BuildError::InvalidTieBreak {
+            let info = self.var_info(model::Var::from_column(col))?;
+            if info.kind != model::VarKind::Integer {
+                return Err(model::BuildError::InvalidTieBreak {
                     reason: "tie-break coordinates may only reference integer variables",
                 });
             }
             if info.bounds.lower().is_none() || info.bounds.upper().is_none() {
-                return Err(BuildError::InvalidTieBreak {
+                return Err(model::BuildError::InvalidTieBreak {
                     reason: "tie-break coordinates require finite bounds on every variable",
                 });
             }
@@ -490,13 +509,15 @@ impl Builder {
         self.next_tie_coord =
             self.next_tie_coord
                 .checked_add(1)
-                .ok_or(BuildError::TooManyItems {
+                .ok_or(model::BuildError::TooManyItems {
                     kind: "tie coordinates",
                 })?;
         for (col, coeff) in summed {
             let scaled = match direction {
-                TieDirection::Maximize => coeff,
-                TieDirection::Minimize => coeff.checked_neg().ok_or(BuildError::Overflow)?,
+                model::TieDirection::Maximize => coeff,
+                model::TieDirection::Minimize => {
+                    coeff.checked_neg().ok_or(model::BuildError::Overflow)?
+                }
             };
             self.ties.push(tie::Entry::new(coord, col, scaled));
         }
@@ -511,7 +532,7 @@ impl Builder {
     pub fn add_lazy_family<F: lazy::LazyFamily + 'static>(
         &mut self,
         family: F,
-    ) -> Result<(), BuildError> {
+    ) -> Result<(), model::BuildError> {
         self.lazy_families.push(PendingLazy {
             family: Arc::new(family),
         });
@@ -519,10 +540,10 @@ impl Builder {
         Ok(())
     }
 
-    /// Finalizes and validates the immutable [`Model`].
-    pub fn build(self) -> Result<Model, BuildError> {
+    /// Finalizes and validates the immutable [`model::Model`].
+    pub fn build(self) -> Result<model::Model, model::BuildError> {
         if self.levels.is_empty() {
-            return Err(BuildError::NoObjective);
+            return Err(model::BuildError::NoObjective);
         }
 
         let mut pb = inner_builder::Builder::new();
@@ -537,16 +558,16 @@ impl Builder {
                 None => column::Side::Free,
             };
             let kind = match var.kind {
-                VarKind::Integer => column::Integrality::Integer,
-                VarKind::Continuous => column::Integrality::Continuous,
+                model::VarKind::Integer => column::Integrality::Integer,
+                model::VarKind::Continuous => column::Integrality::Continuous,
             };
             let col = column::Column::sided(lower, upper, kind).map_err(|_| {
-                BuildError::Invariant(solve::InvariantError::new(invariant::Error::new(
+                model::BuildError::Invariant(solve::InvariantError::new(invariant::Error::new(
                     &"milp::model::column_bounds",
                 )))
             })?;
             pb.sided(col)
-                .map_err(|e| BuildError::Invariant(solve::InvariantError::new(e)))?;
+                .map_err(|e| model::BuildError::Invariant(solve::InvariantError::new(e)))?;
             names.push(var.name.clone());
         }
 
@@ -560,15 +581,15 @@ impl Builder {
                     core_row::Origin::Model(row_tag),
                 )
                 .map_err(|err| match err {
-                    inner_builder::Error::Unreachable => BuildError::UnreachableRow,
+                    inner_builder::Error::Unreachable => model::BuildError::UnreachableRow,
                     inner_builder::Error::Invariant(e) => {
-                        BuildError::Invariant(solve::InvariantError::new(e))
+                        model::BuildError::Invariant(solve::InvariantError::new(e))
                     }
-                    _ => BuildError::UnreachableRow,
+                    _ => model::BuildError::UnreachableRow,
                 })?;
             if let Some(native) = row.indicator {
                 pb.indicator(native.literal, native.forced, row_id)
-                    .map_err(|e| BuildError::Invariant(solve::InvariantError::new(e)))?;
+                    .map_err(|e| model::BuildError::Invariant(solve::InvariantError::new(e)))?;
             }
         }
 
@@ -581,22 +602,22 @@ impl Builder {
                 false => level::Position::Earlier,
             };
             let min_terms: Vec<(column::Id, i64)> = match pending.sense {
-                Sense::Minimize => pending.terms.clone(),
-                Sense::Maximize => pending
+                model::Sense::Minimize => pending.terms.clone(),
+                model::Sense::Maximize => pending
                     .terms
                     .iter()
-                    .map(|&(id, c)| Ok((id, c.checked_neg().ok_or(BuildError::Overflow)?)))
-                    .collect::<Result<_, BuildError>>()?,
+                    .map(|&(id, c)| Ok((id, c.checked_neg().ok_or(model::BuildError::Overflow)?)))
+                    .collect::<Result<_, model::BuildError>>()?,
             };
             let min_offset: i128 = match pending.sense {
-                Sense::Minimize => i128::from(pending.offset),
-                Sense::Maximize => -i128::from(pending.offset),
+                model::Sense::Minimize => i128::from(pending.offset),
+                model::Sense::Maximize => -i128::from(pending.offset),
             };
             let grid = self.derive_grid(&min_terms, min_offset);
             let obj_id = pb
                 .objective(min_terms.clone())
-                .map_err(|e| BuildError::Invariant(solve::InvariantError::new(e)))?;
-            let level_slot = u32::try_from(idx).map_err(|_| BuildError::TooManyItems {
+                .map_err(|e| model::BuildError::Invariant(solve::InvariantError::new(e)))?;
+            let level_slot = u32::try_from(idx).map_err(|_| model::BuildError::TooManyItems {
                 kind: "objective levels",
             })?;
             let level_row = match (!is_last, min_terms.is_empty()) {
@@ -606,11 +627,11 @@ impl Builder {
                 _ => None,
             };
             let hold_rule = match pending.hold {
-                HoldRule::Exact => level::Rule::Exact,
-                HoldRule::AbsoluteTolerance(amount) => level::Rule::Absolute {
+                model::HoldRule::Exact => level::Rule::Exact,
+                model::HoldRule::AbsoluteTolerance(amount) => level::Rule::Absolute {
                     amount: i128::from(amount),
                 },
-                HoldRule::RelativeTolerance(ratio) => level::Rule::Tolerance {
+                model::HoldRule::RelativeTolerance(ratio) => level::Rule::Tolerance {
                     numerator: ratio.numerator(),
                     denominator: ratio.denominator().get(),
                 },
@@ -618,16 +639,16 @@ impl Builder {
             pb.level(level::Level::new(
                 obj_id, min_offset, grid, hold_rule, level_row, pos,
             ))
-            .map_err(|e| BuildError::Invariant(solve::InvariantError::new(e)))?;
+            .map_err(|e| model::BuildError::Invariant(solve::InvariantError::new(e)))?;
             senses.push(pending.sense);
         }
 
         for entry in self.ties {
             pb.tie(entry)
-                .map_err(|e| BuildError::Invariant(solve::InvariantError::new(e)))?;
+                .map_err(|e| model::BuildError::Invariant(solve::InvariantError::new(e)))?;
         }
 
-        let mut owned_global: BTreeSet<Var> = BTreeSet::new();
+        let mut owned_global: BTreeSet<model::Var> = BTreeSet::new();
         let mut lazy_specs = Vec::with_capacity(self.lazy_families.len());
         let vars = &self.vars;
         for (idx, pending) in self.lazy_families.into_iter().enumerate() {
@@ -635,9 +656,11 @@ impl Builder {
             let owned = pending.family.owned();
             let mut support_set = BTreeSet::new();
             for &v in support {
-                let info = vars.get(v.index()).ok_or(BuildError::UnknownVar(v))?;
-                if info.kind != VarKind::Integer {
-                    return Err(BuildError::InvalidLazyFamily {
+                let info = vars
+                    .get(v.index())
+                    .ok_or(model::BuildError::UnknownVar(v))?;
+                if info.kind != model::VarKind::Integer {
+                    return Err(model::BuildError::InvalidLazyFamily {
                         reason: "lazy family support() may only reference integer variables",
                     });
                 }
@@ -645,29 +668,31 @@ impl Builder {
             }
             let mut local_owned = BTreeSet::new();
             for &v in owned {
-                let info = vars.get(v.index()).ok_or(BuildError::UnknownVar(v))?;
-                if info.kind != VarKind::Integer {
-                    return Err(BuildError::InvalidLazyFamily {
+                let info = vars
+                    .get(v.index())
+                    .ok_or(model::BuildError::UnknownVar(v))?;
+                if info.kind != model::VarKind::Integer {
+                    return Err(model::BuildError::InvalidLazyFamily {
                         reason: "lazy family owned() may only reference integer variables",
                     });
                 }
                 if support_set.contains(&v) {
-                    return Err(BuildError::InvalidLazyFamily {
+                    return Err(model::BuildError::InvalidLazyFamily {
                         reason: "lazy family support() and owned() must be disjoint",
                     });
                 }
                 if !local_owned.insert(v) {
-                    return Err(BuildError::InvalidLazyFamily {
+                    return Err(model::BuildError::InvalidLazyFamily {
                         reason: "lazy family owned() must not contain duplicate variables",
                     });
                 }
                 if !owned_global.insert(v) {
-                    return Err(BuildError::InvalidLazyFamily {
+                    return Err(model::BuildError::InvalidLazyFamily {
                         reason: "variable is owned by more than one lazy family",
                     });
                 }
             }
-            let id_u32 = u32::try_from(idx).map_err(|_| BuildError::TooManyItems {
+            let id_u32 = u32::try_from(idx).map_err(|_| model::BuildError::TooManyItems {
                 kind: "lazy families",
             })?;
             lazy_specs.push(lazy_adapter::FamilySpec::new(
@@ -678,7 +703,7 @@ impl Builder {
 
         let base_problem = Arc::new(pb.build());
 
-        Ok(Model::from_parts(
+        Ok(model::Model::from_parts(
             base_problem,
             user_row_count,
             senses,
@@ -689,10 +714,10 @@ impl Builder {
 
     fn add_scaled_rational_row(
         &mut self,
-        terms: impl IntoIterator<Item = (Var, exact::Rational)>,
+        terms: impl IntoIterator<Item = (model::Var, exact::Rational)>,
         lower: Option<exact::Rational>,
         upper: Option<exact::Rational>,
-    ) -> Result<Constraint, BuildError> {
+    ) -> Result<model::Constraint, model::BuildError> {
         let mut checked = Vec::new();
         for (var, coeff) in terms {
             self.var_info(var)?;
@@ -700,11 +725,11 @@ impl Builder {
         }
         let scaled = exact::scale_rational_row(checked, lower, upper)?;
         let range = match (scaled.lower, scaled.upper) {
-            (Some(lo), Some(hi)) => Range::between(lo, hi)?,
-            (Some(lo), None) => Range::at_least(lo),
-            (None, Some(hi)) => Range::at_most(hi),
+            (Some(lo), Some(hi)) => model::Range::between(lo, hi)?,
+            (Some(lo), None) => model::Range::at_least(lo),
+            (None, Some(hi)) => model::Range::at_most(hi),
             (None, None) => {
-                return Err(BuildError::Invariant(solve::InvariantError::new(
+                return Err(model::BuildError::Invariant(solve::InvariantError::new(
                     invariant::Error::new(&"milp::model::scaled_row_range"),
                 )));
             }
@@ -716,14 +741,14 @@ impl Builder {
     fn push_var(
         &mut self,
         name: Option<String>,
-        bounds: Bounds,
-        kind: VarKind,
-    ) -> Result<Var, BuildError> {
+        bounds: model::Bounds,
+        kind: model::VarKind,
+    ) -> Result<model::Var, model::BuildError> {
         let slot = u32::try_from(self.vars.len())
-            .map_err(|_| BuildError::TooManyItems { kind: "variables" })?;
+            .map_err(|_| model::BuildError::TooManyItems { kind: "variables" })?;
         self.vars.push(PendingVar { bounds, kind, name });
 
-        Ok(Var::from_slot(slot))
+        Ok(model::Var::from_slot(slot))
     }
 
     fn push_row(
@@ -731,11 +756,11 @@ impl Builder {
         terms: Vec<(column::Id, i64)>,
         range: domain::Range,
         indicator: Option<NativeIndicator>,
-    ) -> Result<Constraint, BuildError> {
+    ) -> Result<model::Constraint, model::BuildError> {
         for &(_, coeff) in &terms {
             Self::check_coefficient(coeff)?;
         }
-        let slot = u32::try_from(self.rows.len()).map_err(|_| BuildError::TooManyItems {
+        let slot = u32::try_from(self.rows.len()).map_err(|_| model::BuildError::TooManyItems {
             kind: "constraints",
         })?;
         self.rows.push(PendingRow {
@@ -744,23 +769,24 @@ impl Builder {
             indicator,
         });
 
-        Ok(Constraint::from_slot(slot))
+        Ok(model::Constraint::from_slot(slot))
     }
 
     fn push_level(
         &mut self,
-        sense: Sense,
-        terms: impl IntoIterator<Item = (Var, i64)>,
+        sense: model::Sense,
+        terms: impl IntoIterator<Item = (model::Var, i64)>,
         offset: i64,
-        hold: HoldRule,
-    ) -> Result<LevelId, BuildError> {
+        hold: model::HoldRule,
+    ) -> Result<model::LevelId, model::BuildError> {
         let summed = self.sum_terms(terms)?;
         for &(_, coeff) in &summed {
             Self::check_coefficient(coeff)?;
         }
-        let slot = u32::try_from(self.levels.len()).map_err(|_| BuildError::TooManyItems {
-            kind: "objective levels",
-        })?;
+        let slot =
+            u32::try_from(self.levels.len()).map_err(|_| model::BuildError::TooManyItems {
+                kind: "objective levels",
+            })?;
         self.levels.push(PendingLevel {
             sense,
             terms: summed,
@@ -768,33 +794,33 @@ impl Builder {
             hold,
         });
 
-        Ok(LevelId::from_slot(slot))
+        Ok(model::LevelId::from_slot(slot))
     }
 
-    fn check_coefficient(coefficient: i64) -> Result<(), BuildError> {
+    fn check_coefficient(coefficient: i64) -> Result<(), model::BuildError> {
         if coefficient.unsigned_abs() > domain::COEFFICIENT_LIMIT.unsigned_abs() {
-            return Err(BuildError::CoefficientLimitExceeded { coefficient });
+            return Err(model::BuildError::CoefficientLimitExceeded { coefficient });
         }
 
         Ok(())
     }
 
-    fn var_info(&self, var: Var) -> Result<&PendingVar, BuildError> {
+    fn var_info(&self, var: model::Var) -> Result<&PendingVar, model::BuildError> {
         self.vars
             .get(var.index())
-            .ok_or(BuildError::UnknownVar(var))
+            .ok_or(model::BuildError::UnknownVar(var))
     }
 
     fn sum_terms(
         &self,
-        terms: impl IntoIterator<Item = (Var, i64)>,
-    ) -> Result<Vec<(column::Id, i64)>, BuildError> {
+        terms: impl IntoIterator<Item = (model::Var, i64)>,
+    ) -> Result<Vec<(column::Id, i64)>, model::BuildError> {
         let mut raw = Vec::new();
         for (var, coeff) in terms {
             self.var_info(var)?;
             raw.push((var.to_column(), i128::from(coeff)));
         }
-        let summed = core_row::Sum::new(raw).ok_or(BuildError::Overflow)?;
+        let summed = core_row::Sum::new(raw).ok_or(model::BuildError::Overflow)?;
 
         Ok(summed.into_terms())
     }
@@ -806,7 +832,7 @@ impl Builder {
                 continue;
             }
             let var = self.vars.get(col.slot())?;
-            if var.kind != VarKind::Integer {
+            if var.kind != model::VarKind::Integer {
                 return None;
             }
             gcd = integer::gcd_u128(gcd, i128::from(coeff).unsigned_abs());
@@ -822,7 +848,7 @@ impl Builder {
         pb: &mut inner_builder::Builder,
         level_id: level::Id,
         terms: &[(column::Id, i64)],
-    ) -> Result<Option<core_row::Id>, BuildError> {
+    ) -> Result<Option<core_row::Id>, model::BuildError> {
         let mut max_act: i128 = 0;
         for &(col, coeff) in terms {
             let Some(var) = self.vars.get(col.slot()) else {
@@ -846,7 +872,7 @@ impl Builder {
         let Ok(upper) = i64::try_from(max_act) else {
             return Ok(None);
         };
-        if upper.unsigned_abs() > Bounds::MAX.unsigned_abs() {
+        if upper.unsigned_abs() > model::Bounds::MAX.unsigned_abs() {
             return Ok(None);
         }
         let row_id = pb
@@ -856,11 +882,11 @@ impl Builder {
                 core_row::Origin::Level(level_id),
             )
             .map_err(|err| match err {
-                inner_builder::Error::Unreachable => BuildError::UnreachableRow,
+                inner_builder::Error::Unreachable => model::BuildError::UnreachableRow,
                 inner_builder::Error::Invariant(e) => {
-                    BuildError::Invariant(solve::InvariantError::new(e))
+                    model::BuildError::Invariant(solve::InvariantError::new(e))
                 }
-                _ => BuildError::UnreachableRow,
+                _ => model::BuildError::UnreachableRow,
             })?;
 
         Ok(Some(row_id))

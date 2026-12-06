@@ -110,7 +110,7 @@ fn pure_lp_auto_dispatches_to_simplex_with_zero_bb_nodes() {
         .unwrap();
     assert_eq!(out.status(), solve::Status::Optimal);
     assert_eq!(out.stop_reason(), solve::StopReason::Completed);
-    assert_eq!(out.stats().nodes, 0, "pure LP must bypass B&B search");
+    assert_eq!(out.stats().tree.nodes, 0, "pure LP must bypass B&B search");
     // Intersection of x + 2y = 5 and x + y = 4 is x = 3, y = 1 => obj = 9 + 4 = 13.
     assert_eq!(out.objective(), Some(&exact::Rational::from(13)));
     assert_eq!(out.bound(), Some(&exact::Rational::from(13)));
@@ -143,7 +143,7 @@ fn pure_lp_auto_dispatches_to_simplex_with_zero_bb_nodes() {
         .solve(&options::Options::default())
         .unwrap();
     assert_eq!(inf_out.status(), solve::Status::Infeasible);
-    assert_eq!(inf_out.stats().nodes, 0);
+    assert_eq!(inf_out.stats().tree.nodes, 0);
 
     // 3. Unbounded pure LP dispatches directly with nodes == 0 and exact ray.
     let mut unb_b = model::Builder::new();
@@ -157,7 +157,7 @@ fn pure_lp_auto_dispatches_to_simplex_with_zero_bb_nodes() {
     assert!(unb_mdl.is_pure_lp());
     let unb_out = unb_mdl.solve(&options::Options::default()).unwrap();
     assert_eq!(unb_out.status(), solve::Status::Unbounded);
-    assert_eq!(unb_out.stats().nodes, 0);
+    assert_eq!(unb_out.stats().tree.nodes, 0);
     let ray = unb_out.ray().unwrap();
     let dp = ray.get(p).unwrap_or(0);
     let dq = ray.get(q).unwrap_or(0);
@@ -337,7 +337,7 @@ fn fractional_continuous_optimum_and_offset() {
         .solve(&options::Options::default())
         .unwrap();
     assert_eq!(out.status(), solve::Status::Optimal);
-    assert_eq!(out.stats().nodes, 0);
+    assert_eq!(out.stats().tree.nodes, 0);
     assert_eq!(out.objective(), exact::Rational::new(23, 2).as_ref().ok());
     assert_eq!(out.bound(), exact::Rational::new(23, 2).as_ref().ok());
     if let Some(root) = out.root_bound() {
@@ -478,7 +478,7 @@ fn independent_check_model_and_check_point_verify_and_reject_violations() {
     let mdl = b.build().unwrap();
 
     let out = mdl.solve(&options::Options::default()).unwrap();
-    assert_eq!(out.verdict(), solve::Verdict::Optimal);
+    assert_eq!(out.status(), solve::Status::Optimal);
     let sol = out.solution().unwrap();
 
     let objs = check::check_model(&mdl, sol, check::CheckMode::Integral).unwrap();

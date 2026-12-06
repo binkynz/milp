@@ -278,8 +278,7 @@ impl Finding {
 mod tests {
     use crate::dual::{acceptance, unscaled};
     use crate::index::Key as _;
-    use crate::model::builder;
-    use crate::model::builder::fixture::{between, bounds, terms};
+    use crate::model::builder::{self, fixture};
     use crate::slot;
     use crate::{counter, scale, state};
 
@@ -289,18 +288,25 @@ mod tests {
     // the slack basis.
     fn priced(cost: i64) -> (state::State, scale::Scaling) {
         let mut builder = builder::Builder::new();
-        let columns: Vec<_> = [bounds(0, 1), bounds(0, 1), bounds(0, 1), bounds(0, 0)]
-            .into_iter()
-            .map(|bounds| builder.column(bounds).unwrap())
-            .collect();
+        let columns: Vec<_> = [
+            fixture::bounds(0, 1),
+            fixture::bounds(0, 1),
+            fixture::bounds(0, 1),
+            fixture::bounds(0, 0),
+        ]
+        .into_iter()
+        .map(|bounds| builder.column(bounds).unwrap())
+        .collect();
         builder
             .row(
-                terms(columns.iter().map(|&column| (column, 1))),
-                between(0, 3),
+                fixture::terms(columns.iter().map(|&column| (column, 1))),
+                fixture::between(0, 3),
             )
             .unwrap();
         let (builder, _) = builder
-            .objective(terms(columns.iter().copied().zip([cost, -1, 1, 1])))
+            .objective(fixture::terms(
+                columns.iter().copied().zip([cost, -1, 1, 1]),
+            ))
             .unwrap();
         let model = builder.build();
         let scaling = scale::Scaling::new(&model);

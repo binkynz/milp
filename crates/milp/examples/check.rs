@@ -12,7 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mdl = b.build()?;
 
     let out = mdl.solve(&options::Options::default())?;
-    assert_eq!(out.verdict(), solve::Verdict::Optimal);
+    assert_eq!(out.status(), solve::Status::Optimal);
     let sol = out.solution().ok_or("missing optimal solution")?;
 
     let checked_objs = check::check_model(&mdl, sol, check::CheckMode::Integral)?;

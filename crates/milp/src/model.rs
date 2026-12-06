@@ -12,8 +12,8 @@ use milp_core::model::{column as core_column, level, problem};
 
 pub use self::bounds::{Bounds, BoundsError, LinearLe, Range};
 pub use self::builder::Builder;
-use crate::bridge::{lazy as lazy_adapter, runner};
-use crate::{exact, lp, options, solve};
+use crate::solve::{driver, lazy as lazy_adapter};
+use crate::{exact, exec, lp, options, solve};
 
 /// Opaque variable handle minted by [`Builder`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -309,18 +309,18 @@ impl Model {
     ///
     /// Pure LPs (`self.is_pure_lp()`) automatically dispatch directly to the exact dual simplex
     /// engine with zero branch-and-bound overhead. Guarantees identical trajectories and results
-    /// across runs whenever `options.time_limit` and `options.cancel` are `None`.
+    /// across runs whenever `options.limits.time_limit` and `options.runtime.cancel` are `None`.
     pub fn solve(&self, options: &options::Options) -> Result<solve::Outcome, solve::SolveError> {
-        runner::solve(self, options, &[], None, None)
+        driver::solve(self, options, &[], None, None)
     }
 
-    /// Solves the model while observing a cooperative [`options::CancelToken`].
+    /// Solves the model while observing a cooperative [`exec::CancelToken`].
     pub fn solve_with_cancel(
         &self,
         options: &options::Options,
-        cancel: &options::CancelToken,
+        cancel: &exec::CancelToken,
     ) -> Result<solve::Outcome, solve::SolveError> {
-        runner::solve(self, options, &[], Some(cancel), None)
+        driver::solve(self, options, &[], Some(cancel), None)
     }
 
     /// Solves the model while delivering read-only [`solve::ProgressEvent`] notifications to `observer`.
@@ -329,7 +329,7 @@ impl Model {
         options: &options::Options,
         observer: &mut dyn solve::Observer,
     ) -> Result<solve::Outcome, solve::SolveError> {
-        runner::solve(self, options, &[], None, Some(observer))
+        driver::solve(self, options, &[], None, Some(observer))
     }
 
     /// Solves the model starting from one or more caller-supplied integral [`solve::WarmStart`]s.
@@ -342,7 +342,7 @@ impl Model {
         warm_starts: &[solve::WarmStart],
         observer: Option<&mut dyn solve::Observer>,
     ) -> Result<solve::Outcome, solve::SolveError> {
-        runner::solve(self, options, warm_starts, None, observer)
+        driver::solve(self, options, warm_starts, None, observer)
     }
 
     /// Solves the model with proof recording enabled and attaches a [`crate::certificate::Certificate`]
@@ -356,16 +356,16 @@ impl Model {
         &self,
         options: &options::CertifiedOptions,
     ) -> Result<solve::Outcome, solve::SolveError> {
-        runner::solve_certified(self, options, None, None)
+        driver::solve_certified(self, options, None, None)
     }
 
-    /// Certified solve variant observing a cooperative [`options::CancelToken`].
+    /// Certified solve variant observing a cooperative [`exec::CancelToken`].
     pub fn solve_certified_with_cancel(
         &self,
         options: &options::CertifiedOptions,
-        cancel: &options::CancelToken,
+        cancel: &exec::CancelToken,
     ) -> Result<solve::Outcome, solve::SolveError> {
-        runner::solve_certified(self, options, Some(cancel), None)
+        driver::solve_certified(self, options, Some(cancel), None)
     }
 
     /// Certified solve variant that also streams read-only events to `observer`.
@@ -374,7 +374,7 @@ impl Model {
         options: &options::CertifiedOptions,
         observer: &mut dyn solve::Observer,
     ) -> Result<solve::Outcome, solve::SolveError> {
-        runner::solve_certified(self, options, None, Some(observer))
+        driver::solve_certified(self, options, None, Some(observer))
     }
 
     pub(crate) fn base_problem(&self) -> &Arc<problem::MipProblem> {

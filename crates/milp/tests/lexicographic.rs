@@ -297,7 +297,7 @@ fn multi_level_overrides_apply_per_level_cuts_presolve_and_work_budget() {
         .with_seed(5);
 
     let out = mdl.solve(&opts).unwrap();
-    assert_eq!(out.verdict(), solve::Verdict::Optimal);
+    assert_eq!(out.status(), solve::Status::Optimal);
     assert_eq!(out.levels().len(), 2);
 
     let tight_l1 =
@@ -305,8 +305,8 @@ fn multi_level_overrides_apply_per_level_cuts_presolve_and_work_budget() {
     let tight_opts = options::Options::default().with_level_override(l1, tight_l1);
     let tight_out = mdl.solve(&tight_opts).unwrap();
     assert_eq!(
-        tight_out.levels().first().unwrap().verdict(),
-        solve::Verdict::Optimal
+        tight_out.levels().first().unwrap().status,
+        solve::Status::Optimal
     );
     assert_eq!(tight_out.stop_reason(), solve::StopReason::WorkLimit);
 }

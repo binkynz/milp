@@ -1,41 +1,37 @@
 # milp-mip
 
-Exact, deterministic mixed-integer linear programming executive, lexicographic multi-level
-orchestrator, branch-and-cut search kernel, configuration, work telemetry, continuous-completion
-candidate verification, unified primal heuristics, and optional single-worker and parallel iterative
-VIPR 1.0 proof emission built over `milp-core`, `milp-lp`, `milp-presolve`, and `milp-cuts`.
+Exact, deterministic mixed-integer linear programming engine: single-level epoch coordinator,
+lean lexicographic multi-level orchestrator, unified node execution, pure-policy scheduler,
+primal heuristic suite, search metrics, configuration, and optional single-worker and parallel
+iterative VIPR 1.0 proof assembly built over `milp-core`, `milp-lp`, `milp-presolve`, and
+`milp-cuts`.
 
 ## Architecture
 
-- `executive`: Epoch-synchronized single-level branch-and-cut coordinator (`EpochCoordinator`),
-  pure-LP direct dispatch, inline fast-path, caller-owned `milp_core::exec::ThreadPool` and
-  `Dedicated` parallel execution, post-root parallel heuristics, intra-epoch chunking with global
-  lower-bound conservation, shallow parallel strong branching, cutting-plane barrier merging,
-  distributed `TreeMemoryLimit` halting, and fixed-coordinate restart re-presolve.
-- `lex`: Outer lexicographic multi-level orchestrator (`LexOrchestrator`) managing `Exact`,
-  `Relative`, and `Drop` holds across `Sum` and `Max` components, opaque basis/crossover
-  warm-start handoff, `Validity` filtering, and exact twin infeasibility/unboundedness
-  verification.
-- `vipr` (feature `"vipr"`): Single-worker and parallel (`workers = N`) iterative VIPR 1.0 proof
-  recorder (`ViprRecorder`), worker-local `WorkerProofFragment`s with canonical `WorkerId`-ordered
-  epoch-barrier stitching, and stack-safe explicit-workstack byte emission with strict
-  prerequisite validation and gridded `CutoffRef` discharge.
-- `config`: Validated solver configuration (`EngineConfig`) covering presolve, cutting planes,
-  reliability and strong branching, LP-guided diving, adaptive heuristics, restarts, deterministic
-  tree memory limits, work pricing weights, execution policy, and exact certification mode.
-- `telemetry`: Deterministic per-phase and per-worker work accounting (`WorkClock` split between
-  node LP and heuristic LP ticks), exact dual/primal bounds, PPM optimality gaps, and canonical
-  `WorkerId`-ordered barrier delta merging.
-- `candidate`: Unified exact candidate evaluator (`CandidateEvaluator`) supporting single-level and
-  multi-level lexicographic holds via presolve postsolve uncrushing, `milp-lp` continuous
-  completion, `LazyFamily` capability-aware checking/completion, and `check_problem` verification.
-- `search`: Three-tier parallel-ready search state (`LevelContext`, `SharedState`, `WorkerState`),
-  memory-aware node store with global lower-bound conservation across frontier and paused tasks,
-  1-UIP conflict analysis with watched-literal propagation, and hybrid reliability/strong branching.
-- `heur`: Single unified `HeuristicManager` metered via `ClockFrame`, LP-free repair and walk
-  heuristics (`Rounding`, `ShiftPropagate`, `FeasibilityJump`, `CutoffJump`, `Breakout`),
-  5-strategy LP-guided diving with multi-armed bandit selection, `RootSprint`, `FeasibilityPump`,
-  and chunked inline `SubMipRunner` neighborhoods (`Rins`, `Rens`, `LocalBranching`, `Proximity`).
+- `solve` (`solve/{holds, root, barrier, pure_lp}`): Outer lexicographic orchestrator
+  (`LexOrchestrator`), single-level coordinator (`EpochCoordinator`), `Exact`/`Relative`/`Drop`
+  holds over `Sum` and `Max` components (`holds`), root LP and cut initialization (`root`),
+  epoch barrier execution and worker slot management (`barrier`), and direct pure-LP dispatch
+  (`pure_lp`).
+- `schedule` (`schedule/{heuristics, restart}`): First-class pure-policy MIP scheduler reading
+  `&SharedState` and `&SearchMetrics` to produce a data-only `EpochPlan`, plus ClockFrame-metered
+  heuristic selection (`heuristics`) and fixed-coordinate restart policy (`restart`).
+- `node` (`node/{store, state, branch, conflict, candidate}`): Unified node execution
+  (`run_node_step`), memory-aware frontier with global lower-bound conservation (`store`),
+  three-tier parallel search state (`state`), reliability and strong branching (`branch`), 1-UIP
+  conflict analysis (`conflict`), and exact completion-verified candidate evaluation (`candidate`).
+- `primal` (`primal/{rounding, jump, dive, pump, submip}`): LP-free rounding and shift-propagate
+  repair (`rounding`), feasibility/cutoff jump and breakout (`jump`), 5-strategy LP-guided diving
+  and root sprint (`dive`), feasibility pump (`pump`), and chunked inline neighborhood sub-MIPs
+  (`submip`).
+- `metrics`: Deterministic per-phase and per-worker work accounting (`WorkClock`, `SearchMetrics`,
+  and `MetricsDelta` split into `work`, `tree`, `cuts`, and `bounds` records).
+- `config` (`config/types`): Validated solver configuration (`EngineConfig`) with checked domain
+  newtypes and explicit policies (`CutFamilyBoost`, `ParallelThreshold`, `DiveBatchPolicy`).
+- `vipr` (`vipr/{dag, stitch, emit}`, feature `"vipr"`): Single-worker and parallel (`workers = N`)
+  iterative VIPR 1.0 proof recorder (`ViprRecorder`), worker-local `WorkerProofFragment`s with
+  canonical `WorkerId`-ordered epoch-barrier stitching (`stitch`), and stack-safe iterative byte
+  emission (`emit`) with gridded `CutoffRef` discharge.
 
 ## Examples
 
@@ -44,10 +40,10 @@ VIPR 1.0 proof emission built over `milp-core`, `milp-lp`, `milp-presolve`, and 
 ```rust
 use std::sync::Arc;
 
-use milp_core::model::{builder, column, level, row};
 use milp_core::domain;
+use milp_core::model::{builder, column, level, row};
 use milp_exact::number;
-use milp_mip::{config, executive};
+use milp_mip::{config, solve};
 
 let mut mb = builder::Builder::new();
 let x = mb.column_domain(domain::Bounds::new(0, 5)?, column::Integrality::Integer)?;
@@ -69,10 +65,13 @@ mb.level(level::Level::new(
 
 let problem = Arc::new(mb.build());
 let cfg = config::EngineConfig::default();
-let outcome = executive::solve(problem, &cfg)?;
+let outcome = solve::solve(problem, &cfg)?;
 
-assert_eq!(outcome.verdict, executive::LevelVerdict::Optimal);
-assert_eq!(outcome.level_values, vec![number::Rational::from(6_i64)]);
+assert_eq!(outcome.verdict(), solve::LevelVerdict::Optimal);
+assert_eq!(
+    outcome.levels.level_values,
+    vec![number::Rational::from(6_i64)]
+);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -81,10 +80,10 @@ assert_eq!(outcome.level_values, vec![number::Rational::from(6_i64)]);
 ```rust
 use std::sync::Arc;
 
-use milp_core::model::{builder, column, level, row};
 use milp_core::domain;
+use milp_core::model::{builder, column, level, row};
 use milp_exact::number;
-use milp_mip::{config, executive, lex};
+use milp_mip::{config, solve};
 
 let mut mb = builder::Builder::new();
 let x = mb.column_domain(domain::Bounds::new(0, 4)?, column::Integrality::Integer)?;
@@ -115,11 +114,11 @@ mb.level(level::Level::new(
 
 let problem = Arc::new(mb.build());
 let cfg = config::EngineConfig::default();
-let outcome = lex::LexOrchestrator::new().solve(problem, &cfg, &lex::SolveOptions::new())?;
+let outcome = solve::LexOrchestrator::new().solve(problem, &cfg, &solve::SolveOptions::new())?;
 
-assert_eq!(outcome.verdict, executive::LevelVerdict::Optimal);
+assert_eq!(outcome.verdict(), solve::LevelVerdict::Optimal);
 assert_eq!(
-    outcome.level_values,
+    outcome.levels.level_values,
     vec![number::Rational::from(3_i64), number::Rational::from(0_i64)]
 );
 # Ok::<(), Box<dyn std::error::Error>>(())

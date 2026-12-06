@@ -353,11 +353,10 @@ mod tests {
     use std::cmp::Ordering;
 
     use crate::integer::Integer as _;
-    use crate::value::Value;
-    use crate::wide;
+    use crate::{value as value_mod, vast, wide};
 
-    fn value(numerator: i128, exponent: u16) -> Value {
-        Value::new(wide::Wide::from_i128(numerator), exponent)
+    fn value(numerator: i128, exponent: u16) -> value_mod::Value {
+        value_mod::Value::new(wide::Wide::from_i128(numerator), exponent)
     }
 
     #[test]
@@ -398,7 +397,7 @@ mod tests {
         assert_eq!(value(1, 0).ceil_scaled(200), None);
     }
 
-    fn rational(value: &Value) -> num_rational::BigRational {
+    fn rational(value: &value_mod::Value) -> num_rational::BigRational {
         use num_bigint::{BigInt, BigUint, Sign};
 
         let limbs = |limbs: [u64; 6]| {
@@ -437,7 +436,8 @@ mod tests {
         assert_eq!(hashed.finish(), fields.finish());
 
         let general =
-            Value::fraction(wide::Wide::from_i128(-12), 2, wide::Wide::from_i128(9)).unwrap();
+            value_mod::Value::fraction(wide::Wide::from_i128(-12), 2, wide::Wide::from_i128(9))
+                .unwrap();
         assert_eq!(general.denominator(), [3, 0, 0, 0, 0, 0]);
         assert!(format!("{general:?}").contains("denominator"));
         assert_ne!(general, value(-4, 2));
@@ -446,17 +446,21 @@ mod tests {
     #[test]
     fn a_fraction_moves_its_twos_into_the_exponent_and_reduces_its_odd_part() {
         let reduced =
-            Value::fraction(wide::Wide::from_i128(30), 1, wide::Wide::from_i128(24)).unwrap();
+            value_mod::Value::fraction(wide::Wide::from_i128(30), 1, wide::Wide::from_i128(24))
+                .unwrap();
         assert_eq!(reduced.exponent(), 4);
         assert_eq!(reduced.denominator(), [1, 0, 0, 0, 0, 0]);
         assert_eq!(reduced, value(10, 4));
-        assert_eq!(Value::fraction(wide::Wide::ONE, 0, wide::Wide::ZERO), None);
         assert_eq!(
-            Value::fraction(wide::Wide::ONE, 0, wide::Wide::from_i128(-3)),
+            value_mod::Value::fraction(wide::Wide::ONE, 0, wide::Wide::ZERO),
             None
         );
         assert_eq!(
-            Value::fraction(
+            value_mod::Value::fraction(wide::Wide::ONE, 0, wide::Wide::from_i128(-3)),
+            None
+        );
+        assert_eq!(
+            value_mod::Value::fraction(
                 wide::Wide::ONE,
                 u32::from(u16::MAX),
                 wide::Wide::from_i128(2)
@@ -482,7 +486,7 @@ mod tests {
             use num_traits::ToPrimitive as _;
 
             let make = |numerator: i64, exponent: u32, denominator: i64| {
-                Value::fraction(
+                value_mod::Value::fraction(
                     wide::Wide::from_i128(i128::from(numerator)),
                     exponent,
                     wide::Wide::from_i128(i128::from(denominator)),
@@ -551,22 +555,20 @@ mod tests {
 
     #[test]
     fn a_wide_value_that_fits_is_the_same_value_and_one_that_does_not_is_refused() {
-        use crate::vast::Vast;
-
         // 6 · 2^400 / (2^410 · 9) = 2 / (2^10 · 3): only the reduced parts fit.
-        let numerator = Vast::from_i128(6).checked_shl(400).unwrap();
-        let reduced = Value::lowest(numerator, 410, Vast::from_i128(9)).unwrap();
+        let numerator = vast::Vast::from_i128(6).checked_shl(400).unwrap();
+        let reduced = value_mod::Value::lowest(numerator, 410, vast::Vast::from_i128(9)).unwrap();
         assert_eq!(
             rational(&reduced),
             num_rational::BigRational::new(2.into(), num_bigint::BigInt::from(3 << 10))
         );
-        let wide = Value::lowest(wide::Wide::from_i128(6), 3, wide::Wide::from_i128(9));
+        let wide = value_mod::Value::lowest(wide::Wide::from_i128(6), 3, wide::Wide::from_i128(9));
         assert_eq!(
             wide,
-            Value::fraction(wide::Wide::from_i128(6), 3, wide::Wide::from_i128(9))
+            value_mod::Value::fraction(wide::Wide::from_i128(6), 3, wide::Wide::from_i128(9))
         );
         let past = vast_product(&[i64::MAX; 7]);
-        assert_eq!(Value::lowest(past, 0, Vast::ONE), None);
+        assert_eq!(value_mod::Value::lowest(past, 0, vast::Vast::ONE), None);
     }
 
     proptest::proptest! {
@@ -584,7 +586,7 @@ mod tests {
 
             let (top, bottom) = (vast_product(&numerator), vast_product(&denominator));
             let exact = BigRational::new(big_of(top), big_of(bottom) << exponent);
-            let Some(floored) = Value::floored(top, exponent, bottom) else {
+            let Some(floored) = value_mod::Value::floored(top, exponent, bottom) else {
                 // Only a value past 2^383 in magnitude has no grid.
                 proptest::prop_assert!(exact.abs() >= BigRational::from_integer(BigInt::from(1) << 382_u32));
                 return Ok(());

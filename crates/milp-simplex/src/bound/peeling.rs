@@ -684,7 +684,7 @@ enum Tearing {
 mod tests {
     use crate::bound::{effort, peeling};
     use crate::exact::{vast, wide};
-    use crate::model::builder::fixture::{between, bounds, terms};
+    use crate::model::builder::fixture;
     use crate::model::{self, builder};
     use crate::{column, index, slot};
 
@@ -695,7 +695,7 @@ mod tests {
     fn dense(size: u32) -> model::Model {
         let mut builder = builder::Builder::new();
         let columns: Vec<_> = (0..size)
-            .map(|_| builder.column(bounds(-BOUND, BOUND)).unwrap())
+            .map(|_| builder.column(fixture::bounds(-BOUND, BOUND)).unwrap())
             .collect();
         let mut state = 0x2545_f491_4f6c_dd1d_u64;
         for _ in 0..size {
@@ -714,11 +714,14 @@ mod tests {
                 )
             });
             builder
-                .row(terms(line.collect::<Vec<_>>()), between(-BOUND, BOUND))
+                .row(
+                    fixture::terms(line.collect::<Vec<_>>()),
+                    fixture::between(-BOUND, BOUND),
+                )
                 .unwrap();
         }
         let (builder, _) = builder
-            .objective(terms([(*columns.first().unwrap(), 1)]))
+            .objective(fixture::terms([(*columns.first().unwrap(), 1)]))
             .unwrap();
         builder.build()
     }

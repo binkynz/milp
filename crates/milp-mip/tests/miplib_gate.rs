@@ -20,7 +20,7 @@ use milp_core::{check, clock, exec, raw, scale};
 use milp_exact::number;
 use milp_format::mps as format_mps;
 use milp_mip::config::types;
-use milp_mip::{config, executive, telemetry};
+use milp_mip::{config, metrics, solve};
 
 const TIER2_PANEL: [&str; 60] = [
     "30n20b8",
@@ -312,7 +312,7 @@ fn big_from_rational(r: &number::Rational) -> BigRational {
 fn judge_published(
     entry: &ManifestEntry,
     sense: format_mps::Sense,
-    verdict: executive::LevelVerdict,
+    verdict: solve::LevelVerdict,
     objective: Option<&BigRational>,
     bound: Option<&BigRational>,
 ) -> Result<(), String> {
@@ -326,14 +326,14 @@ fn judge_published(
     if entry.status == "inf" {
         if matches!(
             verdict,
-            executive::LevelVerdict::Optimal | executive::LevelVerdict::Feasible
+            solve::LevelVerdict::Optimal | solve::LevelVerdict::Feasible
         ) || obj.is_some()
         {
             return Err("claimed feasible/optimal on published infeasible instance".to_owned());
         }
         if matches!(
             verdict,
-            executive::LevelVerdict::Unbounded | executive::LevelVerdict::InfeasibleOrUnbounded
+            solve::LevelVerdict::Unbounded | solve::LevelVerdict::InfeasibleOrUnbounded
         ) {
             return Err("claimed unbounded on published infeasible instance".to_owned());
         }
@@ -343,7 +343,7 @@ fn judge_published(
     if entry.status == "unb" {
         if matches!(
             verdict,
-            executive::LevelVerdict::Infeasible | executive::LevelVerdict::Optimal
+            solve::LevelVerdict::Infeasible | solve::LevelVerdict::Optimal
         ) {
             return Err(
                 "claimed finite optimal/infeasible on published unbounded instance".to_owned(),
@@ -354,9 +354,9 @@ fn judge_published(
 
     if matches!(
         verdict,
-        executive::LevelVerdict::Infeasible
-            | executive::LevelVerdict::Unbounded
-            | executive::LevelVerdict::InfeasibleOrUnbounded
+        solve::LevelVerdict::Infeasible
+            | solve::LevelVerdict::Unbounded
+            | solve::LevelVerdict::InfeasibleOrUnbounded
     ) {
         return Err(format!(
             "claimed {verdict:?} on published {} instance",
@@ -384,7 +384,7 @@ fn judge_published(
                 target.to_f64().unwrap_or(f64::NAN)
             ));
         }
-        if verdict == executive::LevelVerdict::Optimal
+        if verdict == solve::LevelVerdict::Optimal
             && let Some(v) = &obj
             && (*v > above || *v < below)
         {
@@ -586,7 +586,7 @@ fn run_one(
         }
     });
 
-    let solve_res = executive::solve_with(problem, &cfg, execution, Some(&cancel));
+    let solve_res = solve::solve_with(problem, &cfg, execution, Some(&cancel));
     done.store(true, std::sync::atomic::Ordering::Release);
     let _ = watchdog.join();
 
@@ -616,11 +616,11 @@ fn run_one(
     };
 
     let obj_rescale = scaled.rescale.objectives().first();
-    let scaled_obj = outcome.level_values.first().cloned();
+    let scaled_obj = outcome.levels.level_values.first().cloned();
     let raw_obj_exact = scaled_obj
         .as_ref()
         .map(|v| obj_rescale.map_or_else(|| v.clone(), |r| r.unscale(v)));
-    let scaled_bnd = outcome.dual_bounds.first().and_then(|b| b.clone());
+    let scaled_bnd = outcome.levels.dual_bounds.first().and_then(|b| b.clone());
     let raw_bnd_exact = scaled_bnd
         .as_ref()
         .map(|b| obj_rescale.map_or_else(|| b.clone(), |r| r.unscale(b)));
@@ -628,7 +628,7 @@ fn run_one(
     let mut wrong_detail: Option<String> = None;
 
     // Independent exact raw-model verification for every claimed incumbent.
-    if let Some(inc) = &outcome.incumbent {
+    if let Some(inc) = outcome.incumbent() {
         let raw_pt = scaled.rescale.unscale_primal(&inc.candidate.values);
         match raw_pt {
             Ok(pt) => match check::check_raw(&raw_model, &pt, check::CheckMode::Integral) {
@@ -666,7 +666,7 @@ fn run_one(
         && let Err(reason) = judge_published(
             entry,
             sense,
-            outcome.verdict,
+            outcome.verdict(),
             big_obj.as_ref(),
             big_bnd.as_ref(),
         )
@@ -676,10 +676,10 @@ fn run_one(
 
     let wrong = wrong_detail.is_some();
     let proven = matches!(
-        outcome.verdict,
-        executive::LevelVerdict::Optimal
-            | executive::LevelVerdict::Infeasible
-            | executive::LevelVerdict::Unbounded
+        outcome.verdict(),
+        solve::LevelVerdict::Optimal
+            | solve::LevelVerdict::Infeasible
+            | solve::LevelVerdict::Unbounded
     );
     let gate_result = if wrong {
         "wrong".to_owned()
@@ -690,10 +690,10 @@ fn run_one(
     };
 
     if env::var("MILP_GATE_VERBOSE_PHASES").is_ok_and(|v| v == "1") {
-        let phase_summary: Vec<String> = telemetry::Phase::ALL
+        let phase_summary: Vec<String> = metrics::Phase::ALL
             .iter()
             .filter_map(|&p| {
-                let raw = outcome.telemetry.phase_raw(p);
+                let raw = outcome.metrics.phase_raw(p);
                 (raw > 0).then(|| format!("{}={raw}", p.name()))
             })
             .collect();
@@ -701,15 +701,15 @@ fn run_one(
             "PHASES {}: ms={} total_raw={} nodes={} pruned={} branched={} sb={} cuts={}/{} verdict={:?} stop={:?} [{}]",
             entry.name,
             started.elapsed().as_millis(),
-            outcome.telemetry.total_raw(),
-            outcome.telemetry.nodes_processed(),
-            outcome.telemetry.nodes_pruned(),
-            outcome.telemetry.nodes_branched(),
-            outcome.telemetry.strong_probes(),
-            outcome.telemetry.cuts_applied(),
-            outcome.telemetry.cuts_generated(),
-            outcome.verdict,
-            outcome.stop_reason,
+            outcome.metrics.total_raw(),
+            outcome.metrics.nodes_processed(),
+            outcome.metrics.nodes_pruned(),
+            outcome.metrics.nodes_branched(),
+            outcome.metrics.strong_probes(),
+            outcome.metrics.cuts_applied(),
+            outcome.metrics.cuts_generated(),
+            outcome.verdict(),
+            outcome.stop_reason(),
             phase_summary.join(" ")
         );
     }
@@ -718,18 +718,18 @@ fn run_one(
         name: entry.name.clone(),
         perm,
         class: entry.class.clone(),
-        verdict: format!("{:?}", outcome.verdict),
-        stop_reason: format!("{:?}", outcome.stop_reason),
+        verdict: format!("{:?}", outcome.verdict()),
+        stop_reason: format!("{:?}", outcome.stop_reason()),
         gate_result,
         proven,
-        has_incumbent: outcome.incumbent.is_some(),
+        has_incumbent: outcome.incumbent().is_some(),
         has_bound: big_bnd.is_some(),
         wrong,
         objective: fmt_opt_big(big_obj.as_ref()),
         dual_bound: fmt_opt_big(big_bnd.as_ref()),
         published: pub_str,
-        nodes: outcome.telemetry.nodes_processed(),
-        work_ticks: outcome.telemetry.total_ticks().get(),
+        nodes: outcome.metrics.nodes_processed(),
+        work_ticks: outcome.metrics.total_ticks().get(),
         wall_ms: started.elapsed().as_millis(),
         detail: wrong_detail.unwrap_or_else(|| "-".to_owned()),
     }

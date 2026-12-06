@@ -1,0 +1,834 @@
+//! Unified deterministic heuristic portfolio ledgers, adaptive cooldown pricing, and
+//! multi-armed diving strategy selection (`DiveBanditLedger`).
+//!
+//! Tracks smoothed Laplace success priors, consecutive miss backoffs, stall accelerations, and LP
+//! pressure shifting across the twelve managed heuristic families, metering every execution via
+//! [`milp_core::clock::ClockFrame`] and selecting diving strategies via UCB1 (Auer et al., 2002).
+//!
+//! # References
+//!
+//! - Timo Berthold (2006). Primal heuristics for mixed integer programs. Diploma thesis,
+//!   Technische Universität Berlin.
+//! - Tobias Achterberg (2007). Constraint Integer Programming. PhD thesis, Technische Universität
+//!   Berlin. Published by Cuvillier, Göttingen, 2009.
+//! - Peter Auer, Nicolò Cesa-Bianchi, Yoav Freund, Robert E. Schapire (2002). The nonstochastic
+//!   multiarmed bandit problem. SIAM Journal on Computing 32(1):48-77.
+
+use milp_core::clock;
+
+use crate::config;
+use crate::metrics;
+use crate::primal::dive;
+use crate::schedule;
+
+const BANDIT_SCALE: u64 = 1_000_000;
+const BANDIT_EXPLORE_NUM: u64 = 250_000_000_000;
+const GUIDED_INCUMBENT_BONUS: u64 = 150_000;
+const EFFICIENCY_BONUS: u64 = 50_000;
+const DEFAULT_LEDGER: HeuristicLedger = HeuristicLedger::with_prior(1, 2);
+
+/// Identifiers of all primal heuristics managed by [`HeuristicManager`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HeuristicId {
+    /// Lock-aware LP relaxation rounding with propagation repair.
+    Rounding,
+    /// LP-free multi-start shift-and-propagate constructive search.
+    ShiftPropagate,
+    /// LP-free weighted-violation random-walk feasibility jump.
+    FeasibilityJump,
+    /// Objective-bounded cutoff jump polishing from an incumbent or LP point.
+    CutoffJump,
+    /// Weighted-violation breakout repair with set-cover opener selection.
+    Breakout,
+    /// Five-strategy LP-guided diving with bandit selection.
+    Diving,
+    /// Post-root multi-stage sprint cycling constructive, diving, RENS, and jump passes.
+    RootSprint,
+    /// Two-stage projection LP feasibility pump with cycle perturbation.
+    FeasibilityPump,
+    /// Relaxation Induced Neighborhood Search (including soft agreement floor).
+    Rins,
+    /// Relaxation Enforced Neighborhood Search.
+    Rens,
+    /// Local Branching Hamming-ball neighborhood sub-MIP.
+    LocalBranching,
+    /// Proximity Search Hamming-distance minimization under objective cutoff.
+    Proximity,
+}
+
+impl HeuristicId {
+    /// Total number of managed heuristic families.
+    pub const COUNT: usize = 12;
+
+    /// All twelve managed heuristic families in canonical dense-array order.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Rounding,
+        Self::ShiftPropagate,
+        Self::FeasibilityJump,
+        Self::CutoffJump,
+        Self::Breakout,
+        Self::Diving,
+        Self::RootSprint,
+        Self::FeasibilityPump,
+        Self::Rins,
+        Self::Rens,
+        Self::LocalBranching,
+        Self::Proximity,
+    ];
+
+    /// Dense zero-based array index (`0..HeuristicId::COUNT`).
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Rounding => 0,
+            Self::ShiftPropagate => 1,
+            Self::FeasibilityJump => 2,
+            Self::CutoffJump => 3,
+            Self::Breakout => 4,
+            Self::Diving => 5,
+            Self::RootSprint => 6,
+            Self::FeasibilityPump => 7,
+            Self::Rins => 8,
+            Self::Rens => 9,
+            Self::LocalBranching => 10,
+            Self::Proximity => 11,
+        }
+    }
+
+    /// Resolves a dense index back into a [`HeuristicId`].
+    #[must_use]
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::Rounding),
+            1 => Some(Self::ShiftPropagate),
+            2 => Some(Self::FeasibilityJump),
+            3 => Some(Self::CutoffJump),
+            4 => Some(Self::Breakout),
+            5 => Some(Self::Diving),
+            6 => Some(Self::RootSprint),
+            7 => Some(Self::FeasibilityPump),
+            8 => Some(Self::Rins),
+            9 => Some(Self::Rens),
+            10 => Some(Self::LocalBranching),
+            11 => Some(Self::Proximity),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when this heuristic relies solely on integer propagation or local walks
+    /// without solving LP relaxations inside its main loop.
+    #[must_use]
+    pub const fn is_lp_free(self) -> bool {
+        matches!(
+            self,
+            Self::Rounding
+                | Self::ShiftPropagate
+                | Self::FeasibilityJump
+                | Self::CutoffJump
+                | Self::Breakout
+        )
+    }
+
+    /// Canonical lowercase name for diagnostics.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Rounding => "rounding",
+            Self::ShiftPropagate => "shift_propagate",
+            Self::FeasibilityJump => "feasibility_jump",
+            Self::CutoffJump => "cutoff_jump",
+            Self::Breakout => "breakout",
+            Self::Diving => "diving",
+            Self::RootSprint => "root_sprint",
+            Self::FeasibilityPump => "feasibility_pump",
+            Self::Rins => "rins",
+            Self::Rens => "rens",
+            Self::LocalBranching => "local_branching",
+            Self::Proximity => "proximity",
+        }
+    }
+}
+
+/// Outcome of a single metered heuristic invocation.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HeuristicOutcome {
+    /// Strictly improved the global incumbent solution.
+    FoundIncumbent,
+    /// Produced a feasible or near-feasible candidate without improving the incumbent.
+    ProducedCandidate,
+    /// Failed to produce a useful candidate within its work frame.
+    NoProgress,
+}
+
+/// Signal resetting heuristic miss backoff across the manager.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProgressSignal {
+    /// A strictly better primal incumbent was accepted.
+    IncumbentFound,
+    /// The proven global dual bound strictly improved.
+    DualBoundImproved,
+}
+
+/// Call, success, and miss-streak counters inside [`HeuristicLedger`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LedgerCounts {
+    /// Total metered invocations.
+    pub calls: u64,
+    /// Total invocations that improved the incumbent.
+    pub successes: u64,
+    /// Consecutive calls yielding [`HeuristicOutcome::NoProgress`].
+    pub consecutive_misses: u32,
+}
+
+/// Cumulative work and LP-checkpoint history inside [`HeuristicLedger`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LedgerWork {
+    /// Total cumulative deterministic work units spent.
+    pub total_work_raw: u64,
+    /// Cumulative work units spent on zero-progress calls.
+    pub failed_work_raw: u64,
+    /// Node/LP work checkpoint at last execution.
+    pub last_lp_raw: u64,
+}
+
+/// Smoothed Laplace success prior `(numerator / denominator)` inside [`HeuristicLedger`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LedgerPrior {
+    /// Initial smoothed prior numerator.
+    pub numerator: u64,
+    /// Initial smoothed prior denominator (clamped to `>= 1`).
+    pub denominator: u64,
+}
+
+impl Default for LedgerPrior {
+    fn default() -> Self {
+        Self {
+            numerator: 0,
+            denominator: 1,
+        }
+    }
+}
+
+/// Per-heuristic execution ledger with Laplace-smoothed prior tracking.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeuristicLedger {
+    /// Invocation, incumbent-improvement, and consecutive-miss counts.
+    pub counts: LedgerCounts,
+    /// Total work, wasted work, and last-invocation LP checkpoint.
+    pub work: LedgerWork,
+    /// Laplace-smoothed prior rate.
+    pub prior: LedgerPrior,
+}
+
+impl HeuristicLedger {
+    /// Creates a ledger entry seeded with smoothed prior `(prior_num, prior_den)`.
+    #[must_use]
+    pub const fn with_prior(prior_num: u64, prior_den: u64) -> Self {
+        Self {
+            counts: LedgerCounts {
+                calls: 0,
+                successes: 0,
+                consecutive_misses: 0,
+            },
+            work: LedgerWork {
+                total_work_raw: 0,
+                failed_work_raw: 0,
+                last_lp_raw: 0,
+            },
+            prior: LedgerPrior {
+                numerator: prior_num,
+                denominator: if prior_den == 0 { 1 } else { prior_den },
+            },
+        }
+    }
+
+    /// Returns total metered invocations.
+    #[must_use]
+    pub const fn calls(&self) -> u64 {
+        self.counts.calls
+    }
+
+    /// Returns total invocations yielding a strictly better incumbent.
+    #[must_use]
+    pub const fn successes(&self) -> u64 {
+        self.counts.successes
+    }
+
+    /// Returns consecutive zero-progress invocations.
+    #[must_use]
+    pub const fn consecutive_misses(&self) -> u32 {
+        self.counts.consecutive_misses
+    }
+
+    /// Returns cumulative raw deterministic work spent.
+    #[must_use]
+    pub const fn total_work_raw(&self) -> u64 {
+        self.work.total_work_raw
+    }
+
+    /// Returns the smoothed success rate in PPM (`0..=1_000_000`) combining prior and observed
+    /// calls.
+    #[must_use]
+    pub fn smoothed_rate_ppm(&self) -> u64 {
+        let num = self.counts.successes.saturating_add(self.prior.numerator);
+        let den = self
+            .counts
+            .calls
+            .saturating_add(self.prior.denominator)
+            .max(1);
+        let scaled = u128::from(num)
+            .saturating_mul(u128::from(metrics::PPM_SCALE))
+            .checked_div(u128::from(den))
+            .unwrap_or(0)
+            .min(u128::from(metrics::PPM_SCALE));
+
+        u64::try_from(scaled).unwrap_or(metrics::PPM_SCALE)
+    }
+
+    /// Records the exact [`clock::ClockFrame`]-elapsed work and outcome for one invocation.
+    pub fn record(&mut self, elapsed_raw: u64, lp_raw_at_call: u64, outcome: HeuristicOutcome) {
+        self.counts.calls = self.counts.calls.saturating_add(1);
+        self.work.total_work_raw = self.work.total_work_raw.saturating_add(elapsed_raw);
+        self.work.last_lp_raw = lp_raw_at_call;
+        match outcome {
+            HeuristicOutcome::FoundIncumbent => {
+                self.counts.successes = self.counts.successes.saturating_add(1);
+                self.counts.consecutive_misses = 0;
+            }
+            HeuristicOutcome::ProducedCandidate => {
+                self.counts.consecutive_misses = 0;
+            }
+            HeuristicOutcome::NoProgress => {
+                self.work.failed_work_raw = self.work.failed_work_raw.saturating_add(elapsed_raw);
+                self.counts.consecutive_misses = self.counts.consecutive_misses.saturating_add(1);
+            }
+        }
+    }
+
+    /// Merges another worker's ledger delta deterministically.
+    pub fn merge_from(&mut self, other: &Self) {
+        self.counts.calls = self.counts.calls.saturating_add(other.counts.calls);
+        self.counts.successes = self.counts.successes.saturating_add(other.counts.successes);
+        self.work.total_work_raw = self
+            .work
+            .total_work_raw
+            .saturating_add(other.work.total_work_raw);
+        self.work.failed_work_raw = self
+            .work
+            .failed_work_raw
+            .saturating_add(other.work.failed_work_raw);
+        self.work.last_lp_raw = self.work.last_lp_raw.max(other.work.last_lp_raw);
+        if other.counts.calls > 0 {
+            if other.counts.consecutive_misses == 0 {
+                self.counts.consecutive_misses = 0;
+            } else {
+                self.counts.consecutive_misses = self
+                    .counts
+                    .consecutive_misses
+                    .saturating_add(other.counts.consecutive_misses);
+            }
+        }
+    }
+}
+
+/// Worker-local heuristic telemetry delta merged deterministically at epoch barriers.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeuristicDelta {
+    /// Worker producing this delta.
+    pub worker: clock::WorkerId,
+    /// Per-heuristic delta ledgers.
+    pub ledgers: [HeuristicLedger; HeuristicId::COUNT],
+}
+
+impl HeuristicDelta {
+    /// Creates an empty delta for `worker`.
+    #[must_use]
+    pub fn new(worker: clock::WorkerId) -> Self {
+        Self {
+            worker,
+            ledgers: [HeuristicLedger::default(); HeuristicId::COUNT],
+        }
+    }
+}
+
+/// Unified heuristic scheduler, budget allocator, and [`clock::ClockFrame`] meter.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeuristicManager {
+    ledgers: [HeuristicLedger; HeuristicId::COUNT],
+}
+
+impl Default for HeuristicManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HeuristicManager {
+    /// Creates a [`HeuristicManager`] initialized with calibrated smoothed priors per heuristic.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut ledgers = [HeuristicLedger::with_prior(1, 2); HeuristicId::COUNT];
+        // Slightly higher prior for fast constructive passes, lower for expensive sub-MIPs.
+        if let Some(slot) = ledgers.get_mut(HeuristicId::ShiftPropagate.index()) {
+            *slot = HeuristicLedger::with_prior(2, 3);
+        }
+        if let Some(slot) = ledgers.get_mut(HeuristicId::Diving.index()) {
+            *slot = HeuristicLedger::with_prior(2, 3);
+        }
+        if let Some(slot) = ledgers.get_mut(HeuristicId::Rins.index()) {
+            *slot = HeuristicLedger::with_prior(1, 3);
+        }
+        if let Some(slot) = ledgers.get_mut(HeuristicId::LocalBranching.index()) {
+            *slot = HeuristicLedger::with_prior(1, 4);
+        }
+
+        Self { ledgers }
+    }
+
+    /// Returns the ledger entry for `id`.
+    #[must_use]
+    pub fn ledger(&self, id: HeuristicId) -> &HeuristicLedger {
+        self.ledgers
+            .get(id.index())
+            .or_else(|| self.ledgers.first())
+            .unwrap_or(&DEFAULT_LEDGER)
+    }
+
+    /// Computes the effective cooldown in raw LP work units for `id`, combining base cooldown,
+    /// exponential miss backoff, `stall_epochs` acceleration, and `lp_pressure_ppm` shift toward
+    /// LP-free heuristics.
+    #[must_use]
+    pub fn effective_cooldown(
+        &self,
+        id: HeuristicId,
+        metrics_state: &metrics::SearchMetrics,
+        has_incumbent: bool,
+        cfg: &config::HeurConfig,
+    ) -> u64 {
+        let base = base_cooldown(id, cfg);
+        let ledger = self.ledger(id);
+        let shift = ledger
+            .counts
+            .consecutive_misses
+            .min(cfg.pace.backoff_cap_shift);
+        let mut cooldown = base.checked_shl(shift).unwrap_or(u64::MAX);
+
+        // Stall boost: shrink cooldowns smoothly up to 4x as stall_epochs grows.
+        let stall = metrics_state
+            .stall_epochs()
+            .min(schedule::STALL_BOOST_MAX_EPOCHS);
+        if stall > 0 {
+            let denom = 100_u64.saturating_add(stall.saturating_mul(25));
+            cooldown = (cooldown.saturating_mul(100) / denom).max(base / 4).max(1);
+        }
+
+        // LP-pressure shift: throttle LP-heavy heuristics when heuristic LP share rises,
+        // while keeping LP-free heuristics agile.
+        let pressure = metrics_state.lp_pressure_ppm();
+        if !id.is_lp_free() && has_incumbent && pressure > schedule::LP_PRESSURE_THROTTLE_PPM {
+            let num = u128::from(cooldown)
+                .saturating_mul(u128::from(metrics::PPM_SCALE.saturating_add(pressure)));
+            cooldown = u64::try_from(num / u128::from(metrics::PPM_SCALE)).unwrap_or(u64::MAX);
+        } else if id.is_lp_free() && pressure > schedule::LP_PRESSURE_AGILE_PPM {
+            cooldown = (cooldown.saturating_mul(3) / 4).max(1);
+        }
+
+        // Failed-cost proportional cooldown: never let repeated failed calls consume
+        // multiple times the node LP budget since the last miss, while keeping early no-incumbent
+        // tree diving active instead of locking out after root misses.
+        if ledger.counts.calls > 0
+            && ledger.counts.successes == 0
+            && ledger.work.failed_work_raw > 0
+            && (has_incumbent
+                || id != HeuristicId::Diving
+                || metrics_state.nodes_processed() >= schedule::EARLY_DIVE_NODE_WINDOW)
+        {
+            let avg_fail = ledger.work.failed_work_raw / ledger.counts.calls;
+            let mult = 1_u64 << ledger.counts.consecutive_misses.min(4);
+            cooldown = cooldown.max(
+                avg_fail
+                    .saturating_mul(mult)
+                    .min(schedule::MAX_FAILED_COST_COOLDOWN_RAW),
+            );
+        }
+
+        cooldown
+    }
+
+    /// Returns `true` when `id` is eligible to run given current `metrics_state` and config.
+    #[must_use]
+    pub fn is_due(
+        &self,
+        id: HeuristicId,
+        metrics_state: &metrics::SearchMetrics,
+        has_incumbent: bool,
+        cfg: &config::HeurConfig,
+    ) -> bool {
+        let base = base_cooldown(id, cfg);
+        let ledger = self.ledger(id);
+        let lp_raw = metrics_state.node_lp_raw();
+
+        if id == HeuristicId::Rins && (!has_incumbent || lp_raw < base / 4) {
+            return false;
+        }
+        if id == HeuristicId::CutoffJump && !has_incumbent {
+            return false;
+        }
+        if id == HeuristicId::Rens && has_incumbent {
+            return false;
+        }
+        if ledger.counts.calls == 0 {
+            return id == HeuristicId::Rens
+                || lp_raw >= base / 4
+                || metrics_state.stall_epochs() > 0;
+        }
+
+        let cooldown = self.effective_cooldown(id, metrics_state, has_incumbent, cfg);
+        lp_raw.saturating_sub(ledger.work.last_lp_raw) >= cooldown
+    }
+
+    /// Computes a deterministic work-unit budget cap for `id` using its smoothed prior, base
+    /// allowance, and `grain_raw`.
+    #[must_use]
+    pub fn budget_cap(
+        &self,
+        id: HeuristicId,
+        metrics_state: &metrics::SearchMetrics,
+        grain_raw: u64,
+        cfg: &config::HeurConfig,
+    ) -> u64 {
+        let ledger = self.ledger(id);
+        let rate_ppm = ledger.smoothed_rate_ppm();
+        let lp_context = metrics_state
+            .node_lp_raw()
+            .saturating_add(cfg.pace.lp_floor);
+        let share_num = u64::from(cfg.submip.budget.share_per_mille.get());
+        let base = match id {
+            HeuristicId::Rins
+            | HeuristicId::Rens
+            | HeuristicId::LocalBranching
+            | HeuristicId::Proximity => {
+                let scaled = u128::from(lp_context) * u128::from(share_num) / 1_000_u128;
+                u64::try_from(scaled)
+                    .unwrap_or(u64::MAX)
+                    .max(grain_raw)
+                    .min(grain_raw.saturating_mul(cfg.submip.budget.max_grains))
+            }
+            HeuristicId::RootSprint | HeuristicId::Diving => lp_context
+                .saturating_mul(2)
+                .clamp(grain_raw.saturating_mul(16), schedule::ROOT_WALK_WORK_CAP),
+            HeuristicId::FeasibilityPump => lp_context
+                .saturating_mul(2)
+                .saturating_add(grain_raw.saturating_mul(8))
+                .clamp(grain_raw.saturating_mul(16), schedule::PUMP_WORK_CAP),
+            HeuristicId::FeasibilityJump | HeuristicId::CutoffJump => {
+                grain_raw.saturating_mul(128).min(schedule::JUMP_BUDGET_CAP)
+            }
+            HeuristicId::ShiftPropagate => grain_raw
+                .saturating_mul(32)
+                .min(schedule::SHIFT_PROP_BUDGET_CAP),
+            _ => grain_raw.saturating_mul(4),
+        };
+        let boosted = u128::from(base)
+            .saturating_mul(u128::from(metrics::PPM_SCALE.saturating_add(rate_ppm)))
+            / u128::from(metrics::PPM_SCALE);
+        let shift = ledger.counts.consecutive_misses.saturating_sub(1).min(3);
+
+        (u64::try_from(boosted).unwrap_or(u64::MAX) >> shift)
+            .max(grain_raw.min(schedule::HEUR_BUDGET_FLOOR_CAP))
+    }
+
+    /// Executes `run` inside an RAII [`clock::ClockFrame`] capped at `budget_cap`, recording the
+    /// exact elapsed deterministic work and resulting [`HeuristicOutcome`] into `self`.
+    pub fn execute_metered<R>(
+        &mut self,
+        id: HeuristicId,
+        work_clock: &mut clock::WorkClock,
+        budget_cap: u64,
+        lp_raw_at_call: u64,
+        run: impl FnOnce(&mut clock::ClockFrame<'_>) -> (HeuristicOutcome, R),
+    ) -> (u64, HeuristicOutcome, R) {
+        let mut frame = work_clock.push_frame(budget_cap);
+        let (outcome, result) = run(&mut frame);
+        let elapsed = frame.finish();
+        if let Some(ledger) = self.ledgers.get_mut(id.index()) {
+            ledger.record(elapsed, lp_raw_at_call, outcome);
+        }
+
+        (elapsed, outcome, result)
+    }
+
+    /// Resets miss backoff across all heuristics when global primal or dual progress occurs.
+    pub fn record_progress(&mut self, signal: ProgressSignal) {
+        match signal {
+            ProgressSignal::IncumbentFound => {
+                for ledger in &mut self.ledgers {
+                    ledger.counts.consecutive_misses = 0;
+                }
+            }
+            ProgressSignal::DualBoundImproved => {
+                for ledger in &mut self.ledgers {
+                    if ledger.counts.successes > 0
+                        || ledger.work.failed_work_raw <= schedule::DUAL_RESET_FAILED_WORK_FLOOR
+                    {
+                        ledger.counts.consecutive_misses = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Merges worker [`HeuristicDelta`] payloads in canonical [`clock::WorkerId`] order.
+    pub fn merge_deltas(&mut self, deltas: impl IntoIterator<Item = HeuristicDelta>) {
+        let mut sorted: Vec<HeuristicDelta> = deltas.into_iter().collect();
+        sorted.sort_by_key(|d| d.worker);
+
+        for delta in sorted {
+            for (dst, src) in self.ledgers.iter_mut().zip(delta.ledgers.iter()) {
+                dst.merge_from(src);
+            }
+        }
+    }
+}
+
+/// Per-strategy bandit statistics for [`DiveBanditLedger`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiveArmStats {
+    /// Total dive invocations.
+    pub calls: u64,
+    /// Incumbents or feasible candidates found.
+    pub found: u64,
+    /// Cumulative raw work units spent.
+    pub total_work: u64,
+}
+
+/// Deterministic UCB-style multi-armed bandit selector over [`dive::DiveStrategy`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiveBanditLedger {
+    arms: [DiveArmStats; dive::DiveStrategy::COUNT],
+}
+
+impl DiveBanditLedger {
+    /// Creates an empty [`DiveBanditLedger`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            arms: [DiveArmStats {
+                calls: 0,
+                found: 0,
+                total_work: 0,
+            }; dive::DiveStrategy::COUNT],
+        }
+    }
+
+    /// Selects the next [`dive::DiveStrategy`] deterministically using empirical success rate,
+    /// exploration bonus, work efficiency, and `Guided` incumbent bonus.
+    #[must_use]
+    pub fn select(
+        &self,
+        has_root_point: bool,
+        nodes_processed: u64,
+        has_incumbent: bool,
+    ) -> dive::DiveStrategy {
+        let eligible = |s: dive::DiveStrategy| -> bool {
+            !(s == dive::DiveStrategy::Linesearch && (!has_root_point || nodes_processed == 0))
+        };
+
+        for s in dive::DiveStrategy::ALL {
+            if eligible(s) && self.arms.get(s.index()).is_some_and(|a| a.calls == 0) {
+                return s;
+            }
+        }
+
+        let total_calls: u64 = self.arms.iter().map(|a| a.calls).sum();
+        let total_work: u64 = self.arms.iter().map(|a| a.total_work).sum();
+        let avg_work = total_work.checked_div(total_calls.max(1)).unwrap_or(0);
+        let log2_p1 = u64::from(64_u32.saturating_sub(total_calls.leading_zeros())).max(1);
+
+        let mut best = (dive::DiveStrategy::Fractional, 0_u64, 0_u64);
+        let mut init = false;
+        for s in dive::DiveStrategy::ALL {
+            if !eligible(s) {
+                continue;
+            }
+            let Some(arm) = self.arms.get(s.index()) else {
+                continue;
+            };
+            let calls = arm.calls.max(1);
+            let rate = arm.found.saturating_mul(BANDIT_SCALE) / calls;
+            let explore = (log2_p1.saturating_mul(BANDIT_EXPLORE_NUM) / calls).isqrt();
+            let mean_work = arm.total_work / calls;
+            let eff = if avg_work > 0 && mean_work <= avg_work {
+                EFFICIENCY_BONUS.saturating_mul(avg_work - mean_work) / avg_work
+            } else {
+                0
+            };
+            let bonus = if has_incumbent && s == dive::DiveStrategy::Guided {
+                GUIDED_INCUMBENT_BONUS
+            } else {
+                0
+            };
+            let score = rate
+                .saturating_add(explore)
+                .saturating_add(eff)
+                .saturating_add(bonus);
+            let replace = !init
+                || score > best.1
+                || (score == best.1
+                    && (arm.calls < best.2 || (arm.calls == best.2 && s.index() < best.0.index())));
+            if replace {
+                best = (s, score, arm.calls);
+                init = true;
+            }
+        }
+
+        best.0
+    }
+
+    /// Records the outcome and elapsed deterministic work for `strategy`.
+    pub fn record(&mut self, strategy: dive::DiveStrategy, elapsed_raw: u64, succeeded: bool) {
+        if let Some(arm) = self.arms.get_mut(strategy.index()) {
+            arm.calls = arm.calls.saturating_add(1);
+            arm.total_work = arm.total_work.saturating_add(elapsed_raw);
+            if succeeded {
+                arm.found = arm.found.saturating_add(1);
+            }
+        }
+    }
+
+    /// Returns statistics for `strategy`.
+    #[must_use]
+    pub fn stats(&self, strategy: dive::DiveStrategy) -> DiveArmStats {
+        self.arms.get(strategy.index()).copied().unwrap_or_default()
+    }
+}
+
+const fn base_cooldown(id: HeuristicId, cfg: &config::HeurConfig) -> u64 {
+    match id {
+        HeuristicId::Rounding | HeuristicId::Breakout => cfg.cooldowns.neighborhood.tail,
+        HeuristicId::ShiftPropagate | HeuristicId::RootSprint => cfg.cooldowns.root_tree.rapid,
+        HeuristicId::FeasibilityJump => cfg.cooldowns.root_tree.first_point,
+        HeuristicId::CutoffJump => cfg.cooldowns.root_tree.lp_jump,
+        HeuristicId::Diving | HeuristicId::FeasibilityPump => cfg.cooldowns.root_tree.dive,
+        HeuristicId::Rins => cfg.cooldowns.neighborhood.rins,
+        HeuristicId::Rens => cfg.cooldowns.neighborhood.tree_rens,
+        HeuristicId::LocalBranching | HeuristicId::Proximity => cfg.cooldowns.neighborhood.rins,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::clock;
+    use milp_exact::number;
+
+    use crate::config;
+    use crate::metrics;
+    use crate::primal::dive;
+    use crate::schedule::heuristics;
+
+    #[test]
+    fn clock_frame_metering_records_exact_work_and_adapts_to_stall_and_lp_pressure() {
+        let cfg = config::HeurConfig::default();
+        let mut mgr = heuristics::HeuristicManager::new();
+        let mut tel =
+            metrics::SearchMetrics::new(clock::FamilyWeights::default(), cfg.pace.lp_floor);
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+
+        // Metered execution records actual frame elapsed work rather than pre-run guesses.
+        let (elapsed, outcome, val) = mgr.execute_metered(
+            heuristics::HeuristicId::Diving,
+            &mut clk,
+            1_000,
+            0,
+            |frame| {
+                frame.record(clock::CounterFamily::Polish, 42);
+                (heuristics::HeuristicOutcome::NoProgress, 7_u32)
+            },
+        );
+        assert_eq!(elapsed, 42);
+        assert_eq!(outcome, heuristics::HeuristicOutcome::NoProgress);
+        assert_eq!(val, 7);
+        assert_eq!(
+            mgr.ledger(heuristics::HeuristicId::Diving).total_work_raw(),
+            42
+        );
+        assert_eq!(
+            mgr.ledger(heuristics::HeuristicId::Diving)
+                .consecutive_misses(),
+            1
+        );
+
+        // Stall shrinks cooldown; high LP pressure shifts away from LP-heavy toward LP-free.
+        let base_dive = mgr.effective_cooldown(heuristics::HeuristicId::Diving, &tel, true, &cfg);
+        let mut d_press = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
+        d_press.record_node_lp(20_000);
+        d_press.record_heur_lp(metrics::Phase::TreeHeuristics, 80_000);
+        tel.commit_barrier_epoch(
+            [d_press],
+            Some(number::Rational::from(5)),
+            Some(number::Rational::from(10)),
+        );
+        // After improvement stall=0, high LP pressure increases Diving cooldown relative to base.
+        let pressured_dive =
+            mgr.effective_cooldown(heuristics::HeuristicId::Diving, &tel, true, &cfg);
+        assert!(pressured_dive > base_dive);
+
+        // Two stall epochs without improvement shrink cooldown.
+        tel.commit_barrier_epoch([], None, None);
+        tel.commit_barrier_epoch([], None, None);
+        assert_eq!(tel.stall_epochs(), 2);
+        let stalled_dive =
+            mgr.effective_cooldown(heuristics::HeuristicId::Diving, &tel, true, &cfg);
+        assert!(stalled_dive < pressured_dive);
+
+        // Progress resets consecutive misses.
+        mgr.record_progress(heuristics::ProgressSignal::IncumbentFound);
+        assert_eq!(
+            mgr.ledger(heuristics::HeuristicId::Diving)
+                .consecutive_misses(),
+            0
+        );
+    }
+
+    #[test]
+    fn dive_bandit_rotates_unseen_and_biases_winners() {
+        let mut bandit = heuristics::DiveBanditLedger::new();
+        assert_eq!(
+            bandit.select(false, 0, false),
+            dive::DiveStrategy::Fractional
+        );
+        bandit.record(dive::DiveStrategy::Fractional, 500, false);
+        assert_eq!(
+            bandit.select(false, 0, false),
+            dive::DiveStrategy::Coefficient
+        );
+        bandit.record(dive::DiveStrategy::Coefficient, 500, true);
+        assert_eq!(
+            bandit.select(true, 1, false),
+            dive::DiveStrategy::VectorLength
+        );
+        bandit.record(dive::DiveStrategy::VectorLength, 500, false);
+        assert_eq!(
+            bandit.select(true, 1, false),
+            dive::DiveStrategy::Linesearch
+        );
+        bandit.record(dive::DiveStrategy::Linesearch, 500, false);
+        assert_eq!(bandit.select(true, 1, false), dive::DiveStrategy::Guided);
+        bandit.record(dive::DiveStrategy::Guided, 500, false);
+        assert_eq!(
+            bandit.select(true, 1, false),
+            dive::DiveStrategy::Coefficient
+        );
+    }
+}

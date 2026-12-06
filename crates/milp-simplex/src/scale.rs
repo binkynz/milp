@@ -667,26 +667,28 @@ mod tests {
 
     use crate::engine::{self, settings};
     use crate::index::Key as _;
-    use crate::model::builder;
-    use crate::model::builder::fixture::{bounds, terms};
+    use crate::model::builder::{self, fixture};
     use crate::{outcome, row, scale, slot, solve};
 
     // used ∈ [0, 1] and spend ∈ [0, 10^8] linked by spend − 10^8·used ≤ 0, with spend ≥ 3·10^7, at
     // cost 1 per used: the optimum is used = 0.3 with spend at its floor.
     fn relief() -> (crate::model::Model, [crate::column::Id; 2]) {
         let mut builder = builder::Builder::new();
-        let used = builder.column(bounds(0, 1)).unwrap();
-        let spend = builder.column(bounds(0, 100_000_000)).unwrap();
+        let used = builder.column(fixture::bounds(0, 1)).unwrap();
+        let spend = builder.column(fixture::bounds(0, 100_000_000)).unwrap();
         builder
             .row(
-                terms([(spend, 1), (used, -100_000_000)]),
+                fixture::terms([(spend, 1), (used, -100_000_000)]),
                 row::Range::AtMost(0),
             )
             .unwrap();
         builder
-            .row(terms([(spend, 1)]), row::Range::AtLeast(30_000_000))
+            .row(
+                fixture::terms([(spend, 1)]),
+                row::Range::AtLeast(30_000_000),
+            )
             .unwrap();
-        let (builder, _) = builder.objective(terms([(used, 1)])).unwrap();
+        let (builder, _) = builder.objective(fixture::terms([(used, 1)])).unwrap();
 
         (builder.build(), [used, spend])
     }
@@ -714,12 +716,15 @@ mod tests {
     // x0 ∈ [0, 2^width] and x1 ∈ [0, 2^40] in x0 + x1 ≤ 1.
     fn wide(width: u32) -> (crate::model::Model, [slot::Var; 3]) {
         let mut builder = builder::Builder::new();
-        let first = builder.column(bounds(0, 1 << width)).unwrap();
-        let second = builder.column(bounds(0, 1 << 40)).unwrap();
+        let first = builder.column(fixture::bounds(0, 1 << width)).unwrap();
+        let second = builder.column(fixture::bounds(0, 1 << 40)).unwrap();
         builder
-            .row(terms([(first, 1), (second, 1)]), row::Range::AtMost(1))
+            .row(
+                fixture::terms([(first, 1), (second, 1)]),
+                row::Range::AtMost(1),
+            )
             .unwrap();
-        let (builder, _) = builder.objective(terms([(first, 1)])).unwrap();
+        let (builder, _) = builder.objective(fixture::terms([(first, 1)])).unwrap();
         let model = builder.build();
 
         let logical = slot::Var::from_slot(2);
@@ -765,11 +770,11 @@ mod tests {
             (1 << 14, scale::Width::Scaled, 11),
         ] {
             let mut builder = builder::Builder::new();
-            let column = builder.column(bounds(0, upper)).unwrap();
+            let column = builder.column(fixture::bounds(0, upper)).unwrap();
             builder
-                .row(terms([(column, 1)]), row::Range::AtMost(1))
+                .row(fixture::terms([(column, 1)]), row::Range::AtMost(1))
                 .unwrap();
-            let (builder, _) = builder.objective(terms([(column, 1)])).unwrap();
+            let (builder, _) = builder.objective(fixture::terms([(column, 1)])).unwrap();
             let scaling = scale::Scaling::new(&builder.build());
 
             assert_eq!(scaling.width(), width);
@@ -792,13 +797,18 @@ mod tests {
         };
         let scaling = |width: u32, steering: crate::column::Steering| {
             let mut builder = builder::Builder::new();
-            let narrow = builder.column(bounds(0, 1)).unwrap();
-            let free = builder.steered(bounds(0, 1 << width), steering).unwrap();
+            let narrow = builder.column(fixture::bounds(0, 1)).unwrap();
+            let free = builder
+                .steered(fixture::bounds(0, 1 << width), steering)
+                .unwrap();
             builder
-                .row(terms([(narrow, 1), (free, 1)]), row::Range::AtLeast(0))
+                .row(
+                    fixture::terms([(narrow, 1), (free, 1)]),
+                    row::Range::AtLeast(0),
+                )
                 .unwrap();
             let (builder, _) = builder
-                .objective(terms([(narrow, -1), (free, 32768)]))
+                .objective(fixture::terms([(narrow, -1), (free, 32768)]))
                 .unwrap();
             let model = builder.build();
             let scaling = scale::Scaling::new(&model);
@@ -864,20 +874,23 @@ mod tests {
         let mut builder = builder::Builder::new();
         let columns: Vec<crate::column::Id> = [1, 7, 1 << 14, 1 << 20, 1 << 26, 3, 1 << 30]
             .into_iter()
-            .map(|upper| builder.column(bounds(-upper, upper)).unwrap())
+            .map(|upper| builder.column(fixture::bounds(-upper, upper)).unwrap())
             .collect();
         let [first, second, _, fourth, _, _, last] = columns[..] else {
             panic!("{columns:?}");
         };
         builder
-            .row(terms([(first, 1), (fourth, -5)]), row::Range::AtMost(9))
+            .row(
+                fixture::terms([(first, 1), (fourth, -5)]),
+                row::Range::AtMost(9),
+            )
             .unwrap();
-        let (builder, _) = builder.objective(terms([(second, 1)])).unwrap();
+        let (builder, _) = builder.objective(fixture::terms([(second, 1)])).unwrap();
         let mut engine =
             engine::Engine::new(Arc::new(builder.build()), settings::Settings::default());
         let coefficients = [1_i64, -3, 1 << 12, 17, -(1 << 20), 2, 5];
         let row = |seed: usize| {
-            terms(
+            fixture::terms(
                 columns
                     .iter()
                     .enumerate()
@@ -909,7 +922,7 @@ mod tests {
             same(&engine);
         }
         engine
-            .append_row(terms([(last, 1)]), row::Range::AtLeast(-1))
+            .append_row(fixture::terms([(last, 1)]), row::Range::AtLeast(-1))
             .unwrap();
         same(&engine);
         for count in [1, 4] {
@@ -926,20 +939,23 @@ mod tests {
     #[test]
     fn equilibrated_balances_extreme_matrix_within_box_safe_clamps_and_appends() {
         let mut builder = builder::Builder::new();
-        let c0 = builder.column(bounds(0, 1)).unwrap();
-        let c1 = builder.column(bounds(0, 1)).unwrap();
-        let wide = builder.column(bounds(0, 1 << 40)).unwrap();
+        let c0 = builder.column(fixture::bounds(0, 1)).unwrap();
+        let c1 = builder.column(fixture::bounds(0, 1)).unwrap();
+        let wide = builder.column(fixture::bounds(0, 1 << 40)).unwrap();
         builder
             .row(
-                terms([(c0, 1 << 20), (c1, 1), (wide, 1 << 10)]),
+                fixture::terms([(c0, 1 << 20), (c1, 1), (wide, 1 << 10)]),
                 row::Range::AtMost(1 << 28),
             )
             .unwrap();
         builder
-            .row(terms([(c0, 1 << 20), (c1, 1)]), row::Range::AtLeast(0))
+            .row(
+                fixture::terms([(c0, 1 << 20), (c1, 1)]),
+                row::Range::AtLeast(0),
+            )
             .unwrap();
         let (builder, _) = builder
-            .objective(terms([(c0, 1), (c1, 2), (wide, 3)]))
+            .objective(fixture::terms([(c0, 1), (c1, 2), (wide, 3)]))
             .unwrap();
         let built = builder.build();
 
@@ -976,7 +992,7 @@ mod tests {
         );
         let before = engine.scaling().column_factor(slot::Var::from(c0));
         engine
-            .append_row(terms([(c0, 1), (c1, -1)]), row::Range::AtMost(1))
+            .append_row(fixture::terms([(c0, 1), (c1, -1)]), row::Range::AtMost(1))
             .unwrap();
         assert_eq!(engine.scaling().column_factor(slot::Var::from(c0)), before);
     }
@@ -989,16 +1005,22 @@ mod tests {
         // `Width::Narrow` to `Width::Scaled` (or `Wide` when steered) so `Vertex::check` runs, and
         // extreme row-exponent spreads must never overflow exact bound evaluation.
         let mut builder = builder::Builder::new();
-        let x0 = builder.column(bounds(0, 100)).unwrap();
-        let x1 = builder.column(bounds(0, 8192)).unwrap();
-        let x2 = builder.column(bounds(0, 8192)).unwrap();
+        let x0 = builder.column(fixture::bounds(0, 100)).unwrap();
+        let x1 = builder.column(fixture::bounds(0, 8192)).unwrap();
+        let x2 = builder.column(fixture::bounds(0, 8192)).unwrap();
         builder
-            .row(terms([(x0, 1), (x1, 1 << 30)]), row::Range::AtMost(0))
+            .row(
+                fixture::terms([(x0, 1), (x1, 1 << 30)]),
+                row::Range::AtMost(0),
+            )
             .unwrap();
         builder
-            .row(terms([(x0, 1), (x2, -(1 << 30))]), row::Range::AtLeast(100))
+            .row(
+                fixture::terms([(x0, 1), (x2, -(1 << 30))]),
+                row::Range::AtLeast(100),
+            )
             .unwrap();
-        let (builder, _) = builder.objective(terms([(x0, -1)])).unwrap();
+        let (builder, _) = builder.objective(fixture::terms([(x0, -1)])).unwrap();
         let built = Arc::new(builder.build());
         let eq = scale::Scaling::equilibrated(&built);
         assert!(
@@ -1036,21 +1058,24 @@ mod tests {
         // Extreme spread across rows stays evaluable without `Reading::Overflow` and `rebuild(&[], Keep)`
         // after `append_row` preserves `Start::Whole`.
         let mut spread = builder::Builder::new();
-        let s0 = spread.column(bounds(0, 1)).unwrap();
-        let s1 = spread.column(bounds(0, 1 << 40)).unwrap();
-        let s2 = spread.column(bounds(0, 1)).unwrap();
+        let s0 = spread.column(fixture::bounds(0, 1)).unwrap();
+        let s1 = spread.column(fixture::bounds(0, 1 << 40)).unwrap();
+        let s2 = spread.column(fixture::bounds(0, 1)).unwrap();
         spread
-            .row(terms([(s0, 1), (s1, 1 << 38)]), row::Range::AtMost(1 << 38))
+            .row(
+                fixture::terms([(s0, 1), (s1, 1 << 38)]),
+                row::Range::AtMost(1 << 38),
+            )
             .unwrap();
         spread
-            .row(terms([(s2, 1 << 38)]), row::Range::AtMost(1 << 38))
+            .row(fixture::terms([(s2, 1 << 38)]), row::Range::AtMost(1 << 38))
             .unwrap();
         let (spread, _) = spread
-            .objective(terms([(s0, -1), (s1, -1), (s2, -1)]))
+            .objective(fixture::terms([(s0, -1), (s1, -1), (s2, -1)]))
             .unwrap();
         let mut spread_engine = engine::Engine::new(Arc::new(spread.build()), eq_settings);
         spread_engine
-            .append_row(terms([(s0, 1)]), row::Range::AtMost(1))
+            .append_row(fixture::terms([(s0, 1)]), row::Range::AtMost(1))
             .unwrap();
         let opt = spread_engine
             .solve(solve::Request {
@@ -1073,13 +1098,15 @@ mod tests {
         // Asymmetric 2x2 with spread = 3 (<= 4): passes the spread guard so BoxRow col_exp = [0, 0]
         // is kept (4-pass equilibration would otherwise shift them to [1, -1]).
         let mut well = builder::Builder::new();
-        let w0 = well.column(bounds(0, 16)).unwrap();
-        let w1 = well.column(bounds(0, 16)).unwrap();
-        well.row(terms([(w0, 1), (w1, 8)]), row::Range::AtMost(16))
+        let w0 = well.column(fixture::bounds(0, 16)).unwrap();
+        let w1 = well.column(fixture::bounds(0, 16)).unwrap();
+        well.row(fixture::terms([(w0, 1), (w1, 8)]), row::Range::AtMost(16))
             .unwrap();
-        well.row(terms([(w0, 1), (w1, 1)]), row::Range::AtMost(16))
+        well.row(fixture::terms([(w0, 1), (w1, 1)]), row::Range::AtMost(16))
             .unwrap();
-        let (well, _) = well.objective(terms([(w0, -1), (w1, -1)])).unwrap();
+        let (well, _) = well
+            .objective(fixture::terms([(w0, -1), (w1, -1)]))
+            .unwrap();
         let well_model = well.build();
         let well_box = scale::Scaling::new(&well_model);
         let well_eq = scale::Scaling::equilibrated(&well_model);
@@ -1095,13 +1122,16 @@ mod tests {
         // Exact boundary spread = 4 still stays on BoxRow; spread = 5 equilibrates.
         for (coeff, expect_eq) in [(16_i64, false), (32_i64, true)] {
             let mut mat = builder::Builder::new();
-            let x0 = mat.column(bounds(0, 16)).unwrap();
-            let x1 = mat.column(bounds(0, 16)).unwrap();
-            mat.row(terms([(x0, 1), (x1, coeff)]), row::Range::AtMost(coeff))
+            let x0 = mat.column(fixture::bounds(0, 16)).unwrap();
+            let x1 = mat.column(fixture::bounds(0, 16)).unwrap();
+            mat.row(
+                fixture::terms([(x0, 1), (x1, coeff)]),
+                row::Range::AtMost(coeff),
+            )
+            .unwrap();
+            mat.row(fixture::terms([(x0, 1), (x1, 1)]), row::Range::AtMost(16))
                 .unwrap();
-            mat.row(terms([(x0, 1), (x1, 1)]), row::Range::AtMost(16))
-                .unwrap();
-            let (mat, _) = mat.objective(terms([(x0, -1), (x1, -1)])).unwrap();
+            let (mat, _) = mat.objective(fixture::terms([(x0, -1), (x1, -1)])).unwrap();
             let built = mat.build();
             let bx = scale::Scaling::new(&built);
             let eq = scale::Scaling::equilibrated(&built);

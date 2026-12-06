@@ -11,17 +11,21 @@
 //! - Erling D. Andersen, Knud D. Andersen (1995). Presolving in linear programming. Mathematical
 //!   Programming 71(2):221-245.
 
+mod builder;
+
 use std::fmt;
 
 use num_bigint::BigInt;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 use thiserror::Error;
 
+use milp_core::clock;
+use milp_core::domain;
 use milp_core::model::{column as core_column, level as core_level};
-use milp_core::{clock, domain, raw};
 use milp_lp::solver as lp_solver;
 
-use crate::{exact, model, options, solve};
+pub use self::builder::Builder;
+use crate::{exact, exec, model, solve};
 
 /// Opaque variable handle minted by [`Builder`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -108,10 +112,10 @@ pub struct Mark {
     inner: lp_solver::Mark,
 }
 
-/// Terminal verdict of an exact LP solve.
+/// Terminal status of an exact LP solve.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Verdict {
+pub enum Status {
     /// Exact primal optimal solution and matching dual certificate verified.
     Optimal,
     /// Proven infeasible (with an exact [`FarkasProof`] when verified).
@@ -130,10 +134,7 @@ pub enum Verdict {
     Unsolved,
 }
 
-/// Type alias for [`Verdict`].
-pub type Status = Verdict;
-
-impl Verdict {
+impl Status {
     const fn from_inner(v: lp_solver::LpVerdict) -> Self {
         match v {
             lp_solver::LpVerdict::Optimal => Self::Optimal,
@@ -149,7 +150,7 @@ impl Verdict {
     }
 }
 
-/// Exact Farkas infeasibility proof returned when [`Outcome::verdict`] is [`Verdict::Infeasible`].
+/// Exact Farkas infeasibility proof returned when [`Outcome::status`] is [`Status::Infeasible`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FarkasProof {
@@ -251,7 +252,7 @@ impl Ray {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outcome {
-    verdict: Verdict,
+    status: Status,
     objective: Option<exact::Rational>,
     bound: Option<exact::Rational>,
     primals: Option<Vec<exact::Rational>>,
@@ -278,7 +279,7 @@ impl Outcome {
         });
 
         Self {
-            verdict: Verdict::from_inner(inner.verdict()),
+            status: Status::from_inner(inner.verdict()),
             objective: inner
                 .objective()
                 .map(|r| exact::Rational::from_number(r.clone())),
@@ -294,16 +295,10 @@ impl Outcome {
         }
     }
 
-    /// Returns the terminal [`Verdict`].
-    #[must_use]
-    pub const fn verdict(&self) -> Verdict {
-        self.verdict
-    }
-
-    /// Returns the terminal [`Status`] (alias for [`Outcome::verdict`]).
+    /// Returns the terminal [`Status`].
     #[must_use]
     pub const fn status(&self) -> Status {
-        self.verdict
+        self.status
     }
 
     /// Returns the exact objective value in the caller's sense, if verified.
@@ -354,7 +349,7 @@ impl Outcome {
         self.reduced_costs.as_deref()
     }
 
-    /// Returns the exact [`FarkasProof`] when [`Outcome::verdict`] is [`Verdict::Infeasible`].
+    /// Returns the exact [`FarkasProof`] when [`Outcome::status`] is [`Status::Infeasible`].
     #[must_use]
     pub const fn farkas(&self) -> Option<&FarkasProof> {
         self.farkas.as_ref()
@@ -472,238 +467,23 @@ impl From<lp_solver::LpError> for Error {
     }
 }
 
-/// Incremental builder for a stateful warm-started [`Solver`].
-#[derive(Default)]
-pub struct Builder {
-    inner: lp_solver::LpBuilder,
-}
-
-impl fmt::Debug for Builder {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("lp::Builder").finish_non_exhaustive()
-    }
-}
-
-impl Builder {
-    /// Creates an empty LP builder.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Adds a continuous variable with explicit [`model::Bounds`].
-    pub fn add_var(&mut self, bounds: model::Bounds) -> Result<Var, Error> {
-        let lo = endpoint_from_opt(bounds.lower())?;
-        let hi = endpoint_from_opt(bounds.upper())?;
-
-        self.inner
-            .add_var(lo, hi)
-            .map(Var::from_inner)
-            .map_err(Error::from)
-    }
-
-    /// Adds a bounded continuous variable `lower <= x <= upper`.
-    pub fn add_bounded(&mut self, lower: i64, upper: i64) -> Result<Var, Error> {
-        let bounds = model::Bounds::between(lower, upper)?;
-        self.add_var(bounds)
-    }
-
-    /// Adds a non-negative continuous variable `x >= 0`.
-    pub fn add_nonnegative(&mut self) -> Result<Var, Error> {
-        self.add_var(model::Bounds::nonnegative())
-    }
-
-    /// Adds a free continuous variable `-inf < x < +inf`.
-    pub fn add_free(&mut self) -> Result<Var, Error> {
-        self.add_var(model::Bounds::free())
-    }
-
-    /// Adds a ranged linear constraint `range.lower <= sum(a_i * x_i) <= range.upper`.
-    pub fn add_row(
-        &mut self,
-        terms: impl IntoIterator<Item = (Var, i64)>,
-        range: model::Range,
-    ) -> Result<Row, Error> {
-        let domain_range = domain_range_from_model(range)?;
-        let mapped = terms.into_iter().map(|(v, c)| (v.to_inner(), c));
-
-        self.inner
-            .add_row(mapped, domain_range)
-            .map(Row::from_inner)
-            .map_err(Error::from)
-    }
-
-    /// Adds `sum(a_i * x_i) <= rhs`.
-    pub fn add_le(
-        &mut self,
-        terms: impl IntoIterator<Item = (Var, i64)>,
-        rhs: i64,
-    ) -> Result<Row, Error> {
-        self.add_row(terms, model::Range::at_most(rhs))
-    }
-
-    /// Adds `sum(a_i * x_i) >= rhs`.
-    pub fn add_ge(
-        &mut self,
-        terms: impl IntoIterator<Item = (Var, i64)>,
-        rhs: i64,
-    ) -> Result<Row, Error> {
-        self.add_row(terms, model::Range::at_least(rhs))
-    }
-
-    /// Adds `sum(a_i * x_i) == rhs`.
-    pub fn add_eq(
-        &mut self,
-        terms: impl IntoIterator<Item = (Var, i64)>,
-        rhs: i64,
-    ) -> Result<Row, Error> {
-        self.add_row(terms, model::Range::equal(rhs))
-    }
-
-    /// Adds `lower <= sum(a_i * x_i) <= upper`.
-    pub fn add_range(
-        &mut self,
-        terms: impl IntoIterator<Item = (Var, i64)>,
-        lower: i64,
-        upper: i64,
-    ) -> Result<Row, Error> {
-        let range = model::Range::between(lower, upper)?;
-        self.add_row(terms, range)
-    }
-
-    /// Adds `sum(a_i * x_i) <= rhs` over exact [`exact::Rational`] values.
-    pub fn add_le_rational(
-        &mut self,
-        terms: impl IntoIterator<Item = (Var, exact::Rational)>,
-        rhs: exact::Rational,
-    ) -> Result<Row, Error> {
-        self.inner
-            .add_le_rational(
-                terms
-                    .into_iter()
-                    .map(|(v, r)| (v.to_inner(), r.to_number())),
-                rhs.to_number(),
-            )
-            .map(Row::from_inner)
-            .map_err(Error::from)
-    }
-
-    /// Adds `sum(a_i * x_i) >= rhs` over exact [`exact::Rational`] values.
-    pub fn add_ge_rational(
-        &mut self,
-        terms: impl IntoIterator<Item = (Var, exact::Rational)>,
-        rhs: exact::Rational,
-    ) -> Result<Row, Error> {
-        self.inner
-            .add_ge_rational(
-                terms
-                    .into_iter()
-                    .map(|(v, r)| (v.to_inner(), r.to_number())),
-                rhs.to_number(),
-            )
-            .map(Row::from_inner)
-            .map_err(Error::from)
-    }
-
-    /// Adds `sum(a_i * x_i) == rhs` over exact [`exact::Rational`] values.
-    pub fn add_eq_rational(
-        &mut self,
-        terms: impl IntoIterator<Item = (Var, exact::Rational)>,
-        rhs: exact::Rational,
-    ) -> Result<Row, Error> {
-        self.inner
-            .add_eq_rational(
-                terms
-                    .into_iter()
-                    .map(|(v, r)| (v.to_inner(), r.to_number())),
-                rhs.to_number(),
-            )
-            .map(Row::from_inner)
-            .map_err(Error::from)
-    }
-
-    /// Adds `sum(a_i * x_i) <= rhs` over exact [`exact::Decimal`] values.
-    pub fn add_le_decimal(
-        &mut self,
-        terms: impl IntoIterator<Item = (Var, exact::Decimal)>,
-        rhs: exact::Decimal,
-    ) -> Result<Row, Error> {
-        self.add_le_rational(
-            terms.into_iter().map(|(v, d)| (v, d.to_rational())),
-            rhs.to_rational(),
-        )
-    }
-
-    /// Adds `sum(a_i * x_i) >= rhs` over exact [`exact::Decimal`] values.
-    pub fn add_ge_decimal(
-        &mut self,
-        terms: impl IntoIterator<Item = (Var, exact::Decimal)>,
-        rhs: exact::Decimal,
-    ) -> Result<Row, Error> {
-        self.add_ge_rational(
-            terms.into_iter().map(|(v, d)| (v, d.to_rational())),
-            rhs.to_rational(),
-        )
-    }
-
-    /// Adds `sum(a_i * x_i) == rhs` over exact [`exact::Decimal`] values.
-    pub fn add_eq_decimal(
-        &mut self,
-        terms: impl IntoIterator<Item = (Var, exact::Decimal)>,
-        rhs: exact::Decimal,
-    ) -> Result<Row, Error> {
-        self.add_eq_rational(
-            terms.into_iter().map(|(v, d)| (v, d.to_rational())),
-            rhs.to_rational(),
-        )
-    }
-
-    /// Sets the linear objective with zero constant offset.
-    pub fn set_objective(
-        &mut self,
-        sense: model::Sense,
-        terms: impl IntoIterator<Item = (Var, i64)>,
-    ) -> Result<(), Error> {
-        self.set_objective_with_offset(sense, terms, 0)
-    }
-
-    /// Sets the linear objective with exact integer constant `offset`.
-    pub fn set_objective_with_offset(
-        &mut self,
-        sense: model::Sense,
-        terms: impl IntoIterator<Item = (Var, i64)>,
-        offset: i64,
-    ) -> Result<(), Error> {
-        let raw_sense = match sense {
-            model::Sense::Minimize => raw::RawSense::Minimize,
-            model::Sense::Maximize => raw::RawSense::Maximize,
-        };
-        let mapped = terms.into_iter().map(|(v, c)| (v.to_inner(), c));
-
-        self.inner
-            .set_objective_with_offset(raw_sense, mapped, offset)
-            .map_err(Error::from)
-    }
-
-    /// Finalizes the LP and constructs a stateful warm-started [`Solver`].
-    pub fn build(self) -> Result<Solver, Error> {
-        let inner = self.inner.build()?;
-        let model_vars = inner.num_vars();
-        let model_rows = inner.num_rows();
-
-        Ok(Solver {
-            inner,
-            model_vars,
-            model_rows,
-        })
-    }
-}
-
 /// Stateful incremental warm-started exact dual simplex LP solver.
 pub struct Solver {
     inner: lp_solver::LpSolver,
     model_vars: usize,
     model_rows: usize,
+}
+
+impl Solver {
+    pub(crate) fn from_inner(inner: lp_solver::LpSolver) -> Self {
+        let model_vars = inner.num_vars();
+        let model_rows = inner.num_rows();
+        Self {
+            inner,
+            model_vars,
+            model_rows,
+        }
+    }
 }
 
 impl fmt::Debug for Solver {
@@ -820,12 +600,10 @@ impl Solver {
         let orig_offset = i64::try_from(orig_offset_i128).map_err(|_| Error::Overflow)?;
         b.set_objective_with_offset(sense, obj_terms, orig_offset)?;
 
-        let inner = b.inner.build()?;
-        Ok(Self {
-            inner,
-            model_vars: mdl.num_vars(),
-            model_rows: mdl.num_rows(),
-        })
+        let mut built = b.build()?;
+        built.model_vars = mdl.num_vars();
+        built.model_rows = mdl.num_rows();
+        Ok(built)
     }
 
     /// Maps a [`model::Var`] from the source [`model::Model`] to its [`Var`] handle in this solver.
@@ -927,7 +705,7 @@ impl Solver {
         terms: impl IntoIterator<Item = (Var, i64)>,
         range: model::Range,
     ) -> Result<Row, Error> {
-        let domain_range = domain_range_from_model(range)?;
+        let domain_range = builder::domain_range_from_model(range)?;
         let mapped = terms.into_iter().map(|(v, c)| (v.to_inner(), c));
 
         self.inner
@@ -1026,11 +804,11 @@ impl Solver {
         Ok(Outcome::from_inner(&out))
     }
 
-    /// Solves the current LP while polling a cooperative [`options::CancelToken`].
+    /// Solves the current LP while polling a cooperative [`exec::CancelToken`].
     pub fn solve_with_cancel(
         &mut self,
         max_pivots: u32,
-        cancel: &options::CancelToken,
+        cancel: &exec::CancelToken,
     ) -> Result<Outcome, Error> {
         let mut clock =
             clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
@@ -1044,30 +822,12 @@ impl Solver {
     }
 }
 
-fn endpoint_from_opt(value: Option<i64>) -> Result<domain::Endpoint, Error> {
-    match value {
-        Some(v) => domain::Endpoint::finite_checked(v)
-            .map_err(|_| Error::Bounds(model::BoundsError::LimitExceeded { bound: v })),
-        None => Ok(domain::Endpoint::Free),
-    }
-}
-
 fn bounds_from_sides(lower: Option<i64>, upper: Option<i64>) -> Result<model::Bounds, Error> {
     match (lower, upper) {
         (Some(lo), Some(hi)) => model::Bounds::between(lo, hi).map_err(Error::from),
         (Some(lo), None) => model::Bounds::at_least(lo).map_err(Error::from),
         (None, Some(hi)) => model::Bounds::at_most(hi).map_err(Error::from),
         (None, None) => Ok(model::Bounds::free()),
-    }
-}
-
-fn domain_range_from_model(range: model::Range) -> Result<domain::Range, Error> {
-    match (range.lower(), range.upper()) {
-        (Some(lo), Some(hi)) if lo == hi => Ok(domain::Range::Equal(lo)),
-        (Some(lo), Some(hi)) => domain::Range::between(lo, hi).map_err(|_| Error::CrossedRange),
-        (Some(lo), None) => Ok(domain::Range::AtLeast(lo)),
-        (None, Some(hi)) => Ok(domain::Range::AtMost(hi)),
-        (None, None) => Err(Error::CrossedRange),
     }
 }
 

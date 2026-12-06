@@ -1067,7 +1067,7 @@ impl fmt::Debug for Touched {
 
 #[cfg(test)]
 mod tests {
-    use crate::counter::{self, Hidden};
+    use crate::counter;
 
     #[test]
     fn an_exponent_outside_the_buckets_is_counted_at_the_nearer_end() {
@@ -1087,11 +1087,11 @@ mod tests {
     // absorbing in either grouping gives the same total.
     #[test]
     fn absorbing_hidden_counts_sums_them_and_keeps_the_largest_pair() {
-        let part = |largest: f64, hiding: f64, failed: u64| Hidden {
+        let part = |largest: f64, hiding: f64, failed: u64| counter::Hidden {
             failed,
             largest: largest.to_bits(),
             largest_hiding: hiding.to_bits(),
-            ..Hidden::default()
+            ..counter::Hidden::default()
         };
         let (a, b, c) = (part(2.0, 8.0, 1), part(5.0, 4.0, 2), part(3.0, 16.0, 4));
 

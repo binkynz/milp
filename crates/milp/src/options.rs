@@ -1,7 +1,8 @@
-//! Solver configuration, checked value types, execution policies, cancellation tokens, presets,
-//! and compile-time literal macros.
+//! Solver configuration, checked value types, execution policies, presets, and compile-time
+//! literal macros.
 //!
-//! Configuration structs expose transparent, checked public fields so every option is directly
+//! Configuration structs expose transparent, checked public fields organized by role
+//! ([`Limits`], [`Strategy`], [`Runtime`], and per-level overrides) so every option is directly
 //! inspectable and invalid ranges are rejected at construction time (or at compile time via the
 //! literal macros).
 //!
@@ -13,60 +14,78 @@ mod values;
 
 use std::collections::BTreeMap;
 
-use milp_core::clock;
-
 pub use self::values::{
     MemoryLimitError, ProofMemoryLimit, TimeLimit, TimeLimitError, ToleranceError, ToleranceRatio,
     TreeMemoryLimit, WorkTicks, WorkTicksError,
 };
 use crate::{exec, model};
 
-/// Cooperative thread-safe cancellation token shared across solver threads and callers.
-///
-/// Calling [`CancelToken::cancel`] signals the solver to halt promptly at the next deterministic
-/// yield point without affecting any already-completed prefix.
-#[derive(Clone, Debug, Default)]
-pub struct CancelToken {
-    inner: clock::CancelToken,
-}
-
-impl CancelToken {
-    /// Creates a new unsignaled cancellation token.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Signals cooperative cancellation to any solve observing this token.
-    pub fn cancel(&self) {
-        self.inner.cancel();
-    }
-
-    /// Returns `true` if [`CancelToken::cancel`] has been called on this token or any clone.
-    #[must_use]
-    pub fn is_cancelled(&self) -> bool {
-        self.inner.is_cancelled()
-    }
-
-    pub(crate) const fn as_core(&self) -> &clock::CancelToken {
-        &self.inner
-    }
-}
-
-/// Standard solver options with transparent, checked public fields.
-///
-/// Every setting is visible directly on this struct. Setting [`Options::time_limit`] adds a
-/// wall-clock safety net that can make stopping points machine-dependent; with `time_limit: None`
-/// and `cancel: None`, solving is strictly deterministic for a given `seed` and worker count.
+/// Deterministic work, wall-clock, and tree-memory limits for [`Options`].
 #[non_exhaustive]
-#[derive(Clone, Debug)]
-pub struct Options {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
     /// Deterministic work budget for the solve.
     pub budget: Budget,
     /// Optional wall-clock safety-net limit (`None` preserves strict machine-independent determinism).
     pub time_limit: Option<TimeLimit>,
     /// Memory cap for branch-and-bound tree storage.
     pub tree_memory: TreeMemoryLimit,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            budget: Budget::Unlimited,
+            time_limit: None,
+            tree_memory: TreeMemoryLimit::DEFAULT,
+        }
+    }
+}
+
+impl Limits {
+    /// Creates default limits (`Unlimited` work budget, no time limit, default tree memory).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            budget: Budget::Unlimited,
+            time_limit: None,
+            tree_memory: TreeMemoryLimit::DEFAULT,
+        }
+    }
+
+    /// Returns these limits with the deterministic work `budget` set.
+    #[must_use]
+    pub const fn with_budget(mut self, budget: Budget) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// Returns these limits with a wall-clock safety-net `limit`.
+    #[must_use]
+    pub const fn with_time_limit(mut self, limit: TimeLimit) -> Self {
+        self.time_limit = Some(limit);
+        self
+    }
+
+    /// Returns these limits with the wall-clock safety-net limit cleared.
+    #[must_use]
+    pub const fn without_time_limit(mut self) -> Self {
+        self.time_limit = None;
+        self
+    }
+
+    /// Returns these limits with the branch-and-bound tree memory `limit` set.
+    #[must_use]
+    pub const fn with_tree_memory(mut self, limit: TreeMemoryLimit) -> Self {
+        self.tree_memory = limit;
+        self
+    }
+}
+
+/// Algorithmic presolve, cutting-plane, heuristic, warm-start, and pure-LP dispatch settings.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Strategy {
     /// Exact primal presolve configuration.
     pub presolve: Presolve,
     /// Cutting-plane family configuration.
@@ -75,38 +94,141 @@ pub struct Options {
     pub heuristics: Heuristics,
     /// How caller-supplied warm starts are validated before search.
     pub warm_start_policy: WarmStartPolicy,
+    /// Dispatch policy for pure-continuous single-level problems.
+    pub pure_lp_dispatch: PureLpDispatch,
+}
+
+impl Strategy {
+    /// Creates calibrated default solver strategy settings.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            presolve: Presolve::Enabled,
+            cuts: Cuts::Standard,
+            heuristics: Heuristics::Standard,
+            warm_start_policy: WarmStartPolicy::Strict,
+            pure_lp_dispatch: PureLpDispatch::Auto,
+        }
+    }
+
+    /// Returns this strategy with primal heuristics disabled (`Heuristics::Off`).
+    #[must_use]
+    pub const fn search_only() -> Self {
+        Self {
+            heuristics: Heuristics::Off,
+            ..Self::new()
+        }
+    }
+
+    /// Returns this strategy with the primal presolve mode set.
+    #[must_use]
+    pub const fn with_presolve(mut self, presolve: Presolve) -> Self {
+        self.presolve = presolve;
+        self
+    }
+
+    /// Returns this strategy with the cutting-plane mode set.
+    #[must_use]
+    pub const fn with_cuts(mut self, cuts: Cuts) -> Self {
+        self.cuts = cuts;
+        self
+    }
+
+    /// Returns this strategy with the primal heuristic pipeline mode set.
+    #[must_use]
+    pub const fn with_heuristics(mut self, heuristics: Heuristics) -> Self {
+        self.heuristics = heuristics;
+        self
+    }
+
+    /// Returns this strategy with the warm-start validation `policy` set.
+    #[must_use]
+    pub const fn with_warm_start_policy(mut self, policy: WarmStartPolicy) -> Self {
+        self.warm_start_policy = policy;
+        self
+    }
+
+    /// Sets whether pure-continuous single-level models bypass branch-and-cut via dual simplex.
+    #[must_use]
+    pub const fn with_pure_lp_dispatch(mut self, dispatch: PureLpDispatch) -> Self {
+        self.pure_lp_dispatch = dispatch;
+        self
+    }
+}
+
+/// Worker execution backend, deterministic seed, and cooperative cancellation configuration.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default)]
+pub struct Runtime {
     /// Worker execution policy (`Inline`, `Dedicated`, or caller-owned `ThreadPool`).
     pub execution: exec::Execution,
     /// Deterministic pseudo-random steering seed.
     pub seed: u64,
     /// Optional cooperative cancellation token.
-    pub cancel: Option<CancelToken>,
+    pub cancel: Option<exec::CancelToken>,
+}
+
+impl Runtime {
+    /// Creates default inline runtime settings (`Execution::Inline`, `seed = 0`, `cancel = None`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            execution: exec::Execution::Inline,
+            seed: 0,
+            cancel: None,
+        }
+    }
+
+    /// Returns this runtime configuration with the worker `execution` policy set.
+    #[must_use]
+    pub fn with_execution(mut self, execution: exec::Execution) -> Self {
+        self.execution = execution;
+        self
+    }
+
+    /// Returns this runtime configuration with the deterministic pseudo-random `seed` set.
+    #[must_use]
+    pub const fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Returns this runtime configuration with a cooperative cancellation `token` attached.
+    #[must_use]
+    pub fn with_cancel(mut self, token: exec::CancelToken) -> Self {
+        self.cancel = Some(token);
+        self
+    }
+
+    /// Returns this runtime configuration with any cooperative cancellation token cleared.
+    #[must_use]
+    pub fn without_cancel(mut self) -> Self {
+        self.cancel = None;
+        self
+    }
+}
+
+/// Standard solver options with transparent, checked public fields grouped into four cohesive
+/// records: [`Options::limits`], [`Options::strategy`], [`Options::runtime`], and
+/// [`Options::level_overrides`].
+///
+/// Setting `limits.time_limit` adds a wall-clock safety net that can make stopping points
+/// machine-dependent; with `limits.time_limit = None` and `runtime.cancel = None`, solving is
+/// strictly deterministic for a given `runtime.seed` and worker count.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// Deterministic work, time, and tree-memory limits.
+    pub limits: Limits,
+    /// Presolve, cuts, heuristics, warm-start, and pure-LP dispatch strategy.
+    pub strategy: Strategy,
+    /// Execution backend, deterministic seed, and cooperative cancellation token.
+    pub runtime: Runtime,
     /// Per-level option overrides keyed by [`model::LevelId`].
     ///
     /// Unknown keys fail fast with [`crate::solve::SolveError::UnknownLevelOverride`]. Overrides
     /// apply cleanly to both single-level and multi-level lexicographic models.
     pub level_overrides: BTreeMap<model::LevelId, LevelOptions>,
-    /// Dispatch policy for pure-continuous single-level problems.
-    pub pure_lp_dispatch: PureLpDispatch,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            budget: Budget::Unlimited,
-            time_limit: None,
-            tree_memory: TreeMemoryLimit::DEFAULT,
-            presolve: Presolve::Enabled,
-            cuts: Cuts::Standard,
-            heuristics: Heuristics::Standard,
-            warm_start_policy: WarmStartPolicy::Strict,
-            execution: exec::Execution::Inline,
-            seed: 0,
-            cancel: None,
-            level_overrides: BTreeMap::new(),
-            pure_lp_dispatch: PureLpDispatch::Auto,
-        }
-    }
 }
 
 impl Options {
@@ -120,7 +242,7 @@ impl Options {
     #[must_use]
     pub fn search_only() -> Self {
         Self {
-            heuristics: Heuristics::Off,
+            strategy: Strategy::search_only(),
             ..Self::default()
         }
     }
@@ -140,89 +262,89 @@ impl Options {
     ///     .with_budget(options::Budget::Ticks(options::work_ticks!(10_000)))
     ///     .with_cuts(options::Cuts::Aggressive)
     ///     .with_presolve(options::Presolve::Disabled);
-    /// assert_eq!(opts.cuts, options::Cuts::Aggressive);
-    /// assert_eq!(opts.presolve, options::Presolve::Disabled);
+    /// assert_eq!(opts.strategy.cuts, options::Cuts::Aggressive);
+    /// assert_eq!(opts.strategy.presolve, options::Presolve::Disabled);
     /// ```
     #[must_use]
     pub const fn with_budget(mut self, budget: Budget) -> Self {
-        self.budget = budget;
+        self.limits.budget = budget;
         self
     }
 
     /// Returns these options with a wall-clock safety-net `limit`.
     #[must_use]
     pub const fn with_time_limit(mut self, limit: TimeLimit) -> Self {
-        self.time_limit = Some(limit);
+        self.limits.time_limit = Some(limit);
         self
     }
 
     /// Returns these options with the wall-clock safety-net limit cleared.
     #[must_use]
     pub const fn without_time_limit(mut self) -> Self {
-        self.time_limit = None;
+        self.limits.time_limit = None;
         self
     }
 
     /// Returns these options with the branch-and-bound tree memory `limit` set.
     #[must_use]
     pub const fn with_tree_memory(mut self, limit: TreeMemoryLimit) -> Self {
-        self.tree_memory = limit;
+        self.limits.tree_memory = limit;
         self
     }
 
     /// Returns these options with the primal presolve mode set.
     #[must_use]
     pub const fn with_presolve(mut self, presolve: Presolve) -> Self {
-        self.presolve = presolve;
+        self.strategy.presolve = presolve;
         self
     }
 
     /// Returns these options with the cutting-plane mode set.
     #[must_use]
     pub const fn with_cuts(mut self, cuts: Cuts) -> Self {
-        self.cuts = cuts;
+        self.strategy.cuts = cuts;
         self
     }
 
     /// Returns these options with the primal heuristic pipeline mode set.
     #[must_use]
     pub const fn with_heuristics(mut self, heuristics: Heuristics) -> Self {
-        self.heuristics = heuristics;
+        self.strategy.heuristics = heuristics;
         self
     }
 
     /// Returns these options with the warm-start validation `policy` set.
     #[must_use]
     pub const fn with_warm_start_policy(mut self, policy: WarmStartPolicy) -> Self {
-        self.warm_start_policy = policy;
+        self.strategy.warm_start_policy = policy;
         self
     }
 
     /// Returns these options with the worker `execution` policy set.
     #[must_use]
     pub fn with_execution(mut self, execution: exec::Execution) -> Self {
-        self.execution = execution;
+        self.runtime.execution = execution;
         self
     }
 
     /// Returns these options with the deterministic pseudo-random `seed` set.
     #[must_use]
     pub const fn with_seed(mut self, seed: u64) -> Self {
-        self.seed = seed;
+        self.runtime.seed = seed;
         self
     }
 
     /// Returns these options with a cooperative cancellation `token` attached.
     #[must_use]
-    pub fn with_cancel(mut self, token: CancelToken) -> Self {
-        self.cancel = Some(token);
+    pub fn with_cancel(mut self, token: exec::CancelToken) -> Self {
+        self.runtime.cancel = Some(token);
         self
     }
 
     /// Returns these options with any cooperative cancellation token cleared.
     #[must_use]
     pub fn without_cancel(mut self) -> Self {
-        self.cancel = None;
+        self.runtime.cancel = None;
         self
     }
 
@@ -236,7 +358,7 @@ impl Options {
     /// Sets whether pure-continuous single-level models bypass branch-and-cut via dual simplex.
     #[must_use]
     pub const fn with_pure_lp_dispatch(mut self, dispatch: PureLpDispatch) -> Self {
-        self.pure_lp_dispatch = dispatch;
+        self.strategy.pure_lp_dispatch = dispatch;
         self
     }
 }
@@ -332,7 +454,7 @@ pub struct CertifiedOptions {
     /// Deterministic pseudo-random steering seed.
     pub seed: u64,
     /// Optional cooperative cancellation token.
-    pub cancel: Option<CancelToken>,
+    pub cancel: Option<exec::CancelToken>,
 }
 
 impl CertifiedOptions {
@@ -395,7 +517,7 @@ impl CertifiedOptions {
 
     /// Returns these certified options with a cooperative cancellation `token` attached.
     #[must_use]
-    pub fn with_cancel(mut self, token: CancelToken) -> Self {
+    pub fn with_cancel(mut self, token: exec::CancelToken) -> Self {
         self.cancel = Some(token);
         self
     }
@@ -424,7 +546,7 @@ pub enum Budget {
     #[default]
     Unlimited,
     /// Single deterministic work limit specified in checked [`WorkTicks`] (1:1 raw work units
-    /// matching [`crate::solve::Stats::work_units`]).
+    /// matching [`crate::solve::WorkStats::work_units`]).
     Ticks(WorkTicks),
 }
 
@@ -642,7 +764,7 @@ mod tests {
             .with_cuts(options::Cuts::Off)
             .with_heuristics(options::Heuristics::Off);
         let workers = exec::WorkerCount::new(2).unwrap();
-        let token = options::CancelToken::new();
+        let token = exec::CancelToken::new();
 
         let opts = options::Options::default()
             .with_budget(budget)
@@ -657,21 +779,21 @@ mod tests {
             .with_cancel(token.clone())
             .with_level_override(level0, lvl_opts.clone());
 
-        assert_eq!(opts.budget, budget);
-        assert_eq!(opts.time_limit, Some(limit));
-        assert_eq!(opts.tree_memory, tree_mem);
-        assert_eq!(opts.presolve, options::Presolve::Disabled);
-        assert_eq!(opts.cuts, options::Cuts::Aggressive);
-        assert_eq!(opts.heuristics, options::Heuristics::Off);
+        assert_eq!(opts.limits.budget, budget);
+        assert_eq!(opts.limits.time_limit, Some(limit));
+        assert_eq!(opts.limits.tree_memory, tree_mem);
+        assert_eq!(opts.strategy.presolve, options::Presolve::Disabled);
+        assert_eq!(opts.strategy.cuts, options::Cuts::Aggressive);
+        assert_eq!(opts.strategy.heuristics, options::Heuristics::Off);
         assert_eq!(
-            opts.warm_start_policy,
+            opts.strategy.warm_start_policy,
             options::WarmStartPolicy::IgnoreInvalid
         );
-        assert_eq!(opts.execution.workers(), workers);
-        assert_eq!(opts.seed, 42);
-        assert!(opts.cancel.is_some());
+        assert_eq!(opts.runtime.execution.workers(), workers);
+        assert_eq!(opts.runtime.seed, 42);
+        assert!(opts.runtime.cancel.is_some());
         assert_eq!(opts.level_overrides.get(&level0), Some(&lvl_opts));
-        assert_eq!(opts.without_time_limit().time_limit, None);
+        assert_eq!(opts.without_time_limit().limits.time_limit, None);
 
         let cert = options::CertifiedOptions::new(options::memory_limit!(16 MiB))
             .with_budget(budget)

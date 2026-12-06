@@ -13,7 +13,7 @@ use milp_core::{check, clock, exec as core_exec, model::problem, raw, scale};
 use milp_exact::decimal;
 use milp_format::mps;
 use milp_mip::config::types as config_types;
-use milp_mip::{config, executive, lex};
+use milp_mip::{config, solve};
 use milp_testkit::manifest;
 /// Request parameters for solving a single MIPLIB 2017 benchmark instance.
 #[non_exhaustive]
@@ -191,13 +191,13 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
     cfg.execution = cfg_exec;
 
     let cancel = clock::CancelToken::new();
-    let solve_opts = lex::SolveOptions::new()
+    let solve_opts = solve::SolveOptions::new()
         .with_execution(core_exec)
         .with_raw(Arc::clone(&raw_arc), Arc::clone(&rescale))
         .with_cancel(cancel.clone());
 
     let (lex_res, timed_out) = crate::run_with_timeout(req.timeout, &cancel, || {
-        lex::LexOrchestrator::new().solve(mip_problem, &cfg, &solve_opts)
+        solve::LexOrchestrator::new().solve(mip_problem, &cfg, &solve_opts)
     });
 
     let lex_out = match lex_res {
@@ -215,14 +215,14 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
         }
     };
 
-    let status = match lex_out.verdict {
-        executive::LevelVerdict::Optimal => "optimal",
-        executive::LevelVerdict::Infeasible => "infeasible",
-        executive::LevelVerdict::Unbounded => "unbounded",
-        executive::LevelVerdict::InfeasibleOrUnbounded => "infeasible-or-unbounded",
-        executive::LevelVerdict::Feasible => "feasible",
-        executive::LevelVerdict::Unknown
-            if timed_out || lex_out.stop_reason == executive::StopReason::Cancelled =>
+    let status = match lex_out.verdict() {
+        solve::LevelVerdict::Optimal => "optimal",
+        solve::LevelVerdict::Infeasible => "infeasible",
+        solve::LevelVerdict::Unbounded => "unbounded",
+        solve::LevelVerdict::InfeasibleOrUnbounded => "infeasible-or-unbounded",
+        solve::LevelVerdict::Feasible => "feasible",
+        solve::LevelVerdict::Unknown
+            if timed_out || lex_out.stop_reason() == solve::StopReason::Cancelled =>
         {
             "timeout"
         }
@@ -230,6 +230,7 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
     };
 
     let objective = lex_out
+        .levels
         .level_values
         .first()
         .and_then(|v| rescale.unscale_objective(0, v).ok())
@@ -237,6 +238,7 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
     let bound = match status {
         "infeasible" | "unbounded" => None,
         _ => lex_out
+            .levels
             .dual_bounds
             .first()
             .and_then(Option::as_ref)
@@ -244,7 +246,7 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
             .map(|r| r.to_big_rational()),
     };
 
-    let unscaled_primals = match &lex_out.incumbent {
+    let unscaled_primals = match lex_out.incumbent() {
         Some(inc) => match rescale.unscale_primal(&inc.candidate.values) {
             Ok(vals) => Some(vals),
             Err(err) => {
@@ -353,8 +355,8 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
         bound: fmt_rat(bound.as_ref()),
         published: published_str,
         check: check_str,
-        work: lex_out.telemetry.total_raw(),
-        nodes: lex_out.telemetry.nodes_processed(),
+        work: lex_out.metrics.total_raw(),
+        nodes: lex_out.metrics.nodes_processed(),
         pivots: 0,
         wall_ms: started.elapsed().as_millis(),
         detail,

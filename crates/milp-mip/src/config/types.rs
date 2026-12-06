@@ -658,3 +658,97 @@ impl CertifiedMode {
         matches!(self, Self::On { .. })
     }
 }
+
+/// Policy governing dimension-adaptive cutting-plane family augmentation at the root and in
+/// search nodes.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CutFamilyBoost {
+    /// Augment enabled cut families by matrix shape when cutting planes are active:
+    /// - enable `StrongCg` and `Implied` when working row count is `<= compact_row_limit`;
+    /// - enable `StrongCg` at the root when `cols >= wide_col_min && rows <= wide_row_limit`.
+    Adaptive {
+        /// Maximum working-problem row count enabling `StrongCg` and `Implied` (default `128`).
+        compact_row_limit: usize,
+        /// Minimum working-problem column count enabling root `StrongCg` (default `10_000`).
+        wide_col_min: usize,
+        /// Maximum working-problem row count paired with `wide_col_min` (default `2_000`).
+        wide_row_limit: usize,
+    },
+    /// Respect configured `family_bits` verbatim with zero dimension-based overrides.
+    Fixed,
+}
+
+impl Default for CutFamilyBoost {
+    fn default() -> Self {
+        Self::Adaptive {
+            compact_row_limit: 128,
+            wide_col_min: 10_000,
+            wide_row_limit: 2_000,
+        }
+    }
+}
+
+/// Minimum problem dimensions required before dispatching worker threads under multi-worker modes.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ParallelThreshold {
+    /// Execute trivial lazy-free models (`cols <= max_cols && rows <= max_rows`) inline to avoid
+    /// thread wakeup overhead even when `ExecutionMode::Dedicated` or `Execution::Pool` is requested.
+    InlineBelow {
+        /// Maximum original column count eligible for inline fast-path (default `2`).
+        max_cols: usize,
+        /// Maximum original row count eligible for inline fast-path (default `2`).
+        max_rows: usize,
+    },
+    /// Always honor the configured multi-worker execution policy regardless of model dimensions.
+    AlwaysParallel,
+}
+
+impl Default for ParallelThreshold {
+    fn default() -> Self {
+        Self::InlineBelow {
+            max_cols: 2,
+            max_rows: 2,
+        }
+    }
+}
+
+/// Batch size policy for LP-guided diving rounds.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DiveBatchPolicy {
+    /// Candidate dive batch cap for standard problem widths (default `16`).
+    pub base_cap: u32,
+    /// Reduced batch cap when working column count exceeds `wide_col_threshold` (default `8`).
+    pub wide_cap: u32,
+    /// Column-count threshold above which `wide_cap` applies (default `20_000`).
+    pub wide_col_threshold: usize,
+}
+
+impl Default for DiveBatchPolicy {
+    fn default() -> Self {
+        Self {
+            base_cap: 16,
+            wide_cap: 8,
+            wide_col_threshold: 20_000,
+        }
+    }
+}
+
+impl DiveBatchPolicy {
+    /// Resolves the deterministic dive candidate batch limit for `num_cols`.
+    #[must_use]
+    pub fn cap_for_columns(self, num_cols: usize) -> usize {
+        let cap = if num_cols > self.wide_col_threshold {
+            self.wide_cap
+        } else {
+            self.base_cap
+        };
+
+        usize::try_from(cap).unwrap_or(usize::MAX)
+    }
+}

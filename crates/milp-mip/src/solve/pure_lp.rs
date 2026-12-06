@@ -15,9 +15,11 @@ use milp_lp::basis;
 use milp_lp::solver as lp_solver;
 use milp_presolve::postsolve;
 
+use crate::config;
 use crate::config::types;
-use crate::search::state;
-use crate::{candidate, config, executive, telemetry};
+use crate::metrics;
+use crate::node::{candidate, state};
+use crate::solve;
 
 /// Returns `true` when `problem` and `cfg` qualify for direct pure-LP dispatch:
 /// enabled in `cfg`, zero integer variables, single objective level, no indicators, no lazy
@@ -43,19 +45,19 @@ pub fn is_pure_lp(problem: &problem::MipProblem, cfg: &config::EngineConfig) -> 
 /// Solves a pure-continuous single-level problem directly through [`lp_solver::LpSolver`] under
 /// `cfg`'s deterministic [`clock::WorkClock`] and optional [`clock::CancelToken`].
 pub fn solve_pure_lp(
-    req: &executive::SolveRequest<'_>,
+    req: &solve::SolveRequest<'_>,
     cfg: &config::EngineConfig,
-) -> Result<executive::LevelResult, executive::ExecutiveError> {
-    let problem = &req.problem;
-    let active_level = req.active_level;
+) -> Result<solve::LevelResult, solve::SolveError> {
+    let problem = &req.input.problem;
+    let active_level = req.input.active_level;
     let lvl = problem
         .objectives()
         .level(active_level)
-        .ok_or(executive::ExecutiveError::InvalidLevel(active_level))?;
+        .ok_or(solve::SolveError::InvalidLevel(active_level))?;
     let obj = problem
         .objectives()
         .objective(lvl.objective())
-        .ok_or(executive::ExecutiveError::InvalidLevel(active_level))?;
+        .ok_or(solve::SolveError::InvalidLevel(active_level))?;
 
     let mut work_clock = clock::WorkClock::new(clock::WorkerId::MAIN, cfg.work.family_weights());
     let mut builder = lp_solver::LpBuilder::new();
@@ -102,10 +104,10 @@ pub fn solve_pure_lp(
     lp_opts.pivot_limit = None;
     let mut lp = builder.build_with_options(lp_opts)?;
 
-    if let Some(basis_snap) = &req.initial_basis {
+    if let Some(basis_snap) = &req.warm_start.initial_basis {
         let _ = lp.load_basis(basis_snap);
     }
-    if let Some(cross_snap) = &req.initial_crossover {
+    if let Some(cross_snap) = &req.warm_start.initial_crossover {
         lp.restore_crossover(cross_snap);
     }
 
@@ -192,26 +194,27 @@ pub fn solve_pure_lp(
     clk_handle.finish();
 
     let lp_spent = work_clock.spent_raw().saturating_sub(lp_before);
-    let mut tel = telemetry::SearchTelemetry::new(cfg.work.family_weights(), cfg.heur.lp_floor);
-    let mut delta = telemetry::TelemetryDelta::new(clock::WorkerId::MAIN);
-    delta.record_phase(telemetry::Phase::RootLp, lp_spent);
-    delta.node_lp_raw = lp_spent;
+    let mut metrics_state =
+        metrics::SearchMetrics::new(cfg.work.family_weights(), cfg.heur.pace.lp_floor);
+    let mut delta = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
+    delta.record_phase(metrics::Phase::RootLp, lp_spent);
+    delta.work.node_lp_raw = lp_spent;
 
     let Some(lp_outcome) = lp_outcome else {
         let dual_bound = work_limit_stopped.flatten();
         if let Some(ref b) = dual_bound {
-            tel.set_root_dual_bound(b.clone());
+            metrics_state.set_root_dual_bound(b.clone());
         }
-        delta.clock_delta = Some(work_clock.take_delta());
-        tel.commit_barrier_epoch([delta], dual_bound.clone(), None);
-        let mut res = executive::LevelResult::new(
-            executive::LevelVerdict::Unknown,
-            executive::StopReason::WorkLimit,
-            tel,
+        delta.work.clock_delta = Some(work_clock.take_delta());
+        metrics_state.commit_barrier_epoch([delta], dual_bound.clone(), None);
+        let mut res = solve::LevelResult::new(
+            solve::LevelVerdict::Unknown,
+            solve::StopReason::WorkLimit,
+            metrics_state,
         );
-        res.dual_bound = dual_bound;
-        res.basis = Some(lp.basis_snapshot(basis::WeightRetention::Keep));
-        res.crossover = Some(lp.crossover_snapshot());
+        res.witnesses.dual_bound = dual_bound;
+        res.witnesses.warm_start.basis = Some(lp.basis_snapshot(basis::WeightRetention::Keep));
+        res.witnesses.warm_start.crossover = Some(lp.crossover_snapshot());
         return Ok(res);
     };
 
@@ -222,24 +225,24 @@ pub fn solve_pure_lp(
         lp_solver::LpVerdict::Optimal => {
             let Some(primals) = lp_outcome.primals_slice() else {
                 if is_cancelled_atomic(cancel_atomic) {
-                    delta.clock_delta = Some(work_clock.take_delta());
-                    tel.commit_barrier_epoch([delta], None, None);
-                    return Ok(executive::LevelResult::new(
-                        executive::LevelVerdict::Unknown,
-                        executive::StopReason::Cancelled,
-                        tel,
+                    delta.work.clock_delta = Some(work_clock.take_delta());
+                    metrics_state.commit_barrier_epoch([delta], None, None);
+                    return Ok(solve::LevelResult::new(
+                        solve::LevelVerdict::Unknown,
+                        solve::StopReason::Cancelled,
+                        metrics_state,
                     ));
                 }
-                return Err(executive::ExecutiveError::Invariant(invariant::Error::new(
-                    &"milp_mip::executive::pure_lp::missing_primals",
+                return Err(solve::SolveError::Invariant(invariant::Error::new(
+                    &"milp_mip::solve::pure_lp::missing_primals",
                 )));
             };
             let id_postsolve = postsolve::Postsolve::identity();
             let mut eval_ctx =
                 candidate::EvaluationContext::new(problem, &id_postsolve, active_level)
-                    .with_held(&req.held_limits)
+                    .with_held(&req.input.held_limits)
                     .with_cancel(cancel_atomic);
-            if let (Some(rm), Some(rs)) = (&req.raw_model, &req.rescale) {
+            if let (Some(rm), Some(rs)) = (&req.raw.raw_model, &req.raw.rescale) {
                 eval_ctx = eval_ctx.with_raw(rm, rs);
             }
             let evaluator = candidate::CandidateEvaluator::new();
@@ -248,108 +251,108 @@ pub fn solve_pure_lp(
                 candidate::CandidatePoint::OriginalRational(primals.to_vec()),
                 &mut work_clock,
             );
-            delta.clock_delta = Some(work_clock.take_delta());
+            delta.work.clock_delta = Some(work_clock.take_delta());
 
             match eval {
                 candidate::EvaluationOutcome::Accepted { candidate: acc, .. } => {
                     let dual_bound = acc.active_value.clone();
                     let inc = state::IncumbentState::from_accepted(problem, acc);
-                    delta.incumbents_found = 1;
-                    tel.set_root_dual_bound(dual_bound.clone());
-                    tel.commit_barrier_epoch(
+                    delta.tree.events.incumbents_found = 1;
+                    metrics_state.set_root_dual_bound(dual_bound.clone());
+                    metrics_state.commit_barrier_epoch(
                         [delta],
                         Some(dual_bound.clone()),
                         Some(dual_bound.clone()),
                     );
-                    let mut res = executive::LevelResult::new(
-                        executive::LevelVerdict::Optimal,
-                        executive::StopReason::Completed,
-                        tel,
+                    let mut res = solve::LevelResult::new(
+                        solve::LevelVerdict::Optimal,
+                        solve::StopReason::Completed,
+                        metrics_state,
                     );
-                    res.incumbent = Some(inc);
-                    res.dual_bound = Some(dual_bound);
-                    res.basis = saved_basis;
-                    res.crossover = saved_crossover;
+                    res.witnesses.incumbent = Some(inc);
+                    res.witnesses.dual_bound = Some(dual_bound);
+                    res.witnesses.warm_start.basis = saved_basis;
+                    res.witnesses.warm_start.crossover = saved_crossover;
                     Ok(res)
                 }
                 candidate::EvaluationOutcome::Rejected { reason, .. } => {
                     let dual_bound = lp_outcome.bound().map(|b| b.clone() + &offset_rat);
                     let stop_reason = if matches!(reason, candidate::RejectionReason::Cancelled) {
-                        executive::StopReason::Cancelled
+                        solve::StopReason::Cancelled
                     } else if cfg
                         .work
                         .work_limit
                         .is_some_and(|limit| work_clock.spent_raw() >= limit)
                     {
-                        executive::StopReason::WorkLimit
+                        solve::StopReason::WorkLimit
                     } else {
-                        return Err(executive::ExecutiveError::Invariant(invariant::Error::new(
-                            &"milp_mip::executive::pure_lp::candidate_rejected",
+                        return Err(solve::SolveError::Invariant(invariant::Error::new(
+                            &"milp_mip::solve::pure_lp::candidate_rejected",
                         )));
                     };
                     if let Some(ref b) = dual_bound {
-                        tel.set_root_dual_bound(b.clone());
+                        metrics_state.set_root_dual_bound(b.clone());
                     }
-                    tel.commit_barrier_epoch([delta], dual_bound.clone(), None);
-                    let mut res = executive::LevelResult::new(
-                        executive::LevelVerdict::Unknown,
+                    metrics_state.commit_barrier_epoch([delta], dual_bound.clone(), None);
+                    let mut res = solve::LevelResult::new(
+                        solve::LevelVerdict::Unknown,
                         stop_reason,
-                        tel,
+                        metrics_state,
                     );
-                    res.dual_bound = dual_bound;
-                    res.basis = saved_basis;
-                    res.crossover = saved_crossover;
+                    res.witnesses.dual_bound = dual_bound;
+                    res.witnesses.warm_start.basis = saved_basis;
+                    res.witnesses.warm_start.crossover = saved_crossover;
                     Ok(res)
                 }
             }
         }
         lp_solver::LpVerdict::Infeasible => {
-            delta.clock_delta = Some(work_clock.take_delta());
-            tel.commit_barrier_epoch([delta], None, None);
-            Ok(executive::LevelResult::new(
-                executive::LevelVerdict::Infeasible,
-                executive::StopReason::Completed,
-                tel,
+            delta.work.clock_delta = Some(work_clock.take_delta());
+            metrics_state.commit_barrier_epoch([delta], None, None);
+            Ok(solve::LevelResult::new(
+                solve::LevelVerdict::Infeasible,
+                solve::StopReason::Completed,
+                metrics_state,
             ))
         }
         lp_solver::LpVerdict::Unbounded => {
             let ray = lp_outcome
                 .ray()
                 .and_then(|r| integral_ray_from_lp(problem, r, active_level));
-            delta.clock_delta = Some(work_clock.take_delta());
-            tel.commit_barrier_epoch([delta], None, None);
-            let mut res = executive::LevelResult::new(
-                executive::LevelVerdict::Unbounded,
-                executive::StopReason::Completed,
-                tel,
+            delta.work.clock_delta = Some(work_clock.take_delta());
+            metrics_state.commit_barrier_epoch([delta], None, None);
+            let mut res = solve::LevelResult::new(
+                solve::LevelVerdict::Unbounded,
+                solve::StopReason::Completed,
+                metrics_state,
             );
-            res.ray = ray;
+            res.witnesses.ray = ray;
             Ok(res)
         }
         lp_solver::LpVerdict::InfeasibleOrUnbounded => {
             let ray = lp_outcome
                 .ray()
                 .and_then(|r| integral_ray_from_lp(problem, r, active_level));
-            delta.clock_delta = Some(work_clock.take_delta());
-            tel.commit_barrier_epoch([delta], None, None);
-            let mut res = executive::LevelResult::new(
-                executive::LevelVerdict::InfeasibleOrUnbounded,
-                executive::StopReason::Completed,
-                tel,
+            delta.work.clock_delta = Some(work_clock.take_delta());
+            metrics_state.commit_barrier_epoch([delta], None, None);
+            let mut res = solve::LevelResult::new(
+                solve::LevelVerdict::InfeasibleOrUnbounded,
+                solve::StopReason::Completed,
+                metrics_state,
             );
-            res.ray = ray;
+            res.witnesses.ray = ray;
             Ok(res)
         }
         lp_solver::LpVerdict::Cancelled => {
             let dual_bound = lp_outcome.bound().map(|b| b.clone() + &offset_rat);
-            delta.clock_delta = Some(work_clock.take_delta());
-            tel.commit_barrier_epoch([delta], dual_bound.clone(), None);
-            let mut res = executive::LevelResult::new(
-                executive::LevelVerdict::Unknown,
-                executive::StopReason::Cancelled,
-                tel,
+            delta.work.clock_delta = Some(work_clock.take_delta());
+            metrics_state.commit_barrier_epoch([delta], dual_bound.clone(), None);
+            let mut res = solve::LevelResult::new(
+                solve::LevelVerdict::Unknown,
+                solve::StopReason::Cancelled,
+                metrics_state,
             );
-            res.dual_bound = dual_bound;
+            res.witnesses.dual_bound = dual_bound;
             Ok(res)
         }
         lp_solver::LpVerdict::PivotLimit
@@ -357,25 +360,25 @@ pub fn solve_pure_lp(
         | lp_solver::LpVerdict::Unsolved => {
             let dual_bound = lp_outcome.bound().map(|b| b.clone() + &offset_rat);
             if let Some(ref b) = dual_bound {
-                tel.set_root_dual_bound(b.clone());
+                metrics_state.set_root_dual_bound(b.clone());
             }
-            delta.clock_delta = Some(work_clock.take_delta());
-            tel.commit_barrier_epoch([delta], dual_bound.clone(), None);
-            let mut res = executive::LevelResult::new(
-                executive::LevelVerdict::Unknown,
-                executive::StopReason::WorkLimit,
-                tel,
+            delta.work.clock_delta = Some(work_clock.take_delta());
+            metrics_state.commit_barrier_epoch([delta], dual_bound.clone(), None);
+            let mut res = solve::LevelResult::new(
+                solve::LevelVerdict::Unknown,
+                solve::StopReason::WorkLimit,
+                metrics_state,
             );
-            res.dual_bound = dual_bound;
+            res.witnesses.dual_bound = dual_bound;
             Ok(res)
         }
         _ => {
-            delta.clock_delta = Some(work_clock.take_delta());
-            tel.commit_barrier_epoch([delta], None, None);
-            Ok(executive::LevelResult::new(
-                executive::LevelVerdict::Unknown,
-                executive::StopReason::WorkLimit,
-                tel,
+            delta.work.clock_delta = Some(work_clock.take_delta());
+            metrics_state.commit_barrier_epoch([delta], None, None);
+            Ok(solve::LevelResult::new(
+                solve::LevelVerdict::Unknown,
+                solve::StopReason::WorkLimit,
+                metrics_state,
             ))
         }
     }
@@ -384,16 +387,17 @@ pub fn solve_pure_lp(
 fn infeasible_result(
     cfg: &config::EngineConfig,
     mut work_clock: clock::WorkClock,
-) -> executive::LevelResult {
-    let mut tel = telemetry::SearchTelemetry::new(cfg.work.family_weights(), cfg.heur.lp_floor);
-    let mut delta = telemetry::TelemetryDelta::new(clock::WorkerId::MAIN);
-    delta.clock_delta = Some(work_clock.take_delta());
-    tel.commit_barrier_epoch([delta], None, None);
+) -> solve::LevelResult {
+    let mut metrics_state =
+        metrics::SearchMetrics::new(cfg.work.family_weights(), cfg.heur.pace.lp_floor);
+    let mut delta = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
+    delta.work.clock_delta = Some(work_clock.take_delta());
+    metrics_state.commit_barrier_epoch([delta], None, None);
 
-    executive::LevelResult::new(
-        executive::LevelVerdict::Infeasible,
-        executive::StopReason::Completed,
-        tel,
+    solve::LevelResult::new(
+        solve::LevelVerdict::Infeasible,
+        solve::StopReason::Completed,
+        metrics_state,
     )
 }
 

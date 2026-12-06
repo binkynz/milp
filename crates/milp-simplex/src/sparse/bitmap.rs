@@ -149,9 +149,9 @@ impl Bitmap {
 #[cfg(test)]
 mod tests {
     use crate::factor::reach;
-    use crate::sparse::bitmap::Bitmap;
+    use crate::sparse::bitmap;
 
-    fn drained(bitmap: &mut Bitmap, direction: reach::Direction) -> Vec<u32> {
+    fn drained(bitmap: &mut bitmap::Bitmap, direction: reach::Direction) -> Vec<u32> {
         let mut slots = Vec::new();
         bitmap.drain(direction, |slot| slots.push(slot));
         slots
@@ -160,7 +160,7 @@ mod tests {
     #[test]
     fn draining_lists_every_slot_in_order_and_empties_the_set() {
         let slots = [130_u32, 0, 63, 64, 7, 199, 65, 128];
-        let mut bitmap = Bitmap::new(200);
+        let mut bitmap = bitmap::Bitmap::new(200);
         for slot in slots {
             assert!(bitmap.insert(slot));
         }
@@ -182,7 +182,7 @@ mod tests {
 
     #[test]
     fn retaining_removes_only_the_refused_slots_and_visits_in_order() {
-        let mut bitmap = Bitmap::new(300);
+        let mut bitmap = bitmap::Bitmap::new(300);
         for slot in [5_u32, 70, 71, 140, 299, 64] {
             bitmap.insert(slot);
         }
@@ -200,7 +200,7 @@ mod tests {
 
     #[test]
     fn reserving_keeps_the_slots_held() {
-        let mut bitmap = Bitmap::new(10);
+        let mut bitmap = bitmap::Bitmap::new(10);
         bitmap.insert(9);
         bitmap.reserve(1000);
         assert!(bitmap.contains(9));
@@ -212,7 +212,7 @@ mod tests {
 
     #[test]
     fn drain_range_visits_and_clears_only_the_selected_word_window() {
-        let mut bitmap = Bitmap::new(320);
+        let mut bitmap = bitmap::Bitmap::new(320);
         for slot in [3_u32, 65, 130, 190, 260] {
             bitmap.insert(slot);
         }

@@ -17,7 +17,7 @@ use milp_core::{raw, scale};
 use milp_exact::decimal as exact_decimal;
 use milp_format::mps as format_mps;
 
-use crate::bridge::runner;
+use crate::solve::driver;
 use crate::{model, options, solve};
 
 /// Errors returned while reading, parsing, or exact-scaling an MPS instance.
@@ -146,28 +146,10 @@ impl LoadedMps {
         observer: Option<&mut dyn solve::Observer>,
     ) -> Result<solve::Outcome, solve::SolveError> {
         let Some(ref lowered) = self.lowered else {
-            let lvl = solve::LevelOutcome {
-                level: model::LevelId::from_slot(0),
-                status: solve::Verdict::Infeasible,
-                objective: None,
-                bound: None,
-                stats: solve::Stats::default(),
-            };
-            return Ok(solve::Outcome::from_parts(solve::OutcomeParts {
-                verdict: solve::Verdict::Infeasible,
-                stop_reason: solve::StopReason::Completed,
-                objective: None,
-                bound: None,
-                root_bound: None,
-                solution: None,
-                ray: None,
-                levels: vec![lvl],
-                stats: solve::Stats::default(),
-                certificate: None,
-            }));
+            return Ok(solve::Outcome::trivial_infeasible());
         };
 
-        runner::solve_with_raw(
+        driver::solve_with_raw(
             &lowered.model,
             Arc::clone(&self.raw_model),
             Arc::clone(&lowered.rescale),

@@ -1,6 +1,5 @@
 use crate::index::Key as _;
-use crate::model::builder;
-use crate::model::builder::fixture::{between, bounds, terms};
+use crate::model::builder::{self, fixture};
 use crate::slot;
 use crate::sparse::scattered;
 use crate::state::{cost, domain, partition, primal};
@@ -9,13 +8,16 @@ use crate::{hash, model, scale, state, tolerance};
 // Two unit columns in one row x0 + x1 in [0, 2], costs 3 and −4.
 fn model() -> model::Model {
     let mut builder = builder::Builder::new();
-    let first = builder.column(bounds(0, 1)).unwrap();
-    let second = builder.column(bounds(0, 1)).unwrap();
+    let first = builder.column(fixture::bounds(0, 1)).unwrap();
+    let second = builder.column(fixture::bounds(0, 1)).unwrap();
     builder
-        .row(terms([(first, 1), (second, 1)]), between(0, 2))
+        .row(
+            fixture::terms([(first, 1), (second, 1)]),
+            fixture::between(0, 2),
+        )
         .unwrap();
     let (builder, _) = builder
-        .objective(terms([(first, 3), (second, -4)]))
+        .objective(fixture::terms([(first, 3), (second, -4)]))
         .unwrap();
 
     builder.build()
@@ -116,9 +118,11 @@ fn working_costs_stay_the_sum_of_true_costs_perturbation_and_shifts() {
 #[test]
 fn the_strict_tolerance_caps_what_a_column_scale_loosens() {
     let mut builder = builder::Builder::new();
-    let wide = builder.column(bounds(0, 1 << 50)).unwrap();
-    builder.row(terms([(wide, 1)]), between(0, 1)).unwrap();
-    let (builder, _) = builder.objective(terms([(wide, 1)])).unwrap();
+    let wide = builder.column(fixture::bounds(0, 1 << 50)).unwrap();
+    builder
+        .row(fixture::terms([(wide, 1)]), fixture::between(0, 1))
+        .unwrap();
+    let (builder, _) = builder.objective(fixture::terms([(wide, 1)])).unwrap();
     let model = builder.build();
     let mut state = state::State::slack(&model, &scale::Scaling::new(&model));
 
@@ -203,7 +207,7 @@ fn box_changes_are_recorded_until_too_many_or_a_new_basis_lose_them() {
 
     state
         .placement()
-        .reshape(var(0), bounds(1, 1), &scaling)
+        .reshape(var(0), fixture::bounds(1, 1), &scaling)
         .unwrap();
     let nonbasics: Vec<_> = state.moved().nonbasics().collect();
     assert_eq!(nonbasics, vec![(var(0), 1.0)]);
@@ -211,7 +215,7 @@ fn box_changes_are_recorded_until_too_many_or_a_new_basis_lose_them() {
     // Undoing var(0) back to its settled bound removes it with zero net move.
     state
         .placement()
-        .reshape(var(0), bounds(0, 1), &scaling)
+        .reshape(var(0), fixture::bounds(0, 1), &scaling)
         .unwrap();
     assert_eq!(state.moved().tracking(), primal::Tracking::Tracked);
     assert!(!state.moved().has_nonbasics());
@@ -219,19 +223,19 @@ fn box_changes_are_recorded_until_too_many_or_a_new_basis_lose_them() {
     // A basic box change does not count against the nonbasic limit.
     state
         .placement()
-        .reshape(var(2), bounds(1, 2), &scaling)
+        .reshape(var(2), fixture::bounds(1, 2), &scaling)
         .unwrap();
     assert_eq!(state.moved().tracking(), primal::Tracking::Tracked);
     assert_eq!(state.moved().basics().collect::<Vec<_>>(), vec![var(2)]);
 
     state
         .placement()
-        .reshape(var(0), bounds(1, 1), &scaling)
+        .reshape(var(0), fixture::bounds(1, 1), &scaling)
         .unwrap();
     assert_eq!(state.moved().tracking(), primal::Tracking::Tracked);
     state
         .placement()
-        .reshape(var(1), bounds(1, 1), &scaling)
+        .reshape(var(1), fixture::bounds(1, 1), &scaling)
         .unwrap();
     assert_eq!(state.moved().tracking(), primal::Tracking::Lost);
 
@@ -317,13 +321,16 @@ fn dense_and_sparse_price_step_produce_identical_reduced_costs_and_crossed() {
     let cols = 120_u32;
     let mut builder = builder::Builder::new();
     let vars: Vec<_> = (0..cols)
-        .map(|_| builder.column(bounds(0, 1)).unwrap())
+        .map(|_| builder.column(fixture::bounds(0, 1)).unwrap())
         .collect();
     builder
-        .row(terms(vars.iter().take(10).map(|&c| (c, 1))), between(0, 5))
+        .row(
+            fixture::terms(vars.iter().take(10).map(|&c| (c, 1))),
+            fixture::between(0, 5),
+        )
         .unwrap();
     let (builder, _) = builder
-        .objective(terms(vars.iter().map(|&c| (c, 1))))
+        .objective(fixture::terms(vars.iter().map(|&c| (c, 1))))
         .unwrap();
     let model = builder.build();
     let scaling = scale::Scaling::new(&model);
@@ -425,17 +432,20 @@ fn dense_and_sparse_price_step_produce_identical_reduced_costs_and_crossed() {
 #[test]
 fn partition_side_and_domain_fixed_bitmap_stay_in_lockstep() {
     let mut builder = builder::Builder::new();
-    let c0 = builder.column(bounds(2, 2)).unwrap();
-    let c1 = builder.column(bounds(0, 5)).unwrap();
-    let c2 = builder.column(bounds(1, 3)).unwrap();
+    let c0 = builder.column(fixture::bounds(2, 2)).unwrap();
+    let c1 = builder.column(fixture::bounds(0, 5)).unwrap();
+    let c2 = builder.column(fixture::bounds(1, 3)).unwrap();
     builder
-        .row(terms([(c0, 1), (c1, 1), (c2, 1)]), between(4, 4))
+        .row(
+            fixture::terms([(c0, 1), (c1, 1), (c2, 1)]),
+            fixture::between(4, 4),
+        )
         .unwrap();
     builder
-        .row(terms([(c1, 1), (c2, -1)]), between(0, 10))
+        .row(fixture::terms([(c1, 1), (c2, -1)]), fixture::between(0, 10))
         .unwrap();
     let (builder, _) = builder
-        .objective(terms([(c0, 1), (c1, 2), (c2, 3)]))
+        .objective(fixture::terms([(c0, 1), (c1, 2), (c2, 3)]))
         .unwrap();
     let model = builder.build();
     let scaling = scale::Scaling::new(&model);
@@ -494,8 +504,14 @@ fn partition_side_and_domain_fixed_bitmap_stay_in_lockstep() {
             partition::Status::Lower,
         )
         .unwrap();
-    state.domain.set(var(0), bounds(0, 4), 1.0).unwrap();
-    state.domain.set(var(1), bounds(3, 3), 1.0).unwrap();
+    state
+        .domain
+        .set(var(0), fixture::bounds(0, 4), 1.0)
+        .unwrap();
+    state
+        .domain
+        .set(var(1), fixture::bounds(3, 3), 1.0)
+        .unwrap();
     check_lockstep(&state, 5);
 
     let mut cloned = state.partition.clone();
@@ -514,7 +530,7 @@ fn partition_side_and_domain_fixed_bitmap_stay_in_lockstep() {
         state.partition.upper_structurals()
     );
 
-    let appended = state.domain.append(bounds(7, 7), 1.0, 1.0);
+    let appended = state.domain.append(fixture::bounds(7, 7), 1.0, 1.0);
     assert_eq!(appended, var(5));
     state.partition.append();
     check_lockstep(&state, 6);
@@ -525,19 +541,22 @@ fn all_lower_structural_price_step_matches_general_path() {
     let cols = 75_u32;
     let mut builder = builder::Builder::new();
     let vars: Vec<_> = (0..cols)
-        .map(|_| builder.column(bounds(0, 5)).unwrap())
+        .map(|_| builder.column(fixture::bounds(0, 5)).unwrap())
         .collect();
     builder
-        .row(terms(vars.iter().take(8).map(|&c| (c, 1))), between(0, 10))
+        .row(
+            fixture::terms(vars.iter().take(8).map(|&c| (c, 1))),
+            fixture::between(0, 10),
+        )
         .unwrap();
     builder
         .row(
-            terms(vars.iter().skip(8).take(8).map(|&c| (c, 1))),
-            between(0, 10),
+            fixture::terms(vars.iter().skip(8).take(8).map(|&c| (c, 1))),
+            fixture::between(0, 10),
         )
         .unwrap();
     let (builder, _) = builder
-        .objective(terms(vars.iter().map(|&c| (c, 1))))
+        .objective(fixture::terms(vars.iter().map(|&c| (c, 1))))
         .unwrap();
     let model = builder.build();
     let scaling = scale::Scaling::new(&model);

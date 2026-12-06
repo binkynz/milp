@@ -321,7 +321,7 @@ fn unclassed_branching_mip_solves_and_certifies_cleanly() {
         branched.objective(),
         Some(&exact::Rational::from(i128::from(expected)))
     );
-    assert!(branched.stats().nodes > 1);
+    assert!(branched.stats().tree.nodes > 1);
 
     let out = mdl.solve(&options::Options::default()).unwrap();
     assert_eq!(out.status(), solve::Status::Optimal);
@@ -341,7 +341,7 @@ fn unclassed_branching_mip_solves_and_certifies_cleanly() {
         cert_out.objective(),
         Some(&exact::Rational::from(i128::from(expected)))
     );
-    assert!(cert_out.stats().nodes > 1);
+    assert!(cert_out.stats().tree.nodes > 1);
     let cert = cert_out.certificate().unwrap();
     #[cfg(not(feature = "vipr"))]
     assert!(!cert.is_certified());
@@ -430,7 +430,7 @@ fn certified_parallel_thread_pool_executes_and_verifies_vipr() {
         .with_seed(17);
 
     let out = mdl.solve_certified(&cert_opts).unwrap();
-    assert_eq!(out.verdict(), solve::Verdict::Optimal);
+    assert_eq!(out.status(), solve::Status::Optimal);
     assert_eq!(out.objective(), Some(&exact::Rational::from(24)));
 
     let cert = out.certificate().unwrap();

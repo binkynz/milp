@@ -1,10 +1,10 @@
-//! Deterministic per-phase and per-worker search telemetry, exact bound gaps, and canonical
+//! Deterministic per-phase and per-worker search metrics, exact bound gaps, and canonical
 //! epoch-barrier delta merging.
 //!
-//! Splits LP relaxation effort between node search (`node_lp_ticks`) and primal heuristics
-//! (`heur_lp_ticks`), attributes deterministic [`clock::WorkClock`] work across eleven solver
+//! Splits LP relaxation effort between node search (`node_raw`) and primal heuristics
+//! (`heur_raw`), attributes deterministic [`clock::WorkClock`] work across eleven solver
 //! [`Phase`] buckets, tracks exact rational dual/primal bounds alongside parts-per-million
-//! optimality gap and root-gap closure metrics, and merges worker [`TelemetryDelta`] payloads in
+//! optimality gap and root-gap closure metrics, and merges worker [`MetricsDelta`] payloads in
 //! canonical [`clock::WorkerId`] order so multi-worker barriers remain strictly prefix-deterministic.
 //!
 //! # References
@@ -21,7 +21,7 @@ use milp_exact::number;
 /// Parts-per-million scale factor (`1_000_000` = `100%`).
 pub const PPM_SCALE: u64 = 1_000_000;
 
-/// Eleven deterministic solver execution phases tracked by [`SearchTelemetry`].
+/// Eleven deterministic solver execution phases tracked by [`SearchMetrics`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Phase {
@@ -124,63 +124,111 @@ impl Phase {
     }
 }
 
-/// Worker-local incremental telemetry delta collected during an epoch and merged deterministically
-/// at the barrier.
+/// Worker-local LP and phase work delta accumulated during an epoch.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TelemetryDelta {
-    /// Logical worker that produced this delta.
-    pub worker: clock::WorkerId,
+pub struct WorkDelta {
     /// Incremental priced raw work units per [`Phase`].
     pub phase_raw: [u64; Phase::COUNT],
     /// Incremental priced raw LP work attributed to node/root LP solves.
     pub node_lp_raw: u64,
-    /// Incremental priced raw LP work attributed to primal heuristics (diving/pump/sub-MIP).
+    /// Incremental priced raw LP work attributed to primal heuristics.
     pub heur_lp_raw: u64,
-    /// Search nodes processed in this delta.
-    pub nodes_processed: u64,
-    /// Search nodes fathomed/pruned in this delta.
-    pub nodes_pruned: u64,
-    /// Search nodes branched in this delta.
-    pub nodes_branched: u64,
+    /// Optional [`clock::ClockDelta`] emitted by this worker's [`clock::WorkClock`].
+    pub clock_delta: Option<clock::ClockDelta>,
+}
+
+impl WorkDelta {
+    /// Creates a zeroed [`WorkDelta`].
+    #[must_use]
+    pub const fn zero() -> Self {
+        Self {
+            phase_raw: [0; Phase::COUNT],
+            node_lp_raw: 0,
+            heur_lp_raw: 0,
+            clock_delta: None,
+        }
+    }
+}
+
+/// Worker-local strong-branching, incumbent, and fractionality samples collected during an epoch.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreeEventDelta {
     /// Strong-branching child probes executed in this delta.
     pub strong_probes: u64,
-    /// Cutting planes generated in this delta.
-    pub cuts_generated: u64,
-    /// Cutting planes applied into LP relaxations in this delta.
-    pub cuts_applied: u64,
-    /// Conflict clauses or rows learned in this delta.
-    pub conflicts_learned: u64,
     /// Improving primal incumbents found in this delta.
     pub incumbents_found: u64,
     /// Sum of node fractionality PPM readings (`0..=1_000_000` per sampled node).
     pub fractionality_ppm_sum: u128,
     /// Number of node fractionality samples recorded in this delta.
     pub fractionality_samples: u64,
-    /// Optional [`clock::ClockDelta`] emitted by this worker's [`clock::WorkClock`].
-    pub clock_delta: Option<clock::ClockDelta>,
 }
 
-impl TelemetryDelta {
+/// Worker-local node-count and probing delta collected during an epoch.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreeDelta {
+    /// Search nodes processed in this delta.
+    pub processed: u64,
+    /// Search nodes fathomed or pruned in this delta.
+    pub pruned: u64,
+    /// Search nodes branched in this delta.
+    pub branched: u64,
+    /// Probing, incumbent, and fractionality event counters.
+    pub events: TreeEventDelta,
+}
+
+/// Cumulative or incremental cut and conflict counters.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CutMetrics {
+    /// Cutting planes generated.
+    pub generated: u64,
+    /// Cutting planes applied into LP relaxations.
+    pub applied: u64,
+    /// Conflict clauses or rows learned.
+    pub conflicts_learned: u64,
+}
+
+/// Worker-local incremental metrics delta collected during an epoch and merged deterministically at
+/// the barrier.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetricsDelta {
+    /// Logical worker that produced this delta.
+    pub worker: clock::WorkerId,
+    /// Incremental LP, phase, and clock delta.
+    pub work: WorkDelta,
+    /// Incremental search-tree node and probe counters.
+    pub tree: TreeDelta,
+    /// Incremental cut-generation, application, and conflict counters.
+    pub cuts: CutMetrics,
+}
+
+impl MetricsDelta {
     /// Creates a zeroed delta attributed to `worker`.
     #[must_use]
     pub const fn new(worker: clock::WorkerId) -> Self {
         Self {
             worker,
-            phase_raw: [0; Phase::COUNT],
-            node_lp_raw: 0,
-            heur_lp_raw: 0,
-            nodes_processed: 0,
-            nodes_pruned: 0,
-            nodes_branched: 0,
-            strong_probes: 0,
-            cuts_generated: 0,
-            cuts_applied: 0,
-            conflicts_learned: 0,
-            incumbents_found: 0,
-            fractionality_ppm_sum: 0,
-            fractionality_samples: 0,
-            clock_delta: None,
+            work: WorkDelta::zero(),
+            tree: TreeDelta {
+                processed: 0,
+                pruned: 0,
+                branched: 0,
+                events: TreeEventDelta {
+                    strong_probes: 0,
+                    incumbents_found: 0,
+                    fractionality_ppm_sum: 0,
+                    fractionality_samples: 0,
+                },
+            },
+            cuts: CutMetrics {
+                generated: 0,
+                applied: 0,
+                conflicts_learned: 0,
+            },
         }
     }
 
@@ -192,99 +240,176 @@ impl TelemetryDelta {
 
     /// Accumulates `raw_units` into `phase`.
     pub fn record_phase(&mut self, phase: Phase, raw_units: u64) {
-        if let Some(slot) = self.phase_raw.get_mut(phase.index()) {
+        if let Some(slot) = self.work.phase_raw.get_mut(phase.index()) {
             *slot = slot.saturating_add(raw_units);
         }
     }
 
     /// Accumulates `raw_units` into node LP work and [`Phase::NodeLp`].
     pub fn record_node_lp(&mut self, raw_units: u64) {
-        self.node_lp_raw = self.node_lp_raw.saturating_add(raw_units);
+        self.work.node_lp_raw = self.work.node_lp_raw.saturating_add(raw_units);
         self.record_phase(Phase::NodeLp, raw_units);
     }
 
     /// Accumulates `raw_units` into heuristic LP work and the specified heuristic [`Phase`].
     pub fn record_heur_lp(&mut self, phase: Phase, raw_units: u64) {
-        self.heur_lp_raw = self.heur_lp_raw.saturating_add(raw_units);
+        self.work.heur_lp_raw = self.work.heur_lp_raw.saturating_add(raw_units);
         self.record_phase(phase, raw_units);
     }
 
     /// Records one node's fractionality ratio (`0..=1_000_000` PPM).
     pub fn record_fractionality_ppm(&mut self, ppm: u64) {
         let clamped = ppm.min(PPM_SCALE);
-        self.fractionality_ppm_sum = self
+        self.tree.events.fractionality_ppm_sum = self
+            .tree
+            .events
             .fractionality_ppm_sum
             .saturating_add(u128::from(clamped));
-        self.fractionality_samples = self.fractionality_samples.saturating_add(1);
+        self.tree.events.fractionality_samples =
+            self.tree.events.fractionality_samples.saturating_add(1);
     }
 }
 
-/// Global deterministic search telemetry aggregated across workers and epoch barriers.
+/// LP work breakdown between node solves and heuristic solves plus LP pressure in PPM.
 #[non_exhaustive]
-#[derive(Clone, Debug)]
-pub struct SearchTelemetry {
-    phase_raw: [u64; Phase::COUNT],
-    node_lp_raw: u64,
-    heur_lp_raw: u64,
-    nodes_processed: u64,
-    nodes_pruned: u64,
-    nodes_branched: u64,
-    strong_probes: u64,
-    cuts_generated: u64,
-    cuts_applied: u64,
-    conflicts_learned: u64,
-    incumbents_found: u64,
-    root_dual_bound: Option<number::Rational>,
-    dual_bound: Option<number::Rational>,
-    incumbent_bound: Option<number::Rational>,
-    epochs: u64,
-    stall_epochs: u64,
-    lp_pressure_ppm: u64,
-    lp_floor_raw: u64,
-    fractionality_ppm_sum: u128,
-    fractionality_samples: u64,
-    global_clock: clock::GlobalClock,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LpWorkMetrics {
+    /// Priced raw work attributed to node and root LP relaxations.
+    pub node_raw: u64,
+    /// Priced raw work attributed to heuristic LP solves.
+    pub heur_raw: u64,
+    /// Denominator floor stabilizing early LP-pressure readings.
+    pub floor_raw: u64,
+    /// Rolling heuristic-vs-node LP pressure in PPM (`0..=1_000_000`).
+    pub pressure_ppm: u64,
 }
 
-impl Default for SearchTelemetry {
+/// Barrier epoch progress counters.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EpochCounters {
+    /// Total completed barrier epochs.
+    pub completed: u64,
+    /// Consecutive barrier epochs without dual-bound or incumbent improvement.
+    pub stalled: u64,
+}
+
+/// Global work-clock and phase-attribution metrics.
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct WorkMetrics {
+    /// Cumulative priced raw work units partitioned by solver [`Phase`].
+    pub phase_raw: [u64; Phase::COUNT],
+    /// Node vs heuristic LP effort and LP pressure ratio.
+    pub lp: LpWorkMetrics,
+    /// Barrier epoch progression and stall counters.
+    pub epochs: EpochCounters,
+    /// Canonical deterministic global work clock.
+    pub global_clock: clock::GlobalClock,
+}
+
+/// Cumulative search-tree node counters.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NodeCounters {
+    /// Cumulative processed nodes.
+    pub processed: u64,
+    /// Cumulative fathomed/pruned nodes.
+    pub pruned: u64,
+    /// Cumulative branched nodes.
+    pub branched: u64,
+}
+
+/// Aggregate strong-branching and incumbent-discovery counters.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BranchActivityCounters {
+    /// Cumulative strong-branching child probes executed.
+    pub strong_probes: u64,
+    /// Cumulative improving incumbents discovered.
+    pub incumbents_found: u64,
+}
+
+/// Aggregate node fractionality accumulator for computing mean fractionality.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FractionalityStats {
+    /// Sum of node fractionality samples in PPM.
+    pub ppm_sum: u128,
+    /// Total sampled fractional nodes.
+    pub samples: u64,
+}
+
+/// Aggregated search-tree progression, strong-branching, and fractionality metrics.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreeMetrics {
+    /// Processed, pruned, and branched node counts.
+    pub nodes: NodeCounters,
+    /// Strong-branching probe and incumbent counters.
+    pub activity: BranchActivityCounters,
+    /// Fractionality sample accumulators.
+    pub fractionality: FractionalityStats,
+}
+
+/// Exact rational dual and primal bounds tracked at each epoch barrier.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoundMetrics {
+    /// Initial root relaxation dual lower bound, if recorded.
+    pub root_dual: Option<number::Rational>,
+    /// Current exact dual lower bound, if known.
+    pub dual: Option<number::Rational>,
+    /// Current exact incumbent upper bound, if known.
+    pub incumbent: Option<number::Rational>,
+}
+
+/// Global deterministic search metrics aggregated across workers and epoch barriers.
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct SearchMetrics {
+    /// Work-clock, phase-attribution, LP-pressure, and epoch counters.
+    pub work: WorkMetrics,
+    /// Node traversal, probing, incumbent, and fractionality metrics.
+    pub tree: TreeMetrics,
+    /// Cut generation, application, and conflict-learning counters.
+    pub cuts: CutMetrics,
+    /// Exact rational dual and incumbent bounds.
+    pub bounds: BoundMetrics,
+}
+
+impl Default for SearchMetrics {
     fn default() -> Self {
         Self::new(clock::FamilyWeights::default(), 16_384)
     }
 }
 
-impl SearchTelemetry {
-    /// Creates an empty [`SearchTelemetry`] accumulator priced by `weights` and `lp_floor_raw`.
+impl SearchMetrics {
+    /// Creates an empty [`SearchMetrics`] accumulator priced by `weights` and `lp_floor_raw`.
     #[must_use]
     pub fn new(weights: clock::FamilyWeights, lp_floor_raw: u64) -> Self {
         Self {
-            phase_raw: [0; Phase::COUNT],
-            node_lp_raw: 0,
-            heur_lp_raw: 0,
-            nodes_processed: 0,
-            nodes_pruned: 0,
-            nodes_branched: 0,
-            strong_probes: 0,
-            cuts_generated: 0,
-            cuts_applied: 0,
-            conflicts_learned: 0,
-            incumbents_found: 0,
-            root_dual_bound: None,
-            dual_bound: None,
-            incumbent_bound: None,
-            epochs: 0,
-            stall_epochs: 0,
-            lp_pressure_ppm: 0,
-            lp_floor_raw: lp_floor_raw.max(1),
-            fractionality_ppm_sum: 0,
-            fractionality_samples: 0,
-            global_clock: clock::GlobalClock::new(weights),
+            work: WorkMetrics {
+                phase_raw: [0; Phase::COUNT],
+                lp: LpWorkMetrics {
+                    node_raw: 0,
+                    heur_raw: 0,
+                    floor_raw: lp_floor_raw.max(1),
+                    pressure_ppm: 0,
+                },
+                epochs: EpochCounters::default(),
+                global_clock: clock::GlobalClock::new(weights),
+            },
+            tree: TreeMetrics::default(),
+            cuts: CutMetrics::default(),
+            bounds: BoundMetrics::default(),
         }
     }
 
     /// Returns cumulative raw deterministic work units recorded for `phase`.
     #[must_use]
     pub fn phase_raw(&self, phase: Phase) -> u64 {
-        self.phase_raw.get(phase.index()).copied().unwrap_or(0)
+        self.work.phase_raw.get(phase.index()).copied().unwrap_or(0)
     }
 
     /// Returns cumulative coarse [`clock::WorkTicks`] recorded for `phase`.
@@ -296,144 +421,132 @@ impl SearchTelemetry {
     /// Returns raw work attributed to node/root LP relaxations.
     #[must_use]
     pub const fn node_lp_raw(&self) -> u64 {
-        self.node_lp_raw
+        self.work.lp.node_raw
     }
 
-    /// Returns coarse ticks attributed to node/root LP relaxations.
-    #[must_use]
-    pub const fn node_lp_ticks(&self) -> clock::WorkTicks {
-        clock::WorkTicks::from_raw(self.node_lp_raw)
-    }
-
-    /// Returns raw work attributed to heuristic LP solves (diving, pump, sub-MIP).
+    /// Returns raw work attributed to primal heuristic LP solves.
     #[must_use]
     pub const fn heur_lp_raw(&self) -> u64 {
-        self.heur_lp_raw
+        self.work.lp.heur_raw
     }
 
-    /// Returns coarse ticks attributed to heuristic LP solves.
-    #[must_use]
-    pub const fn heur_lp_ticks(&self) -> clock::WorkTicks {
-        clock::WorkTicks::from_raw(self.heur_lp_raw)
-    }
-
-    /// Returns cumulative merged raw work across all workers and phases.
+    /// Returns total merged priced raw work units from the canonical [`clock::GlobalClock`].
     #[must_use]
     pub const fn total_raw(&self) -> u64 {
-        self.global_clock.total_raw()
+        self.work.global_clock.total_raw()
     }
 
-    /// Returns cumulative merged coarse ticks across all workers.
+    /// Returns total merged coarse [`clock::WorkTicks`] (`floor(total_raw / 1024)`).
     #[must_use]
     pub const fn total_ticks(&self) -> clock::WorkTicks {
-        self.global_clock.total_ticks()
+        self.work.global_clock.total_ticks()
     }
 
-    /// Returns the underlying deterministic [`clock::GlobalClock`].
+    /// Returns a read-only reference to the canonical [`clock::GlobalClock`].
     #[must_use]
     pub const fn global_clock(&self) -> &clock::GlobalClock {
-        &self.global_clock
+        &self.work.global_clock
     }
 
     /// Returns cumulative processed search nodes.
     #[must_use]
     pub const fn nodes_processed(&self) -> u64 {
-        self.nodes_processed
+        self.tree.nodes.processed
     }
 
-    /// Returns cumulative fathomed/pruned nodes.
+    /// Returns cumulative pruned/fathomed nodes.
     #[must_use]
     pub const fn nodes_pruned(&self) -> u64 {
-        self.nodes_pruned
+        self.tree.nodes.pruned
     }
 
     /// Returns cumulative branched nodes.
     #[must_use]
     pub const fn nodes_branched(&self) -> u64 {
-        self.nodes_branched
+        self.tree.nodes.branched
     }
 
     /// Returns cumulative strong-branching child probes executed.
     #[must_use]
     pub const fn strong_probes(&self) -> u64 {
-        self.strong_probes
+        self.tree.activity.strong_probes
     }
 
     /// Returns cumulative generated cuts.
     #[must_use]
     pub const fn cuts_generated(&self) -> u64 {
-        self.cuts_generated
+        self.cuts.generated
     }
 
     /// Returns cumulative applied cuts.
     #[must_use]
     pub const fn cuts_applied(&self) -> u64 {
-        self.cuts_applied
+        self.cuts.applied
     }
 
     /// Returns cumulative learned conflict clauses or conflict rows.
     #[must_use]
     pub const fn conflicts_learned(&self) -> u64 {
-        self.conflicts_learned
+        self.cuts.conflicts_learned
     }
 
     /// Returns cumulative improving incumbents discovered.
     #[must_use]
     pub const fn incumbents_found(&self) -> u64 {
-        self.incumbents_found
+        self.tree.activity.incumbents_found
     }
 
     /// Returns the initial root dual lower bound, if recorded.
     #[must_use]
     pub const fn root_dual_bound(&self) -> Option<&number::Rational> {
-        self.root_dual_bound.as_ref()
+        self.bounds.root_dual.as_ref()
     }
 
     /// Returns the current exact dual lower bound, if known.
     #[must_use]
     pub const fn dual_bound(&self) -> Option<&number::Rational> {
-        self.dual_bound.as_ref()
+        self.bounds.dual.as_ref()
     }
 
     /// Returns the current exact incumbent upper bound, if known.
     #[must_use]
     pub const fn incumbent_bound(&self) -> Option<&number::Rational> {
-        self.incumbent_bound.as_ref()
+        self.bounds.incumbent.as_ref()
     }
 
     /// Returns total completed barrier epochs.
     #[must_use]
     pub const fn epochs(&self) -> u64 {
-        self.epochs
+        self.work.epochs.completed
     }
 
     /// Returns consecutive barrier epochs without dual-bound or incumbent improvement.
     #[must_use]
     pub const fn stall_epochs(&self) -> u64 {
-        self.stall_epochs
+        self.work.epochs.stalled
     }
 
     /// Returns rolling heuristic-vs-node LP pressure in PPM (`0..=1_000_000`).
     #[must_use]
     pub const fn lp_pressure_ppm(&self) -> u64 {
-        self.lp_pressure_ppm
+        self.work.lp.pressure_ppm
     }
 
     /// Returns mean fractionality across sampled nodes in PPM (`0..=1_000_000`).
     #[must_use]
     pub fn avg_fractionality_ppm(&self) -> u64 {
-        if self.fractionality_samples == 0 {
+        if self.tree.fractionality.samples == 0 {
             return 0;
         }
-        let avg = self.fractionality_ppm_sum / u128::from(self.fractionality_samples);
+        let avg = self.tree.fractionality.ppm_sum / u128::from(self.tree.fractionality.samples);
 
         u64::try_from(avg.min(u128::from(PPM_SCALE))).unwrap_or(PPM_SCALE)
     }
 
     /// Records the initial root relaxation dual lower bound if not yet set.
     pub fn set_root_dual_bound(&mut self, bound: number::Rational) {
-        if self.root_dual_bound.is_none() {
-            self.root_dual_bound = Some(bound.clone());
+        if self.bounds.root_dual.is_none() {
+            self.bounds.root_dual = Some(bound.clone());
         }
         self.update_bounds(Some(bound), None);
     }
@@ -448,19 +561,20 @@ impl SearchTelemetry {
     ) -> bool {
         let mut improved = false;
         if let Some(next_dual) = dual {
-            let tighter = self.dual_bound.as_ref().is_none_or(|cur| next_dual > *cur);
+            let tighter = self.bounds.dual.as_ref().is_none_or(|cur| next_dual > *cur);
             if tighter {
-                self.dual_bound = Some(next_dual);
+                self.bounds.dual = Some(next_dual);
                 improved = true;
             }
         }
         if let Some(next_inc) = incumbent {
             let better = self
-                .incumbent_bound
+                .bounds
+                .incumbent
                 .as_ref()
                 .is_none_or(|cur| next_inc < *cur);
             if better {
-                self.incumbent_bound = Some(next_inc);
+                self.bounds.incumbent = Some(next_inc);
                 improved = true;
             }
         }
@@ -472,8 +586,8 @@ impl SearchTelemetry {
     /// returning `None` if either bound is missing.
     #[must_use]
     pub fn optimality_gap_ppm(&self) -> Option<u64> {
-        let lb = self.dual_bound.as_ref()?;
-        let ub = self.incumbent_bound.as_ref()?;
+        let lb = self.bounds.dual.as_ref()?;
+        let ub = self.bounds.incumbent.as_ref()?;
         if ub <= lb {
             return Some(0);
         }
@@ -489,9 +603,9 @@ impl SearchTelemetry {
     /// returning `None` if root dual bound or incumbent is missing.
     #[must_use]
     pub fn root_gap_closure_ppm(&self) -> Option<u64> {
-        let root_lb = self.root_dual_bound.as_ref()?;
-        let cur_lb = self.dual_bound.as_ref()?;
-        let ub = self.incumbent_bound.as_ref()?;
+        let root_lb = self.bounds.root_dual.as_ref()?;
+        let cur_lb = self.bounds.dual.as_ref()?;
+        let ub = self.bounds.incumbent.as_ref()?;
         if ub <= root_lb {
             return Some(PPM_SCALE);
         }
@@ -507,77 +621,99 @@ impl SearchTelemetry {
         rational_ratio_ppm(&closed, &total).map(|ppm| ppm.min(PPM_SCALE))
     }
 
-    /// Merges a single worker [`TelemetryDelta`] deterministically into `self`.
-    pub fn merge_delta(&mut self, delta: TelemetryDelta) {
+    /// Merges a single worker [`MetricsDelta`] deterministically into `self`.
+    pub fn merge_delta(&mut self, delta: MetricsDelta) {
         self.merge_deltas(std::iter::once(delta));
     }
 
-    /// Merges worker [`TelemetryDelta`] payloads deterministically in canonical [`clock::WorkerId`]
-    /// order, updating [`Self::lp_pressure_ppm`] and [`clock::GlobalClock`].
-    pub fn merge_deltas(&mut self, deltas: impl IntoIterator<Item = TelemetryDelta>) {
-        let mut sorted: Vec<TelemetryDelta> = deltas.into_iter().collect();
-        sorted.sort_by_key(TelemetryDelta::worker);
+    /// Merges worker [`MetricsDelta`] payloads deterministically in canonical [`clock::WorkerId`]
+    /// order, updating [`LpWorkMetrics::pressure_ppm`] and [`clock::GlobalClock`].
+    pub fn merge_deltas(&mut self, deltas: impl IntoIterator<Item = MetricsDelta>) {
+        let mut sorted: Vec<MetricsDelta> = deltas.into_iter().collect();
+        sorted.sort_by_key(MetricsDelta::worker);
 
         let mut clock_deltas = Vec::new();
         for delta in sorted {
-            for (dst, src) in self.phase_raw.iter_mut().zip(delta.phase_raw.iter()) {
+            for (dst, src) in self
+                .work
+                .phase_raw
+                .iter_mut()
+                .zip(delta.work.phase_raw.iter())
+            {
                 *dst = dst.saturating_add(*src);
             }
-            self.node_lp_raw = self.node_lp_raw.saturating_add(delta.node_lp_raw);
-            self.heur_lp_raw = self.heur_lp_raw.saturating_add(delta.heur_lp_raw);
-            self.nodes_processed = self.nodes_processed.saturating_add(delta.nodes_processed);
-            self.nodes_pruned = self.nodes_pruned.saturating_add(delta.nodes_pruned);
-            self.nodes_branched = self.nodes_branched.saturating_add(delta.nodes_branched);
-            self.strong_probes = self.strong_probes.saturating_add(delta.strong_probes);
-            self.cuts_generated = self.cuts_generated.saturating_add(delta.cuts_generated);
-            self.cuts_applied = self.cuts_applied.saturating_add(delta.cuts_applied);
-            self.conflicts_learned = self
+            self.work.lp.node_raw = self.work.lp.node_raw.saturating_add(delta.work.node_lp_raw);
+            self.work.lp.heur_raw = self.work.lp.heur_raw.saturating_add(delta.work.heur_lp_raw);
+            self.tree.nodes.processed = self
+                .tree
+                .nodes
+                .processed
+                .saturating_add(delta.tree.processed);
+            self.tree.nodes.pruned = self.tree.nodes.pruned.saturating_add(delta.tree.pruned);
+            self.tree.nodes.branched = self.tree.nodes.branched.saturating_add(delta.tree.branched);
+            self.tree.activity.strong_probes = self
+                .tree
+                .activity
+                .strong_probes
+                .saturating_add(delta.tree.events.strong_probes);
+            self.tree.activity.incumbents_found = self
+                .tree
+                .activity
+                .incumbents_found
+                .saturating_add(delta.tree.events.incumbents_found);
+            self.cuts.generated = self.cuts.generated.saturating_add(delta.cuts.generated);
+            self.cuts.applied = self.cuts.applied.saturating_add(delta.cuts.applied);
+            self.cuts.conflicts_learned = self
+                .cuts
                 .conflicts_learned
-                .saturating_add(delta.conflicts_learned);
-            self.incumbents_found = self.incumbents_found.saturating_add(delta.incumbents_found);
-            self.fractionality_ppm_sum = self
-                .fractionality_ppm_sum
-                .saturating_add(delta.fractionality_ppm_sum);
-            self.fractionality_samples = self
-                .fractionality_samples
-                .saturating_add(delta.fractionality_samples);
-            if let Some(cd) = delta.clock_delta {
+                .saturating_add(delta.cuts.conflicts_learned);
+            self.tree.fractionality.ppm_sum = self
+                .tree
+                .fractionality
+                .ppm_sum
+                .saturating_add(delta.tree.events.fractionality_ppm_sum);
+            self.tree.fractionality.samples = self
+                .tree
+                .fractionality
+                .samples
+                .saturating_add(delta.tree.events.fractionality_samples);
+            if let Some(cd) = delta.work.clock_delta {
                 clock_deltas.push(cd);
             }
         }
 
         if !clock_deltas.is_empty() {
-            self.global_clock.merge_deltas(clock_deltas);
+            self.work.global_clock.merge_deltas(clock_deltas);
         }
         self.recompute_lp_pressure();
     }
 
     /// Finalizes one barrier epoch by merging `deltas`, applying canonical `dual`/`incumbent`
-    /// updates, and advancing `epochs` and `stall_epochs`.
+    /// updates, and advancing `completed` and `stalled` epoch counters.
     pub fn commit_barrier_epoch(
         &mut self,
-        deltas: impl IntoIterator<Item = TelemetryDelta>,
+        deltas: impl IntoIterator<Item = MetricsDelta>,
         dual: Option<number::Rational>,
         incumbent: Option<number::Rational>,
     ) {
         self.merge_deltas(deltas);
         let improved = self.update_bounds(dual, incumbent);
-        self.epochs = self.epochs.saturating_add(1);
+        self.work.epochs.completed = self.work.epochs.completed.saturating_add(1);
         if improved {
-            self.stall_epochs = 0;
+            self.work.epochs.stalled = 0;
         } else {
-            self.stall_epochs = self.stall_epochs.saturating_add(1);
+            self.work.epochs.stalled = self.work.epochs.stalled.saturating_add(1);
         }
     }
 
     fn recompute_lp_pressure(&mut self) {
-        let denom = u128::from(self.node_lp_raw.saturating_add(self.lp_floor_raw));
-        let num = u128::from(self.heur_lp_raw).saturating_mul(u128::from(PPM_SCALE));
+        let denom = u128::from(self.work.lp.node_raw.saturating_add(self.work.lp.floor_raw));
+        let num = u128::from(self.work.lp.heur_raw).saturating_mul(u128::from(PPM_SCALE));
         let pressure = num
             .checked_div(denom)
             .unwrap_or(0)
             .min(u128::from(PPM_SCALE));
-        self.lp_pressure_ppm = u64::try_from(pressure).unwrap_or(PPM_SCALE);
+        self.work.lp.pressure_ppm = u64::try_from(pressure).unwrap_or(PPM_SCALE);
     }
 }
 
@@ -610,17 +746,17 @@ mod tests {
     use milp_core::clock;
     use milp_exact::number;
 
-    use crate::telemetry;
+    use crate::metrics;
 
     #[test]
     fn phase_indices_and_names_are_bijective() {
         let mut names = BTreeSet::new();
-        for (idx, &phase) in telemetry::Phase::ALL.iter().enumerate() {
+        for (idx, &phase) in metrics::Phase::ALL.iter().enumerate() {
             assert_eq!(phase.index(), idx);
-            assert_eq!(telemetry::Phase::from_index(idx), Some(phase));
+            assert_eq!(metrics::Phase::from_index(idx), Some(phase));
             assert!(names.insert(phase.name()));
         }
-        assert_eq!(telemetry::Phase::from_index(telemetry::Phase::COUNT), None);
+        assert_eq!(metrics::Phase::from_index(metrics::Phase::COUNT), None);
     }
 
     #[test]
@@ -631,19 +767,19 @@ mod tests {
         c0.record(clock::CounterFamily::Engine, 128);
         c1.record(clock::CounterFamily::Polish, 64);
 
-        let mut d0 = telemetry::TelemetryDelta::new(clock::WorkerId::new(0));
+        let mut d0 = metrics::MetricsDelta::new(clock::WorkerId::new(0));
         d0.record_node_lp(2_000);
-        d0.nodes_processed = 5;
+        d0.tree.processed = 5;
         d0.record_fractionality_ppm(400_000);
-        d0.clock_delta = Some(c0.take_delta());
+        d0.work.clock_delta = Some(c0.take_delta());
 
-        let mut d1 = telemetry::TelemetryDelta::new(clock::WorkerId::new(1));
-        d1.record_heur_lp(telemetry::Phase::TreeHeuristics, 1_000);
-        d1.nodes_pruned = 2;
+        let mut d1 = metrics::MetricsDelta::new(clock::WorkerId::new(1));
+        d1.record_heur_lp(metrics::Phase::TreeHeuristics, 1_000);
+        d1.tree.pruned = 2;
         d1.record_fractionality_ppm(600_000);
-        d1.clock_delta = Some(c1.take_delta());
+        d1.work.clock_delta = Some(c1.take_delta());
 
-        let mut t_fwd = telemetry::SearchTelemetry::new(weights, 1_000);
+        let mut t_fwd = metrics::SearchMetrics::new(weights, 1_000);
         t_fwd.set_root_dual_bound(number::Rational::from(10));
         t_fwd.commit_barrier_epoch(
             [d0, d1],
@@ -651,7 +787,7 @@ mod tests {
             Some(number::Rational::from(20)),
         );
 
-        let mut t_rev = telemetry::SearchTelemetry::new(weights, 1_000);
+        let mut t_rev = metrics::SearchMetrics::new(weights, 1_000);
         t_rev.set_root_dual_bound(number::Rational::from(10));
         t_rev.commit_barrier_epoch(
             [d1, d0],

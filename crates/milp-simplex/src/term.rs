@@ -106,16 +106,14 @@ pub enum Error {
 
 #[cfg(test)]
 mod tests {
-    use crate::coefficient;
-    use crate::model::builder;
-    use crate::model::builder::fixture::bounds;
-    use crate::term;
+    use crate::model::builder::{self, fixture};
+    use crate::{coefficient, term};
 
     #[test]
     fn duplicate_term() {
         let mut builder = builder::Builder::new();
-        let x = builder.column(bounds(0, 1)).unwrap();
-        let y = builder.column(bounds(0, 1)).unwrap();
+        let x = builder.column(fixture::bounds(0, 1)).unwrap();
+        let y = builder.column(fixture::bounds(0, 1)).unwrap();
         let one = coefficient::Coefficient::try_from(1).unwrap();
         let two = coefficient::Coefficient::try_from(2).unwrap();
 
@@ -132,8 +130,8 @@ mod tests {
     #[test]
     fn terms_come_out_in_column_order() {
         let mut builder = builder::Builder::new();
-        let x = builder.column(bounds(0, 1)).unwrap();
-        let y = builder.column(bounds(0, 1)).unwrap();
+        let x = builder.column(fixture::bounds(0, 1)).unwrap();
+        let y = builder.column(fixture::bounds(0, 1)).unwrap();
         let one = coefficient::Coefficient::try_from(1).unwrap();
         let two = coefficient::Coefficient::try_from(-2).unwrap();
 
@@ -147,8 +145,8 @@ mod tests {
     #[test]
     fn a_raw_value_that_is_not_a_coefficient_names_its_column() {
         let mut builder = builder::Builder::new();
-        let x = builder.column(bounds(0, 1)).unwrap();
-        let y = builder.column(bounds(0, 1)).unwrap();
+        let x = builder.column(fixture::bounds(0, 1)).unwrap();
+        let y = builder.column(fixture::bounds(0, 1)).unwrap();
 
         assert_eq!(
             term::Terms::from_values([(x, 1), (y, 0)]),

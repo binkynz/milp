@@ -402,6 +402,6 @@ fn lazy_family_fractional_capabilities_and_locks_override() {
         .unwrap()
         .solve(&options::Options::default())
         .unwrap();
-    assert_eq!(out.verdict(), solve::Verdict::Optimal);
+    assert_eq!(out.status(), solve::Status::Optimal);
     assert_eq!(out.objective(), Some(&exact::Rational::from(3)));
 }

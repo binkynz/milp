@@ -1,9 +1,9 @@
-//! Parallel execution policies and bounded caller-owned thread pools.
+//! Parallel execution policies, bounded caller-owned thread pools, and cooperative cancellation.
 //!
 //! Wraps [`milp_core::exec`] so callers can run single-threaded inline (`Execution::Inline`),
 //! scoped dedicated worker threads (`Execution::Dedicated`), or share a persistent [`ThreadPool`]
-//! across concurrent solves (`Execution::Pool`). All parallel barrier reductions occur in canonical
-//! worker order, preserving strict prefix determinism.
+//! across concurrent solves (`Execution::Pool`), and coordinate shutdown via [`CancelToken`]. All
+//! parallel barrier reductions occur in canonical worker order, preserving strict prefix determinism.
 //!
 //! # References
 //!
@@ -14,7 +14,39 @@ use std::fmt;
 
 use thiserror::Error;
 
-use milp_core::exec as core_exec;
+use milp_core::{clock, exec as core_exec};
+
+/// Cooperative thread-safe cancellation token shared across solver threads and callers.
+///
+/// Calling [`CancelToken::cancel`] signals the solver to halt promptly at the next deterministic
+/// yield point without affecting any already-completed prefix.
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken {
+    inner: clock::CancelToken,
+}
+
+impl CancelToken {
+    /// Creates a new unsignaled cancellation token.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Signals cooperative cancellation to any solve observing this token.
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+
+    /// Returns `true` if [`CancelToken::cancel`] has been called on this token or any clone.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+
+    pub(crate) const fn as_core(&self) -> &clock::CancelToken {
+        &self.inner
+    }
+}
 
 /// Checked logical/physical worker count bounded to `1..=1024`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -259,5 +291,10 @@ mod tests {
         assert_eq!(pool.thread_count(), 2);
         let policy = exec::Execution::Pool { pool, workers: two };
         assert_eq!(policy.workers(), two);
+
+        let cancel = exec::CancelToken::new();
+        assert!(!cancel.is_cancelled());
+        cancel.cancel();
+        assert!(cancel.is_cancelled());
     }
 }

@@ -249,20 +249,22 @@ struct Interval {
 #[cfg(test)]
 mod tests {
     use crate::bound::vertex;
-    use crate::model::builder;
-    use crate::model::builder::fixture::{between, bounds, terms};
+    use crate::model::builder::{self, fixture};
     use crate::{scale, state};
 
     // x0 ∈ [0, 2^50] and x1 ∈ [0, 1] in one row x0 + x1 ∈ [lower, upper], checked on the slack
     // basis, where both columns rest at 0 and so does the row's activity.
     fn checked(lower: i64, upper: i64) -> vertex::Fit {
         let mut builder = builder::Builder::new();
-        let wide = builder.column(bounds(0, 1 << 50)).unwrap();
-        let unit = builder.column(bounds(0, 1)).unwrap();
+        let wide = builder.column(fixture::bounds(0, 1 << 50)).unwrap();
+        let unit = builder.column(fixture::bounds(0, 1)).unwrap();
         builder
-            .row(terms([(wide, 1), (unit, 1)]), between(lower, upper))
+            .row(
+                fixture::terms([(wide, 1), (unit, 1)]),
+                fixture::between(lower, upper),
+            )
             .unwrap();
-        let (builder, _) = builder.objective(terms([(unit, 1)])).unwrap();
+        let (builder, _) = builder.objective(fixture::terms([(unit, 1)])).unwrap();
         let model = builder.build();
         let scaling = scale::Scaling::new(&model);
         let state = state::State::slack(&model, &scaling);
@@ -409,10 +411,12 @@ mod tests {
     #[test]
     fn a_narrow_vertex_is_checked_when_every_vertex_is() {
         let mut builder = builder::Builder::new();
-        let x = builder.column(bounds(0, 4)).unwrap();
-        let y = builder.column(bounds(0, 1)).unwrap();
-        builder.row(terms([(x, 1), (y, 1)]), between(1, 2)).unwrap();
-        let (builder, _) = builder.objective(terms([(y, 1)])).unwrap();
+        let x = builder.column(fixture::bounds(0, 4)).unwrap();
+        let y = builder.column(fixture::bounds(0, 1)).unwrap();
+        builder
+            .row(fixture::terms([(x, 1), (y, 1)]), fixture::between(1, 2))
+            .unwrap();
+        let (builder, _) = builder.objective(fixture::terms([(y, 1)])).unwrap();
         let model = builder.build();
         let scaling = scale::Scaling::new(&model);
         assert_eq!(scaling.width(), crate::scale::Width::Narrow);

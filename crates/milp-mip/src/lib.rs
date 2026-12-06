@@ -1,7 +1,6 @@
-//! Exact, deterministic mixed-integer linear programming executive, lexicographic
-//! multi-objective orchestrator, branch-and-cut search kernel, configuration, work telemetry,
-//! continuous-completion candidate verification, unified primal heuristics, and optional
-//! single-worker and parallel iterative VIPR 1.0 proof emission.
+//! Exact, deterministic mixed-integer linear programming engine, single-level epoch
+//! coordinator, lean lexicographic orchestrator, unified node execution, primal heuristics,
+//! pure-policy scheduler, configuration, metrics, and optional VIPR 1.0 certification.
 //!
 //! Built exclusively over [`milp_core`], [`milp_lp`], [`milp_presolve`], and [`milp_cuts`] without
 //! direct simplex-engine dependencies. Floating-point arithmetic steers search order, scoring,
@@ -17,7 +16,7 @@
 //!   through atomic task computation. US Patent 8,601,486 B2.
 //! - A. H. Land, A. G. Doig (1960). An automatic method of solving discrete programming problems.
 //!   Econometrica 28(3):497-520.
-//! - M. Ehrgott (2005). Multicriteria Optimization, 2nd edition. Springer, Berlin.
+//! - Matthias Ehrgott (2005). Multicriteria Optimization, 2nd edition. Springer, Berlin.
 //! - Matteo Fischetti, Domenico Salvagnin (2009). Feasibility pump 2.0. Mathematical Programming
 //!   Computation 1(2-3):201-222.
 //! - Timo Berthold (2014). RENS: The optimal rounding. Mathematical Programming Computation
@@ -35,13 +34,12 @@
 #[doc = include_str!("../README.md")]
 mod readme_doctests {}
 
-pub mod candidate;
 pub mod config;
-pub mod executive;
-pub mod heur;
-pub mod lex;
-pub mod search;
-pub mod telemetry;
+pub mod metrics;
+pub mod node;
+pub mod primal;
+pub mod schedule;
+pub mod solve;
 
 #[cfg(feature = "vipr")]
 #[cfg_attr(docsrs, doc(cfg(feature = "vipr")))]
@@ -62,54 +60,62 @@ const _: fn() = || {
     assert_send_sync::<config::RestartConfig>();
     assert_send_sync::<config::MemoryConfig>();
     assert_send_sync::<config::WorkConfig>();
-    assert_send_sync::<telemetry::SearchTelemetry>();
-    assert_send_sync::<telemetry::TelemetryDelta>();
-    assert_send_sync::<candidate::CandidateEvaluator>();
-    assert_send_sync::<candidate::AcceptedCandidate>();
-    assert_send_sync::<candidate::EvaluationOutcome>();
-    assert_send_sync::<search::SearchKernel>();
-    assert_send_sync::<search::state::LevelContext>();
-    assert_send_sync::<search::state::IncumbentState>();
-    assert_send_sync::<search::state::WorkerEpochOutput>();
-    assert_send_sync::<search::state::SharedState>();
-    assert_send::<search::state::WorkerState>();
-    assert_send_sync::<search::node_store::NodeStore>();
-    assert_send_sync::<search::node_store::NodeRecord>();
-    assert_send_sync::<search::node_store::PausedTask>();
-    assert_send_sync::<search::conflict::ConflictClauseStore>();
-    assert_send_sync::<search::conflict::DomainTrail>();
-    assert_send_sync::<search::conflict::ConflictAnalyzer>();
-    assert_send_sync::<search::branch::BranchScheduler>();
-    assert_send_sync::<search::branch::PseudocostTable>();
-    assert_send_sync::<heur::manager::HeuristicManager>();
-    assert_send_sync::<heur::manager::HeuristicDelta>();
-    assert_send_sync::<heur::lp_free::Rounding>();
-    assert_send_sync::<heur::lp_free::ShiftPropagate>();
-    assert_send_sync::<heur::lp_free::FeasibilityJump>();
-    assert_send_sync::<heur::lp_free::CutoffJump>();
-    assert_send_sync::<heur::lp_free::Breakout>();
-    assert_send_sync::<heur::diving::DiveBanditLedger>();
-    assert_send_sync::<heur::diving::DivingDriver>();
-    assert_send_sync::<heur::diving::RootSprint>();
-    assert_send_sync::<heur::diving::FeasibilityPump>();
-    assert_send_sync::<heur::submip::SubMipRunner>();
-    assert_send::<heur::submip::SubMipSession>();
-    assert_send_sync::<executive::LevelResult>();
-    assert_send_sync::<executive::SolveRequest<'static>>();
-    assert_send_sync::<executive::ExecutiveError>();
-    assert_send_sync::<executive::coordinator::EpochCoordinator>();
-    assert_send_sync::<executive::coordinator::CoordinatorSpec>();
-    assert_send_sync::<executive::epoch::EpochSharedInput>();
-    assert_send_sync::<executive::epoch::EpochWorkerResult>();
-    assert_send_sync::<executive::epoch::WorkerSlot>();
-    assert_send_sync::<lex::LexOrchestrator>();
-    assert_send_sync::<lex::SolveOptions>();
-    assert_send_sync::<lex::SolveOutcome>();
-    assert_send_sync::<lex::LexError>();
-    assert_send_sync::<lex::holds::HoldTable>();
-    assert_send_sync::<lex::component::WarmStartHandoff>();
-    assert_send_sync::<lex::component::ComponentInput>();
-    assert_send_sync::<lex::component::LevelOptions>();
+
+    assert_send_sync::<metrics::SearchMetrics>();
+    assert_send_sync::<metrics::MetricsDelta>();
+
+    assert_send_sync::<node::candidate::CandidateEvaluator>();
+    assert_send_sync::<node::candidate::AcceptedCandidate>();
+    assert_send_sync::<node::candidate::EvaluationOutcome>();
+    assert_send_sync::<node::state::LevelContext>();
+    assert_send_sync::<node::state::IncumbentState>();
+    assert_send_sync::<node::state::WorkerEpochOutput>();
+    assert_send_sync::<node::state::SharedState>();
+    assert_send::<node::state::WorkerState>();
+    assert_send_sync::<node::store::NodeStore>();
+    assert_send_sync::<node::store::NodeRecord>();
+    assert_send_sync::<node::store::PausedTask>();
+    assert_send_sync::<node::conflict::ConflictClauseStore>();
+    assert_send_sync::<node::conflict::DomainTrail>();
+    assert_send_sync::<node::conflict::ConflictAnalyzer>();
+    assert_send_sync::<node::branch::BranchScheduler>();
+    assert_send_sync::<node::branch::PseudocostTable>();
+
+    assert_send_sync::<primal::rounding::Rounding>();
+    assert_send_sync::<primal::rounding::ShiftPropagate>();
+    assert_send_sync::<primal::jump::FeasibilityJump>();
+    assert_send_sync::<primal::jump::CutoffJump>();
+    assert_send_sync::<primal::jump::Breakout>();
+    assert_send_sync::<primal::dive::DivingDriver>();
+    assert_send_sync::<primal::dive::RootSprint>();
+    assert_send_sync::<primal::pump::FeasibilityPump>();
+    assert_send_sync::<primal::submip::SubMipRunner>();
+    assert_send::<primal::submip::SubMipSession>();
+
+    assert_send_sync::<schedule::PolicyState>();
+    assert_send_sync::<schedule::EpochPlan>();
+    assert_send_sync::<schedule::RootHeurPlan>();
+    assert_send_sync::<schedule::heuristics::HeuristicManager>();
+    assert_send_sync::<schedule::heuristics::HeuristicDelta>();
+    assert_send_sync::<schedule::heuristics::DiveBanditLedger>();
+
+    assert_send_sync::<solve::LevelResult>();
+    assert_send_sync::<solve::SolveRequest<'static>>();
+    assert_send_sync::<solve::SolveError>();
+    assert_send_sync::<solve::EpochCoordinator>();
+    assert_send_sync::<solve::LevelSpec>();
+    assert_send_sync::<solve::barrier::EpochInput>();
+    assert_send_sync::<solve::barrier::WorkerEpochResult>();
+    assert_send_sync::<solve::barrier::WorkerSlot>();
+    assert_send_sync::<solve::barrier::BarrierRunner>();
+    assert_send_sync::<solve::LexOrchestrator>();
+    assert_send_sync::<solve::SolveOptions>();
+    assert_send_sync::<solve::SolveOutcome>();
+    assert_send_sync::<solve::LexError>();
+    assert_send_sync::<solve::holds::HoldTable>();
+    assert_send_sync::<solve::holds::WarmStartHandoff>();
+    assert_send_sync::<solve::holds::ComponentInput>();
+    assert_send_sync::<solve::holds::LevelOptions>();
 };
 
 #[cfg(feature = "vipr")]

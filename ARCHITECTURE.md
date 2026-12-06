@@ -63,15 +63,20 @@ dependency order (`milp-lp` and `milp-mip` dev-depend on `milp-format`):
   `ZeroHalf`, `Flow`, `StrongCg`, `Gomory`, `Implied`, `Cglp`), eviction-safe derivation proofs
   (`cut`), `Validity`-scoped persistent `CutPool` (`pool`), and adaptive cross-node `CutScheduler`
   (`scheduler`) with zero `milp-simplex` types in its public API.
-- **`milp-mip`**: Deterministic epoch-synchronized branch-and-cut executive (`executive`), outer
-  lexicographic orchestrator (`lex`), parallel-ready search kernel (`search`), unified primal
-  heuristics (`heur`), continuous-completion candidate verification (`candidate`), per-phase work
-  telemetry (`telemetry`), validated solver configuration (`config`), and optional single-worker and
-  parallel iterative VIPR 1.0 proof assembly (`vipr`). Zero direct `milp-simplex` dependency.
-- **`milp`**: Caller-facing facade exposing `model`, `lp`, `exact`, `options`, `solve`, `lazy`,
-  `certificate`, `check`, `exec`, and optional `mps`. Pure linear programs dispatch directly to
-  `milp-lp` with no branch-and-bound overhead. Default features exclude `milp-format`, `flate2`,
-  `serde`, `clap`, `rayon`, and `tokio`.
+- **`milp-mip`**: Deterministic epoch-synchronized single-level branch-and-cut coordinator, outer
+  lexicographic orchestrator, and pure-LP direct dispatch (`solve` +
+  `solve/{holds, root, barrier, pure_lp}`), pure-policy epoch scheduler (`schedule` +
+  `schedule/{heuristics, restart}`), unified node execution and search state (`node` +
+  `node/{store, state, branch, conflict, candidate}`), primal heuristics (`primal` +
+  `primal/{rounding, jump, dive, pump, submip}`), per-phase search metrics (`metrics`), validated
+  solver configuration (`config` + `config/types`), and optional single-worker and parallel
+  iterative VIPR 1.0 proof assembly (`vipr` + `vipr/{dag, stitch, emit}`). Zero direct
+  `milp-simplex` dependency.
+- **`milp`**: Caller-facing facade exposing `model` (`model/{bounds, builder}`), `lp` (`lp/builder`),
+  `exact`, `options` (`options/values`), `solve` (`solve/{driver, lazy}`), `lazy`, `certificate`,
+  `check`, `exec`, and optional `mps`. Pure linear programs dispatch directly to `milp-lp` with no
+  branch-and-bound overhead. Default features exclude `milp-format`, `flate2`, `serde`, `clap`,
+  `rayon`, and `tokio`.
 - **`milp-testkit`** *(unpublished)*: Independent exact LP/MILP/MPS checkers (`checker`), small-N
   brute-force oracle (`oracle`), seeded random generators (`generator`), structure-aware fuzz
   harnesses (`fuzz`), and Netlib/MIPLIB manifest loaders, `emps` expander, and published-bound
@@ -94,17 +99,19 @@ dependency order (`milp-lp` and `milp-mip` dev-depend on `milp-format`):
   `ClockView::spent_raw()` (never root limits, remaining budgets, or wall-clock time). Nested
   `ClockFrame` stacks clamp deadlines to `min(parent_deadline, now + own_cap)` and commit
   `ClockDelta` reports into `GlobalClock` in canonical `WorkerId` order at epoch barriers.
-- **Epoch Coordination & Telemetry (`milp_mip::executive`, `milp_mip::telemetry`)**:
+- **Epoch Coordination & Search Metrics (`milp_mip::solve`, `milp_mip::schedule`, `milp_mip::metrics`)**:
   `EpochCoordinator` drives each lexicographic level from presolve, root LP, root cuts, and
-  parallel root heuristics through deterministic epoch barriers until optimality, infeasibility,
-  unboundedness, or a clean `StopReason`. Intra-epoch tasks (`NodeLp`, `StrongBranching`, `Cglp`,
-  `SubMip`) conserve the global dual lower bound across `NodeStore` frontier and paused tasks,
-  synchronize `CutPool`/`CutScheduler` deltas, perform fixed-coordinate restart re-presolve, and
-  enforce distributed `TreeMemoryLimit` halting. `SearchTelemetry` splits `node_lp_ticks` from
-  `heur_lp_ticks` across 11 `Phase` buckets and merges `TelemetryDelta` payloads in canonical
-  `WorkerId` order. `LexOrchestrator` chains `Exact`, `Relative`, and `Drop` holds over `Sum` and
-  `Max` components with `Validity`-filtered cuts/structures and `BasisSnapshot`/`CrossoverSnapshot`
-  handoff.
+  parallel root heuristics through deterministic `BarrierRunner` epoch barriers until optimality,
+  infeasibility, unboundedness, or a clean `StopReason`, guided by a pure-policy scheduler
+  (`schedule::plan_epoch` producing a data-only `EpochPlan`). Intra-epoch tasks (`NodeLp`,
+  `StrongBranching`, `Cglp`, `SubMip`) execute through `node::run_node_step`, conserve the global
+  dual lower bound across `NodeStore` frontier and paused tasks, synchronize `CutPool`/`CutScheduler`
+  deltas, perform fixed-coordinate restart re-presolve, and enforce distributed `TreeMemoryLimit`
+  halting. `SearchMetrics` groups `work`, `tree`, `cuts`, and `bounds` records (splitting
+  `node_lp_ticks` from `heur_lp_ticks` across 11 `Phase` buckets) and merges `MetricsDelta`
+  payloads in canonical `WorkerId` order. `LexOrchestrator` chains `Exact`, `Relative`, and `Drop`
+  holds over `Sum` and `Max` components with `Validity`-filtered cuts/structures and
+  `BasisSnapshot`/`CrossoverSnapshot` handoff.
 - **Parallel VIPR 1.0 Subtree Stitching (`milp_mip::vipr`)**: Under `--features vipr`, both
   single-worker and multi-worker (`workers = N`) solves record worker-local
   `WorkerProofFragment`s referencing only problem axioms, prior-epoch `ViprEpochSnapshot` steps,

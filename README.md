@@ -26,7 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     b.set_objective(model::Sense::Maximize, [(x, 5), (y, 3), (z, -4)])?;
 
     let outcome = b.build()?.solve(&options::Options::default())?;
-    assert_eq!(outcome.verdict(), solve::Verdict::Optimal);
+    assert_eq!(outcome.status(), solve::Status::Optimal);
     assert_eq!(outcome.objective(), Some(&exact::Rational::from(36)));
     Ok(())
 }

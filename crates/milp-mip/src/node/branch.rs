@@ -26,10 +26,10 @@ use milp_lp::{basis, node as lp_node, solver};
 
 use crate::config;
 use crate::config::types;
-use crate::search::conflict;
+use crate::node::{self, conflict};
 
 const SCORE_FLOOR: f64 = 1e-6;
-const INTEGRALITY_EPS: f64 = 1e-6;
+const HYBRID_SCORE_TIE_WEIGHT: f64 = 1e-6;
 const CONFLICT_GROWTH: f64 = 1.05;
 const RESCALE_LIMIT: f64 = 1e100;
 const RESCALE_FACTOR: f64 = 1e-100;
@@ -360,7 +360,9 @@ impl PseudocostTable {
                 if d_cnt > 0 && u_cnt > 0 {
                     base
                 } else {
-                    let factor = 1.0 + 1e-6 * conflict + 1e-6 * closure_bonus;
+                    let factor = 1.0
+                        + HYBRID_SCORE_TIE_WEIGHT * conflict
+                        + HYBRID_SCORE_TIE_WEIGHT * closure_bonus;
                     let aux =
                         1e-13 * (conflict + 0.2 * closure_bonus + 0.1 * inference + 0.01 * frac);
                     base * factor + aux
@@ -704,9 +706,9 @@ impl BranchScheduler {
         sb_ticks: u64,
         effective_lp_ticks: u64,
     ) -> BranchBudget {
-        let base_lookahead = cfg.lookahead.get();
+        let base_lookahead = cfg.lookahead.cap.get();
         if base_lookahead == 0
-            || cfg.strong_pivots.get() == 0
+            || cfg.probing.pivots.base.get() == 0
             || (depth >= 2 && sb_ticks.saturating_mul(3) > effective_lp_ticks)
         {
             return BranchBudget {
@@ -716,7 +718,7 @@ impl BranchScheduler {
             };
         }
 
-        let scheduled_lookahead = match cfg.lookahead_schedule {
+        let scheduled_lookahead = match cfg.lookahead.schedule {
             types::LookaheadSchedule::Fixed => base_lookahead,
             types::LookaheadSchedule::DepthDecayed => match depth {
                 0 => base_lookahead,
@@ -726,11 +728,11 @@ impl BranchScheduler {
             },
         };
 
-        let half = u64::from(cfg.depth_half_life.max(1));
+        let half = u64::from(cfg.lookahead.depth_half_life.max(1));
         let depth_ppm = PPM_SCALE.saturating_mul(half) / half.saturating_add(u64::from(depth));
         let target_lp = (effective_lp_ticks / 4).max(1);
         let actual_sb_ppm = sb_ticks.saturating_mul(PPM_SCALE) / target_lp;
-        let min_scale = u64::from(cfg.min_sb_scale_ppm.get());
+        let min_scale = u64::from(cfg.probing.min_sb_scale_ppm.get());
         let share_ppm = if actual_sb_ppm <= PPM_SCALE {
             PPM_SCALE
         } else {
@@ -752,14 +754,16 @@ impl BranchScheduler {
         let probe_mult = if depth <= 1 {
             16_u32
         } else {
-            cfg.base_node_probes.clamp(2, 8)
+            cfg.probing.budget.base_node_probes.clamp(2, 8)
         };
         let base_max_probes = eff_lookahead.saturating_mul(probe_mult);
         let max_probes = scale_nonzero(base_max_probes, combined_u64);
         let probe_pivots = cfg
-            .strong_pivots
+            .probing
+            .pivots
+            .base
             .get()
-            .clamp(cfg.min_probe_pivots.get(), cfg.max_probe_pivots.get());
+            .clamp(cfg.probing.pivots.min.get(), cfg.probing.pivots.max.get());
 
         BranchBudget {
             lookahead: eff_lookahead,
@@ -855,7 +859,7 @@ impl BranchScheduler {
         depth: u32,
         budget: BranchBudget,
     ) -> Vec<BranchCandidate> {
-        if depth >= cfg.parallel_sb_depth || ordered.len() <= 1 || budget.lookahead == 0 {
+        if depth >= cfg.lookahead.parallel_sb_depth || ordered.len() <= 1 || budget.lookahead == 0 {
             return Vec::new();
         }
         let cap = usize::try_from(budget.lookahead.min(budget.max_probes)).unwrap_or(8);
@@ -1098,7 +1102,7 @@ impl BranchScheduler {
         if let Some(snap) = req.parent_basis {
             let _ = lp.load_basis(snap);
         }
-        let mut frame = clock.push_frame(req.cfg.probe_budget.get());
+        let mut frame = clock.push_frame(req.cfg.probing.budget.work.get());
         let mut results: Vec<ProbeBatchResult> = Vec::new();
         let mut fails = 0_u32;
         let mut probes_done = 0_u32;
@@ -1275,7 +1279,7 @@ impl BranchScheduler {
             }
             let lit_val = iterate.col_value(lit).unwrap_or(0.0);
             let forced_val = iterate.col_value(ind.forced()).unwrap_or(0.0);
-            if lit_val >= 1.0 - INTEGRALITY_EPS && forced_val > INTEGRALITY_EPS {
+            if lit_val >= 1.0 - node::INTEGRALITY_EPS && forced_val > node::INTEGRALITY_EPS {
                 return BranchCandidate::from_lp(lit, bounds, lit_val);
             }
         }
@@ -1337,7 +1341,7 @@ fn fractional_candidate_for(
     }
     let val = iterate.col_value(col_id)?;
     let dev = (val - val.round()).abs();
-    if dev <= INTEGRALITY_EPS {
+    if dev <= node::INTEGRALITY_EPS {
         return None;
     }
 
@@ -1389,7 +1393,7 @@ mod tests {
 
     use crate::config;
     use crate::config::types;
-    use crate::search::{branch, conflict};
+    use crate::node::{branch, conflict};
 
     #[test]
     fn pseudocost_hybrid_scoring_and_canonical_tie_break() {

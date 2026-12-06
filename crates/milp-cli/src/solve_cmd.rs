@@ -253,8 +253,8 @@ fn solve_standard_mps(
         objective: outcome.objective().cloned(),
         bound: outcome.bound().cloned(),
         solution,
-        work: stats.work_units,
-        nodes: stats.nodes,
+        work: stats.work.work_units,
+        nodes: stats.tree.nodes,
         wall_ms: started.elapsed().as_millis(),
         vipr: None,
         detail,
@@ -313,8 +313,8 @@ fn solve_certified_mps(
         objective: outcome.objective().cloned(),
         bound: outcome.bound().cloned(),
         solution,
-        work: stats.work_units,
-        nodes: stats.nodes,
+        work: stats.work.work_units,
+        nodes: stats.tree.nodes,
         wall_ms: started.elapsed().as_millis(),
         vipr: written_vipr,
         detail: if outcome.certificate().is_some_and(|c| !c.is_certified()) {
@@ -376,15 +376,15 @@ fn facade_to_core_rational(val: &exact::Rational) -> Result<number::Rational, cr
         .map_err(|e| crate::CliError::Solution(format!("converting rational {val}: {e}")))
 }
 
-fn status_name(status: solve::Verdict) -> &'static str {
+fn status_name(status: solve::Status) -> &'static str {
     match status {
-        solve::Verdict::Optimal => "optimal",
-        solve::Verdict::Infeasible => "infeasible",
-        solve::Verdict::Unbounded => "unbounded",
-        solve::Verdict::InfeasibleOrUnbounded => "infeasible-or-unbounded",
-        solve::Verdict::Feasible => "feasible",
-        solve::Verdict::Unknown => "unknown",
-        solve::Verdict::Unproven => "unproven",
+        solve::Status::Optimal => "optimal",
+        solve::Status::Infeasible => "infeasible",
+        solve::Status::Unbounded => "unbounded",
+        solve::Status::InfeasibleOrUnbounded => "infeasible-or-unbounded",
+        solve::Status::Feasible => "feasible",
+        solve::Status::Unknown => "unknown",
+        solve::Status::Unproven => "unproven",
         _ => "unknown",
     }
 }

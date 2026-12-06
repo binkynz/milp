@@ -1,6 +1,6 @@
 //! Deterministic fixed-coordinate restart evaluation and formulation re-presolve.
 //!
-//! Decides restarts exclusively from deterministic [`telemetry::SearchTelemetry`] counters and
+//! Decides restarts exclusively from deterministic [`metrics::SearchMetrics`] counters and
 //! committed global fixings at epoch barriers (never inspecting wall clocks or remaining budgets),
 //! lifts valid global fixings back to original coordinates, and re-presolves via `milp-presolve`
 //! while preserving valid incumbents and conserving global dual lower bounds.
@@ -16,8 +16,8 @@ use milp_presolve::{outcome as presolve_outcome, postsolve, primal, scheduler as
 
 use crate::config;
 use crate::config::types;
-use crate::search::{branch, conflict, state};
-use crate::telemetry;
+use crate::metrics;
+use crate::node::{branch, conflict, state};
 
 /// Deterministic barrier decision on whether to trigger a formulation restart.
 #[non_exhaustive]
@@ -52,11 +52,12 @@ pub enum RestartOutcome {
 pub fn evaluate_restart(
     cfg: &config::EngineConfig,
     shared: &state::SharedState,
+    metrics_state: &metrics::SearchMetrics,
     ctx: &state::LevelContext,
     restarts_done: u16,
     last_restart_nodes: u64,
 ) -> RestartDecision {
-    if cfg.certified.is_on() || shared.node_store.is_empty() {
+    if cfg.certified.is_on() || shared.tree.node_store.is_empty() {
         return RestartDecision::None;
     }
     let types::RestartRule::Bounded {
@@ -71,8 +72,7 @@ pub fn evaluate_restart(
     if restarts_done >= max_restarts {
         return RestartDecision::None;
     }
-    if shared
-        .telemetry
+    if metrics_state
         .nodes_processed()
         .saturating_sub(last_restart_nodes)
         < cooldown_nodes
@@ -81,11 +81,12 @@ pub fn evaluate_restart(
     }
 
     let valid_fixings = shared
+        .tree
         .global_fixings
         .iter()
         .filter(|f| {
             f.validity.region() == validity::Region::Global
-                && f.validity.reach().holds_at(ctx.active_level)
+                && f.validity.reach().holds_at(ctx.objective.active_level)
         })
         .count();
     if valid_fixings < usize::try_from(min_fixings).unwrap_or(usize::MAX) {
@@ -110,16 +111,18 @@ pub fn execute_restart(
     match scope {
         types::RestartScope::CleanFrontier => {
             shared
+                .tree
                 .node_store
                 .apply_restart(scope, &cfg.memory, inc_bound.as_ref());
-            shared.pseudocosts.clear_restart_updates();
+            shared.tree.pseudocosts.clear_restart_updates();
             RestartOutcome::Restarted {
                 new_ctx: Arc::new(ctx.clone()),
                 presolve_raw: 0,
             }
         }
         types::RestartScope::RestartRoot => {
-            let Some(tightened_orig) = apply_lifted_fixings(ctx, &shared.global_fixings) else {
+            let Some(tightened_orig) = apply_lifted_fixings(ctx, &shared.tree.global_fixings)
+            else {
                 return RestartOutcome::ProvenInfeasible { presolve_raw: 0 };
             };
             let tightened_orig_arc = Arc::new(tightened_orig);
@@ -182,26 +185,29 @@ pub fn execute_restart(
                 tightened_orig_arc,
                 new_postsolve,
                 &new_structure,
-                ctx.active_level,
-                ctx.held_limits.clone(),
+                ctx.objective.active_level,
+                ctx.objective.held_limits.clone(),
             );
-            if let (Some(rm), Some(rs)) = (&ctx.raw_model, &ctx.rescale) {
+            if let (Some(rm), Some(rs)) = (&ctx.raw.raw_model, &ctx.raw.rescale) {
                 new_ctx = new_ctx.with_raw(Arc::clone(rm), Arc::clone(rs));
             }
 
             shared
+                .tree
                 .node_store
                 .apply_restart(scope, &cfg.memory, inc_bound.as_ref());
-            shared.global_fixings.clear();
-            shared.cut_pool = pool::CutPool::new();
-            shared.conflict_clauses = conflict::ConflictClauseStore::new(
-                usize::try_from(cfg.conflict.max_clauses).unwrap_or(conflict::DEFAULT_MAX_CLAUSES),
-                usize::try_from(cfg.conflict.max_width).unwrap_or(conflict::DEFAULT_MAX_WIDTH),
+            shared.tree.global_fixings.clear();
+            shared.cuts.cut_pool = pool::CutPool::new();
+            shared.cuts.conflict_clauses = conflict::ConflictClauseStore::new(
+                usize::try_from(cfg.conflict.limits.max_clauses)
+                    .unwrap_or(conflict::DEFAULT_MAX_CLAUSES),
+                usize::try_from(cfg.conflict.limits.max_width)
+                    .unwrap_or(conflict::DEFAULT_MAX_WIDTH),
             );
-            shared.pseudocosts = branch::PseudocostTable::new(new_ctx.problem.columns().len());
+            shared.tree.pseudocosts =
+                branch::PseudocostTable::new(new_ctx.problems.problem.columns().len());
 
             let presolve_raw = work_clock.spent_raw();
-            let _ = &mut telemetry::TelemetryDelta::new(clock::WorkerId::MAIN);
 
             RestartOutcome::Restarted {
                 new_ctx: Arc::new(new_ctx),
@@ -215,20 +221,20 @@ fn apply_lifted_fixings(
     ctx: &state::LevelContext,
     fixings: &[state::GlobalFixing],
 ) -> Option<problem::MipProblem> {
-    let orig = &ctx.original_problem;
+    let orig = &ctx.problems.original_problem;
     let mut cols: Vec<column::Column> = orig.columns().iter().map(|(_, c)| *c).collect();
 
     for fixing in fixings {
         if fixing.validity.region() != validity::Region::Global
-            || !fixing.validity.reach().holds_at(ctx.active_level)
+            || !fixing.validity.reach().holds_at(ctx.objective.active_level)
         {
             continue;
         }
-        let Some(orig_col) = ctx.postsolve.original(fixing.column) else {
+        let Some(orig_col) = ctx.problems.postsolve.original(fixing.column) else {
             continue;
         };
         if !matches!(
-            ctx.postsolve.status(orig_col),
+            ctx.problems.postsolve.status(orig_col),
             Some(postsolve::Fate::Kept(mapped)) if mapped == fixing.column
         ) {
             continue;

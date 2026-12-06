@@ -26,7 +26,7 @@ use milp_core::model::{column, level, problem, row};
 use milp_exact::number;
 use milp_format::vipr as format_vipr;
 
-use crate::search::node_store;
+use crate::node::store;
 use crate::vipr;
 
 /// Ownership scope of one step committed inside [`ProofDag`].
@@ -37,7 +37,7 @@ pub(crate) enum StepScope {
     /// Valid under an active gridded objective cutoff assumption (never `Global`).
     Cutoff,
     /// Scoped to a specific search-tree node and its descendants.
-    Node(node_store::NodeId),
+    Node(store::NodeId),
 }
 
 /// Arena-allocated identifier of an immutable proof step inside [`ProofDag`].
@@ -878,7 +878,7 @@ impl ProofDag {
         col: column::Id,
         side: domain::Side,
         val: i64,
-        owner: node_store::NodeId,
+        owner: store::NodeId,
     ) -> Result<ProofStepId, vipr::ViprError> {
         self.assume_bound_with_scope(col, side, val, StepScope::Node(owner))
     }

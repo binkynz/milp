@@ -18,7 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_execution(exec::Execution::pool(&pool, exec::WorkerCount::new(2)?))
         .with_seed(7);
     let out = mdl.solve_certified(&cert_opts)?;
-    if out.verdict() == solve::Verdict::Optimal
+    if out.status() == solve::Status::Optimal
         && let Some(cert) = out.certificate()
         && cert.is_certified()
     {

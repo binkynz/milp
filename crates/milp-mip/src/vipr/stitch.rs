@@ -25,7 +25,7 @@ use num_traits::One as _;
 use milp_core::model::column;
 use milp_core::{clock, domain};
 
-use crate::search::node_store;
+use crate::node::store;
 use crate::vipr::{self, dag};
 
 /// Zero-based step handle local to one [`WorkerProofFragment`].
@@ -70,7 +70,7 @@ pub enum StepOwner {
     /// Step applies globally across the search tree.
     Global,
     /// Step is scoped to a specific search-tree node (or its newly spawned branch child).
-    Node(node_store::NodeId),
+    Node(store::NodeId),
 }
 
 /// Justification kind for one worker-local step inside a [`WorkerProofFragment`].
@@ -163,24 +163,24 @@ pub enum FragmentEvent {
     /// Binary split of `parent_id` into `down_id` (`col <= below`) and `up_id` (`col >= below + 1`).
     Branch {
         /// Parent node that branched.
-        parent_id: node_store::NodeId,
+        parent_id: store::NodeId,
         /// Branching column identifier.
         col: column::Id,
         /// Upper bound installed on the downward child.
         below: i64,
         /// Downward child node identifier.
-        down_id: node_store::NodeId,
+        down_id: store::NodeId,
         /// Local assumption step `col <= below`.
         down_asm: LocalStepId,
         /// Upward child node identifier.
-        up_id: node_store::NodeId,
+        up_id: store::NodeId,
         /// Local assumption step `col >= below + 1`.
         up_asm: LocalStepId,
     },
     /// Exact leaf claim attached to `node_id`.
     LeafClaim {
         /// Leaf node identifier.
-        node_id: node_store::NodeId,
+        node_id: store::NodeId,
         /// Proved leaf claim using local or prior global steps.
         claim: LocalClaim,
     },
@@ -365,11 +365,11 @@ impl WorkerProofFragment {
     /// `up_id` (`col >= below + 1`), emitting both local `asm` steps.
     pub fn record_branch(
         &mut self,
-        parent_id: node_store::NodeId,
+        parent_id: store::NodeId,
         col: column::Id,
         below: i64,
-        down_id: node_store::NodeId,
-        up_id: node_store::NodeId,
+        down_id: store::NodeId,
+        up_id: store::NodeId,
     ) -> Result<(LocalStepId, LocalStepId), vipr::ViprError> {
         let up_val = below
             .checked_add(1)
@@ -410,11 +410,11 @@ impl WorkerProofFragment {
     /// Records a binary split and returns tightened [`FragmentActiveBounds`] for both children.
     pub fn record_branch_with_bounds(
         &mut self,
-        parent_id: node_store::NodeId,
+        parent_id: store::NodeId,
         col: column::Id,
         below: i64,
-        down_id: node_store::NodeId,
-        up_id: node_store::NodeId,
+        down_id: store::NodeId,
+        up_id: store::NodeId,
         parent_bounds: &FragmentActiveBounds,
     ) -> Result<(FragmentActiveBounds, FragmentActiveBounds), vipr::ViprError> {
         let up_val = below
@@ -442,7 +442,7 @@ impl WorkerProofFragment {
     }
 
     /// Records a leaf [`LocalClaim`] attached to `node_id`.
-    pub fn record_leaf(&mut self, node_id: node_store::NodeId, claim: LocalClaim) {
+    pub fn record_leaf(&mut self, node_id: store::NodeId, claim: LocalClaim) {
         self.events
             .push(FragmentEvent::LeafClaim { node_id, claim });
     }
@@ -505,7 +505,7 @@ impl dag::ProofSink for FragmentBuilder<'_> {
 /// `AcyclicAndAncestorOwned`.
 pub(crate) fn stitch_epoch_fragments(
     proof_dag: &mut dag::ProofDag,
-    tree_nodes: &mut BTreeMap<node_store::NodeId, vipr::BranchRecord>,
+    tree_nodes: &mut BTreeMap<store::NodeId, vipr::BranchRecord>,
     mut fragments: Vec<WorkerProofFragment>,
 ) -> Result<(), vipr::ViprError> {
     if fragments.is_empty() {
@@ -570,9 +570,9 @@ pub(crate) fn stitch_epoch_fragments(
 }
 
 struct FragTopology {
-    parents: BTreeMap<node_store::NodeId, node_store::NodeId>,
-    children: BTreeMap<node_store::NodeId, [node_store::NodeId; 2]>,
-    asm_steps: BTreeMap<node_store::NodeId, LocalStepId>,
+    parents: BTreeMap<store::NodeId, store::NodeId>,
+    children: BTreeMap<store::NodeId, [store::NodeId; 2]>,
+    asm_steps: BTreeMap<store::NodeId, LocalStepId>,
     used_asms: BTreeSet<LocalStepId>,
 }
 
@@ -582,7 +582,7 @@ impl FragTopology {
         frag_len: u32,
         committed_len: u32,
         base: u32,
-        tree_nodes: &BTreeMap<node_store::NodeId, vipr::BranchRecord>,
+        tree_nodes: &BTreeMap<store::NodeId, vipr::BranchRecord>,
         proof_dag: &dag::ProofDag,
     ) -> Result<Self, vipr::ViprError> {
         let mut topo = Self {
@@ -591,7 +591,7 @@ impl FragTopology {
             asm_steps: BTreeMap::new(),
             used_asms: BTreeSet::new(),
         };
-        let mut claimed_nodes: BTreeSet<node_store::NodeId> = BTreeSet::new();
+        let mut claimed_nodes: BTreeSet<store::NodeId> = BTreeSet::new();
 
         for event in &frag.events {
             match event {
@@ -678,16 +678,16 @@ impl FragTopology {
 
     fn node_exists(
         &self,
-        nid: node_store::NodeId,
-        tree_nodes: &BTreeMap<node_store::NodeId, vipr::BranchRecord>,
+        nid: store::NodeId,
+        tree_nodes: &BTreeMap<store::NodeId, vipr::BranchRecord>,
     ) -> bool {
         tree_nodes.contains_key(&nid) || self.parents.contains_key(&nid)
     }
 
     fn node_has_children(
         &self,
-        nid: node_store::NodeId,
-        tree_nodes: &BTreeMap<node_store::NodeId, vipr::BranchRecord>,
+        nid: store::NodeId,
+        tree_nodes: &BTreeMap<store::NodeId, vipr::BranchRecord>,
     ) -> bool {
         tree_nodes
             .get(&nid)
@@ -697,9 +697,9 @@ impl FragTopology {
 
     fn node_has_claim(
         &self,
-        nid: node_store::NodeId,
-        tree_nodes: &BTreeMap<node_store::NodeId, vipr::BranchRecord>,
-        claimed_nodes: &BTreeSet<node_store::NodeId>,
+        nid: store::NodeId,
+        tree_nodes: &BTreeMap<store::NodeId, vipr::BranchRecord>,
+        claimed_nodes: &BTreeSet<store::NodeId>,
     ) -> bool {
         tree_nodes
             .get(&nid)
@@ -709,9 +709,9 @@ impl FragTopology {
 
     fn parent_of(
         &self,
-        nid: node_store::NodeId,
-        tree_nodes: &BTreeMap<node_store::NodeId, vipr::BranchRecord>,
-    ) -> Option<node_store::NodeId> {
+        nid: store::NodeId,
+        tree_nodes: &BTreeMap<store::NodeId, vipr::BranchRecord>,
+    ) -> Option<store::NodeId> {
         self.parents
             .get(&nid)
             .copied()
@@ -720,9 +720,9 @@ impl FragTopology {
 
     fn is_ancestor(
         &self,
-        ancestor: node_store::NodeId,
-        descendant: node_store::NodeId,
-        tree_nodes: &BTreeMap<node_store::NodeId, vipr::BranchRecord>,
+        ancestor: store::NodeId,
+        descendant: store::NodeId,
+        tree_nodes: &BTreeMap<store::NodeId, vipr::BranchRecord>,
     ) -> bool {
         let max_hops = tree_nodes.len().saturating_add(self.parents.len());
         let mut cur = Some(descendant);
@@ -741,9 +741,9 @@ impl FragTopology {
 
     fn children_of(
         &self,
-        nid: node_store::NodeId,
-        tree_nodes: &BTreeMap<node_store::NodeId, vipr::BranchRecord>,
-    ) -> Option<[node_store::NodeId; 2]> {
+        nid: store::NodeId,
+        tree_nodes: &BTreeMap<store::NodeId, vipr::BranchRecord>,
+    ) -> Option<[store::NodeId; 2]> {
         self.children.get(&nid).copied().or_else(|| {
             tree_nodes
                 .get(&nid)
@@ -754,9 +754,9 @@ impl FragTopology {
 
     fn asm_of(
         &self,
-        nid: node_store::NodeId,
+        nid: store::NodeId,
         base: u32,
-        tree_nodes: &BTreeMap<node_store::NodeId, vipr::BranchRecord>,
+        tree_nodes: &BTreeMap<store::NodeId, vipr::BranchRecord>,
     ) -> Option<dag::ProofStepId> {
         self.asm_steps
             .get(&nid)
@@ -767,7 +767,7 @@ impl FragTopology {
 
 fn validate_branch_asm_step(
     step_opt: Option<&FragmentStep>,
-    child_id: node_store::NodeId,
+    child_id: store::NodeId,
     col: column::Id,
     expected_sense: dag::ViprSense,
     expected_val: i64,
@@ -795,7 +795,7 @@ fn apply_fragment_events(
     committed_len: u32,
     base: u32,
     frag_len: u32,
-    tree_nodes: &mut BTreeMap<node_store::NodeId, vipr::BranchRecord>,
+    tree_nodes: &mut BTreeMap<store::NodeId, vipr::BranchRecord>,
 ) -> Result<(), vipr::ViprError> {
     for event in events {
         match event {
@@ -887,14 +887,14 @@ struct StitchContext<'a> {
     frag_len: u32,
     frag_steps: &'a [FragmentStep],
     proof_dag: &'a dag::ProofDag,
-    tree_nodes: &'a BTreeMap<node_store::NodeId, vipr::BranchRecord>,
+    tree_nodes: &'a BTreeMap<store::NodeId, vipr::BranchRecord>,
     topology: &'a FragTopology,
 }
 
 fn validate_claim_ref(
     ctx: &StitchContext<'_>,
     step_ref: StepRef,
-    node_id: node_store::NodeId,
+    node_id: store::NodeId,
 ) -> Result<dag::ProofStepId, vipr::ViprError> {
     match step_ref {
         StepRef::Global(gid) => {
@@ -1194,7 +1194,7 @@ mod tests {
     use milp_exact::number;
 
     use crate::config;
-    use crate::search::node_store;
+    use crate::node::store;
     use crate::vipr::{self, dag, stitch};
 
     fn make_simple_binary_problem() -> (problem::MipProblem, column::Id) {
@@ -1266,10 +1266,10 @@ mod tests {
 
         // Global step referencing a same-fragment Node-owned step must be rejected.
         let mut frag_local = stitch::WorkerProofFragment::new(clock::WorkerId::MAIN);
-        let down_id = node_store::NodeId::new(clock::WorkerId::MAIN, 1);
-        let up_id = node_store::NodeId::new(clock::WorkerId::MAIN, 2);
+        let down_id = store::NodeId::new(clock::WorkerId::MAIN, 1);
+        let up_id = store::NodeId::new(clock::WorkerId::MAIN, 2);
         let (down_asm, _) = frag_local
-            .record_branch(node_store::NodeId::ROOT, col, 0, down_id, up_id)
+            .record_branch(store::NodeId::ROOT, col, 0, down_id, up_id)
             .unwrap();
         let _ = frag_local
             .push_step(
@@ -1293,15 +1293,15 @@ mod tests {
     fn stitch_rejects_cross_sibling_prior_epoch_refs_and_allows_ancestor_refs() {
         let (problem, col) = make_simple_binary_problem();
         let mut rec = make_recorder(&problem);
-        let down_id = node_store::NodeId::new(clock::WorkerId::MAIN, 1);
-        let up_id = node_store::NodeId::new(clock::WorkerId::MAIN, 2);
-        let grand_down = node_store::NodeId::new(clock::WorkerId::MAIN, 3);
-        let grand_up = node_store::NodeId::new(clock::WorkerId::MAIN, 4);
+        let down_id = store::NodeId::new(clock::WorkerId::MAIN, 1);
+        let up_id = store::NodeId::new(clock::WorkerId::MAIN, 2);
+        let grand_down = store::NodeId::new(clock::WorkerId::MAIN, 3);
+        let grand_up = store::NodeId::new(clock::WorkerId::MAIN, 4);
 
         // Epoch 1: branch root -> (down_id, up_id), and derive a step owned by down_id.
         let mut frag1 = stitch::WorkerProofFragment::new(clock::WorkerId::MAIN);
         let (down_asm, _) = frag1
-            .record_branch(node_store::NodeId::ROOT, col, 0, down_id, up_id)
+            .record_branch(store::NodeId::ROOT, col, 0, down_id, up_id)
             .unwrap();
         let down_step_local = frag1
             .push_step(
@@ -1377,14 +1377,14 @@ mod tests {
     fn stitch_rejects_malformed_branch_and_leaf_claim_events() {
         let (problem, col) = make_simple_binary_problem();
         let mut rec = make_recorder(&problem);
-        let down_id = node_store::NodeId::new(clock::WorkerId::MAIN, 1);
-        let up_id = node_store::NodeId::new(clock::WorkerId::MAIN, 2);
+        let down_id = store::NodeId::new(clock::WorkerId::MAIN, 1);
+        let up_id = store::NodeId::new(clock::WorkerId::MAIN, 2);
 
         // Orphaned assumption without a Branch event must fail.
         let mut frag_orphan_asm = stitch::WorkerProofFragment::new(clock::WorkerId::MAIN);
         let _ = frag_orphan_asm
             .push_step(
-                stitch::StepOwner::Node(node_store::NodeId::ROOT),
+                stitch::StepOwner::Node(store::NodeId::ROOT),
                 stitch::LocalNodeKind::Assumption {
                     constraint: dag::ViprConstraintSpec::absurd(),
                 },
@@ -1422,7 +1422,7 @@ mod tests {
             )
             .unwrap();
         frag_bad_branch.events.push(stitch::FragmentEvent::Branch {
-            parent_id: node_store::NodeId::ROOT,
+            parent_id: store::NodeId::ROOT,
             col,
             below: 0,
             down_id,
@@ -1438,7 +1438,7 @@ mod tests {
         // Valid branch followed by LeafClaim referencing sibling's step must fail.
         let mut frag_bad_claim = stitch::WorkerProofFragment::new(clock::WorkerId::MAIN);
         let (down_asm, _) = frag_bad_claim
-            .record_branch(node_store::NodeId::ROOT, col, 0, down_id, up_id)
+            .record_branch(store::NodeId::ROOT, col, 0, down_id, up_id)
             .unwrap();
         let down_derived = frag_bad_claim
             .push_step(

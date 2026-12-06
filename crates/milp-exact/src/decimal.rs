@@ -520,7 +520,7 @@ impl error::Error for Error {}
 mod tests {
     use num_bigint::BigInt;
 
-    use super::{Decimal, Error};
+    use crate::decimal;
 
     #[test]
     fn parses_and_prints() {
@@ -536,22 +536,26 @@ mod tests {
         ];
 
         for (text, printed) in cases {
-            let decimal: Decimal = text.parse().unwrap();
+            let decimal: decimal::Decimal = text.parse().unwrap();
             assert_eq!(decimal.to_string(), printed, "{text}");
-            assert_eq!(printed.parse::<Decimal>().unwrap(), decimal, "{text}");
+            assert_eq!(
+                printed.parse::<decimal::Decimal>().unwrap(),
+                decimal,
+                "{text}"
+            );
         }
     }
 
     #[test]
     fn parses_u128_and_bigint_mantissa_paths() {
         let max_38 = "9".repeat(38);
-        let parsed_38: Decimal = max_38.parse().unwrap();
+        let parsed_38: decimal::Decimal = max_38.parse().unwrap();
         assert_eq!(parsed_38.mantissa(), max_38.parse::<BigInt>().unwrap());
         assert_eq!(parsed_38.exponent(), 0);
         assert_eq!(parsed_38.to_string(), max_38);
 
         let neg_frac_38 = format!("-000.000{}0000", "12345678901234567890123456789012345678");
-        let parsed_frac_38: Decimal = neg_frac_38.parse().unwrap();
+        let parsed_frac_38: decimal::Decimal = neg_frac_38.parse().unwrap();
         assert_eq!(
             parsed_frac_38.mantissa(),
             "-12345678901234567890123456789012345678"
@@ -562,7 +566,7 @@ mod tests {
         assert!(parsed_frac_38.is_negative());
 
         let digits_39 = format!("{}1", "9".repeat(38));
-        let parsed_39: Decimal = digits_39.parse().unwrap();
+        let parsed_39: decimal::Decimal = digits_39.parse().unwrap();
         assert_eq!(parsed_39.mantissa(), digits_39.parse::<BigInt>().unwrap());
         assert_eq!(parsed_39.exponent(), 0);
         assert_eq!(parsed_39.to_string(), digits_39);
@@ -574,7 +578,7 @@ mod tests {
         let expected_mantissa = "-123456789012345678900000012345678901234567891"
             .parse::<BigInt>()
             .unwrap();
-        let parsed_45: Decimal = digits_45.parse().unwrap();
+        let parsed_45: decimal::Decimal = digits_45.parse().unwrap();
         assert_eq!(parsed_45.mantissa(), expected_mantissa);
         assert_eq!(parsed_45.exponent(), -20);
 
@@ -582,7 +586,7 @@ mod tests {
             "-00{}.{}000e+5",
             "12345678901234567890", "0000012345678901234567890"
         );
-        let parsed_45_trailing: Decimal = digits_45_trailing.parse().unwrap();
+        let parsed_45_trailing: decimal::Decimal = digits_45_trailing.parse().unwrap();
         assert_eq!(
             parsed_45_trailing.mantissa(),
             "-12345678901234567890000001234567890123456789"
@@ -604,8 +608,8 @@ mod tests {
             "-000.000e1000",
             "+0.00e-1000",
         ] {
-            let decimal: Decimal = text.parse().unwrap();
-            assert_eq!(decimal, Decimal::integer(0), "{text}");
+            let decimal: decimal::Decimal = text.parse().unwrap();
+            assert_eq!(decimal, decimal::Decimal::integer(0), "{text}");
             assert!(decimal.is_zero(), "{text}");
             assert!(!decimal.is_negative(), "{text}");
             assert_eq!(decimal.exponent(), 0, "{text}");
@@ -625,7 +629,7 @@ mod tests {
             ("-000001D-003", -1, -3, "-0.001"),
         ];
         for (text, mantissa, exponent, printed) in cases {
-            let decimal: Decimal = text.parse().unwrap();
+            let decimal: decimal::Decimal = text.parse().unwrap();
             assert_eq!(decimal.mantissa(), BigInt::from(mantissa), "{text}");
             assert_eq!(decimal.exponent(), exponent, "{text}");
             assert_eq!(decimal.to_string(), printed, "{text}");
@@ -634,11 +638,26 @@ mod tests {
 
     #[test]
     fn rejects_exponents_beyond_the_limit() {
-        assert_eq!("1e1000".parse::<Decimal>().unwrap().exponent(), 1000);
-        assert_eq!("1e-1000".parse::<Decimal>().unwrap().exponent(), -1000);
-        assert_eq!("1000e997".parse::<Decimal>().unwrap().exponent(), 1000);
-        assert_eq!("0.001e-997".parse::<Decimal>().unwrap().exponent(), -1000);
-        assert_eq!("-1e-1000".parse::<Decimal>().unwrap().exponent(), -1000);
+        assert_eq!(
+            "1e1000".parse::<decimal::Decimal>().unwrap().exponent(),
+            1000
+        );
+        assert_eq!(
+            "1e-1000".parse::<decimal::Decimal>().unwrap().exponent(),
+            -1000
+        );
+        assert_eq!(
+            "1000e997".parse::<decimal::Decimal>().unwrap().exponent(),
+            1000
+        );
+        assert_eq!(
+            "0.001e-997".parse::<decimal::Decimal>().unwrap().exponent(),
+            -1000
+        );
+        assert_eq!(
+            "-1e-1000".parse::<decimal::Decimal>().unwrap().exponent(),
+            -1000
+        );
 
         for text in [
             "1e1001",
@@ -654,27 +673,27 @@ mod tests {
             "0.1e-9223372036854775807",
             "0.1e-9223372036854775808",
         ] {
-            assert!(text.parse::<Decimal>().is_err(), "{text}");
+            assert!(text.parse::<decimal::Decimal>().is_err(), "{text}");
         }
     }
 
     #[test]
     fn adds_across_exponents() {
         let sum = "1.25"
-            .parse::<Decimal>()
+            .parse::<decimal::Decimal>()
             .unwrap()
             .add(&"-300".parse().unwrap())
             .unwrap();
 
         assert_eq!(sum.to_string(), "-298.75");
         assert_eq!(sum.abs().to_string(), "298.75");
-        assert_eq!(Decimal::integer(-1200_i128).to_string(), "-1200");
+        assert_eq!(decimal::Decimal::integer(-1200_i128).to_string(), "-1200");
     }
 
     #[test]
     fn normalises_i128_and_bigint_sums_and_exponent_bounds() {
         let round = "1.25"
-            .parse::<Decimal>()
+            .parse::<decimal::Decimal>()
             .unwrap()
             .add(&"8.75".parse().unwrap())
             .unwrap();
@@ -682,15 +701,15 @@ mod tests {
         assert_eq!(round.exponent(), 1);
 
         let cancelled = "-1e1000"
-            .parse::<Decimal>()
+            .parse::<decimal::Decimal>()
             .unwrap()
             .add(&"1e1000".parse().unwrap())
             .unwrap();
-        assert_eq!(cancelled, Decimal::integer(0));
+        assert_eq!(cancelled, decimal::Decimal::integer(0));
         assert_eq!(cancelled.exponent(), 0);
 
         let at_limit = "1e999"
-            .parse::<Decimal>()
+            .parse::<decimal::Decimal>()
             .unwrap()
             .add(&"9e999".parse().unwrap())
             .unwrap();
@@ -698,18 +717,21 @@ mod tests {
         assert_eq!(at_limit.exponent(), 1000);
 
         let overflow_i128 = "5e1000"
-            .parse::<Decimal>()
+            .parse::<decimal::Decimal>()
             .unwrap()
             .add(&"5e1000".parse().unwrap());
-        assert_eq!(overflow_i128, Err(Error::Exponent { exponent: 1001 }));
+        assert_eq!(
+            overflow_i128,
+            Err(decimal::Error::Exponent { exponent: 1001 })
+        );
 
-        let nines_40: Decimal = "9".repeat(40).parse().unwrap();
-        let power_40 = nines_40.add(&Decimal::integer(1)).unwrap();
+        let nines_40: decimal::Decimal = "9".repeat(40).parse().unwrap();
+        let power_40 = nines_40.add(&decimal::Decimal::integer(1)).unwrap();
         assert_eq!(power_40.mantissa(), BigInt::from(1));
         assert_eq!(power_40.exponent(), 40);
 
-        let big_a: Decimal = format!("1{}12300", "0".repeat(35)).parse().unwrap();
-        let big_b: Decimal = format!("1{}87700", "0".repeat(35)).parse().unwrap();
+        let big_a: decimal::Decimal = format!("1{}12300", "0".repeat(35)).parse().unwrap();
+        let big_b: decimal::Decimal = format!("1{}87700", "0".repeat(35)).parse().unwrap();
         let big_sum = big_a.add(&big_b).unwrap();
         assert_eq!(
             big_sum.mantissa(),
@@ -717,40 +739,52 @@ mod tests {
         );
         assert_eq!(big_sum.exponent(), 5);
 
-        let near_overflow_a: Decimal = format!("{}5e961", "9".repeat(39)).parse().unwrap();
-        let near_overflow_b: Decimal = "5e961".parse().unwrap();
+        let near_overflow_a: decimal::Decimal = format!("{}5e961", "9".repeat(39)).parse().unwrap();
+        let near_overflow_b: decimal::Decimal = "5e961".parse().unwrap();
         assert_eq!(
             near_overflow_a.add(&near_overflow_b),
-            Err(Error::Exponent { exponent: 1001 })
+            Err(decimal::Error::Exponent { exponent: 1001 })
         );
     }
 
     #[test]
     fn shifts_within_and_beyond_exponent_bounds() {
-        let zero = Decimal::integer(0);
+        let zero = decimal::Decimal::integer(0);
         for places in [0, 1001, -1001, i32::MAX, i32::MIN] {
             let shifted = zero.shifted(places).unwrap();
             assert_eq!(shifted, zero);
             assert_eq!(shifted.exponent(), 0);
         }
 
-        let one = Decimal::integer(1);
+        let one = decimal::Decimal::integer(1);
         assert_eq!(one.shifted(1000).unwrap().exponent(), 1000);
         assert_eq!(one.shifted(-1000).unwrap().exponent(), -1000);
-        assert_eq!(one.shifted(1001), Err(Error::Exponent { exponent: 1001 }));
-        assert_eq!(one.shifted(-1001), Err(Error::Exponent { exponent: -1001 }));
+        assert_eq!(
+            one.shifted(1001),
+            Err(decimal::Error::Exponent { exponent: 1001 })
+        );
+        assert_eq!(
+            one.shifted(-1001),
+            Err(decimal::Error::Exponent { exponent: -1001 })
+        );
 
-        let large: Decimal = "1e1000".parse().unwrap();
+        let large: decimal::Decimal = "1e1000".parse().unwrap();
         assert_eq!(large.shifted(-2000).unwrap().exponent(), -1000);
-        assert_eq!(large.shifted(1), Err(Error::Exponent { exponent: 1001 }));
+        assert_eq!(
+            large.shifted(1),
+            Err(decimal::Error::Exponent { exponent: 1001 })
+        );
         assert!(large.shifted(i32::MAX).is_err());
 
-        let tiny: Decimal = "1e-1000".parse().unwrap();
+        let tiny: decimal::Decimal = "1e-1000".parse().unwrap();
         assert_eq!(tiny.shifted(2000).unwrap().exponent(), 1000);
-        assert_eq!(tiny.shifted(-1), Err(Error::Exponent { exponent: -1001 }));
+        assert_eq!(
+            tiny.shifted(-1),
+            Err(decimal::Error::Exponent { exponent: -1001 })
+        );
         assert!(tiny.shifted(i32::MIN).is_err());
 
-        let big: Decimal = format!("{}7", "1".repeat(40)).parse().unwrap();
+        let big: decimal::Decimal = format!("{}7", "1".repeat(40)).parse().unwrap();
         let shifted_big = big.shifted(-5).unwrap();
         assert_eq!(shifted_big.mantissa(), big.mantissa());
         assert_eq!(shifted_big.exponent(), -5);
@@ -758,19 +792,22 @@ mod tests {
 
     #[test]
     fn converts_to_i64_with_overflow_and_exponent_guards() {
-        assert_eq!(Decimal::integer(0).to_i64(), Some(0));
-        assert_eq!(Decimal::integer(i64::MAX).to_i64(), Some(i64::MAX));
-        assert_eq!(Decimal::integer(i64::MIN).to_i64(), Some(i64::MIN));
+        assert_eq!(decimal::Decimal::integer(0).to_i64(), Some(0));
+        assert_eq!(decimal::Decimal::integer(i64::MAX).to_i64(), Some(i64::MAX));
+        assert_eq!(decimal::Decimal::integer(i64::MIN).to_i64(), Some(i64::MIN));
         assert_eq!(
-            "9e18".parse::<Decimal>().unwrap().to_i64(),
+            "9e18".parse::<decimal::Decimal>().unwrap().to_i64(),
             Some(9_000_000_000_000_000_000)
         );
         assert_eq!(
-            "-9e18".parse::<Decimal>().unwrap().to_i64(),
+            "-9e18".parse::<decimal::Decimal>().unwrap().to_i64(),
             Some(-9_000_000_000_000_000_000)
         );
         assert_eq!(
-            "-9223372036854775800".parse::<Decimal>().unwrap().to_i64(),
+            "-9223372036854775800"
+                .parse::<decimal::Decimal>()
+                .unwrap()
+                .to_i64(),
             Some(-9_223_372_036_854_775_800)
         );
 
@@ -786,7 +823,11 @@ mod tests {
             "-0.5",
             &"9".repeat(39),
         ] {
-            assert_eq!(text.parse::<Decimal>().unwrap().to_i64(), None, "{text}");
+            assert_eq!(
+                text.parse::<decimal::Decimal>().unwrap().to_i64(),
+                None,
+                "{text}"
+            );
         }
     }
 
@@ -795,16 +836,16 @@ mod tests {
         for text in [
             "", ".", "+.", "-.", "1.2.3", "abc", "1e", "1e+", "1e-", "--1", "+-1", " 1", "1 ",
         ] {
-            assert!(text.parse::<Decimal>().is_err(), "{text}");
+            assert!(text.parse::<decimal::Decimal>().is_err(), "{text}");
         }
     }
 
     #[test]
     fn small_i128_and_big_mantissa_boundaries_stay_exact() {
-        let max_dec: Decimal = i128::MAX.to_string().parse().unwrap();
+        let max_dec: decimal::Decimal = i128::MAX.to_string().parse().unwrap();
         assert_eq!(max_dec.mantissa_i128(), Some(i128::MAX));
 
-        let min_dec: Decimal = i128::MIN.to_string().parse().unwrap();
+        let min_dec: decimal::Decimal = i128::MIN.to_string().parse().unwrap();
         assert_eq!(min_dec.mantissa_i128(), Some(i128::MIN));
         assert_eq!(min_dec.negated().mantissa_i128(), None);
         assert_eq!(
@@ -812,14 +853,14 @@ mod tests {
             "170141183460469231731687303715884105728"
         );
 
-        let sum = max_dec.add(&Decimal::integer(1)).unwrap();
+        let sum = max_dec.add(&decimal::Decimal::integer(1)).unwrap();
         assert_eq!(sum.mantissa_i128(), None);
         assert_eq!(
             sum.mantissa().to_string(),
             "170141183460469231731687303715884105728"
         );
 
-        let back = sum.add(&Decimal::integer(-1)).unwrap();
+        let back = sum.add(&decimal::Decimal::integer(-1)).unwrap();
         assert_eq!(back, max_dec);
         assert_eq!(back.mantissa_i128(), Some(i128::MAX));
     }

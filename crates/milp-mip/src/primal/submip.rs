@@ -2,7 +2,7 @@
 //! `LocalBranching`, and `Proximity`.
 //!
 //! **Execution invariant:** [`SubMipRunner`] and [`SubMipSession`] execute strictly inline on a
-//! single local [`crate::search::state::WorkerState`] (`ExecutionMode::Inline`), never spawning
+//! single local [`crate::node::state::WorkerState`] (`ExecutionMode::Inline`), never spawning
 //! pool tasks from inside a pool worker, and chunk work deterministically via
 //! [`milp_core::clock::ClockFrame`] so long sub-MIP neighborhoods yield cleanly across epochs.
 //!
@@ -29,15 +29,14 @@ use milp_core::{clock, domain};
 use milp_exact::number;
 use milp_lp::structure;
 use milp_presolve::{
-    outcome as presolve_outcome, postsolve, primal, scheduler as presolve_sched,
+    outcome as presolve_outcome, postsolve, primal as presolve_primal, scheduler as presolve_sched,
     settings as presolve_settings,
 };
 
 use crate::config;
 use crate::config::types;
-use crate::search::{self, branch, conflict, node_store, state};
-
-const AGREE_EPS: f64 = 1e-6;
+use crate::node::{self, branch, conflict, state, store};
+use crate::primal;
 
 /// Large-neighborhood search sub-MIP family.
 #[non_exhaustive]
@@ -174,39 +173,89 @@ pub enum SubMipStepOutcome {
     },
 }
 
+/// Specification parameters for opening a chunked inline [`SubMipSession`].
+#[non_exhaustive]
+pub struct SubMipSpec {
+    /// LNS neighborhood family.
+    pub kind: SubMipKind,
+    /// Restricted working/child level context.
+    pub ctx: Arc<state::LevelContext>,
+    /// Inline sub-MIP engine configuration.
+    pub config: config::EngineConfig,
+    /// Stop immediately on first improving integer feasible candidate (`Proximity` / `Fixing`).
+    pub stop_on_first: bool,
+}
+
+/// Persistent single-worker sub-MIP search tables (`PseudocostTable` and conflict clauses).
+#[non_exhaustive]
+pub struct SubMipTables {
+    /// Local pseudocost table.
+    pub pseudocosts: branch::PseudocostTable,
+    /// Local 1-UIP conflict clause store.
+    pub clauses: conflict::ConflictClauseStore,
+}
+
+/// Best child solution tracked across resumable sub-MIP step slices.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default)]
+pub struct SubMipIncumbent {
+    /// Best integral child point discovered so far, in `problem` column coordinates.
+    pub best_point: Option<point::Point>,
+    /// Best active-level objective value discovered so far.
+    pub best_obj: Option<number::Rational>,
+}
+
+/// Mutable search state owned by a [`SubMipSession`].
+#[non_exhaustive]
+pub struct SubMipRunState {
+    /// Single inline worker state (`ExecutionMode::Inline`).
+    pub worker: state::WorkerState,
+    /// Open/active node frontier conserving child sub-MIP lower bounds.
+    pub node_store: store::NodeStore,
+    /// Pseudocost and conflict-clause tables.
+    pub tables: SubMipTables,
+    /// Best candidate discovered across slices so far.
+    pub incumbent: SubMipIncumbent,
+}
+
+/// Deterministic chunk and total work budgets for a [`SubMipSession`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubMipBudget {
+    /// Cumulative raw work spent across previous slices.
+    pub total_spent_raw: u64,
+    /// Hard total raw work ceiling across the entire sub-MIP session.
+    pub total_budget_raw: u64,
+    /// Deterministic slice cap executed per epoch step.
+    pub chunk_work_raw: u64,
+}
+
 /// Resumable single-worker inline sub-MIP execution session (`Send`, zero pool recursion).
 #[non_exhaustive]
 pub struct SubMipSession {
-    kind: SubMipKind,
-    ctx: Arc<state::LevelContext>,
-    worker: state::WorkerState,
-    node_store: node_store::NodeStore,
-    pseudocosts: branch::PseudocostTable,
-    clauses: conflict::ConflictClauseStore,
-    config: config::EngineConfig,
-    best_point: Option<point::Point>,
-    best_obj: Option<number::Rational>,
-    total_spent_raw: u64,
-    total_budget_raw: u64,
-    chunk_work_raw: u64,
-    stop_on_first: bool,
+    /// Immutable sub-MIP model, configuration, and stop policy.
+    pub spec: SubMipSpec,
+    /// Mutable single-worker search, frontier, learning tables, and best point.
+    pub state: SubMipRunState,
+    /// Cumulative work spent and per-chunk / total budget limits.
+    pub budget: SubMipBudget,
 }
 
 impl SubMipSession {
     /// Returns the neighborhood family executed by this session.
     #[must_use]
     pub const fn kind(&self) -> SubMipKind {
-        self.kind
+        self.spec.kind
     }
 
     /// Returns cumulative deterministic work spent across all chunks of this sub-MIP session.
     #[must_use]
     pub const fn total_spent_raw(&self) -> u64 {
-        self.total_spent_raw
+        self.budget.total_spent_raw
     }
 
     fn flush_step_work(&mut self, parent_clock: &mut clock::WorkClock) -> u64 {
-        let clock_delta = self.worker.clock.take_delta();
+        let clock_delta = self.state.worker.runtime.clock.take_delta();
         let before = parent_clock.spent_raw();
         for family in clock::CounterFamily::ALL {
             let count = clock_delta.stats().get(family);
@@ -215,12 +264,12 @@ impl SubMipSession {
             }
         }
         let spent = parent_clock.spent_raw().saturating_sub(before);
-        self.total_spent_raw = self.total_spent_raw.saturating_add(spent);
+        self.budget.total_spent_raw = self.budget.total_spent_raw.saturating_add(spent);
         spent
     }
 
-    /// Executes at most one deterministic work chunk (`chunk_work_raw`) inline on this session's
-    /// single [`state::WorkerState`], returning [`SubMipStepOutcome`].
+    /// Executes at most one deterministic work chunk (`budget.chunk_work_raw`) inline on this
+    /// session's single [`state::WorkerState`], returning [`SubMipStepOutcome`].
     pub fn step(
         &mut self,
         parent_clock: &mut clock::WorkClock,
@@ -229,8 +278,8 @@ impl SubMipSession {
         if cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire)) {
             return SubMipStepOutcome::Cancelled { spent_raw: 0 };
         }
-        if self.total_spent_raw >= self.total_budget_raw {
-            return match self.best_point.clone() {
+        if self.budget.total_spent_raw >= self.budget.total_budget_raw {
+            return match self.state.incumbent.best_point.clone() {
                 Some(pt) => SubMipStepOutcome::Found {
                     point: pt,
                     spent_raw: 0,
@@ -239,10 +288,12 @@ impl SubMipSession {
             };
         }
 
-        let remaining = self.total_budget_raw.saturating_sub(self.total_spent_raw);
-        let slice_cap = self.chunk_work_raw.min(remaining).max(1);
-        let before = self.worker.clock.spent_raw();
-        let kernel = search::SearchKernel::new();
+        let remaining = self
+            .budget
+            .total_budget_raw
+            .saturating_sub(self.budget.total_spent_raw);
+        let slice_cap = self.budget.chunk_work_raw.min(remaining).max(1);
+        let before = self.state.worker.runtime.clock.spent_raw();
 
         loop {
             if cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire)) {
@@ -250,11 +301,17 @@ impl SubMipSession {
                 return SubMipStepOutcome::Cancelled { spent_raw: delta };
             }
 
-            let elapsed_slice = self.worker.clock.spent_raw().saturating_sub(before);
+            let elapsed_slice = self
+                .state
+                .worker
+                .runtime
+                .clock
+                .spent_raw()
+                .saturating_sub(before);
             if elapsed_slice >= slice_cap {
                 let delta = self.flush_step_work(parent_clock);
-                if self.total_spent_raw >= self.total_budget_raw {
-                    return match self.best_point.clone() {
+                if self.budget.total_spent_raw >= self.budget.total_budget_raw {
+                    return match self.state.incumbent.best_point.clone() {
                         Some(pt) => SubMipStepOutcome::Found {
                             point: pt,
                             spent_raw: delta,
@@ -265,9 +322,10 @@ impl SubMipSession {
                 return SubMipStepOutcome::Yielded { spent_raw: delta };
             }
 
-            let Some(node) = self.node_store.pop_next(&self.config.memory) else {
+            let Some(mut node_rec) = self.state.node_store.pop_next(&self.spec.config.memory)
+            else {
                 let delta = self.flush_step_work(parent_clock);
-                return match self.best_point.clone() {
+                return match self.state.incumbent.best_point.clone() {
                     Some(pt) => SubMipStepOutcome::Found {
                         point: pt,
                         spent_raw: delta,
@@ -276,109 +334,188 @@ impl SubMipSession {
                 };
             };
 
-            let inc_ref = self.best_obj.clone();
-            let dispatch =
-                search::NodeDispatch::new(&self.ctx, &node, inc_ref.as_ref(), &self.config, cancel);
-            let outcome = kernel.process_node(
-                dispatch,
-                &mut self.worker,
-                &mut self.pseudocosts,
-                &mut self.clauses,
+            let inc_ref = self.state.incumbent.best_obj.clone();
+            let node_id = node_rec.id;
+            let run_spec = node::NodeRunSpec {
+                ctx: &self.spec.ctx,
+                cfg: &self.spec.config,
+                shared: node::NodeSharedSlice {
+                    global_fixings: &[],
+                    incumbent_bound: inc_ref.as_ref(),
+                    parallel_workers: false,
+                },
+                limits: node::NodeRunLimits {
+                    chunked_slice: false,
+                    run_tree_cuts: false,
+                    effective_cut_families: 0,
+                    single_work_remaining: None,
+                },
+            };
+            let mut tables = node::NodeSolveTables {
+                pseudocosts: &mut self.state.tables.pseudocosts,
+                clauses: Some(&mut self.state.tables.clauses),
+                cut_pool: None,
+                cancel,
+            };
+            let outcome = node::run_node_step(
+                &run_spec,
+                &mut node_rec,
+                &mut self.state.worker,
+                &mut tables,
+                |w, s, n, f, t| {
+                    let budget = w.policies.branch_scheduler.budget_for_depth(
+                        &s.cfg.branch,
+                        n.depth,
+                        t.pseudocosts.reliable_fraction_ppm(
+                            &s.ctx.problems.problem,
+                            s.cfg.branch.reliability.get(),
+                        ),
+                        0,
+                        16_384,
+                    );
+                    let (children, _pruned_cand) =
+                        node::branch_fractional_inline(s, n, f, w, t.pseudocosts, budget, t.cancel);
+                    Ok(node::FractionalResolution::Branched {
+                        children,
+                        incumbent: None,
+                        emitted_cuts: Vec::new(),
+                    })
+                },
             );
+            let _ = self.state.worker.flush_epoch_output();
 
-            match outcome {
-                Ok(search::NodeProcessOutcome::Fathomed { incumbent, .. }) => {
-                    self.node_store.complete_active(node.id);
-                    if let Some(inc) = incumbent {
-                        let pts: Vec<i64> = inc
-                            .candidate
-                            .values
-                            .iter()
-                            .map(|r| r.as_i128().and_then(|v| i64::try_from(v).ok()).unwrap_or(0))
-                            .collect();
-                        let pt = point::Point::new(pts);
-                        let better = self
-                            .best_obj
-                            .as_ref()
-                            .is_none_or(|cur| inc.candidate.active_value < *cur);
-                        if better {
-                            self.best_obj = Some(inc.candidate.active_value);
-                            self.best_point = Some(pt.clone());
-                            if self.stop_on_first {
-                                let delta = self.flush_step_work(parent_clock);
-                                return SubMipStepOutcome::Found {
-                                    point: pt,
-                                    spent_raw: delta,
+            let accepted_inc = match outcome {
+                Ok(step_res) => match step_res.kind {
+                    node::NodeStepKind::DomainCrossed
+                    | node::NodeStepKind::ClosedInfeasible
+                    | node::NodeStepKind::ClosedCutoff
+                    | node::NodeStepKind::ClosedDominated
+                    | node::NodeStepKind::IntegralRejected => {
+                        self.state.node_store.complete_active(node_id);
+                        None
+                    }
+                    node::NodeStepKind::IntegralAccepted {
+                        children,
+                        incumbent,
+                        ..
+                    } => {
+                        for child in children {
+                            self.state
+                                .node_store
+                                .push_frontier(child, &self.spec.config.memory);
+                        }
+                        self.state.node_store.complete_active(node_id);
+                        incumbent
+                    }
+                    node::NodeStepKind::LazyReenqueue { child } => {
+                        self.state
+                            .node_store
+                            .push_frontier(child, &self.spec.config.memory);
+                        self.state.node_store.complete_active(node_id);
+                        None
+                    }
+                    node::NodeStepKind::FallbackBranched { children, .. } => {
+                        for child in children {
+                            self.state
+                                .node_store
+                                .push_frontier(child, &self.spec.config.memory);
+                        }
+                        self.state.node_store.complete_active(node_id);
+                        None
+                    }
+                    node::NodeStepKind::FractionalResolved { resolution } => match *resolution {
+                        node::FractionalResolution::Branched {
+                            children,
+                            incumbent,
+                            ..
+                        } => {
+                            for child in children {
+                                self.state
+                                    .node_store
+                                    .push_frontier(child, &self.spec.config.memory);
+                            }
+                            self.state.node_store.complete_active(node_id);
+                            incumbent
+                        }
+                        node::FractionalResolution::Paused { .. } => {
+                            self.state
+                                .node_store
+                                .return_active(node_id, &self.spec.config.memory);
+                            let delta = self.flush_step_work(parent_clock);
+                            if cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire)) {
+                                return SubMipStepOutcome::Cancelled { spent_raw: delta };
+                            }
+                            if self.budget.total_spent_raw >= self.budget.total_budget_raw {
+                                return match self.state.incumbent.best_point.clone() {
+                                    Some(pt) => SubMipStepOutcome::Found {
+                                        point: pt,
+                                        spent_raw: delta,
+                                    },
+                                    None => SubMipStepOutcome::Exhausted { spent_raw: delta },
                                 };
                             }
+                            return SubMipStepOutcome::Yielded { spent_raw: delta };
                         }
-                    }
-                }
-                Ok(search::NodeProcessOutcome::Branched {
-                    children,
-                    incumbent,
-                    ..
-                }) => {
-                    if let Some(inc) = incumbent {
-                        let pts: Vec<i64> = inc
-                            .candidate
-                            .values
-                            .iter()
-                            .map(|r| r.as_i128().and_then(|v| i64::try_from(v).ok()).unwrap_or(0))
-                            .collect();
-                        let better = self
-                            .best_obj
-                            .as_ref()
-                            .is_none_or(|cur| inc.candidate.active_value < *cur);
-                        if better {
-                            self.best_obj = Some(inc.candidate.active_value);
-                            let pt = point::Point::new(pts);
-                            self.best_point = Some(pt.clone());
-                            if self.stop_on_first {
-                                for child in children {
-                                    self.node_store.push_frontier(child, &self.config.memory);
-                                }
-                                self.node_store.complete_active(node.id);
-                                let delta = self.flush_step_work(parent_clock);
-                                return SubMipStepOutcome::Found {
+                    },
+                    node::NodeStepKind::Paused { .. } => {
+                        self.state
+                            .node_store
+                            .return_active(node_id, &self.spec.config.memory);
+                        let delta = self.flush_step_work(parent_clock);
+                        if cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire)) {
+                            return SubMipStepOutcome::Cancelled { spent_raw: delta };
+                        }
+                        if self.budget.total_spent_raw >= self.budget.total_budget_raw {
+                            return match self.state.incumbent.best_point.clone() {
+                                Some(pt) => SubMipStepOutcome::Found {
                                     point: pt,
                                     spent_raw: delta,
-                                };
-                            }
+                                },
+                                None => SubMipStepOutcome::Exhausted { spent_raw: delta },
+                            };
                         }
+                        return SubMipStepOutcome::Yielded { spent_raw: delta };
                     }
-                    for child in children {
-                        self.node_store.push_frontier(child, &self.config.memory);
-                    }
-                    self.node_store.complete_active(node.id);
-                }
-                Ok(search::NodeProcessOutcome::Paused(_)) => {
-                    self.node_store.return_active(node.id, &self.config.memory);
-                    let delta = self.flush_step_work(parent_clock);
-                    if cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire)) {
-                        return SubMipStepOutcome::Cancelled { spent_raw: delta };
-                    }
-                    if self.total_spent_raw >= self.total_budget_raw {
-                        return match self.best_point.clone() {
-                            Some(pt) => SubMipStepOutcome::Found {
-                                point: pt,
-                                spent_raw: delta,
-                            },
-                            None => SubMipStepOutcome::Exhausted { spent_raw: delta },
-                        };
-                    }
-                    return SubMipStepOutcome::Yielded { spent_raw: delta };
-                }
+                },
                 Err(_) => {
-                    self.node_store.return_active(node.id, &self.config.memory);
+                    self.state
+                        .node_store
+                        .return_active(node_id, &self.spec.config.memory);
                     let delta = self.flush_step_work(parent_clock);
-                    return match self.best_point.clone() {
+                    return match self.state.incumbent.best_point.clone() {
                         Some(pt) => SubMipStepOutcome::Found {
                             point: pt,
                             spent_raw: delta,
                         },
                         None => SubMipStepOutcome::Exhausted { spent_raw: delta },
                     };
+                }
+            };
+
+            if let Some(inc) = accepted_inc {
+                let pts: Vec<i64> = inc
+                    .candidate
+                    .values
+                    .iter()
+                    .map(|r| r.as_i128().and_then(|v| i64::try_from(v).ok()).unwrap_or(0))
+                    .collect();
+                let pt = point::Point::new(pts);
+                let better = self
+                    .state
+                    .incumbent
+                    .best_obj
+                    .as_ref()
+                    .is_none_or(|cur| inc.candidate.active_value < *cur);
+                if better {
+                    self.state.incumbent.best_obj = Some(inc.candidate.active_value);
+                    self.state.incumbent.best_point = Some(pt.clone());
+                    if self.spec.stop_on_first {
+                        let delta = self.flush_step_work(parent_clock);
+                        return SubMipStepOutcome::Found {
+                            point: pt,
+                            spent_raw: delta,
+                        };
+                    }
                 }
             }
         }
@@ -401,7 +538,7 @@ impl SubMipRunner {
     /// non-trivial neighborhood could be formed.
     #[must_use]
     pub fn build_neighborhood(&self, spec: &NeighborhoodSpec<'_>) -> Option<problem::MipProblem> {
-        let base_boxes = active_bounds_vec(spec.problem, spec.bounds);
+        let base_boxes = primal::active_bounds_vec(spec.problem, spec.bounds);
         match spec.kind {
             SubMipKind::Rins => build_rins(spec, &base_boxes),
             SubMipKind::Rens => build_rens(spec, &base_boxes),
@@ -412,7 +549,7 @@ impl SubMipRunner {
     }
 
     /// Opens a chunked inline [`SubMipSession`] for `spec` bounded by `total_budget_raw` and
-    /// `cfg.heur.submip_chunk_work`.
+    /// `cfg.heur.submip.budget.chunk_work`.
     ///
     /// Always configures `ExecutionMode::Inline` and disables nested heuristics/sub-MIPs inside
     /// the child solve to guarantee zero recursive thread-pool dispatch.
@@ -444,22 +581,29 @@ impl SubMipRunner {
         let mut child_cfg = config::EngineConfig::without_heuristics()
             .with_seed(cfg.seed ^ 0x517C_C1B7_2722_0A95)
             .with_execution(types::ExecutionMode::Inline);
-        child_cfg.work.epoch_slice = cfg.work.epoch_slice;
+        child_cfg.work.slice.epoch_slice = cfg.work.slice.epoch_slice;
 
         let mut pre_clock =
             clock::WorkClock::new(clock::WorkerId::MAIN, child_cfg.work.family_weights());
         let presolve_col_cap = match spec.kind {
-            SubMipKind::Fixing | SubMipKind::Rens | SubMipKind::Rins => 65_536,
-            SubMipKind::LocalBranching | SubMipKind::Proximity => 20_000,
+            SubMipKind::Fixing | SubMipKind::Rens | SubMipKind::Rins => {
+                primal::SUBMIP_PRESOLVE_COL_CAP
+            }
+            SubMipKind::LocalBranching | SubMipKind::Proximity => {
+                primal::SUBMIP_HAMMING_PRESOLVE_COL_CAP
+            }
         };
         let pre_budget = (total_budget_raw / 4)
-            .clamp(32_768, 524_288)
+            .clamp(
+                primal::SUBMIP_PRESOLVE_MIN_BUDGET,
+                primal::SUBMIP_PRESOLVE_MAX_BUDGET,
+            )
             .min(total_budget_raw);
         let (reduced_problem, postsolve_map, sub_structure, child_problem) = if cfg
             .presolve
             .enabled
             .is_on()
-            && child_problem.columns().len() > 32
+            && child_problem.columns().len() > primal::SUBMIP_MIN_PRESOLVE_COLS
             && child_problem.columns().len() <= presolve_col_cap
         {
             let mut pset = cfg.presolve.to_presolve_settings().ok()?;
@@ -471,13 +615,13 @@ impl SubMipRunner {
             pset.structure = presolve_settings::StructureMode::Off;
             let mut pre_frame = pre_clock.push_frame(pre_budget);
             let mut sched = presolve_sched::PresolveScheduler::new(pre_frame.clock_mut(), cancel);
-            let no_hold = primal::NoHold::new();
+            let no_hold = presolve_primal::NoHold::new();
             let acceptance = if child_problem.families().is_empty() {
                 acceptor::Acceptance::Every
             } else {
                 acceptor::Acceptance::Refusing
             };
-            match primal::Presolve::run_scheduled(
+            match presolve_primal::Presolve::run_scheduled(
                 &child_problem,
                 pset,
                 &no_hold,
@@ -486,7 +630,7 @@ impl SubMipRunner {
             ) {
                 presolve_outcome::Outcome::Infeasible(_) => {
                     if spec.kind == SubMipKind::Rens && !pre_frame.is_expired() {
-                        let base_boxes = active_bounds_vec(spec.problem, spec.bounds);
+                        let base_boxes = primal::active_bounds_vec(spec.problem, spec.bounds);
                         let zero_floor = types::PerMille::default();
                         let tight_only = NeighborhoodSpec {
                             floor_per_mille: zero_floor,
@@ -497,7 +641,7 @@ impl SubMipRunner {
                         let child_prob = Arc::new(relaxed_child);
                         let mut retry_sched =
                             presolve_sched::PresolveScheduler::new(pre_frame.clock_mut(), cancel);
-                        match primal::Presolve::run_scheduled(
+                        match presolve_primal::Presolve::run_scheduled(
                             &child_prob,
                             pset,
                             &no_hold,
@@ -560,35 +704,43 @@ impl SubMipRunner {
         for family in clock::CounterFamily::ALL {
             let count = pre_clock.view().family_count(family);
             if count > 0 {
-                worker.clock.record(family, count);
+                worker.runtime.clock.record(family, count);
             }
         }
-        let mut store = node_store::NodeStore::new();
-        let root = node_store::NodeRecord::new(
-            node_store::NodeId::ROOT,
+        let mut node_store = store::NodeStore::new();
+        let root = store::NodeRecord::new(
+            store::NodeId::ROOT,
             number::Rational::from(-(1_i128 << 60)),
-            -1e12,
+            primal::SUBMIP_ROOT_ESTIMATE,
             0,
             0,
             space_node::Lineage::default(),
             Vec::new(),
         );
-        store.push_frontier(root, &child_cfg.memory);
+        node_store.push_frontier(root, &child_cfg.memory);
 
+        let chunk_work_raw = cfg.heur.submip.budget.chunk_work.max(1_024);
         Some(SubMipSession {
-            kind: spec.kind,
-            ctx,
-            worker,
-            node_store: store,
-            pseudocosts: branch::PseudocostTable::new(reduced_problem.columns().len()),
-            clauses: conflict::ConflictClauseStore::default(),
-            config: child_cfg,
-            best_point: None,
-            best_obj: None,
-            total_spent_raw: 0,
-            total_budget_raw: total_budget_raw.max(1),
-            chunk_work_raw: cfg.heur.submip_chunk_work.max(1_024),
-            stop_on_first: matches!(spec.kind, SubMipKind::Proximity | SubMipKind::Fixing),
+            spec: SubMipSpec {
+                kind: spec.kind,
+                ctx,
+                config: child_cfg,
+                stop_on_first: matches!(spec.kind, SubMipKind::Proximity | SubMipKind::Fixing),
+            },
+            state: SubMipRunState {
+                worker,
+                node_store,
+                tables: SubMipTables {
+                    pseudocosts: branch::PseudocostTable::new(reduced_problem.columns().len()),
+                    clauses: conflict::ConflictClauseStore::default(),
+                },
+                incumbent: SubMipIncumbent::default(),
+            },
+            budget: SubMipBudget {
+                total_spent_raw: 0,
+                total_budget_raw: total_budget_raw.max(1),
+                chunk_work_raw,
+            },
         })
     }
 
@@ -637,30 +789,6 @@ impl SubMipRunner {
     }
 }
 
-fn active_bounds_vec(
-    problem: &problem::MipProblem,
-    bounds: &[domain::Bounds],
-) -> Vec<domain::Bounds> {
-    if bounds.len() == problem.columns().len() {
-        return bounds.to_vec();
-    }
-    problem
-        .columns()
-        .iter()
-        .map(|(_, col)| {
-            let lo = match col.lower() {
-                column::Side::Finite(v) => domain::Endpoint::Finite(v),
-                column::Side::Free => domain::Endpoint::Free,
-            };
-            let hi = match col.upper() {
-                column::Side::Finite(v) => domain::Endpoint::Finite(v),
-                column::Side::Free => domain::Endpoint::Free,
-            };
-            domain::Bounds::steered(lo, hi).unwrap_or(domain::Bounds::ZERO)
-        })
-        .collect()
-}
-
 fn build_rins(
     spec: &NeighborhoodSpec<'_>,
     base_boxes: &[domain::Bounds],
@@ -688,7 +816,7 @@ fn build_rins(
             .unwrap_or(b.lower())
             .clamp(b.lower(), b.upper());
         let diff = (lv - iv.to_f64().unwrap_or(0.0)).abs();
-        if diff <= AGREE_EPS {
+        if diff <= node::INTEGRALITY_EPS {
             if let Ok(fb) = domain::Bounds::fixed(iv)
                 && let Some(slot) = updated.get_mut(col_id.slot())
             {
@@ -772,7 +900,7 @@ fn build_rens_with_mode(
         }
         let rounded = lv.round();
         let diff = (lv - rounded).abs();
-        if diff <= AGREE_EPS
+        if diff <= node::INTEGRALITY_EPS
             && let Some(rv) = rounded.to_i64()
         {
             let rv = rv.clamp(b.lower(), b.upper());
@@ -1046,7 +1174,7 @@ mod tests {
     use milp_core::model::{builder, column, level, row};
 
     use crate::config;
-    use crate::heur::submip;
+    use crate::primal::submip;
 
     #[test]
     fn submip_runner_builds_and_runs_all_four_neighborhoods_inline_with_chunking() {
@@ -1108,7 +1236,7 @@ mod tests {
             submip::SubMipKind::LocalBranching,
         )
         .with_references(None, Some(&[1, 0, 0, 1]))
-        .with_params(cfg.heur.rins_floor_per_mille, 2, None);
+        .with_params(cfg.heur.submip.rins.floor_per_mille, 2, None);
         let lb_out = runner.run_inline(&lb_spec, &cfg, 100_000, &mut clk, None);
         assert!(matches!(lb_out, submip::SubMipStepOutcome::Found { .. }));
 
@@ -1120,7 +1248,7 @@ mod tests {
             submip::SubMipKind::Proximity,
         )
         .with_references(None, Some(&[1, 0, 0, 1]))
-        .with_params(cfg.heur.rins_floor_per_mille, 2, Some(4));
+        .with_params(cfg.heur.submip.rins.floor_per_mille, 2, Some(4));
         let prox_out = runner.run_inline(&prox_spec, &cfg, 100_000, &mut clk, None);
         assert!(matches!(prox_out, submip::SubMipStepOutcome::Found { .. }));
 

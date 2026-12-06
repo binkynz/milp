@@ -30,11 +30,7 @@ mod tests {
     use num_bigint::BigInt;
     use num_rational::BigRational;
 
-    use crate::vipr::checker::{Checker, Verdict};
-    use crate::vipr::writer::{
-        Claim, Constraint, Derivation, Direction, Lines, Problem, Reason, Sense, Writer,
-    };
-    use crate::vipr::{hex_digest, sha256};
+    use crate::vipr::{self, checker, writer};
 
     fn rat(n: i64, d: i64) -> BigRational {
         BigRational::new(BigInt::from(n), BigInt::from(d))
@@ -43,53 +39,56 @@ mod tests {
     #[test]
     fn writer_serializes_valid_vipr_certificate_and_matches_checker_and_sha256() {
         // min x s.t. x >= 0 (C0), 2x >= 1 (C1), x integer => optimum is x = 1.
-        let problem = Problem::new(
+        let problem = writer::Problem::new(
             vec!["x".to_owned()],
             vec![0],
-            Direction::Minimise,
+            writer::Direction::Minimise,
             vec![(0, rat(1, 1))],
             vec![
-                Constraint::new(
+                writer::Constraint::new(
                     "B0L".to_owned(),
-                    Sense::AtLeast,
+                    writer::Sense::AtLeast,
                     rat(0, 1),
                     Some(vec![(0, rat(1, 1))]),
                 ),
-                Constraint::new(
+                writer::Constraint::new(
                     "R0".to_owned(),
-                    Sense::AtLeast,
+                    writer::Sense::AtLeast,
                     rat(1, 1),
                     Some(vec![(0, rat(2, 1))]),
                 ),
             ],
             1,
         );
-        let derived = Lines::from_derived(&[Derivation::new(
-            Constraint::new("D2".to_owned(), Sense::AtLeast, rat(1, 1), None),
-            Reason::Rnd(vec![(1, rat(1, 2))]),
+        let derived = writer::Lines::from_derived(&[writer::Derivation::new(
+            writer::Constraint::new("D2".to_owned(), writer::Sense::AtLeast, rat(1, 1), None),
+            writer::Reason::Rnd(vec![(1, rat(1, 2))]),
         )]);
-        let claim = Claim::Range {
+        let claim = writer::Claim::Range {
             lower: Some(rat(1, 1)),
             upper: Some(rat(1, 1)),
         };
         let solution = [(0, rat(1, 1))];
-        let writer = Writer::new(&problem, &derived, &claim, Some(&solution));
+        let writer = writer::Writer::new(&problem, &derived, &claim, Some(&solution));
 
         let mut buf = Vec::new();
         writer.write_to(&mut buf).unwrap();
         assert_eq!(writer.byte_len().unwrap(), buf.len() as u64);
 
         let stream_hash = writer.sha256().unwrap();
-        assert_eq!(stream_hash, sha256(&buf));
-        assert_eq!(hex_digest(&stream_hash).len(), 64);
+        assert_eq!(stream_hash, vipr::sha256(&buf));
+        assert_eq!(vipr::hex_digest(&stream_hash).len(), 64);
 
         let text = String::from_utf8(buf).unwrap();
-        assert_eq!(Checker::new(&text).check(), Verdict::Accepted);
+        assert_eq!(
+            checker::Checker::new(&text).check(),
+            checker::Verdict::Accepted
+        );
 
         let broken = text.replace("range 1 1", "range 2 2");
         assert!(matches!(
-            Checker::new(&broken).check(),
-            Verdict::Rejected(_)
+            checker::Checker::new(&broken).check(),
+            checker::Verdict::Rejected(_)
         ));
     }
 }

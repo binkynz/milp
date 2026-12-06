@@ -1,4 +1,5 @@
-//! Adapter mapping [`crate::lazy::LazyFamily`] implementations onto [`milp_core::space::lazy::LazyFamily`].
+//! Adapter mapping [`crate::lazy::LazyFamily`] implementations onto
+//! [`milp_core::space::lazy::LazyFamily`].
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};

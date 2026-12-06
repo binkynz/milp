@@ -1,14 +1,53 @@
 //! Exact lexicographic level holds (`Exact`, `Relative`, `Drop`), `Sum`/`Max` component
-//! combination, and `Validity` lattice filtering matching `LexHoldAndValidity`.
+//! objective combination, validity lattice filtering, per-level options, and warm-start handoffs.
+//!
+//! Enforces strict hold soundness (`Exact` requires proven optimality; `Relative` preserves
+//! feasible or optimal bounds without tightening) and cascades dropped earlier holds so stale
+//! cross-level cutting planes, clauses, or warm bases can never leak after a relaxed handoff.
+//!
+//! # References
+//!
+//! - Matthias Ehrgott (2005). Multicriteria Optimization, 2nd edition. Springer, Berlin.
+
+use std::sync::Arc;
 
 use num_bigint::BigInt;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
+use thiserror::Error;
 
 use milp_core::model::{column, level, problem, row, value};
 use milp_core::space::{hold, node as space_node, validity};
+use milp_core::{raw, row_origin, scale};
+use milp_cuts::pool;
 use milp_exact::number;
+use milp_lp::{basis, structure};
 
-use crate::lex;
+use crate::config;
+use crate::node::conflict;
+
+/// Errors raised when computing, validating, or lowering lexicographic level holds.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum HoldError {
+    /// Hold state violated internal preconditions or non-tightening guarantees.
+    #[error("invalid hold state transition")]
+    InvalidState,
+    /// Exact hold requested before all participating components settled optimal.
+    #[error("exact hold requires optimal status on all participating components")]
+    UnsettledExact,
+    /// Relative hold requested without feasible values on all participating components.
+    #[error("relative hold requires feasible values on all participating components")]
+    UnsettledRelative,
+    /// Required component objective reading was missing when installing holds.
+    #[error("missing component objective reading when computing hold")]
+    MissingComponentValue,
+    /// Lowered hold limit overflowed exact `i64` row bounds.
+    #[error("held level limit overflowed exact row bounds")]
+    Overflow,
+    /// Lowered hold conflicted with an existing level row range.
+    #[error("held level limit is infeasible against existing row range")]
+    Infeasible,
+}
 
 /// Kind of hold installed for a completed lexicographic level.
 #[non_exhaustive]
@@ -84,8 +123,8 @@ impl HoldRecord {
     }
 }
 
-/// Tracks installed lexicographic holds across levels `0..N` and enforces `NoStaleCutLeakage`
-/// and `HoldSoundness`.
+/// Tracks installed lexicographic holds across levels `0..N` and enforces hold soundness and
+/// stale-claim filtering.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HoldTable {
@@ -119,8 +158,7 @@ impl HoldTable {
     }
 
     /// Computes and installs a hold for `level_idx` from component `(value, participation)` readings,
-    /// enforcing `HoldSoundness` (`Exact` requires `Optimal`; `Relative` requires `Optimal`/`Feasible`
-    /// and never tightens below the exact value).
+    /// ensuring `Exact` requires `Optimal` and `Relative` never tightens below the exact value.
     pub fn install_hold(
         &mut self,
         level_idx: usize,
@@ -128,9 +166,9 @@ impl HoldTable {
         status: LevelStatus,
         combine: Combination,
         readings: &[(Option<number::Rational>, Participation)],
-    ) -> Result<&HoldRecord, lex::LexError> {
+    ) -> Result<&HoldRecord, HoldError> {
         if readings.len() != self.num_components || level_idx >= self.records.len() {
-            return Err(lex::LexError::InvalidHoldState);
+            return Err(HoldError::InvalidState);
         }
 
         let has_taking = readings.iter().any(|(_, p)| *p == Participation::Taking);
@@ -143,7 +181,7 @@ impl HoldTable {
         let exact_base = match combine {
             Combination::Sum => {
                 if !all_values_present {
-                    return Err(lex::LexError::MissingComponentValue);
+                    return Err(HoldError::MissingComponentValue);
                 }
                 readings
                     .iter()
@@ -157,7 +195,7 @@ impl HoldTable {
                     all_values_present
                 };
                 if !valid {
-                    return Err(lex::LexError::MissingComponentValue);
+                    return Err(HoldError::MissingComponentValue);
                 }
                 let max_val = if has_taking {
                     readings
@@ -173,7 +211,7 @@ impl HoldTable {
                         .max()
                         .cloned()
                 };
-                let m = max_val.ok_or(lex::LexError::MissingComponentValue)?;
+                let m = max_val.ok_or(HoldError::MissingComponentValue)?;
                 vec![m; self.num_components]
             }
         };
@@ -181,19 +219,19 @@ impl HoldTable {
         let (kind, limits) = match rule {
             level::Rule::Exact => {
                 if status != LevelStatus::Optimal {
-                    return Err(lex::LexError::UnsettledExactHold);
+                    return Err(HoldError::UnsettledExact);
                 }
                 (HoldKind::Exact, exact_base)
             }
             level::Rule::Tolerance { .. } | level::Rule::Absolute { .. } => {
                 if status == LevelStatus::Open || !all_values_present {
-                    return Err(lex::LexError::UnsettledRelativeHold);
+                    return Err(HoldError::UnsettledRelative);
                 }
                 let mut loosened = Vec::with_capacity(exact_base.len());
                 for base in &exact_base {
                     let next = apply_rule_rational(rule, base)?;
                     if next < *base {
-                        return Err(lex::LexError::InvalidHoldState);
+                        return Err(HoldError::InvalidState);
                     }
                     loosened.push(next);
                 }
@@ -204,7 +242,7 @@ impl HoldTable {
         let rec = self
             .records
             .get_mut(level_idx)
-            .ok_or(lex::LexError::InvalidHoldState)?;
+            .ok_or(HoldError::InvalidState)?;
         rec.kind = kind;
         rec.limits = limits;
 
@@ -212,7 +250,7 @@ impl HoldTable {
     }
 
     /// Drops an earlier hold at `from_level` and cascades [`HoldKind::Drop`] across
-    /// `from_level..current_level` matching `DropHold` in `LexHoldAndValidity`.
+    /// `from_level..current_level`.
     pub fn drop_hold(&mut self, from_level: usize, current_level: usize) {
         for idx in from_level..current_level {
             if let Some(rec) = self.records.get_mut(idx)
@@ -299,8 +337,7 @@ impl HoldTable {
         }
     }
 
-    /// Returns `true` iff `v` holds at `(current_level, lineage)` under active holds
-    /// (`NoStaleCutLeakage`).
+    /// Returns `true` iff `v` holds at `(current_level, lineage)` under active holds.
     #[must_use]
     pub fn is_valid_at(
         &self,
@@ -318,12 +355,252 @@ impl HoldTable {
     }
 }
 
+/// Search and heuristic configuration overrides for [`LevelOptions`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LevelSearchOverrides {
+    /// Optional branching configuration override.
+    pub branch: Option<config::BranchConfig>,
+    /// Optional diving configuration override.
+    pub dive: Option<config::DiveConfig>,
+    /// Optional heuristic configuration override.
+    pub heur: Option<config::HeurConfig>,
+    /// Optional restart configuration override.
+    pub restart: Option<config::RestartConfig>,
+}
+
+/// Formulation and budget overrides for [`LevelOptions`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LevelResourceOverrides {
+    /// Optional deterministic work-unit limit override for this level.
+    pub work_limit: Option<u64>,
+    /// Optional presolve configuration override.
+    pub presolve: Option<config::PresolveConfig>,
+    /// Optional cutting-plane configuration override.
+    pub cuts: Option<config::CutConfig>,
+    /// Optional tree memory limit override.
+    pub memory: Option<config::MemoryConfig>,
+}
+
+/// Per-level configuration overrides applied when entering a specific lexicographic level.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LevelOptions {
+    /// Formulation, budget, presolve, cut, and memory overrides.
+    pub resources: LevelResourceOverrides,
+    /// Branching, diving, heuristic, and restart overrides.
+    pub search: LevelSearchOverrides,
+}
+
+impl LevelOptions {
+    /// Creates an empty [`LevelOptions`] inheriting all base [`config::EngineConfig`] fields.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            resources: LevelResourceOverrides {
+                work_limit: None,
+                presolve: None,
+                cuts: None,
+                memory: None,
+            },
+            search: LevelSearchOverrides {
+                branch: None,
+                dive: None,
+                heur: None,
+                restart: None,
+            },
+        }
+    }
+
+    /// Sets a deterministic work-unit limit override for this level.
+    #[must_use]
+    pub const fn with_work_limit(mut self, work_limit: Option<u64>) -> Self {
+        self.resources.work_limit = work_limit;
+        self
+    }
+
+    /// Returns the configured per-level work-unit limit override, if any.
+    #[must_use]
+    pub const fn work_limit(&self) -> Option<u64> {
+        self.resources.work_limit
+    }
+
+    /// Applies any populated overrides on top of `base`, returning the effective
+    /// [`config::EngineConfig`] for this level.
+    #[must_use]
+    pub fn apply_to(&self, base: &config::EngineConfig) -> config::EngineConfig {
+        let mut out = *base;
+        if let Some(limit) = self.resources.work_limit {
+            out.work.work_limit = Some(limit);
+        }
+        if let Some(p) = self.resources.presolve {
+            out.presolve = p;
+        }
+        if let Some(c) = self.resources.cuts {
+            out.cuts = c;
+        }
+        if let Some(m) = self.resources.memory {
+            out.memory = m;
+        }
+        if let Some(b) = self.search.branch {
+            out.branch = b;
+        }
+        if let Some(d) = self.search.dive {
+            out.dive = d;
+        }
+        if let Some(h) = self.search.heur {
+            out.heur = h;
+        }
+        if let Some(r) = self.search.restart {
+            out.restart = r;
+        }
+
+        out
+    }
+}
+
+/// One independent component problem submitted to [`crate::solve::LexOrchestrator::solve_components`].
+#[non_exhaustive]
+#[derive(Clone)]
+pub struct ComponentInput {
+    /// Canonical component MIP problem.
+    pub problem: Arc<problem::MipProblem>,
+    /// Optional unscaled raw model for independent exact checking.
+    pub raw_model: Option<Arc<raw::RawModel>>,
+    /// Optional rescaling map between `problem` and `raw_model`.
+    pub rescale: Option<Arc<scale::Rescale>>,
+    /// Whether this component participates in [`Combination::Max`] levels.
+    pub participation: Participation,
+}
+
+impl ComponentInput {
+    /// Creates a [`ComponentInput`] with [`Participation::Taking`] and no raw model.
+    #[must_use]
+    pub const fn new(problem: Arc<problem::MipProblem>) -> Self {
+        Self {
+            problem,
+            raw_model: None,
+            rescale: None,
+            participation: Participation::Taking,
+        }
+    }
+
+    /// Attaches optional unscaled [`raw::RawModel`] and [`scale::Rescale`].
+    #[must_use]
+    pub fn with_raw(mut self, raw_model: Arc<raw::RawModel>, rescale: Arc<scale::Rescale>) -> Self {
+        self.raw_model = Some(raw_model);
+        self.rescale = Some(rescale);
+        self
+    }
+
+    /// Sets [`Participation`] (`Taking` or `Idle`) for `Max`-combined levels.
+    #[must_use]
+    pub const fn with_participation(mut self, participation: Participation) -> Self {
+        self.participation = participation;
+        self
+    }
+}
+
+/// Opaque cross-level warm-start carrier checking basis validity against [`HoldTable`] while
+/// preserving adaptive simplex crossover state across levels.
+#[non_exhaustive]
+#[derive(Clone, Default)]
+pub struct WarmStartHandoff {
+    /// Saved basis snapshot paired with its derived [`validity::Validity`].
+    pub basis: Option<(basis::BasisSnapshot, validity::Validity)>,
+    /// Saved adaptive simplex crossover selectors.
+    pub crossover: Option<basis::CrossoverSnapshot>,
+}
+
+impl WarmStartHandoff {
+    /// Creates an empty [`WarmStartHandoff`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            basis: None,
+            crossover: None,
+        }
+    }
+
+    /// Saves opaque basis and crossover snapshots after completing a level.
+    pub fn capture(
+        &mut self,
+        basis: Option<basis::BasisSnapshot>,
+        basis_validity: validity::Validity,
+        crossover: Option<basis::CrossoverSnapshot>,
+    ) {
+        self.basis = basis.map(|b| (b, basis_validity));
+        if let Some(c) = crossover {
+            self.crossover = Some(c);
+        }
+    }
+
+    /// Returns `(valid_basis, crossover)` for entering `next_level` under `holds`, rejecting any
+    /// stale or dropped `BasisSnapshot` fail-closed while preserving `CrossoverSnapshot`.
+    #[must_use]
+    pub fn for_level(
+        &self,
+        holds: &HoldTable,
+        next_level: level::Id,
+    ) -> (
+        Option<basis::BasisSnapshot>,
+        Option<basis::CrossoverSnapshot>,
+    ) {
+        let valid_basis = self.basis.as_ref().and_then(|(snap, val)| {
+            holds
+                .is_valid_at(*val, next_level, None)
+                .then(|| snap.clone())
+        });
+
+        (valid_basis, self.crossover)
+    }
+}
+
+/// Filters [`structure::Structure`] entries against `holds` for `level`.
+#[must_use]
+pub fn filter_structure(
+    raw_structure: &structure::Structure,
+    holds: &HoldTable,
+    level: level::Id,
+) -> structure::Structure {
+    raw_structure.filter_with(|v| holds.is_valid_at(v, level, None))
+}
+
+/// Drops any cuts in `cut_pool` whose validity is stale at `level` or invalidated by dropped holds.
+pub fn filter_cut_pool(cut_pool: &mut pool::CutPool, holds: &HoldTable, level: level::Id) {
+    let _ = cut_pool.drop_level(level);
+    let to_evict: Vec<row_origin::PoolRef> = cut_pool
+        .cuts_valid_at(level, None)
+        .into_iter()
+        .filter_map(|(rref, cut)| {
+            if holds.is_valid_at(cut.validity(), level, None) {
+                None
+            } else {
+                rref.pool()
+            }
+        })
+        .collect();
+    for pref in to_evict {
+        let _ = cut_pool.evict(pref);
+    }
+}
+
+/// Drops any learned conflict clauses whose validity no longer holds at `level` or under `holds`.
+pub fn filter_conflict_clauses(
+    clauses: &mut conflict::ConflictClauseStore,
+    holds: &HoldTable,
+    level: level::Id,
+) {
+    clauses.retain_valid_with(|v| holds.is_valid_at(v, level, None));
+}
+
 /// Lowers `held` earlier-level limits into exact rows on a cloned [`problem::MipProblem`] so
 /// downstream LP relaxations and presolve enforce held objective limits directly.
 pub fn apply_holds_to_problem(
     problem: &problem::MipProblem,
     held: &[hold::Hold],
-) -> Result<problem::MipProblem, lex::LexError> {
+) -> Result<problem::MipProblem, HoldError> {
     if held.is_empty() {
         return Ok(problem.clone());
     }
@@ -342,38 +619,16 @@ pub fn apply_holds_to_problem(
         }
         if let Some(whole) = h.limit().integral() {
             let Some(rhs_i128) = whole.checked_sub(listed.offset()) else {
-                return Err(lex::LexError::HoldOverflow);
+                return Err(HoldError::Overflow);
             };
-            let rhs_i64 = i64::try_from(rhs_i128).map_err(|_| lex::LexError::HoldOverflow)?;
-
-            if let Some(row_id) = listed.row()
-                && let Some(existing) = rows.get_mut(row_id.slot())
-            {
-                let (cur_lo, cur_hi) = existing.bounds();
-                let new_hi = cur_hi.map_or(rhs_i64, |u| u.min(rhs_i64));
-                let updated = match cur_lo {
-                    Some(lo) => {
-                        if lo > new_hi {
-                            return Err(lex::LexError::HoldInfeasible);
-                        }
-                        row::Row::between(existing.terms().to_vec(), lo, new_hi, existing.origin())
-                            .map_err(|_| lex::LexError::HoldOverflow)?
-                    }
-                    None => row::Row::at_most(existing.terms().to_vec(), new_hi, existing.origin()),
-                };
-                *existing = updated;
-            } else {
-                rows.push(row::Row::at_most(
-                    obj.terms().to_vec(),
-                    rhs_i64,
-                    row::Origin::Level(h.level()),
-                ));
-            }
+            let rhs_i64 = i64::try_from(rhs_i128).map_err(|_| HoldError::Overflow)?;
+            apply_rhs_to_level_row(&mut rows, listed, obj.terms(), rhs_i64, h.level())?;
             continue;
         }
 
-        // Exact fractional hold `c^T x + offset <= p / q` scales cleanly to `(q * c)^T x <= p - q * offset`
-        // whenever all scaled terms and RHS fit in `i64`; otherwise fall back to `ceil` relaxation.
+        // Exact fractional hold `c^T x + offset <= p / q` scales cleanly to
+        // `(q * c)^T x <= p - q * offset` whenever all scaled terms and RHS fit in `i64`;
+        // otherwise fall back to `ceil` relaxation.
         let p = h.limit().numerator();
         let q = h.limit().denominator();
         let scaled_row = q
@@ -404,33 +659,10 @@ pub fn apply_holds_to_problem(
 
         let limit_i128 = h.limit().ceil();
         let Some(rhs_i128) = limit_i128.checked_sub(listed.offset()) else {
-            return Err(lex::LexError::HoldOverflow);
+            return Err(HoldError::Overflow);
         };
-        let rhs_i64 = i64::try_from(rhs_i128).map_err(|_| lex::LexError::HoldOverflow)?;
-
-        if let Some(row_id) = listed.row()
-            && let Some(existing) = rows.get_mut(row_id.slot())
-        {
-            let (cur_lo, cur_hi) = existing.bounds();
-            let new_hi = cur_hi.map_or(rhs_i64, |u| u.min(rhs_i64));
-            let updated = match cur_lo {
-                Some(lo) => {
-                    if lo > new_hi {
-                        return Err(lex::LexError::HoldInfeasible);
-                    }
-                    row::Row::between(existing.terms().to_vec(), lo, new_hi, existing.origin())
-                        .map_err(|_| lex::LexError::HoldOverflow)?
-                }
-                None => row::Row::at_most(existing.terms().to_vec(), new_hi, existing.origin()),
-            };
-            *existing = updated;
-        } else {
-            rows.push(row::Row::at_most(
-                obj.terms().to_vec(),
-                rhs_i64,
-                row::Origin::Level(h.level()),
-            ));
-        }
+        let rhs_i64 = i64::try_from(rhs_i128).map_err(|_| HoldError::Overflow)?;
+        apply_rhs_to_level_row(&mut rows, listed, obj.terms(), rhs_i64, h.level())?;
     }
 
     let mut next = problem::MipProblem::new(
@@ -445,16 +677,50 @@ pub fn apply_holds_to_problem(
     if !problem.families().is_empty() {
         next = next
             .with_families(problem.families().clone())
-            .map_err(|_| lex::LexError::InvalidHoldState)?;
+            .map_err(|_| HoldError::InvalidState)?;
     }
 
     Ok(next)
 }
 
+fn apply_rhs_to_level_row(
+    rows: &mut Vec<row::Row>,
+    listed: &level::Level,
+    obj_terms: &[(column::Id, i64)],
+    rhs_i64: i64,
+    hold_level: level::Id,
+) -> Result<(), HoldError> {
+    if let Some(row_id) = listed.row()
+        && let Some(existing) = rows.get_mut(row_id.slot())
+    {
+        let (cur_lo, cur_hi) = existing.bounds();
+        let new_hi = cur_hi.map_or(rhs_i64, |u| u.min(rhs_i64));
+        let updated = match cur_lo {
+            Some(lo) => {
+                if lo > new_hi {
+                    return Err(HoldError::Infeasible);
+                }
+                row::Row::between(existing.terms().to_vec(), lo, new_hi, existing.origin())
+                    .map_err(|_| HoldError::Overflow)?
+            }
+            None => row::Row::at_most(existing.terms().to_vec(), new_hi, existing.origin()),
+        };
+        *existing = updated;
+    } else {
+        rows.push(row::Row::at_most(
+            obj_terms.to_vec(),
+            rhs_i64,
+            row::Origin::Level(hold_level),
+        ));
+    }
+
+    Ok(())
+}
+
 fn apply_rule_rational(
     rule: level::Rule,
     val: &number::Rational,
-) -> Result<number::Rational, lex::LexError> {
+) -> Result<number::Rational, HoldError> {
     if let Some((num, den)) = val.as_ratio_i128()
         && let Some(core_val) = value::Value::ratio(num, den)
         && let Ok(held_val) = rule.hold(core_val)
@@ -482,7 +748,7 @@ fn apply_rule_rational(
                 big + num_rational::BigRational::from_integer(slack_big),
             ))
         }
-        _ => Err(lex::LexError::InvalidHoldState),
+        _ => Err(HoldError::InvalidState),
     }
 }
 

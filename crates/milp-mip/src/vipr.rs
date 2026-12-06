@@ -37,8 +37,7 @@ use milp_exact::number;
 use milp_lp::solver as lp_solver;
 
 use crate::config::{self, types};
-use crate::executive;
-use crate::search::node_store;
+use crate::node::store;
 
 /// Errors raised when certified VIPR prerequisites fail or proof emission exceeds limits.
 #[non_exhaustive]
@@ -92,6 +91,9 @@ pub enum ViprError {
     /// Underlying VIPR writer failed during streaming serialization.
     #[error("VIPR serialization failed: {0}")]
     Serialization(String),
+    /// Exact LP leaf verification failed.
+    #[error("LP verification error: {0}")]
+    Lp(#[from] lp_solver::LpError),
 }
 
 /// Policy controlling whether an active gridded `CutoffRef` premise may be combined at a leaf.
@@ -119,10 +121,10 @@ pub fn verify_prerequisites(
     if cfg.presolve.enabled.is_on() {
         return Err(ViprError::PresolveEnabled);
     }
-    if cfg.cuts.enabled.is_on() {
+    if cfg.cuts.policy.enabled.is_on() {
         return Err(ViprError::CutsEnabled);
     }
-    if cfg.conflict.clauses.is_on() {
+    if cfg.conflict.switches.clauses.is_on() {
         return Err(ViprError::ConflictClausesEnabled);
     }
     let _ = execution;
@@ -137,17 +139,17 @@ pub fn verify_prerequisites(
 
 #[derive(Clone, Debug)]
 pub(crate) struct BranchRecord {
-    pub(crate) parent: Option<node_store::NodeId>,
+    pub(crate) parent: Option<store::NodeId>,
     pub(crate) asm_step: Option<dag::ProofStepId>,
-    pub(crate) children: Option<[(node_store::NodeId, domain::Side); 2]>,
+    pub(crate) children: Option<[(store::NodeId, domain::Side); 2]>,
     pub(crate) leaf_claim: Option<dag::ProvedClaim>,
     pub(crate) active_bounds: dag::NodeActiveBounds,
 }
 
 #[derive(Clone, Copy)]
 enum TreeFrame {
-    Enter(node_store::NodeId),
-    Exit(node_store::NodeId),
+    Enter(store::NodeId),
+    Exit(store::NodeId),
 }
 
 /// Iterative VIPR 1.0 proof recorder coordinating parallel worker fragment stitching, search-tree
@@ -157,7 +159,7 @@ enum TreeFrame {
 pub struct ViprRecorder {
     dag: dag::ProofDag,
     problem_col_count: usize,
-    tree_nodes: BTreeMap<node_store::NodeId, BranchRecord>,
+    tree_nodes: BTreeMap<store::NodeId, BranchRecord>,
     proof_cap: u64,
 }
 
@@ -175,7 +177,7 @@ impl ViprRecorder {
         let initial_bounds = dag::NodeActiveBounds::from_dag(&proof_dag);
         let mut tree_nodes = BTreeMap::new();
         tree_nodes.insert(
-            node_store::NodeId::ROOT,
+            store::NodeId::ROOT,
             BranchRecord {
                 parent: None,
                 asm_step: None,
@@ -207,7 +209,7 @@ impl ViprRecorder {
 
     /// Returns the active column bounds recorded for `node_id`.
     #[must_use]
-    pub fn node_bounds(&self, node_id: node_store::NodeId) -> Option<&dag::NodeActiveBounds> {
+    pub fn node_bounds(&self, node_id: store::NodeId) -> Option<&dag::NodeActiveBounds> {
         self.tree_nodes.get(&node_id).map(|rec| &rec.active_bounds)
     }
 
@@ -215,11 +217,11 @@ impl ViprRecorder {
     /// `column >= below + 1` (`up_id`).
     pub fn record_branch(
         &mut self,
-        parent_id: node_store::NodeId,
+        parent_id: store::NodeId,
         col: column::Id,
         below: i64,
-        down_id: node_store::NodeId,
-        up_id: node_store::NodeId,
+        down_id: store::NodeId,
+        up_id: store::NodeId,
     ) -> Result<(), ViprError> {
         if down_id == up_id || down_id == parent_id || up_id == parent_id {
             return Err(ViprError::UnknownReference);
@@ -284,12 +286,12 @@ impl ViprRecorder {
     /// recording both branch assumptions so `unsplit_branches` discharges them cleanly.
     pub fn record_unary_branch(
         &mut self,
-        parent_id: node_store::NodeId,
+        parent_id: store::NodeId,
         col: column::Id,
         side: domain::Side,
         val: i64,
-        open_child: node_store::NodeId,
-        closed_child: node_store::NodeId,
+        open_child: store::NodeId,
+        closed_child: store::NodeId,
     ) -> Result<(), ViprError> {
         let below = match side {
             domain::Side::Upper => val,
@@ -307,7 +309,7 @@ impl ViprRecorder {
     /// Attaches an exact leaf [`dag::ProvedClaim`] to `node_id`.
     pub fn record_leaf(
         &mut self,
-        node_id: node_store::NodeId,
+        node_id: store::NodeId,
         claim: dag::ProvedClaim,
     ) -> Result<(), ViprError> {
         let rec = self
@@ -324,16 +326,16 @@ impl ViprRecorder {
 
     /// Returns `true` when `node_id` already has a recorded leaf or node claim.
     #[must_use]
-    pub fn has_leaf_claim(&self, node_id: node_store::NodeId) -> bool {
+    pub fn has_leaf_claim(&self, node_id: store::NodeId) -> bool {
         self.tree_nodes
             .get(&node_id)
             .is_some_and(|rec| rec.leaf_claim.is_some())
     }
 
-    /// Returns all currently unbranched, unclosed leaf [`node_store::NodeId`]s in deterministic
+    /// Returns all currently unbranched, unclosed leaf [`store::NodeId`]s in deterministic
     /// order.
     #[must_use]
-    pub fn open_leaf_ids(&self) -> Vec<node_store::NodeId> {
+    pub fn open_leaf_ids(&self) -> Vec<store::NodeId> {
         self.tree_nodes
             .iter()
             .filter(|(_, rec)| rec.children.is_none() && rec.leaf_claim.is_none())
@@ -353,7 +355,7 @@ impl ViprRecorder {
     /// ancestor bounds and the epoch's committed global state.
     pub fn snapshot_for_nodes(
         &self,
-        task_nodes: &[Option<node_store::NodeId>],
+        task_nodes: &[Option<store::NodeId>],
     ) -> Result<stitch::ViprEpochSnapshot, ViprError> {
         let committed_len = self.dag.committed_len()?;
         let mut task_bounds = Vec::with_capacity(task_nodes.len());
@@ -387,7 +389,7 @@ impl ViprRecorder {
         stitch::stitch_epoch_fragments(&mut self.dag, &mut self.tree_nodes, fragments)
     }
 
-    /// Discharges the recorded search tree iteratively up to [`node_store::NodeId::ROOT`],
+    /// Discharges the recorded search tree iteratively up to [`store::NodeId::ROOT`],
     /// discharges any active gridded `CutoffRef` premises, and serializes the complete VIPR 1.0
     /// certificate into UTF-8 bytes.
     pub fn finish_and_emit(
@@ -404,7 +406,7 @@ impl ViprRecorder {
         incumbent_active_value: Option<&number::Rational>,
         fallback_root_claim: Option<&dag::ProvedClaim>,
     ) -> Result<Vec<u8>, ViprError> {
-        let root_claim = self.collapse_tree_iteratively(node_store::NodeId::ROOT)?;
+        let root_claim = self.collapse_tree_iteratively(store::NodeId::ROOT)?;
         let discharged = match root_claim {
             Some(claim) => {
                 let fallback_inc = number::Rational::from(0);
@@ -433,9 +435,9 @@ impl ViprRecorder {
 
     fn collapse_tree_iteratively(
         &mut self,
-        root: node_store::NodeId,
+        root: store::NodeId,
     ) -> Result<Option<dag::ProvedClaim>, ViprError> {
-        let mut proved: BTreeMap<node_store::NodeId, Option<dag::ProvedClaim>> = BTreeMap::new();
+        let mut proved: BTreeMap<store::NodeId, Option<dag::ProvedClaim>> = BTreeMap::new();
         let mut stack = vec![TreeFrame::Enter(root)];
 
         while let Some(frame) = stack.pop() {
@@ -518,17 +520,17 @@ enum RawLeafResult<R> {
 }
 
 /// Derives an exact assumption-free root [`dag::ProvedClaim`] without attaching a leaf claim
-/// to [`node_store::NodeId::ROOT`].
+/// to [`store::NodeId::ROOT`].
 pub(crate) fn derive_exact_root_claim_into_dag(
     rec: &mut ViprRecorder,
     problem: &problem::MipProblem,
     active_level: level::Id,
-) -> Result<dag::ProvedClaim, executive::ExecutiveError> {
+) -> Result<dag::ProvedClaim, ViprError> {
     derive_claim_into_dag(
         rec,
         problem,
         active_level,
-        node_store::NodeId::ROOT,
+        store::NodeId::ROOT,
         dag::StepScope::Global,
         CutoffUsage::Disabled,
     )
@@ -539,9 +541,9 @@ pub(crate) fn derive_exact_leaf_into_dag(
     rec: &mut ViprRecorder,
     problem: &problem::MipProblem,
     active_level: level::Id,
-    node_id: node_store::NodeId,
+    node_id: store::NodeId,
     cutoff_policy: CutoffUsage,
-) -> Result<dag::ProvedClaim, executive::ExecutiveError> {
+) -> Result<dag::ProvedClaim, ViprError> {
     let claim = derive_claim_into_dag(
         rec,
         problem,
@@ -559,10 +561,10 @@ fn derive_claim_into_dag(
     rec: &mut ViprRecorder,
     problem: &problem::MipProblem,
     active_level: level::Id,
-    node_id: node_store::NodeId,
+    node_id: store::NodeId,
     scope: dag::StepScope,
     cutoff_policy: CutoffUsage,
-) -> Result<dag::ProvedClaim, executive::ExecutiveError> {
+) -> Result<dag::ProvedClaim, ViprError> {
     let active_bounds = rec
         .node_bounds(node_id)
         .cloned()
@@ -593,9 +595,9 @@ pub(crate) fn derive_exact_leaf_into_fragment(
     active_level: level::Id,
     snap: &stitch::ViprEpochSnapshot,
     active_bounds: &stitch::FragmentActiveBounds,
-    node_id: node_store::NodeId,
+    node_id: store::NodeId,
     cutoff_policy: CutoffUsage,
-) -> Result<stitch::LocalClaim, executive::ExecutiveError> {
+) -> Result<stitch::LocalClaim, ViprError> {
     let input = LeafDerivationInput {
         problem,
         active_level,
@@ -619,7 +621,7 @@ pub(crate) fn derive_exact_leaf_into_fragment(
 pub(crate) fn derive_crossed_leaf_into_fragment(
     frag: &mut stitch::WorkerProofFragment,
     active_bounds: &stitch::FragmentActiveBounds,
-    node_id: node_store::NodeId,
+    node_id: store::NodeId,
 ) -> Result<stitch::LocalClaim, ViprError> {
     let mut sink = frag.sink(stitch::StepOwner::Node(node_id));
     let step_ref = dag::derive_any_crossed_bound_with(active_bounds, &mut sink)?;
@@ -633,7 +635,7 @@ fn derive_exact_leaf_generic<S, B>(
     input: &LeafDerivationInput<'_>,
     active_bounds: &B,
     sink: &mut S,
-) -> Result<RawLeafResult<S::Ref>, executive::ExecutiveError>
+) -> Result<RawLeafResult<S::Ref>, ViprError>
 where
     S: dag::ProofSink,
     B: dag::BoundTable<S::Ref>,
@@ -642,12 +644,12 @@ where
         .problem
         .objectives()
         .level(input.active_level)
-        .ok_or(executive::ExecutiveError::InvalidLevel(input.active_level))?;
+        .ok_or(ViprError::InvalidLevel(input.active_level))?;
     let obj = input
         .problem
         .objectives()
         .objective(lvl.objective())
-        .ok_or(executive::ExecutiveError::InvalidLevel(input.active_level))?;
+        .ok_or(ViprError::InvalidLevel(input.active_level))?;
 
     let mut builder = lp_solver::LpBuilder::new();
     let mut vars = Vec::with_capacity(input.problem.columns().len());
@@ -807,24 +809,14 @@ where
                 bound,
             })
         }
-        lp_solver::LpVerdict::Unbounded => Err(executive::ExecutiveError::Vipr(
-            ViprError::NonCertifiableLeafLp("Unbounded"),
-        )),
-        lp_solver::LpVerdict::InfeasibleOrUnbounded => Err(executive::ExecutiveError::Vipr(
-            ViprError::NonCertifiableLeafLp("InfeasibleOrUnbounded"),
-        )),
-        lp_solver::LpVerdict::PivotLimit => Err(executive::ExecutiveError::Vipr(
-            ViprError::NonCertifiableLeafLp("PivotLimit"),
-        )),
-        lp_solver::LpVerdict::WorkLimit => Err(executive::ExecutiveError::Vipr(
-            ViprError::NonCertifiableLeafLp("WorkLimit"),
-        )),
-        lp_solver::LpVerdict::Cancelled => Err(executive::ExecutiveError::Vipr(
-            ViprError::NonCertifiableLeafLp("Cancelled"),
-        )),
-        lp_solver::LpVerdict::Unsolved | _ => Err(executive::ExecutiveError::Vipr(
-            ViprError::NonCertifiableLeafLp("Unsolved"),
-        )),
+        lp_solver::LpVerdict::Unbounded => Err(ViprError::NonCertifiableLeafLp("Unbounded")),
+        lp_solver::LpVerdict::InfeasibleOrUnbounded => {
+            Err(ViprError::NonCertifiableLeafLp("InfeasibleOrUnbounded"))
+        }
+        lp_solver::LpVerdict::PivotLimit => Err(ViprError::NonCertifiableLeafLp("PivotLimit")),
+        lp_solver::LpVerdict::WorkLimit => Err(ViprError::NonCertifiableLeafLp("WorkLimit")),
+        lp_solver::LpVerdict::Cancelled => Err(ViprError::NonCertifiableLeafLp("Cancelled")),
+        lp_solver::LpVerdict::Unsolved | _ => Err(ViprError::NonCertifiableLeafLp("Unsolved")),
     }
 }
 
@@ -839,7 +831,7 @@ mod tests {
     use milp_format::vipr as format_vipr;
 
     use crate::config::{self, types};
-    use crate::search::node_store;
+    use crate::node::store;
     use crate::vipr;
     use crate::vipr::{dag, emit};
 
@@ -869,20 +861,20 @@ mod tests {
         ));
 
         cfg.presolve.enabled = types::FeatureSwitch::Off;
-        cfg.cuts.enabled = types::FeatureSwitch::On;
+        cfg.cuts.policy.enabled = types::FeatureSwitch::On;
         assert!(matches!(
             vipr::verify_prerequisites(&cfg, &exec::Execution::Inline, None),
             Err(vipr::ViprError::CutsEnabled)
         ));
 
-        cfg.cuts.enabled = types::FeatureSwitch::Off;
-        cfg.conflict.clauses = types::FeatureSwitch::On;
+        cfg.cuts.policy.enabled = types::FeatureSwitch::Off;
+        cfg.conflict.switches.clauses = types::FeatureSwitch::On;
         assert!(matches!(
             vipr::verify_prerequisites(&cfg, &exec::Execution::Inline, None),
             Err(vipr::ViprError::ConflictClausesEnabled)
         ));
 
-        cfg.conflict.clauses = types::FeatureSwitch::Off;
+        cfg.conflict.switches.clauses = types::FeatureSwitch::Off;
         let non_id = scale::Rescale::new(vec![number::Rational::from(2)], Vec::new());
         assert!(matches!(
             vipr::verify_prerequisites(&cfg, &ded4, Some(&non_id)),
@@ -1005,7 +997,7 @@ mod tests {
                 ],
             })
             .unwrap();
-        rec.record_leaf(node_store::NodeId::ROOT, dag::ProvedClaim::Absurd(absurd))
+        rec.record_leaf(store::NodeId::ROOT, dag::ProvedClaim::Absurd(absurd))
             .unwrap();
 
         let bytes = rec
@@ -1053,12 +1045,12 @@ mod tests {
         )
         .unwrap();
 
-        let mut cur = node_store::NodeId::ROOT;
+        let mut cur = store::NodeId::ROOT;
         let mut next_seq = 1_u64;
         for depth in 0..21_000_i64 {
-            let down_id = node_store::NodeId::new(clock::WorkerId::MAIN, next_seq);
+            let down_id = store::NodeId::new(clock::WorkerId::MAIN, next_seq);
             next_seq += 1;
-            let up_id = node_store::NodeId::new(clock::WorkerId::MAIN, next_seq);
+            let up_id = store::NodeId::new(clock::WorkerId::MAIN, next_seq);
             next_seq += 1;
             let split_at = depth.min(29_999);
             rec.record_branch(cur, x, split_at, down_id, up_id).unwrap();

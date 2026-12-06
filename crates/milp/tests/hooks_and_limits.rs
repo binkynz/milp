@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use milp::{exact, lp, model, options, solve};
+use milp::{exact, exec, lp, model, options, solve};
 
 fn knapsack_model() -> (model::Model, Vec<model::Var>) {
     let mut b = model::Builder::new();
@@ -337,12 +337,15 @@ fn doubling_work_ticks_preserves_strict_prefix_determinism_on_multi_level_mip() 
                 Some(prev_prefix.as_slice()),
                 "{label} limit {lim}"
             );
-            assert!(out.stats().nodes >= prev_nodes, "{label} limit {lim}");
-            assert!(out.stats().work_units >= prev_work, "{label} limit {lim}");
+            assert!(out.stats().tree.nodes >= prev_nodes, "{label} limit {lim}");
+            assert!(
+                out.stats().work.work_units >= prev_work,
+                "{label} limit {lim}"
+            );
 
             prev_prefix = cur_prefix;
-            prev_nodes = out.stats().nodes;
-            prev_work = out.stats().work_units;
+            prev_nodes = out.stats().tree.nodes;
+            prev_work = out.stats().work.work_units;
         }
 
         assert!(saw_work_limit, "{label}");
@@ -379,7 +382,7 @@ fn cancel_token_halts_milp_and_lp_promptly() {
         .unwrap();
     let mdl = b.build().unwrap();
 
-    let cancel = options::CancelToken::new();
+    let cancel = exec::CancelToken::new();
     assert!(!cancel.is_cancelled());
     cancel.cancel();
     assert!(cancel.is_cancelled());
@@ -388,10 +391,10 @@ fn cancel_token_halts_milp_and_lp_promptly() {
         .solve_with_cancel(&options::Options::default(), &cancel)
         .unwrap();
     assert_eq!(out.stop_reason(), solve::StopReason::Cancelled);
-    assert_eq!(out.verdict(), solve::Verdict::Unknown);
+    assert_eq!(out.status(), solve::Status::Unknown);
 
     let mut opt_cancel = options::Options::default();
-    opt_cancel.cancel = Some(cancel.clone());
+    opt_cancel.runtime.cancel = Some(cancel.clone());
     let out2 = mdl.solve(&opt_cancel).unwrap();
     assert_eq!(out2.stop_reason(), solve::StopReason::Cancelled);
 
@@ -400,5 +403,5 @@ fn cancel_token_halts_milp_and_lp_promptly() {
     lb.set_objective(model::Sense::Minimize, [(v, 1)]).unwrap();
     let mut lp_solver = lb.build().unwrap();
     let lp_out = lp_solver.solve_with_cancel(100, &cancel).unwrap();
-    assert_eq!(lp_out.verdict(), lp::Verdict::Cancelled);
+    assert_eq!(lp_out.status(), lp::Status::Cancelled);
 }

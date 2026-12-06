@@ -37,13 +37,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_time_limit(options::time_limit!(10 s));
 
     let out = b.build()?.solve(&opts)?;
-    if out.verdict() == solve::Verdict::Optimal {
+    if out.status() == solve::Status::Optimal {
         for lvl in out.levels() {
             println!(
                 "level {:?}: {:?} = {:?}",
-                lvl.level,
-                lvl.verdict(),
-                lvl.objective
+                lvl.level, lvl.status, lvl.objective
             );
         }
     }

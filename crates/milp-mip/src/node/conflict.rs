@@ -2148,7 +2148,7 @@ mod tests {
     use milp_core::{clock, domain};
     use milp_lp::{node as lp_node, solver as lp_solver};
 
-    use crate::search::conflict;
+    use crate::node::conflict;
 
     #[test]
     fn clause_store_normalizes_propagates_and_respects_level_validity() {

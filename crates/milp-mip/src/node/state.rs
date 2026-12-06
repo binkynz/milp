@@ -24,11 +24,9 @@ use milp_exact::number;
 use milp_lp::{node as lp_node, propagation, solver, structure};
 use milp_presolve::postsolve;
 
-use crate::candidate;
 use crate::config;
-use crate::lex::{component, holds};
-use crate::search::{branch, conflict, node_store};
-use crate::telemetry;
+use crate::metrics;
+use crate::node::{branch, candidate, conflict, store};
 
 /// Level objective metadata used for cutoff calculation and dominance checks.
 #[non_exhaustive]
@@ -133,22 +131,24 @@ impl LevelCutoffConfig {
     }
 }
 
-/// Immutable per-level search context shared across all workers (`Arc<LevelContext>`).
+/// Immutable working/original problem handles and postsolve/structure maps for a level solve.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
-pub struct LevelContext {
+pub struct LevelProblems {
     /// Active working (presolved/level) MIP problem.
     pub problem: Arc<problem::MipProblem>,
     /// Unreduced original MIP problem for postsolve verification and completion.
     pub original_problem: Arc<problem::MipProblem>,
     /// Bidirectional postsolve map between `problem` and `original_problem`.
     pub postsolve: Arc<postsolve::Postsolve>,
-    /// Optional unscaled raw model for independent exact checking.
-    pub raw_model: Option<Arc<raw::RawModel>>,
-    /// Optional rescaling map between `original_problem` and `raw_model`.
-    pub rescale: Option<Arc<scale::Rescale>>,
     /// Level-filtered structural knowledge store (`Structure::filter_for_level`).
     pub structure: structure::Structure,
+}
+
+/// Active lexicographic objective identity, holds, cutoff grid, and base validity.
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct LevelObjective {
     /// Active lexicographic objective level identifier.
     pub active_level: level::Id,
     /// Held limits from earlier settled lexicographic levels.
@@ -157,6 +157,28 @@ pub struct LevelContext {
     pub cutoff_config: LevelCutoffConfig,
     /// Base level-entry validity (problem validity joined with after-hold reaches).
     pub base_validity: validity::Validity,
+}
+
+/// Optional unscaled raw model and rescaling handles for independent exact verification.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default)]
+pub struct LevelRawModel {
+    /// Optional unscaled raw model for independent exact checking.
+    pub raw_model: Option<Arc<raw::RawModel>>,
+    /// Optional rescaling map between `original_problem` and `raw_model`.
+    pub rescale: Option<Arc<scale::Rescale>>,
+}
+
+/// Immutable per-level search context shared across all workers (`Arc<LevelContext>`).
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct LevelContext {
+    /// Working problem, unreduced original problem, postsolve map, and filtered structure.
+    pub problems: LevelProblems,
+    /// Active objective level, held limits, cutoff configuration, and validity scope.
+    pub objective: LevelObjective,
+    /// Optional unscaled raw model and rescaling handles.
+    pub raw: LevelRawModel,
 }
 
 impl LevelContext {
@@ -180,37 +202,40 @@ impl LevelContext {
         }
 
         Self {
-            problem,
-            original_problem,
-            postsolve,
-            raw_model: None,
-            rescale: None,
-            structure: filtered,
-            active_level,
-            held_limits,
-            cutoff_config,
-            base_validity,
+            problems: LevelProblems {
+                problem,
+                original_problem,
+                postsolve,
+                structure: filtered,
+            },
+            objective: LevelObjective {
+                active_level,
+                held_limits,
+                cutoff_config,
+                base_validity,
+            },
+            raw: LevelRawModel::default(),
         }
     }
 
-    /// Refines `structure` and `base_validity` against an outer [`holds::HoldTable`] (`After(k)`
-    /// reaches are invalidated if any earlier hold was `Drop` or `None`).
+    /// Replaces `problems.structure` and `objective.base_validity` after outer lexicographic
+    /// hold-table filtering.
     #[must_use]
-    pub fn with_holds(
+    pub fn with_hold_filtered(
         mut self,
-        raw_structure: &structure::Structure,
-        hold_table: &holds::HoldTable,
+        filtered_structure: structure::Structure,
+        base_validity: validity::Validity,
     ) -> Self {
-        self.structure = component::filter_structure(raw_structure, hold_table, self.active_level);
-        self.base_validity = hold_table.level_entry_validity(self.active_level);
+        self.problems.structure = filtered_structure;
+        self.objective.base_validity = base_validity;
         self
     }
 
     /// Attaches optional unscaled [`raw::RawModel`] and [`scale::Rescale`] handles.
     #[must_use]
     pub fn with_raw(mut self, raw_model: Arc<raw::RawModel>, rescale: Arc<scale::Rescale>) -> Self {
-        self.raw_model = Some(raw_model);
-        self.rescale = Some(rescale);
+        self.raw.raw_model = Some(raw_model);
+        self.raw.rescale = Some(rescale);
         self
     }
 }
@@ -486,34 +511,56 @@ impl IncumbentState {
     }
 }
 
-/// Per-worker outputs submitted at an epoch barrier for canonical deterministic reduction.
+/// Cut-pool, cut-scheduler, and conflict-clause updates emitted by one worker in an epoch.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
-pub struct WorkerEpochOutput {
-    /// Logical worker emitting this output.
-    pub worker: clock::WorkerId,
-    /// Incremental telemetry and work-clock delta.
-    pub telemetry: telemetry::TelemetryDelta,
-    /// Incremental pseudocost, conflict, closure, and inference delta.
-    pub pseudocosts: branch::PseudocostDelta,
+pub struct WorkerCutUpdates {
     /// Incremental cut-scheduler delta.
     pub cut_snapshot: scheduler::WorkerCutSnapshot,
-    /// Best verified incumbent candidate found by this worker during the epoch, if any.
-    pub incumbent: Option<IncumbentState>,
-    /// Newly spawned open child nodes produced during the epoch.
-    pub spawned_nodes: Vec<node_store::NodeRecord>,
-    /// Active node ids completed (branched or fathomed) during the epoch.
-    pub completed_nodes: Vec<node_store::NodeId>,
-    /// Active node ids returned unsplit to the frontier.
-    pub returned_nodes: Vec<node_store::NodeId>,
-    /// Optional paused node-owning task held across the barrier.
-    pub paused_task: Option<node_store::PausedTask>,
-    /// Newly discovered globally valid bound fixings.
-    pub global_fixings: Vec<GlobalFixing>,
     /// Newly derived global/level cutting planes to commit into [`pool::CutPool`].
     pub cuts: Vec<cut::Cut>,
     /// Newly learned conflict clauses `(literals, lbd, validity)`.
     pub learned_clauses: Vec<(Vec<conflict::Literal>, u16, validity::Validity)>,
+}
+
+/// Branching pseudocost, global bound fixing, and cutting-plane/conflict learning deltas.
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct WorkerLearningDelta {
+    /// Incremental pseudocost, conflict, closure, and inference delta.
+    pub pseudocosts: branch::PseudocostDelta,
+    /// Newly discovered globally valid bound fixings.
+    pub global_fixings: Vec<GlobalFixing>,
+    /// Cut-pool, cut-scheduler, and learned-clause updates.
+    pub cuts: WorkerCutUpdates,
+}
+
+/// Frontier, active, and paused node mutations produced by one worker in an epoch.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default)]
+pub struct WorkerNodeDelta {
+    /// Newly spawned open child nodes produced during the epoch.
+    pub spawned: Vec<store::NodeRecord>,
+    /// Active node ids completed (branched or fathomed) during the epoch.
+    pub completed: Vec<store::NodeId>,
+    /// Active node ids returned unsplit to the frontier.
+    pub returned: Vec<store::NodeId>,
+    /// Optional paused node-owning task held across the barrier.
+    pub paused_task: Option<store::PausedTask>,
+}
+
+/// Per-worker outputs submitted at an epoch barrier for canonical deterministic reduction.
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct WorkerEpochOutput {
+    /// Incremental metrics and work-clock delta (carries `worker: clock::WorkerId`).
+    pub metrics: metrics::MetricsDelta,
+    /// Pseudocost, global fixing, cutting-plane, and conflict-clause updates.
+    pub learning: WorkerLearningDelta,
+    /// Search-tree node completions, returns, spawns, and paused tasks.
+    pub nodes: WorkerNodeDelta,
+    /// Best verified incumbent candidate found by this worker during the epoch, if any.
+    pub incumbent: Option<IncumbentState>,
 }
 
 impl WorkerEpochOutput {
@@ -521,42 +568,64 @@ impl WorkerEpochOutput {
     #[must_use]
     pub fn new(worker: clock::WorkerId) -> Self {
         Self {
-            worker,
-            telemetry: telemetry::TelemetryDelta::new(worker),
-            pseudocosts: branch::PseudocostDelta::new(worker),
-            cut_snapshot: scheduler::WorkerCutSnapshot::empty(worker),
+            metrics: metrics::MetricsDelta::new(worker),
+            learning: WorkerLearningDelta {
+                pseudocosts: branch::PseudocostDelta::new(worker),
+                global_fixings: Vec::new(),
+                cuts: WorkerCutUpdates {
+                    cut_snapshot: scheduler::WorkerCutSnapshot::empty(worker),
+                    cuts: Vec::new(),
+                    learned_clauses: Vec::new(),
+                },
+            },
+            nodes: WorkerNodeDelta::default(),
             incumbent: None,
-            spawned_nodes: Vec::new(),
-            completed_nodes: Vec::new(),
-            returned_nodes: Vec::new(),
-            paused_task: None,
-            global_fixings: Vec::new(),
-            cuts: Vec::new(),
-            learned_clauses: Vec::new(),
         }
+    }
+
+    /// Returns the logical worker that emitted this output.
+    #[must_use]
+    pub const fn worker(&self) -> clock::WorkerId {
+        self.metrics.worker
     }
 }
 
-/// Global coordinator-owned solver state synchronized deterministically at epoch barriers.
+/// Shared tree frontier, global bound fixings, and pseudocost tables.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
-pub struct SharedState {
-    /// Best verified incumbent found so far, if any.
-    pub incumbent: Option<IncumbentState>,
+pub struct SharedTreeState {
     /// Global open frontier and paused-task node store conserving dual lower bound.
-    pub node_store: node_store::NodeStore,
+    pub node_store: store::NodeStore,
+    /// Accumulated global bound fixings valid across the search tree.
+    pub global_fixings: Vec<GlobalFixing>,
+    /// Global merged pseudocosts, conflict, closure, and inference tables.
+    pub pseudocosts: branch::PseudocostTable,
+}
+
+/// Shared persistent cutting planes, scheduler, and learned conflict clause database.
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct SharedCutState {
     /// Global persistent cutting-plane pool.
     pub cut_pool: pool::CutPool,
     /// Global persistent cross-node cutting-plane scheduler.
     pub cut_scheduler: scheduler::CutScheduler,
     /// Global learned 1-UIP conflict clause database.
     pub conflict_clauses: conflict::ConflictClauseStore,
-    /// Global merged pseudocosts, conflict, closure, and inference tables.
-    pub pseudocosts: branch::PseudocostTable,
-    /// Accumulated global bound fixings valid across the search tree.
-    pub global_fixings: Vec<GlobalFixing>,
-    /// Aggregated deterministic search telemetry and global clock.
-    pub telemetry: telemetry::SearchTelemetry,
+}
+
+/// Global coordinator-owned solver state synchronized deterministically at epoch barriers.
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct SharedState {
+    /// Global tree store, bound fixings, and pseudocost tables.
+    pub tree: SharedTreeState,
+    /// Global cut pool, cut scheduler, and conflict clause database.
+    pub cuts: SharedCutState,
+    /// Best verified incumbent found so far, if any.
+    pub incumbent: Option<IncumbentState>,
+    /// Aggregated deterministic search metrics and global clock.
+    pub metrics: metrics::SearchMetrics,
 }
 
 impl SharedState {
@@ -564,24 +633,27 @@ impl SharedState {
     #[must_use]
     pub fn new(num_columns: usize, cfg: &config::EngineConfig) -> Self {
         Self {
+            tree: SharedTreeState {
+                node_store: store::NodeStore::new(),
+                global_fixings: Vec::new(),
+                pseudocosts: branch::PseudocostTable::new(num_columns),
+            },
+            cuts: SharedCutState {
+                cut_pool: pool::CutPool::new(),
+                cut_scheduler: scheduler::CutScheduler::new(cfg.heur.pace.lp_floor),
+                conflict_clauses: conflict::ConflictClauseStore::new(
+                    usize::try_from(cfg.conflict.limits.max_clauses)
+                        .unwrap_or(conflict::DEFAULT_MAX_CLAUSES),
+                    usize::try_from(cfg.conflict.limits.max_width)
+                        .unwrap_or(conflict::DEFAULT_MAX_WIDTH),
+                ),
+            },
             incumbent: None,
-            node_store: node_store::NodeStore::new(),
-            cut_pool: pool::CutPool::new(),
-            cut_scheduler: scheduler::CutScheduler::new(cfg.heur.lp_floor),
-            conflict_clauses: conflict::ConflictClauseStore::new(
-                usize::try_from(cfg.conflict.max_clauses).unwrap_or(conflict::DEFAULT_MAX_CLAUSES),
-                usize::try_from(cfg.conflict.max_width).unwrap_or(conflict::DEFAULT_MAX_WIDTH),
-            ),
-            pseudocosts: branch::PseudocostTable::new(num_columns),
-            global_fixings: Vec::new(),
-            telemetry: telemetry::SearchTelemetry::new(
-                cfg.work.family_weights(),
-                cfg.heur.lp_floor,
-            ),
+            metrics: metrics::SearchMetrics::new(cfg.work.family_weights(), cfg.heur.pace.lp_floor),
         }
     }
 
-    /// Returns the best exact incumbent objective value at the active level, if any.
+    /// Returns the objective value of [`Self::incumbent`] at the active level, if any.
     #[must_use]
     pub fn incumbent_objective(&self) -> Option<&number::Rational> {
         self.incumbent
@@ -615,17 +687,17 @@ impl SharedState {
     }
 
     /// Commits a batch of [`WorkerEpochOutput`]s in strict canonical [`clock::WorkerId`] order,
-    /// returning any open [`node_store::NodeId`]s pruned by cutoff dominance.
+    /// returning any open [`store::NodeId`]s pruned by cutoff dominance.
     pub fn commit_epoch_barrier_collecting(
         &mut self,
         outputs: Vec<WorkerEpochOutput>,
         ctx: &LevelContext,
         cfg: &config::EngineConfig,
-    ) -> Vec<node_store::NodeId> {
+    ) -> Vec<store::NodeId> {
         let mut sorted = outputs;
-        sorted.sort_by_key(|out| out.worker);
+        sorted.sort_by_key(WorkerEpochOutput::worker);
 
-        let mut tel_deltas = Vec::with_capacity(sorted.len());
+        let mut metric_deltas = Vec::with_capacity(sorted.len());
         let mut pc_deltas = Vec::with_capacity(sorted.len());
         let mut cut_snaps = Vec::with_capacity(sorted.len());
         let mut all_completed = Vec::new();
@@ -634,76 +706,89 @@ impl SharedState {
             if let Some(inc) = out.incumbent.take()
                 && self.offer_incumbent(inc)
             {
-                out.telemetry.incumbents_found = out.telemetry.incumbents_found.saturating_add(1);
+                out.metrics.tree.events.incumbents_found =
+                    out.metrics.tree.events.incumbents_found.saturating_add(1);
             }
 
             // Insert all surviving/returned/paused replacements BEFORE completing finished parents
             // so `min_open_lower_bound` never skips over newly spawned child lower bounds.
-            for nid in out.returned_nodes {
-                self.node_store.return_active(nid, &cfg.memory);
+            for nid in out.nodes.returned {
+                self.tree.node_store.return_active(nid, &cfg.memory);
             }
-            if let Some(paused) = out.paused_task {
-                self.node_store.record_paused_deferred(paused);
+            if let Some(paused) = out.nodes.paused_task {
+                self.tree.node_store.record_paused_deferred(paused);
             }
-            for node in out.spawned_nodes {
-                self.node_store.push_frontier(node, &cfg.memory);
+            for node in out.nodes.spawned {
+                self.tree.node_store.push_frontier(node, &cfg.memory);
             }
-            all_completed.extend(out.completed_nodes);
+            all_completed.extend(out.nodes.completed);
 
-            for fixing in out.global_fixings {
-                self.global_fixings.push(fixing);
+            for fixing in out.learning.global_fixings {
+                self.tree.global_fixings.push(fixing);
             }
-            for c in out.cuts {
-                self.cut_pool.commit_cut(c, None, self.telemetry.epochs());
+            for c in out.learning.cuts.cuts {
+                self.cuts
+                    .cut_pool
+                    .commit_cut(c, None, self.metrics.epochs());
             }
             let live_empty = BTreeSet::new();
-            for (lits, lbd, val) in out.learned_clauses {
-                self.conflict_clauses
+            for (lits, lbd, val) in out.learning.cuts.learned_clauses {
+                self.cuts
+                    .conflict_clauses
                     .insert_with_lbd(lits, lbd, val, &live_empty);
             }
 
-            tel_deltas.push(out.telemetry);
-            pc_deltas.push(out.pseudocosts);
-            cut_snaps.push(out.cut_snapshot);
+            metric_deltas.push(out.metrics);
+            pc_deltas.push(out.learning.pseudocosts);
+            cut_snaps.push(out.learning.cuts.cut_snapshot);
         }
 
         for nid in all_completed {
-            self.node_store.complete_active_deferred(nid);
+            self.tree.node_store.complete_active_deferred(nid);
         }
         let inc_ub_before_prune = self.incumbent_objective().cloned();
         let _ = self
+            .tree
             .node_store
             .conserve_global_lower_bound(inc_ub_before_prune.as_ref());
 
         let pruned_ids = if let Some(inc_obj) = inc_ub_before_prune {
-            let prune_equal = ctx.cutoff_config.position == level::Position::Earlier;
-            self.node_store
+            let prune_equal = ctx.objective.cutoff_config.position == level::Position::Earlier;
+            self.tree
+                .node_store
                 .prune_above_collecting(&inc_obj, prune_equal)
         } else {
             Vec::new()
         };
 
-        self.pseudocosts.merge_deltas(&pc_deltas);
-        self.cut_scheduler.merge_workers(&cut_snaps);
+        self.tree.pseudocosts.merge_deltas(&pc_deltas);
+        self.cuts.cut_scheduler.merge_workers(&cut_snaps);
 
-        let dual_lb = self.node_store.global_lower_bound();
+        let dual_lb = self.tree.node_store.global_lower_bound();
         let inc_ub = self.incumbent_objective().cloned();
-        self.telemetry
-            .commit_barrier_epoch(tel_deltas, dual_lb, inc_ub);
+        self.metrics
+            .commit_barrier_epoch(metric_deltas, dual_lb, inc_ub);
 
         pruned_ids
     }
 }
 
-/// Lock-free worker-local search state (`Send`, zero interior mutability).
+/// Worker identity, monotonic work clock, deterministic PRNG, and node-ID allocator.
 #[non_exhaustive]
-pub struct WorkerState {
+pub struct WorkerRuntime {
     /// Logical worker identifier.
     pub worker_id: clock::WorkerId,
     /// Worker-local monotonic deterministic work clock.
     pub clock: clock::WorkClock,
     /// Deterministic PRNG keyed by `(seed, level, restart, worker)`.
     pub rng: clock::DeterministicRng,
+    /// Worker-strided [`store::NodeId`] allocator.
+    pub node_allocator: store::WorkerNodeAllocator,
+}
+
+/// Worker-owned node LP solver, exact activity propagator, bound trail, and local cut store.
+#[non_exhaustive]
+pub struct WorkerRelaxation {
     /// Warm-started search-node LP relaxation solver.
     pub node_lp: lp_node::NodeLp,
     /// Cached exact `i128` activity propagator reused cleanly across search nodes.
@@ -712,16 +797,37 @@ pub struct WorkerState {
     pub trail: conflict::DomainTrail,
     /// Worker-local cutting-plane cache.
     pub local_cuts: pool::LocalCutStore,
+}
+
+/// Worker-local copies of cut and branching schedulers.
+#[non_exhaustive]
+pub struct WorkerPolicies {
     /// Worker-local copy of the persistent cut scheduler.
     pub cut_scheduler: scheduler::CutScheduler,
     /// Worker-local branching scheduler.
     pub branch_scheduler: branch::BranchScheduler,
-    /// Worker-strided [`node_store::NodeId`] allocator.
-    pub node_allocator: node_store::WorkerNodeAllocator,
+}
+
+/// Buffered worker deltas flushed into [`WorkerEpochOutput`] at each epoch barrier.
+#[non_exhaustive]
+pub struct WorkerPendingDeltas {
     /// Pending pseudocost delta buffered for the next epoch barrier.
-    pub pending_pseudocosts: branch::PseudocostDelta,
-    /// Pending telemetry delta buffered for the next epoch barrier.
-    pub pending_telemetry: telemetry::TelemetryDelta,
+    pub pseudocosts: branch::PseudocostDelta,
+    /// Pending metrics delta buffered for the next epoch barrier.
+    pub metrics: metrics::MetricsDelta,
+}
+
+/// Lock-free worker-local search state (`Send`, zero interior mutability).
+#[non_exhaustive]
+pub struct WorkerState {
+    /// Identity, work clock, deterministic PRNG, and strided node allocator.
+    pub runtime: WorkerRuntime,
+    /// Warm-started node LP, activity propagator, reversible trail, and local cut cache.
+    pub relaxation: WorkerRelaxation,
+    /// Cut and branching policies.
+    pub policies: WorkerPolicies,
+    /// Buffered pseudocost and metrics deltas for the next barrier.
+    pub pending: WorkerPendingDeltas,
 }
 
 impl WorkerState {
@@ -733,40 +839,54 @@ impl WorkerState {
         cfg: &config::EngineConfig,
     ) -> Result<Self, lp_node::NodeError> {
         let lp_opts = cfg.lp.to_lp_options();
-        let mut node_lp = lp_node::NodeLp::new(Arc::clone(&ctx.problem), lp_opts)?;
-        if let Some(lvl) = ctx.problem.objectives().level(ctx.active_level) {
+        let mut node_lp = lp_node::NodeLp::new(Arc::clone(&ctx.problems.problem), lp_opts)?;
+        if let Some(lvl) = ctx
+            .problems
+            .problem
+            .objectives()
+            .level(ctx.objective.active_level)
+        {
             node_lp.activate_objective(lvl.objective())?;
         }
-        let trail = conflict::DomainTrail::from_problem(&ctx.problem);
-        let activity_prop =
-            propagation::activity::OwnedActivityPropagator::from_problem(Arc::clone(&ctx.problem));
+        let trail = conflict::DomainTrail::from_problem(&ctx.problems.problem);
+        let activity_prop = propagation::activity::OwnedActivityPropagator::from_problem(
+            Arc::clone(&ctx.problems.problem),
+        );
         let clock = clock::WorkClock::new(worker_id, cfg.work.family_weights());
         let rng = clock::DeterministicRng::new(
             cfg.seed,
-            ctx.active_level.get(),
+            ctx.objective.active_level.get(),
             u32::from(generation),
             worker_id,
         );
 
         Ok(Self {
-            worker_id,
-            clock,
-            rng,
-            node_lp,
-            activity_prop,
-            trail,
-            local_cuts: pool::LocalCutStore::new(),
-            cut_scheduler: scheduler::CutScheduler::new(cfg.heur.lp_floor),
-            branch_scheduler: branch::BranchScheduler::new(),
-            node_allocator: node_store::WorkerNodeAllocator::new(worker_id, 1),
-            pending_pseudocosts: branch::PseudocostDelta::new(worker_id),
-            pending_telemetry: telemetry::TelemetryDelta::new(worker_id),
+            runtime: WorkerRuntime {
+                worker_id,
+                clock,
+                rng,
+                node_allocator: store::WorkerNodeAllocator::new(worker_id, 1),
+            },
+            relaxation: WorkerRelaxation {
+                node_lp,
+                activity_prop,
+                trail,
+                local_cuts: pool::LocalCutStore::new(),
+            },
+            policies: WorkerPolicies {
+                cut_scheduler: scheduler::CutScheduler::new(cfg.heur.pace.lp_floor),
+                branch_scheduler: branch::BranchScheduler::new(),
+            },
+            pending: WorkerPendingDeltas {
+                pseudocosts: branch::PseudocostDelta::new(worker_id),
+                metrics: metrics::MetricsDelta::new(worker_id),
+            },
         })
     }
 
-    /// Runs exact `i128` activity propagation over `ctx.problem` starting from exact `trail`
-    /// bounds, synchronizing any newly tightened bounds and row justifications back into `trail`
-    /// and `node_lp`.
+    /// Runs exact `i128` activity propagation over `ctx.problems.problem` starting from exact
+    /// `trail` bounds, synchronizing any newly tightened bounds and row justifications back into
+    /// `trail` and `node_lp`.
     pub fn propagate_activity(
         &mut self,
         ctx: &LevelContext,
@@ -780,19 +900,20 @@ impl WorkerState {
         &mut self,
         ctx: &LevelContext,
         fixings: &[GlobalFixing],
-        deltas: &[node_store::NodeBoundDelta],
+        deltas: &[store::NodeBoundDelta],
         max_entries: u64,
         depth: u32,
     ) -> propagation::activity::PropagationVerdict {
-        let prop_mark = self.activity_prop.mark();
+        let prop_mark = self.relaxation.activity_prop.mark();
         if depth == 0 {
-            self.activity_prop.enqueue_all();
+            self.relaxation.activity_prop.enqueue_all();
         }
         let mut domain_empty = false;
         for fixing in fixings {
-            if fixing.validity.reach().holds_at(ctx.active_level)
+            if fixing.validity.reach().holds_at(ctx.objective.active_level)
                 && fixing.validity.region() == validity::Region::Global
                 && self
+                    .relaxation
                     .activity_prop
                     .tighten(fixing.column, fixing.side, fixing.value)
                     == propagation::activity::PropagationVerdict::Empty
@@ -804,6 +925,7 @@ impl WorkerState {
         if !domain_empty {
             for delta in deltas {
                 if self
+                    .relaxation
                     .activity_prop
                     .tighten(delta.column, delta.side, delta.value)
                     == propagation::activity::PropagationVerdict::Empty
@@ -816,23 +938,27 @@ impl WorkerState {
         let verdict = if domain_empty {
             propagation::activity::PropagationVerdict::Empty
         } else {
-            let prop_before = self.clock.spent_raw();
-            let v = self.activity_prop.propagate(max_entries, &mut self.clock);
-            let prop_spent = self.clock.spent_raw().saturating_sub(prop_before);
-            self.pending_telemetry
-                .record_phase(telemetry::Phase::PropagationConflict, prop_spent);
+            let prop_before = self.runtime.clock.spent_raw();
+            let v = self
+                .relaxation
+                .activity_prop
+                .propagate(max_entries, &mut self.runtime.clock);
+            let prop_spent = self.runtime.clock.spent_raw().saturating_sub(prop_before);
+            self.pending
+                .metrics
+                .record_phase(metrics::Phase::PropagationConflict, prop_spent);
             if v == propagation::activity::PropagationVerdict::Empty {
                 propagation::activity::PropagationVerdict::Empty
             } else {
                 let mut res = propagation::activity::PropagationVerdict::Holds;
-                for event in self.activity_prop.propagated_bounds() {
-                    let out = self.trail.tighten(
+                for event in self.relaxation.activity_prop.propagated_bounds() {
+                    let out = self.relaxation.trail.tighten(
                         event.column,
                         event.side,
                         event.value,
                         depth,
                         conflict::TrailReason::Propagation { row: event.row },
-                        ctx.base_validity,
+                        ctx.objective.base_validity,
                     );
                     if out == conflict::TightenOutcome::Empty {
                         res = propagation::activity::PropagationVerdict::Empty;
@@ -840,7 +966,9 @@ impl WorkerState {
                     }
                     if out == conflict::TightenOutcome::Tightened
                         && matches!(
-                            self.node_lp.tighten(event.column, event.side, event.value),
+                            self.relaxation
+                                .node_lp
+                                .tighten(event.column, event.side, event.value),
                             Ok(solver::Tightened::Empty)
                         )
                     {
@@ -851,88 +979,29 @@ impl WorkerState {
                 res
             }
         };
-        self.activity_prop.undo(prop_mark);
+        self.relaxation.activity_prop.undo(prop_mark);
 
         verdict
     }
 
-    /// Flushes buffered clock, telemetry, pseudocost, and cut-scheduler deltas into a
+    /// Flushes buffered clock, metrics, pseudocost, and cut-scheduler deltas into a
     /// [`WorkerEpochOutput`] ready for epoch barrier synchronization.
     pub fn flush_epoch_output(&mut self) -> WorkerEpochOutput {
-        let mut out = WorkerEpochOutput::new(self.worker_id);
-        let mut tel = self.pending_telemetry;
-        tel.clock_delta = Some(self.clock.take_delta());
-        out.telemetry = tel;
-        self.pending_telemetry = telemetry::TelemetryDelta::new(self.worker_id);
+        let wid = self.runtime.worker_id;
+        let mut out = WorkerEpochOutput::new(wid);
+        let mut metrics_delta = self.pending.metrics;
+        metrics_delta.work.clock_delta = Some(self.runtime.clock.take_delta());
+        out.metrics = metrics_delta;
+        self.pending.metrics = metrics::MetricsDelta::new(wid);
 
-        out.pseudocosts = std::mem::replace(
-            &mut self.pending_pseudocosts,
-            branch::PseudocostDelta::new(self.worker_id),
+        out.learning.pseudocosts = std::mem::replace(
+            &mut self.pending.pseudocosts,
+            branch::PseudocostDelta::new(wid),
         );
-        out.cut_snapshot = self.cut_scheduler.take_worker_snapshot(self.worker_id);
+        out.learning.cuts.cut_snapshot = self.policies.cut_scheduler.take_worker_snapshot(wid);
 
         out
     }
-}
-
-/// Runs exact `i128` activity propagation on explicit `trail`/`node_lp`/`work_clock` parts (for
-/// callers holding an active [`clock::ClockFrame`]).
-pub(crate) fn propagate_activity_on(
-    trail: &mut conflict::DomainTrail,
-    node_lp: &mut lp_node::NodeLp,
-    work_clock: &mut clock::WorkClock,
-    ctx: &LevelContext,
-    max_entries: u64,
-    depth: u32,
-) -> propagation::activity::PropagationVerdict {
-    let mut prop = propagation::activity::ActivityPropagator::new(&ctx.problem);
-    for (col_id, _) in ctx.problem.columns().iter() {
-        let Some(cur) = trail.bounds(col_id) else {
-            continue;
-        };
-        if trail.is_lower_exact(col_id)
-            && prop.tighten(col_id, domain::Side::Lower, cur.lower())
-                == propagation::activity::PropagationVerdict::Empty
-        {
-            return propagation::activity::PropagationVerdict::Empty;
-        }
-        if trail.is_upper_exact(col_id)
-            && prop.tighten(col_id, domain::Side::Upper, cur.upper())
-                == propagation::activity::PropagationVerdict::Empty
-        {
-            return propagation::activity::PropagationVerdict::Empty;
-        }
-    }
-    let mark = prop.mark();
-    let verdict = prop.propagate(max_entries, work_clock);
-    if verdict == propagation::activity::PropagationVerdict::Empty {
-        return propagation::activity::PropagationVerdict::Empty;
-    }
-    let _ = mark;
-
-    for event in prop.propagated_bounds() {
-        let out = trail.tighten(
-            event.column,
-            event.side,
-            event.value,
-            depth,
-            conflict::TrailReason::Propagation { row: event.row },
-            ctx.base_validity,
-        );
-        if out == conflict::TightenOutcome::Empty {
-            return propagation::activity::PropagationVerdict::Empty;
-        }
-        if out == conflict::TightenOutcome::Tightened
-            && matches!(
-                node_lp.tighten(event.column, event.side, event.value),
-                Ok(solver::Tightened::Empty)
-            )
-        {
-            return propagation::activity::PropagationVerdict::Empty;
-        }
-    }
-
-    propagation::activity::PropagationVerdict::Holds
 }
 
 fn rational_to_value_floor(r: &number::Rational) -> value::Value {
@@ -985,9 +1054,8 @@ mod tests {
     use milp_lp::{node as lp_node, structure};
     use milp_presolve::postsolve;
 
-    use crate::candidate;
     use crate::config;
-    use crate::search::{node_store, state};
+    use crate::node::{candidate, state, store};
 
     #[test]
     fn level_context_filters_stale_structure_and_shared_barrier_is_order_independent() {
@@ -1049,19 +1117,19 @@ mod tests {
             Vec::new(),
         ));
         // Only the After(0) clique survives at level 1; Level(0) cutoff clique was filtered out.
-        assert_eq!(ctx.structure.cliques.records().len(), 1);
+        assert_eq!(ctx.problems.structure.cliques.records().len(), 1);
 
         let cfg = config::EngineConfig::default();
         let mut w0 = state::WorkerState::new(&ctx, clock::WorkerId::new(0), 0, &cfg).unwrap();
         let mut w1 = state::WorkerState::new(&ctx, clock::WorkerId::new(1), 0, &cfg).unwrap();
         let _ = (validity::Region::Global, row::Id::new(0));
 
-        w0.clock.record(clock::CounterFamily::Engine, 32);
-        w1.clock.record(clock::CounterFamily::Cut, 16);
+        w0.runtime.clock.record(clock::CounterFamily::Engine, 32);
+        w1.runtime.clock.record(clock::CounterFamily::Cut, 16);
         let mut out0 = w0.flush_epoch_output();
         let mut out1 = w1.flush_epoch_output();
-        out0.spawned_nodes.push(node_store::NodeRecord::new(
-            w0.node_allocator.next_id(),
+        out0.nodes.spawned.push(store::NodeRecord::new(
+            w0.runtime.node_allocator.next_id(),
             number::Rational::from(2),
             2.0,
             1,
@@ -1089,11 +1157,11 @@ mod tests {
 
         assert_eq!(s_fwd.incumbent_objective(), s_rev.incumbent_objective());
         assert_eq!(
-            s_fwd.node_store.global_lower_bound(),
-            s_rev.node_store.global_lower_bound()
+            s_fwd.tree.node_store.global_lower_bound(),
+            s_rev.tree.node_store.global_lower_bound()
         );
-        assert_eq!(s_fwd.telemetry.total_raw(), s_rev.telemetry.total_raw());
-        assert_eq!(s_fwd.telemetry.node_lp_raw(), s_rev.telemetry.node_lp_raw());
+        assert_eq!(s_fwd.metrics.total_raw(), s_rev.metrics.total_raw());
+        assert_eq!(s_fwd.metrics.node_lp_raw(), s_rev.metrics.node_lp_raw());
     }
 
     #[test]

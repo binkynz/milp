@@ -20,7 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         println!(
             "optimal = {obj} (nodes={}), x={:?}, y={:?}, z={:?}",
-            outcome.stats().nodes,
+            outcome.stats().tree.nodes,
             sol.value(x),
             sol.value(y),
             sol.value(z),

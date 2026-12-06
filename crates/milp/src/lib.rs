@@ -18,9 +18,9 @@
 //! | [`model`] | Unified [`Builder`](model::Builder), immutable [`Model`](model::Model), validated [`Bounds`](model::Bounds), [`Range`](model::Range), [`LinearLe`](model::LinearLe), exact `i64` and `Rational`/`Decimal` constraint input |
 //! | [`lp`] | Incremental warm-started exact LP [`Solver`](lp::Solver) with in-place row addition, trailed bound tightening, exact primals, duals, reduced costs, Farkas proofs, and recession rays |
 //! | [`exact`] | Exact [`Rational`](exact::Rational), [`Decimal`](exact::Decimal), and lossless row-scaling helpers |
-//! | [`options`] | Transparent [`Options`](options::Options), [`CertifiedOptions`](options::CertifiedOptions), [`Budget`](options::Budget), checked value types, and compile-time literal macros |
-//! | [`exec`] | Parallel execution policy ([`Execution`](exec::Execution), caller-owned [`ThreadPool`](exec::ThreadPool)) |
-//! | [`solve`] | [`Outcome`](solve::Outcome), [`Status`](solve::Status), [`Solution`](solve::Solution), [`Ray`](solve::Ray), [`WarmStart`](solve::WarmStart), [`Observer`](solve::Observer) |
+//! | [`options`] | Grouped [`Options`](options::Options) (`limits`, `strategy`, `runtime`, `level_overrides`), [`CertifiedOptions`](options::CertifiedOptions), [`Budget`](options::Budget), checked value types, and compile-time literal macros |
+//! | [`exec`] | Parallel execution policy ([`Execution`](exec::Execution), caller-owned [`ThreadPool`](exec::ThreadPool), [`CancelToken`](exec::CancelToken)) |
+//! | [`solve`] | [`Outcome`](solve::Outcome), [`Status`](solve::Status), [`Solution`](solve::Solution), [`Ray`](solve::Ray), [`Stats`](solve::Stats), [`WarmStart`](solve::WarmStart), [`Observer`](solve::Observer) |
 //! | [`check`] | Independent exact verification ([`check_model`](check::check_model), [`check_point`](check::check_point)) |
 //! | [`lazy`] | [`LazyFamily`](lazy::LazyFamily), [`LazyCut`](lazy::LazyCut), [`LazyVerdict`](lazy::LazyVerdict), [`Point`](lazy::Point), [`RelaxedPoint`](lazy::RelaxedPoint) |
 #![cfg_attr(
@@ -106,8 +106,6 @@ pub mod model;
 pub mod mps;
 pub mod options;
 pub mod solve;
-
-pub(crate) mod bridge;
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]

@@ -1,6 +1,9 @@
 //! Solve outcomes, exact rational solutions, recession rays, warm starts, read-only observers,
 //! deterministic telemetry statistics, and typed solve errors.
 
+pub(crate) mod driver;
+pub(crate) mod lazy;
+
 use std::fmt;
 
 use thiserror::Error;
@@ -9,10 +12,10 @@ use milp_core::invariant as core_invariant;
 
 use crate::{certificate, exact, exec, model};
 
-/// Final claim of a solve or an individual lexicographic level.
+/// Final status claim of a solve or an individual lexicographic level.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Verdict {
+pub enum Status {
     /// Feasible solution found and optimality proven exactly.
     Optimal,
     /// Proven that no feasible solution exists.
@@ -29,9 +32,6 @@ pub enum Verdict {
     Unproven,
 }
 
-/// Type alias for [`Verdict`].
-pub type Status = Verdict;
-
 /// Reason why the solve terminated.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,7 +44,7 @@ pub enum StopReason {
     TimeLimit,
     /// The branch-and-bound [`crate::options::TreeMemoryLimit`] was reached.
     MemoryLimit,
-    /// Cooperative [`crate::options::CancelToken`] was signaled.
+    /// Cooperative [`crate::exec::CancelToken`] was signaled.
     Cancelled,
     /// The solve was aborted early.
     Aborted,
@@ -130,8 +130,8 @@ impl Ray {
 pub struct LevelOutcome {
     /// Lexicographic level identifier.
     pub level: model::LevelId,
-    /// Verdict proven or reached at this level.
-    pub status: Verdict,
+    /// Status proven or reached at this level.
+    pub status: Status,
     /// Exact objective value of the incumbent at this level (in the level's original `Sense`).
     pub objective: Option<exact::Rational>,
     /// Exact dual bound proven at this level (in the level's original `Sense`).
@@ -140,21 +140,21 @@ pub struct LevelOutcome {
     pub stats: Stats,
 }
 
-impl LevelOutcome {
-    /// Returns the [`Verdict`] proven or reached at this level.
-    #[must_use]
-    pub const fn verdict(&self) -> Verdict {
-        self.status
-    }
-}
-
-/// Deterministic solve statistics.
+/// Deterministic work-unit and epoch counters inside [`Stats`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Stats {
+pub struct WorkStats {
     /// Total deterministic work units recorded across the solve (1:1 with
     /// [`crate::options::WorkTicks`]).
     pub work_units: u64,
+    /// Barrier epochs completed.
+    pub epochs: u64,
+}
+
+/// Deterministic branch-and-bound node, probing, and incumbent counters inside [`Stats`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreeStats {
     /// Total branch-and-bound nodes processed (`0` when solved directly as a pure LP).
     pub nodes: u64,
     /// Search nodes pruned or fathomed.
@@ -163,42 +163,54 @@ pub struct Stats {
     pub nodes_branched: u64,
     /// Strong-branching child probes executed.
     pub strong_probes: u64,
+    /// Improving primal incumbents accepted.
+    pub incumbents_found: u64,
+    /// Count of integral candidates whose continuous completion could not be decided.
+    pub undecided_points: u64,
+}
+
+/// Deterministic cutting-plane and conflict-learning counters inside [`Stats`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CutStats {
     /// Cutting planes generated.
     pub cuts_generated: u64,
     /// Cutting planes applied into LP relaxations.
     pub cuts_applied: u64,
     /// Learned conflict clauses or conflict rows.
     pub conflicts_learned: u64,
-    /// Improving primal incumbents accepted.
-    pub incumbents_found: u64,
-    /// Barrier epochs completed.
-    pub epochs: u64,
+}
+
+/// Relative optimality gap and root-gap closure metrics inside [`Stats`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GapStats {
     /// Relative optimality gap in parts per million (`0..=1_000_000`), if both bounds exist.
     pub optimality_gap_ppm: Option<u64>,
     /// Root-gap closure in parts per million (`0..=1_000_000`), if root and incumbent bounds exist.
     pub root_gap_closure_ppm: Option<u64>,
-    /// Count of integral candidates whose continuous completion could not be decided.
-    pub undecided_points: u64,
+}
+
+/// Deterministic solve statistics grouped into [`WorkStats`], [`TreeStats`], [`CutStats`], and
+/// [`GapStats`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Work-unit and epoch counters.
+    pub work: WorkStats,
+    /// Search-tree node, probing, and incumbent counters.
+    pub tree: TreeStats,
+    /// Cutting-plane and conflict counters.
+    pub cuts: CutStats,
+    /// Optimality gap and root-gap closure metrics.
+    pub gap: GapStats,
 }
 
 /// Complete result of solving a [`model::Model`].
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct Outcome {
-    verdict: Verdict,
-    stop_reason: StopReason,
-    objective: Option<exact::Rational>,
-    bound: Option<exact::Rational>,
-    root_bound: Option<f64>,
-    solution: Option<Solution>,
-    ray: Option<Ray>,
-    levels: Vec<LevelOutcome>,
-    stats: Stats,
-    certificate: Option<certificate::Certificate>,
-}
-
-pub(crate) struct OutcomeParts {
-    pub(crate) verdict: Verdict,
+    pub(crate) status: Status,
     pub(crate) stop_reason: StopReason,
     pub(crate) objective: Option<exact::Rational>,
     pub(crate) bound: Option<exact::Rational>,
@@ -211,31 +223,33 @@ pub(crate) struct OutcomeParts {
 }
 
 impl Outcome {
-    pub(crate) fn from_parts(parts: OutcomeParts) -> Self {
+    #[cfg(feature = "mps")]
+    pub(crate) fn trivial_infeasible() -> Self {
+        let lvl = LevelOutcome {
+            level: model::LevelId::from_slot(0),
+            status: Status::Infeasible,
+            objective: None,
+            bound: None,
+            stats: Stats::default(),
+        };
         Self {
-            verdict: parts.verdict,
-            stop_reason: parts.stop_reason,
-            objective: parts.objective,
-            bound: parts.bound,
-            root_bound: parts.root_bound,
-            solution: parts.solution,
-            ray: parts.ray,
-            levels: parts.levels,
-            stats: parts.stats,
-            certificate: parts.certificate,
+            status: Status::Infeasible,
+            stop_reason: StopReason::Completed,
+            objective: None,
+            bound: None,
+            root_bound: None,
+            solution: None,
+            ray: None,
+            levels: vec![lvl],
+            stats: Stats::default(),
+            certificate: None,
         }
     }
 
-    /// Overall solve [`Verdict`].
+    /// Overall solve [`Status`].
     #[must_use]
-    pub const fn verdict(&self) -> Verdict {
-        self.verdict
-    }
-
-    /// Overall solve [`Verdict`] (alias for [`Outcome::verdict`]).
-    #[must_use]
-    pub const fn status(&self) -> Verdict {
-        self.verdict
+    pub const fn status(&self) -> Status {
+        self.status
     }
 
     /// Reason the solve stopped.
@@ -340,8 +354,8 @@ pub enum ProgressEvent {
     LevelFinished {
         /// Identifier of the level that finished.
         level: model::LevelId,
-        /// Verdict reached at this level.
-        status: Verdict,
+        /// Status reached at this level.
+        status: Status,
         /// Deterministic work units spent so far.
         work_units: u64,
     },

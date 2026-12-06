@@ -6,9 +6,9 @@ use milp_core::model::{builder, column, level, problem, row};
 use milp_core::space::{lazy, point};
 use milp_core::{clock, domain, exec};
 use milp_exact::number;
+use milp_mip::config;
 use milp_mip::config::types;
-use milp_mip::lex::{component, holds};
-use milp_mip::{config, executive, lex};
+use milp_mip::solve::{self, holds};
 
 #[cfg(feature = "vipr")]
 use milp_format::vipr as format_vipr;
@@ -302,22 +302,22 @@ fn build_deep_branching_pigeonhole(n: usize) -> Arc<problem::MipProblem> {
 }
 
 fn run_signature(
-    out: &lex::SolveOutcome,
+    out: &solve::SolveOutcome,
 ) -> (
-    executive::LevelVerdict,
-    executive::StopReason,
+    solve::LevelVerdict,
+    solve::StopReason,
     Vec<number::Rational>,
     Vec<Option<number::Rational>>,
     u64,
     u64,
 ) {
     (
-        out.verdict,
-        out.stop_reason,
-        out.level_values.clone(),
-        out.dual_bounds.clone(),
-        out.telemetry.nodes_processed(),
-        out.telemetry.total_ticks().get(),
+        out.status.verdict,
+        out.status.stop_reason,
+        out.levels.level_values.clone(),
+        out.levels.dual_bounds.clone(),
+        out.metrics.nodes_processed(),
+        out.metrics.total_ticks().get(),
     )
 }
 
@@ -327,14 +327,14 @@ fn dedicated_four_workers_is_bit_exact_repeatable_across_five_runs() {
     let mut cfg = config::EngineConfig::default().with_execution(types::ExecutionMode::Dedicated(
         types::WorkerCount::new(4).unwrap(),
     ));
-    cfg.work.epoch_slice = types::PositiveWork::new(64).unwrap();
+    cfg.work.slice.epoch_slice = types::PositiveWork::new(64).unwrap();
 
-    let first = executive::solve(Arc::clone(&prob), &cfg).unwrap();
+    let first = solve::solve(Arc::clone(&prob), &cfg).unwrap();
     let baseline = run_signature(&first);
-    assert_eq!(first.verdict, executive::LevelVerdict::Optimal);
+    assert_eq!(first.status.verdict, solve::LevelVerdict::Optimal);
 
     for run in 1..5 {
-        let again = executive::solve(Arc::clone(&prob), &cfg).unwrap();
+        let again = solve::solve(Arc::clone(&prob), &cfg).unwrap();
         assert_eq!(
             run_signature(&again),
             baseline,
@@ -347,12 +347,12 @@ fn dedicated_four_workers_is_bit_exact_repeatable_across_five_runs() {
 fn thread_pool_four_workers_is_bit_exact_repeatable_across_five_runs() {
     let prob = build_branching_knapsack(14);
     let mut cfg = config::EngineConfig::default();
-    cfg.work.epoch_slice = types::PositiveWork::new(64).unwrap();
+    cfg.work.slice.epoch_slice = types::PositiveWork::new(64).unwrap();
 
     let workers = exec::WorkerCount::new(4).unwrap();
     let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(workers)).unwrap();
 
-    let first = executive::solve_with(
+    let first = solve::solve_with(
         Arc::clone(&prob),
         &cfg,
         exec::Execution::Pool {
@@ -363,10 +363,10 @@ fn thread_pool_four_workers_is_bit_exact_repeatable_across_five_runs() {
     )
     .unwrap();
     let baseline = run_signature(&first);
-    assert_eq!(first.verdict, executive::LevelVerdict::Optimal);
+    assert_eq!(first.status.verdict, solve::LevelVerdict::Optimal);
 
     for run in 1..5 {
-        let again = executive::solve_with(
+        let again = solve::solve_with(
             Arc::clone(&prob),
             &cfg,
             exec::Execution::Pool {
@@ -390,34 +390,34 @@ fn parity_one_worker_vs_four_workers_zero_wrong_across_problem_classes() {
     let mut cfg_w4 = config::EngineConfig::default().with_execution(
         types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap()),
     );
-    cfg_w4.work.epoch_slice = types::PositiveWork::new(64).unwrap();
+    cfg_w4.work.slice.epoch_slice = types::PositiveWork::new(64).unwrap();
 
     // 1. Branching knapsack MILP.
     let knap = build_branching_knapsack(14);
-    let r1 = executive::solve(Arc::clone(&knap), &cfg_w1).unwrap();
-    let r4 = executive::solve(Arc::clone(&knap), &cfg_w4).unwrap();
-    assert_eq!(r1.verdict, executive::LevelVerdict::Optimal);
-    assert_eq!(r4.verdict, executive::LevelVerdict::Optimal);
-    assert_eq!(r1.level_values, r4.level_values);
+    let r1 = solve::solve(Arc::clone(&knap), &cfg_w1).unwrap();
+    let r4 = solve::solve(Arc::clone(&knap), &cfg_w4).unwrap();
+    assert_eq!(r1.status.verdict, solve::LevelVerdict::Optimal);
+    assert_eq!(r4.status.verdict, solve::LevelVerdict::Optimal);
+    assert_eq!(r1.levels.level_values, r4.levels.level_values);
 
     // 2. Integer-infeasible MIP.
     let inf = build_infeasible_parity_mip();
-    let r1_inf = executive::solve(Arc::clone(&inf), &cfg_w1).unwrap();
-    let r4_inf = executive::solve(Arc::clone(&inf), &cfg_w4).unwrap();
-    assert_eq!(r1_inf.verdict, executive::LevelVerdict::Infeasible);
-    assert_eq!(r4_inf.verdict, executive::LevelVerdict::Infeasible);
+    let r1_inf = solve::solve(Arc::clone(&inf), &cfg_w1).unwrap();
+    let r4_inf = solve::solve(Arc::clone(&inf), &cfg_w4).unwrap();
+    assert_eq!(r1_inf.status.verdict, solve::LevelVerdict::Infeasible);
+    assert_eq!(r4_inf.status.verdict, solve::LevelVerdict::Infeasible);
 
     // 3. Unbounded MIP.
     let unb = build_unbounded_mip();
-    let r1_unb = executive::solve(Arc::clone(&unb), &cfg_w1).unwrap();
-    let r4_unb = executive::solve(Arc::clone(&unb), &cfg_w4).unwrap();
+    let r1_unb = solve::solve(Arc::clone(&unb), &cfg_w1).unwrap();
+    let r4_unb = solve::solve(Arc::clone(&unb), &cfg_w4).unwrap();
     assert!(matches!(
-        r1_unb.verdict,
-        executive::LevelVerdict::Unbounded | executive::LevelVerdict::InfeasibleOrUnbounded
+        r1_unb.status.verdict,
+        solve::LevelVerdict::Unbounded | solve::LevelVerdict::InfeasibleOrUnbounded
     ));
-    assert_eq!(r1_unb.verdict, r4_unb.verdict);
-    assert!(r1_unb.ray.is_some());
-    assert!(r4_unb.ray.is_some());
+    assert_eq!(r1_unb.status.verdict, r4_unb.status.verdict);
+    assert!(r1_unb.witnesses.ray.is_some());
+    assert!(r4_unb.witnesses.ray.is_some());
 
     // 4. Lazy-family MIP (disable presolve so lazy family cuts remain active across search).
     let lazy_prob = build_lazy_family_mip();
@@ -426,12 +426,15 @@ fn parity_one_worker_vs_four_workers_zero_wrong_across_problem_classes() {
     let mut cfg_lazy_4 = cfg_w4;
     cfg_lazy_4.presolve = config::PresolveConfig::off();
 
-    let r1_lazy = executive::solve(Arc::clone(&lazy_prob), &cfg_lazy_1).unwrap();
-    let r4_lazy = executive::solve(Arc::clone(&lazy_prob), &cfg_lazy_4).unwrap();
-    assert_eq!(r1_lazy.verdict, executive::LevelVerdict::Optimal);
-    assert_eq!(r4_lazy.verdict, executive::LevelVerdict::Optimal);
-    assert_eq!(r1_lazy.level_values, vec![number::Rational::from(-3_i64)]);
-    assert_eq!(r1_lazy.level_values, r4_lazy.level_values);
+    let r1_lazy = solve::solve(Arc::clone(&lazy_prob), &cfg_lazy_1).unwrap();
+    let r4_lazy = solve::solve(Arc::clone(&lazy_prob), &cfg_lazy_4).unwrap();
+    assert_eq!(r1_lazy.status.verdict, solve::LevelVerdict::Optimal);
+    assert_eq!(r4_lazy.status.verdict, solve::LevelVerdict::Optimal);
+    assert_eq!(
+        r1_lazy.levels.level_values,
+        vec![number::Rational::from(-3_i64)]
+    );
+    assert_eq!(r1_lazy.levels.level_values, r4_lazy.levels.level_values);
 }
 
 #[test]
@@ -477,11 +480,11 @@ fn parity_max_lex_multi_component_w1_vs_w4() {
             level::Position::Last,
         ))
         .unwrap();
-        component::ComponentInput::new(Arc::new(mb.build()))
+        holds::ComponentInput::new(Arc::new(mb.build()))
     };
 
     let comps = vec![make_comp(2), make_comp(4)];
-    let mut opts = lex::SolveOptions::new()
+    let mut opts = solve::SolveOptions::new()
         .with_level_combination(level::Id::new(0), holds::Combination::Max)
         .with_level_combination(level::Id::new(1), holds::Combination::Sum);
 
@@ -490,21 +493,21 @@ fn parity_max_lex_multi_component_w1_vs_w4() {
         types::WorkerCount::new(4).unwrap(),
     ));
 
-    let out1 = lex::LexOrchestrator::new()
+    let out1 = solve::LexOrchestrator::new()
         .solve_components(&comps, &cfg_w1, &opts)
         .unwrap();
-    opts.execution = None;
-    let out4 = lex::LexOrchestrator::new()
+    opts.runtime.execution = None;
+    let out4 = solve::LexOrchestrator::new()
         .solve_components(&comps, &cfg_w4, &opts)
         .unwrap();
 
-    assert_eq!(out1.verdict, executive::LevelVerdict::Optimal);
-    assert_eq!(out4.verdict, executive::LevelVerdict::Optimal);
+    assert_eq!(out1.status.verdict, solve::LevelVerdict::Optimal);
+    assert_eq!(out4.status.verdict, solve::LevelVerdict::Optimal);
     assert_eq!(
-        out1.level_values,
+        out1.levels.level_values,
         vec![number::Rational::from(4_i64), number::Rational::from(0_i64)]
     );
-    assert_eq!(out1.level_values, out4.level_values);
+    assert_eq!(out1.levels.level_values, out4.levels.level_values);
 }
 
 #[test]
@@ -515,29 +518,29 @@ fn parity_tree_memory_limit_halts_cleanly_on_w1_and_w4() {
     let mut cfg1 = config::EngineConfig::without_heuristics().with_tree_memory_limit(tiny_mem);
     cfg1.presolve = config::PresolveConfig::off();
     cfg1.cuts = config::CutConfig::off();
-    cfg1.work.epoch_slice = types::PositiveWork::new(16).unwrap();
+    cfg1.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
 
     let mut cfg4 = cfg1.with_execution(types::ExecutionMode::Dedicated(
         types::WorkerCount::new(4).unwrap(),
     ));
-    cfg4.work.epoch_slice = types::PositiveWork::new(16).unwrap();
+    cfg4.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
 
-    let out1 = executive::solve(Arc::clone(&prob), &cfg1).unwrap();
-    let out4 = executive::solve(Arc::clone(&prob), &cfg4).unwrap();
+    let out1 = solve::solve(Arc::clone(&prob), &cfg1).unwrap();
+    let out4 = solve::solve(Arc::clone(&prob), &cfg4).unwrap();
 
-    assert_eq!(out1.stop_reason, executive::StopReason::MemoryLimit);
-    assert_eq!(out4.stop_reason, executive::StopReason::MemoryLimit);
+    assert_eq!(out1.status.stop_reason, solve::StopReason::MemoryLimit);
+    assert_eq!(out4.status.stop_reason, solve::StopReason::MemoryLimit);
 
     // Conserved dual bound must remain sound (<= true optimum).
     if let (Some(lb), Some(ub)) = (
-        out1.dual_bounds.first().and_then(|b| b.as_ref()),
-        out1.level_values.first(),
+        out1.levels.dual_bounds.first().and_then(|b| b.as_ref()),
+        out1.levels.level_values.first(),
     ) {
         assert!(lb <= ub);
     }
     if let (Some(lb), Some(ub)) = (
-        out4.dual_bounds.first().and_then(|b| b.as_ref()),
-        out4.level_values.first(),
+        out4.levels.dual_bounds.first().and_then(|b| b.as_ref()),
+        out4.levels.level_values.first(),
     ) {
         assert!(lb <= ub);
     }
@@ -549,21 +552,22 @@ fn strict_prefix_invariance_and_cancel_token_stop() {
     let mut base = config::EngineConfig::without_heuristics();
     base.presolve = config::PresolveConfig::off();
     base.cuts = config::CutConfig::off();
-    base.work.epoch_slice = types::PositiveWork::new(32).unwrap();
+    base.work.slice.epoch_slice = types::PositiveWork::new(32).unwrap();
 
     let limit_l = 4_096_u64;
     let cfg_l1 = base.with_work_limit(Some(limit_l));
     let cfg_l2 = base.with_work_limit(Some(limit_l * 2));
 
-    let run_a = executive::solve(Arc::clone(&prob), &cfg_l1).unwrap();
-    let run_b = executive::solve(Arc::clone(&prob), &cfg_l1).unwrap();
+    let run_a = solve::solve(Arc::clone(&prob), &cfg_l1).unwrap();
+    let run_b = solve::solve(Arc::clone(&prob), &cfg_l1).unwrap();
     assert_eq!(run_signature(&run_a), run_signature(&run_b));
 
-    let run_2l = executive::solve(Arc::clone(&prob), &cfg_l2).unwrap();
-    assert!(run_2l.telemetry.total_ticks().get() >= run_a.telemetry.total_ticks().get());
-    if let (Some(Some(b1)), Some(Some(b2))) =
-        (run_a.dual_bounds.first(), run_2l.dual_bounds.first())
-    {
+    let run_2l = solve::solve(Arc::clone(&prob), &cfg_l2).unwrap();
+    assert!(run_2l.metrics.total_ticks().get() >= run_a.metrics.total_ticks().get());
+    if let (Some(Some(b1)), Some(Some(b2))) = (
+        run_a.levels.dual_bounds.first(),
+        run_2l.levels.dual_bounds.first(),
+    ) {
         assert!(
             b2 >= b1,
             "2*L dual bound {b2} must be at least as tight as L bound {b1}"
@@ -573,14 +577,14 @@ fn strict_prefix_invariance_and_cancel_token_stop() {
     // Dedicated(4) with 4_096 vs 8_192 must also satisfy strict prefix invariance & repeatability.
     let mut par_cfg = base;
     par_cfg.execution = types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap());
-    let par_l1_a = executive::solve_with(
+    let par_l1_a = solve::solve_with(
         Arc::clone(&prob),
         &par_cfg.with_work_limit(Some(4_096)),
         exec::Execution::Dedicated(exec::WorkerCount::new(4).unwrap()),
         None,
     )
     .unwrap();
-    let par_l1_b = executive::solve_with(
+    let par_l1_b = solve::solve_with(
         Arc::clone(&prob),
         &par_cfg.with_work_limit(Some(4_096)),
         exec::Execution::Dedicated(exec::WorkerCount::new(4).unwrap()),
@@ -588,17 +592,18 @@ fn strict_prefix_invariance_and_cancel_token_stop() {
     )
     .unwrap();
     assert_eq!(run_signature(&par_l1_a), run_signature(&par_l1_b));
-    let par_l2 = executive::solve_with(
+    let par_l2 = solve::solve_with(
         Arc::clone(&prob),
         &par_cfg.with_work_limit(Some(8_192)),
         exec::Execution::Dedicated(exec::WorkerCount::new(4).unwrap()),
         None,
     )
     .unwrap();
-    assert!(par_l2.telemetry.total_ticks().get() >= par_l1_a.telemetry.total_ticks().get());
-    if let (Some(Some(b1)), Some(Some(b2))) =
-        (par_l1_a.dual_bounds.first(), par_l2.dual_bounds.first())
-    {
+    assert!(par_l2.metrics.total_ticks().get() >= par_l1_a.metrics.total_ticks().get());
+    if let (Some(Some(b1)), Some(Some(b2))) = (
+        par_l1_a.levels.dual_bounds.first(),
+        par_l2.levels.dual_bounds.first(),
+    ) {
         assert!(
             b2 >= b1,
             "Dedicated(4) 2*L dual bound {b2} must be at least as tight as L bound {b1}"
@@ -608,14 +613,14 @@ fn strict_prefix_invariance_and_cancel_token_stop() {
     // Cooperative CancelToken stops cleanly before start AND mid-search with StopReason::Cancelled.
     let cancel = clock::CancelToken::new();
     cancel.cancel();
-    let cancelled = executive::solve_with(
+    let cancelled = solve::solve_with(
         Arc::clone(&prob),
         &base,
         exec::Execution::Inline,
         Some(&cancel),
     )
     .unwrap();
-    assert_eq!(cancelled.stop_reason, executive::StopReason::Cancelled);
+    assert_eq!(cancelled.status.stop_reason, solve::StopReason::Cancelled);
 
     let big_prob = build_deep_branching_pigeonhole(28);
     let mid_cancel = clock::CancelToken::new();
@@ -627,7 +632,7 @@ fn strict_prefix_invariance_and_cancel_token_stop() {
     let par_cancel_cfg = config::EngineConfig::default().with_execution(
         types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap()),
     );
-    let mid_out = executive::solve_with(
+    let mid_out = solve::solve_with(
         big_prob,
         &par_cancel_cfg,
         exec::Execution::Dedicated(exec::WorkerCount::new(4).unwrap()),
@@ -636,8 +641,8 @@ fn strict_prefix_invariance_and_cancel_token_stop() {
     .unwrap();
     let _ = cancel_thread.join();
     assert!(matches!(
-        mid_out.stop_reason,
-        executive::StopReason::Cancelled | executive::StopReason::Completed
+        mid_out.status.stop_reason,
+        solve::StopReason::Cancelled | solve::StopReason::Completed
     ));
 }
 
@@ -677,11 +682,15 @@ fn certified_branching_mip_emits_checker_accepted_vipr_certificate() {
 
     let prob = Arc::new(mb.build());
     let cfg = config::EngineConfig::certified();
-    let out = executive::solve(prob, &cfg).unwrap();
+    let out = solve::solve(prob, &cfg).unwrap();
 
-    assert_eq!(out.verdict, executive::LevelVerdict::Optimal);
-    assert_eq!(out.level_values, vec![number::Rational::from(-6_i64)]);
+    assert_eq!(out.status.verdict, solve::LevelVerdict::Optimal);
+    assert_eq!(
+        out.levels.level_values,
+        vec![number::Rational::from(-6_i64)]
+    );
     let proof_bytes = out
+        .witnesses
         .vipr_proof
         .expect("certified solve must emit VIPR bytes");
     let text = std::str::from_utf8(&proof_bytes).unwrap();
@@ -823,15 +832,15 @@ fn parallel_workers_4_vipr_verifies_and_is_byte_exact_deterministic() {
     let mut base_cfg = config::EngineConfig::certified().with_execution(
         types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap()),
     );
-    base_cfg.work.epoch_slice = types::PositiveWork::new(64).unwrap();
+    base_cfg.work.slice.epoch_slice = types::PositiveWork::new(64).unwrap();
 
     // (a) Multi-node branching optimal MILP across Dedicated(4) repeated runs & Pool(2 threads, 4 workers).
     let opt_prob = build_deep_branching_pigeonhole(8);
     let opt_ded_0 =
-        executive::solve_with(Arc::clone(&opt_prob), &base_cfg, ded_exec.clone(), None).unwrap();
+        solve::solve_with(Arc::clone(&opt_prob), &base_cfg, ded_exec.clone(), None).unwrap();
     let opt_ded_1 =
-        executive::solve_with(Arc::clone(&opt_prob), &base_cfg, ded_exec.clone(), None).unwrap();
-    let opt_pool = executive::solve_with(
+        solve::solve_with(Arc::clone(&opt_prob), &base_cfg, ded_exec.clone(), None).unwrap();
+    let opt_pool = solve::solve_with(
         Arc::clone(&opt_prob),
         &base_cfg,
         make_constrained_pool_4(),
@@ -839,19 +848,20 @@ fn parallel_workers_4_vipr_verifies_and_is_byte_exact_deterministic() {
     )
     .unwrap();
 
-    assert_eq!(opt_ded_0.verdict, executive::LevelVerdict::Optimal);
-    assert_eq!(opt_pool.verdict, executive::LevelVerdict::Optimal);
+    assert_eq!(opt_ded_0.status.verdict, solve::LevelVerdict::Optimal);
+    assert_eq!(opt_pool.status.verdict, solve::LevelVerdict::Optimal);
     assert!(
-        opt_ded_0.telemetry.nodes_processed() > 3 && opt_ded_0.telemetry.nodes_branched() >= 2,
+        opt_ded_0.metrics.nodes_processed() > 3 && opt_ded_0.metrics.nodes_branched() >= 2,
         "expected genuine multi-worker tree split, got processed={} branched={}",
-        opt_ded_0.telemetry.nodes_processed(),
-        opt_ded_0.telemetry.nodes_branched()
+        opt_ded_0.metrics.nodes_processed(),
+        opt_ded_0.metrics.nodes_branched()
     );
-    let opt_bytes_0 = opt_ded_0.vipr_proof.as_deref().unwrap();
-    let opt_bytes_1 = opt_ded_1.vipr_proof.as_deref().unwrap();
-    let opt_bytes_pool = opt_pool.vipr_proof.as_deref().unwrap();
+    let opt_bytes_0 = opt_ded_0.witnesses.vipr_proof.as_deref().unwrap();
+    let opt_bytes_1 = opt_ded_1.witnesses.vipr_proof.as_deref().unwrap();
+    let opt_bytes_pool = opt_pool.witnesses.vipr_proof.as_deref().unwrap();
     let opt_text = assert_vipr_accepted(opt_bytes_0);
     let opt_obj = opt_ded_0
+        .witnesses
         .incumbent
         .as_ref()
         .unwrap()
@@ -871,19 +881,19 @@ fn parallel_workers_4_vipr_verifies_and_is_byte_exact_deterministic() {
     // (b) Infeasible MILP requiring branching.
     let inf_prob = build_infeasible_parity_mip();
     let inf_ded =
-        executive::solve_with(Arc::clone(&inf_prob), &base_cfg, ded_exec.clone(), None).unwrap();
-    let inf_pool = executive::solve_with(
+        solve::solve_with(Arc::clone(&inf_prob), &base_cfg, ded_exec.clone(), None).unwrap();
+    let inf_pool = solve::solve_with(
         Arc::clone(&inf_prob),
         &base_cfg,
         make_constrained_pool_4(),
         None,
     )
     .unwrap();
-    assert_eq!(inf_ded.verdict, executive::LevelVerdict::Infeasible);
-    assert_eq!(inf_pool.verdict, executive::LevelVerdict::Infeasible);
-    assert!(inf_ded.telemetry.nodes_processed() > 1);
-    let inf_bytes_ded = inf_ded.vipr_proof.as_deref().unwrap();
-    let inf_bytes_pool = inf_pool.vipr_proof.as_deref().unwrap();
+    assert_eq!(inf_ded.status.verdict, solve::LevelVerdict::Infeasible);
+    assert_eq!(inf_pool.status.verdict, solve::LevelVerdict::Infeasible);
+    assert!(inf_ded.metrics.nodes_processed() > 1);
+    let inf_bytes_ded = inf_ded.witnesses.vipr_proof.as_deref().unwrap();
+    let inf_bytes_pool = inf_pool.witnesses.vipr_proof.as_deref().unwrap();
     let inf_text = assert_vipr_accepted(inf_bytes_ded);
     assert!(inf_text.contains("RTP infeas"));
     assert_eq!(inf_bytes_ded, inf_bytes_pool);
@@ -891,9 +901,9 @@ fn parallel_workers_4_vipr_verifies_and_is_byte_exact_deterministic() {
     // (c) Work-limited partial lower-bound MILP proving gridded CutoffRef discharge cleanly.
     let part_prob = build_certified_gridded_partial_mip();
     let full_part =
-        executive::solve_with(Arc::clone(&part_prob), &base_cfg, ded_exec.clone(), None).unwrap();
-    assert_eq!(full_part.verdict, executive::LevelVerdict::Optimal);
-    let full_work = full_part.telemetry.total_raw();
+        solve::solve_with(Arc::clone(&part_prob), &base_cfg, ded_exec.clone(), None).unwrap();
+    assert_eq!(full_part.status.verdict, solve::LevelVerdict::Optimal);
+    let full_work = full_part.metrics.total_raw();
     // Pick a deterministic budget after an incumbent is found (activating gridded CutoffRef)
     // while open branches remain so WorkLimit stops with a partial lower bound.
     let mut chosen_part = None;
@@ -901,27 +911,34 @@ fn parallel_workers_4_vipr_verifies_and_is_byte_exact_deterministic() {
         let cand_limit = (full_work * pct / 100).max(1);
         let cand_cfg = base_cfg.with_work_limit(Some(cand_limit));
         let probe =
-            executive::solve_with(Arc::clone(&part_prob), &cand_cfg, ded_exec.clone(), None)
-                .unwrap();
-        if probe.stop_reason == executive::StopReason::WorkLimit && probe.incumbent.is_some() {
+            solve::solve_with(Arc::clone(&part_prob), &cand_cfg, ded_exec.clone(), None).unwrap();
+        if probe.status.stop_reason == solve::StopReason::WorkLimit
+            && probe.witnesses.incumbent.is_some()
+        {
             chosen_part = Some((cand_cfg, probe));
             break;
         }
     }
     let (part_cfg, part_ded) = chosen_part.expect("expected WorkLimit stop with incumbent");
-    let part_pool = executive::solve_with(
+    let part_pool = solve::solve_with(
         Arc::clone(&part_prob),
         &part_cfg,
         make_constrained_pool_4(),
         None,
     )
     .unwrap();
-    assert_eq!(part_ded.stop_reason, executive::StopReason::WorkLimit);
-    assert_eq!(part_pool.stop_reason, executive::StopReason::WorkLimit);
-    assert_eq!(part_ded.verdict, executive::LevelVerdict::Feasible);
-    assert!(part_ded.dual_bounds.first().is_some_and(Option::is_some));
-    let part_bytes_ded = part_ded.vipr_proof.as_deref().unwrap();
-    let part_bytes_pool = part_pool.vipr_proof.as_deref().unwrap();
+    assert_eq!(part_ded.status.stop_reason, solve::StopReason::WorkLimit);
+    assert_eq!(part_pool.status.stop_reason, solve::StopReason::WorkLimit);
+    assert_eq!(part_ded.status.verdict, solve::LevelVerdict::Feasible);
+    assert!(
+        part_ded
+            .levels
+            .dual_bounds
+            .first()
+            .is_some_and(Option::is_some)
+    );
+    let part_bytes_ded = part_ded.witnesses.vipr_proof.as_deref().unwrap();
+    let part_bytes_pool = part_pool.witnesses.vipr_proof.as_deref().unwrap();
     let part_text = assert_vipr_accepted(part_bytes_ded);
     assert!(part_text.contains("RTP range "));
     assert!(part_text.contains("{ asm }"));
@@ -932,42 +949,45 @@ fn parallel_workers_4_vipr_verifies_and_is_byte_exact_deterministic() {
     let mem_cfg = base_cfg
         .with_tree_memory_limit(types::TreeMemoryLimit::new(types::TreeMemoryLimit::MIN).unwrap());
     let mem_out =
-        executive::solve_with(Arc::clone(&part_prob), &mem_cfg, ded_exec.clone(), None).unwrap();
-    let mem_pool = executive::solve_with(
+        solve::solve_with(Arc::clone(&part_prob), &mem_cfg, ded_exec.clone(), None).unwrap();
+    let mem_pool = solve::solve_with(
         Arc::clone(&part_prob),
         &mem_cfg,
         make_constrained_pool_4(),
         None,
     )
     .unwrap();
-    assert_eq!(mem_out.stop_reason, executive::StopReason::MemoryLimit);
-    assert_eq!(mem_pool.stop_reason, executive::StopReason::MemoryLimit);
-    let mem_bytes = mem_out.vipr_proof.as_deref().unwrap();
+    assert_eq!(mem_out.status.stop_reason, solve::StopReason::MemoryLimit);
+    assert_eq!(mem_pool.status.stop_reason, solve::StopReason::MemoryLimit);
+    let mem_bytes = mem_out.witnesses.vipr_proof.as_deref().unwrap();
     assert_vipr_accepted(mem_bytes);
-    assert_eq!(mem_bytes, mem_pool.vipr_proof.as_deref().unwrap());
+    assert_eq!(mem_bytes, mem_pool.witnesses.vipr_proof.as_deref().unwrap());
 
     let pre_cancel = clock::CancelToken::new();
     pre_cancel.cancel();
     let deep_prob = build_deep_branching_pigeonhole(18);
-    let cancel_ded = executive::solve_with(
+    let cancel_ded = solve::solve_with(
         Arc::clone(&deep_prob),
         &base_cfg,
         ded_exec.clone(),
         Some(&pre_cancel),
     )
     .unwrap();
-    let cancel_pool = executive::solve_with(
+    let cancel_pool = solve::solve_with(
         Arc::clone(&deep_prob),
         &base_cfg,
         make_constrained_pool_4(),
         Some(&pre_cancel),
     )
     .unwrap();
-    assert_eq!(cancel_ded.stop_reason, executive::StopReason::Cancelled);
-    assert_eq!(cancel_pool.stop_reason, executive::StopReason::Cancelled);
-    let cancel_bytes = cancel_ded.vipr_proof.as_deref().unwrap();
+    assert_eq!(cancel_ded.status.stop_reason, solve::StopReason::Cancelled);
+    assert_eq!(cancel_pool.status.stop_reason, solve::StopReason::Cancelled);
+    let cancel_bytes = cancel_ded.witnesses.vipr_proof.as_deref().unwrap();
     assert_vipr_accepted(cancel_bytes);
-    assert_eq!(cancel_bytes, cancel_pool.vipr_proof.as_deref().unwrap());
+    assert_eq!(
+        cancel_bytes,
+        cancel_pool.witnesses.vipr_proof.as_deref().unwrap()
+    );
 
     let cancel = clock::CancelToken::new();
     let cancel_clone = cancel.clone();
@@ -976,45 +996,50 @@ fn parallel_workers_4_vipr_verifies_and_is_byte_exact_deterministic() {
         cancel_clone.cancel();
     });
     let cancel_out =
-        executive::solve_with(deep_prob, &base_cfg, ded_exec.clone(), Some(&cancel)).unwrap();
+        solve::solve_with(deep_prob, &base_cfg, ded_exec.clone(), Some(&cancel)).unwrap();
     let _ = cancel_thread.join();
     assert!(matches!(
-        cancel_out.stop_reason,
-        executive::StopReason::Cancelled | executive::StopReason::Completed
+        cancel_out.status.stop_reason,
+        solve::StopReason::Cancelled | solve::StopReason::Completed
     ));
-    assert_vipr_accepted(cancel_out.vipr_proof.as_deref().unwrap());
+    assert_vipr_accepted(cancel_out.witnesses.vipr_proof.as_deref().unwrap());
 
     // (d) Multi-level lexicographic certified solve across Dedicated(4) and Pool(2 threads, 4 workers).
     let lex_prob = build_certified_two_level_lex_mip();
-    let lex_opts_ded = lex::SolveOptions::new().with_execution(ded_exec);
-    let lex_opts_pool = lex::SolveOptions::new().with_execution(make_constrained_pool_4());
-    let lex_ded = lex::LexOrchestrator::new()
+    let lex_opts_ded = solve::SolveOptions::new().with_execution(ded_exec);
+    let lex_opts_pool = solve::SolveOptions::new().with_execution(make_constrained_pool_4());
+    let lex_ded = solve::LexOrchestrator::new()
         .solve(Arc::clone(&lex_prob), &base_cfg, &lex_opts_ded)
         .unwrap();
-    let lex_pool = lex::LexOrchestrator::new()
+    let lex_pool = solve::LexOrchestrator::new()
         .solve(lex_prob, &base_cfg, &lex_opts_pool)
         .unwrap();
-    assert_eq!(lex_ded.verdict, executive::LevelVerdict::Optimal);
-    assert_eq!(lex_pool.verdict, executive::LevelVerdict::Optimal);
+    assert_eq!(lex_ded.status.verdict, solve::LevelVerdict::Optimal);
+    assert_eq!(lex_pool.status.verdict, solve::LevelVerdict::Optimal);
     assert_eq!(
-        lex_ded.level_values,
+        lex_ded.levels.level_values,
         vec![
             number::Rational::from(-3_i64),
             number::Rational::from(12_i64)
         ]
     );
-    assert_eq!(lex_ded.level_values, lex_pool.level_values);
-    assert!(lex_ded.telemetry.nodes_processed() > 3);
-    assert_eq!(lex_ded.levels.len(), 2);
-    assert_eq!(lex_pool.levels.len(), 2);
-    for (lvl_ded, lvl_pool) in lex_ded.levels.iter().zip(lex_pool.levels.iter()) {
+    assert_eq!(lex_ded.levels.level_values, lex_pool.levels.level_values);
+    assert!(lex_ded.metrics.nodes_processed() > 3);
+    assert_eq!(lex_ded.levels.records.len(), 2);
+    assert_eq!(lex_pool.levels.records.len(), 2);
+    for (lvl_ded, lvl_pool) in lex_ded
+        .levels
+        .records
+        .iter()
+        .zip(lex_pool.levels.records.iter())
+    {
         let d_bytes = lvl_ded.vipr_proof.as_deref().unwrap();
         let p_bytes = lvl_pool.vipr_proof.as_deref().unwrap();
         assert_vipr_accepted(d_bytes);
         assert_eq!(d_bytes, p_bytes);
     }
-    let lex_bytes_ded = lex_ded.vipr_proof.as_deref().unwrap();
-    let lex_bytes_pool = lex_pool.vipr_proof.as_deref().unwrap();
+    let lex_bytes_ded = lex_ded.witnesses.vipr_proof.as_deref().unwrap();
+    let lex_bytes_pool = lex_pool.witnesses.vipr_proof.as_deref().unwrap();
     assert_vipr_accepted(lex_bytes_ded);
     assert_eq!(lex_bytes_ded, lex_bytes_pool);
 }
@@ -1027,7 +1052,7 @@ fn certified_vipr_gap_closed_open_leaves_tight_range() {
     let mut cfg4 = config::EngineConfig::certified().with_execution(
         types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap()),
     );
-    cfg4.work.epoch_slice = types::PositiveWork::new(16).unwrap();
+    cfg4.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
     let cfg1 = config::EngineConfig::certified();
 
     // Gap-closed stop leaving open frontier nodes in non-gridded and gridded MIPs:
@@ -1065,11 +1090,10 @@ fn certified_vipr_gap_closed_open_leaves_tight_range() {
         let gap_prob = Arc::new(mb.build());
 
         let out_w1 =
-            executive::solve_with(Arc::clone(&gap_prob), &cfg1, exec::Execution::Inline, None)
-                .unwrap();
+            solve::solve_with(Arc::clone(&gap_prob), &cfg1, exec::Execution::Inline, None).unwrap();
         let out_ded =
-            executive::solve_with(Arc::clone(&gap_prob), &cfg4, ded_exec.clone(), None).unwrap();
-        let out_pool = executive::solve_with(
+            solve::solve_with(Arc::clone(&gap_prob), &cfg4, ded_exec.clone(), None).unwrap();
+        let out_pool = solve::solve_with(
             Arc::clone(&gap_prob),
             &cfg4,
             make_constrained_pool_4(),
@@ -1078,19 +1102,24 @@ fn certified_vipr_gap_closed_open_leaves_tight_range() {
         .unwrap();
 
         for (label, out) in [("w1", &out_w1), ("ded4", &out_ded), ("pool4", &out_pool)] {
-            assert_eq!(out.verdict, executive::LevelVerdict::Optimal, "{label}");
+            assert_eq!(out.status.verdict, solve::LevelVerdict::Optimal, "{label}");
             assert_eq!(
-                out.incumbent.as_ref().unwrap().candidate.active_value,
+                out.witnesses
+                    .incumbent
+                    .as_ref()
+                    .unwrap()
+                    .candidate
+                    .active_value,
                 number::Rational::from(2),
                 "{label}"
             );
-            let txt = assert_vipr_accepted(out.vipr_proof.as_deref().unwrap());
+            let txt = assert_vipr_accepted(out.witnesses.vipr_proof.as_deref().unwrap());
             assert!(
                 txt.contains("RTP range 2 2"),
                 "{label} expected tight RTP range 2 2, got:\n{txt}"
             );
         }
-        assert_eq!(out_ded.vipr_proof, out_pool.vipr_proof);
+        assert_eq!(out_ded.witnesses.vipr_proof, out_pool.witnesses.vipr_proof);
     }
 }
 
@@ -1100,11 +1129,11 @@ fn certified_vipr_strong_branch_prune_emits_infeas() {
     let workers4 = exec::WorkerCount::new(4).unwrap();
     let ded_exec = exec::Execution::Dedicated(workers4);
     let mut sb_cfg1 = config::EngineConfig::certified();
-    sb_cfg1.branch.lookahead = types::LookaheadCap::new(4).unwrap();
+    sb_cfg1.branch.lookahead.cap = types::LookaheadCap::new(4).unwrap();
     let mut sb_cfg4 = sb_cfg1.with_execution(types::ExecutionMode::Dedicated(
         types::WorkerCount::new(4).unwrap(),
     ));
-    sb_cfg4.work.epoch_slice = types::PositiveWork::new(16).unwrap();
+    sb_cfg4.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
 
     // Strong-branching BranchChoice::Prune (both sides infeasible at root):
     // 2*x0 <= 1, 2*x0 >= 1, 2*x1 <= 1, 2*x1 >= 1, x0, x1 in {0, 1}.
@@ -1144,28 +1173,32 @@ fn certified_vipr_strong_branch_prune_emits_infeas() {
         .unwrap();
     let sb_inf_prob = Arc::new(sb_inf_mb.build());
 
-    let sb_w1 = executive::solve_with(
+    let sb_w1 = solve::solve_with(
         Arc::clone(&sb_inf_prob),
         &sb_cfg1,
         exec::Execution::Inline,
         None,
     )
     .unwrap();
-    let sb_ded = executive::solve_with(Arc::clone(&sb_inf_prob), &sb_cfg4, ded_exec, None).unwrap();
+    let sb_ded = solve::solve_with(Arc::clone(&sb_inf_prob), &sb_cfg4, ded_exec, None).unwrap();
     let sb_pool =
-        executive::solve_with(sb_inf_prob, &sb_cfg4, make_constrained_pool_4(), None).unwrap();
+        solve::solve_with(sb_inf_prob, &sb_cfg4, make_constrained_pool_4(), None).unwrap();
     for (label, out) in [("w1", &sb_w1), ("ded4", &sb_ded), ("pool4", &sb_pool)] {
-        assert_eq!(out.verdict, executive::LevelVerdict::Infeasible, "{label}");
-        assert_eq!(out.telemetry.nodes_processed(), 1, "{label}");
-        assert_eq!(out.telemetry.nodes_pruned(), 1, "{label}");
-        assert!(out.telemetry.strong_probes() >= 1, "{label}");
-        let txt = assert_vipr_accepted(out.vipr_proof.as_deref().unwrap());
+        assert_eq!(
+            out.status.verdict,
+            solve::LevelVerdict::Infeasible,
+            "{label}"
+        );
+        assert_eq!(out.metrics.nodes_processed(), 1, "{label}");
+        assert_eq!(out.metrics.nodes_pruned(), 1, "{label}");
+        assert!(out.metrics.strong_probes() >= 1, "{label}");
+        let txt = assert_vipr_accepted(out.witnesses.vipr_proof.as_deref().unwrap());
         assert!(
             txt.contains("RTP infeas"),
             "{label} expected RTP infeas, got:\n{txt}"
         );
     }
-    assert_eq!(sb_ded.vipr_proof, sb_pool.vipr_proof);
+    assert_eq!(sb_ded.witnesses.vipr_proof, sb_pool.witnesses.vipr_proof);
 }
 
 #[cfg(feature = "vipr")]
@@ -1176,7 +1209,7 @@ fn certified_vipr_large_memory_limit_fallback_is_deterministic() {
     let mut cfg4 = config::EngineConfig::certified().with_execution(
         types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap()),
     );
-    cfg4.work.epoch_slice = types::PositiveWork::new(16).unwrap();
+    cfg4.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
 
     // Large-tree MemoryLimit (> 256 open leaves) triggers root fallback cleanly & deterministically.
     // Independent pairs `2*x_i + 2*y_i >= 1` (min sum(x_i + y_i), grid = None) increase LP lower
@@ -1223,27 +1256,27 @@ fn certified_vipr_large_memory_limit_fallback_is_deterministic() {
     large_mem_cfg.memory.soft_per_mille = types::PerMille::new(1_000).unwrap();
     large_mem_cfg.memory.warm_retention = types::WarmBasisPolicy::Never;
     let large_mem_ded =
-        executive::solve_with(Arc::clone(&large_prob), &large_mem_cfg, ded_exec, None).unwrap();
+        solve::solve_with(Arc::clone(&large_prob), &large_mem_cfg, ded_exec, None).unwrap();
     let large_mem_pool =
-        executive::solve_with(large_prob, &large_mem_cfg, make_constrained_pool_4(), None).unwrap();
+        solve::solve_with(large_prob, &large_mem_cfg, make_constrained_pool_4(), None).unwrap();
     assert_eq!(
-        large_mem_ded.stop_reason,
-        executive::StopReason::MemoryLimit
+        large_mem_ded.status.stop_reason,
+        solve::StopReason::MemoryLimit
     );
     assert_eq!(
-        large_mem_pool.stop_reason,
-        executive::StopReason::MemoryLimit
+        large_mem_pool.status.stop_reason,
+        solve::StopReason::MemoryLimit
     );
     assert!(
-        large_mem_ded.telemetry.nodes_branched() > 260,
+        large_mem_ded.metrics.nodes_branched() > 260,
         "expected > 256 open leaves, got branched={}",
-        large_mem_ded.telemetry.nodes_branched()
+        large_mem_ded.metrics.nodes_branched()
     );
-    let large_mem_bytes = large_mem_ded.vipr_proof.as_deref().unwrap();
+    let large_mem_bytes = large_mem_ded.witnesses.vipr_proof.as_deref().unwrap();
     assert_vipr_accepted(large_mem_bytes);
     assert_eq!(
         large_mem_bytes,
-        large_mem_pool.vipr_proof.as_deref().unwrap()
+        large_mem_pool.witnesses.vipr_proof.as_deref().unwrap()
     );
 }
 
@@ -1255,36 +1288,39 @@ fn certified_vipr_deep_parallel_tree_verifies_and_matches() {
     let mut cfg4 = config::EngineConfig::certified().with_execution(
         types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap()),
     );
-    cfg4.work.epoch_slice = types::PositiveWork::new(16).unwrap();
+    cfg4.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
 
     // Genuine multi-worker deep-tree certified solve with tight VIPR verification & parity.
     let deep_solve_prob = build_deep_branching_pigeonhole(12);
-    let deep_ded =
-        executive::solve_with(Arc::clone(&deep_solve_prob), &cfg4, ded_exec, None).unwrap();
+    let deep_ded = solve::solve_with(Arc::clone(&deep_solve_prob), &cfg4, ded_exec, None).unwrap();
     let deep_pool =
-        executive::solve_with(deep_solve_prob, &cfg4, make_constrained_pool_4(), None).unwrap();
-    assert_eq!(deep_ded.verdict, executive::LevelVerdict::Optimal);
-    assert_eq!(deep_pool.verdict, executive::LevelVerdict::Optimal);
+        solve::solve_with(deep_solve_prob, &cfg4, make_constrained_pool_4(), None).unwrap();
+    assert_eq!(deep_ded.status.verdict, solve::LevelVerdict::Optimal);
+    assert_eq!(deep_pool.status.verdict, solve::LevelVerdict::Optimal);
     assert!(
-        deep_ded.telemetry.nodes_processed() >= 20 && deep_ded.telemetry.nodes_branched() >= 10,
+        deep_ded.metrics.nodes_processed() >= 20 && deep_ded.metrics.nodes_branched() >= 10,
         "expected deep parallel tree, got processed={} branched={}",
-        deep_ded.telemetry.nodes_processed(),
-        deep_ded.telemetry.nodes_branched()
+        deep_ded.metrics.nodes_processed(),
+        deep_ded.metrics.nodes_branched()
     );
     let deep_obj = deep_ded
+        .witnesses
         .incumbent
         .as_ref()
         .unwrap()
         .candidate
         .active_value
         .clone();
-    let deep_bytes_ded = deep_ded.vipr_proof.as_deref().unwrap();
+    let deep_bytes_ded = deep_ded.witnesses.vipr_proof.as_deref().unwrap();
     let deep_text = assert_vipr_accepted(deep_bytes_ded);
     assert!(
         deep_text.contains(&format!("RTP range {deep_obj} {deep_obj}")),
         "expected tight deep-tree RTP range {deep_obj} {deep_obj}, got:\n{deep_text}"
     );
-    assert_eq!(deep_bytes_ded, deep_pool.vipr_proof.as_deref().unwrap());
+    assert_eq!(
+        deep_bytes_ded,
+        deep_pool.witnesses.vipr_proof.as_deref().unwrap()
+    );
 }
 
 #[cfg(feature = "vipr")]
@@ -1295,8 +1331,8 @@ fn certified_vipr_pending_sb_and_paused_cutoff_pruning() {
     let mut cfg4 = config::EngineConfig::certified().with_execution(
         types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap()),
     );
-    cfg4.branch.lookahead = types::LookaheadCap::new(4).unwrap();
-    cfg4.work.epoch_slice = types::PositiveWork::new(16).unwrap();
+    cfg4.branch.lookahead.cap = types::LookaheadCap::new(4).unwrap();
+    cfg4.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
 
     // 2*x0 + 2*x1 >= 1, 2*x0 + 2*x2 >= 1, x_i in {0, 1}.
     // Root branches on x0: down child (x0=0) has 2 fractional candidates (triggering pending_sb),
@@ -1348,21 +1384,26 @@ fn certified_vipr_pending_sb_and_paused_cutoff_pruning() {
         .unwrap();
         let prob = Arc::new(mb.build());
 
-        let out_ded =
-            executive::solve_with(Arc::clone(&prob), &cfg4, ded_exec.clone(), None).unwrap();
-        let out_pool = executive::solve_with(prob, &cfg4, make_constrained_pool_4(), None).unwrap();
-        assert_eq!(out_ded.verdict, executive::LevelVerdict::Optimal);
-        assert_eq!(out_pool.verdict, executive::LevelVerdict::Optimal);
+        let out_ded = solve::solve_with(Arc::clone(&prob), &cfg4, ded_exec.clone(), None).unwrap();
+        let out_pool = solve::solve_with(prob, &cfg4, make_constrained_pool_4(), None).unwrap();
+        assert_eq!(out_ded.status.verdict, solve::LevelVerdict::Optimal);
+        assert_eq!(out_pool.status.verdict, solve::LevelVerdict::Optimal);
         assert_eq!(
-            out_ded.incumbent.as_ref().unwrap().candidate.active_value,
+            out_ded
+                .witnesses
+                .incumbent
+                .as_ref()
+                .unwrap()
+                .candidate
+                .active_value,
             number::Rational::from(expected_obj)
         );
-        let txt = assert_vipr_accepted(out_ded.vipr_proof.as_deref().unwrap());
+        let txt = assert_vipr_accepted(out_ded.witnesses.vipr_proof.as_deref().unwrap());
         assert!(
             txt.contains(&format!("RTP range {expected_obj} {expected_obj}")),
             "expected tight RTP range {expected_obj} {expected_obj}, got:\n{txt}"
         );
-        assert_eq!(out_ded.vipr_proof, out_pool.vipr_proof);
+        assert_eq!(out_ded.witnesses.vipr_proof, out_pool.witnesses.vipr_proof);
     }
 }
 
@@ -1381,22 +1422,22 @@ fn restarts_parallel_shallow_sb_and_relative_drop_lex_are_deterministic() {
             min_fixings: 1,
         };
         restart_cfg.restart.scope = scope;
-        restart_cfg.work.epoch_slice = types::PositiveWork::new(512).unwrap();
+        restart_cfg.work.slice.epoch_slice = types::PositiveWork::new(512).unwrap();
         restart_cfg = restart_cfg.with_work_limit(Some(256_000));
 
-        let inline_restart = executive::solve(Arc::clone(&prob), &restart_cfg).unwrap();
+        let inline_restart = solve::solve(Arc::clone(&prob), &restart_cfg).unwrap();
         let mut par_restart_cfg = restart_cfg.with_execution(types::ExecutionMode::Dedicated(
             types::WorkerCount::new(4).unwrap(),
         ));
-        par_restart_cfg.branch.lookahead = types::LookaheadCap::new(4).unwrap();
-        let par_a = executive::solve_with(
+        par_restart_cfg.branch.lookahead.cap = types::LookaheadCap::new(4).unwrap();
+        let par_a = solve::solve_with(
             Arc::clone(&prob),
             &par_restart_cfg,
             exec::Execution::Dedicated(exec::WorkerCount::new(4).unwrap()),
             None,
         )
         .unwrap();
-        let par_b = executive::solve_with(
+        let par_b = solve::solve_with(
             Arc::clone(&prob),
             &par_restart_cfg,
             exec::Execution::Dedicated(exec::WorkerCount::new(4).unwrap()),
@@ -1405,8 +1446,8 @@ fn restarts_parallel_shallow_sb_and_relative_drop_lex_are_deterministic() {
         .unwrap();
         assert_eq!(run_signature(&par_a), run_signature(&par_b));
         if let (Some(Some(lb)), Some(ub)) = (
-            inline_restart.dual_bounds.first(),
-            inline_restart.level_values.first(),
+            inline_restart.levels.dual_bounds.first(),
+            inline_restart.levels.level_values.first(),
         ) {
             assert!(lb <= ub);
         }
@@ -1459,8 +1500,8 @@ fn restarts_parallel_shallow_sb_and_relative_drop_lex_are_deterministic() {
     // Tiny work limit leaves level 0 open when Tolerance rule allows advancing, or stops cleanly
     // without falsely reporting Optimal when any earlier level is unsettled.
     let lex_cfg = config::EngineConfig::default().with_work_limit(Some(1));
-    let lex_out = executive::solve(lex_prob, &lex_cfg).unwrap();
-    if lex_out.stop_reason == executive::StopReason::WorkLimit {
-        assert_ne!(lex_out.verdict, executive::LevelVerdict::Optimal);
+    let lex_out = solve::solve(lex_prob, &lex_cfg).unwrap();
+    if lex_out.status.stop_reason == solve::StopReason::WorkLimit {
+        assert_ne!(lex_out.status.verdict, solve::LevelVerdict::Optimal);
     }
 }

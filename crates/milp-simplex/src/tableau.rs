@@ -231,8 +231,7 @@ mod tests {
     use crate::bound;
     use crate::engine::{self, settings};
     use crate::index::Key as _;
-    use crate::model::builder;
-    use crate::model::builder::fixture::{bounds, terms};
+    use crate::model::builder::{self, fixture};
     use crate::{basis, column, objective, outcome, row, slot, solve, tableau};
 
     const TOLERANCE: f64 = 1e-9;
@@ -252,29 +251,37 @@ mod tests {
     fn mixed() -> engine::Engine {
         let mut builder = builder::Builder::new();
         let [a, b, c, d]: [column::Id; 4] =
-            std::array::from_fn(|_| builder.column(bounds(0, 10)).unwrap());
+            std::array::from_fn(|_| builder.column(fixture::bounds(0, 10)).unwrap());
         builder
             .row(
-                terms([(a, 1000), (b, 3), (c, 2)]),
+                fixture::terms([(a, 1000), (b, 3), (c, 2)]),
                 row::Range::AtLeast(2500),
             )
             .unwrap();
         builder
-            .row(terms([(a, 1), (b, 64), (d, 1)]), row::Range::AtMost(300))
-            .unwrap();
-        builder
-            .row(terms([(b, 7), (c, 5), (d, -3)]), row::Range::AtLeast(10))
+            .row(
+                fixture::terms([(a, 1), (b, 64), (d, 1)]),
+                row::Range::AtMost(300),
+            )
             .unwrap();
         builder
             .row(
-                terms([(a, 1), (b, 1), (c, 1), (d, 1)]),
+                fixture::terms([(b, 7), (c, 5), (d, -3)]),
+                row::Range::AtLeast(10),
+            )
+            .unwrap();
+        builder
+            .row(
+                fixture::terms([(a, 1), (b, 1), (c, 1), (d, 1)]),
                 row::Range::AtMost(25),
             )
             .unwrap();
         let (mut builder, _) = builder
-            .objective(terms([(a, 3), (b, 2), (c, 4), (d, 1)]))
+            .objective(fixture::terms([(a, 3), (b, 2), (c, 4), (d, 1)]))
             .unwrap();
-        builder.objective(terms([(a, 1), (b, 5), (c, 1)])).unwrap();
+        builder
+            .objective(fixture::terms([(a, 1), (b, 5), (c, 1)]))
+            .unwrap();
 
         engine::Engine::new(Arc::new(builder.build()), settings::Settings::default())
     }
@@ -477,7 +484,7 @@ mod tests {
 
         engine
             .append_row(
-                terms([(column::Id::new(1), 1), (column::Id::new(3), 1)]),
+                fixture::terms([(column::Id::new(1), 1), (column::Id::new(3), 1)]),
                 row::Range::AtMost(19),
             )
             .unwrap();

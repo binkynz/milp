@@ -56,6 +56,7 @@ if git ls-files | grep -Eq '\.(mps|mps\.gz)$'; then
   exit 1
 fi
 diff -u README.md crates/milp/README.md
+python3 scripts/check_imports.py
 bash -n scripts/tla.sh
 shopt -s nullglob
 tla_specs=(specs/*.tla)
