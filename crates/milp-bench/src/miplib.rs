@@ -154,7 +154,7 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
     };
 
     let mut cfg = req.engine_config;
-    cfg.work.work_limit = Some(crate::calibrated_work_ticks(req.budget_multiple));
+    cfg.control.work.work_limit = Some(crate::calibrated_work_ticks(req.budget_multiple));
     let (cfg_exec, core_exec) = if req.threads <= 1 {
         (
             config_types::ExecutionMode::Inline,
@@ -188,7 +188,7 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
             core_exec::Execution::Dedicated(core_wc),
         )
     };
-    cfg.execution = cfg_exec;
+    cfg.runtime.execution = cfg_exec;
 
     let cancel = clock::CancelToken::new();
     let solve_opts = solve::SolveOptions::new()

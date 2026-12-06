@@ -1,5 +1,6 @@
 ---
 source: crates/milp-cli/tests/cli.rs
+assertion_line: 119
 expression: "String::from_utf8(solve.stdout).unwrap()"
 ---
 Solve an `.mps` or `.mps.gz` LP/MILP file
@@ -22,7 +23,7 @@ Options:
           [default: auto]
 
       --budget <BUDGET>
-          Deterministic work-tick budget (must be >= 1; default: unlimited)
+          Deterministic work-unit budget (must be >= 1; default: unlimited)
 
       --time-limit <TIME_LIMIT>
           Optional wall-clock safety net in seconds

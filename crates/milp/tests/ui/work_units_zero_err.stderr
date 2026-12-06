@@ -1,5 +1,5 @@
-error[E0080]: evaluation panicked: WorkTicks::new(0) returned Err
- --> tests/ui/work_ticks_zero_err.rs:5:15
+error[E0080]: evaluation panicked: WorkUnits::new(0) returned Err
+ --> tests/ui/work_units_zero_err.rs:5:15
   |
-5 |     Err(_) => panic!("WorkTicks::new(0) returned Err"),
+5 |     Err(_) => panic!("WorkUnits::new(0) returned Err"),
   |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

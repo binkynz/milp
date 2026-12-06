@@ -1,25 +1,18 @@
-//! Incremental builder for a stateful warm-started [`super::Solver`].
+//! Incremental [`lp::Builder`] construction and domain validation helpers.
 
 use std::fmt;
 
 use milp_core::{domain, raw};
-use milp_lp::solver as lp_solver;
 
 use crate::{exact, lp, model};
 
-/// Incremental builder for a stateful warm-started [`lp::Solver`].
-#[derive(Default)]
-pub struct Builder {
-    inner: lp_solver::LpBuilder,
-}
-
-impl fmt::Debug for Builder {
+impl fmt::Debug for lp::Builder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("lp::Builder").finish_non_exhaustive()
     }
 }
 
-impl Builder {
+impl lp::Builder {
     /// Creates an empty LP builder.
     #[must_use]
     pub fn new() -> Self {
@@ -226,7 +219,7 @@ impl Builder {
     }
 }
 
-pub(crate) fn endpoint_from_opt(value: Option<i64>) -> Result<domain::Endpoint, lp::Error> {
+pub(super) fn endpoint_from_opt(value: Option<i64>) -> Result<domain::Endpoint, lp::Error> {
     match value {
         Some(v) => domain::Endpoint::finite_checked(v)
             .map_err(|_| lp::Error::Bounds(model::BoundsError::LimitExceeded { bound: v })),
@@ -234,7 +227,7 @@ pub(crate) fn endpoint_from_opt(value: Option<i64>) -> Result<domain::Endpoint, 
     }
 }
 
-pub(crate) fn domain_range_from_model(range: model::Range) -> Result<domain::Range, lp::Error> {
+pub(super) fn domain_range_from_model(range: model::Range) -> Result<domain::Range, lp::Error> {
     match (range.lower(), range.upper()) {
         (Some(lo), Some(hi)) if lo == hi => Ok(domain::Range::Equal(lo)),
         (Some(lo), Some(hi)) => domain::Range::between(lo, hi).map_err(|_| lp::Error::CrossedRange),

@@ -1,8 +1,9 @@
 //! Solve outcomes, exact rational solutions, recession rays, warm starts, read-only observers,
-//! deterministic telemetry statistics, and typed solve errors.
+//! deterministic solve statistics, and typed solve errors.
 
 pub(crate) mod driver;
 pub(crate) mod lazy;
+pub(crate) mod translate;
 
 use std::fmt;
 
@@ -145,7 +146,7 @@ pub struct LevelOutcome {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorkStats {
     /// Total deterministic work units recorded across the solve (1:1 with
-    /// [`crate::options::WorkTicks`]).
+    /// [`crate::options::WorkUnits`]).
     pub work_units: u64,
     /// Barrier epochs completed.
     pub epochs: u64,
@@ -206,20 +207,35 @@ pub struct Stats {
     pub gap: GapStats,
 }
 
-/// Complete result of solving a [`model::Model`].
-#[non_exhaustive]
 #[derive(Clone, Debug)]
-pub struct Outcome {
+pub(crate) struct OutcomeHeader {
     pub(crate) status: Status,
     pub(crate) stop_reason: StopReason,
+    pub(crate) stats: Stats,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExactOutcomeValues {
     pub(crate) objective: Option<exact::Rational>,
     pub(crate) bound: Option<exact::Rational>,
     pub(crate) root_bound: Option<f64>,
     pub(crate) solution: Option<Solution>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OutcomeWitness {
     pub(crate) ray: Option<Ray>,
-    pub(crate) levels: Vec<LevelOutcome>,
-    pub(crate) stats: Stats,
     pub(crate) certificate: Option<certificate::Certificate>,
+}
+
+/// Complete result of solving a [`model::Model`].
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct Outcome {
+    pub(crate) header: OutcomeHeader,
+    pub(crate) exact: ExactOutcomeValues,
+    pub(crate) witness: OutcomeWitness,
+    pub(crate) levels: Vec<LevelOutcome>,
 }
 
 impl Outcome {
@@ -233,56 +249,54 @@ impl Outcome {
             stats: Stats::default(),
         };
         Self {
-            status: Status::Infeasible,
-            stop_reason: StopReason::Completed,
-            objective: None,
-            bound: None,
-            root_bound: None,
-            solution: None,
-            ray: None,
+            header: OutcomeHeader {
+                status: Status::Infeasible,
+                stop_reason: StopReason::Completed,
+                stats: Stats::default(),
+            },
+            exact: ExactOutcomeValues::default(),
+            witness: OutcomeWitness::default(),
             levels: vec![lvl],
-            stats: Stats::default(),
-            certificate: None,
         }
     }
 
     /// Overall solve [`Status`].
     #[must_use]
     pub const fn status(&self) -> Status {
-        self.status
+        self.header.status
     }
 
     /// Reason the solve stopped.
     #[must_use]
     pub const fn stop_reason(&self) -> StopReason {
-        self.stop_reason
+        self.header.stop_reason
     }
 
     /// Objective value of the first level (or single objective) in its original [`model::Sense`].
     pub fn objective(&self) -> Option<&exact::Rational> {
-        self.objective.as_ref()
+        self.exact.objective.as_ref()
     }
 
     /// Proven dual bound of the first level (or single objective) in its original [`model::Sense`].
     pub fn bound(&self) -> Option<&exact::Rational> {
-        self.bound.as_ref()
+        self.exact.bound.as_ref()
     }
 
     /// Initial (pre-cut) approximate root LP relaxation bound of the first objective level in its
     /// original [`model::Sense`], if a root LP was solved at level 0.
     #[must_use]
     pub const fn root_bound(&self) -> Option<f64> {
-        self.root_bound
+        self.exact.root_bound
     }
 
     /// Best feasible solution found, if any.
     pub fn solution(&self) -> Option<&Solution> {
-        self.solution.as_ref()
+        self.exact.solution.as_ref()
     }
 
     /// Exact recession ray proving unboundedness, if the solve ended `Unbounded` or `InfeasibleOrUnbounded`.
     pub fn ray(&self) -> Option<&Ray> {
-        self.ray.as_ref()
+        self.witness.ray.as_ref()
     }
 
     /// Per-level outcomes in lexicographic order.
@@ -293,12 +307,12 @@ impl Outcome {
     /// Deterministic solve counters.
     #[must_use]
     pub const fn stats(&self) -> Stats {
-        self.stats
+        self.header.stats
     }
 
     /// Proof certificate handle when solved via [`model::Model::solve_certified`].
     pub fn certificate(&self) -> Option<&certificate::Certificate> {
-        self.certificate.as_ref()
+        self.witness.certificate.as_ref()
     }
 }
 

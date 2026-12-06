@@ -310,7 +310,7 @@ fn lazy_family_owned_half_bounded_var_not_falsely_unbounded() {
     b.add_lazy_family(CapOwned { trigger, owned_var }).unwrap();
 
     let opts = options::Options::default()
-        .with_budget(options::Budget::Ticks(options::work_ticks!(5_000)));
+        .with_budget(options::Budget::Units(options::work_units!(5_000)));
     let out = b.build().unwrap().solve(&opts).unwrap();
     assert_ne!(out.status(), solve::Status::Unbounded);
     assert_ne!(out.status(), solve::Status::InfeasibleOrUnbounded);

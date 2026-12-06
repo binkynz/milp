@@ -290,7 +290,7 @@ fn multi_level_overrides_apply_per_level_cuts_presolve_and_work_budget() {
         .with_cuts(options::Cuts::Off);
     let override_l1 = options::LevelOptions::new()
         .with_heuristics(options::Heuristics::Off)
-        .with_budget(options::Budget::Ticks(options::work_ticks!(100_000)));
+        .with_budget(options::Budget::Units(options::work_units!(100_000)));
     let opts = options::Options::default()
         .with_level_override(l0, override_l0)
         .with_level_override(l1, override_l1)
@@ -301,7 +301,7 @@ fn multi_level_overrides_apply_per_level_cuts_presolve_and_work_budget() {
     assert_eq!(out.levels().len(), 2);
 
     let tight_l1 =
-        options::LevelOptions::new().with_budget(options::Budget::Ticks(options::work_ticks!(1)));
+        options::LevelOptions::new().with_budget(options::Budget::Units(options::work_units!(1)));
     let tight_opts = options::Options::default().with_level_override(l1, tight_l1);
     let tight_out = mdl.solve(&tight_opts).unwrap();
     assert_eq!(

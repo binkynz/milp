@@ -10,11 +10,11 @@
 
 use crate::options;
 
-/// Validates a `WorkTicks` literal at compile time.
-pub const fn work_ticks(ticks: u64) -> options::WorkTicks {
-    match options::WorkTicks::new(ticks) {
+/// Validates a `WorkUnits` literal at compile time.
+pub const fn work_units(units: u64) -> options::WorkUnits {
+    match options::WorkUnits::new(units) {
         Ok(value) => value,
-        Err(_) => panic!("work_ticks! requires a value in WorkTicks::MIN..=WorkTicks::MAX"),
+        Err(_) => panic!("work_units! requires a value in WorkUnits::MIN..=WorkUnits::MAX"),
     }
 }
 

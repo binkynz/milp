@@ -1,19 +1,23 @@
 //! Exact LP and MILP modeling types, validated bounds/ranges, [`Builder`], and immutable [`Model`].
 
 mod bounds;
-mod builder;
+mod construct;
+mod lower;
+#[cfg(test)]
+mod tests;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
 use thiserror::Error;
 
-use milp_core::model::{column as core_column, level, problem};
+use milp_core::domain;
+use milp_core::model::{column as core_column, level, problem, tie};
 
 pub use self::bounds::{Bounds, BoundsError, LinearLe, Range};
-pub use self::builder::Builder;
 use crate::solve::{driver, lazy as lazy_adapter};
-use crate::{exact, exec, lp, options, solve};
+use crate::{exact, exec, lazy, lp, options, solve};
 
 /// Opaque variable handle minted by [`Builder`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -395,63 +399,44 @@ impl Model {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use milp_core::invariant;
+pub(super) struct PendingVar {
+    pub(super) bounds: Bounds,
+    pub(super) kind: VarKind,
+    pub(super) name: Option<String>,
+}
 
-    use crate::{model, solve};
+#[derive(Clone, Copy)]
+pub(super) struct NativeIndicator {
+    pub(super) literal: core_column::Id,
+    pub(super) forced: core_column::Id,
+}
 
-    #[test]
-    fn model_var_name_returns_named_and_none_for_unnamed_or_foreign_vars() {
-        let mut b = model::Builder::new();
-        let named = b
-            .add_named_var("x_named", model::Bounds::binary(), model::VarKind::Integer)
-            .unwrap();
-        let unnamed = b.add_binary().unwrap();
-        b.set_objective(model::Sense::Minimize, [(named, 1), (unnamed, 2)])
-            .unwrap();
-        let mdl = b.build().unwrap();
+pub(super) struct PendingRow {
+    pub(super) terms: Vec<(core_column::Id, i64)>,
+    pub(super) range: domain::Range,
+    pub(super) indicator: Option<NativeIndicator>,
+}
 
-        assert_eq!(mdl.var_name(named), Some("x_named"));
-        assert_eq!(mdl.var_name(unnamed), None);
+pub(super) struct PendingLevel {
+    pub(super) sense: Sense,
+    pub(super) terms: Vec<(core_column::Id, i64)>,
+    pub(super) offset: i64,
+    pub(super) hold: HoldRule,
+}
 
-        let mut other = model::Builder::new();
-        let _v0 = other.add_binary().unwrap();
-        let _v1 = other.add_binary().unwrap();
-        let foreign = other.add_binary().unwrap();
-        assert_eq!(mdl.var_name(foreign), None);
-    }
+pub(super) struct PendingLazy {
+    pub(super) family: Arc<dyn lazy::LazyFamily>,
+}
 
-    #[test]
-    fn model_contains_constraint_distinguishes_in_range_and_foreign_handles() {
-        let mut b = model::Builder::new();
-        let x = b.add_binary().unwrap();
-        let c0 = b.add_le([(x, 1)], 1).unwrap();
-        b.set_objective(model::Sense::Minimize, [(x, 1)]).unwrap();
-        let mdl = b.build().unwrap();
-
-        assert!(mdl.contains_constraint(c0));
-
-        let mut other = model::Builder::new();
-        let y = other.add_binary().unwrap();
-        let _o0 = other.add_le([(y, 1)], 1).unwrap();
-        let o1 = other.add_le([(y, 1)], 1).unwrap();
-        assert!(!mdl.contains_constraint(o1));
-    }
-
-    #[test]
-    fn build_error_unknown_var_displays_index_without_debug() {
-        let mut other = model::Builder::new();
-        let _ = other.add_binary().unwrap();
-        let v1 = other.add_binary().unwrap();
-        let err = model::BuildError::UnknownVar(v1);
-        assert_eq!(err.to_string(), "unknown variable index 1");
-    }
-
-    #[test]
-    fn build_error_invariant_does_not_duplicate_message() {
-        let inner = solve::InvariantError::new(invariant::Error::new(&"milp::model::site"));
-        let err = model::BuildError::Invariant(inner);
-        assert_eq!(err.to_string(), "internal model invariant failed");
-    }
+/// Incremental builder for an exact [`Model`].
+#[derive(Default)]
+pub struct Builder {
+    pub(super) vars: Vec<PendingVar>,
+    pub(super) used_names: BTreeSet<String>,
+    pub(super) rows: Vec<PendingRow>,
+    pub(super) levels: Vec<PendingLevel>,
+    pub(super) single_objective_set: bool,
+    pub(super) ties: Vec<tie::Entry>,
+    pub(super) next_tie_coord: u32,
+    pub(super) lazy_families: Vec<PendingLazy>,
 }

@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     level_cost_opts.cuts = Some(options::Cuts::Standard);
 
     let opts = options::Options::default()
-        .with_budget(options::Budget::Ticks(options::work_ticks!(50_000)))
+        .with_budget(options::Budget::Units(options::work_units!(50_000)))
         .with_level_override(cost_lvl, level_cost_opts)
         .with_time_limit(options::time_limit!(10 s));
 

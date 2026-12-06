@@ -85,6 +85,21 @@ pub enum SolveMode {
     Milp,
 }
 
+/// Output serialization options for `milp solve`.
+#[non_exhaustive]
+#[derive(Debug, Args)]
+pub struct SolveOutputArgs {
+    /// Write the exact primal solution to `<path>` (`.sol`, `.sol.gz`, or `.json`).
+    #[arg(long)]
+    pub solution: Option<PathBuf>,
+    /// Record and write an exact VIPR 1.0 proof certificate to `<path>`.
+    #[arg(long)]
+    pub vipr: Option<PathBuf>,
+    /// Emit structured JSON output instead of human-readable text.
+    #[arg(long)]
+    pub json: bool,
+}
+
 /// Arguments for `milp solve`.
 #[non_exhaustive]
 #[derive(Debug, Args)]
@@ -94,7 +109,7 @@ pub struct SolveArgs {
     /// Dispatch mode (`auto`, `lp`, or `milp`).
     #[arg(long, value_enum, default_value_t = SolveMode::Auto)]
     pub mode: SolveMode,
-    /// Deterministic work-tick budget (must be >= 1; default: unlimited).
+    /// Deterministic work-unit budget (must be >= 1; default: unlimited).
     #[arg(long)]
     pub budget: Option<u64>,
     /// Optional wall-clock safety net in seconds.
@@ -106,15 +121,9 @@ pub struct SolveArgs {
     /// Deterministic pseudo-random steering seed.
     #[arg(long, default_value_t = 0)]
     pub seed: u64,
-    /// Write the exact primal solution to `<path>` (`.sol`, `.sol.gz`, or `.json`).
-    #[arg(long)]
-    pub solution: Option<PathBuf>,
-    /// Record and write an exact VIPR 1.0 proof certificate to `<path>`.
-    #[arg(long)]
-    pub vipr: Option<PathBuf>,
-    /// Emit structured JSON output instead of human-readable text.
-    #[arg(long)]
-    pub json: bool,
+    /// Solution, VIPR certificate, and JSON output flags.
+    #[command(flatten)]
+    pub output: SolveOutputArgs,
 }
 
 /// Arguments for `milp check`.

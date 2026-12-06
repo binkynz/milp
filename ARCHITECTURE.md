@@ -86,7 +86,7 @@ dependency order (`milp-lp` and `milp-mip` dev-depend on `milp-format`):
 - **`milp-cli`** *(unpublished)*: `clap`-based `milp` binary providing `solve`, `check`, and
   `verify` commands without test dependencies (`milp-testkit`, `proptest`, or direct `milp-simplex`).
 
-## Executive, Telemetry, Execution Pool, and Parallel VIPR Stitching
+## Solve Coordinator, Metrics, Execution Pool, and Parallel VIPR Stitching
 
 - **Bounded Execution Pool (`milp_core::exec`)**: `Execution` selects `Inline`, `Dedicated`, or a
   caller-owned `ThreadPool`. `ThreadPool::execute_epoch` partitions queued work across persistent

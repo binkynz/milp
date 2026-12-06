@@ -171,7 +171,7 @@ for ex in incremental_lp exact_completion; do
 done
 cargo run --profile ci -p milp-presolve --example presolve_roundtrip >/dev/null
 cargo run --profile ci -p milp-cuts --example separate_cuts >/dev/null
-cargo run --profile ci -p milp-mip --all-features --example executive >/dev/null
+cargo run --profile ci -p milp-mip --all-features --example solve_levels >/dev/null
 for ex in lp milp lexicographic lazy check warm_start certified mps; do
   cargo run --profile ci -p milp --all-features --example "$ex" >/dev/null
 done

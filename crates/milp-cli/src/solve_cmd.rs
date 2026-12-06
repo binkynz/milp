@@ -8,14 +8,20 @@ use std::time::Instant;
 use milp::{exact, exec, model, mps as facade_mps, options, solve};
 use milp_exact::number;
 use milp_format::{mps, sol};
-/// Structured summary of solving an MPS file via `milp solve`.
+/// Input file and dispatch mode recorded on [`SolveSummary`].
 #[non_exhaustive]
 #[derive(Clone, Debug)]
-pub struct SolveSummary {
+pub struct SolveTarget {
     /// Input MPS file path.
     pub file: String,
     /// Effective solve mode (`"lp"` or `"milp"`).
     pub mode: &'static str,
+}
+
+/// Terminal verdict and exact rational solution state recorded on [`SolveSummary`].
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct SolveVerdict {
     /// Terminal verdict name.
     pub status: String,
     /// Exact primal objective in original MPS sense and units.
@@ -24,22 +30,48 @@ pub struct SolveSummary {
     pub bound: Option<exact::Rational>,
     /// Named primal assignments in canonical order, if a solution was found.
     pub solution: Option<BTreeMap<String, exact::Rational>>,
+}
+
+/// Deterministic work, tree node, and elapsed wall-clock metrics recorded on [`SolveSummary`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug)]
+pub struct SolveMetrics {
     /// Deterministic work units spent.
     pub work: u64,
     /// Branch-and-bound nodes processed (`0` for pure LPs).
     pub nodes: u64,
     /// Elapsed wall-clock milliseconds.
     pub wall_ms: u128,
+}
+
+/// Optional proof output path and diagnostic detail recorded on [`SolveSummary`].
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct SolveArtifacts {
     /// Path to the written VIPR proof certificate, if requested and certified.
     pub vipr: Option<String>,
     /// Optional diagnostic note.
     pub detail: Option<String>,
 }
 
+/// Structured summary of solving an MPS file via `milp solve`.
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct SolveSummary {
+    /// Input problem target and effective solve mode.
+    pub target: SolveTarget,
+    /// Terminal verdict, exact bounds, and solution assignments.
+    pub verdict: SolveVerdict,
+    /// Deterministic work, node count, and wall time.
+    pub metrics: SolveMetrics,
+    /// Proof artifact path and optional diagnostic note.
+    pub artifacts: SolveArtifacts,
+}
+
 /// Executes `milp solve <file>`.
 pub fn run(args: crate::SolveArgs) -> Result<ExitCode, crate::CliError> {
     let started = Instant::now();
-    if args.vipr.is_some() && args.mode == crate::SolveMode::Lp {
+    if args.output.vipr.is_some() && args.mode == crate::SolveMode::Lp {
         return Err(crate::CliError::InvalidArg(
             "--vipr is not supported with --mode lp".to_owned(),
         ));
@@ -59,54 +91,55 @@ pub fn run(args: crate::SolveArgs) -> Result<ExitCode, crate::CliError> {
         }
     };
 
-    let mut summary = if let Some(vipr_path) = &args.vipr {
+    let mut summary = if let Some(vipr_path) = &args.output.vipr {
         solve_certified_mps(&args, &loaded, vipr_path, started)?
     } else {
         solve_standard_mps(&args, &loaded, effective_mode, started)?
     };
 
     let mut sol_file_out = None;
-    if let Some(sol_path) = &args.solution {
-        if let Some(assignments) = &summary.solution {
+    if let Some(sol_path) = &args.output.solution {
+        if let Some(assignments) = &summary.verdict.solution {
             write_solution_file(
                 sol_path,
-                &summary.status,
-                summary.objective.as_ref(),
+                &summary.verdict.status,
+                summary.verdict.objective.as_ref(),
                 assignments,
             )?;
             sol_file_out = Some(sol_path.display().to_string());
         } else {
             let note = "no feasible solution available to write";
-            summary.detail = Some(match summary.detail.take() {
+            summary.artifacts.detail = Some(match summary.artifacts.detail.take() {
                 Some(prev) => format!("{prev}; {note}"),
                 None => note.to_owned(),
             });
         }
     }
 
-    if args.json {
+    if args.output.json {
         let doc = serde_json::json!({
-            "file": summary.file,
-            "mode": summary.mode,
-            "status": summary.status,
-            "objective": summary.objective.as_ref().map(ToString::to_string),
-            "bound": summary.bound.as_ref().map(ToString::to_string),
-            "work": summary.work,
-            "nodes": summary.nodes,
-            "wall_ms": summary.wall_ms,
+            "file": summary.target.file,
+            "mode": summary.target.mode,
+            "status": summary.verdict.status,
+            "objective": summary.verdict.objective.as_ref().map(ToString::to_string),
+            "bound": summary.verdict.bound.as_ref().map(ToString::to_string),
+            "work": summary.metrics.work,
+            "nodes": summary.metrics.nodes,
+            "wall_ms": summary.metrics.wall_ms,
             "solution_file": sol_file_out,
-            "vipr_file": summary.vipr,
-            "detail": summary.detail,
+            "vipr_file": summary.artifacts.vipr,
+            "detail": summary.artifacts.detail,
         });
         let text = serde_json::to_string_pretty(&doc)
             .map_err(|e| crate::CliError::Format(format!("serializing JSON output: {e}")))?;
         println!("{text}");
     } else {
-        println!("status {}", summary.status);
-        println!("mode {}", summary.mode);
+        println!("status {}", summary.verdict.status);
+        println!("mode {}", summary.target.mode);
         println!(
             "objective {}",
             summary
+                .verdict
                 .objective
                 .as_ref()
                 .map_or_else(|| "none".to_owned(), ToString::to_string)
@@ -114,26 +147,27 @@ pub fn run(args: crate::SolveArgs) -> Result<ExitCode, crate::CliError> {
         println!(
             "bound {}",
             summary
+                .verdict
                 .bound
                 .as_ref()
                 .map_or_else(|| "none".to_owned(), ToString::to_string)
         );
-        println!("work {}", summary.work);
-        println!("nodes {}", summary.nodes);
-        println!("wall_ms {}", summary.wall_ms);
+        println!("work {}", summary.metrics.work);
+        println!("nodes {}", summary.metrics.nodes);
+        println!("wall_ms {}", summary.metrics.wall_ms);
         if let Some(path) = sol_file_out {
             println!("solution {path}");
         }
-        if let Some(path) = summary.vipr {
+        if let Some(path) = summary.artifacts.vipr {
             println!("vipr {path}");
         }
-        if let Some(detail) = summary.detail {
+        if let Some(detail) = summary.artifacts.detail {
             println!("detail {detail}");
         }
     }
 
     let proven = matches!(
-        summary.status.as_str(),
+        summary.verdict.status.as_str(),
         "optimal" | "infeasible" | "unbounded"
     );
     Ok(if proven {
@@ -178,10 +212,10 @@ fn build_execution(threads: u16) -> Result<exec::Execution, crate::CliError> {
 
 fn build_budget(budget: Option<u64>) -> Result<options::Budget, crate::CliError> {
     match budget {
-        Some(ticks) => {
-            let checked = options::WorkTicks::new(ticks)
+        Some(units) => {
+            let checked = options::WorkUnits::new(units)
                 .map_err(|e| crate::CliError::InvalidArg(format!("invalid budget: {e}")))?;
-            Ok(options::Budget::Ticks(checked))
+            Ok(options::Budget::Units(checked))
         }
         None => Ok(options::Budget::Unlimited),
     }
@@ -247,17 +281,22 @@ fn solve_standard_mps(
     };
 
     Ok(SolveSummary {
-        file: args.file.display().to_string(),
-        mode: effective_mode,
-        status: status_name(outcome.status()).to_owned(),
-        objective: outcome.objective().cloned(),
-        bound: outcome.bound().cloned(),
-        solution,
-        work: stats.work.work_units,
-        nodes: stats.tree.nodes,
-        wall_ms: started.elapsed().as_millis(),
-        vipr: None,
-        detail,
+        target: SolveTarget {
+            file: args.file.display().to_string(),
+            mode: effective_mode,
+        },
+        verdict: SolveVerdict {
+            status: status_name(outcome.status()).to_owned(),
+            objective: outcome.objective().cloned(),
+            bound: outcome.bound().cloned(),
+            solution,
+        },
+        metrics: SolveMetrics {
+            work: stats.work.work_units,
+            nodes: stats.tree.nodes,
+            wall_ms: started.elapsed().as_millis(),
+        },
+        artifacts: SolveArtifacts { vipr: None, detail },
     })
 }
 
@@ -307,20 +346,28 @@ fn solve_certified_mps(
     let stats = outcome.stats();
 
     Ok(SolveSummary {
-        file: args.file.display().to_string(),
-        mode: "milp",
-        status: status_name(outcome.status()).to_owned(),
-        objective: outcome.objective().cloned(),
-        bound: outcome.bound().cloned(),
-        solution,
-        work: stats.work.work_units,
-        nodes: stats.tree.nodes,
-        wall_ms: started.elapsed().as_millis(),
-        vipr: written_vipr,
-        detail: if outcome.certificate().is_some_and(|c| !c.is_certified()) {
-            Some("solve did not produce a complete VIPR certificate within budget".to_owned())
-        } else {
-            None
+        target: SolveTarget {
+            file: args.file.display().to_string(),
+            mode: "milp",
+        },
+        verdict: SolveVerdict {
+            status: status_name(outcome.status()).to_owned(),
+            objective: outcome.objective().cloned(),
+            bound: outcome.bound().cloned(),
+            solution,
+        },
+        metrics: SolveMetrics {
+            work: stats.work.work_units,
+            nodes: stats.tree.nodes,
+            wall_ms: started.elapsed().as_millis(),
+        },
+        artifacts: SolveArtifacts {
+            vipr: written_vipr,
+            detail: if outcome.certificate().is_some_and(|c| !c.is_certified()) {
+                Some("solve did not produce a complete VIPR certificate within budget".to_owned())
+            } else {
+                None
+            },
         },
     })
 }

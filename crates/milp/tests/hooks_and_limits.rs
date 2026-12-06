@@ -131,7 +131,7 @@ fn determinism_single_level_override_and_checked_option_types() {
         run1.levels().first().unwrap().level,
         options::LevelOptions::default()
             .with_cuts(options::Cuts::Off)
-            .with_budget(options::Budget::Ticks(options::work_ticks!(1))),
+            .with_budget(options::Budget::Units(options::work_units!(1))),
     );
     let capped = mdl.solve(&ov_opts).unwrap();
     assert!(matches!(
@@ -140,22 +140,22 @@ fn determinism_single_level_override_and_checked_option_types() {
     ));
 
     assert_eq!(
-        options::WorkTicks::new(0),
-        Err(options::WorkTicksError::Zero)
+        options::WorkUnits::new(0),
+        Err(options::WorkUnitsError::Zero)
     );
     assert_eq!(
-        options::WorkTicks::new(options::WorkTicks::MAX.get() + 1),
-        Err(options::WorkTicksError::TooLarge(
-            options::WorkTicks::MAX.get() + 1
+        options::WorkUnits::new(options::WorkUnits::MAX.get() + 1),
+        Err(options::WorkUnitsError::TooLarge(
+            options::WorkUnits::MAX.get() + 1
         ))
     );
     assert_eq!(
-        options::WorkTicks::new(10_000),
-        Ok(options::work_ticks!(10_000))
+        options::WorkUnits::new(10_000),
+        Ok(options::work_units!(10_000))
     );
-    assert!(options::WorkTicks::try_from(0).is_err());
-    assert_eq!(options::work_ticks!(10_000).get(), 10_000);
-    assert_eq!(options::work_ticks!(10_000).to_string(), "10000 ticks");
+    assert!(options::WorkUnits::try_from(0).is_err());
+    assert_eq!(options::work_units!(10_000).get(), 10_000);
+    assert_eq!(options::work_units!(10_000).to_string(), "10000 units");
 
     assert!(options::TimeLimit::from_millis(0).is_err());
     assert_eq!(options::time_limit!(500 ms).as_duration().as_millis(), 500);
@@ -191,7 +191,7 @@ fn determinism_single_level_override_and_checked_option_types() {
     assert_eq!(options::tolerance_ratio!(2 / 100).to_string(), "1/50");
 
     let tick_opts = options::Options::default()
-        .with_budget(options::Budget::Ticks(options::work_ticks!(20_000)))
+        .with_budget(options::Budget::Units(options::work_units!(20_000)))
         .with_tree_memory(options::tree_memory_limit!(64 MiB));
     let t1 = mdl.solve(&tick_opts).unwrap();
     let t2 = mdl.solve(&tick_opts).unwrap();
@@ -205,7 +205,7 @@ fn determinism_single_level_override_and_checked_option_types() {
 }
 
 #[test]
-fn doubling_work_ticks_preserves_strict_prefix_determinism_on_multi_level_mip() {
+fn doubling_work_units_preserves_strict_prefix_determinism_on_multi_level_mip() {
     struct Trace {
         events: Vec<solve::ProgressEvent>,
     }
@@ -255,7 +255,7 @@ fn doubling_work_ticks_preserves_strict_prefix_determinism_on_multi_level_mip() 
 
     let assert_prefix = |label: &str,
                          base_opts: options::Options,
-                         limits: &[options::WorkTicks]| {
+                         limits: &[options::WorkUnits]| {
         let run_with = |budget: options::Budget| {
             let opts = base_opts.clone().with_budget(budget);
             let mut trace = Trace { events: Vec::new() };
@@ -306,8 +306,8 @@ fn doubling_work_ticks_preserves_strict_prefix_determinism_on_multi_level_mip() 
         let mut saw_optimal = false;
         let mut saw_non_trivial_prefix = false;
         for &lim in limits {
-            let (out, events) = run_with(options::Budget::Ticks(lim));
-            let (again_out, again_events) = run_with(options::Budget::Ticks(lim));
+            let (out, events) = run_with(options::Budget::Units(lim));
+            let (again_out, again_events) = run_with(options::Budget::Units(lim));
             assert_eq!(out.status(), again_out.status(), "{label} limit {lim}");
             assert_eq!(
                 out.stop_reason(),
@@ -355,17 +355,17 @@ fn doubling_work_ticks_preserves_strict_prefix_determinism_on_multi_level_mip() 
     };
 
     let limits = [
-        options::work_ticks!(1_024),
-        options::work_ticks!(2_048),
-        options::work_ticks!(4_096),
-        options::work_ticks!(8_192),
-        options::work_ticks!(16_384),
-        options::work_ticks!(32_768),
-        options::work_ticks!(65_536),
-        options::work_ticks!(131_072),
-        options::work_ticks!(262_144),
-        options::work_ticks!(524_288),
-        options::work_ticks!(1_048_576),
+        options::work_units!(1_024),
+        options::work_units!(2_048),
+        options::work_units!(4_096),
+        options::work_units!(8_192),
+        options::work_units!(16_384),
+        options::work_units!(32_768),
+        options::work_units!(65_536),
+        options::work_units!(131_072),
+        options::work_units!(262_144),
+        options::work_units!(524_288),
+        options::work_units!(1_048_576),
     ];
 
     assert_prefix("search_only", options::Options::search_only(), &limits);

@@ -427,7 +427,7 @@ fn pure_lp_auto_dispatch_honors_tight_work_budget_within_one_chunk() {
 
     let built = mdl.build().unwrap();
     let opts =
-        options::Options::default().with_budget(options::Budget::Ticks(options::work_ticks!(1)));
+        options::Options::default().with_budget(options::Budget::Units(options::work_units!(1)));
     let out = built.solve(&opts).unwrap();
     assert_eq!(out.stop_reason(), solve::StopReason::WorkLimit);
     assert_eq!(out.status(), solve::Status::Unknown);

@@ -386,7 +386,7 @@ ENDATA
     ]);
     assert!(!mismatch.status.success());
 
-    // `--mode milp` on a pure LP runs through the MILP executive cleanly.
+    // `--mode milp` on a pure LP runs through the MILP solver cleanly.
     let lp_path = dir.join("pure.mps");
     fs::write(&lp_path, SAMPLE_LP_MPS).unwrap();
     let milp_mode = run_milp(&[

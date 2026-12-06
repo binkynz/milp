@@ -148,7 +148,7 @@ impl Rational {
         self.inner.as_i128()
     }
 
-    /// Returns a lossy floating-point approximation for display or telemetry.
+    /// Returns a lossy floating-point approximation for display or reporting.
     pub fn to_f64_lossy(&self) -> f64 {
         self.inner.to_f64_lossy()
     }
@@ -346,7 +346,7 @@ impl Decimal {
         Rational::from_number(number::Rational::from_decimal(&self.inner))
     }
 
-    /// Returns a lossy floating-point approximation for display or telemetry.
+    /// Returns a lossy floating-point approximation for display or reporting.
     pub fn to_f64_lossy(&self) -> f64 {
         self.to_rational().to_f64_lossy()
     }
