@@ -4,7 +4,7 @@
 pub(crate) mod fault {
     use crate::dual::recompute;
     use crate::index::Key as _;
-    use crate::{index, sparse, state, tolerance};
+    use crate::{slot, sparse, state, tolerance};
 
     // Faults a test injects into the factored basis to drive the recovery ladder.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -32,8 +32,8 @@ pub(crate) mod fault {
         pub(crate) fn matrix(
             &mut self,
             state: &state::State,
-            matrix: &sparse::Lines<index::Row, f64>,
-        ) -> Option<sparse::Lines<index::Row, f64>> {
+            matrix: &sparse::Lines<slot::Row, f64>,
+        ) -> Option<sparse::Lines<slot::Row, f64>> {
             if !self.singular.strikes() {
                 return None;
             }
@@ -126,7 +126,7 @@ use crate::dual::recompute;
 use crate::engine::settings;
 use crate::factor::{self, policy, route};
 use crate::sparse::scattered;
-use crate::{index, invariant, scale, state, tolerance};
+use crate::{invariant, scale, slot, state, tolerance};
 
 // The factored basis and how strictly the iterations trust it: the LU threshold inside the
 // factor, and the pivot mismatches that raised it and the ratio test's pivot tolerance.
@@ -268,7 +268,7 @@ impl Inverse {
 
     pub(crate) fn update(
         &mut self,
-        position: index::Position,
+        position: slot::Position,
     ) -> Result<Option<policy::Reason>, invariant::Error> {
         self.tested = Tested::Untested;
         self.factor.update(position)
@@ -411,8 +411,8 @@ impl Inverse {
 
     pub(crate) fn ftran(
         &mut self,
-        rhs: &scattered::Scattered<index::Row>,
-        result: &mut scattered::Scattered<index::Position>,
+        rhs: &scattered::Scattered<slot::Row>,
+        result: &mut scattered::Scattered<slot::Position>,
         purpose: route::Purpose,
     ) -> Result<(), invariant::Error> {
         self.factor.ftran(rhs, result, purpose)
@@ -420,8 +420,8 @@ impl Inverse {
 
     pub(crate) fn btran(
         &mut self,
-        rhs: &scattered::Scattered<index::Position>,
-        result: &mut scattered::Scattered<index::Row>,
+        rhs: &scattered::Scattered<slot::Position>,
+        result: &mut scattered::Scattered<slot::Row>,
         purpose: route::Purpose,
     ) -> Result<(), invariant::Error> {
         self.factor.btran(rhs, result, purpose)

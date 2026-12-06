@@ -7,7 +7,7 @@
 
 use crate::index::Key as _;
 use crate::sparse::scattered;
-use crate::{index, invariant};
+use crate::{invariant, slot};
 
 // Singly-linked node in the lazy row-eta transpose index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,8 +25,8 @@ struct RowIndex {
     row_links: Vec<EtaLink>,
     pivot_head: Vec<u32>,
     pivot_links: Vec<EtaLink>,
-    dirty_rows: Vec<index::Row>,
-    dirty_pivots: Vec<index::Row>,
+    dirty_rows: Vec<slot::Row>,
+    dirty_pivots: Vec<slot::Row>,
     indexed_etas: usize,
     active_words: Vec<u64>,
 }
@@ -54,9 +54,9 @@ impl RowIndex {
 // visited.
 #[derive(Debug)]
 pub(crate) struct Etas {
-    pivot: Vec<index::Row>,
+    pivot: Vec<slot::Row>,
     start: Vec<u32>,
-    index: Vec<index::Row>,
+    index: Vec<slot::Row>,
     value: Vec<f64>,
     row_index: RowIndex,
 }
@@ -70,7 +70,7 @@ impl PartialEq for Etas {
     }
 }
 
-type Entries<'a> = std::iter::Zip<std::slice::Iter<'a, index::Row>, std::slice::Iter<'a, f64>>;
+type Entries<'a> = std::iter::Zip<std::slice::Iter<'a, slot::Row>, std::slice::Iter<'a, f64>>;
 
 impl Etas {
     pub(crate) fn new() -> Etas {
@@ -101,16 +101,16 @@ impl Etas {
     }
 
     // Every eta, oldest first.
-    pub(crate) fn all(&self) -> impl DoubleEndedIterator<Item = index::Eta> + use<> {
-        (0..self.count()).map(index::Eta::from_slot)
+    pub(crate) fn all(&self) -> impl DoubleEndedIterator<Item = slot::Eta> + use<> {
+        (0..self.count()).map(slot::Eta::from_slot)
     }
 
-    pub(crate) fn push(&mut self, row: index::Row, value: f64) {
+    pub(crate) fn push(&mut self, row: slot::Row, value: f64) {
         self.index.push(row);
         self.value.push(value);
     }
 
-    pub(crate) fn finish(&mut self, pivot: index::Row) -> Result<(), invariant::Error> {
+    pub(crate) fn finish(&mut self, pivot: slot::Row) -> Result<(), invariant::Error> {
         let end =
             u32::try_from(self.index.len()).map_err(|_| invariant::Error { at: "eta::finish" })?;
 
@@ -121,28 +121,25 @@ impl Etas {
         Ok(())
     }
 
-    pub(crate) fn pivot(&self, eta: index::Eta) -> Option<index::Row> {
+    pub(crate) fn pivot(&self, eta: slot::Eta) -> Option<slot::Row> {
         self.pivot.get(eta.slot()).copied()
     }
 
-    pub(crate) fn eta_rows(&self, eta: index::Eta) -> Option<&[index::Row]> {
+    pub(crate) fn eta_rows(&self, eta: slot::Eta) -> Option<&[slot::Row]> {
         let begin = *self.start.get(eta.slot())? as usize;
         let end = *self.start.get(eta.slot() + 1)? as usize;
 
         self.index.get(begin..end)
     }
 
-    pub(crate) fn eta_slices(
-        &self,
-        eta: index::Eta,
-    ) -> Option<(index::Row, &[index::Row], &[f64])> {
+    pub(crate) fn eta_slices(&self, eta: slot::Eta) -> Option<(slot::Row, &[slot::Row], &[f64])> {
         let pivot = self.pivot(eta)?;
         let (rows, values) = self.eta_entries(eta)?;
 
         Some((pivot, rows, values))
     }
 
-    fn eta_entries(&self, eta: index::Eta) -> Option<(&[index::Row], &[f64])> {
+    fn eta_entries(&self, eta: slot::Eta) -> Option<(&[slot::Row], &[f64])> {
         let begin = *self.start.get(eta.slot())? as usize;
         let end = *self.start.get(eta.slot() + 1)? as usize;
         let rows = self.index.get(begin..end)?;
@@ -151,7 +148,7 @@ impl Etas {
         Some((rows, values))
     }
 
-    pub(crate) fn eta(&self, eta: index::Eta) -> Option<(index::Row, Entries<'_>)> {
+    pub(crate) fn eta(&self, eta: slot::Eta) -> Option<(slot::Row, Entries<'_>)> {
         let (pivot, rows, values) = self.eta_slices(eta)?;
 
         Some((pivot, rows.iter().zip(values.iter())))
@@ -160,7 +157,7 @@ impl Etas {
     // Column etas in creation order: x_k −= l_k · x_pivot.
     pub(crate) fn ftran_column(
         &self,
-        x: &mut scattered::Scattered<index::Row>,
+        x: &mut scattered::Scattered<slot::Row>,
         mode: scattered::Mode,
     ) -> Result<u64, invariant::Error> {
         if self.pivot.is_empty() {
@@ -233,8 +230,8 @@ impl Etas {
 
     pub(crate) fn ftran_column_at(
         &self,
-        etas: impl Iterator<Item = index::Eta>,
-        x: &mut scattered::Scattered<index::Row>,
+        etas: impl Iterator<Item = slot::Eta>,
+        x: &mut scattered::Scattered<slot::Row>,
         mode: scattered::Mode,
     ) -> Result<u64, invariant::Error> {
         let missing = invariant::Error {
@@ -299,7 +296,7 @@ impl Etas {
     // Column etas transposed, newest first: x_pivot −= l_kᵀx.
     pub(crate) fn btran_column(
         &self,
-        x: &mut scattered::Scattered<index::Row>,
+        x: &mut scattered::Scattered<slot::Row>,
         mode: scattered::Mode,
     ) -> Result<u64, invariant::Error> {
         if self.pivot.is_empty() {
@@ -368,8 +365,8 @@ impl Etas {
 
     pub(crate) fn btran_column_at(
         &self,
-        etas: impl Iterator<Item = index::Eta>,
-        x: &mut scattered::Scattered<index::Row>,
+        etas: impl Iterator<Item = slot::Eta>,
+        x: &mut scattered::Scattered<slot::Row>,
         mode: scattered::Mode,
     ) -> Result<u64, invariant::Error> {
         let missing = invariant::Error {
@@ -487,7 +484,7 @@ impl Etas {
     // Row etas in creation order: x_pivot −= r_kᵀx.
     pub(crate) fn ftran_row(
         &mut self,
-        x: &mut scattered::Scattered<index::Row>,
+        x: &mut scattered::Scattered<slot::Row>,
         mode: scattered::Mode,
     ) -> Result<u64, invariant::Error> {
         if self.pivot.is_empty() {
@@ -638,7 +635,7 @@ impl Etas {
     // Row etas transposed, newest first: x_k −= r_k · x_pivot.
     pub(crate) fn btran_row(
         &mut self,
-        x: &mut scattered::Scattered<index::Row>,
+        x: &mut scattered::Scattered<slot::Row>,
         mode: scattered::Mode,
     ) -> Result<u64, invariant::Error> {
         if self.pivot.is_empty() {

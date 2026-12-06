@@ -29,16 +29,16 @@ proptest! {
     }
 
     #[test]
-    fn a_written_instance_reads_back_as_the_same_instance(instance in generate::instance()) {
-        let model = mps::Mps::from_instance(&instance);
+    fn a_written_raw_model_reads_back_as_the_same_raw_model(raw in generate::raw_model()) {
+        let model = mps::from_raw(&raw).unwrap();
         match (model.text(), unwritable(&model)) {
             (Ok(text), None) => {
                 let read = mps::Mps::parse(&text).unwrap();
                 prop_assert_eq!(&read, &model);
-                prop_assert_eq!(read.instance().unwrap(), instance);
+                prop_assert_eq!(mps::to_raw(&read).unwrap(), raw);
             }
             (Err(mps::Error::Unwritable { column, .. }), Some(name)) => {
-                prop_assert!(instance.rows.is_empty() && instance.objectives.is_empty());
+                prop_assert!(raw.rows.is_empty() && raw.objectives.is_empty());
                 prop_assert_eq!(column, name);
             }
             (written, refused) => prop_assert!(false, "{:?} for {:?}", written, refused),

@@ -9,7 +9,7 @@ use crate::dual::{ratio, ratio_breakpoint as breakpoint, ratio_collect as collec
 use crate::index::Key as _;
 use crate::sparse::{bitmap, scattered};
 use crate::state::domain;
-use crate::{index, invariant, state, tolerance};
+use crate::{invariant, slot, state, tolerance};
 
 impl breakpoint::Breakpoints {
     // Fuses sub-tolerance tidying with the bounded Group-1 scan in a single pass over an
@@ -17,7 +17,7 @@ impl breakpoint::Breakpoints {
     // downstream passes skip zeros instead of scanning densely.
     pub(super) fn try_scan_dense_fused(
         &mut self,
-        row: &mut scattered::Scattered<index::Var>,
+        row: &mut scattered::Scattered<slot::Var>,
         state: &state::State,
         (direction, limits): (f64, ratio::Limits),
         filter: &mut collect::Filter,
@@ -108,7 +108,7 @@ impl breakpoint::Breakpoints {
             }
         }
         if !alpha_rem.is_empty() {
-            let kept = scattered::Scattered::<index::Var>::tidy_subchunk_mask(alpha_rem, zero_bits);
+            let kept = scattered::Scattered::<slot::Var>::tidy_subchunk_mask(alpha_rem, zero_bits);
             if kept != 0 {
                 count += kept.count_ones() as usize;
                 self.scan_dense_lower_rem::<true>(
@@ -127,7 +127,7 @@ impl breakpoint::Breakpoints {
         let (tail_chunks, tail_rem) = tail_vals.as_chunks_mut::<8>();
         let (tail_side_chunks, tail_side_rem) = tail_sides.as_chunks::<8>();
         for (alpha_chunk, side_chunk) in tail_chunks.iter_mut().zip(tail_side_chunks) {
-            let kept = scattered::Scattered::<index::Var>::tidy_chunk8(alpha_chunk, zero_bits);
+            let kept = scattered::Scattered::<slot::Var>::tidy_chunk8(alpha_chunk, zero_bits);
             if kept != 0 {
                 count += kept.count_ones() as usize;
                 for (offset, (&alpha, &side)) in (0_u32..).zip(alpha_chunk.iter().zip(side_chunk)) {
@@ -135,7 +135,7 @@ impl breakpoint::Breakpoints {
                         continue;
                     }
                     self.push_entry::<true>(
-                        (index::Var::from_slot(base.saturating_add(offset)), alpha),
+                        (slot::Var::from_slot(base.saturating_add(offset)), alpha),
                         side,
                         (direction, limits),
                         (scaled, reduced, fixed),
@@ -146,7 +146,7 @@ impl breakpoint::Breakpoints {
             base = base.saturating_add(8);
         }
         if !tail_rem.is_empty() {
-            let kept = scattered::Scattered::<index::Var>::tidy_subchunk_mask(tail_rem, zero_bits);
+            let kept = scattered::Scattered::<slot::Var>::tidy_subchunk_mask(tail_rem, zero_bits);
             if kept != 0 {
                 count += kept.count_ones() as usize;
                 for (offset, (&alpha, &side)) in (0_u32..).zip(tail_rem.iter().zip(tail_side_rem)) {
@@ -154,7 +154,7 @@ impl breakpoint::Breakpoints {
                         continue;
                     }
                     self.push_entry::<true>(
-                        (index::Var::from_slot(base.saturating_add(offset)), alpha),
+                        (slot::Var::from_slot(base.saturating_add(offset)), alpha),
                         side,
                         (direction, limits),
                         (scaled, reduced, fixed),
@@ -191,7 +191,7 @@ impl breakpoint::Breakpoints {
         for ((alpha_chunk, side_chunk), d_chunk) in
             alpha_chunks.iter_mut().zip(side_chunks).zip(d_chunks)
         {
-            let kept = scattered::Scattered::<index::Var>::tidy_chunk8(alpha_chunk, zero_bits);
+            let kept = scattered::Scattered::<slot::Var>::tidy_chunk8(alpha_chunk, zero_bits);
             if kept != 0 {
                 count += kept.count_ones() as usize;
                 let unfixed = if !has_fixed {
@@ -225,7 +225,7 @@ impl breakpoint::Breakpoints {
             base = base.saturating_add(8);
         }
         if !alpha_rem.is_empty() {
-            let kept = scattered::Scattered::<index::Var>::tidy_subchunk_mask(alpha_rem, zero_bits);
+            let kept = scattered::Scattered::<slot::Var>::tidy_subchunk_mask(alpha_rem, zero_bits);
             if kept != 0 {
                 count += kept.count_ones() as usize;
                 for (offset, (&alpha, &side)) in (0_u32..).zip(alpha_rem.iter().zip(side_rem)) {
@@ -233,7 +233,7 @@ impl breakpoint::Breakpoints {
                         continue;
                     }
                     self.push_entry::<true>(
-                        (index::Var::from_slot(base.saturating_add(offset)), alpha),
+                        (slot::Var::from_slot(base.saturating_add(offset)), alpha),
                         side,
                         (direction, limits),
                         (scaled, reduced, fixed),
@@ -294,7 +294,7 @@ impl breakpoint::Breakpoints {
                 continue;
             }
             self.push_entry::<BOUNDED>(
-                (index::Var::from_slot(base.saturating_add(offset)), alpha),
+                (slot::Var::from_slot(base.saturating_add(offset)), alpha),
                 side,
                 (direction, limits),
                 (scaled, reduced, fixed),
@@ -399,7 +399,7 @@ impl breakpoint::Breakpoints {
                 thresh = filter.thresh;
             }
             self.candidates.push(breakpoint::Candidate {
-                var: index::Var::from_slot(slot),
+                var: slot::Var::from_slot(slot),
                 alpha,
                 step: (d / directed).max(0.0),
                 relaxed,
@@ -568,7 +568,7 @@ impl breakpoint::Breakpoints {
                 thresh = filter.thresh;
             }
             self.candidates.push(breakpoint::Candidate {
-                var: index::Var::from_slot(slot),
+                var: slot::Var::from_slot(slot),
                 alpha,
                 step: (d / directed).max(0.0),
                 relaxed,
@@ -617,7 +617,7 @@ impl breakpoint::Breakpoints {
                 filter.seed(relaxed);
             }
             self.candidates.push(breakpoint::Candidate {
-                var: index::Var::from_slot(slot),
+                var: slot::Var::from_slot(slot),
                 alpha,
                 step: (d / directed).max(0.0),
                 relaxed,

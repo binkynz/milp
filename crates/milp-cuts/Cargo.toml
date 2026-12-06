@@ -17,7 +17,7 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-milp-core.workspace = true
+milp-core = { workspace = true, features = ["bigint"] }
 milp-exact = { workspace = true, features = ["bigint"] }
 milp-lp.workspace = true
 milp-simplex.workspace = true

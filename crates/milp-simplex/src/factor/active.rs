@@ -135,7 +135,7 @@ pub(crate) mod buckets {
 }
 
 use crate::factor::{eta, submatrix, upper};
-use crate::{index, invariant, tolerance};
+use crate::{index, invariant, slot, tolerance};
 
 // The part of the basis not yet pivoted: its entries, which rows and positions are still in it,
 // their entry counts by bucket, their largest magnitudes, and the work lists of the latest
@@ -169,8 +169,8 @@ impl Active {
 
     pub(crate) fn insert(
         &mut self,
-        row: index::Row,
-        position: index::Position,
+        row: slot::Row,
+        position: slot::Position,
         value: f64,
     ) -> Result<(), invariant::Error> {
         self.matrix.insert(row, position, value)
@@ -178,8 +178,8 @@ impl Active {
 
     pub(crate) fn activate(
         &mut self,
-        row: index::Row,
-        position: index::Position,
+        row: slot::Row,
+        position: slot::Position,
     ) -> Result<(), invariant::Error> {
         self.live.activate(row, position)
     }
@@ -200,43 +200,43 @@ impl Active {
         self.counts.advance_smallest(next);
     }
 
-    pub(crate) fn row_buckets(&self) -> &buckets::Buckets<index::Row> {
+    pub(crate) fn row_buckets(&self) -> &buckets::Buckets<slot::Row> {
         self.counts.rows()
     }
 
-    pub(crate) fn column_buckets(&self) -> &buckets::Buckets<index::Position> {
+    pub(crate) fn column_buckets(&self) -> &buckets::Buckets<slot::Position> {
         self.counts.columns()
     }
 
-    pub(crate) fn row_live(&self, row: index::Row) -> bool {
+    pub(crate) fn row_live(&self, row: slot::Row) -> bool {
         self.live.row(row) == Liveness::Live
     }
 
-    pub(crate) fn column_live(&self, position: index::Position) -> bool {
+    pub(crate) fn column_live(&self, position: slot::Position) -> bool {
         self.live.column(position) == Liveness::Live
     }
 
-    pub(crate) fn live_rows(&self) -> impl Iterator<Item = index::Row> + '_ {
+    pub(crate) fn live_rows(&self) -> impl Iterator<Item = slot::Row> + '_ {
         self.live.rows()
     }
 
-    pub(crate) fn live_columns(&self) -> impl Iterator<Item = index::Position> + '_ {
+    pub(crate) fn live_columns(&self) -> impl Iterator<Item = slot::Position> + '_ {
         self.live.columns()
     }
 
-    pub(crate) fn row(&self, row: index::Row) -> Option<&[(index::Position, f64, u32)]> {
+    pub(crate) fn row(&self, row: slot::Row) -> Option<&[(slot::Position, f64, u32)]> {
         self.matrix.row(row)
     }
 
-    pub(crate) fn column(&self, position: index::Position) -> Option<&[(index::Row, u32)]> {
+    pub(crate) fn column(&self, position: slot::Position) -> Option<&[(slot::Row, u32)]> {
         self.matrix.column(position)
     }
 
-    pub(crate) fn row_length(&self, row: index::Row) -> Option<u32> {
+    pub(crate) fn row_length(&self, row: slot::Row) -> Option<u32> {
         self.matrix.row_length(row)
     }
 
-    pub(crate) fn column_length(&self, position: index::Position) -> Option<u32> {
+    pub(crate) fn column_length(&self, position: slot::Position) -> Option<u32> {
         self.matrix.column_length(position)
     }
 
@@ -244,30 +244,30 @@ impl Active {
     #[inline]
     pub(crate) fn at_with_row_length(
         &self,
-        position: index::Position,
-        entry: (index::Row, u32),
+        position: slot::Position,
+        entry: (slot::Row, u32),
     ) -> Option<(f64, u32)> {
         self.matrix.at_with_row_length(position, entry)
     }
 
-    pub(crate) fn touched_rows(&self) -> &[index::Row] {
+    pub(crate) fn touched_rows(&self) -> &[slot::Row] {
         self.step.touched_rows()
     }
 
-    pub(crate) fn touched_columns(&self) -> &[index::Position] {
+    pub(crate) fn touched_columns(&self) -> &[slot::Position] {
         self.step.touched_columns()
     }
 
-    pub(crate) fn value(&self, row: index::Row, position: index::Position) -> Option<f64> {
+    pub(crate) fn value(&self, row: slot::Row, position: slot::Position) -> Option<f64> {
         self.matrix.value(row, position)
     }
 
-    pub(crate) fn maximum(&mut self, position: index::Position) -> Result<f64, invariant::Error> {
+    pub(crate) fn maximum(&mut self, position: slot::Position) -> Result<f64, invariant::Error> {
         self.maxima.know(position, &self.matrix)
     }
 
     // Makes the maximum of every position in the row known, for `known_maximum` to read.
-    pub(crate) fn know_maxima(&mut self, row: index::Row) -> Result<(), invariant::Error> {
+    pub(crate) fn know_maxima(&mut self, row: slot::Row) -> Result<(), invariant::Error> {
         let missing = invariant::Error {
             at: "active::know_maxima",
         };
@@ -278,7 +278,7 @@ impl Active {
         Ok(())
     }
 
-    pub(crate) fn known_maximum(&self, position: index::Position) -> Option<f64> {
+    pub(crate) fn known_maximum(&self, position: slot::Position) -> Option<f64> {
         self.maxima.known(position)
     }
 
@@ -293,14 +293,11 @@ impl Active {
     }
 
     // Takes a line the search found no acceptable pivot in out of its bucket.
-    pub(crate) fn park_row(&mut self, row: index::Row) -> Result<(), invariant::Error> {
+    pub(crate) fn park_row(&mut self, row: slot::Row) -> Result<(), invariant::Error> {
         self.counts.park_row(row)
     }
 
-    pub(crate) fn park_column(
-        &mut self,
-        position: index::Position,
-    ) -> Result<(), invariant::Error> {
+    pub(crate) fn park_column(&mut self, position: slot::Position) -> Result<(), invariant::Error> {
         self.counts.park_column(position)
     }
 
@@ -312,8 +309,8 @@ impl Active {
     // during dense trailing-block elimination.
     pub(crate) fn retire_line(
         &mut self,
-        row: index::Row,
-        position: index::Position,
+        row: slot::Row,
+        position: slot::Position,
     ) -> Result<(), invariant::Error> {
         self.live.retire(row, position)?;
         self.counts.retire(row, position)
@@ -322,8 +319,8 @@ impl Active {
     // Returns the rows looked at to bring parked rows back.
     pub(crate) fn eliminate(
         &mut self,
-        row: index::Row,
-        position: index::Position,
+        row: slot::Row,
+        position: slot::Position,
         upper: &mut upper::Upper,
         lower: &mut eta::Etas,
         workspace: &mut submatrix::Workspace,
@@ -349,8 +346,8 @@ impl Active {
 // matters only when it may have fallen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Counts {
-    rows: buckets::Buckets<index::Row>,
-    columns: buckets::Buckets<index::Position>,
+    rows: buckets::Buckets<slot::Row>,
+    columns: buckets::Buckets<slot::Position>,
     parked: Parked,
 }
 
@@ -369,11 +366,11 @@ impl Counts {
         self.parked.reset(size);
     }
 
-    fn rows(&self) -> &buckets::Buckets<index::Row> {
+    fn rows(&self) -> &buckets::Buckets<slot::Row> {
         &self.rows
     }
 
-    fn columns(&self) -> &buckets::Buckets<index::Position> {
+    fn columns(&self) -> &buckets::Buckets<slot::Position> {
         &self.columns
     }
 
@@ -395,24 +392,20 @@ impl Counts {
         Ok(())
     }
 
-    fn retire(
-        &mut self,
-        row: index::Row,
-        position: index::Position,
-    ) -> Result<(), invariant::Error> {
+    fn retire(&mut self, row: slot::Row, position: slot::Position) -> Result<(), invariant::Error> {
         self.parked.release(row)?;
         self.rows.remove(row)?;
         self.columns.remove(position)
     }
 
-    fn park_row(&mut self, row: index::Row) -> Result<(), invariant::Error> {
+    fn park_row(&mut self, row: slot::Row) -> Result<(), invariant::Error> {
         self.rows.remove(row)?;
         self.parked.park(row)
     }
 
     // A column's acceptable pivots depend on its own entries alone, so only a step that touches
     // it brings it back.
-    fn park_column(&mut self, position: index::Position) -> Result<(), invariant::Error> {
+    fn park_column(&mut self, position: slot::Position) -> Result<(), invariant::Error> {
         self.columns.remove(position)
     }
 
@@ -462,8 +455,8 @@ impl Counts {
 // Which rows and positions are still in the active submatrix, and how many pivots remain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Live {
-    rows: index::Vec<index::Row, Liveness>,
-    columns: index::Vec<index::Position, Liveness>,
+    rows: index::Vec<slot::Row, Liveness>,
+    columns: index::Vec<slot::Position, Liveness>,
     remaining: u32,
 }
 
@@ -484,19 +477,15 @@ impl Live {
 
     fn activate(
         &mut self,
-        row: index::Row,
-        position: index::Position,
+        row: slot::Row,
+        position: slot::Position,
     ) -> Result<(), invariant::Error> {
         self.mark(row, position, Liveness::Live)?;
         self.remaining += 1;
         Ok(())
     }
 
-    fn retire(
-        &mut self,
-        row: index::Row,
-        position: index::Position,
-    ) -> Result<(), invariant::Error> {
+    fn retire(&mut self, row: slot::Row, position: slot::Position) -> Result<(), invariant::Error> {
         self.mark(row, position, Liveness::Out)?;
         self.remaining = self
             .remaining
@@ -514,22 +503,22 @@ impl Live {
         self.remaining
     }
 
-    fn row(&self, row: index::Row) -> Liveness {
+    fn row(&self, row: slot::Row) -> Liveness {
         self.rows.get(row).copied().unwrap_or(Liveness::Out)
     }
 
-    fn column(&self, position: index::Position) -> Liveness {
+    fn column(&self, position: slot::Position) -> Liveness {
         self.columns.get(position).copied().unwrap_or(Liveness::Out)
     }
 
-    fn rows(&self) -> impl Iterator<Item = index::Row> + '_ {
+    fn rows(&self) -> impl Iterator<Item = slot::Row> + '_ {
         self.rows
             .iter()
             .filter(|&(_, &liveness)| liveness == Liveness::Live)
             .map(|(row, _)| row)
     }
 
-    fn columns(&self) -> impl Iterator<Item = index::Position> + '_ {
+    fn columns(&self) -> impl Iterator<Item = slot::Position> + '_ {
         self.columns
             .iter()
             .filter(|&(_, &liveness)| liveness == Liveness::Live)
@@ -538,8 +527,8 @@ impl Live {
 
     fn mark(
         &mut self,
-        row: index::Row,
-        position: index::Position,
+        row: slot::Row,
+        position: slot::Position,
         liveness: Liveness,
     ) -> Result<(), invariant::Error> {
         let missing = invariant::Error { at: "live::mark" };
@@ -561,7 +550,7 @@ enum Liveness {
 // without any pays nothing to look for them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Parked {
-    rows: index::Vec<index::Row, Parking>,
+    rows: index::Vec<slot::Row, Parking>,
     count: u32,
 }
 
@@ -582,7 +571,7 @@ impl Parked {
         self.count > 0
     }
 
-    fn park(&mut self, row: index::Row) -> Result<(), invariant::Error> {
+    fn park(&mut self, row: slot::Row) -> Result<(), invariant::Error> {
         let parking = self
             .rows
             .get_mut(row)
@@ -596,7 +585,7 @@ impl Parked {
     }
 
     // Returns where the row was.
-    fn release(&mut self, row: index::Row) -> Result<Parking, invariant::Error> {
+    fn release(&mut self, row: slot::Row) -> Result<Parking, invariant::Error> {
         let parking = self.rows.get_mut(row).ok_or(invariant::Error {
             at: "parked::release",
         })?;

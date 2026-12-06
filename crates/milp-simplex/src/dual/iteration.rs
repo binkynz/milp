@@ -15,7 +15,7 @@ use crate::dual::{
 };
 use crate::factor::policy;
 use crate::state::domain;
-use crate::{counter, index, invariant, outcome, scale, solve, state, tolerance};
+use crate::{counter, invariant, outcome, scale, slot, solve, state, tolerance};
 
 // Mutable per-iteration stepping state owned by `Dual`.
 #[derive(Clone, Debug, PartialEq)]
@@ -249,7 +249,7 @@ impl<'d> Iteration<'d> {
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
-        position: index::Position,
+        position: slot::Position,
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<Exit>, invariant::Error> {
         if !self.basis.inverse().stale() {
@@ -276,8 +276,8 @@ impl<'d> Iteration<'d> {
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
-        position: index::Position,
-        entering: index::Var,
+        position: slot::Position,
+        entering: slot::Var,
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<Exit>, invariant::Error> {
         let reason = policy::Reason::PivotMismatch;
@@ -525,7 +525,7 @@ impl Work {
 pub(crate) enum Exit {
     Optimal,
     Ray {
-        position: index::Position,
+        position: slot::Position,
         direction: f64,
     },
     Cutoff,

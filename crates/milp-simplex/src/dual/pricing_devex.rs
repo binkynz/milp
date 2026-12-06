@@ -12,7 +12,7 @@ use crate::dual::{pricing, pricing_weight as weight};
 use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::state::partition;
-use crate::{index, invariant};
+use crate::{index, invariant, slot};
 
 // Which kind of weight pivots keep, and, for Devex weights, the framework they are measured in.
 // Exact steepest-edge weights are Devex weights over the logicals; any others are measured in a
@@ -66,9 +66,9 @@ impl Devex {
     // the basis of the moment, in which every weight is 1.
     pub(crate) fn check(
         &mut self,
-        (weight, leaving): (f64, index::Var),
+        (weight, leaving): (f64, slot::Var),
         partition: &partition::Partition,
-        row: &scattered::Scattered<index::Var>,
+        row: &scattered::Scattered<slot::Var>,
         (factor, rows): (f64, u32),
     ) -> Result<Check, invariant::Error> {
         let read = if self.framework.is_stale() {
@@ -90,8 +90,8 @@ impl Devex {
     // `leaving` gave its place to `entering` at a pivot.
     pub(crate) fn exchanged(
         &mut self,
-        leaving: index::Var,
-        entering: index::Var,
+        leaving: slot::Var,
+        entering: slot::Var,
     ) -> Result<(), invariant::Error> {
         if self.mode != pricing::Mode::Devex {
             return Ok(());
@@ -155,9 +155,9 @@ impl Check {
 // written whole.
 #[derive(Debug, PartialEq)]
 struct Framework {
-    members: index::Vec<index::Var, Membership>,
-    departed: Vec<index::Var>,
-    entered: Vec<index::Var>,
+    members: index::Vec<slot::Var, Membership>,
+    departed: Vec<slot::Var>,
+    entered: Vec<slot::Var>,
     state: State,
 }
 
@@ -192,7 +192,7 @@ impl Framework {
         for (slot, member) in (0_u32..).zip(self.members.values_mut()) {
             if slot >= structurals {
                 *member = Membership::Departed;
-                self.departed.push(index::Var::from_slot(slot));
+                self.departed.push(slot::Var::from_slot(slot));
             }
         }
         self.state = State::Logicals;
@@ -251,8 +251,8 @@ impl Framework {
     // `leaving` left the basis at a pivot and `entering` took its place.
     fn exchange(
         &mut self,
-        leaving: index::Var,
-        entering: index::Var,
+        leaving: slot::Var,
+        entering: slot::Var,
     ) -> Result<(), invariant::Error> {
         if self.state == State::Stale {
             return Ok(());
@@ -286,8 +286,8 @@ impl Framework {
     // reads as zero.
     fn reference(
         &self,
-        leaving: index::Var,
-        row: &scattered::Scattered<index::Var>,
+        leaving: slot::Var,
+        row: &scattered::Scattered<slot::Var>,
     ) -> Result<(f64, usize), invariant::Error> {
         let missing = invariant::Error {
             at: "framework::reference",
@@ -306,7 +306,7 @@ impl Framework {
         }
         if row.tracking() == scattered::Index::Lost {
             for (slot, &alpha) in (0_u32..).zip(row.values()) {
-                if alpha != 0.0 && !outside(index::Var::from_slot(slot))? {
+                if alpha != 0.0 && !outside(slot::Var::from_slot(slot))? {
                     reference += alpha * alpha;
                 }
             }
@@ -366,16 +366,16 @@ enum State {
 #[cfg(test)]
 mod tests {
     use crate::dual::pricing_devex as devex;
-    use crate::index;
     use crate::index::Key as _;
+    use crate::slot;
     use crate::sparse::scattered;
     use crate::state::partition;
 
     // Two structurals and two logicals; ρ_r over the logicals is what exact weights measure.
-    fn row(entries: &[(u32, f64)]) -> scattered::Scattered<index::Var> {
+    fn row(entries: &[(u32, f64)]) -> scattered::Scattered<slot::Var> {
         let mut row = scattered::Scattered::new(4);
         for &(slot, value) in entries {
-            row.add(index::Var::from_slot(slot), value, scattered::Mode::Sparse)
+            row.add(slot::Var::from_slot(slot), value, scattered::Mode::Sparse)
                 .unwrap();
         }
         row
@@ -391,14 +391,12 @@ mod tests {
         assert!(!framework.is_stale());
 
         let long = row(&[(0, 3.0), (1, 5.0), (2, 2.0)]);
-        let (reference, read) = framework
-            .reference(index::Var::from_slot(1), &long)
-            .unwrap();
+        let (reference, read) = framework.reference(slot::Var::from_slot(1), &long).unwrap();
         assert_eq!((reference, read), (4.0, 2));
 
         let short = row(&[(3, 2.0)]);
         let (reference, read) = framework
-            .reference(index::Var::from_slot(2), &short)
+            .reference(slot::Var::from_slot(2), &short)
             .unwrap();
         assert_eq!((reference, read), (5.0, 1));
     }
@@ -408,7 +406,7 @@ mod tests {
         let mut framework = devex::Framework::new();
         assert!(framework.is_stale());
         framework
-            .exchange(index::Var::from_slot(0), index::Var::from_slot(1))
+            .exchange(slot::Var::from_slot(0), slot::Var::from_slot(1))
             .unwrap();
         framework.logicals(2, 2);
         framework.lose();
@@ -422,8 +420,8 @@ mod tests {
         let mut partition = partition::Partition::slack(2, 2);
         partition
             .exchange(
-                index::Position::from_slot(0),
-                index::Var::from_slot(0),
+                slot::Position::from_slot(0),
+                slot::Var::from_slot(0),
                 partition::Status::Lower,
             )
             .unwrap();
@@ -437,7 +435,7 @@ mod tests {
             assert_eq!(member == devex::Membership::Basic, basic, "{var:?}");
         }
         let (reference, _) = framework
-            .reference(index::Var::from_slot(0), &row(&[(2, 3.0)]))
+            .reference(slot::Var::from_slot(0), &row(&[(2, 3.0)]))
             .unwrap();
         assert_eq!(reference, 1.0);
     }

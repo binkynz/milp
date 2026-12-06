@@ -22,7 +22,7 @@ serde = ["dep:serde", "dep:serde_json"]
 vipr = ["dep:milp-format"]
 
 [dependencies]
-milp-core.workspace = true
+milp-core = { workspace = true, features = ["bigint"] }
 milp-cuts.workspace = true
 milp-exact = { workspace = true, features = ["bigint"] }
 milp-format = { workspace = true, features = ["vipr"], optional = true }
@@ -37,7 +37,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 milp-format = { workspace = true, features = ["vipr"] }
-milp-lp = { workspace = true, features = ["mps"] }
+milp-lp.workspace = true
 proptest.workspace = true
 sha2.workspace = true
 

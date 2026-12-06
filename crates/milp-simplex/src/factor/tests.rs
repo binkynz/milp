@@ -1,7 +1,7 @@
 mod product {
     use crate::factor::{self, route};
-    use crate::index;
     use crate::index::Key as _;
+    use crate::slot;
     use crate::sparse::scattered;
 
     pub(super) struct ProductForm {
@@ -19,7 +19,7 @@ mod product {
             }
         }
 
-        pub(super) fn ftran(&mut self, rhs: &scattered::Scattered<index::Row>) -> Vec<f64> {
+        pub(super) fn ftran(&mut self, rhs: &scattered::Scattered<slot::Row>) -> Vec<f64> {
             let mut result = scattered::Scattered::new(self.rows);
             self.base
                 .ftran(rhs, &mut result, route::Purpose::Primal)
@@ -57,7 +57,7 @@ mod product {
                 if value != 0.0 {
                     scattered
                         .add(
-                            index::Position::from_slot(slot),
+                            slot::Position::from_slot(slot),
                             value,
                             scattered::Mode::Sparse,
                         )
@@ -77,7 +77,7 @@ mod product {
             y
         }
 
-        pub(super) fn push(&mut self, leaving: index::Position, alpha: &[f64]) {
+        pub(super) fn push(&mut self, leaving: slot::Position, alpha: &[f64]) {
             let leaving = leaving.slot();
             let pivot = *alpha.get(leaving).unwrap();
             let column = alpha
@@ -94,8 +94,8 @@ mod product {
 mod refactor {
     use crate::engine::settings;
     use crate::factor::{self, policy, route, tests};
-    use crate::index;
     use crate::index::Key as _;
+    use crate::slot;
     use crate::sparse::scattered;
     use crate::tolerance;
 
@@ -220,11 +220,11 @@ mod refactor {
                     route::Purpose::Entering,
                 )
                 .unwrap();
-            factor.update(index::Position::from_slot(column)).unwrap();
+            factor.update(slot::Position::from_slot(column)).unwrap();
         }
 
         let mut unit = scattered::Scattered::new(problem.rows);
-        unit.add(index::Position::from_slot(0), 1.0, scattered::Mode::Sparse)
+        unit.add(slot::Position::from_slot(0), 1.0, scattered::Mode::Sparse)
             .unwrap();
         let mut rho = scattered::Scattered::new(problem.rows);
         let before = factor.schedule.policy;
@@ -248,7 +248,7 @@ use crate::index::Key as _;
 use crate::model::builder::fixture::generator::catalogue;
 use crate::model::builder::{self, fixture};
 use crate::sparse::{self, scattered};
-use crate::{column, index, model, row, tolerance};
+use crate::{column, index, model, row, slot, tolerance};
 
 const FT_AGREEMENT: f64 = 1e-10;
 
@@ -276,7 +276,7 @@ struct Problem {
     name: String,
     rows: u32,
     structurals: u32,
-    matrix: sparse::Lines<index::Row, f64>,
+    matrix: sparse::Lines<slot::Row, f64>,
     largest: f64,
 }
 
@@ -332,15 +332,15 @@ impl Problem {
             .collect()
     }
 
-    fn var(&self, slot: u32) -> index::Var {
-        index::Var::from_slot(slot)
+    fn var(&self, slot: u32) -> slot::Var {
+        slot::Var::from_slot(slot)
     }
 
     fn vars(&self) -> u32 {
         self.structurals + self.rows
     }
 
-    fn slack(&self) -> index::Vec<index::Position, index::Var> {
+    fn slack(&self) -> index::Vec<slot::Position, slot::Var> {
         let mut basic = index::Vec::new();
         for row in 0..self.rows {
             basic.push(self.var(self.structurals + row));
@@ -357,7 +357,7 @@ impl Problem {
         )
     }
 
-    fn column(&self, var: index::Var) -> scattered::Scattered<index::Row> {
+    fn column(&self, var: slot::Var) -> scattered::Scattered<slot::Row> {
         let mut column = scattered::Scattered::new(self.rows);
         let slot = u32::try_from(var.slot()).unwrap();
 
@@ -368,7 +368,7 @@ impl Problem {
         } else {
             column
                 .add(
-                    index::Row::from_slot(slot - self.structurals),
+                    slot::Row::from_slot(slot - self.structurals),
                     -1.0,
                     scattered::Mode::Sparse,
                 )
@@ -378,7 +378,7 @@ impl Problem {
         column
     }
 
-    fn dense(&self, var: index::Var) -> Vec<f64> {
+    fn dense(&self, var: slot::Var) -> Vec<f64> {
         let mut dense = vec![0.0; self.rows as usize];
         for (row, value) in self.column(var).entries() {
             *dense.get_mut(row.slot()).unwrap() = value;
@@ -386,7 +386,7 @@ impl Problem {
         dense
     }
 
-    fn walk(&self, rng: &mut Rng, steps: u32) -> index::Vec<index::Position, index::Var> {
+    fn walk(&self, rng: &mut Rng, steps: u32) -> index::Vec<slot::Position, slot::Var> {
         let mut basic = self.slack();
         let mut factor = self.factor();
         factor.factorise(&mut basic, &self.matrix).unwrap();
@@ -411,11 +411,7 @@ impl Problem {
         basic
     }
 
-    fn nonbasic(
-        &self,
-        rng: &mut Rng,
-        basic: &index::Vec<index::Position, index::Var>,
-    ) -> index::Var {
+    fn nonbasic(&self, rng: &mut Rng, basic: &index::Vec<slot::Position, slot::Var>) -> slot::Var {
         let mut in_basis = vec![false; self.vars() as usize];
         for (_, var) in basic.iter() {
             *in_basis.get_mut(var.slot()).unwrap() = true;
@@ -433,11 +429,11 @@ impl Problem {
         }
     }
 
-    fn leaving(rng: &mut Rng, alpha: &[(index::Position, f64)]) -> Option<index::Position> {
+    fn leaving(rng: &mut Rng, alpha: &[(slot::Position, f64)]) -> Option<slot::Position> {
         let largest = alpha
             .iter()
             .fold(0.0, |largest: f64, (_, value)| largest.max(value.abs()));
-        let stable: Vec<index::Position> = alpha
+        let stable: Vec<slot::Position> = alpha
             .iter()
             .filter(|(_, value)| value.abs() >= 1e-3 && value.abs() >= 0.1 * largest)
             .map(|&(position, _)| position)
@@ -447,10 +443,10 @@ impl Problem {
         stable.get(chosen as usize).copied()
     }
 
-    fn random_rows(&self, rng: &mut Rng) -> scattered::Scattered<index::Row> {
+    fn random_rows(&self, rng: &mut Rng) -> scattered::Scattered<slot::Row> {
         let mut rhs = scattered::Scattered::new(self.rows);
         for _ in 0..=rng.below(4) {
-            let row = index::Row::from_slot(rng.below(self.rows));
+            let row = slot::Row::from_slot(rng.below(self.rows));
             rhs.add(row, rng.unit(), scattered::Mode::Sparse).unwrap();
         }
         rhs.tidy();
@@ -467,8 +463,8 @@ impl Problem {
 
     fn primal_residual(
         &self,
-        basic: &index::Vec<index::Position, index::Var>,
-        rhs: &scattered::Scattered<index::Row>,
+        basic: &index::Vec<slot::Position, slot::Var>,
+        rhs: &scattered::Scattered<slot::Row>,
         x: &[f64],
     ) -> f64 {
         let mut residual = vec![0.0; self.rows as usize];
@@ -490,7 +486,7 @@ impl Problem {
 
     fn dual_residual(
         &self,
-        basic: &index::Vec<index::Position, index::Var>,
+        basic: &index::Vec<slot::Position, slot::Var>,
         rhs: &[f64],
         y: &[f64],
     ) -> f64 {
@@ -517,7 +513,7 @@ impl Problem {
     fn solve(
         &self,
         factor: &mut factor::Factor,
-        rhs: &scattered::Scattered<index::Row>,
+        rhs: &scattered::Scattered<slot::Row>,
     ) -> Vec<f64> {
         let mut result = scattered::Scattered::new(self.rows);
         factor
@@ -537,7 +533,7 @@ impl Problem {
             if value != 0.0 {
                 scattered
                     .add(
-                        index::Position::from_slot(slot),
+                        slot::Position::from_slot(slot),
                         value,
                         scattered::Mode::Sparse,
                     )
@@ -560,7 +556,7 @@ impl Problem {
     fn assert_nonsingular(
         &self,
         factor: &mut factor::Factor,
-        basic: &index::Vec<index::Position, index::Var>,
+        basic: &index::Vec<slot::Position, slot::Var>,
         rng: &mut Rng,
     ) {
         for _ in 0..10 {
@@ -660,14 +656,14 @@ fn forrest_tomlin_agrees_with_product_form() {
 
             let reference = oracle.ftran(&column);
             let dense: Vec<f64> = (0..problem.rows)
-                .map(|slot| alpha.value(index::Position::from_slot(slot)).unwrap())
+                .map(|slot| alpha.value(slot::Position::from_slot(slot)).unwrap())
                 .collect();
             agreement(&problem.name, step, &dense, &reference);
 
-            let pairs: Vec<(index::Position, f64)> = (0_u32..)
+            let pairs: Vec<(slot::Position, f64)> = (0_u32..)
                 .zip(&reference)
                 .filter(|&(_, &value)| value != 0.0)
-                .map(|(slot, &value)| (index::Position::from_slot(slot), value))
+                .map(|(slot, &value)| (slot::Position::from_slot(slot), value))
                 .collect();
             let Some(leaving) = Problem::leaving(&mut rng, &pairs) else {
                 continue;
@@ -844,7 +840,7 @@ fn every_route_agrees_bitwise_on_denser_right_hand_sides() {
             for _ in 0..problem.rows / share {
                 let slot = rng.below(problem.rows);
                 let value = rng.unit();
-                rhs.add(index::Row::from_slot(slot), value, scattered::Mode::Sparse)
+                rhs.add(slot::Row::from_slot(slot), value, scattered::Mode::Sparse)
                     .unwrap();
                 *dense.get_mut(slot as usize).unwrap() += value;
             }
@@ -922,7 +918,7 @@ fn rejected_singletons(blocks: u32) -> Problem {
     let structurals = 3 * blocks;
     let lines = (0..structurals).map(|column| {
         let (block, within) = (column / 3, column % 3);
-        let row = |offset: u32| index::Row::from_slot(3 * block + offset);
+        let row = |offset: u32| slot::Row::from_slot(3 * block + offset);
         match within {
             0 => vec![(row(0), 1e-3), (row(1), 1.0), (row(2), 1.0)],
             1 => vec![(row(1), 1.0), (row(2), 2.0)],
@@ -948,17 +944,17 @@ fn rejected_singletons(blocks: u32) -> Problem {
 fn rejected_rows_sharing_a_column(blocks: u32) -> Problem {
     const TAIL: u32 = 5;
     let shared = 4 * blocks;
-    let tail = |offset: u32| index::Row::from_slot(shared + offset);
+    let tail = |offset: u32| slot::Row::from_slot(shared + offset);
     let dense =
         |column: u32| (0..TAIL).map(move |row| (tail(row), if row == column { 2.0 } else { 1.0 }));
     let lines = (0..shared + TAIL).map(|column| {
         let (block, within) = (column / 4, column % 4);
-        let row = |offset: u32| index::Row::from_slot(4 * block + offset);
+        let row = |offset: u32| slot::Row::from_slot(4 * block + offset);
 
         if column >= shared {
             let rejected = (0..blocks)
                 .filter(|_| column == shared)
-                .map(|block| (index::Row::from_slot(4 * block), 1e-3));
+                .map(|block| (slot::Row::from_slot(4 * block), 1e-3));
             return rejected.chain(dense(column - shared)).collect::<Vec<_>>();
         }
         match within {
@@ -1093,7 +1089,7 @@ fn duplicate_columns_are_repaired() {
 
     assert_eq!(
         replacements,
-        vec![(index::Position::from_slot(1), problem.var(1))]
+        vec![(slot::Position::from_slot(1), problem.var(1))]
     );
     assert_eq!(
         basic.values(),
@@ -1117,11 +1113,11 @@ fn column_emptied_by_logicals_is_repaired() {
     assert_eq!(
         factor.factorise(&mut basic, &problem.matrix).unwrap(),
         factor::Factorised::Repaired {
-            replacements: vec![(index::Position::from_slot(1), problem.var(0))],
+            replacements: vec![(slot::Position::from_slot(1), problem.var(0))],
         }
     );
     assert_eq!(
-        basic.get(index::Position::from_slot(1)),
+        basic.get(slot::Position::from_slot(1)),
         Some(&problem.var(problem.structurals + 1))
     );
     problem.assert_nonsingular(&mut factor, &basic, &mut Rng(4));
@@ -1147,8 +1143,8 @@ fn rank_one_block_is_repaired_twice() {
         factor.factorise(&mut basic, &problem.matrix).unwrap(),
         factor::Factorised::Repaired {
             replacements: vec![
-                (index::Position::from_slot(1), problem.var(1)),
-                (index::Position::from_slot(2), problem.var(2)),
+                (slot::Position::from_slot(1), problem.var(1)),
+                (slot::Position::from_slot(2), problem.var(2)),
             ],
         }
     );
@@ -1175,7 +1171,7 @@ fn duplicated_generator_column_is_repaired() {
             .iter()
             .find(|&(_, var)| var.slot() < problem.structurals as usize)
             .map_or(problem.var(0), |(_, &var)| var);
-        let others: Vec<index::Position> = basic
+        let others: Vec<slot::Position> = basic
             .iter()
             .filter(|&(_, &var)| var != structural)
             .map(|(position, _)| position)
@@ -1222,7 +1218,7 @@ fn update_without_a_kept_spike_is_an_invariant_error() {
             route::Purpose::Primal,
         )
         .unwrap();
-    assert!(factor.update(index::Position::from_slot(0)).is_err());
+    assert!(factor.update(slot::Position::from_slot(0)).is_err());
 }
 
 #[test]
@@ -1240,7 +1236,7 @@ fn small_diagonal_asks_for_a_rebuild() {
             route::Purpose::Entering,
         )
         .unwrap();
-    assert_eq!(factor.update(index::Position::from_slot(0)).unwrap(), None);
+    assert_eq!(factor.update(slot::Position::from_slot(0)).unwrap(), None);
 
     factor
         .ftran(
@@ -1250,7 +1246,7 @@ fn small_diagonal_asks_for_a_rebuild() {
         )
         .unwrap();
     assert_eq!(
-        factor.update(index::Position::from_slot(1)).unwrap(),
+        factor.update(slot::Position::from_slot(1)).unwrap(),
         Some(policy::Reason::SmallDiagonal)
     );
 }
@@ -1280,7 +1276,7 @@ fn discard_keeps_an_earlier_kept_spike() {
         )
         .unwrap();
 
-    let leaving = index::Position::from_slot(0);
+    let leaving = slot::Position::from_slot(0);
     assert_eq!(factor.update(leaving).unwrap(), None);
     *basic.get_mut(leaving).unwrap() = entering;
     oracle.push(leaving, &reference);
@@ -1318,7 +1314,7 @@ fn threshold_defers_a_small_row_singleton() {
         factor.factorise(&mut basic, &problem.matrix).unwrap(),
         factor::Factorised::Complete
     );
-    assert_ne!(factor.factors.upper.rank(index::Row::from_slot(0)), Some(0));
+    assert_ne!(factor.factors.upper.rank(slot::Row::from_slot(0)), Some(0));
     problem.assert_nonsingular(&mut factor, &basic, &mut Rng(8));
 }
 
@@ -1341,7 +1337,7 @@ fn small_diagonal_is_relative_to_the_spike() {
                 route::Purpose::Entering,
             )
             .unwrap();
-        assert_eq!(factor.update(index::Position::from_slot(0)).unwrap(), None);
+        assert_eq!(factor.update(slot::Position::from_slot(0)).unwrap(), None);
 
         factor
             .ftran(
@@ -1350,7 +1346,7 @@ fn small_diagonal_is_relative_to_the_spike() {
                 route::Purpose::Entering,
             )
             .unwrap();
-        factor.update(index::Position::from_slot(1)).unwrap()
+        factor.update(slot::Position::from_slot(1)).unwrap()
     };
 
     assert_eq!(
@@ -1381,7 +1377,7 @@ fn update_limit_asks_for_a_rebuild() {
 
         let expected = (update == tolerance::UPDATE_LIMIT).then_some(policy::Reason::UpdateLimit);
         assert_eq!(
-            factor.update(index::Position::from_slot(0)).unwrap(),
+            factor.update(slot::Position::from_slot(0)).unwrap(),
             expected,
             "update {update}"
         );
@@ -1414,7 +1410,7 @@ fn fill_growth_asks_for_a_rebuild() {
             )
             .unwrap();
 
-        let reason = factor.update(index::Position::from_slot(column)).unwrap();
+        let reason = factor.update(slot::Position::from_slot(column)).unwrap();
         let fill = (factor.factors.upper.nonzeros() + factor.factors.update.nonzeros()) as f64;
         let expected = (fill > tolerance::FILL_GROWTH * factor.schedule.policy.factorised() as f64)
             .then_some(policy::Reason::FillGrowth);
@@ -1451,7 +1447,7 @@ fn forrest_tomlin_replace_deduplicates_overlapping_rows_and_preserves_solves() {
     );
     let mut basic = problem.slack();
     for slot in 0..6 {
-        *basic.get_mut(index::Position::from_slot(slot)).unwrap() = problem.var(slot);
+        *basic.get_mut(slot::Position::from_slot(slot)).unwrap() = problem.var(slot);
     }
     let mut factor = problem.factor();
     factor.factorise(&mut basic, &problem.matrix).unwrap();
@@ -1466,7 +1462,7 @@ fn forrest_tomlin_replace_deduplicates_overlapping_rows_and_preserves_solves() {
                 route::Purpose::Entering,
             )
             .unwrap();
-        let pos = index::Position::from_slot(position);
+        let pos = slot::Position::from_slot(position);
         *basic.get_mut(pos).unwrap() = problem.var(entering);
         factor.update(pos).unwrap();
         problem.assert_nonsingular(&mut factor, &basic, &mut rng);
@@ -1479,9 +1475,9 @@ fn row_etas_sparse_index_matches_dense_sweep_past_512() {
     let mut etas = super::eta::Etas::new();
     let mut rng = Rng(99);
     for step in 0..720_u32 {
-        let pivot = index::Row::from_slot((step * 7) % rows);
-        let r1 = index::Row::from_slot((step * 11 + 3) % rows);
-        let r2 = index::Row::from_slot((step * 19 + 5) % rows);
+        let pivot = slot::Row::from_slot((step * 7) % rows);
+        let r1 = slot::Row::from_slot((step * 11 + 3) % rows);
+        let r2 = slot::Row::from_slot((step * 19 + 5) % rows);
         if r1 != pivot {
             etas.push(r1, rng.unit());
         }
@@ -1496,7 +1492,7 @@ fn row_etas_sparse_index_matches_dense_sweep_past_512() {
         for _ in 0..count {
             let slot = rng.below(rows);
             rhs.add(
-                index::Row::from_slot(slot),
+                slot::Row::from_slot(slot),
                 rng.unit(),
                 scattered::Mode::Sparse,
             )
@@ -1525,13 +1521,13 @@ fn row_etas_sparse_index_matches_dense_sweep_past_512() {
 #[test]
 fn dense_trailing_block_lu_solves_and_repairs_singular() {
     let n = 20_u32;
-    let dense_cols: Vec<Vec<(index::Row, f64)>> = (0..n)
+    let dense_cols: Vec<Vec<(slot::Row, f64)>> = (0..n)
         .map(|c| {
             (0..n)
                 .map(|r| {
                     let diag = if r == c { 25.0 } else { 0.0 };
                     let off = 1.0 + f64::from((r * 7 + c * 3) % 5) * 0.25;
-                    (index::Row::from_slot(r), diag + off)
+                    (slot::Row::from_slot(r), diag + off)
                 })
                 .collect()
         })
@@ -1544,22 +1540,21 @@ fn dense_trailing_block_lu_solves_and_repairs_singular() {
         largest: 30.0,
     };
     let mut factor = problem.factor();
-    let mut basic: index::Vec<index::Position, index::Var> =
-        (0..n).map(|c| problem.var(c)).collect();
+    let mut basic: index::Vec<slot::Position, slot::Var> = (0..n).map(|c| problem.var(c)).collect();
     assert_eq!(
         factor.factorise(&mut basic, &problem.matrix).unwrap(),
         factor::Factorised::Complete
     );
     problem.assert_nonsingular(&mut factor, &basic, &mut Rng(11));
 
-    let singular_cols: Vec<Vec<(index::Row, f64)>> = (0..n)
+    let singular_cols: Vec<Vec<(slot::Row, f64)>> = (0..n)
         .map(|c| {
             (0..n)
                 .map(|r| {
                     let c_eff = if c == n - 1 { 0 } else { c };
                     let diag = if r == c_eff { 25.0 } else { 0.0 };
                     let off = 1.0 + f64::from((r * 7 + c_eff * 3) % 5) * 0.25;
-                    (index::Row::from_slot(r), diag + off)
+                    (slot::Row::from_slot(r), diag + off)
                 })
                 .collect()
         })
@@ -1572,7 +1567,7 @@ fn dense_trailing_block_lu_solves_and_repairs_singular() {
         largest: 30.0,
     };
     let mut sing_factor = sing.factor();
-    let mut sing_basic: index::Vec<index::Position, index::Var> =
+    let mut sing_basic: index::Vec<slot::Position, slot::Var> =
         (0..n).map(|c| sing.var(c)).collect();
     assert!(matches!(
         sing_factor
@@ -1586,14 +1581,14 @@ fn dense_trailing_block_lu_solves_and_repairs_singular() {
 #[test]
 fn cancelled_factorise_leaves_basic_intact_and_recovers_on_retry() {
     let n = 80_u32;
-    let cols: Vec<Vec<(index::Row, f64)>> = (0..n)
+    let cols: Vec<Vec<(slot::Row, f64)>> = (0..n)
         .map(|c| {
             (0..n)
                 .map(|r| {
                     let c_eff = if c == n - 1 { 0 } else { c };
                     let diag = if r == c_eff { 100.0 } else { 0.0 };
                     let off = if (r + c_eff) % 7 == 0 { 0.5 } else { 0.0 };
-                    (index::Row::from_slot(r), diag + off)
+                    (slot::Row::from_slot(r), diag + off)
                 })
                 .collect()
         })
@@ -1606,8 +1601,7 @@ fn cancelled_factorise_leaves_basic_intact_and_recovers_on_retry() {
         largest: 101.0,
     };
     let mut factor = problem.factor();
-    let original: index::Vec<index::Position, index::Var> =
-        (0..n).map(|c| problem.var(c)).collect();
+    let original: index::Vec<slot::Position, slot::Var> = (0..n).map(|c| problem.var(c)).collect();
     let mut basic = original.clone();
     let flag = AtomicBool::new(true);
 
@@ -1633,8 +1627,8 @@ fn cancelled_factorise_leaves_basic_intact_and_recovers_on_retry() {
 #[test]
 fn mid_elimination_cancellation_polls_past_step_zero_and_clears_factors() {
     let n = 160_u32;
-    let cols: Vec<Vec<(index::Row, f64)>> = (0..n)
-        .map(|c| vec![(index::Row::from_slot(c), 2.0)])
+    let cols: Vec<Vec<(slot::Row, f64)>> = (0..n)
+        .map(|c| vec![(slot::Row::from_slot(c), 2.0)])
         .collect();
     let problem = Problem {
         name: "mid_elim".to_owned(),
@@ -1644,8 +1638,7 @@ fn mid_elimination_cancellation_polls_past_step_zero_and_clears_factors() {
         largest: 2.0,
     };
     let mut factor = problem.factor();
-    let original: index::Vec<index::Position, index::Var> =
-        (0..n).map(|c| problem.var(c)).collect();
+    let original: index::Vec<slot::Position, slot::Var> = (0..n).map(|c| problem.var(c)).collect();
     let mut basic = original.clone();
     let flag = AtomicBool::new(false);
 
@@ -1675,14 +1668,14 @@ fn mid_elimination_cancellation_polls_past_step_zero_and_clears_factors() {
 #[test]
 fn cancelled_repair_loop_rolls_back_non_empty_replacements_and_clears_factors() {
     let n = 80_u32;
-    let cols: Vec<Vec<(index::Row, f64)>> = (0..n)
+    let cols: Vec<Vec<(slot::Row, f64)>> = (0..n)
         .map(|c| {
             (0..n)
                 .map(|r| {
                     let c_eff = if c == n - 1 { 0 } else { c };
                     let diag = if r == c_eff { 100.0 } else { 0.0 };
                     let off = if (r + c_eff) % 7 == 0 { 0.5 } else { 0.0 };
-                    (index::Row::from_slot(r), diag + off)
+                    (slot::Row::from_slot(r), diag + off)
                 })
                 .collect()
         })
@@ -1695,8 +1688,7 @@ fn cancelled_repair_loop_rolls_back_non_empty_replacements_and_clears_factors() 
         largest: 101.0,
     };
     let mut factor = problem.factor();
-    let original: index::Vec<index::Position, index::Var> =
-        (0..n).map(|c| problem.var(c)).collect();
+    let original: index::Vec<slot::Position, slot::Var> = (0..n).map(|c| problem.var(c)).collect();
     let mut basic = original.clone();
     let flag = AtomicBool::new(false);
 

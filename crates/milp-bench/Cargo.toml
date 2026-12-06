@@ -21,10 +21,10 @@ workspace = true
 clap.workspace = true
 flate2.workspace = true
 milp = { workspace = true, features = ["mps", "num-rational-interop"] }
-milp-core.workspace = true
+milp-core = { workspace = true, features = ["bigint"] }
 milp-exact = { workspace = true, features = ["bigint"] }
 milp-format.workspace = true
-milp-lp = { workspace = true, features = ["mps"] }
+milp-lp.workspace = true
 milp-mip = { workspace = true, features = ["serde"] }
 milp-testkit.workspace = true
 num-bigint.workspace = true

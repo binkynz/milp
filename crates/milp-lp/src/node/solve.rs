@@ -5,7 +5,6 @@ use std::sync::atomic::AtomicBool;
 use num_bigint::BigInt;
 use num_traits::{One as _, Signed as _};
 
-use milp_core::certificate::proof;
 use milp_core::model::{column as model_col, value as model_value};
 use milp_core::space::validity;
 use milp_core::{clock, invariant as core_invariant};
@@ -16,7 +15,7 @@ use milp_simplex::{
     row as simplex_row, solve as simplex_solve,
 };
 
-use crate::node::cuts;
+use crate::node::{cuts, manage};
 use crate::{node, solver};
 
 impl node::NodeLp {
@@ -68,7 +67,7 @@ impl node::NodeLp {
 
 fn classify_outcome_parts(
     problem: &milp_core::model::problem::MipProblem,
-    ids: &milp_core::model::ids::EngineIds,
+    ids: &manage::EngineIds,
     cuts: &cuts::CutTable,
     lineage: &milp_core::space::node::Lineage,
     engine_to_problem_row: &std::collections::BTreeMap<simplex_row::Id, milp_core::model::row::Id>,
@@ -143,7 +142,7 @@ fn classify_outcome_parts(
 
             Ok(node::NodeOutcome::Infeasible {
                 farkas: node::NodeFarkas {
-                    proof: proof::Farkas::new(farkas, joined),
+                    proof: node::NodeFarkasProof::new(farkas, joined),
                     margin,
                     multipliers,
                 },

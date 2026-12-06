@@ -9,7 +9,7 @@
 use crate::dual::{pivot, pricing_ranking as ranking};
 use crate::index::Key as _;
 use crate::sparse::scattered;
-use crate::{index, invariant};
+use crate::{index, invariant, slot};
 
 // The basis positions that may be primal infeasible: every infeasible one is listed. A pivot
 // moves x_B only where α_q and the flips' column have entries, so those positions are listed
@@ -19,8 +19,8 @@ use crate::{index, invariant};
 // CHUZR ranks them, the ranking keeps the listed rows in a heap by score as well.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Candidates {
-    listing: index::Vec<index::Position, Listing>,
-    list: Vec<index::Position>,
+    listing: index::Vec<slot::Position, Listing>,
+    list: Vec<slot::Position>,
     listed: u32,
     freshness: Freshness,
     ranking: ranking::Ranking,
@@ -57,14 +57,14 @@ impl Candidates {
     }
 
     // The weight of `position` changed.
-    pub(crate) fn mark(&mut self, position: index::Position) -> Result<(), invariant::Error> {
+    pub(crate) fn mark(&mut self, position: slot::Position) -> Result<(), invariant::Error> {
         self.ranking.mark(position)
     }
 
     // Returns the positions listed or listed again.
     pub(crate) fn touch(
         &mut self,
-        moved: &[&scattered::Scattered<index::Position>],
+        moved: &[&scattered::Scattered<slot::Position>],
     ) -> Result<u64, invariant::Error> {
         if self.freshness == Freshness::Stale {
             return Ok(0);
@@ -83,7 +83,7 @@ impl Candidates {
     // Returns the positions listed or listed again.
     pub(crate) fn touch_position(
         &mut self,
-        position: index::Position,
+        position: slot::Position,
     ) -> Result<u64, invariant::Error> {
         if self.freshness == Freshness::Stale {
             return Ok(0);
@@ -103,7 +103,7 @@ impl Candidates {
         self.list.clear();
         for (slot, listing) in (0..).zip(self.listing.values_mut()) {
             *listing = Listing::Listed(slot);
-            self.list.push(index::Position::from_slot(slot));
+            self.list.push(slot::Position::from_slot(slot));
         }
         self.listed = self.listing.count();
         self.freshness = Freshness::Fresh;
@@ -122,7 +122,7 @@ impl Candidates {
     // stops asking once it fails.
     pub(crate) fn retain(
         &mut self,
-        mut keep: impl FnMut(index::Position) -> Result<bool, invariant::Error>,
+        mut keep: impl FnMut(slot::Position) -> Result<bool, invariant::Error>,
     ) -> Result<(), invariant::Error> {
         self.compact(|_, position| keep(position))
     }
@@ -132,7 +132,7 @@ impl Candidates {
     // that ordered a rebuilt heap.
     pub(crate) fn rank(
         &mut self,
-        evaluate: impl FnMut(index::Position) -> Result<Option<ranking::Entry>, invariant::Error>,
+        evaluate: impl FnMut(slot::Position) -> Result<Option<ranking::Entry>, invariant::Error>,
     ) -> Result<(u64, u64), invariant::Error> {
         let ranked = self.keyed(evaluate);
         // A heap left part built or part keyed would steer a later CHUZR as if it held every
@@ -152,7 +152,7 @@ impl Candidates {
     // entry has its score; returns the work as well.
     pub(crate) fn top(
         &mut self,
-        excluded: impl Fn(index::Position) -> bool,
+        excluded: impl Fn(slot::Position) -> bool,
     ) -> (Option<(ranking::Entry, pivot::Tie)>, u64) {
         self.ranking.top(excluded)
     }
@@ -162,7 +162,7 @@ impl Candidates {
     // or a removal fails, the rest are kept without asking, and the first failure is returned.
     fn compact(
         &mut self,
-        mut keep: impl FnMut(&mut Candidates, index::Position) -> Result<bool, invariant::Error>,
+        mut keep: impl FnMut(&mut Candidates, slot::Position) -> Result<bool, invariant::Error>,
     ) -> Result<(), invariant::Error> {
         let mut list = std::mem::take(&mut self.list);
         let mut failure = Ok(());
@@ -199,7 +199,7 @@ impl Candidates {
 
     fn keyed(
         &mut self,
-        mut evaluate: impl FnMut(index::Position) -> Result<Option<ranking::Entry>, invariant::Error>,
+        mut evaluate: impl FnMut(slot::Position) -> Result<Option<ranking::Entry>, invariant::Error>,
     ) -> Result<(u64, u64), invariant::Error> {
         let mut work: u64 = 0;
         let mut built: u64 = 0;
@@ -233,7 +233,7 @@ impl Candidates {
     // does; returns the rows looked at.
     fn restage(
         &mut self,
-        mut evaluate: impl FnMut(index::Position) -> Result<Option<ranking::Entry>, invariant::Error>,
+        mut evaluate: impl FnMut(slot::Position) -> Result<Option<ranking::Entry>, invariant::Error>,
     ) -> Result<u64, invariant::Error> {
         self.ranking.clear();
         let mut looked: u64 = 0;
@@ -247,13 +247,13 @@ impl Candidates {
         Ok(looked)
     }
 
-    fn is_listed_at(&self, position: index::Position, slot: usize) -> bool {
+    fn is_listed_at(&self, position: slot::Position, slot: usize) -> bool {
         self.listing.get(position).is_some_and(|&listing| {
             listing == Listing::Listed(u32::try_from(slot).unwrap_or(u32::MAX))
         })
     }
 
-    fn list(&mut self, position: index::Position) -> Result<(), invariant::Error> {
+    fn list(&mut self, position: slot::Position) -> Result<(), invariant::Error> {
         let listing = self.listing.get_mut(position).ok_or(invariant::Error {
             at: "candidates::list",
         })?;
@@ -272,7 +272,7 @@ impl Candidates {
     }
 
     // Returns the work of taking its entry out of the heap.
-    fn unlist(&mut self, position: index::Position) -> Result<u64, invariant::Error> {
+    fn unlist(&mut self, position: slot::Position) -> Result<u64, invariant::Error> {
         let listing = self.listing.get_mut(position).ok_or(invariant::Error {
             at: "candidates::unlist",
         })?;
@@ -328,8 +328,8 @@ mod tests {
         pricing_candidate as candidate, pricing_ranking as ranking, pricing_selection as selection,
     };
     use crate::hash;
-    use crate::index;
     use crate::index::Key as _;
+    use crate::slot;
 
     const ROWS: u32 = 40;
 
@@ -347,8 +347,8 @@ mod tests {
         }
     }
 
-    fn position(slot: u32) -> index::Position {
-        index::Position::from_slot(slot)
+    fn position(slot: u32) -> slot::Position {
+        slot::Position::from_slot(slot)
     }
 
     // The row a scan of every infeasible, allowed position chooses, and whether the second key
@@ -358,7 +358,7 @@ mod tests {
         for (slot, &(infeasibility, weight)) in rows.iter().enumerate() {
             let slot = u32::try_from(slot).unwrap();
             if infeasibility != 0.0 && !excluded.get(slot as usize).unwrap() {
-                let var = index::Var::from_slot(slot);
+                let var = slot::Var::from_slot(slot);
                 best =
                     selection::Choice::better(best, position(slot), var, (infeasibility, weight));
             }
@@ -367,10 +367,10 @@ mod tests {
     }
 
     // The heap's entry for a position, or none where it is feasible.
-    fn entry(rows: &[(f64, f64)], position: index::Position) -> Option<ranking::Entry> {
+    fn entry(rows: &[(f64, f64)], position: slot::Position) -> Option<ranking::Entry> {
         let slot = position.slot();
         let (infeasibility, weight) = *rows.get(slot).unwrap();
-        let var = index::Var::from_slot(u32::try_from(slot).unwrap());
+        let var = slot::Var::from_slot(u32::try_from(slot).unwrap());
         (infeasibility != 0.0).then(|| {
             ranking::Entry::new(
                 pivot::Leaving {
@@ -494,14 +494,14 @@ mod tests {
         let _ = candidates.prepare();
         let failing = |at: usize, rows: &[(f64, f64)]| {
             let rows = rows.to_vec();
-            move |position: index::Position| {
+            move |position: slot::Position| {
                 if position.slot() == at {
                     return Err(crate::invariant::Error { at: "test" });
                 }
                 Ok(entry(&rows, position))
             }
         };
-        let none = |_: index::Position| false;
+        let none = |_: slot::Position| false;
 
         assert!(candidates.rank(failing(ROWS as usize / 2, &rows)).is_err());
         candidates

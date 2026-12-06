@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use std::ops::Range;
 
 use crate::index::Key as _;
-use crate::{index, scale, tolerance};
+use crate::{scale, slot, tolerance};
 
 // The largest count·ε for which `Breakpoints::clear_of` takes γ_{count−1} as (count − 1)·ε/2.
 const CLEAR_COUNT_SHARE: f64 = 1.0 / 1_048_576.0;
@@ -327,7 +327,7 @@ impl Breakpoints {
 // breakpoint and Harris-relaxed breakpoint, and the box width a flip moves it across.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Candidate {
-    pub(super) var: index::Var,
+    pub(super) var: slot::Var,
     pub(super) alpha: f64,
     pub(super) step: f64,
     pub(super) relaxed: f64,
@@ -339,7 +339,7 @@ impl Candidate {
     // the dual tolerance.
     #[cfg(test)]
     pub(crate) fn new(
-        var: index::Var,
+        var: slot::Var,
         alpha: f64,
         directed: f64,
         (d, side): (f64, f64),
@@ -355,7 +355,7 @@ impl Candidate {
         }
     }
 
-    pub(crate) fn var(&self) -> index::Var {
+    pub(crate) fn var(&self) -> slot::Var {
         self.var
     }
 
@@ -448,7 +448,7 @@ mod tests {
     use crate::model::builder::{self, fixture};
     use crate::sparse::scattered;
     use crate::state::partition;
-    use crate::{index, scale, state, tolerance};
+    use crate::{scale, slot, state, tolerance};
 
     // breakpoint::Candidates with many equal breakpoints, zeros of both signs among them, in no order.
     fn candidates() -> impl Strategy<Value = Vec<breakpoint::Candidate>> {
@@ -477,7 +477,7 @@ mod tests {
                 .zip(vars)
                 .map(|((d, directed), var)| {
                     breakpoint::Candidate::new(
-                        index::Var::from_slot(var),
+                        slot::Var::from_slot(var),
                         directed,
                         directed,
                         (d, 1.0),
@@ -515,7 +515,7 @@ mod tests {
 
     fn candidate(step: f64, var: u32) -> breakpoint::Candidate {
         breakpoint::Candidate {
-            var: index::Var::from_slot(var),
+            var: slot::Var::from_slot(var),
             alpha: 1.0,
             step,
             relaxed: step,
@@ -603,7 +603,7 @@ mod tests {
         let mut state = state::State::slack(&model, &scaling);
 
         for slot in 0..cols {
-            let var = index::Var::from_slot(slot);
+            let var = slot::Var::from_slot(slot);
             let d = f64::from(slot % 7) * 0.25;
             state
                 .set_reduced(var, if slot % 3 == 0 { -d } else { d })
@@ -619,7 +619,7 @@ mod tests {
         let mut dense_row = scattered::Scattered::new(cols + 1);
         let mut untidied_row = scattered::Scattered::new(cols + 1);
         for slot in 0..cols {
-            let var = index::Var::from_slot(slot);
+            let var = slot::Var::from_slot(slot);
             let alpha = match slot % 17 {
                 0 => 0.0,
                 1 => -0.0,
@@ -703,7 +703,7 @@ mod tests {
         let mut state = state::State::slack(&model, &scaling);
 
         for slot in 0..cols {
-            let var = index::Var::from_slot(slot);
+            let var = slot::Var::from_slot(slot);
             let d = f64::from(slot % 29) * 0.5;
             state
                 .set_reduced(var, if slot % 4 == 0 { -d } else { d })
@@ -719,7 +719,7 @@ mod tests {
         let mut dense_row = scattered::Scattered::new(cols + 1);
         let mut sparse_row = scattered::Scattered::new(cols + 1);
         for slot in 0..cols {
-            let var = index::Var::from_slot(slot);
+            let var = slot::Var::from_slot(slot);
             let alpha = match slot % 15 {
                 0 => 0.0,
                 1 => 1e-10,
@@ -796,7 +796,7 @@ mod tests {
 
         let mut dirty_row = scattered::Scattered::new(cols + 1);
         for slot in 0..cols {
-            let var = index::Var::from_slot(slot);
+            let var = slot::Var::from_slot(slot);
             if slot == 0 {
                 // Sub-ZERO entry with tiny d that probe must ignore just like scan does.
                 state.set_reduced(var, 0.0).unwrap();
@@ -875,12 +875,12 @@ mod tests {
 
         // Move logical of row 0 to Upper while keeping every nonbasic structural at Lower.
         let mut unit = scattered::Scattered::new(2);
-        unit.add_sparse(index::Position::from_slot(0), 1.0).unwrap();
+        unit.add_sparse(slot::Position::from_slot(0), 1.0).unwrap();
         state
             .placement()
             .pivot(
-                index::Position::from_slot(0),
-                index::Var::from_slot(0),
+                slot::Position::from_slot(0),
+                slot::Var::from_slot(0),
                 &unit,
                 partition::Status::Upper,
             )
@@ -889,7 +889,7 @@ mod tests {
         assert_eq!(state.domain().fixed_bitmap().1, 0);
 
         for slot in 0..cols + 2 {
-            let var = index::Var::from_slot(slot);
+            let var = slot::Var::from_slot(slot);
             let d = if slot == cols {
                 -0.35
             } else {
@@ -902,7 +902,7 @@ mod tests {
         let mut sparse_row = scattered::Scattered::new((cols + 2) * 8);
         let mut dirty_row = scattered::Scattered::new(cols + 2);
         for slot in 0..cols + 2 {
-            let var = index::Var::from_slot(slot);
+            let var = slot::Var::from_slot(slot);
             let alpha = match slot % 13 {
                 0 => 0.0,
                 1 => -0.0,
@@ -976,7 +976,7 @@ mod tests {
             let mut dense_nan = dense_row.clone();
             let mut sparse_nan = sparse_row.clone();
             let mut dirty_nan = dirty_row.clone();
-            let var = index::Var::from_slot(nan_slot);
+            let var = slot::Var::from_slot(nan_slot);
             dense_nan
                 .add(var, f64::NAN, scattered::Mode::Dense)
                 .unwrap();
@@ -1010,7 +1010,7 @@ mod tests {
         // fallback.
         let mut fused_row = scattered::Scattered::new(cols);
         for slot in 0..cols {
-            let var = index::Var::from_slot(slot);
+            let var = slot::Var::from_slot(slot);
             let value = if slot % 19 == 0 {
                 1e-16 // sub-tolerance noise zeroed in place
             } else if slot % 2 == 0 {
@@ -1038,7 +1038,7 @@ mod tests {
             assert_eq!(scan_fused.mode, scan_ref.mode);
             assert_eq!(row_fused.count(), row_ref.count());
             assert_eq!(row_fused.pattern(), scattered::Pattern::Tidy);
-            assert_eq!(row_fused.value(index::Var::from_slot(0)), Some(0.0));
+            assert_eq!(row_fused.value(slot::Var::from_slot(0)), Some(0.0));
             assert_eq!(bp_fast.candidates().len(), bp_ref.candidates().len());
             for (a, b) in bp_fast.candidates().iter().zip(bp_ref.candidates().iter()) {
                 assert_eq!(a.var(), b.var());
@@ -1051,10 +1051,10 @@ mod tests {
         // Sparse-after-cancellation dense dirty row falls back cleanly to tidy_dense.
         let mut sparse_dirty = scattered::Scattered::new(cols);
         sparse_dirty
-            .add(index::Var::from_slot(2), 1.5, scattered::Mode::Dense)
+            .add(slot::Var::from_slot(2), 1.5, scattered::Mode::Dense)
             .unwrap();
         sparse_dirty
-            .add(index::Var::from_slot(5), -2.5, scattered::Mode::Dense)
+            .add(slot::Var::from_slot(5), -2.5, scattered::Mode::Dense)
             .unwrap();
         let scan = bp_fast
             .collect_bounded_mut(&mut sparse_dirty, &state, 1.0, limits, None)

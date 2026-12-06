@@ -4,7 +4,7 @@
 
 use crate::dual::{pricing, pricing_weight as weight};
 use crate::state::partition;
-use crate::{column, index, invariant, model, row, tolerance};
+use crate::{column, invariant, model, row, slot, tolerance};
 
 /// Partition status of a structural column or a row's logical variable in a basis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,7 +270,7 @@ impl Snapshot {
 pub(crate) struct Carried {
     weights: Box<[f64]>,
     provenance: weight::Provenance,
-    stale: Box<[index::Position]>,
+    stale: Box<[slot::Position]>,
 }
 
 impl Carried {
@@ -281,7 +281,7 @@ impl Carried {
     pub(crate) fn listed(
         weights: Box<[f64]>,
         provenance: weight::Provenance,
-        stale: Box<[index::Position]>,
+        stale: Box<[slot::Position]>,
     ) -> Carried {
         Carried {
             weights,
@@ -298,7 +298,7 @@ impl Carried {
         self.provenance
     }
 
-    pub(crate) fn stale(&self) -> &[index::Position] {
+    pub(crate) fn stale(&self) -> &[slot::Position] {
         &self.stale
     }
 }

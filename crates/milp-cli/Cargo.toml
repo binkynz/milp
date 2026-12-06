@@ -20,6 +20,7 @@ workspace = true
 [dependencies]
 clap.workspace = true
 milp = { workspace = true, features = ["mps", "vipr", "num-rational-interop"] }
+milp-core = { workspace = true, features = ["bigint"] }
 milp-exact = { workspace = true, features = ["bigint"] }
 milp-format = { workspace = true, features = ["vipr"] }
 serde_json.workspace = true

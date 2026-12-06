@@ -8,7 +8,7 @@ use crate::dual::pricing_weight as weight;
 use crate::dual::{inverse, workspace};
 use crate::index::Key as _;
 use crate::state::partition;
-use crate::{basis, counter, engine, index, invariant, row};
+use crate::{basis, counter, engine, invariant, row, slot};
 
 /// Result of [`engine::Engine::rebuild`], bundling the compacted engine, old-to-new row
 /// [`row::Renumbering`], and how the basis was initialized ([`Start`]).
@@ -59,14 +59,14 @@ impl Rebuilt {
         let (structurals, rows) = (model.columns(), model.rows());
         let state = old.state();
         let mut kept: Vec<bool> = (0..rows)
-            .map(|row| !state.rows().deactivated(index::Row::from_slot(row)))
+            .map(|row| !state.rows().deactivated(slot::Row::from_slot(row)))
             .collect();
         for &row in drop {
             *kept
                 .get_mut(row.get() as usize)
                 .ok_or(engine::RebuildError::UnknownRow(row))? = false;
         }
-        let dropped = |var: index::Var| {
+        let dropped = |var: slot::Var| {
             u32::try_from(var.slot())
                 .ok()
                 .and_then(|slot| slot.checked_sub(structurals))
@@ -193,11 +193,11 @@ impl Rebuilt {
     // work budget; within budget none carry, and the load weighs every position exactly.
     fn carried(
         old: &engine::Engine,
-        dropped: &impl Fn(index::Var) -> bool,
+        dropped: &impl Fn(slot::Var) -> bool,
         repair: &Repair,
     ) -> Option<basis::Carried> {
         let weights = old.dual.pricing().weights();
-        let mut kept: Vec<(index::Var, f64, bool)> = old
+        let mut kept: Vec<(slot::Var, f64, bool)> = old
             .state()
             .partition()
             .positions()
@@ -221,7 +221,7 @@ impl Rebuilt {
                 .enumerate()
                 .filter(|&(_, &(_, _, changed))| changed)
                 .filter_map(|(slot, _)| u32::try_from(slot).ok())
-                .map(index::Position::from_slot)
+                .map(slot::Position::from_slot)
                 .collect(),
             _ => Box::default(),
         };
@@ -258,7 +258,7 @@ pub enum Start {
 // at from then on, and the old positions whose rows of B⁻¹ the rebuild changes.
 #[derive(Debug, Default)]
 struct Repair {
-    removed: Vec<(index::Var, partition::Status)>,
+    removed: Vec<(slot::Var, partition::Status)>,
     changed: Vec<bool>,
 }
 
@@ -286,7 +286,7 @@ impl Repair {
     // inconsistent engine, and its error passes on.
     fn of(
         old: &engine::Engine,
-        dropped: &impl Fn(index::Var) -> bool,
+        dropped: &impl Fn(slot::Var) -> bool,
         counters: &mut counter::Counters,
     ) -> Result<Option<Repair>, invariant::Error> {
         let source = old.dual.inverse();
@@ -303,7 +303,7 @@ impl Repair {
 
     fn chosen(
         old: &engine::Engine,
-        dropped: &impl Fn(index::Var) -> bool,
+        dropped: &impl Fn(slot::Var) -> bool,
         inverse: &mut inverse::Inverse,
     ) -> Result<Option<Repair>, invariant::Error> {
         let missing = invariant::Error {
@@ -329,7 +329,7 @@ impl Repair {
         let basic_at = |row: usize| {
             u32::try_from(row)
                 .map_err(|_| missing)
-                .and_then(|slot| partition.basic_at(index::Position::from_slot(slot)))
+                .and_then(|slot| partition.basic_at(slot::Position::from_slot(slot)))
         };
         let distance = |row: usize| -> Result<Option<f64>, invariant::Error> {
             if blocked.get(row).copied().unwrap_or(true) {
@@ -367,7 +367,7 @@ impl Repair {
     }
 
     // The bound a basic taken out rests at; None for every other variable.
-    fn removed(&self, var: index::Var) -> Option<partition::Status> {
+    fn removed(&self, var: slot::Var) -> Option<partition::Status> {
         self.removed
             .binary_search_by_key(&var, |&(removed, _)| removed)
             .ok()
@@ -380,7 +380,7 @@ impl Repair {
     }
 
     // Whether the old position's row of B⁻¹ changes once the basics are taken out.
-    fn changed(&self, position: index::Position) -> bool {
+    fn changed(&self, position: slot::Position) -> bool {
         self.changed.get(position.slot()).copied().unwrap_or(false)
     }
 }

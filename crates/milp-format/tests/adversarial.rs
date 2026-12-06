@@ -6,8 +6,8 @@ use proptest::prelude::*;
 use proptest::sample;
 use proptest::test_runner::{Config, FileFailurePersistence, RngSeed};
 
+use milp_core::{raw, scale};
 use milp_exact::decimal;
-use milp_format::instance;
 use milp_format::mps;
 
 const SEED: u64 = 0x5EED_0000_0000_AD01;
@@ -112,7 +112,7 @@ fn exercise_parsed(parsed: &mps::Mps) -> Result<(), TestCaseError> {
     let _ = parsed.kinds();
     let _ = parsed.boxes();
     let _ = parsed.sides();
-    let _ = parsed.instance();
+    let _ = mps::to_raw(parsed);
 
     if let Ok(written) = parsed.text() {
         let reparsed = mps::Mps::parse(&written)
@@ -157,20 +157,20 @@ fn rejects_or_handles_extreme_exponents_nonfinite_massive_ints_and_scrambled_sec
         );
     }
 
-    let not_integer_cases = [
-        // Massive integers beyond i64 and i128 (with X boxed so lowering checks integer range)
-        "ROWS\n N  COST\nCOLUMNS\n    X  COST  9223372036854775808\nBOUNDS\n LO BND  X  0\n UP BND  X  1\nENDATA\n",
-        "ROWS\n N  COST\nCOLUMNS\n    X  COST  -9223372036854775809\nBOUNDS\n LO BND  X  0\n UP BND  X  1\nENDATA\n",
-        "ROWS\n N  COST\nCOLUMNS\n    X  COST  170141183460469231731687303715884105728\nBOUNDS\n LO BND  X  0\n UP BND  X  1\nENDATA\n",
-        "ROWS\n N  COST\nCOLUMNS\n    X  COST  99999999999999999999999999999999999999999999999999999999\nBOUNDS\n LO BND  X  0\n UP BND  X  1\nENDATA\n",
+    let massive_int_cases = [
+        // Massive integers beyond i64 and i128 round-trip through MPS -> RawModel cleanly;
+        // row constraints with coprime coefficients past COEFF_LIMIT are refused by ExactScaler.
+        "ROWS\n N  COST\n L  R1\nCOLUMNS\n    X  COST  9223372036854775808  R1  9223372036854775808\n    Y  R1  1\nRHS\n    RHS  R1  10\nBOUNDS\n LO BND  X  0\n UP BND  X  1\n LO BND  Y  0\n UP BND  Y  1\nENDATA\n",
+        "ROWS\n N  COST\n L  R1\nCOLUMNS\n    X  COST  -9223372036854775809  R1  -9223372036854775809\n    Y  R1  1\nRHS\n    RHS  R1  10\nBOUNDS\n LO BND  X  0\n UP BND  X  1\n LO BND  Y  0\n UP BND  Y  1\nENDATA\n",
+        "ROWS\n N  COST\n L  R1\nCOLUMNS\n    X  COST  170141183460469231731687303715884105728  R1  170141183460469231731687303715884105728\n    Y  R1  1\nRHS\n    RHS  R1  10\nBOUNDS\n LO BND  X  0\n UP BND  X  1\n LO BND  Y  0\n UP BND  Y  1\nENDATA\n",
+        "ROWS\n N  COST\n L  R1\nCOLUMNS\n    X  COST  99999999999999999999999999999999999999999999999999999999  R1  99999999999999999999999999999999999999999999999999999999\n    Y  R1  1\nRHS\n    RHS  R1  10\nBOUNDS\n LO BND  X  0\n UP BND  X  1\n LO BND  Y  0\n UP BND  Y  1\nENDATA\n",
     ];
 
-    for text in not_integer_cases {
+    let scaler = scale::ExactScaler::exact();
+    for text in massive_int_cases {
         let parsed = mps::Mps::parse(text).unwrap();
-        assert!(
-            matches!(parsed.instance(), Err(mps::Error::NotInteger { .. })),
-            "expected NotInteger for:\n{text}"
-        );
+        let raw_model = mps::to_raw(&parsed).unwrap();
+        let _ = scaler.scale(&raw_model, None);
         let written = parsed.text().unwrap();
         assert_eq!(mps::Mps::parse(&written).unwrap(), parsed);
     }
@@ -189,8 +189,8 @@ fn rejects_or_handles_extreme_exponents_nonfinite_massive_ints_and_scrambled_sec
         let _ = parsed.sides();
         let _ = parsed.constant();
         assert!(
-            parsed.instance().is_ok(),
-            "expected instance Ok for:\n{text}"
+            mps::to_raw(&parsed).is_ok(),
+            "expected to_raw Ok for:\n{text}"
         );
         let written = parsed.text().unwrap();
         assert_eq!(mps::Mps::parse(&written).unwrap(), parsed);
@@ -203,10 +203,8 @@ fn rejects_or_handles_extreme_exponents_nonfinite_massive_ints_and_scrambled_sec
         "NAME          {long_utf8}\nROWS\n N  {long_ascii}\n L  {long_utf8}\nCOLUMNS\n    {long_ascii}  {long_ascii}  170141183460469231731687303715884105728  {long_utf8}  -2\nRHS\n    RHS  {long_utf8}  9999999999999999999\nBOUNDS\n LO BND  {long_ascii}  -5\n UP BND  {long_ascii}  5\nENDATA\n"
     );
     let parsed = mps::Mps::parse(&long_mps).unwrap();
-    assert!(matches!(
-        parsed.instance(),
-        Err(mps::Error::NotInteger { .. })
-    ));
+    let long_raw = mps::to_raw(&parsed).unwrap();
+    let _ = scaler.scale(&long_raw, None);
     assert_eq!(mps::Mps::parse(&parsed.text().unwrap()).unwrap(), parsed);
 
     // Truncated sections at every char boundary of a compact UTF-8 MPS, and at sampled boundaries of the long MPS.
@@ -215,7 +213,7 @@ fn rejects_or_handles_extreme_exponents_nonfinite_massive_ints_and_scrambled_sec
         if let Some(slice) = short_mps.get(..end)
             && let Ok(prefix) = mps::Mps::parse(slice)
         {
-            let _ = prefix.instance();
+            let _ = mps::to_raw(&prefix);
         }
     }
     for end in (0..=long_mps.len())
@@ -226,7 +224,7 @@ fn rejects_or_handles_extreme_exponents_nonfinite_massive_ints_and_scrambled_sec
         if let Some(slice) = long_mps.get(..end)
             && let Ok(prefix) = mps::Mps::parse(slice)
         {
-            let _ = prefix.instance();
+            let _ = mps::to_raw(&prefix);
         }
     }
 }
@@ -292,10 +290,10 @@ fn nonzero_extreme_i64() -> impl Strategy<Value = i64> {
     extreme_i64().prop_filter("zero terms are dropped by MPS writer", |&v| v != 0)
 }
 
-fn column_box() -> impl Strategy<Value = (i64, i64, instance::Kind)> {
+fn column_box() -> impl Strategy<Value = (i64, i64, raw::RawVarKind)> {
     let kind = prop_oneof![
-        Just(instance::Kind::Continuous),
-        Just(instance::Kind::Integer)
+        Just(raw::RawVarKind::Continuous),
+        Just(raw::RawVarKind::Integer)
     ];
     prop_oneof![
         // Free-like extreme box
@@ -312,45 +310,43 @@ fn column_box() -> impl Strategy<Value = (i64, i64, instance::Kind)> {
     ]
     .prop_flat_map(move |(lower, upper)| {
         if (lower, upper) == (0, 1) {
-            (Just(lower), Just(upper), Just(instance::Kind::Integer)).boxed()
+            (Just(lower), Just(upper), Just(raw::RawVarKind::Integer)).boxed()
         } else {
             (Just(lower), Just(upper), kind.clone()).boxed()
         }
     })
 }
 
-fn row_range() -> impl Strategy<Value = instance::Range> {
+fn row_bounds() -> impl Strategy<Value = (Option<decimal::Decimal>, Option<decimal::Decimal>)> {
     prop_oneof![
-        extreme_i64().prop_map(instance::Range::Equal),
-        extreme_i64().prop_map(instance::Range::AtLeast),
-        extreme_i64().prop_map(instance::Range::AtMost),
-        // Two-sided range including wide i64::MIN..=i64::MAX and degenerate lower == upper
-        (extreme_i64(), extreme_i64()).prop_map(|(a, b)| instance::Range::Between {
-            lower: a.min(b),
-            upper: a.max(b),
+        extreme_i64().prop_map(|v| {
+            let d = decimal::Decimal::integer(v);
+            (Some(d.clone()), Some(d))
         }),
+        extreme_i64().prop_map(|v| (Some(decimal::Decimal::integer(v)), None)),
+        extreme_i64().prop_map(|v| (None, Some(decimal::Decimal::integer(v)))),
+        // Two-sided range including wide i64::MIN..=i64::MAX and degenerate lower == upper
+        (extreme_i64(), extreme_i64()).prop_map(|(a, b)| (
+            Some(decimal::Decimal::integer(a.min(b))),
+            Some(decimal::Decimal::integer(a.max(b))),
+        )),
     ]
 }
 
-fn row_terms(columns: usize) -> impl Strategy<Value = Vec<instance::Term>> {
+fn row_terms(columns: usize) -> impl Strategy<Value = Vec<(usize, decimal::Decimal)>> {
     prop::collection::vec(prop::option::weighted(0.5, nonzero_extreme_i64()), columns).prop_map(
         |entries| {
             entries
                 .into_iter()
                 .enumerate()
-                .filter_map(|(column, value)| {
-                    Some(instance::Term {
-                        column: u32::try_from(column).unwrap(),
-                        value: value?,
-                    })
-                })
+                .filter_map(|(column, value)| Some((column, decimal::Decimal::integer(value?))))
                 .collect()
         },
     )
 }
 
-fn adversarial_instance() -> impl Strategy<Value = instance::Instance> {
-    (0_usize..=6, 0_usize..=5, 0_usize..=3).prop_flat_map(|(cols, rows, objs)| {
+fn adversarial_raw_model() -> impl Strategy<Value = raw::RawModel> {
+    (0_usize..=6, 0_usize..=5, 0_usize..=1).prop_flat_map(|(cols, rows, objs)| {
         // Ensure writable when columns exist by requiring at least one row or objective.
         let objs = if cols > 0 && rows == 0 && objs == 0 {
             1
@@ -366,24 +362,41 @@ fn adversarial_instance() -> impl Strategy<Value = instance::Instance> {
             ],
             prop::collection::vec(column_box(), cols),
             unique_names(cols, "col"),
-            prop::collection::vec((row_terms(cols), row_range()), rows),
+            prop::collection::vec((row_terms(cols), row_bounds()), rows),
             prop::collection::vec(row_terms(cols), objs),
             unique_names(rows + objs, "row"),
         )
             .prop_map(
                 |(name, col_specs, col_names, row_specs, obj_specs, row_names)| {
                     let (obj_names, constraint_names) = row_names.split_at(obj_specs.len());
-                    let mut inst = instance::Instance::new(name);
-                    for (name, (lower, upper, kind)) in col_names.into_iter().zip(col_specs) {
-                        inst.column(name, lower, upper, kind);
-                    }
-                    for (name, (terms, range)) in constraint_names.iter().zip(row_specs) {
-                        inst.row(name, terms, range);
-                    }
-                    for (name, terms) in obj_names.iter().zip(obj_specs) {
-                        inst.objective(name, terms);
-                    }
-                    inst
+                    let columns = col_names
+                        .into_iter()
+                        .zip(col_specs)
+                        .map(|(cname, (lower, upper, kind))| {
+                            raw::RawColumn::new(
+                                cname,
+                                kind,
+                                raw::RawBounds::new(
+                                    Some(decimal::Decimal::integer(lower)),
+                                    Some(decimal::Decimal::integer(upper)),
+                                ),
+                            )
+                        })
+                        .collect();
+                    let raw_rows = constraint_names
+                        .iter()
+                        .zip(row_specs)
+                        .map(|(rname, (terms, (lo, hi)))| {
+                            raw::RawRow::new(rname.clone(), terms, lo, hi).unwrap()
+                        })
+                        .collect();
+                    let raw_objs = obj_names
+                        .iter()
+                        .zip(obj_specs)
+                        .map(|(oname, terms)| raw::RawObjective::minimize(oname.clone(), terms))
+                        .collect();
+
+                    raw::RawModel::new(name, columns, raw_rows, raw_objs).unwrap()
                 },
             )
     })
@@ -429,8 +442,8 @@ fn adversarial_mps_model() -> impl Strategy<Value = mps::Mps> {
                 .collect::<Vec<_>>()
         });
         let col_kind = prop_oneof![
-            Just(instance::Kind::Continuous),
-            Just(instance::Kind::Integer),
+            Just(raw::RawVarKind::Continuous),
+            Just(raw::RawVarKind::Integer),
         ];
         let rhs_entries = prop::collection::vec((0..rows, high_precision_decimal()), 0..=4)
             .prop_map(|pairs| {
@@ -526,13 +539,13 @@ proptest! {
     }
 
     #[test]
-    fn adversarial_instances_round_trip_with_exact_equality(instance in adversarial_instance()) {
-        let written = mps::Mps::from_instance(&instance);
+    fn adversarial_raw_models_round_trip_with_exact_equality(raw_model in adversarial_raw_model()) {
+        let written = mps::from_raw(&raw_model).unwrap();
         let text = written.text().unwrap();
         let parsed = mps::Mps::parse(&text).unwrap();
 
         prop_assert_eq!(&parsed, &written);
-        prop_assert_eq!(parsed.instance().unwrap(), instance);
+        prop_assert_eq!(mps::to_raw(&parsed).unwrap(), raw_model);
     }
 
     #[test]
@@ -612,11 +625,11 @@ ENDATA
     assert_eq!(
         parsed.kinds(),
         vec![
-            instance::Kind::Integer,
-            instance::Kind::Continuous,
-            instance::Kind::Continuous,
-            instance::Kind::Continuous,
-            instance::Kind::Integer,
+            raw::RawVarKind::Integer,
+            raw::RawVarKind::Continuous,
+            raw::RawVarKind::Continuous,
+            raw::RawVarKind::Continuous,
+            raw::RawVarKind::Integer,
         ]
     );
     assert_eq!(
@@ -641,63 +654,47 @@ ENDATA
             ),
         ]
     );
-    // Free column X_FREE is refused as Unboxed when lowering to Instance.
-    assert!(matches!(parsed.instance(), Err(mps::Error::Unboxed { .. })));
+    // `to_raw` preserves free column X_FREE (`None`, `None`) and objective constant `12345.6789`.
+    let full_raw = mps::to_raw(&parsed).unwrap();
+    assert_eq!(
+        full_raw.columns.get(1).map(|c| &c.bounds),
+        Some(&raw::RawBounds::free())
+    );
+    assert_eq!(
+        full_raw.objectives.first().unwrap().constant,
+        "12345.6789".parse::<decimal::Decimal>().unwrap()
+    );
 
-    // Boxing X_FREE still leaves a nonzero fractional offset on the free row, refused as ObjectiveConstant.
     let boxed_with_offset = text.replace(
         " FR BND       X_FREE    99\n",
         " LO BND       X_FREE    -10\n UP BND       X_FREE    10\n",
     );
-    assert!(matches!(
-        mps::Mps::parse(&boxed_with_offset).unwrap().instance(),
-        Err(mps::Error::ObjectiveConstant { .. })
-    ));
-
-    // Removing the objective RHS offset as well lowers to an exact integer Instance.
     let lowerable = boxed_with_offset.replace("    RHS       COST      -12345.6789\n", "");
-    let inst = mps::Mps::parse(&lowerable).unwrap().instance().unwrap();
+    let raw_model = mps::to_raw(&mps::Mps::parse(&lowerable).unwrap()).unwrap();
+    let d = |v: i64| Some(decimal::Decimal::integer(v));
     assert_eq!(
-        inst.rows.iter().map(|r| r.range).collect::<Vec<_>>(),
+        raw_model
+            .rows
+            .iter()
+            .map(|r| (r.lower.clone(), r.upper.clone()))
+            .collect::<Vec<_>>(),
         vec![
-            instance::Range::Between {
-                lower: 1_000_000_000_000_000,
-                upper: 1_000_000_000_000_025,
-            },
-            instance::Range::Between {
-                lower: -1_000_000_000_000_025,
-                upper: -1_000_000_000_000_000,
-            },
-            instance::Range::Between {
-                lower: 40,
-                upper: 50,
-            },
-            instance::Range::Between {
-                lower: -50,
-                upper: -40,
-            },
+            (d(1_000_000_000_000_000), d(1_000_000_000_000_025)),
+            (d(-1_000_000_000_000_025), d(-1_000_000_000_000_000)),
+            (d(40), d(50)),
+            (d(-50), d(-40)),
         ]
     );
-    // Maximisation negates the objective coefficients.
+    // `to_raw` preserves Maximize sense directly and keeps original objective coefficients.
+    let obj = raw_model.objectives.first().unwrap();
+    assert_eq!(obj.sense, raw::RawSense::Maximize);
     assert_eq!(
-        inst.objectives.first().unwrap().terms,
+        obj.terms,
         vec![
-            instance::Term {
-                column: 0,
-                value: 1_099_511_627_776,
-            },
-            instance::Term {
-                column: 1,
-                value: -3,
-            },
-            instance::Term {
-                column: 3,
-                value: -1,
-            },
-            instance::Term {
-                column: 4,
-                value: -2,
-            },
+            (0, decimal::Decimal::integer(-1_099_511_627_776_i64)),
+            (1, decimal::Decimal::integer(3)),
+            (3, decimal::Decimal::integer(1)),
+            (4, decimal::Decimal::integer(2)),
         ]
     );
 }

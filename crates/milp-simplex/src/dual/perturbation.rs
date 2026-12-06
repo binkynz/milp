@@ -10,7 +10,7 @@ use crate::counter;
 use crate::engine::settings;
 use crate::index::Key as _;
 use crate::state::partition;
-use crate::{hash, index, invariant, scale, state, tolerance};
+use crate::{hash, invariant, scale, slot, state, tolerance};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Perturbation {
@@ -90,7 +90,7 @@ impl Perturbation {
         let base = tolerances.base * damped * self.multiplier;
 
         for slot in 0..scaling.structurals() {
-            let var = index::Var::from_slot(slot);
+            let var = slot::Var::from_slot(slot);
             let sign = match state.partition().status(var)? {
                 partition::Status::Basic(_) => continue,
                 _ if state.domain().fixed(var)? => continue,

@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use milp_core::domain;
+
 use crate::{column, identity, invariant};
 
 /// Identifier of a linear constraint row in a [`crate::model::Model`].
@@ -38,89 +40,25 @@ impl From<Id> for u32 {
 ///
 /// One-sided ranges (`AtLeast`, `AtMost`) have their missing side clipped to the row's
 /// activity range over the column boxes when the row is constructed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Range {
-    /// Equality constraint `a^T x = value`.
-    Equal(i64),
-    /// Lower-bounded inequality `a^T x >= value`.
-    AtLeast(i64),
-    /// Upper-bounded inequality `a^T x <= value`.
-    AtMost(i64),
-    /// Two-sided ranged constraint `lower <= a^T x <= upper`.
-    Between(Between),
-}
-
-impl Range {
-    /// Constructs a validated two-sided [`Range::Between`] from `[lower, upper]`.
-    ///
-    /// Fails with [`BetweenError::Empty`] if `lower > upper`.
-    pub fn between(lower: i64, upper: i64) -> Result<Range, BetweenError> {
-        Between::new(lower, upper).map(Range::Between)
-    }
-
-    // The sides this range asks for, with a missing side taken from the activity range.
-    pub(crate) fn sides(self, activity_lower: i128, activity_upper: i128) -> (i128, i128) {
-        match self {
-            Range::Equal(value) => (i128::from(value), i128::from(value)),
-            Range::AtLeast(value) => (i128::from(value), activity_upper),
-            Range::AtMost(value) => (activity_lower, i128::from(value)),
-            Range::Between(between) => (i128::from(between.lower()), i128::from(between.upper())),
-        }
-    }
-
-    // The sides this range itself sets, none where it leaves the side to the activity range.
-    pub(crate) fn requested(self) -> (Option<i64>, Option<i64>) {
-        match self {
-            Range::Equal(value) => (Some(value), Some(value)),
-            Range::AtLeast(value) => (Some(value), None),
-            Range::AtMost(value) => (None, Some(value)),
-            Range::Between(between) => (Some(between.lower()), Some(between.upper())),
-        }
-    }
-}
+pub type Range = domain::Range;
 
 /// A validated two-sided row range `[lower, upper]` guaranteeing `lower <= upper`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Between {
-    lower: i64,
-    upper: i64,
-}
-
-impl Between {
-    /// Constructs a two-sided range `[lower, upper]`.
-    ///
-    /// Fails with [`BetweenError::Empty`] if `lower > upper`.
-    pub fn new(lower: i64, upper: i64) -> Result<Between, BetweenError> {
-        if lower > upper {
-            return Err(BetweenError::Empty { lower, upper });
-        }
-
-        Ok(Between { lower, upper })
-    }
-
-    /// Returns the inclusive lower bound of the row range.
-    pub fn lower(self) -> i64 {
-        self.lower
-    }
-
-    /// Returns the inclusive upper bound of the row range.
-    pub fn upper(self) -> i64 {
-        self.upper
-    }
-}
+pub type Between = domain::Between;
 
 /// Errors returned when constructing a [`Between`] range.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum BetweenError {
-    /// The lower bound exceeded the upper bound, leaving an empty interval.
-    #[error("range lower {lower} is above upper {upper}")]
-    Empty {
-        /// The requested lower bound.
-        lower: i64,
-        /// The requested upper bound.
-        upper: i64,
-    },
+pub type BetweenError = domain::DomainError;
+
+pub(crate) fn range_sides(
+    range: Range,
+    activity_lower: i128,
+    activity_upper: i128,
+) -> (i128, i128) {
+    match range {
+        Range::Equal(value) => (i128::from(value), i128::from(value)),
+        Range::AtLeast(value) => (i128::from(value), activity_upper),
+        Range::AtMost(value) => (activity_lower, i128::from(value)),
+        Range::Between(between) => (i128::from(between.lower()), i128::from(between.upper())),
+    }
 }
 
 /// Errors returned by [`crate::engine::Engine::deactivate`] and
@@ -290,7 +228,7 @@ mod tests {
     fn empty_range() {
         assert_eq!(
             row::Range::between(3, 2),
-            Err(row::BetweenError::Empty { lower: 3, upper: 2 })
+            Err(row::BetweenError::EmptyRange { lower: 3, upper: 2 })
         );
     }
 

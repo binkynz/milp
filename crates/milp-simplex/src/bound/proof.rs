@@ -102,7 +102,9 @@ use std::sync::{Mutex, PoisonError};
 use crate::bound::{self, correction, effort, evaluation, listing, multiplier, vertex};
 use crate::index::Key as _;
 use crate::sparse::scattered;
-use crate::{certificate, column, counter, exact, index, invariant, model, row, scale, state};
+use crate::{
+    certificate, column, counter, exact, index, invariant, model, row, scale, slot, state,
+};
 
 // The exact multipliers behind the engine's safe bounds and certificates. A cutoff check or a
 // candidate ray needs its evaluation at once, on scratch of its own; an optimum's waits for a
@@ -130,7 +132,7 @@ pub(crate) struct Evaluated {
 
 // A candidate Farkas ray to certify against a trail mark and row version.
 pub(crate) struct Ray<'a> {
-    pub(crate) rho: &'a scattered::Scattered<index::Row>,
+    pub(crate) rho: &'a scattered::Scattered<slot::Row>,
     pub(crate) direction: f64,
     pub(crate) binding: certificate::Binding,
 }
@@ -309,7 +311,7 @@ impl Proof {
         let mut scaled = index::Vec::new();
         scaled.fill(model.rows(), 0.0);
         for (row, dual) in duals {
-            let row = index::Row::from(row);
+            let row = slot::Row::from(row);
             let exponent = scaling.exponent(row)?;
             *scaled.get_mut(row)? = dual * scale::Scaling::power(exponent - objective_exponent);
         }
@@ -382,7 +384,7 @@ impl Evaluated {
     }
 
     // An uncorrected bound's exact reduced costs; a corrected bound's are not kept.
-    pub(crate) fn reduced(&self, var: index::Var) -> Option<exact::Value> {
+    pub(crate) fn reduced(&self, var: slot::Var) -> Option<exact::Value> {
         if !self.uncorrected() {
             return None;
         }
@@ -443,11 +445,8 @@ impl Evaluated {
         model: &model::Model,
         scaling: &scale::Scaling,
         (exponent, duals): (i32, impl Iterator<Item = f64> + Clone),
-        (boxes, rows): (
-            &index::Vec<index::Var, column::Bounds>,
-            &state::domain::Rows,
-        ),
-        objective: &[(index::Var, i64)],
+        (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
+        objective: &[(slot::Var, i64)],
     ) -> Result<evaluation::Reading, invariant::Error> {
         self.reading = None;
         self.multipliers.round(scaling, exponent, duals)?;
@@ -470,12 +469,12 @@ impl Evaluated {
         model: &model::Model,
         scaling: &scale::Scaling,
         state: &state::State,
-        rho: &scattered::Scattered<index::Row>,
+        rho: &scattered::Scattered<slot::Row>,
         direction: f64,
     ) -> Result<(Option<exact::Value>, u64), invariant::Error> {
         self.reading = None;
         let ray = (0..model.rows())
-            .map(|row| direction * rho.value(index::Row::from_slot(row)).unwrap_or(0.0));
+            .map(|row| direction * rho.value(slot::Row::from_slot(row)).unwrap_or(0.0));
         if !self
             .multipliers
             .round_ray(scaling, state.rows().zeroed(ray.clone()))?
@@ -572,7 +571,7 @@ impl Verification {
     ) -> Result<bool, invariant::Error> {
         if multipliers
             .iter()
-            .any(|&(row, _)| state.rows().deactivated(index::Row::from(row)))
+            .any(|&(row, _)| state.rows().deactivated(slot::Row::from(row)))
         {
             return Ok(false);
         }

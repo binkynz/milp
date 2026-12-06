@@ -16,7 +16,7 @@ use num_traits::{Signed as _, Zero as _};
 use milp_core::{check, clock, scale};
 use milp_exact::{decimal, number};
 use milp_format::mps as format_mps;
-use milp_lp::{mps, solver};
+use milp_lp::solver;
 
 const REQUIRED_KOCH_DIGITS: u32 = 30;
 
@@ -177,7 +177,7 @@ fn netlib_109_exact_gate() -> Result<(), Box<dyn std::error::Error>> {
         };
         let inst_start = Instant::now();
         let parsed = format_mps::Mps::read(&mps_path)?;
-        let raw_model = mps::to_raw(&parsed)?;
+        let raw_model = format_mps::to_raw(&parsed)?;
         let scaled = scaler.scale(&raw_model, None)?;
 
         let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());

@@ -6,8 +6,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use milp::{exact, exec, model, mps as facade_mps, options, solve};
+use milp_core::raw;
 use milp_exact::{decimal, number};
-use milp_format::{instance, mps, sol};
+use milp_format::{mps, sol};
 /// Structured summary of solving an MPS file via `milp solve`.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
@@ -153,7 +154,7 @@ fn load_mps_for_mode(
 
     let parsed = mps::Mps::read(path)
         .map_err(|e| crate::CliError::Mps(format!("reading MPS {}: {e}", path.display())))?;
-    let has_integers = parsed.kinds().contains(&instance::Kind::Integer);
+    let has_integers = parsed.kinds().contains(&raw::RawVarKind::Integer);
     if !has_integers {
         return facade_mps::load_file(path).map_err(|e| crate::CliError::Mps(e.to_string()));
     }
@@ -172,7 +173,7 @@ fn relax_mps_integrality(parsed: &mps::Mps) -> mps::Mps {
         .iter()
         .map(|col| mps::Column {
             name: col.name.clone(),
-            kind: instance::Kind::Continuous,
+            kind: raw::RawVarKind::Continuous,
             entries: col.entries.clone(),
         })
         .collect();

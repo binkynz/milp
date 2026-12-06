@@ -6,10 +6,9 @@
 //! - K. K. H. Cheung, A. Gleixner, D. E. Steffy (2017). Verifying integer programming results. In IPCO 2017, Lecture Notes in Computer Science 10328, Springer, pp. 148-160.
 //! - R. R. Meyer (1974). On the existence of optimal solutions to integer and mixed-integer programming problems. Mathematical Programming 7(1):223-235.
 
-use milp_simplex::{certificate, row as engine_row};
-
+use crate::domain;
 use crate::model::{column, level, problem, row, value};
-use crate::space::{hold, lazy, solution, validity};
+use crate::space::{hold, lazy, solution};
 
 /// Whether an accepted point's continuous completion is proved optimal or primal-feasible only.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -66,33 +65,6 @@ impl<W> Accepted<W> {
     /// Returns whether continuous optimality was certified alongside primal feasibility.
     pub fn optimality(&self) -> Optimality {
         self.optimality
-    }
-}
-
-/// Exact Farkas proof that no point meets the named rows and bounds, paired with its validity.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Farkas {
-    certificate: certificate::Farkas,
-    validity: validity::Validity,
-}
-
-impl Farkas {
-    /// Creates a scoped Farkas infeasibility proof.
-    pub fn new(certificate: certificate::Farkas, validity: validity::Validity) -> Farkas {
-        Farkas {
-            certificate,
-            validity,
-        }
-    }
-
-    /// Returns the underlying LP engine Farkas certificate.
-    pub fn certificate(&self) -> &certificate::Farkas {
-        &self.certificate
-    }
-
-    /// Returns where this infeasibility proof holds.
-    pub fn validity(&self) -> validity::Validity {
-        self.validity
     }
 }
 
@@ -196,9 +168,9 @@ impl Ray {
         for (id, row) in problem.rows().iter() {
             let moved = self.along(row.terms()).ok_or(Refusal::Overflow)?;
             let kept = match row.range() {
-                engine_row::Range::Equal(_) | engine_row::Range::Between(_) => moved == 0,
-                engine_row::Range::AtLeast(_) => moved >= 0,
-                engine_row::Range::AtMost(_) => moved <= 0,
+                domain::Range::Equal(_) | domain::Range::Between(_) => moved == 0,
+                domain::Range::AtLeast(_) => moved >= 0,
+                domain::Range::AtMost(_) => moved <= 0,
             };
             if !kept {
                 return Err(Refusal::Row(id));
@@ -335,10 +307,8 @@ impl<W> Unbounded<W> {
 
 #[cfg(test)]
 mod tests {
-    use milp_simplex::{column as engine_column, row as engine_row};
-
     use crate::certificate::proof;
-    use crate::control::work;
+    use crate::domain;
     use crate::model::{builder, column, level, problem, row};
     use crate::space::{hold, lazy, point};
 
@@ -371,14 +341,14 @@ mod tests {
             .unwrap();
         let y = built
             .column(
-                engine_column::Bounds::new(0, 5).unwrap(),
+                domain::Bounds::new(0, 5).unwrap(),
                 column::Integrality::Integer,
             )
             .unwrap();
         built
             .row(
                 vec![(x, 1), (y, -2)],
-                engine_row::Range::AtLeast(-4),
+                domain::Range::AtLeast(-4),
                 row::Origin::Model(row::Tag::new(0)),
             )
             .unwrap();
@@ -434,15 +404,15 @@ mod tests {
             &self.owned
         }
 
-        fn check(&self, _: &point::Point, _: &mut work::Meter) -> lazy::Verdict {
+        fn check(&self, _: &point::Point, _: &mut lazy::Meter) -> lazy::Verdict {
             lazy::Verdict::Holds
         }
 
-        fn complete(&self, point: &point::Point, _: &mut work::Meter) -> Option<point::Point> {
+        fn complete(&self, point: &point::Point, _: &mut lazy::Meter) -> Option<point::Point> {
             Some(point.clone())
         }
 
-        fn separate(&self, _: &point::Relaxed, _: &mut Vec<row::Row>, _: &mut work::Meter) {}
+        fn separate(&self, _: &point::Relaxed, _: &mut Vec<row::Row>, _: &mut lazy::Meter) {}
 
         fn locks(&self, _: column::Id) -> Option<lazy::Locks> {
             self.locks
@@ -592,7 +562,7 @@ mod tests {
         built
             .row(
                 vec![(x, 2), (y, -2)],
-                engine_row::Range::Equal(1),
+                domain::Range::Equal(1),
                 row::Origin::Model(row::Tag::new(0)),
             )
             .unwrap();

@@ -11,7 +11,7 @@ use crate::dual::{ratio, ratio_breakpoint as breakpoint};
 use crate::index::Key as _;
 use crate::sparse::{bitmap, scattered};
 use crate::state::domain;
-use crate::{index, invariant, state, tolerance};
+use crate::{invariant, slot, state, tolerance};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ThresholdMode {
@@ -60,7 +60,7 @@ impl breakpoint::Breakpoints {
     // drive to one.
     pub(crate) fn collect(
         &mut self,
-        row: &scattered::Scattered<index::Var>,
+        row: &scattered::Scattered<slot::Var>,
         state: &state::State,
         direction: f64,
         limits: ratio::Limits,
@@ -76,7 +76,7 @@ impl breakpoint::Breakpoints {
     #[cfg(test)]
     pub(crate) fn collect_bounded(
         &mut self,
-        row: &scattered::Scattered<index::Var>,
+        row: &scattered::Scattered<slot::Var>,
         state: &state::State,
         direction: f64,
         limits: ratio::Limits,
@@ -100,7 +100,7 @@ impl breakpoint::Breakpoints {
     // maintains a floating-point safety margin above `window`.
     pub(crate) fn collect_windowed(
         &mut self,
-        row: &scattered::Scattered<index::Var>,
+        row: &scattered::Scattered<slot::Var>,
         state: &state::State,
         direction: f64,
         limits: ratio::Limits,
@@ -141,7 +141,7 @@ impl breakpoint::Breakpoints {
     }
 
     fn probe_window(
-        row: &scattered::Scattered<index::Var>,
+        row: &scattered::Scattered<slot::Var>,
         state: &state::State,
         (direction, limits): (f64, ratio::Limits),
         rem_slope: f64,
@@ -251,7 +251,7 @@ impl breakpoint::Breakpoints {
     // sampled BFRT window so flipping pivots avoid a second full scan.
     pub(crate) fn collect_bounded_mut(
         &mut self,
-        row: &mut scattered::Scattered<index::Var>,
+        row: &mut scattered::Scattered<slot::Var>,
         state: &state::State,
         direction: f64,
         limits: ratio::Limits,
@@ -323,7 +323,7 @@ impl breakpoint::Breakpoints {
 
     // Samples evenly spaced positions across the row to seed `filter.thresh` before slot 0.
     pub(super) fn probe(
-        row: &scattered::Scattered<index::Var>,
+        row: &scattered::Scattered<slot::Var>,
         state: &state::State,
         (direction, limits): (f64, ratio::Limits),
         filter: &mut Filter,
@@ -387,7 +387,7 @@ impl breakpoint::Breakpoints {
 
     fn scan<const BOUNDED: bool>(
         &mut self,
-        row: &scattered::Scattered<index::Var>,
+        row: &scattered::Scattered<slot::Var>,
         state: &state::State,
         (direction, limits): (f64, ratio::Limits),
         filter: &mut Filter,
@@ -445,7 +445,7 @@ impl breakpoint::Breakpoints {
                         continue;
                     }
                     self.push_entry::<BOUNDED>(
-                        (index::Var::from_slot(slot), alpha),
+                        (slot::Var::from_slot(slot), alpha),
                         side,
                         (direction, limits),
                         (scaled, reduced, fixed),
@@ -484,7 +484,7 @@ impl breakpoint::Breakpoints {
                             continue;
                         }
                         self.push_entry::<BOUNDED>(
-                            (index::Var::from_slot(base.saturating_add(offset)), alpha),
+                            (slot::Var::from_slot(base.saturating_add(offset)), alpha),
                             side,
                             (direction, limits),
                             (scaled, reduced, fixed),
@@ -499,7 +499,7 @@ impl breakpoint::Breakpoints {
                     continue;
                 }
                 self.push_entry::<BOUNDED>(
-                    (index::Var::from_slot(base.saturating_add(offset)), alpha),
+                    (slot::Var::from_slot(base.saturating_add(offset)), alpha),
                     side,
                     (direction, limits),
                     (scaled, reduced, fixed),
@@ -569,7 +569,7 @@ impl breakpoint::Breakpoints {
 
     fn scan_sparse_lower<const BOUNDED: bool, const DIR_POS: bool>(
         &mut self,
-        (keys, structurals, sorted): (&[index::Var], usize, bool),
+        (keys, structurals, sorted): (&[slot::Var], usize, bool),
         (row_values, sides, scaled, reduced): (&[f64], &[i8], &[domain::Scaled], &[f64]),
         (direction, limits): (f64, ratio::Limits),
         fixed: (&bitmap::Bitmap, u32),
@@ -645,7 +645,7 @@ impl breakpoint::Breakpoints {
 
     fn scan_sparse_general<const BOUNDED: bool, const DIR_POS: bool>(
         &mut self,
-        keys: &[index::Var],
+        keys: &[slot::Var],
         (row_values, sides, scaled, reduced): (&[f64], &[i8], &[domain::Scaled], &[f64]),
         limits: ratio::Limits,
         (fixed, fixed_count): (&bitmap::Bitmap, u32),
@@ -709,7 +709,7 @@ impl breakpoint::Breakpoints {
     #[inline]
     pub(super) fn push_entry<const BOUNDED: bool>(
         &mut self,
-        (var, alpha): (index::Var, f64),
+        (var, alpha): (slot::Var, f64),
         side: i8,
         (direction, limits): (f64, ratio::Limits),
         (scaled, reduced, (fixed, fixed_count)): (

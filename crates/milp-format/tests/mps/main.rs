@@ -11,8 +11,9 @@ use std::fs;
 
 use proptest::test_runner::{Config, FileFailurePersistence, RngSeed};
 
+use milp_core::raw;
 use milp_exact::decimal;
-use milp_format::{instance, mps};
+use milp_format::mps;
 
 const SEED: u64 = 0x5EED_0000_0000_000F;
 
@@ -144,49 +145,42 @@ ENDATA
     let parsed = mps::Mps::parse(text).unwrap();
     assert_eq!(mps::Mps::parse(&parsed.text().unwrap()).unwrap(), parsed);
 
-    let instance = parsed.instance().unwrap();
-    let ranges: Vec<instance::Range> = instance.rows.iter().map(|row| row.range).collect();
+    let raw_model = mps::to_raw(&parsed).unwrap();
+    let bounds: Vec<(Option<decimal::Decimal>, Option<decimal::Decimal>)> = raw_model
+        .rows
+        .iter()
+        .map(|row| (row.lower.clone(), row.upper.clone()))
+        .collect();
+    let d = |v: i64| Some(decimal::Decimal::integer(v));
     assert_eq!(
-        ranges,
-        vec![
-            instance::Range::Between { lower: 4, upper: 7 },
-            instance::Range::Between {
-                lower: 6,
-                upper: 10
-            },
-            instance::Range::Between {
-                lower: -2,
-                upper: 4
-            },
-            instance::Range::Between { lower: 3, upper: 5 },
-        ]
+        bounds,
+        vec![(d(4), d(7)), (d(6), d(10)), (d(-2), d(4)), (d(3), d(5)),]
     );
     assert_eq!(
-        instance.columns.first().map(|column| column.kind),
-        Some(instance::Kind::Integer)
+        raw_model.columns.first().map(|column| column.kind),
+        Some(raw::RawVarKind::Integer)
     );
     assert_eq!(
-        instance
+        raw_model
             .objectives
             .first()
-            .map(|objective| objective.terms.clone()),
-        Some(vec![
-            instance::Term {
-                column: 0,
-                value: -1
-            },
-            instance::Term {
-                column: 1,
-                value: 3
-            },
-        ])
+            .map(|objective| (objective.sense, objective.terms.clone())),
+        Some((
+            raw::RawSense::Maximize,
+            vec![
+                (0, decimal::Decimal::integer(1)),
+                (1, decimal::Decimal::integer(-3)),
+            ]
+        ))
     );
-    assert!(matches!(
-        mps::Mps::parse(&text.replace(" UP BND       Y         9\n", ""))
-            .unwrap()
-            .instance(),
-        Err(mps::Error::Unboxed { .. })
-    ));
+    let unboxed = mps::Mps::parse(&text.replace(" UP BND       Y         9\n", "")).unwrap();
+    let unboxed_raw = mps::to_raw(&unboxed).unwrap();
+    assert!(
+        unboxed_raw
+            .columns
+            .get(1)
+            .is_some_and(|c| c.bounds.upper().is_none())
+    );
 }
 
 #[test]
@@ -266,11 +260,16 @@ ENDATA
             "ENDATA",
             " LO BND       EMPTY     2\n UP BND       EMPTY     2\nENDATA",
         );
-    let instance = mps::Mps::parse(&boxed).unwrap().instance().unwrap();
-    let boxes: Vec<(i64, i64)> = instance
+    let raw_model = mps::to_raw(&mps::Mps::parse(&boxed).unwrap()).unwrap();
+    let boxes: Vec<(i64, i64)> = raw_model
         .columns
         .iter()
-        .map(|column| (column.lower, column.upper))
+        .map(|column| {
+            (
+                column.bounds.lower().unwrap().to_string().parse().unwrap(),
+                column.bounds.upper().unwrap().to_string().parse().unwrap(),
+            )
+        })
         .collect();
 
     assert_eq!(
@@ -287,42 +286,62 @@ ENDATA
         ]
     );
     assert_eq!(
-        instance
+        raw_model
             .objectives
             .first()
-            .map(|objective| objective.terms.clone()),
-        Some(vec![instance::Term {
-            column: 0,
-            value: -1
-        }])
+            .map(|objective| (objective.sense, objective.terms.clone())),
+        Some((
+            raw::RawSense::Maximize,
+            vec![(0, decimal::Decimal::integer(1))]
+        ))
     );
 }
 
 #[test]
 fn round_trips_a_column_with_no_entries() {
-    let mut instance = instance::Instance::new("lonely");
-    let a = instance.column("a", 0, 4, instance::Kind::Continuous);
-    instance.column("b", -1, 3, instance::Kind::Continuous);
-    instance.column("c", 2, 7, instance::Kind::Integer);
-    instance.row(
-        "only",
-        [instance::Term {
-            column: a,
-            value: 1,
-        }],
-        instance::Range::AtMost(3),
-    );
-    instance.objective(
-        "cost",
-        [instance::Term {
-            column: a,
-            value: 2,
-        }],
-    );
+    let raw_model = raw::RawModel::new(
+        "lonely",
+        vec![
+            raw::RawColumn::new(
+                "a",
+                raw::RawVarKind::Continuous,
+                raw::RawBounds::new(
+                    Some(decimal::Decimal::integer(0)),
+                    Some(decimal::Decimal::integer(4)),
+                ),
+            ),
+            raw::RawColumn::new(
+                "b",
+                raw::RawVarKind::Continuous,
+                raw::RawBounds::new(
+                    Some(decimal::Decimal::integer(-1)),
+                    Some(decimal::Decimal::integer(3)),
+                ),
+            ),
+            raw::RawColumn::new(
+                "c",
+                raw::RawVarKind::Integer,
+                raw::RawBounds::new(
+                    Some(decimal::Decimal::integer(2)),
+                    Some(decimal::Decimal::integer(7)),
+                ),
+            ),
+        ],
+        vec![raw::RawRow::at_most(
+            "only",
+            vec![(0, decimal::Decimal::integer(1))],
+            decimal::Decimal::integer(3),
+        )],
+        vec![raw::RawObjective::minimize(
+            "cost",
+            vec![(0, decimal::Decimal::integer(2))],
+        )],
+    )
+    .unwrap();
 
-    let written = mps::Mps::from_instance(&instance);
+    let written = mps::from_raw(&raw_model).unwrap();
     let read = mps::Mps::parse(&written.text().unwrap()).unwrap();
 
     assert_eq!(read, written);
-    assert_eq!(read.instance().unwrap(), instance);
+    assert_eq!(mps::to_raw(&read).unwrap(), raw_model);
 }

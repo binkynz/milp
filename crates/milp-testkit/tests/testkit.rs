@@ -10,38 +10,52 @@ use proptest::test_runner::TestRunner;
 use milp::{model, options, solve as facade_solve};
 use milp_core::{domain, raw};
 use milp_exact::number;
-use milp_format::{instance, mps};
+use milp_format::mps;
 use milp_lp::solver as lp_solver;
 use milp_testkit::{checker, generator, manifest, oracle};
 
-fn solve_instance_with_lp_solver(inst: &instance::Instance) -> (lp_solver::LpOutcome, usize) {
+fn solve_raw_with_lp_solver(model: &raw::RawModel) -> (lp_solver::LpOutcome, usize) {
     let mut b = lp_solver::LpBuilder::new();
-    let vars: Vec<lp_solver::Var> = inst
+    let to_i64 =
+        |d: &milp_exact::decimal::Decimal| -> i64 { d.rational().numer().try_into().unwrap() };
+    let vars: Vec<lp_solver::Var> = model
         .columns
         .iter()
-        .map(|c| b.add_bounded(c.lower, c.upper).unwrap())
+        .map(|c| {
+            b.add_bounded(
+                to_i64(c.bounds.lower().unwrap()),
+                to_i64(c.bounds.upper().unwrap()),
+            )
+            .unwrap()
+        })
         .collect();
-    for r in &inst.rows {
+    for r in &model.rows {
         let terms = r
             .terms
             .iter()
-            .map(|t| (*vars.get(t.column as usize).unwrap(), t.value));
-        let range = match r.range {
-            instance::Range::Equal(v) => domain::Range::Equal(v),
-            instance::Range::AtLeast(v) => domain::Range::AtLeast(v),
-            instance::Range::AtMost(v) => domain::Range::AtMost(v),
-            instance::Range::Between { lower, upper } => {
-                domain::Range::between(lower, upper).unwrap()
+            .map(|(col, d)| (*vars.get(*col).unwrap(), to_i64(d)));
+        let range = match (r.lower.as_ref(), r.upper.as_ref()) {
+            (Some(lo), Some(hi)) => {
+                let lo_i = to_i64(lo);
+                let hi_i = to_i64(hi);
+                if lo_i == hi_i {
+                    domain::Range::Equal(lo_i)
+                } else {
+                    domain::Range::between(lo_i, hi_i).unwrap()
+                }
             }
+            (Some(lo), None) => domain::Range::AtLeast(to_i64(lo)),
+            (None, Some(hi)) => domain::Range::AtMost(to_i64(hi)),
+            (None, None) => panic!("infinite row"),
         };
         b.add_row(terms, range).unwrap();
     }
-    let obj_terms = inst
+    let obj_terms = model
         .objectives
         .first()
         .into_iter()
         .flat_map(|o| &o.terms)
-        .map(|t| (*vars.get(t.column as usize).unwrap(), t.value));
+        .map(|(col, d)| (*vars.get(*col).unwrap(), to_i64(d)));
     b.set_objective(raw::RawSense::Minimize, obj_terms).unwrap();
     let mut solver = b.build().unwrap();
     let outcome = solver.solve_with_pivots(50_000).unwrap();
@@ -71,12 +85,10 @@ fn solve_small_milp_via_facade(spec: &oracle::SmallMilp) -> Option<facade_solve:
             .map(|&(c, v)| (*vars.get(c).unwrap(), v))
             .collect();
         let range = match r.range {
-            instance::Range::Equal(v) => model::Range::equal(v),
-            instance::Range::AtLeast(v) => model::Range::at_least(v),
-            instance::Range::AtMost(v) => model::Range::at_most(v),
-            instance::Range::Between { lower, upper } => {
-                model::Range::between(lower, upper).unwrap()
-            }
+            domain::Range::Equal(v) => model::Range::equal(v),
+            domain::Range::AtLeast(v) => model::Range::at_least(v),
+            domain::Range::AtMost(v) => model::Range::at_most(v),
+            domain::Range::Between(b) => model::Range::between(b.lower(), b.upper()).unwrap(),
         };
         b.add_row(terms, range).unwrap();
     }
@@ -111,8 +123,8 @@ fn solve_small_milp_via_facade(spec: &oracle::SmallMilp) -> Option<facade_solve:
 #[test]
 fn lp_solver_verifies_feasible_and_infeasible_random_lps() {
     for seed in 1_u64..=12 {
-        let inst = generator::random_lp(seed, 5, 5);
-        let (outcome, nvars) = solve_instance_with_lp_solver(&inst);
+        let raw_model = generator::random_lp(seed, 5, 5);
+        let (outcome, nvars) = solve_raw_with_lp_solver(&raw_model);
         assert_eq!(
             outcome.verdict(),
             lp_solver::LpVerdict::Optimal,
@@ -128,32 +140,33 @@ fn lp_solver_verifies_feasible_and_infeasible_random_lps() {
             .iter()
             .map(number::Rational::to_big_rational)
             .collect();
-        for (col, xv) in inst.columns.iter().zip(&x) {
-            assert!(*xv >= BigRational::from_integer(BigInt::from(col.lower)));
-            assert!(*xv <= BigRational::from_integer(BigInt::from(col.upper)));
+        for (col, xv) in raw_model.columns.iter().zip(&x) {
+            assert!(*xv >= col.bounds.lower().unwrap().rational());
+            assert!(*xv <= col.bounds.upper().unwrap().rational());
         }
-        for row in &inst.rows {
+        for row in &raw_model.rows {
             let mut act = BigRational::zero();
-            for t in &row.terms {
-                act += x.get(t.column as usize).unwrap()
-                    * BigRational::from_integer(BigInt::from(t.value));
+            for (c, d) in &row.terms {
+                act += x.get(*c).unwrap() * d.rational();
             }
-            let ok = match row.range {
-                instance::Range::Equal(v) => act == BigRational::from_integer(BigInt::from(v)),
-                instance::Range::AtLeast(v) => act >= BigRational::from_integer(BigInt::from(v)),
-                instance::Range::AtMost(v) => act <= BigRational::from_integer(BigInt::from(v)),
-                instance::Range::Between { lower, upper } => {
-                    act >= BigRational::from_integer(BigInt::from(lower))
-                        && act <= BigRational::from_integer(BigInt::from(upper))
-                }
-            };
-            assert!(ok, "row constraint violated on seed {seed}");
+            if let Some(lo) = &row.lower {
+                assert!(
+                    act >= lo.rational(),
+                    "row constraint violated on seed {seed}"
+                );
+            }
+            if let Some(hi) = &row.upper {
+                assert!(
+                    act <= hi.rational(),
+                    "row constraint violated on seed {seed}"
+                );
+            }
         }
     }
 
     for seed in 100_u64..=105 {
-        let inst = generator::random_infeasible_lp(seed, 4, 4);
-        let (outcome, _) = solve_instance_with_lp_solver(&inst);
+        let raw_model = generator::random_infeasible_lp(seed, 4, 4);
+        let (outcome, _) = solve_raw_with_lp_solver(&raw_model);
         assert_eq!(
             outcome.verdict(),
             lp_solver::LpVerdict::Infeasible,
@@ -163,7 +176,7 @@ fn lp_solver_verifies_feasible_and_infeasible_random_lps() {
         let farkas = outcome.farkas().unwrap();
         let margin = farkas.margin().to_big_rational();
         assert!(margin.is_positive());
-        let _chk = checker::LpChecker::new(&inst, 0).unwrap();
+        let _chk = checker::LpChecker::new(&raw_model, 0).unwrap();
     }
 }
 
@@ -207,7 +220,7 @@ ENDATA
     assert!(
         chk.check_ray(
             &[(1, BigRational::from_integer(BigInt::from(1)))],
-            milp_format::entry::Integrality::Relaxed
+            checker::mps::Integrality::Relaxed
         )
         .is_err()
     );
@@ -248,10 +261,10 @@ fn proptest_small_pure_and_mixed_milps_agree_with_brute_force_oracle() {
                         .iter()
                         .map(|(_, v)| BigRational::from(v.clone()))
                         .collect();
-                    let inst = spec.to_instance();
+                    let raw_model = spec.to_raw();
                     let bound = actual.bound().map(|b| BigRational::from(b.clone()));
-                    checker::MilpChecker::check_instance(
-                        &inst,
+                    checker::MilpChecker::check_raw_model(
+                        &raw_model,
                         &sol,
                         objectives.first(),
                         bound.as_ref(),
@@ -288,10 +301,10 @@ fn proptest_small_pure_and_mixed_milps_agree_with_brute_force_oracle() {
                         .iter()
                         .map(|(_, v)| BigRational::from(v.clone()))
                         .collect();
-                    let inst = spec.to_instance();
+                    let raw_model = spec.to_raw();
                     let bound = actual.bound().map(|b| BigRational::from(b.clone()));
-                    checker::MilpChecker::check_instance(
-                        &inst,
+                    checker::MilpChecker::check_raw_model(
+                        &raw_model,
                         &sol,
                         objectives.first(),
                         bound.as_ref(),

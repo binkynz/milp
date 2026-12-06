@@ -8,6 +8,7 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- `refactor(workspace)!`: deleted the transitional `milp-search` crate; decoupled `milp-core` from `milp-simplex` and switched `milp-core` to zero-`bigint` defaults (gating exact big-integer models, scaling, verification, search-node state, and certificates behind feature `bigint`); wired `milp-simplex` onto `milp-core` default `index` and `domain` types; wired `milp-format` onto `milp-core/bigint` with direct `RawModel` conversion in `milp_format::mps`; and retired legacy `milp_format::{entry, instance}` and transitional `milp_lp::mps`.
 - `refactor(milp)`: replaced `crates/milp` internal solver/LP duplicates (`engine/*`) with a thin public facade delegating directly to `milp-core`, `milp-lp`, `milp-mip`, and `milp-exact`, removing direct `milp-simplex`, `milp-search`, and default `milp-format`/`flate2` dependencies from `milp`.
 
 ### Fixed

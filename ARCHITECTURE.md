@@ -9,52 +9,65 @@ separate `docs/` tree.
 
 ```text
 milp-exact (zero default deps; optional `bigint`)
-   ├──▶ milp-simplex (exact-certified dual simplex LP engine)
-   │       └──▶ milp-core (MIP model, node LP, trail, presolve, cuts, completion)
-   │               └──▶ milp-search (heuristics, branch-and-cut, lex, certificates)
-   │                       └──▶ milp (public facade; `mps`/`vipr`/`num-rational-interop` opt-in)
-   └──▶ milp-format (MPS reader/writer, exact rational scaling, VIPR 1.0 codec/verifier)
-           ▲
-           └── optional (`mps` / `vipr`) in `milp`
+   └──▶ milp-core (default: zero `bigint`/`milp-simplex`; optional `bigint`: `model`, `raw`, `scale`, `check`, `space`, `certificate`)
+          ├──▶ milp-simplex (exact dual simplex LP engine over `milp-core` domain & index types)
+          ├──▶ milp-format (MPS reader/writer, `RawModel` conversion, solution codecs, optional VIPR 1.0)
+          └──▶ milp-lp / milp-presolve / milp-cuts
+                 └──▶ milp-mip (branch-and-cut, heuristics, lexicographic search, VIPR assembly)
+                        └──▶ milp (public facade; `mps`/`vipr`/`num-rational-interop` opt-in)
 
 Unpublished workspace crates (`publish = false`):
   milp-testkit  exact LP/MILP/MPS checkers, brute-force oracle, generators, benchmark manifests
+  milp-bench    Netlib and MIPLIB 2017 benchmark runner and regression diff gate
   milp-cli      `milp` binary (`solve`, `check`, `verify`, `bench`)
 ```
 
 Published crates release together at a single workspace version (exact `=` internal pins) in
-dependency order (`milp-simplex` dev-depends on `milp-format`):
-`milp-exact`, `milp-format`, `milp-simplex`, `milp-core`, `milp-search`, `milp`.
+dependency order (`milp-lp` and `milp-mip` dev-depend on `milp-format`):
+`milp-exact`, `milp-core`, `milp-simplex`, `milp-format`, `milp-lp`, `milp-presolve`, `milp-cuts`,
+`milp-mip`, `milp`.
 
 ## Crate Codemap
 
 - **`milp-exact`**: Fixed-width wide integer arithmetic (`wide`), unbounded big integers (`vast`),
   exact `Rational` and `Decimal` values, and Dixon $p$-adic exact linear system solving (`dixon`).
   Default features have zero external dependencies; `bigint` bridges to `num-bigint`/`num-rational`.
-- **`milp-simplex`**: Bounded-variable dual simplex LP engine over integer data. Maintains a sparse
-  LU basis factorization (`factor`), dual steepest-edge pricing (`dual`), trailed bound tightening
-  (`trail`), equilibration scaling (`scale`), and exact primal/dual/Farkas/ray verification
-  (`exact`, `certificate`, `ray`). Never depends on `num-bigint` or `milp-format`.
-- **`milp-format`**: Fixed-field and free-format `.mps` / `.mps.gz` parsing and writing (`mps`),
-  exact rational boxing/scaling/snapping (`entry`, `instance`), and optional VIPR 1.0 certificate
-  formatting and independent verification (`vipr`). Independent of both LP and MILP solvers.
-- **`milp-core`**: Canonical MILP problem representation (`model`), reversible domain-and-bound
-  trail (`space`), node LP wrapper (`lp`), deterministic work accounting (`control`), exact presolve
-  reductions and postsolve (`presolve`), exact cutting-plane separation (`cut`), exact continuous
-  completion (`completion`), and certificate primitives (`certificate`).
-- **`milp-search`**: Deterministic branch-and-cut search (`tree`, `node`, `branch`, `conflict`),
-  primal heuristics (`heur`, `portfolio`, `formation`, `member`), lexicographic multi-objective
-  orchestration (`lex`), proof ledger and VIPR assembly (`ledger`, `certificate`, `refute`), and
-  reproducible settings/reporting (`settings`, `report`, `bundle`).
+- **`milp-core`**: Pure integer domain and index vocabulary (`index`, `domain`, `invariant`,
+  `row_origin`, `clock`, `exec`) under zero-`bigint` default features, plus feature-gated
+  (`bigint`) exact unscaled models (`raw`), rational row/column scaling (`scale`), canonical MILP
+  lowering (`model`), independent solution checking (`check`), search-node domain state (`space`),
+  and derivation certificates (`certificate`). Never depends on `milp-simplex` or `milp-format`.
+- **`milp-simplex`**: Bounded-variable dual simplex LP engine over [`milp_core::domain`] and
+  [`milp_core::index`] types. Maintains a sparse LU basis factorization (`factor`), dual
+  steepest-edge pricing (`dual`), trailed bound tightening (`trail`), equilibration scaling
+  (`scale`), and exact primal/dual/Farkas/ray verification (`exact`, `certificate`, `ray`). Never
+  depends on `num-bigint` or `milp-format`.
+- **`milp-format`**: Fixed-field and free-format `.mps` / `.mps.gz` parsing, writing, and
+  [`milp_core::raw::RawModel`] conversion (`mps`), exact `.sol`/`.json` codecs (`sol`), and
+  optional VIPR 1.0 certificate formatting and independent verification (`vipr`). Independent of
+  `milp-simplex`, `milp-lp`, `milp-presolve`, `milp-cuts`, and `milp-mip`.
+- **`milp-lp`**: Incremental node LP solver (`solver`), basis inspection (`basis`), continuous
+  completion (`completion`), domain propagation (`propagation`), and structural analysis (`structure`)
+  bridging [`milp_core::model`] to `milp-simplex`.
+- **`milp-presolve`**: Reversible exact MIP presolve reductions and solution/ray postsolve bridging
+  `milp-core` and `milp-lp`.
+- **`milp-cuts`**: Exact mixed-integer cutting-plane generators, separation pool, and adaptive
+  cut scheduling over `milp-core` and `milp-lp`.
+- **`milp-mip`**: Deterministic parallel branch-and-cut search kernel (`search`), primal
+  heuristics (`heur`), lexicographic multi-objective orchestration (`lex`), VIPR 1.0 certification
+  pipeline (`vipr`), and reproducible solver configuration and telemetry (`config`, `telemetry`).
 - **`milp`**: Caller-facing facade exposing `model`, `lp`, `exact`, `options`, `solve`, `lazy`,
-  `certificate`, and optional `mps`. Pure linear programs dispatch directly to `milp-simplex` with
-  no branch-and-bound overhead. Default features exclude `milp-format`, `flate2`, `serde`, and
-  `clap`.
+  `certificate`, `check`, `exec`, and optional `mps`. Pure linear programs dispatch directly to
+  `milp-lp` with no branch-and-bound overhead. Default features exclude `milp-format`, `flate2`,
+  `serde`, `clap`, `rayon`, and `tokio`.
 - **`milp-testkit`** *(unpublished)*: Independent exact LP/MILP/MPS checkers (`checker`), small-N
-  brute-force oracle (`oracle`), seeded random generators (`generator`), and Netlib/MIPLIB manifest
-  loaders, `emps` expander, and published-bound comparators (`manifest`).
-- **`milp-cli`** *(unpublished)*: `clap`-based `milp` binary providing `solve`, `check`, `verify`,
-  and `bench` (`fetch`, `run`, `diff`).
+  brute-force oracle (`oracle`), seeded random generators (`generator`), structure-aware fuzz
+  harnesses (`fuzz`), and Netlib/MIPLIB manifest loaders, `emps` expander, and published-bound
+  comparators (`manifest`).
+- **`milp-bench`** *(unpublished)*: Automated Netlib+Kennington LP and MIPLIB 2017 MILP benchmark
+  runner and regression diff gate.
+- **`milp-cli`** *(unpublished)*: `clap`-based `milp` binary providing `solve`, `check`, and
+  `verify` commands without test dependencies (`milp-testkit`, `proptest`, or `milp-simplex`).
 
 ## Core Invariants
 
@@ -78,7 +91,7 @@ same sequence of pivots, cuts, heuristics, and search nodes on every machine:
   canonical index.
 - Algorithmic decisions never inspect `Instant`, `SystemTime`, or remaining wall-clock budget. All
   effort limits, restarts, cut rounds, and heuristic cadences are driven solely by deterministic
-  work counters (`milp_core::control::work`). Wall-clock `TimeLimit` is strictly an external abort.
+  work counters (`milp_core::clock`). Wall-clock `TimeLimit` is strictly an external abort.
 
 ### 3. Memory Safety, Panic Freedom, and Typed Invariants
 
@@ -94,10 +107,16 @@ same sequence of pivots, cuts, heuristics, and search nodes on every machine:
 Each layer enforces strict dependency hygiene checked in CI via `cargo tree`:
 
 - `milp-exact` (default) has zero external dependencies.
-- `milp-simplex` depends only on `milp-exact` and `thiserror`.
-- `milp-format` never depends on `milp-simplex`, `milp-core`, or `milp-search`.
-- `milp-core` and `milp-search` never depend on `milp-format` or `milp-testkit`.
-- `milp` default features never pull `milp-format`, `flate2`, `serde`, `clap`, or `milp-testkit`.
+- `milp-core` (default) has zero `num-bigint`, `num-rational`, `milp-simplex`, `milp-format`, or
+  `milp-testkit` dependencies.
+- `milp-simplex` depends only on `milp-exact`, `milp-core` (default), and `thiserror` (zero
+  `num-bigint`, `num-rational`, or `milp-format`).
+- `milp-format` never depends on `milp-simplex`, `milp-lp`, `milp-presolve`, `milp-cuts`, `milp-mip`,
+  or `milp-testkit`.
+- `milp-presolve` and `milp-mip` have zero direct `milp-simplex` normal dependencies.
+- `milp` default features never pull `milp-format`, `flate2`, `serde`, `clap`, `milp-testkit`,
+  `rayon`, or `tokio`.
+- `milp-cli` never depends on `milp-testkit`, `proptest`, or `milp-simplex`.
 
 ### 5. Documentation and Module Layout
 

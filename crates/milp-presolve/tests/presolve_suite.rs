@@ -5,7 +5,6 @@ use proptest::prelude::*;
 
 use milp_core::check;
 use milp_core::clock;
-use milp_core::control::work;
 use milp_core::domain;
 use milp_core::model::{builder, column, level, problem, row, tie};
 use milp_core::space::{acceptor, lazy, point};
@@ -34,11 +33,11 @@ impl lazy::LazyFamily for SupportFamily {
         &self.owned
     }
 
-    fn check(&self, _point: &point::Point, _meter: &mut work::Meter) -> lazy::Verdict {
+    fn check(&self, _point: &point::Point, _meter: &mut lazy::Meter) -> lazy::Verdict {
         lazy::Verdict::Holds
     }
 
-    fn complete(&self, pt: &point::Point, _meter: &mut work::Meter) -> Option<point::Point> {
+    fn complete(&self, pt: &point::Point, _meter: &mut lazy::Meter) -> Option<point::Point> {
         Some(pt.clone())
     }
 
@@ -46,7 +45,7 @@ impl lazy::LazyFamily for SupportFamily {
         &self,
         _point: &point::Relaxed,
         _out: &mut Vec<row::Row>,
-        _meter: &mut work::Meter,
+        _meter: &mut lazy::Meter,
     ) {
     }
 

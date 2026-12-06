@@ -6,7 +6,7 @@
 //! - Christian Schulte (1999). Comparing trailing and copying for constraint programming. In Proc. ICLP '99, MIT Press, pp. 275-289.
 
 use crate::engine::{self, run, settings};
-use crate::{bound, column, dual, index, invariant, objective, row, trail};
+use crate::{bound, column, dual, invariant, objective, row, slot, trail};
 
 impl engine::Engine {
     /// Returns the currently active finite [`column::Bounds`] of `target`, or `None` if `target`
@@ -75,7 +75,7 @@ impl engine::Engine {
         })?;
         let current = self.state.domain().bounds(var)?;
 
-        match current.relax(side, value, model)? {
+        match column::relax_bounds(current, side, value, model)? {
             Some(next) => {
                 self.change(var, current, next)?;
                 Ok(bound::Relaxed::Applied)
@@ -156,12 +156,12 @@ impl engine::Engine {
         self.history.continuation = run::Continuation::Fresh;
     }
 
-    fn var(&self, target: bound::Target) -> Result<index::Var, bound::Error> {
+    fn var(&self, target: bound::Target) -> Result<slot::Var, bound::Error> {
         target.var(self.spec.problem.model(), self.spec.problem.scaling())
     }
 
     // A box that may change: a deactivated row's range stays as it is until it is reactivated.
-    fn open(&self, target: bound::Target) -> Result<index::Var, bound::Error> {
+    fn open(&self, target: bound::Target) -> Result<slot::Var, bound::Error> {
         let var = self.var(target)?;
 
         match target {
@@ -181,7 +181,7 @@ impl engine::Engine {
         let var = self.open(target)?;
         let current = self.state.domain().bounds(var)?;
 
-        Ok(match current.tighten(side, value)? {
+        Ok(match column::tighten_bounds(current, side, value)? {
             bound::Tightening::Narrowed(next) => {
                 self.change(var, current, next)?;
                 bound::Tightened::Applied
@@ -193,7 +193,7 @@ impl engine::Engine {
 
     fn change(
         &mut self,
-        var: index::Var,
+        var: slot::Var,
         previous: column::Bounds,
         next: column::Bounds,
     ) -> Result<(), bound::Error> {

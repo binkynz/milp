@@ -10,7 +10,7 @@
 use crate::bound::{correction, effort, listing, multiplier};
 use crate::exact::wide;
 use crate::index::Key as _;
-use crate::{column, exact, index, model, state};
+use crate::{column, exact, index, model, slot, state};
 
 // The exact value of Σ_i min(Y_i L_i, Y_i U_i) + Σ_j min(R_j l_j, R_j u_j) with R = 2^E c − Aᵀ Y,
 // for multipliers brought to the common denominator 2^E. Weak duality makes it a lower bound
@@ -19,9 +19,9 @@ use crate::{column, exact, index, model, state};
 // each term of the total (`wide::Total`); the result, or the overflow, is the same either way.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Evaluation {
-    scaled: index::Vec<index::Row, i128>,
-    costs: index::Vec<index::Var, i64>,
-    reduced: index::Vec<index::Var, wide::Wide>,
+    scaled: index::Vec<slot::Row, i128>,
+    costs: index::Vec<slot::Var, i64>,
+    reduced: index::Vec<slot::Var, wide::Wide>,
     common: u16,
     // The multipliers behind the last bound, when it was corrected.
     correction: Option<correction::Correction>,
@@ -71,7 +71,7 @@ impl Evaluation {
     }
 
     // R_j of the last evaluation, over the same denominator as its value.
-    pub(crate) fn reduced(&self, var: index::Var) -> Option<exact::Value> {
+    pub(crate) fn reduced(&self, var: slot::Var) -> Option<exact::Value> {
         self.reduced
             .get(var)
             .map(|&reduced| exact::Value::new(reduced, self.common))
@@ -87,8 +87,8 @@ impl Evaluation {
         &mut self,
         multipliers: &multiplier::Multipliers,
         model: &model::Model,
-        boxes: &index::Vec<index::Var, column::Bounds>,
-        objective: &[(index::Var, i64)],
+        boxes: &index::Vec<slot::Var, column::Bounds>,
+        objective: &[(slot::Var, i64)],
     ) -> Reading {
         self.effort = effort::Effort::default();
         self.widened = None;
@@ -105,11 +105,8 @@ impl Evaluation {
         &mut self,
         multipliers: &multiplier::Multipliers,
         model: &model::Model,
-        (boxes, rows): (
-            &index::Vec<index::Var, column::Bounds>,
-            &state::domain::Rows,
-        ),
-        objective: &[(index::Var, i64)],
+        (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
+        objective: &[(slot::Var, i64)],
     ) -> Reading {
         self.correction = None;
         let reading = self.evaluate(multipliers, model, boxes, objective);
@@ -138,8 +135,8 @@ impl Evaluation {
         &mut self,
         multipliers: &multiplier::Multipliers,
         model: &model::Model,
-        boxes: &index::Vec<index::Var, column::Bounds>,
-        objective: &[(index::Var, i64)],
+        boxes: &index::Vec<slot::Var, column::Bounds>,
+        objective: &[(slot::Var, i64)],
         effort: &mut effort::Effort,
     ) -> Option<()> {
         if multipliers.lean_on_steering(model) {
@@ -155,8 +152,8 @@ impl Evaluation {
     pub(crate) fn parts(
         &self,
     ) -> (
-        &index::Vec<index::Row, i128>,
-        &index::Vec<index::Var, wide::Wide>,
+        &index::Vec<slot::Row, i128>,
+        &index::Vec<slot::Var, wide::Wide>,
         u16,
     ) {
         (&self.scaled, &self.reduced, self.common)
@@ -172,8 +169,8 @@ impl Evaluation {
         shift: u16,
         effort: &mut effort::Effort,
     ) -> Option<(
-        index::Vec<index::Row, i128>,
-        index::Vec<index::Var, wide::Wide>,
+        index::Vec<slot::Row, i128>,
+        index::Vec<slot::Var, wide::Wide>,
         u16,
     )> {
         let common = self.common.checked_sub(shift)?;
@@ -216,11 +213,8 @@ impl Evaluation {
     fn corrected(
         &mut self,
         model: &model::Model,
-        (boxes, rows): (
-            &index::Vec<index::Var, column::Bounds>,
-            &state::domain::Rows,
-        ),
-        steering: &index::Vec<index::Var, column::Steering>,
+        (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
+        steering: &index::Vec<slot::Var, column::Steering>,
         effort: &mut effort::Effort,
     ) -> Reading {
         if self.reduce(model, effort).is_none() {
@@ -268,8 +262,8 @@ impl Evaluation {
         &mut self,
         multipliers: &multiplier::Multipliers,
         model: &model::Model,
-        boxes: &index::Vec<index::Var, column::Bounds>,
-        objective: &[(index::Var, i64)],
+        boxes: &index::Vec<slot::Var, column::Bounds>,
+        objective: &[(slot::Var, i64)],
     ) -> Option<Reading> {
         let common = multipliers
             .terms()
@@ -338,13 +332,13 @@ impl Evaluation {
     // come here, so the derivation costs nothing elsewhere.
     fn unbounded(
         (steering, built): (
-            &index::Vec<index::Var, column::Steering>,
-            &index::Vec<index::Var, column::Bounds>,
+            &index::Vec<slot::Var, column::Steering>,
+            &index::Vec<slot::Var, column::Bounds>,
         ),
         (slot, now): (u32, column::Bounds),
         sign: std::cmp::Ordering,
     ) -> bool {
-        let var = index::Var::from_slot(slot);
+        let var = slot::Var::from_slot(slot);
         steering.get(var).is_some_and(|&steering| {
             built
                 .get(var)
@@ -358,7 +352,7 @@ impl Evaluation {
         &mut self,
         multipliers: &multiplier::Multipliers,
         model: &model::Model,
-        boxes: &index::Vec<index::Var, column::Bounds>,
+        boxes: &index::Vec<slot::Var, column::Bounds>,
         common: u32,
     ) -> Option<wide::Total> {
         let mut total = wide::Total::ZERO;
@@ -372,7 +366,7 @@ impl Evaluation {
             let logical = u32::try_from(row.slot())
                 .ok()?
                 .checked_add(model.columns())
-                .map(index::Var::from_slot)?;
+                .map(slot::Var::from_slot)?;
             let &bounds = boxes.get(logical)?;
 
             Evaluation::add(&mut total, value, bounds)?;
@@ -409,8 +403,8 @@ impl Evaluation {
     fn narrow_reduced_cost(
         cost: i64,
         unit: i128,
-        entries: impl Iterator<Item = (index::Row, i64)>,
-        scaled: &index::Vec<index::Row, i128>,
+        entries: impl Iterator<Item = (slot::Row, i64)>,
+        scaled: &index::Vec<slot::Row, i128>,
     ) -> Option<i128> {
         i128::from(cost).checked_mul(unit).and_then(|start| {
             entries.into_iter().try_fold(start, |sum, (row, value)| {
@@ -423,8 +417,8 @@ impl Evaluation {
     fn wide_reduced_cost(
         cost: i64,
         unit: i128,
-        mut entries: impl Iterator<Item = (index::Row, i64)>,
-        scaled: &index::Vec<index::Row, i128>,
+        mut entries: impl Iterator<Item = (slot::Row, i64)>,
+        scaled: &index::Vec<slot::Row, i128>,
     ) -> Option<wide::Wide> {
         entries.try_fold(
             wide::Wide::from_i128(i128::from(cost)).checked_mul_i128(unit)?,

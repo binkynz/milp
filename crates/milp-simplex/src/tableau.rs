@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 use crate::counter;
 use crate::dual::workspace;
 use crate::index::Key as _;
-use crate::{basis, column, engine, identity, index, invariant, row, scale, solution};
+use crate::{basis, column, engine, identity, invariant, row, scale, slot, solution};
 
 /// Read-only view of the optimal basis, factor inverse rows, and priced tableau rows.
 ///
@@ -176,7 +176,7 @@ impl<'e> Tableau<'e> {
             });
         }
         let (scaling, state, dual, counters) = self.engine.factored();
-        let position = index::Position::from_slot(position.get());
+        let position = slot::Position::from_slot(position.get());
         let var = state.partition().basic_at(position)?;
 
         self.workspace.btran_tableau(dual.inverse_mut(), position)?;
@@ -196,7 +196,7 @@ impl<'e> Tableau<'e> {
         solution::View::new(self.engine)
     }
 
-    fn basic(scaling: &scale::Scaling, var: index::Var) -> Option<Basic> {
+    fn basic(scaling: &scale::Scaling, var: slot::Var) -> Option<Basic> {
         Some(match scaling.logical(var) {
             Some(row) => Basic::Logical(row::Id::new(u32::try_from(row.slot()).ok()?)),
             None => Basic::Column(column::Id::new(u32::try_from(var.slot()).ok()?)),
@@ -234,7 +234,7 @@ mod tests {
     use crate::model::builder;
     use crate::model::builder::fixture::{bounds, terms};
     use crate::row::Range;
-    use crate::{basis, column, index, objective, outcome, row, solve, tableau};
+    use crate::{basis, column, objective, outcome, row, slot, solve, tableau};
 
     const TOLERANCE: f64 = 1e-9;
 
@@ -342,7 +342,7 @@ mod tests {
         let scaled = basis_columns(&engine, true);
         assert!(
             (0..rows as u32)
-                .any(|row| engine.scaling().exponent(index::Row::from_slot(row)) != Some(0))
+                .any(|row| engine.scaling().exponent(slot::Row::from_slot(row)) != Some(0))
         );
 
         let mut tableau = engine.tableau().unwrap();

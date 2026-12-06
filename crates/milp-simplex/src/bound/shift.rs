@@ -12,7 +12,7 @@ use crate::bound::{correction, effort, evaluation, kernel, multiplier, peeling};
 use crate::exact::integer::Integer as _;
 use crate::exact::{integer, vast, wide};
 use crate::index::Key as _;
-use crate::{column, exact, index, invariant, model, scale, state};
+use crate::{column, exact, index, invariant, model, scale, slot, state};
 
 // The bound of y = (1 − λ) y′ + λ y* for a reading's multipliers y′, with every column free on
 // both sides projected, and an interior point y*, with the least λ in [0, 1] that leaves no
@@ -84,11 +84,8 @@ impl Shift {
     // picks a steering side or a part leaves the integer's range.
     pub(crate) fn bound(
         model: &model::Model,
-        (boxes, rows): (
-            &index::Vec<index::Var, column::Bounds>,
-            &state::domain::Rows,
-        ),
-        steering: &index::Vec<index::Var, column::Steering>,
+        (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
+        steering: &index::Vec<slot::Var, column::Steering>,
         (reading, common): (&correction::Corrected<vast::Vast>, u16),
         point: &Interior,
         effort: &mut effort::Effort,
@@ -273,7 +270,7 @@ impl Interior {
     pub(crate) fn verify(
         (model, scaling, state): (&model::Model, &scale::Scaling, &state::State),
         (duals, strict): (&[f64], bool),
-        objective: &[(index::Var, i64)],
+        objective: &[(slot::Var, i64)],
         (effort, projected): (&mut effort::Effort, &mut effort::Effort),
     ) -> Result<Result<Interior, Declined>, invariant::Error> {
         let failed = if strict {
@@ -284,7 +281,7 @@ impl Interior {
         let exponent = state.costs().exponent();
         let mut scaled = Vec::new();
         for (row, &dual) in (0_u32..).zip(duals) {
-            let row = index::Row::from_slot(row);
+            let row = slot::Row::from_slot(row);
             let power = scaling.exponent(row).ok_or(invariant::Error {
                 at: "interior::verify",
             })?;
@@ -420,8 +417,8 @@ impl Projection {
     pub(crate) fn project(
         model: &model::Model,
         (scaled, reduced): (
-            &index::Vec<index::Row, i128>,
-            &index::Vec<index::Var, wide::Wide>,
+            &index::Vec<slot::Row, i128>,
+            &index::Vec<slot::Var, wide::Wide>,
         ),
         free: &[u32],
         barred: &[bool],
@@ -468,13 +465,13 @@ mod tests {
     use crate::bound::{correction, effort, shift};
     use crate::engine::{self, settings};
     use crate::model::builder::{self, fixture};
-    use crate::{column, exact, index, model, state};
+    use crate::{column, exact, index, model, slot, state};
 
     type Fraction = integer::Fraction<vast::Vast>;
 
     // min x₀ + 2x₁ over x₀ + x₁ ∈ [1, 3], x₀ ∈ [0, 100] free above and x₁ ∈ [0, 5]: R₀ = 1 − y must
     // not be negative, R₁ = 2 − y is free.
-    fn model() -> (model::Model, index::Vec<index::Var, column::Bounds>) {
+    fn model() -> (model::Model, index::Vec<slot::Var, column::Bounds>) {
         let mut built = builder::Builder::new();
         let free = built
             .steered(

@@ -1,6 +1,7 @@
-use crate::index::{self, Key as _};
+use crate::index::Key as _;
 use crate::model::builder;
 use crate::model::builder::fixture::{between, bounds, terms};
+use crate::slot;
 use crate::sparse::scattered;
 use crate::state::{cost, domain, partition, primal};
 use crate::{hash, model, scale, state, tolerance};
@@ -27,8 +28,8 @@ fn pair() -> state::State {
     state::State::slack(&model, &scale::Scaling::new(&model))
 }
 
-fn var(slot: u32) -> index::Var {
-    index::Var::from_slot(slot)
+fn var(slot: u32) -> slot::Var {
+    slot::Var::from_slot(slot)
 }
 
 #[test]
@@ -58,7 +59,7 @@ fn flipping_moves_only_wrong_signed_nonbasics_and_their_values() {
 fn a_basic_variable_changes_status_only_through_a_pivot() {
     let mut state = pair();
     let logical = var(2);
-    let position = index::Position::from_slot(0);
+    let position = slot::Position::from_slot(0);
     let mut column = scattered::Scattered::new(1);
     column.add(position, -1.0, scattered::Mode::Sparse).unwrap();
 
@@ -341,7 +342,7 @@ fn dense_and_sparse_price_step_produce_identical_reduced_costs_and_crossed() {
     }
 
     let mut rho = scattered::Scattered::new(1);
-    rho.add(index::Row::from_slot(0), 1.5, scattered::Mode::Sparse)
+    rho.add(slot::Row::from_slot(0), 1.5, scattered::Mode::Sparse)
         .unwrap();
     rho.tidy();
 
@@ -478,7 +479,7 @@ fn partition_side_and_domain_fixed_bitmap_stay_in_lockstep() {
     state
         .partition
         .exchange(
-            index::Position::from_slot(0),
+            slot::Position::from_slot(0),
             var(2),
             partition::Status::Upper,
         )
@@ -488,7 +489,7 @@ fn partition_side_and_domain_fixed_bitmap_stay_in_lockstep() {
     state
         .partition
         .exchange(
-            index::Position::from_slot(1),
+            slot::Position::from_slot(1),
             var(1),
             partition::Status::Lower,
         )
@@ -547,7 +548,7 @@ fn all_lower_structural_price_step_matches_general_path() {
         // Put row 0's logical at Upper while all nonbasic structurals stay at Lower.
         st.partition
             .exchange(
-                index::Position::from_slot(0),
+                slot::Position::from_slot(0),
                 var(0),
                 partition::Status::Upper,
             )
@@ -567,7 +568,7 @@ fn all_lower_structural_price_step_matches_general_path() {
     }
 
     let mut rho = scattered::Scattered::new(2);
-    rho.add(index::Row::from_slot(1), -0.75, scattered::Mode::Sparse)
+    rho.add(slot::Row::from_slot(1), -0.75, scattered::Mode::Sparse)
         .unwrap();
     rho.tidy();
 

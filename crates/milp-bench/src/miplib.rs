@@ -12,7 +12,6 @@ use num_traits::ToPrimitive as _;
 use milp_core::{check, clock, exec as core_exec, model::problem, raw, scale};
 use milp_exact::decimal;
 use milp_format::mps;
-use milp_lp::mps as lp_mps;
 use milp_mip::config::types as config_types;
 use milp_mip::{config, executive, lex};
 use milp_testkit::manifest;
@@ -85,7 +84,7 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
     let rows = parsed.rows().len();
     let cols = parsed.columns().len();
 
-    let mut raw_model = match lp_mps::to_raw(&parsed) {
+    let mut raw_model = match mps::to_raw(&parsed) {
         Ok(m) => m,
         Err(err) => {
             return error_row(

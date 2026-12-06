@@ -14,7 +14,7 @@ workspace = true
 
 [dependencies]
 criterion.workspace = true
-milp-core.workspace = true
+milp-core = { workspace = true, features = ["bigint"] }
 milp-cuts.workspace = true
 milp-exact = { workspace = true, features = ["bigint"] }
 milp-lp.workspace = true

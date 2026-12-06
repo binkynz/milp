@@ -1,132 +1,4 @@
-//! Direct integer lowering of an already-integral, finite-box [`crate::mps::Mps`].
-
-use std::collections::BTreeSet;
-
-use milp_exact::decimal;
-
-use crate::instance;
-use crate::mps;
-
-// The integer instance an MPS file describes: every column boxed and every value an i64, with a
-// maximised objective negated. A ranged row keeps both sides and any other row at least one; a side
-// the file's infinity leaves free on such a row is refused as `InfiniteRow`.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Lowering<'m> {
-    mps: &'m mps::Mps,
-}
-
-impl<'m> Lowering<'m> {
-    pub(super) fn new(mps: &'m mps::Mps) -> Lowering<'m> {
-        Lowering { mps }
-    }
-
-    pub(super) fn instance(&self) -> Result<instance::Instance, mps::Error> {
-        let integer = |value: &decimal::Decimal| {
-            value.to_i64().ok_or_else(|| mps::Error::NotInteger {
-                value: value.to_string(),
-            })
-        };
-        let boxes = self.mps.boxes()?;
-        let kinds = self.mps.kinds();
-        let sides = self.mps.sides()?;
-        let ranged: BTreeSet<usize> = self.mps.ranges().iter().map(|entry| entry.row).collect();
-        let mut instance = instance::Instance::new(self.mps.name().to_owned());
-
-        for ((column, (lower, upper)), kind) in self.mps.columns().iter().zip(&boxes).zip(kinds) {
-            let (Some(lower), Some(upper)) = (lower, upper) else {
-                return Err(mps::Error::Unboxed {
-                    column: column.name.clone(),
-                });
-            };
-            instance.column(column.name.clone(), integer(lower)?, integer(upper)?, kind);
-        }
-
-        if let Some(entry) = self.mps.rhs().iter().find(|entry| {
-            self.mps
-                .rows()
-                .get(entry.row)
-                .is_some_and(|row| row.kind == mps::Kind::Free)
-                && !entry.value.is_zero()
-        }) {
-            return Err(mps::Error::ObjectiveConstant {
-                value: entry.value.to_string(),
-            });
-        }
-
-        let terms = self.terms(&integer)?;
-
-        for (index, ((row, terms), (lower, upper))) in
-            self.mps.rows().iter().zip(terms).zip(&sides).enumerate()
-        {
-            let ranged = ranged.contains(&index);
-            let range = match (row.kind, lower, upper) {
-                (mps::Kind::Free, _, _) => {
-                    instance.objective(row.name.clone(), terms);
-                    continue;
-                }
-                (mps::Kind::Equal, Some(lower), Some(_)) if !ranged => {
-                    instance::Range::Equal(integer(lower)?)
-                }
-                (_, Some(lower), Some(upper)) => instance::Range::Between {
-                    lower: integer(lower)?,
-                    upper: integer(upper)?,
-                },
-                (_, Some(lower), None) if !ranged => instance::Range::AtLeast(integer(lower)?),
-                (_, None, Some(upper)) if !ranged => instance::Range::AtMost(integer(upper)?),
-                (_, _, _) => {
-                    return Err(mps::Error::InfiniteRow {
-                        row: row.name.clone(),
-                    });
-                }
-            };
-            instance.row(row.name.clone(), terms, range);
-        }
-
-        Ok(instance)
-    }
-
-    // Each row's terms in column order.
-    fn terms(
-        &self,
-        integer: &impl Fn(&decimal::Decimal) -> Result<i64, mps::Error>,
-    ) -> Result<Vec<Vec<instance::Term>>, mps::Error> {
-        let mut terms: Vec<Vec<instance::Term>> =
-            self.mps.rows().iter().map(|_| Vec::new()).collect();
-        for (column, entries) in self.mps.columns().iter().enumerate() {
-            let column = u32::try_from(column).map_err(|_| mps::Error::TooLarge)?;
-            for entry in entries
-                .entries
-                .iter()
-                .filter(|entry| !entry.value.is_zero())
-            {
-                let value = match self.mps.sense() {
-                    mps::Sense::Minimise => integer(&entry.value)?,
-                    mps::Sense::Maximise
-                        if self
-                            .mps
-                            .rows()
-                            .get(entry.row)
-                            .is_some_and(|row| row.kind == mps::Kind::Free) =>
-                    {
-                        integer(&entry.value.negated())?
-                    }
-                    mps::Sense::Maximise => integer(&entry.value)?,
-                };
-                let row = terms.get_mut(entry.row).ok_or(mps::Error::Malformed {
-                    line: 0,
-                    reason: "entry on an unknown row",
-                })?;
-                if row.last().is_some_and(|term| term.column == column) {
-                    return Err(mps::Error::DuplicateEntry {
-                        column: entries.name.clone(),
-                    });
-                }
-                row.push(instance::Term { column, value });
-            }
-        }
-        Ok(terms)
-    }
-}
+//! Sequential MPS `BOUNDS` boxing and exact infinity-threshold classification.
 
 pub(super) mod boxing {
     //! Sequential MPS `BOUNDS` resolution into per-column decimal boxes and integrality kinds.
@@ -134,10 +6,10 @@ pub(super) mod boxing {
     //! Evaluates bound records in file order and validates infinite-magnitude sides only after the
     //! final line, so later overrides on the same side supersede earlier ones cleanly.
 
+    use milp_core::raw as core_raw;
     use milp_exact::decimal;
 
     use super::threshold;
-    use crate::instance;
     use crate::mps;
 
     // Every column starts at zero with no upper side. An upper bound below zero on a zero lower side
@@ -231,8 +103,8 @@ pub(super) mod boxing {
                 .collect()
         }
 
-        pub(in crate::mps) fn kinds(&self) -> Vec<instance::Kind> {
-            let mut kinds: Vec<instance::Kind> = self
+        pub(in crate::mps) fn kinds(&self) -> Vec<core_raw::RawVarKind> {
+            let mut kinds: Vec<core_raw::RawVarKind> = self
                 .mps
                 .columns()
                 .iter()
@@ -246,148 +118,11 @@ pub(super) mod boxing {
                 .filter(|bound| bound.kind.integral())
             {
                 if let Some(kind) = kinds.get_mut(bound.column) {
-                    *kind = instance::Kind::Integer;
+                    *kind = core_raw::RawVarKind::Integer;
                 }
             }
 
             kinds
-        }
-    }
-}
-
-pub(super) mod canonical {
-    //! Canonical MPS construction from an integer [`crate::instance::Instance`].
-
-    use milp_exact::decimal;
-
-    use crate::instance;
-    use crate::mps;
-
-    // An instance written as MPS in one fixed form: objectives first as free rows, every other row
-    // as E, G or L with a range for a two-sided one, and every column boxed or fixed.
-    #[derive(Clone, Copy, Debug)]
-    pub(in crate::mps) struct Canonical<'i> {
-        instance: &'i instance::Instance,
-    }
-
-    impl<'i> Canonical<'i> {
-        pub(in crate::mps) fn new(instance: &'i instance::Instance) -> Canonical<'i> {
-            Canonical { instance }
-        }
-
-        pub(in crate::mps) fn mps(&self) -> mps::Mps {
-            let instance = self.instance;
-            let objectives = instance
-                .objectives
-                .iter()
-                .map(|objective| (&objective.name, &objective.terms));
-            let constraints = instance.rows.iter().map(|row| (&row.name, &row.terms));
-            let mut entries: Vec<Vec<mps::Entry>> =
-                instance.columns.iter().map(|_| Vec::new()).collect();
-
-            for (row, (_, terms)) in objectives.clone().chain(constraints.clone()).enumerate() {
-                for term in terms.iter() {
-                    if let Some(column) = entries.get_mut(term.column as usize) {
-                        column.push(mps::Entry {
-                            row,
-                            value: decimal::Decimal::integer(term.value),
-                        });
-                    }
-                }
-            }
-
-            let offset = instance.objectives.len();
-            let mut rows: Vec<mps::Row> = objectives
-                .map(|(name, _)| mps::Row {
-                    name: name.clone(),
-                    kind: mps::Kind::Free,
-                })
-                .collect();
-            let mut rhs = Vec::new();
-            let mut ranges = Vec::new();
-
-            for (index, row) in instance.rows.iter().enumerate() {
-                let (kind, side, width) = match row.range {
-                    instance::Range::Equal(value) => (mps::Kind::Equal, value, None),
-                    instance::Range::AtLeast(value) => (mps::Kind::Greater, value, None),
-                    instance::Range::AtMost(value) => (mps::Kind::Less, value, None),
-                    instance::Range::Between { lower, upper } => (
-                        mps::Kind::Greater,
-                        lower,
-                        Some(decimal::Decimal::integer(
-                            i128::from(upper).saturating_sub(i128::from(lower)),
-                        )),
-                    ),
-                };
-                rows.push(mps::Row {
-                    name: row.name.clone(),
-                    kind,
-                });
-                if side != 0 {
-                    rhs.push(mps::Entry {
-                        row: offset + index,
-                        value: decimal::Decimal::integer(side),
-                    });
-                }
-                if let Some(width) = width {
-                    ranges.push(mps::Entry {
-                        row: offset + index,
-                        value: width,
-                    });
-                }
-            }
-
-            let bounds = instance
-                .columns
-                .iter()
-                .enumerate()
-                .flat_map(|(column, bounds)| {
-                    let fixed = [mps::Bound {
-                        column,
-                        kind: mps::Limit::Fixed,
-                        value: Some(decimal::Decimal::integer(bounds.lower)),
-                    }];
-                    let lower = mps::Bound {
-                        column,
-                        kind: mps::Limit::Lower,
-                        value: Some(decimal::Decimal::integer(bounds.lower)),
-                    };
-                    let upper = mps::Bound {
-                        column,
-                        kind: mps::Limit::Upper,
-                        value: Some(decimal::Decimal::integer(bounds.upper)),
-                    };
-                    if bounds.lower == bounds.upper {
-                        fixed.to_vec()
-                    } else if bounds.lower == 0 && bounds.upper < 0 {
-                        // A negative upper read after a zero lower clears that lower, so it comes first.
-                        vec![upper, lower]
-                    } else {
-                        vec![lower, upper]
-                    }
-                })
-                .collect();
-
-            mps::Mps::new(
-                instance.name.clone(),
-                mps::Sense::Minimise,
-                mps::Sections::new(
-                    rows,
-                    instance
-                        .columns
-                        .iter()
-                        .zip(entries)
-                        .map(|(column, entries)| mps::Column {
-                            name: column.name.clone(),
-                            kind: column.kind,
-                            entries,
-                        })
-                        .collect(),
-                    rhs,
-                    ranges,
-                    bounds,
-                ),
-            )
         }
     }
 }

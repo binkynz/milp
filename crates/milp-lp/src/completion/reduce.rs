@@ -339,7 +339,7 @@ pub(crate) fn build_completion_model(
     for col in &reduced.continuous {
         let boxed = match simplex_column::Bounds::new(col.lower, col.upper) {
             Ok(b) => b,
-            Err(simplex_column::BoundsError::Inverted { .. }) => {
+            Err(simplex_column::BoundsError::InvertedBounds { .. }) => {
                 return Err(completion::CompletionStatus::Infeasible);
             }
             Err(_) => return Err(completion::CompletionStatus::Undecided),

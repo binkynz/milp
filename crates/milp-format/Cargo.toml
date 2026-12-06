@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "MPS reader/writer, exact rational boxing/scaling/snapping, and VIPR 1.0 certificate utilities for milp"
+description = "MPS reader/writer, RawModel conversion, exact solution codecs, and VIPR 1.0 certificate utilities for milp"
 readme = "README.md"
 include = ["src/**", "examples/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
 keywords = ["mps", "vipr", "linear-programming", "milp", "optimization"]
@@ -22,6 +22,7 @@ vipr = ["dep:sha2"]
 
 [dependencies]
 flate2.workspace = true
+milp-core = { workspace = true, features = ["bigint"] }
 milp-exact = { workspace = true, features = ["bigint"] }
 num-bigint.workspace = true
 num-integer.workspace = true

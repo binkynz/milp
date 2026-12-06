@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::engine::settings;
 use crate::sparse::scattered;
-use crate::{counter, cut, index, invariant, outcome, scale, solve, state};
+use crate::{counter, cut, invariant, outcome, scale, slot, solve, state};
 
 #[inline]
 fn cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -429,7 +429,7 @@ impl Dual {
         self.basis.pricing()
     }
 
-    pub(crate) fn rho(&self) -> &scattered::Scattered<index::Row> {
+    pub(crate) fn rho(&self) -> &scattered::Scattered<slot::Row> {
         self.basis.workspace().rho()
     }
 

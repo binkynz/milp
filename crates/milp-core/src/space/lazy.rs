@@ -8,9 +8,46 @@ use std::fmt;
 use std::hash;
 use std::sync::Arc;
 
-use crate::control::work;
 use crate::model::{column, row};
 use crate::space::point;
+
+/// Deterministic work meter passed to [`LazyFamily`] callbacks.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Meter {
+    spent: u64,
+    reported: u64,
+}
+
+impl Meter {
+    /// Creates an empty work meter.
+    pub const fn new() -> Meter {
+        Meter {
+            spent: 0,
+            reported: 0,
+        }
+    }
+
+    /// Saturatingly charges `units` of deterministic work to this meter.
+    pub fn charge(&mut self, units: u64) {
+        self.spent = self.spent.saturating_add(units);
+    }
+
+    /// Saturatingly adds `entries` reported by a caller check.
+    pub fn report(&mut self, entries: u64) {
+        self.reported = self.reported.saturating_add(entries);
+    }
+
+    /// Returns total work units charged via [`Meter::charge`].
+    pub const fn spent(&self) -> u64 {
+        self.spent
+    }
+
+    /// Returns total entries reported via [`Meter::report`].
+    pub const fn reported(&self) -> u64 {
+        self.reported
+    }
+}
 
 /// A family of globally valid linear constraints separated on demand at integral (and optionally
 /// fractional) points.
@@ -32,21 +69,16 @@ pub trait LazyFamily {
 
     /// Exact feasibility check at an integral `point`, returning [`Verdict::Holds`] or violated
     /// globally valid rows.
-    fn check(&self, point: &point::Point, meter: &mut work::Meter) -> Verdict;
+    fn check(&self, point: &point::Point, meter: &mut Meter) -> Verdict;
 
     /// Computes a completed point with `owned()` columns set to their exact family values, or
     /// `None` if no valid completion exists.
-    fn complete(&self, point: &point::Point, meter: &mut work::Meter) -> Option<point::Point>;
+    fn complete(&self, point: &point::Point, meter: &mut Meter) -> Option<point::Point>;
 
     /// Evaluates `owned()` column values in place into `out` from raw column `values`.
     ///
     /// Default implementation delegates to [`LazyFamily::complete`].
-    fn evaluate_owned(
-        &self,
-        values: &[i64],
-        out: &mut [i64],
-        meter: &mut work::Meter,
-    ) -> Evaluated {
+    fn evaluate_owned(&self, values: &[i64], out: &mut [i64], meter: &mut Meter) -> Evaluated {
         if out.len() != self.owned().len()
             || self.owned().iter().any(|col| col.slot() >= values.len())
             || self.support().iter().any(|col| col.slot() >= values.len())
@@ -75,7 +107,7 @@ pub trait LazyFamily {
     }
 
     /// Separates globally valid rows violated by a floating-point relaxation `point` into `out`.
-    fn separate(&self, point: &point::Relaxed, out: &mut Vec<row::Row>, meter: &mut work::Meter);
+    fn separate(&self, point: &point::Relaxed, out: &mut Vec<row::Row>, meter: &mut Meter);
 
     /// Returns conservative up/down lock counts on `column`, or `None` to disable dual reductions
     /// on that column.
@@ -249,7 +281,6 @@ pub enum Verdict {
 
 #[cfg(test)]
 mod tests {
-    use crate::control::{tally, work};
     use crate::model::{column, row};
     use crate::space::lazy::{self, LazyFamily as _};
     use crate::space::point;
@@ -276,12 +307,12 @@ mod tests {
             &self.owned
         }
 
-        fn check(&self, _point: &point::Point, _meter: &mut work::Meter) -> lazy::Verdict {
+        fn check(&self, _point: &point::Point, _meter: &mut lazy::Meter) -> lazy::Verdict {
             lazy::Verdict::Holds
         }
 
-        fn complete(&self, pt: &point::Point, meter: &mut work::Meter) -> Option<point::Point> {
-            meter.charge(work::Units::new(5), tally::Tally::default());
+        fn complete(&self, pt: &point::Point, meter: &mut lazy::Meter) -> Option<point::Point> {
+            meter.charge(5);
             let input = pt.value(*self.support.first()?)?;
             if input < 0 {
                 return None;
@@ -298,7 +329,7 @@ mod tests {
             &self,
             _point: &point::Relaxed,
             _out: &mut Vec<row::Row>,
-            _meter: &mut work::Meter,
+            _meter: &mut lazy::Meter,
         ) {
         }
 
@@ -313,7 +344,7 @@ mod tests {
             support: vec![column::Id::new(0)],
             owned: vec![column::Id::new(1)],
         };
-        let mut meter = work::Meter::default();
+        let mut meter = lazy::Meter::default();
         let mut out = [0_i64];
 
         assert_eq!(

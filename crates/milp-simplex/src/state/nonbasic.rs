@@ -9,7 +9,7 @@
 
 use crate::index::Key as _;
 use crate::state::partition;
-use crate::{index, invariant, sparse, tolerance};
+use crate::{invariant, slot, sparse, tolerance};
 
 // The long rows of the scaled matrix over the nonbasic structurals alone, which PRICE reads
 // instead of every entry of such a row and discarding the basic ones. Only rows of at least
@@ -28,12 +28,12 @@ pub(crate) struct Nonbasic {
     start: Vec<u32>,
     held: Vec<u32>,
     // The block contents: variable, value, and the matrix entry the slot holds.
-    var: Vec<index::Var>,
+    var: Vec<slot::Var>,
     value: Vec<f64>,
     holds: Vec<u32>,
     // Per matrix entry, in row-wise order: its row and value, its slot while it is held, and the
     // matrix entries of its column, as one list per column.
-    row: Vec<index::Row>,
+    row: Vec<slot::Row>,
     entry_value: Vec<f64>,
     slot: Vec<u32>,
     column_start: Vec<u32>,
@@ -47,7 +47,7 @@ impl Nonbasic {
 
     // Every structural nonbasic, as on the slack basis. The matrix's own offsets are in range by
     // construction, so a miss here can only skip an entry, which `agrees` would report.
-    pub(crate) fn new(by_row: &sparse::Lines<index::Var, f64>, structurals: u32) -> Nonbasic {
+    pub(crate) fn new(by_row: &sparse::Lines<slot::Var, f64>, structurals: u32) -> Nonbasic {
         let rows = by_row.count();
         let kept: Vec<bool> = (0..rows)
             .map(|row| by_row.length(row).unwrap_or(0) >= tolerance::PRICE_DENSE_ROW)
@@ -76,7 +76,7 @@ impl Nonbasic {
                 Some(*total)
             }))
             .collect();
-        let (row, (entry_var, entry_value)): (Vec<index::Row>, (Vec<index::Var>, Vec<f64>)) = (0
+        let (row, (entry_var, entry_value)): (Vec<slot::Row>, (Vec<slot::Var>, Vec<f64>)) = (0
             ..rows)
             .zip(&kept)
             .filter(|&(_, &kept)| kept)
@@ -85,7 +85,7 @@ impl Nonbasic {
                     .line(row)
                     .into_iter()
                     .flatten()
-                    .map(move |(var, value)| (index::Row::from_slot(row), (var, value)))
+                    .map(move |(var, value)| (slot::Row::from_slot(row), (var, value)))
             })
             .unzip();
         let entries = u32::try_from(row.len()).unwrap_or(u32::MAX);
@@ -136,11 +136,11 @@ impl Nonbasic {
         }
     }
 
-    pub(crate) fn keeps(&self, row: index::Row) -> bool {
+    pub(crate) fn keeps(&self, row: slot::Row) -> bool {
         !self.empty && self.kept.get(row.slot()).copied().unwrap_or(false)
     }
 
-    pub(crate) fn row_len(&self, row: index::Row) -> Option<usize> {
+    pub(crate) fn row_len(&self, row: slot::Row) -> Option<usize> {
         if self.empty {
             return Some(0);
         }
@@ -148,7 +148,7 @@ impl Nonbasic {
     }
 
     // The nonbasic entries of a kept row as contiguous slices, in no particular order.
-    pub(crate) fn row_slices(&self, row: index::Row) -> Option<(&[index::Var], &[f64])> {
+    pub(crate) fn row_slices(&self, row: slot::Row) -> Option<(&[slot::Var], &[f64])> {
         if self.empty {
             return None;
         }
@@ -171,7 +171,7 @@ impl Nonbasic {
         self.held.fill(0);
         self.slot.fill(Nonbasic::ABSENT);
         for slot in 0..self.structurals() {
-            let var = index::Var::from_slot(slot);
+            let var = slot::Var::from_slot(slot);
             if !partition.is_basic(var)? {
                 self.insert(var)?;
             }
@@ -182,8 +182,8 @@ impl Nonbasic {
     // The entering variable becomes basic and the leaving one nonbasic; logicals hold no entries.
     pub(crate) fn exchange(
         &mut self,
-        entering: index::Var,
-        leaving: index::Var,
+        entering: slot::Var,
+        leaving: slot::Var,
     ) -> Result<(), invariant::Error> {
         if self.empty {
             return Ok(());
@@ -240,8 +240,8 @@ impl Nonbasic {
     #[cfg(any(test, debug_assertions))]
     pub(crate) fn agrees(
         &self,
-        row: index::Row,
-        by_row: &sparse::Lines<index::Var, f64>,
+        row: slot::Row,
+        by_row: &sparse::Lines<slot::Var, f64>,
         partition: &partition::Partition,
     ) -> Result<bool, invariant::Error> {
         let missing = invariant::Error {
@@ -296,7 +296,7 @@ impl Nonbasic {
         u32::try_from(self.column_start.len().saturating_sub(1)).unwrap_or(u32::MAX)
     }
 
-    fn insert(&mut self, var: index::Var) -> Result<(), invariant::Error> {
+    fn insert(&mut self, var: slot::Var) -> Result<(), invariant::Error> {
         let missing = invariant::Error {
             at: "nonbasic::insert",
         };
@@ -323,7 +323,7 @@ impl Nonbasic {
         Ok(())
     }
 
-    fn remove(&mut self, var: index::Var) -> Result<(), invariant::Error> {
+    fn remove(&mut self, var: slot::Var) -> Result<(), invariant::Error> {
         let missing = invariant::Error {
             at: "nonbasic::remove",
         };
@@ -359,7 +359,7 @@ impl Nonbasic {
 
     // What the slot of a held matrix entry holds: its variable, its value's bits and whether it
     // points back at the entry; None while the entry is absent.
-    fn content(&self, entry: usize) -> Option<(Option<index::Var>, Option<u64>, bool)> {
+    fn content(&self, entry: usize) -> Option<(Option<slot::Var>, Option<u64>, bool)> {
         let slot = *self.slot.get(entry)?;
         if slot == Nonbasic::ABSENT {
             return None;
@@ -373,7 +373,7 @@ impl Nonbasic {
         ))
     }
 
-    fn span(column_start: &[u32], var: index::Var) -> Option<(usize, usize)> {
+    fn span(column_start: &[u32], var: slot::Var) -> Option<(usize, usize)> {
         let begin = *column_start.get(var.slot())? as usize;
         let end = *column_start.get(var.slot() + 1)? as usize;
 
@@ -442,7 +442,8 @@ impl Clone for Nonbasic {
 
 #[cfg(test)]
 mod tests {
-    use crate::index::{self, Key as _};
+    use crate::index::Key as _;
+    use crate::slot;
     use crate::sparse;
     use crate::state::nonbasic::Nonbasic;
     use crate::state::partition;
@@ -466,7 +467,7 @@ mod tests {
         rows: u32,
         structurals: u32,
         width: u32,
-    ) -> sparse::Lines<index::Var, f64> {
+    ) -> sparse::Lines<slot::Var, f64> {
         sparse::Lines::from_lines((0..rows).map(|_| {
             let mut columns: Vec<u32> = (0..rng.below(width + 1))
                 .map(|_| rng.below(structurals))
@@ -475,19 +476,19 @@ mod tests {
             columns.dedup();
             columns
                 .into_iter()
-                .map(|column| (index::Var::from_slot(column), f64::from(rng.below(7)) - 3.0))
+                .map(|column| (slot::Var::from_slot(column), f64::from(rng.below(7)) - 3.0))
                 .collect::<Vec<_>>()
         }))
     }
 
     fn agrees_everywhere(
         nonbasic: &Nonbasic,
-        by_row: &sparse::Lines<index::Var, f64>,
+        by_row: &sparse::Lines<slot::Var, f64>,
         partition: &partition::Partition,
     ) -> bool {
         (0..by_row.count()).all(|row| {
             nonbasic
-                .agrees(index::Row::from_slot(row), by_row, partition)
+                .agrees(slot::Row::from_slot(row), by_row, partition)
                 .unwrap()
         })
     }
@@ -505,8 +506,8 @@ mod tests {
             assert!(agrees_everywhere(&nonbasic, &by_row, &partition));
 
             for _ in 0..400 {
-                let position = index::Position::from_slot(rng.below(rows));
-                let entering = index::Var::from_slot(rng.below(structurals + rows));
+                let position = slot::Position::from_slot(rng.below(rows));
+                let entering = slot::Var::from_slot(rng.below(structurals + rows));
                 if partition.is_basic(entering).unwrap() {
                     continue;
                 }
@@ -521,7 +522,7 @@ mod tests {
             refilled.refill(&partition).unwrap();
             assert!(agrees_everywhere(&refilled, &by_row, &partition));
             assert_eq!(refilled, nonbasic);
-            let kept = (0..rows).any(|row| nonbasic.keeps(index::Row::from_slot(row)));
+            let kept = (0..rows).any(|row| nonbasic.keeps(slot::Row::from_slot(row)));
             assert!(kept, "{rows} rows, none kept");
             assert!(nonbasic.take_upkeep() > 0);
             assert_eq!(nonbasic.take_upkeep(), 0);
@@ -533,12 +534,12 @@ mod tests {
     #[test]
     fn exchanging_a_basic_structural_in_again_is_an_invariant_error() {
         let by_row = sparse::Lines::from_lines([(0..40)
-            .map(|column| (index::Var::from_slot(column), 1.0))
+            .map(|column| (slot::Var::from_slot(column), 1.0))
             .collect::<Vec<_>>()]);
         let mut nonbasic = Nonbasic::new(&by_row, 40);
-        let (column, logical) = (index::Var::from_slot(0), index::Var::from_slot(40));
+        let (column, logical) = (slot::Var::from_slot(0), slot::Var::from_slot(40));
 
-        assert!(nonbasic.keeps(index::Row::from_slot(0)));
+        assert!(nonbasic.keeps(slot::Row::from_slot(0)));
         nonbasic.exchange(column, logical).unwrap();
         assert!(nonbasic.exchange(column, logical).is_err());
     }
@@ -548,7 +549,7 @@ mod tests {
     #[test]
     fn equality_compares_what_each_slot_holds() {
         let by_row = sparse::Lines::from_lines([(0..40)
-            .map(|column| (index::Var::from_slot(column), f64::from(column) + 1.0))
+            .map(|column| (slot::Var::from_slot(column), f64::from(column) + 1.0))
             .collect::<Vec<_>>()]);
         let nonbasic = Nonbasic::new(&by_row, 40);
 

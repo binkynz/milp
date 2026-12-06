@@ -10,7 +10,7 @@ use crate::index::Key as _;
 #[cfg(any(test, debug_assertions))]
 use crate::scale;
 use crate::sparse::scattered;
-use crate::{hash, index, invariant, state, tolerance};
+use crate::{hash, index, invariant, slot, state, tolerance};
 
 // Diagnostics of the pivots themselves: the work of the x_B and d updates, a digest of the path,
 // and how many pivots barely moved the dual objective. The objective that test compares with is
@@ -52,7 +52,7 @@ impl Trace {
     pub(crate) fn pivoted(
         &mut self,
         state: &state::State,
-        (position, leaving, entering): (index::Position, index::Var, index::Var),
+        (position, leaving, entering): (slot::Position, slot::Var, slot::Var),
         step: f64,
         gain: f64,
     ) -> Result<(), invariant::Error> {
@@ -152,7 +152,7 @@ impl Sample {
         for draw in 0..tolerance::SAMPLE_POSITIONS {
             let hash = hash::SplitMix::mix(tolerance::SAMPLE_SEED ^ pivots ^ draw);
             let slot = u32::try_from(hash % u64::from(self.rows)).unwrap_or(0);
-            let position = index::Position::from_slot(slot);
+            let position = slot::Position::from_slot(slot);
 
             vectors.unit.clear();
             vectors.unit.add(position, 1.0, scattered::Mode::Sparse)?;
@@ -195,10 +195,10 @@ impl Sample {
 #[cfg(any(test, debug_assertions))]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Audit {
-    rows: scattered::Scattered<index::Row>,
-    solved: scattered::Scattered<index::Position>,
-    positions: scattered::Scattered<index::Position>,
-    duals: scattered::Scattered<index::Row>,
+    rows: scattered::Scattered<slot::Row>,
+    solved: scattered::Scattered<slot::Position>,
+    positions: scattered::Scattered<slot::Position>,
+    duals: scattered::Scattered<slot::Row>,
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -378,8 +378,8 @@ impl Audit {
 // Scratch vectors reserved for unbiased exact-weight sampling.
 #[derive(Clone, Debug, PartialEq)]
 struct SampleVectors {
-    unit: scattered::Scattered<index::Position>,
-    rho: scattered::Scattered<index::Row>,
+    unit: scattered::Scattered<slot::Position>,
+    rho: scattered::Scattered<slot::Row>,
 }
 
 #[cfg(test)]
@@ -391,7 +391,7 @@ mod tests {
     use crate::index::Key as _;
     use crate::model::builder::{self, fixture};
     use crate::sparse::scattered;
-    use crate::{bound, index, outcome, row, solve, tolerance};
+    use crate::{bound, outcome, row, slot, solve, tolerance};
 
     // ±2^40 coefficients cancelling down to O(1) leave O(2^40 * eps) rounding difference between
     // a carried iterate and a fresh solve: Audit::carried must allow for the cancelled magnitude
@@ -468,8 +468,8 @@ mod tests {
             .check(&mut inverse, scaling, &mut state, &tolerances)
             .unwrap();
 
-        let x_var = index::Var::from_slot(0);
-        let u_var = index::Var::from_slot(4);
+        let x_var = slot::Var::from_slot(0);
+        let u_var = slot::Var::from_slot(4);
         let pos = match state.partition().status(x_var).unwrap() {
             crate::state::partition::Status::Basic(pos) => pos,
             other => panic!("expected x basic, got {other:?}"),

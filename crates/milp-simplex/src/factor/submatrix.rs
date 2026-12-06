@@ -9,7 +9,7 @@
 
 use crate::factor::{arena, eta, upper};
 use crate::index::Key as _;
-use crate::{index, invariant, tolerance};
+use crate::{index, invariant, slot, tolerance};
 
 // The active entries, stored by row with their values and by position as a pattern. Each entry
 // records the slot of its twin in the other line, so a position's values are read through its
@@ -18,9 +18,9 @@ use crate::{index, invariant, tolerance};
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Submatrix {
     // (position, value, slot in the position's pattern)
-    rows: arena::Arena<index::Row, (index::Position, f64, u32)>,
+    rows: arena::Arena<slot::Row, (slot::Position, f64, u32)>,
     // (row, slot in the row)
-    columns: arena::Arena<index::Position, (index::Row, u32)>,
+    columns: arena::Arena<slot::Position, (slot::Row, u32)>,
     nonzeros: u64,
 }
 
@@ -33,7 +33,7 @@ pub(crate) struct Submatrix {
 // acceptable.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Maxima {
-    columns: index::Vec<index::Position, Maximum>,
+    columns: index::Vec<slot::Position, Maximum>,
     read: u64,
 }
 
@@ -45,12 +45,12 @@ pub(crate) struct Maxima {
 // the pivot searches' scans that steer the refactorisation schedule.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Step {
-    pivot_row: Vec<(index::Position, f64, u32)>,
-    pivot_column: Vec<(index::Row, u32)>,
-    fills: Vec<(index::Position, f64)>,
-    drops: Vec<(index::Position, u32)>,
-    touched_rows: Vec<index::Row>,
-    touched_columns: Vec<index::Position>,
+    pivot_row: Vec<(slot::Position, f64, u32)>,
+    pivot_column: Vec<(slot::Row, u32)>,
+    fills: Vec<(slot::Position, f64)>,
+    drops: Vec<(slot::Position, u32)>,
+    touched_rows: Vec<slot::Row>,
+    touched_columns: Vec<slot::Position>,
     eliminated: u64,
 }
 
@@ -82,8 +82,8 @@ impl Submatrix {
 
     pub(crate) fn insert(
         &mut self,
-        row: index::Row,
-        position: index::Position,
+        row: slot::Row,
+        position: slot::Position,
         value: f64,
     ) -> Result<(), invariant::Error> {
         let missing = invariant::Error {
@@ -98,19 +98,19 @@ impl Submatrix {
         Ok(())
     }
 
-    pub(crate) fn row(&self, row: index::Row) -> Option<&[(index::Position, f64, u32)]> {
+    pub(crate) fn row(&self, row: slot::Row) -> Option<&[(slot::Position, f64, u32)]> {
         self.rows.line(row)
     }
 
-    pub(crate) fn column(&self, position: index::Position) -> Option<&[(index::Row, u32)]> {
+    pub(crate) fn column(&self, position: slot::Position) -> Option<&[(slot::Row, u32)]> {
         self.columns.line(position)
     }
 
-    pub(crate) fn row_length(&self, row: index::Row) -> Option<u32> {
+    pub(crate) fn row_length(&self, row: slot::Row) -> Option<u32> {
         self.rows.length(row)
     }
 
-    pub(crate) fn column_length(&self, position: index::Position) -> Option<u32> {
+    pub(crate) fn column_length(&self, position: slot::Position) -> Option<u32> {
         self.columns.length(position)
     }
 
@@ -120,8 +120,8 @@ impl Submatrix {
     #[inline]
     pub(crate) fn at(
         &self,
-        position: index::Position,
-        (row, slot): (index::Row, u32),
+        position: slot::Position,
+        (row, slot): (slot::Row, u32),
     ) -> Option<f64> {
         let &(owner, value, _) = self.row(row)?.get(slot as usize)?;
 
@@ -131,8 +131,8 @@ impl Submatrix {
     #[inline]
     pub(crate) fn at_with_row_length(
         &self,
-        position: index::Position,
-        (row, slot): (index::Row, u32),
+        position: slot::Position,
+        (row, slot): (slot::Row, u32),
     ) -> Option<(f64, u32)> {
         let line = self.row(row)?;
         let &(owner, value, _) = line.get(slot as usize)?;
@@ -141,7 +141,7 @@ impl Submatrix {
         (owner == position).then_some((value, len))
     }
 
-    pub(crate) fn value(&self, row: index::Row, position: index::Position) -> Option<f64> {
+    pub(crate) fn value(&self, row: slot::Row, position: slot::Position) -> Option<f64> {
         let &entry = self
             .column(position)?
             .iter()
@@ -156,10 +156,7 @@ impl Submatrix {
     pub(crate) fn linked(&self, size: u32) -> bool {
         let mut counted = 0_u64;
         let links_ok = (0..size).all(|line| {
-            let (row, position) = (
-                index::Row::from_slot(line),
-                index::Position::from_slot(line),
-            );
+            let (row, position) = (slot::Row::from_slot(line), slot::Position::from_slot(line));
 
             self.row(row).is_some_and(|entries| {
                 counted = counted.saturating_add(entries.len() as u64);
@@ -180,7 +177,7 @@ impl Submatrix {
     }
 
     // The largest magnitude in the position, and how many entries finding it read.
-    fn column_max(&self, position: index::Position) -> Option<(f64, u64)> {
+    fn column_max(&self, position: slot::Position) -> Option<(f64, u64)> {
         let column = self.column(position)?;
         let max = column.iter().try_fold(0.0, |max: f64, &entry| {
             Some(max.max(self.at(position, entry)?.abs()))
@@ -194,8 +191,8 @@ impl Submatrix {
     // behind must go before anything reads the position again.
     fn unlink_row(
         &mut self,
-        row: index::Row,
-        position: index::Position,
+        row: slot::Row,
+        position: slot::Position,
     ) -> Result<(f64, u32, u64), invariant::Error> {
         let missing = invariant::Error {
             at: "submatrix::unlink_row",
@@ -214,9 +211,9 @@ impl Submatrix {
     // the row is not searched. A slot that holds another position's entry is an invariant error.
     fn unlink_row_at(
         &mut self,
-        row: index::Row,
+        row: slot::Row,
         slot: u32,
-        position: index::Position,
+        position: slot::Position,
     ) -> Result<(f64, u32), invariant::Error> {
         let missing = invariant::Error {
             at: "submatrix::unlink_row",
@@ -246,9 +243,9 @@ impl Submatrix {
     // another row's entry is an invariant error.
     fn unlink_column_at(
         &mut self,
-        position: index::Position,
+        position: slot::Position,
         slot: u32,
-        row: index::Row,
+        row: slot::Row,
     ) -> Result<(), invariant::Error> {
         let missing = invariant::Error {
             at: "submatrix::unlink_column",
@@ -276,11 +273,7 @@ impl Submatrix {
         Ok(())
     }
 
-    fn clear(
-        &mut self,
-        row: index::Row,
-        position: index::Position,
-    ) -> Result<(), invariant::Error> {
+    fn clear(&mut self, row: slot::Row, position: slot::Position) -> Result<(), invariant::Error> {
         let dropped = u64::from(self.rows.length(row).unwrap_or(0));
         self.nonzeros = self.nonzeros.saturating_sub(dropped);
         self.rows.clear(row)?;
@@ -303,7 +296,7 @@ impl Maxima {
     // Reads the position's entries only when no step has left its maximum known.
     pub(crate) fn know(
         &mut self,
-        position: index::Position,
+        position: slot::Position,
         matrix: &Submatrix,
     ) -> Result<f64, invariant::Error> {
         let missing = invariant::Error { at: "maxima::know" };
@@ -319,7 +312,7 @@ impl Maxima {
         Ok(value)
     }
 
-    pub(crate) fn known(&self, position: index::Position) -> Option<f64> {
+    pub(crate) fn known(&self, position: slot::Position) -> Option<f64> {
         match self.columns.get(position)? {
             Maximum::Known(value) => Some(*value),
             Maximum::Stale => None,
@@ -336,7 +329,7 @@ impl Maxima {
     #[inline]
     fn change(
         &mut self,
-        position: index::Position,
+        position: slot::Position,
         old: f64,
         new: f64,
     ) -> Result<(), invariant::Error> {
@@ -363,8 +356,8 @@ impl Maxima {
 // The row and column position chosen as the pivot of one elimination step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Pivot {
-    pub(crate) row: index::Row,
-    pub(crate) position: index::Position,
+    pub(crate) row: slot::Row,
+    pub(crate) position: slot::Position,
 }
 
 // The triangular factors appended to during one elimination step.
@@ -391,11 +384,11 @@ impl Step {
         std::mem::take(&mut self.eliminated)
     }
 
-    pub(crate) fn touched_rows(&self) -> &[index::Row] {
+    pub(crate) fn touched_rows(&self) -> &[slot::Row] {
         &self.touched_rows
     }
 
-    pub(crate) fn touched_columns(&self) -> &[index::Position] {
+    pub(crate) fn touched_columns(&self) -> &[slot::Position] {
         &self.touched_columns
     }
 
@@ -460,7 +453,7 @@ impl Step {
         &mut self,
         matrix: &mut Submatrix,
         maxima: &mut Maxima,
-        below: index::Row,
+        below: slot::Row,
         multiplier: f64,
         workspace: &mut Workspace,
     ) -> Result<(), invariant::Error> {
@@ -580,12 +573,12 @@ enum Maximum {
 mod tests {
     use super::Submatrix;
     use crate::index::Key as _;
-    use crate::{index, invariant};
+    use crate::{invariant, slot};
 
     fn unlink_column(
         matrix: &mut Submatrix,
-        position: index::Position,
-        row: index::Row,
+        position: slot::Position,
+        row: slot::Row,
     ) -> Result<u64, invariant::Error> {
         let missing = invariant::Error {
             at: "submatrix::unlink_column",
@@ -610,8 +603,8 @@ mod tests {
         ] {
             matrix
                 .insert(
-                    index::Row::from_slot(row),
-                    index::Position::from_slot(position),
+                    slot::Row::from_slot(row),
+                    slot::Position::from_slot(position),
                     value,
                 )
                 .unwrap();
@@ -624,7 +617,7 @@ mod tests {
     // refused.
     #[test]
     fn unlinking_at_the_patterns_slot_is_unlinking_by_search() {
-        let (row, position) = (index::Row::from_slot(0), index::Position::from_slot(1));
+        let (row, position) = (slot::Row::from_slot(0), slot::Position::from_slot(1));
         let mut searched = filled();
         let mut slotted = filled();
         let &(_, slot) = slotted
@@ -649,7 +642,7 @@ mod tests {
 
     #[test]
     fn unlinking_column_at_the_rows_slot_is_unlinking_by_search() {
-        let (row, position) = (index::Row::from_slot(0), index::Position::from_slot(1));
+        let (row, position) = (slot::Row::from_slot(0), slot::Position::from_slot(1));
         let mut searched = filled();
         let mut slotted = filled();
         let &(_, _, in_column) = slotted

@@ -152,14 +152,14 @@ mod tests {
             Terms::from_values([(x, 1), (y, 0)]),
             Err(Error::Coefficient {
                 column: y,
-                error: coefficient::Error::Zero,
+                error: coefficient::Error::ZeroCoefficient,
             })
         );
         assert_eq!(
             Terms::from_values([(y, i64::MAX)]),
             Err(Error::Coefficient {
                 column: y,
-                error: coefficient::Error::OutOfRange { value: i64::MAX },
+                error: coefficient::Error::CoefficientOutOfRange { value: i64::MAX },
             })
         );
         assert_eq!(

@@ -16,14 +16,9 @@ categories = ["algorithms", "mathematics", "science"]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
-[features]
-default = ["mps"]
-mps = ["dep:milp-format"]
-
 [dependencies]
-milp-core.workspace = true
+milp-core = { workspace = true, features = ["bigint"] }
 milp-exact = { workspace = true, features = ["bigint"] }
-milp-format = { workspace = true, optional = true }
 milp-simplex.workspace = true
 num-bigint.workspace = true
 num-rational.workspace = true
@@ -31,17 +26,12 @@ num-traits.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+milp-format.workspace = true
 proptest.workspace = true
-
-[[test]]
-name = "mps_raw"
-path = "tests/mps_raw.rs"
-required-features = ["mps"]
 
 [[test]]
 name = "netlib_gate"
 path = "tests/netlib_gate.rs"
-required-features = ["mps"]
 
 [lints]
 workspace = true

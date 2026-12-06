@@ -4,7 +4,7 @@ use crate::counter;
 use crate::dual::acceptance;
 use crate::index::Key as _;
 use crate::state::partition;
-use crate::{index, invariant, scale, state};
+use crate::{invariant, scale, slot, state};
 
 // The model-unit dual check at each accepted optimum whose vertex passed. With the active
 // objective scaled by 2^-s and every variable's box by 2^-p, its model-unit reduced cost is
@@ -176,7 +176,7 @@ impl Finding {
         };
 
         for slot in 0..partition.vars() {
-            let var = index::Var::from_slot(slot);
+            let var = slot::Var::from_slot(slot);
             let status = partition.status(var)?;
             if matches!(status, partition::Status::Basic(_)) || domain.fixed(var)? {
                 continue;
@@ -219,7 +219,7 @@ impl Finding {
     fn rounding(
         state: &state::State,
         scaling: &scale::Scaling,
-        var: index::Var,
+        var: slot::Var,
     ) -> Result<(f64, u64), invariant::Error> {
         let price = state.price();
         let mut magnitude = state.costs().working(var)?.abs();
@@ -277,9 +277,10 @@ impl Finding {
 #[cfg(test)]
 mod tests {
     use crate::dual::{acceptance, unscaled};
-    use crate::index::{self, Key as _};
+    use crate::index::Key as _;
     use crate::model::builder;
     use crate::model::builder::fixture::{between, bounds, terms};
+    use crate::slot;
     use crate::{counter, scale, state};
 
     const TOLERANCE: f64 = 1e-7;
@@ -311,7 +312,7 @@ mod tests {
     // The slack basis's reduced costs are the scaled costs themselves.
     fn slack_prices(state: &mut state::State) {
         for slot in 0..4 {
-            let var = index::Var::from_slot(slot);
+            let var = slot::Var::from_slot(slot);
             let cost = state.costs().base(var).unwrap();
             state.set_reduced(var, cost).unwrap();
         }
@@ -363,7 +364,7 @@ mod tests {
     fn a_reduced_cost_on_the_right_side_passes_whatever_its_size() {
         let (mut state, scaling) = priced(1 << 40);
         slack_prices(&mut state);
-        state.set_reduced(index::Var::from_slot(1), 1e-12).unwrap();
+        state.set_reduced(slot::Var::from_slot(1), 1e-12).unwrap();
         let mut unscaled = unscaled::Unscaled::default();
         assert_eq!(
             unscaled
@@ -425,7 +426,7 @@ mod tests {
         let (mut state, scaling) = priced(1000);
         let scaling = scaling.with_least(-3);
         slack_prices(&mut state);
-        state.set_reduced(index::Var::from_slot(1), -2e-7).unwrap();
+        state.set_reduced(slot::Var::from_slot(1), -2e-7).unwrap();
         let mut unscaled = unscaled::Unscaled::default();
         let ruling = unscaled
             .check(&state, &scaling, TOLERANCE, acceptance::Branch::Full, false)
@@ -451,13 +452,13 @@ mod tests {
         slack_prices(&mut state);
         let wide = (f64::INFINITY, 0.0);
         state
-            .set_reduced(index::Var::from_slot(1), -f64::MIN_POSITIVE)
+            .set_reduced(slot::Var::from_slot(1), -f64::MIN_POSITIVE)
             .unwrap();
         let found = unscaled::Finding::of(&state, &scaling, 62, TOLERANCE, wide).unwrap();
         assert!(!found.failed());
 
         state
-            .set_reduced(index::Var::from_slot(1), -scale::Scaling::power(-40))
+            .set_reduced(slot::Var::from_slot(1), -scale::Scaling::power(-40))
             .unwrap();
         let found = unscaled::Finding::of(&state, &scaling, 62, TOLERANCE, wide).unwrap();
         assert_eq!(found.failing, 1);
@@ -473,11 +474,11 @@ mod tests {
     fn a_failing_reduced_cost_within_its_rounding_does_not_act() {
         let (mut state, scaling) = priced(1 << 40);
         slack_prices(&mut state);
-        let var = index::Var::from_slot(0);
+        let var = slot::Var::from_slot(0);
         let cost = state.costs().base(var).unwrap();
         assert_eq!(cost, scale::Scaling::power(10));
         for slot in 1..4 {
-            state.set_reduced(index::Var::from_slot(slot), 0.0).unwrap();
+            state.set_reduced(slot::Var::from_slot(slot), 0.0).unwrap();
         }
         // x1 at its lower side with a working cost of 2^10 but a d̃ of −2^-33: wrong-signed beyond the
         // tolerance in model units, and within 2^20 · u · 2^10 = 2^-22 of its rounding.
@@ -496,10 +497,10 @@ mod tests {
         let (mut state, scaling) = priced(1 << 40);
         slack_prices(&mut state);
         for slot in 1..4 {
-            state.set_reduced(index::Var::from_slot(slot), 0.0).unwrap();
+            state.set_reduced(slot::Var::from_slot(slot), 0.0).unwrap();
         }
         state
-            .set_reduced(index::Var::from_slot(0), -scale::Scaling::power(-33))
+            .set_reduced(slot::Var::from_slot(0), -scale::Scaling::power(-33))
             .unwrap();
         let mut unscaled = unscaled::Unscaled::default();
         let ruling = unscaled
@@ -520,13 +521,13 @@ mod tests {
         let (mut state, scaling) = priced(1 << 40);
         slack_prices(&mut state);
         for slot in 2..4 {
-            state.set_reduced(index::Var::from_slot(slot), 0.0).unwrap();
+            state.set_reduced(slot::Var::from_slot(slot), 0.0).unwrap();
         }
         // d̃_1 = −2^-39 on x1 (working cost −2^-30, while largest working cost on x0 is 2^10,
         // `exponent = 30`, `margin = 18`): exceeds the x0 ulp floor (2^-42) and its own rounding
         // bound (2^-62), asking for `lowered = 13 < 30 - (margin - 4) = 16`, so `check` clamps.
         state
-            .set_reduced(index::Var::from_slot(1), -scale::Scaling::power(-39))
+            .set_reduced(slot::Var::from_slot(1), -scale::Scaling::power(-39))
             .unwrap();
         let mut unscaled = unscaled::Unscaled::default();
         let ruling = unscaled

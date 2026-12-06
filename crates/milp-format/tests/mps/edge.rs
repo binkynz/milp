@@ -1,5 +1,6 @@
+use milp_core::raw;
 use milp_exact::decimal;
-use milp_format::{instance, mps};
+use milp_format::mps;
 
 fn read_back(text: &str) -> (mps::Mps, mps::Mps) {
     let parsed = mps::Mps::parse(text).unwrap();
@@ -10,9 +11,21 @@ fn read_back(text: &str) -> (mps::Mps, mps::Mps) {
 
 #[test]
 fn refuses_to_write_an_empty_column_when_there_is_no_row() {
-    let mut instance = instance::Instance::new("bare");
-    instance.column("x0", 0, 0, instance::Kind::Continuous);
-    let written = mps::Mps::from_instance(&instance);
+    let raw_model = raw::RawModel::new(
+        "bare",
+        vec![raw::RawColumn::new(
+            "x0",
+            raw::RawVarKind::Continuous,
+            raw::RawBounds::new(
+                Some(decimal::Decimal::integer(0)),
+                Some(decimal::Decimal::integer(0)),
+            ),
+        )],
+        Vec::new(),
+        Vec::new(),
+    )
+    .unwrap();
+    let written = mps::from_raw(&raw_model).unwrap();
 
     assert!(matches!(
         written.text(),
@@ -27,23 +40,35 @@ fn refuses_to_write_an_empty_column_when_there_is_no_row() {
 
 #[test]
 fn writes_a_file_with_no_rows_and_no_columns() {
-    let written = mps::Mps::from_instance(&instance::Instance::new("nothing"));
+    let raw_model = raw::RawModel::new("nothing", Vec::new(), Vec::new(), Vec::new()).unwrap();
+    let written = mps::from_raw(&raw_model).unwrap();
     let read = mps::Mps::parse(&written.text().unwrap()).unwrap();
 
     assert_eq!(read, written);
-    assert_eq!(read.instance().unwrap(), instance::Instance::new("nothing"));
+    assert_eq!(mps::to_raw(&read).unwrap(), raw_model);
 }
 
 #[test]
 fn writes_an_empty_column_on_an_empty_objective() {
-    let mut instance = instance::Instance::new("idle");
-    instance.column("x0", -3, 5, instance::Kind::Integer);
-    instance.objective("cost", []);
-    let written = mps::Mps::from_instance(&instance);
+    let raw_model = raw::RawModel::new(
+        "idle",
+        vec![raw::RawColumn::new(
+            "x0",
+            raw::RawVarKind::Integer,
+            raw::RawBounds::new(
+                Some(decimal::Decimal::integer(-3)),
+                Some(decimal::Decimal::integer(5)),
+            ),
+        )],
+        Vec::new(),
+        vec![raw::RawObjective::minimize("cost", Vec::new())],
+    )
+    .unwrap();
+    let written = mps::from_raw(&raw_model).unwrap();
     let read = mps::Mps::parse(&written.text().unwrap()).unwrap();
 
     assert_eq!(read, written);
-    assert_eq!(read.instance().unwrap(), instance);
+    assert_eq!(mps::to_raw(&read).unwrap(), raw_model);
 }
 
 #[test]
@@ -120,20 +145,26 @@ BOUNDS
  LO BND       X         0
 ENDATA
 ";
-    let instance = mps::Mps::parse(text).unwrap().instance().unwrap();
+    let raw_model = mps::to_raw(&mps::Mps::parse(text).unwrap()).unwrap();
     assert_eq!(
-        instance
+        raw_model
             .columns
             .iter()
-            .map(|column| (column.lower, column.upper))
+            .map(|column| (
+                column.bounds.lower().cloned(),
+                column.bounds.upper().cloned()
+            ))
             .collect::<Vec<_>>(),
-        vec![(0, -2)]
+        vec![(
+            Some(decimal::Decimal::integer(0)),
+            Some(decimal::Decimal::integer(-2))
+        )]
     );
 
-    let written = mps::Mps::from_instance(&instance);
+    let written = mps::from_raw(&raw_model).unwrap();
     let read = mps::Mps::parse(&written.text().unwrap()).unwrap();
     assert_eq!(read, written);
-    assert_eq!(read.instance().unwrap(), instance);
+    assert_eq!(mps::to_raw(&read).unwrap(), raw_model);
 }
 
 // Columns BND and 5 on one objective row, with the given RHS, ranges and bounds.
@@ -154,12 +185,12 @@ fn hand_built(
     let columns = vec![
         mps::Column {
             name: "BND".to_owned(),
-            kind: instance::Kind::Continuous,
+            kind: raw::RawVarKind::Continuous,
             entries: vec![one(0)],
         },
         mps::Column {
             name: "5".to_owned(),
-            kind: instance::Kind::Continuous,
+            kind: raw::RawVarKind::Continuous,
             entries: [vec![one(0)], entries].concat(),
         },
     ];

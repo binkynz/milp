@@ -22,8 +22,9 @@ Contributor and coding-agent guide for `milp` (`https://github.com/binkynz/milp`
    3. workspace `milp_*` crates (import the module, not the leaf type, and reference items as
       `module::Type`)
    4. `crate` / `super`
-5. **Documentation without a `docs/` directory:** Do not create a `docs/` directory. All 6 published
-   crates (`milp`, `milp-exact`, `milp-simplex`, `milp-format`, `milp-core`, `milp-search`) enforce
+5. **Documentation without a `docs/` directory:** Do not create a `docs/` directory. All 9 published
+   crates (`milp`, `milp-exact`, `milp-core`, `milp-simplex`, `milp-format`, `milp-lp`,
+   `milp-presolve`, `milp-cuts`, `milp-mip`) enforce
    `#![warn(missing_docs)]` and `#![cfg_attr(docsrs, feature(doc_cfg))]`. Write natural, informative
    `//!` module docs explaining what the module does, key invariants/design choices, and full
    academic citations inline (`Author (Year). Title. Venue.`). Never use `Technique:` or
@@ -35,9 +36,11 @@ Contributor and coding-agent guide for `milp` (`https://github.com/binkynz/milp`
    artificially micro-splitting or adding 3rd-level nesting.
 7. **Keep `proptest-regressions/` intact:** Never delete committed `proptest-regressions/` files.
 8. **Crate boundaries:** Preserve the dependency boundaries in [ARCHITECTURE.md](ARCHITECTURE.md)
-   and enforced by `scripts/ci.sh` (`milp-exact` default zero deps; `milp-simplex` no `num-bigint`
-   or `milp-format`; `milp-format` no engine crates; `milp` default no `milp-format`/`flate2`/
-   `serde`/`clap`; no published crate depends on `milp-testkit` or `milp-cli`).
+   and enforced by `scripts/ci.sh` (`milp-exact` default zero deps; `milp-core` default zero
+   `num-bigint`/`milp-simplex`/`milp-format`; `milp-simplex` zero `num-bigint`/`milp-format`;
+   `milp-format` zero solver crates; `milp` default zero `milp-format`/`flate2`/`serde`/`clap`/
+   `rayon`/`tokio`; `milp-cli` zero `milp-testkit`/`proptest`/`milp-simplex`; no published crate
+   depends on `milp-testkit` or `milp-cli`).
 9. **Types, style & formality:** Prefer domain-named two-variant enums over bare `bool` flags and checked newtypes over raw primitives; keep zero permissive `[workspace.lints.clippy]` allows, flat cohesive modules without `foo::bar::Bar` stutter, `<= 4`-sub-struct lifecycle decomposition, `<= 7` function parameters, whole-value construction, and one unambiguous optimization vocabulary.
 10. **Commits & changelog:** Use Conventional Commits (`type(scope): subject`, `!` for breaking
    changes). Keep history linear — rebase or cherry-pick only, no merge commits. Record user-visible
@@ -61,13 +64,14 @@ Key local checks covered by CI:
   (plus `--document-private-items`) and per-crate/per-feature `cargo doc` + `cargo test --doc`.
 - **Tests:** `cargo nextest run --profile ci --cargo-profile ci --workspace --all-features`
   (release optimization with `debug-assertions = true` and `overflow-checks = true`), followed by
-  default-feature tests on the 6 published crates, fuzz corpus replay, and all runnable examples.
+  default-feature tests on the 9 published crates, fuzz corpus replay, and all runnable examples.
 - **Packaging & advisories:** `cargo package --list -p <crate>` on each publishable crate (every
   tarball ships `src/**`, `Cargo.toml`, `README.md`, `LICENSE-MIT`, `LICENSE-APACHE`, and crate
   `examples/**`, with zero test fixtures or `.mps`/`.mps.gz` files), `cargo deny check`, and
   `nix build` / `nix flake check`.
 - **Lockstep releases:** Workspace internal crates use exact `=` pins and publish in dependency
-  order: `milp-exact` → `milp-format` → `milp-simplex` → `milp-core` → `milp-search` → `milp`.
+  order: `milp-exact` → `milp-core` → `milp-simplex` → `milp-format` → `milp-lp` →
+  `milp-presolve` → `milp-cuts` → `milp-mip` → `milp`.
 
 Use a dedicated `CARGO_TARGET_DIR` when iterating alongside benchmarks, and never run heavy builds
 concurrently with wall-time benchmark sweeps. Never track `.mps` or `.mps.gz` fixtures in git.

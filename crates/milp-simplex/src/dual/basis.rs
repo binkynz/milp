@@ -97,8 +97,8 @@ mod fallback {
         use crate::dual::basis::fallback;
         use crate::dual::pivot;
         use crate::dual::{pricing, pricing_weight as weight};
-        use crate::index;
         use crate::index::Key as _;
+        use crate::slot;
         use crate::state::partition;
 
         #[test]
@@ -106,8 +106,8 @@ mod fallback {
             let mut p1 = partition::Partition::slack(3, 2);
             let mut p2 = p1.clone();
             p2.exchange(
-                index::Position::from_slot(0),
-                index::Var::from_slot(0),
+                slot::Position::from_slot(0),
+                slot::Var::from_slot(0),
                 partition::Status::Lower,
             )
             .unwrap();
@@ -121,8 +121,7 @@ mod fallback {
                 fallback::Fallback::Saved(arc) => Arc::as_ptr(arc),
                 _ => panic!("expected saved"),
             };
-            let change =
-                pivot::Change::new(index::Position::from_slot(0), index::Var::from_slot(0));
+            let change = pivot::Change::new(slot::Position::from_slot(0), slot::Var::from_slot(0));
             fb.changed(change);
 
             // Unshared: `save` reuses the same Arc allocation in place.
@@ -136,8 +135,8 @@ mod fallback {
             // Shared (held): `save` allocates a fresh snapshot and leaves the held snapshot untouched.
             let held = fb.clone();
             p1.exchange(
-                index::Position::from_slot(1),
-                index::Var::from_slot(1),
+                slot::Position::from_slot(1),
+                slot::Var::from_slot(1),
                 partition::Status::Upper,
             )
             .unwrap();
@@ -165,7 +164,7 @@ mod pivoting {
     use crate::dual::{inverse, iteration, pivot, trust, workspace};
     use crate::dual::{pricing, pricing_weight as weight};
     use crate::factor::policy;
-    use crate::{index, invariant, scale, state, tolerance};
+    use crate::{invariant, scale, slot, state, tolerance};
 
     // One pivot's work on the factored basis: the pivot row, the entering column, the columns the
     // weight update and the flips need, and the exchange that ends it.
@@ -201,7 +200,7 @@ mod pivoting {
         // under steepest edge.
         pub(crate) fn btran(
             self,
-            position: index::Position,
+            position: slot::Position,
         ) -> Result<weight::Refresh, invariant::Error> {
             self.workspace.btran_unit(self.inverse, position)?;
             let touched = self.inverse.last_touched();
@@ -216,7 +215,7 @@ mod pivoting {
             self,
             scaling: &scale::Scaling,
             state: &state::State,
-            position: index::Position,
+            position: slot::Position,
         ) -> Result<(), invariant::Error> {
             self.workspace.price(scaling, state)?;
             if self.pricing.mode() == pricing::Mode::Devex {
@@ -237,7 +236,7 @@ mod pivoting {
             self,
             scaling: &scale::Scaling,
             state: &state::State,
-            position: index::Position,
+            position: slot::Position,
         ) -> Result<(), invariant::Error> {
             let before = self.workspace.priced_total();
             let reset_work = if self.pricing.mode() == pricing::Mode::Devex {
@@ -272,8 +271,8 @@ mod pivoting {
         pub(crate) fn column(
             self,
             scaling: &scale::Scaling,
-            position: index::Position,
-            entering: index::Var,
+            position: slot::Position,
+            entering: slot::Var,
         ) -> Result<f64, invariant::Error> {
             self.workspace
                 .ftran_entering(self.inverse, scaling, entering)?;
@@ -293,7 +292,7 @@ mod pivoting {
             self,
             scaling: &scale::Scaling,
             state: &state::State,
-            flips: &[index::Var],
+            flips: &[slot::Var],
         ) -> Result<(), invariant::Error> {
             let (tau_work, tau_nnz) = if self.pricing.mode() == pricing::Mode::Dse {
                 self.workspace.ftran_tau(self.inverse)?;
@@ -323,9 +322,9 @@ mod pivoting {
         // objective gain the work account weighs.
         pub(crate) fn exchange(
             self,
-            position: index::Position,
-            leaving: index::Var,
-            (entering, gain): (index::Var, f64),
+            position: slot::Position,
+            leaving: slot::Var,
+            (entering, gain): (slot::Var, f64),
         ) -> Result<Option<policy::Reason>, invariant::Error> {
             self.fallback
                 .changed(pivot::Change::new(position, entering));
@@ -369,7 +368,7 @@ mod verification {
     use crate::dual::{basis, inverse, iteration, pivot, pricing, recompute, trust, workspace};
     use crate::factor::{self, policy, route};
     use crate::index::Key as _;
-    use crate::{counter, index, invariant, outcome, scale, state, tolerance};
+    use crate::{counter, invariant, outcome, scale, slot, state, tolerance};
 
     // Rebuilding the factored basis and deciding whether the iterate on it can be trusted: the
     // refactorisation, the checks after it, the way back from a singular basis, and the
@@ -510,7 +509,7 @@ mod verification {
             state: &mut state::State,
             scaling: &scale::Scaling,
             counters: &mut counter::Counters,
-            position: index::Position,
+            position: slot::Position,
         ) -> Result<iteration::Work, invariant::Error> {
             let Some(refactored) =
                 self.refactor(state, scaling, counters, Some(policy::Reason::Cut), None)?
@@ -539,7 +538,7 @@ mod verification {
             state: &mut state::State,
             scaling: &scale::Scaling,
             counters: &mut counter::Counters,
-            first: index::Position,
+            first: slot::Position,
             count: u32,
         ) -> Result<iteration::Work, invariant::Error> {
             let Some(refactored) =
@@ -568,7 +567,7 @@ mod verification {
             state: &mut state::State,
             scaling: &scale::Scaling,
             counters: &mut counter::Counters,
-            first: index::Position,
+            first: slot::Position,
             count: u32,
         ) -> Result<iteration::Work, invariant::Error> {
             Rowwise::new(self).cuts(state, scaling, counters, first, count)
@@ -932,7 +931,7 @@ mod verification {
             state: &mut state::State,
             scaling: &scale::Scaling,
             counters: &mut counter::Counters,
-            first: index::Position,
+            first: slot::Position,
             count: u32,
         ) -> Result<iteration::Work, invariant::Error> {
             let missing = invariant::Error {
@@ -1024,7 +1023,7 @@ use crate::dual::{
 use crate::engine::settings;
 use crate::factor::policy;
 use crate::state::{domain, primal};
-use crate::{basis, counter, cut, index, invariant, outcome, scale, state, tolerance};
+use crate::{basis, counter, cut, invariant, outcome, scale, slot, state, tolerance};
 
 // Everything keyed by basis position: the factored basis, the vectors solved against it, the
 // steepest-edge weights, the from-scratch recomputation that keeps x, y and d honest, how far
@@ -1194,7 +1193,7 @@ impl Basis {
         &mut self,
         state: &state::State,
         allowance: domain::Allowance,
-        excluded: impl Fn(index::Position) -> bool,
+        excluded: impl Fn(slot::Position) -> bool,
     ) -> Result<Option<pivot::Leaving>, invariant::Error> {
         self.pricing.choose(state, allowance, excluded)
     }
@@ -1292,8 +1291,7 @@ impl Basis {
         {
             self.audit = trace::Audit::new(scaling.rows());
         }
-        let positions: Vec<index::Position> =
-            (0..count).map(|_| self.pricing.append(1.0)).collect();
+        let positions: Vec<slot::Position> = (0..count).map(|_| self.pricing.append(1.0)).collect();
         let (Some(&first), true) = (positions.first(), factored) else {
             return Ok(passes);
         };

@@ -9,7 +9,7 @@
 use std::cmp::Ordering;
 
 use crate::dual::pivot;
-use crate::{index, invariant};
+use crate::{index, invariant, slot};
 
 // The listed rows in a heap by score, for CHUZR on a large basis: the positions whose δ or
 // weight changed since they were keyed, to key again at the next CHUZR, and the listed positions
@@ -17,9 +17,9 @@ use crate::{index, invariant};
 #[derive(Debug, PartialEq)]
 pub(crate) struct Ranking {
     heap: Heap,
-    pending: index::Vec<index::Position, bool>,
-    dirty: Vec<index::Position>,
-    unordered: index::Vec<index::Position, bool>,
+    pending: index::Vec<slot::Position, bool>,
+    dirty: Vec<slot::Position>,
+    unordered: index::Vec<slot::Position, bool>,
     nans: u32,
     upkeep: Upkeep,
     frontier: Vec<usize>,
@@ -62,7 +62,7 @@ impl Ranking {
     }
 
     // The δ or the weight of `position` changed.
-    pub(crate) fn mark(&mut self, position: index::Position) -> Result<(), invariant::Error> {
+    pub(crate) fn mark(&mut self, position: slot::Position) -> Result<(), invariant::Error> {
         if !self.is_kept() {
             return Ok(());
         }
@@ -76,7 +76,7 @@ impl Ranking {
         Ok(())
     }
 
-    pub(crate) fn next_dirty(&mut self) -> Option<index::Position> {
+    pub(crate) fn next_dirty(&mut self) -> Option<slot::Position> {
         let position = self.dirty.pop()?;
         if let Some(pending) = self.pending.get_mut(position) {
             *pending = false;
@@ -118,7 +118,7 @@ impl Ranking {
     }
 
     // A row taken off the list; returns the work.
-    pub(crate) fn unlist(&mut self, position: index::Position) -> Result<u64, invariant::Error> {
+    pub(crate) fn unlist(&mut self, position: slot::Position) -> Result<u64, invariant::Error> {
         self.order(position, true)?;
         self.heap.remove(position)
     }
@@ -128,7 +128,7 @@ impl Ranking {
     // least as much. Returns the entries looked at as the work.
     pub(crate) fn top(
         &mut self,
-        excluded: impl Fn(index::Position) -> bool,
+        excluded: impl Fn(slot::Position) -> bool,
     ) -> (Option<(Entry, pivot::Tie)>, u64) {
         let mut work: u64 = 0;
         self.frontier.clear();
@@ -216,7 +216,7 @@ impl Ranking {
     }
 
     // Records whether the score of `position` is a number.
-    fn order(&mut self, position: index::Position, ordered: bool) -> Result<(), invariant::Error> {
+    fn order(&mut self, position: slot::Position, ordered: bool) -> Result<(), invariant::Error> {
         let unordered = self.unordered.get_mut(position).ok_or(invariant::Error {
             at: "ranking::order",
         })?;
@@ -260,7 +260,7 @@ impl Clone for Ranking {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Entry {
     score: f64,
-    var: index::Var,
+    var: slot::Var,
     leaving: pivot::Leaving,
 }
 
@@ -298,7 +298,7 @@ impl Entry {
         !self.score.is_nan()
     }
 
-    fn position(&self) -> index::Position {
+    fn position(&self) -> slot::Position {
         self.leaving.position
     }
 }
@@ -310,7 +310,7 @@ impl Entry {
 #[derive(Debug, PartialEq)]
 struct Heap {
     entries: Vec<Entry>,
-    slots: index::Vec<index::Position, Option<u32>>,
+    slots: index::Vec<slot::Position, Option<u32>>,
 }
 
 impl Heap {
@@ -363,7 +363,7 @@ impl Heap {
     }
 
     // Takes a position's entry out, if it has one.
-    fn remove(&mut self, position: index::Position) -> Result<u64, invariant::Error> {
+    fn remove(&mut self, position: slot::Position) -> Result<u64, invariant::Error> {
         let missing = invariant::Error { at: "heap::remove" };
         let Some(slot) = self.slots.get_mut(position).ok_or(missing)?.take() else {
             return Ok(0);
@@ -496,14 +496,14 @@ mod tests {
     use crate::dual::pivot;
     use crate::dual::pricing_ranking as ranking;
     use crate::hash;
-    use crate::index;
     use crate::index::Key as _;
+    use crate::slot;
 
     fn entry(slot: u32, score: f64) -> ranking::Entry {
-        let var = index::Var::from_slot(slot);
+        let var = slot::Var::from_slot(slot);
         ranking::Entry::new(
             pivot::Leaving {
-                position: index::Position::from_slot(slot),
+                position: slot::Position::from_slot(slot),
                 var,
                 infeasibility: 1.0,
             },
@@ -580,7 +580,7 @@ mod tests {
             let draw = hash::SplitMix::mix(u64::from(slot));
             match draw % 3 {
                 0 => {
-                    let _ = heap.remove(index::Position::from_slot(slot)).unwrap();
+                    let _ = heap.remove(slot::Position::from_slot(slot)).unwrap();
                 }
                 1 => {
                     let _ = heap.set(entry(slot, (draw % 11) as f64)).unwrap();
@@ -588,7 +588,7 @@ mod tests {
                 _ => {}
             }
         }
-        let _ = heap.remove(index::Position::from_slot(3)).unwrap();
+        let _ = heap.remove(slot::Position::from_slot(3)).unwrap();
         let left = drained(heap);
         assert!(
             left.windows(2)

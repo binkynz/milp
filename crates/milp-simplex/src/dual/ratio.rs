@@ -13,7 +13,7 @@ use std::ops::Range;
 use crate::counter;
 use crate::dual::{pivot, ratio_breakpoint as breakpoint, recovery};
 use crate::sparse::scattered;
-use crate::{index, invariant, scale, state, tolerance};
+use crate::{invariant, scale, slot, state, tolerance};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FlipWindow(u8);
@@ -33,8 +33,8 @@ impl FlipWindow {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Ratio {
     breakpoints: breakpoint::Breakpoints,
-    flips: Vec<index::Var>,
-    group: Vec<index::Var>,
+    flips: Vec<slot::Var>,
+    group: Vec<slot::Var>,
     // Σ |α_rj|·(u_j − l_j) over the entries below the pivot tolerance that the step would also
     // drive to a breakpoint.
     hidden: f64,
@@ -48,7 +48,7 @@ pub(crate) struct Ratio {
 // The leaving row and stepping parameters for one dual ratio test.
 #[cfg(test)]
 pub(crate) struct Request<'a> {
-    pub(crate) row: &'a scattered::Scattered<index::Var>,
+    pub(crate) row: &'a scattered::Scattered<slot::Var>,
     pub(crate) direction: f64,
     pub(crate) slope: f64,
     pub(crate) limits: Limits,
@@ -63,11 +63,11 @@ pub(crate) struct Params {
 }
 
 impl Ratio {
-    pub(crate) fn flips(&self) -> &[index::Var] {
+    pub(crate) fn flips(&self) -> &[slot::Var] {
         &self.flips
     }
 
-    pub(crate) fn group(&self) -> &[index::Var] {
+    pub(crate) fn group(&self) -> &[slot::Var] {
         &self.group
     }
 
@@ -100,7 +100,7 @@ impl Ratio {
         request: Request<'_>,
         state: &state::State,
         scaling: &scale::Scaling,
-        excluded: impl Fn(index::Var) -> bool,
+        excluded: impl Fn(slot::Var) -> bool,
     ) -> Result<Choice, invariant::Error> {
         let params = Params {
             direction: request.direction,
@@ -119,11 +119,11 @@ impl Ratio {
     // Same ratio test, fusing dense row tidying with Group-1 collection when `row` is untidy.
     pub(crate) fn choose_mut(
         &mut self,
-        row: &mut scattered::Scattered<index::Var>,
+        row: &mut scattered::Scattered<slot::Var>,
         params: Params,
         state: &state::State,
         scaling: &scale::Scaling,
-        excluded: impl Fn(index::Var) -> bool,
+        excluded: impl Fn(slot::Var) -> bool,
     ) -> Result<Choice, invariant::Error> {
         let window_slope =
             (self.flip_window.is_active() && row.values().len() >= 4096).then_some(params.slope);
@@ -145,12 +145,12 @@ impl Ratio {
 
     fn finish_choose(
         &mut self,
-        row: &scattered::Scattered<index::Var>,
+        row: &scattered::Scattered<slot::Var>,
         scan: breakpoint::Scan,
         params: Params,
         state: &state::State,
         scaling: &scale::Scaling,
-        excluded: impl Fn(index::Var) -> bool,
+        excluded: impl Fn(slot::Var) -> bool,
     ) -> Result<Choice, invariant::Error> {
         self.flips.clear();
         self.group.clear();
@@ -283,7 +283,7 @@ impl Ratio {
         scaling: &scale::Scaling,
         mut slope: f64,
         limits: Limits,
-        excluded: &impl Fn(index::Var) -> bool,
+        excluded: &impl Fn(slot::Var) -> bool,
     ) -> Option<Choice> {
         let mut start = 0;
         let mut passed_groups = 0_u32;
@@ -335,7 +335,7 @@ impl Ratio {
         scaling: &scale::Scaling,
         slope: f64,
         limits: Limits,
-        excluded: impl Fn(index::Var) -> bool,
+        excluded: impl Fn(slot::Var) -> bool,
     ) -> Choice {
         let mut slope = slope;
         let mut start = 0;
@@ -413,7 +413,7 @@ impl Ratio {
         &mut self,
         group: Range<usize>,
         strongest: Option<Strongest>,
-        excluded: &impl Fn(index::Var) -> bool,
+        excluded: &impl Fn(slot::Var) -> bool,
     ) -> Choice {
         let members = self
             .breakpoints
@@ -437,13 +437,13 @@ impl Ratio {
         &mut self,
         group: Range<usize>,
         flips: usize,
-        excluded: &impl Fn(index::Var) -> bool,
+        excluded: &impl Fn(slot::Var) -> bool,
     ) -> Choice {
         self.flips.truncate(flips);
         self.enter(group, excluded)
     }
 
-    fn enter(&mut self, group: Range<usize>, excluded: &impl Fn(index::Var) -> bool) -> Choice {
+    fn enter(&mut self, group: Range<usize>, excluded: &impl Fn(slot::Var) -> bool) -> Choice {
         let group = self.breakpoints.candidates().get(group).unwrap_or_default();
         let Some(&chosen) = Selection::chosen(group, excluded) else {
             self.flips.clear();
@@ -533,7 +533,7 @@ impl Limits {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Choice {
     Enter {
-        var: index::Var,
+        var: slot::Var,
         alpha: f64,
         step: f64,
     },
@@ -576,7 +576,7 @@ struct Selection;
 impl Selection {
     fn chosen<'c>(
         group: &'c [breakpoint::Candidate],
-        excluded: &impl Fn(index::Var) -> bool,
+        excluded: &impl Fn(slot::Var) -> bool,
     ) -> Option<&'c breakpoint::Candidate> {
         group
             .iter()
@@ -688,7 +688,7 @@ mod tests {
     use crate::dual::{ratio, ratio_breakpoint as breakpoint};
     use crate::index::Key as _;
     use crate::model::builder::{self, fixture};
-    use crate::{index, scale, tolerance};
+    use crate::{scale, slot, tolerance};
 
     // Any scaling serves: it only says whether a candidate's box is wide, which both walks ask alike.
     fn scaling() -> scale::Scaling {
@@ -749,7 +749,7 @@ mod tests {
                 .zip(vars)
                 .map(|((step, directed, width), var)| {
                     breakpoint::Candidate::new(
-                        index::Var::from_slot(var),
+                        slot::Var::from_slot(var),
                         directed,
                         directed,
                         (step * directed, 1.0),
@@ -792,7 +792,7 @@ mod tests {
             hidden,
             ..ratio::Ratio::default()
         };
-        let excluded = |var: index::Var| excluded != 0 && var.slot() % excluded as usize == 1;
+        let excluded = |var: slot::Var| excluded != 0 && var.slot() % excluded as usize == 1;
         let choice = ratio.walk(&scaling(), slope, limits(retry), excluded);
         ratio.gain = match choice {
             ratio::Choice::Enter { step, .. } => ratio.gained(slope, step),
@@ -857,7 +857,7 @@ mod tests {
                 .zip(vars)
                 .map(|(width, var)| {
                     breakpoint::Candidate::new(
-                        index::Var::from_slot(var),
+                        slot::Var::from_slot(var),
                         1.0,
                         1.0,
                         (0.0, 1.0),

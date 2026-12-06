@@ -1,7 +1,7 @@
 //! Read-only view of a verified optimal LP solution.
 
 use crate::bound::{self, correction, deferred, listing, proof};
-use crate::{basis, certificate, column, engine, index, invariant, ray, row, scale, trail};
+use crate::{basis, certificate, column, engine, invariant, ray, row, scale, slot, trail};
 
 /// Borrowed view over the verified optimal iterate produced by [`engine::Engine::solve`].
 ///
@@ -74,7 +74,7 @@ impl<'e> View<'e> {
 
         Ok(self
             .proven()?
-            .and_then(|proven| proven.reduced(index::Var::from(column)))
+            .and_then(|proven| proven.reduced(slot::Var::from(column)))
             .map(|value| bound::Reduced::new(value, binding)))
     }
 
@@ -133,7 +133,7 @@ impl<'e> View<'e> {
             return None;
         }
 
-        self.unscaled(index::Var::from(column))
+        self.unscaled(slot::Var::from(column))
     }
 
     /// Iterates over all structural columns and their floating-point primal values in model units.
@@ -150,12 +150,12 @@ impl<'e> View<'e> {
             return None;
         }
 
-        self.status_of(index::Var::from(column))
+        self.status_of(slot::Var::from(column))
     }
 
     /// Returns the basis [`basis::Status`] of `row`'s logical variable, or `None` if unknown.
     pub fn row_status(&self, row: row::Id) -> Option<basis::Status> {
-        self.status_of(self.engine.scaling().logical_of(index::Row::from(row))?)
+        self.status_of(self.engine.scaling().logical_of(slot::Row::from(row))?)
     }
 
     /// Returns the floating-point reduced cost of `column` in model units (steering only), or
@@ -166,7 +166,7 @@ impl<'e> View<'e> {
         }
 
         let state = self.engine.state();
-        let var = index::Var::from(column);
+        let var = slot::Var::from(column);
         let d = state.price().reduced(var).ok()?;
         Some(
             d * scale::Scaling::power(state.costs().exponent())
@@ -186,7 +186,7 @@ impl<'e> View<'e> {
 
         (0..columns).filter_map(move |column| {
             let column = column::Id::new(column);
-            let var = index::Var::from(column);
+            let var = slot::Var::from(column);
             let steering = model.steering_of(var);
             let steering = match (model.bounds(var), boxes.get(var)) {
                 (Some(built), Some(&now)) => steering.in_force(built, now),
@@ -224,7 +224,7 @@ impl<'e> View<'e> {
     /// `None` if `row` is unknown.
     pub fn dual(&self, row: row::Id) -> Option<f64> {
         let state = self.engine.state();
-        let row = index::Row::from(row);
+        let row = slot::Row::from(row);
         let y = state.price().dual(row)?;
         let exponent = self.engine.scaling().exponent(row)?;
 
@@ -234,7 +234,7 @@ impl<'e> View<'e> {
     /// Returns the floating-point activity `a^T x` of `row` in model units (steering only), or
     /// `None` if `row` is unknown.
     pub fn activity(&self, row: row::Id) -> Option<f64> {
-        let row = index::Row::from(row);
+        let row = slot::Row::from(row);
         let scaling = self.engine.scaling();
         let value = self
             .engine
@@ -255,13 +255,13 @@ impl<'e> View<'e> {
     }
 
     // A structural's value in model units.
-    fn unscaled(&self, var: index::Var) -> Option<f64> {
+    fn unscaled(&self, var: slot::Var) -> Option<f64> {
         let value = self.engine.state().primal().value(var).ok()?;
 
         Some(value * self.engine.scaling().column_factor(var))
     }
 
-    fn status_of(&self, var: index::Var) -> Option<basis::Status> {
+    fn status_of(&self, var: slot::Var) -> Option<basis::Status> {
         self.engine
             .state()
             .partition()

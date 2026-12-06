@@ -10,7 +10,7 @@ pub(crate) mod primal;
 
 use crate::sparse::scattered;
 use crate::{
-    bound, column, counter, cut, factor, index, invariant, model, objective, row, scale, sparse,
+    bound, column, counter, cut, factor, invariant, model, objective, row, scale, slot, sparse,
 };
 
 // The engine's iterate. Each part keeps its own invariants; the methods here are the operations
@@ -55,7 +55,7 @@ impl State {
     fn from_placed(
         model: &model::Model,
         scaling: &scale::Scaling,
-        placed: &[Option<index::Var>],
+        placed: &[Option<slot::Var>],
     ) -> State {
         let partition = partition::Partition::crash(model.columns(), model.rows(), placed);
         let mut nonbasic = nonbasic::Nonbasic::new(scaling.by_row(), model.columns());
@@ -270,14 +270,14 @@ impl State {
         let mut freed = Vec::new();
         for &row in rows {
             let var = State::logical(model, scaling, row)?;
-            if !self.rows.deactivated(index::Row::from(row)) {
+            if !self.rows.deactivated(slot::Row::from(row)) {
                 freed.push((row, var, domain::Rows::activity(model, row)?));
             }
         }
 
         let mut changed = false;
         for (row, var, bounds) in freed {
-            let row = index::Row::from(row);
+            let row = slot::Row::from(row);
             if self.rows.deactivated(row) {
                 continue;
             }
@@ -302,7 +302,7 @@ impl State {
 
         let mut changed = false;
         for (row, var) in vars {
-            if let Some(bounds) = self.rows.reactivate(index::Row::from(row))? {
+            if let Some(bounds) = self.rows.reactivate(slot::Row::from(row))? {
                 self.placement().reshape(var, bounds, scaling)?;
                 changed = true;
             }
@@ -314,7 +314,7 @@ impl State {
     // undone to is the one it gets back when the row is reactivated.
     pub(crate) fn unwind_box(
         &mut self,
-        var: index::Var,
+        var: slot::Var,
         previous: column::Bounds,
         scaling: &scale::Scaling,
     ) -> Result<(), invariant::Error> {
@@ -358,7 +358,7 @@ impl State {
 
     pub(crate) fn infeasibility(
         &self,
-        var: index::Var,
+        var: slot::Var,
         allowance: domain::Allowance,
     ) -> Result<f64, invariant::Error> {
         self.domain
@@ -368,7 +368,7 @@ impl State {
     pub(crate) fn factorise(
         &mut self,
         factor: &mut factor::Factor,
-        matrix: &sparse::Lines<index::Row, f64>,
+        matrix: &sparse::Lines<slot::Row, f64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<factor::Factorised, invariant::Error> {
         let factorised = self.partition.factorise(factor, matrix, cancel)?;
@@ -390,7 +390,7 @@ impl State {
 
     pub(crate) fn load_basics(
         &mut self,
-        solved: &scattered::Scattered<index::Position>,
+        solved: &scattered::Scattered<slot::Position>,
     ) -> Result<(), invariant::Error> {
         self.primal.load(solved, &self.partition)
     }
@@ -398,7 +398,7 @@ impl State {
     // Returns the dual residual.
     pub(crate) fn load_duals(
         &mut self,
-        solved: &scattered::Scattered<index::Row>,
+        solved: &scattered::Scattered<slot::Row>,
         scaling: &scale::Scaling,
     ) -> Result<f64, invariant::Error> {
         self.price
@@ -407,13 +407,13 @@ impl State {
 
     pub(crate) fn set_reduced(
         &mut self,
-        var: index::Var,
+        var: slot::Var,
         value: f64,
     ) -> Result<(), invariant::Error> {
         self.price.set_reduced(var, value)
     }
 
-    pub(crate) fn perturb(&mut self, var: index::Var, value: f64) -> Result<(), invariant::Error> {
+    pub(crate) fn perturb(&mut self, var: slot::Var, value: f64) -> Result<(), invariant::Error> {
         let delta = self.costs.perturb(var, value)?;
 
         self.price.add_reduced(var, delta)
@@ -422,9 +422,9 @@ impl State {
     pub(crate) fn step_duals(
         &mut self,
         theta: f64,
-        rho: &scattered::Scattered<index::Row>,
-        row: &scattered::Scattered<index::Var>,
-        (leaving, tolerance): (index::Var, f64),
+        rho: &scattered::Scattered<slot::Row>,
+        row: &scattered::Scattered<slot::Var>,
+        (leaving, tolerance): (slot::Var, f64),
     ) -> Result<(), invariant::Error> {
         self.price
             .step(theta, (rho, row), leaving, &self.partition, tolerance)
@@ -442,7 +442,7 @@ impl State {
     }
 
     // Shifts the working cost so that d_j is exactly zero; returns the d_j it removed.
-    pub(crate) fn shift_to_zero(&mut self, var: index::Var) -> Result<f64, invariant::Error> {
+    pub(crate) fn shift_to_zero(&mut self, var: slot::Var) -> Result<f64, invariant::Error> {
         let d = self.price.reduced(var)?;
 
         if d != 0.0 {
@@ -452,16 +452,16 @@ impl State {
         Ok(d)
     }
 
-    pub(crate) fn wrong_signed(&self, var: index::Var) -> Result<bool, invariant::Error> {
+    pub(crate) fn wrong_signed(&self, var: slot::Var) -> Result<bool, invariant::Error> {
         self.price.wrong_signed(var, &self.partition)
     }
 
-    pub(crate) fn flip_delta(&self, var: index::Var) -> Result<f64, invariant::Error> {
+    pub(crate) fn flip_delta(&self, var: slot::Var) -> Result<f64, invariant::Error> {
         self.domain.flip(var, self.partition.status(var)?)
     }
 
     #[cfg(test)]
-    pub(crate) fn set_dual(&mut self, row: index::Row, value: f64) -> Result<(), invariant::Error> {
+    pub(crate) fn set_dual(&mut self, row: slot::Row, value: f64) -> Result<(), invariant::Error> {
         self.price.set_dual(row, value)
     }
 
@@ -469,7 +469,7 @@ impl State {
         model: &model::Model,
         scaling: &scale::Scaling,
         row: row::Id,
-    ) -> Result<index::Var, row::DeactivationError> {
+    ) -> Result<slot::Var, row::DeactivationError> {
         bound::Target::Row(row)
             .var(model, scaling)
             .map_err(|_| row::DeactivationError::UnknownRow(row))

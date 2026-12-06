@@ -22,17 +22,15 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use milp_core::certificate::proof;
 use milp_core::model::{
-    column as model_col, ids, objective as model_obj, problem, row as model_row,
-    value as model_value,
+    column as model_col, objective as model_obj, problem, row as model_row, value as model_value,
 };
 use milp_core::space::{node as space_node, validity};
 use milp_core::{clock, domain, invariant as core_invariant, row_origin};
 use milp_exact::number;
 use milp_simplex::{
-    bound as simplex_bound, column as simplex_column, engine as simplex_engine, row as simplex_row,
-    trail as simplex_trail,
+    bound as simplex_bound, certificate as simplex_cert, column as simplex_column,
+    engine as simplex_engine, row as simplex_row, trail as simplex_trail,
 };
 
 use crate::{basis, solver};
@@ -136,12 +134,40 @@ pub enum NodeUnsolvedCause {
     Numerical,
 }
 
+/// Scoped exact Farkas infeasibility proof wrapping the engine certificate and its validity.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeFarkasProof {
+    certificate: simplex_cert::Farkas,
+    validity: validity::Validity,
+}
+
+impl NodeFarkasProof {
+    pub(crate) fn new(certificate: simplex_cert::Farkas, validity: validity::Validity) -> Self {
+        Self {
+            certificate,
+            validity,
+        }
+    }
+
+    /// Returns the lexicographic and tree-region [`validity::Validity`] of this proof.
+    #[must_use]
+    pub const fn validity(&self) -> validity::Validity {
+        self.validity
+    }
+
+    #[expect(dead_code, reason = "kept for downstream certificate inspection")]
+    pub(crate) fn certificate(&self) -> &simplex_cert::Farkas {
+        &self.certificate
+    }
+}
+
 /// Certified Farkas infeasibility proof returned by [`NodeLp`] when a node LP is infeasible.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeFarkas {
-    /// Scoped core proof object wrapping the verified Farkas certificate.
-    pub proof: proof::Farkas,
+    /// Scoped proof object wrapping the verified Farkas certificate and its validity.
+    pub proof: NodeFarkasProof,
     /// Exact contradiction margin as a canonical [`number::Rational`].
     pub margin: number::Rational,
     /// Non-zero `(cuts::NodeRowOrigin, number::Rational)` multipliers.
@@ -224,7 +250,7 @@ pub enum NodeError {
 /// Warm-started LP relaxation solver for a branch-and-bound search node.
 pub struct NodeLp {
     pub(crate) problem: Arc<problem::MipProblem>,
-    pub(crate) ids: ids::EngineIds,
+    pub(crate) ids: manage::EngineIds,
     pub(crate) engine: simplex_engine::Engine,
     pub(crate) loaded_basis: Option<basis::BasisSnapshot>,
     pub(crate) cuts: cuts::CutTable,

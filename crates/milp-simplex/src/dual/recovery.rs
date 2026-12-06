@@ -3,7 +3,7 @@
 use crate::dual::{basis, iteration, pivot};
 use crate::engine::settings;
 use crate::state::{domain, partition};
-use crate::{index, invariant, outcome, state, tolerance};
+use crate::{invariant, outcome, slot, state, tolerance};
 
 // What one solve has learnt to avoid: pivots that went wrong or led back to a recent basis, the
 // rows they block, and leaving rows whose rays failed certification.
@@ -69,7 +69,7 @@ impl Recovery {
         self.tabu.contains(change)
     }
 
-    pub(crate) fn block(&mut self, position: index::Position) {
+    pub(crate) fn block(&mut self, position: slot::Position) {
         self.tabu.block(position);
     }
 
@@ -77,8 +77,8 @@ impl Recovery {
     // deterministic iterations cannot go round the same circle again.
     pub(crate) fn pivoted(
         &mut self,
-        position: index::Position,
-        entering: index::Var,
+        position: slot::Position,
+        entering: slot::Var,
         partition: &partition::Partition,
     ) -> Visit {
         self.tabu.pivoted();
@@ -136,7 +136,7 @@ impl Recovery {
         Ok(Next::first(self.choose(basis, state, allowance)?))
     }
 
-    pub(crate) fn uncertified(&mut self, position: index::Position) -> Uncertified {
+    pub(crate) fn uncertified(&mut self, position: slot::Position) -> Uncertified {
         self.certificates.uncertified(position)
     }
 
@@ -204,7 +204,7 @@ pub(crate) enum Visit {
 struct Tabu {
     // Sorted, so the ratio test looks a change up in logarithmic time.
     changes: Vec<pivot::Change>,
-    blocked: Vec<index::Position>,
+    blocked: Vec<slot::Position>,
     clearing: Clearing,
 }
 
@@ -226,7 +226,7 @@ impl Tabu {
     }
 
     // The row's only eligible entering variables are tabu, so it waits for the next basis change.
-    fn block(&mut self, position: index::Position) {
+    fn block(&mut self, position: slot::Position) {
         self.blocked.push(position);
     }
 
@@ -238,7 +238,7 @@ impl Tabu {
         !self.blocked.is_empty()
     }
 
-    fn excludes(&self, position: index::Position) -> bool {
+    fn excludes(&self, position: slot::Position) -> bool {
         self.blocked.contains(&position)
     }
 
@@ -268,9 +268,9 @@ enum Clearing {
 // that fail one after another do not use up a budget shared by the whole solve.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Certificates {
-    retry: Option<index::Position>,
-    failed: Vec<index::Position>,
-    forbidden: Vec<index::Position>,
+    retry: Option<slot::Position>,
+    failed: Vec<slot::Position>,
+    forbidden: Vec<slot::Position>,
 }
 
 impl Certificates {
@@ -280,7 +280,7 @@ impl Certificates {
         self.forbidden.clear();
     }
 
-    fn take_retry(&mut self) -> Option<index::Position> {
+    fn take_retry(&mut self) -> Option<slot::Position> {
         self.retry.take()
     }
 
@@ -288,11 +288,11 @@ impl Certificates {
         !self.forbidden.is_empty()
     }
 
-    fn excludes(&self, position: index::Position) -> bool {
+    fn excludes(&self, position: slot::Position) -> bool {
         self.forbidden.contains(&position)
     }
 
-    fn uncertified(&mut self, position: index::Position) -> Uncertified {
+    fn uncertified(&mut self, position: slot::Position) -> Uncertified {
         if self.failed.contains(&position) {
             self.forbidden.push(position);
             return Uncertified::Forbid;

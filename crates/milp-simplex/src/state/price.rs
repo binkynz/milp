@@ -10,7 +10,7 @@
 use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::state::{cost, domain, partition};
-use crate::{counter, index, invariant, scale};
+use crate::{counter, index, invariant, scale, slot};
 
 // Row duals y and reduced costs d, both under the working costs. An entry of a pivot row below
 // the pivot tolerance is no ratio-test candidate, yet the dual step still moves its d_j, by as much
@@ -19,9 +19,9 @@ use crate::{counter, index, invariant, scale};
 // (a carried acceptance, a verified start) knows to recompute it first.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Price {
-    y: index::Vec<index::Row, f64>,
-    d: index::Vec<index::Var, f64>,
-    crossed: Vec<index::Var>,
+    y: index::Vec<slot::Row, f64>,
+    d: index::Vec<slot::Var, f64>,
+    crossed: Vec<slot::Var>,
 }
 
 impl Price {
@@ -56,11 +56,11 @@ impl Price {
         counter::Pass::over(u64::from(self.y.count()).saturating_add(u64::from(self.d.count())))
     }
 
-    pub(crate) fn y(&self) -> &index::Vec<index::Row, f64> {
+    pub(crate) fn y(&self) -> &index::Vec<slot::Row, f64> {
         &self.y
     }
 
-    pub(crate) fn dual(&self, row: index::Row) -> Option<f64> {
+    pub(crate) fn dual(&self, row: slot::Row) -> Option<f64> {
         self.y.get(row).copied()
     }
 
@@ -68,7 +68,7 @@ impl Price {
         self.d.values()
     }
 
-    pub(crate) fn reduced(&self, var: index::Var) -> Result<f64, invariant::Error> {
+    pub(crate) fn reduced(&self, var: slot::Var) -> Result<f64, invariant::Error> {
         self.d.get(var).copied().ok_or(invariant::Error {
             at: "price::reduced",
         })
@@ -76,7 +76,7 @@ impl Price {
 
     pub(crate) fn set_reduced(
         &mut self,
-        var: index::Var,
+        var: slot::Var,
         value: f64,
     ) -> Result<(), invariant::Error> {
         *self.d.get_mut(var).ok_or(invariant::Error {
@@ -87,7 +87,7 @@ impl Price {
 
     // A dual set apart from the factor, for a test that needs an iterate of a given bound.
     #[cfg(test)]
-    pub(crate) fn set_dual(&mut self, row: index::Row, value: f64) -> Result<(), invariant::Error> {
+    pub(crate) fn set_dual(&mut self, row: slot::Row, value: f64) -> Result<(), invariant::Error> {
         *self.y.get_mut(row).ok_or(invariant::Error {
             at: "price::set_dual",
         })? = value;
@@ -96,7 +96,7 @@ impl Price {
 
     pub(crate) fn add_reduced(
         &mut self,
-        var: index::Var,
+        var: slot::Var,
         delta: f64,
     ) -> Result<(), invariant::Error> {
         *self.d.get_mut(var).ok_or(invariant::Error {
@@ -110,7 +110,7 @@ impl Price {
     // A NaN residual stays NaN, so the check it feeds fails.
     pub(crate) fn load(
         &mut self,
-        solved: &scattered::Scattered<index::Row>,
+        solved: &scattered::Scattered<slot::Row>,
         scaling: &scale::Scaling,
         costs: &cost::Costs,
         partition: &partition::Partition,
@@ -189,10 +189,10 @@ impl Price {
         &mut self,
         theta: f64,
         (rho, row): (
-            &scattered::Scattered<index::Row>,
-            &scattered::Scattered<index::Var>,
+            &scattered::Scattered<slot::Row>,
+            &scattered::Scattered<slot::Var>,
         ),
-        leaving: index::Var,
+        leaving: slot::Var,
         partition: &partition::Partition,
         tolerance: f64,
     ) -> Result<(), invariant::Error> {
@@ -330,7 +330,7 @@ impl Price {
     fn step_dense_lower(
         (alphas, sides, reduced): (&[f64], &[i8], &mut [f64]),
         (theta, tolerance): (f64, f64),
-        crossed: &mut Vec<index::Var>,
+        crossed: &mut Vec<slot::Var>,
     ) {
         let neg_tol = -tolerance;
         let (alpha_chunks, alpha_rem) = alphas.as_chunks::<8>();
@@ -364,7 +364,7 @@ impl Price {
                 while m != 0 {
                     let bit = m.trailing_zeros();
                     m &= m - 1;
-                    crossed.push(index::Var::from_slot(base.saturating_add(bit)));
+                    crossed.push(slot::Var::from_slot(base.saturating_add(bit)));
                 }
             }
             base = base.saturating_add(8);
@@ -376,7 +376,7 @@ impl Price {
                 let next = *d - theta * alpha;
                 *d = next;
                 if next < neg_tol {
-                    crossed.push(index::Var::from_slot(base.saturating_add(offset)));
+                    crossed.push(slot::Var::from_slot(base.saturating_add(offset)));
                 }
             }
         }
@@ -387,7 +387,7 @@ impl Price {
         mut base: u32,
         (alphas, sides, reduced): (&[f64], &[i8], &mut [f64]),
         (theta, tolerance): (f64, f64),
-        crossed: &mut Vec<index::Var>,
+        crossed: &mut Vec<slot::Var>,
     ) {
         let neg_tol = -tolerance;
         let (alpha_chunks, alpha_rem) = alphas.as_chunks::<8>();
@@ -415,7 +415,7 @@ impl Price {
                 while crossed_mask != 0 {
                     let bit = crossed_mask.trailing_zeros();
                     crossed_mask &= crossed_mask - 1;
-                    crossed.push(index::Var::from_slot(base.saturating_add(bit)));
+                    crossed.push(slot::Var::from_slot(base.saturating_add(bit)));
                 }
             }
             base = base.saturating_add(8);
@@ -425,7 +425,7 @@ impl Price {
         {
             if alpha != 0.0 && side != 0 {
                 Price::step_entry(
-                    index::Var::from_slot(base.saturating_add(offset)),
+                    slot::Var::from_slot(base.saturating_add(offset)),
                     alpha,
                     side,
                     d,
@@ -438,12 +438,12 @@ impl Price {
 
     #[inline]
     fn step_entry(
-        var: index::Var,
+        var: slot::Var,
         alpha: f64,
         side: i8,
         d: &mut f64,
         (theta, tolerance): (f64, f64),
-        crossed: &mut Vec<index::Var>,
+        crossed: &mut Vec<slot::Var>,
     ) {
         let next = *d - theta * alpha;
         *d = next;
@@ -455,7 +455,7 @@ impl Price {
     // True when d_j is on the side its nonbasic bound cannot accept, by any amount.
     pub(crate) fn wrong_signed(
         &self,
-        var: index::Var,
+        var: slot::Var,
         partition: &partition::Partition,
     ) -> Result<bool, invariant::Error> {
         let d = self.reduced(var)?;
@@ -524,7 +524,7 @@ impl Price {
         tolerance: f64,
     ) -> Result<counter::Pass, invariant::Error> {
         for slot in 0..partition.vars() {
-            let var = index::Var::from_slot(slot);
+            let var = slot::Var::from_slot(slot);
             if self.beyond(var, partition, domain, tolerance)? && !self.crossed.contains(&var) {
                 return Err(invariant::Error {
                     at: "price::ensure_feasible",
@@ -537,7 +537,7 @@ impl Price {
     // A non-fixed nonbasic whose d_j is on the side its bound cannot accept, beyond the tolerance.
     fn beyond(
         &self,
-        var: index::Var,
+        var: slot::Var,
         partition: &partition::Partition,
         domain: &domain::Domain,
         tolerance: f64,

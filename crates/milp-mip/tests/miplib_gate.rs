@@ -19,7 +19,6 @@ use milp_core::model::problem;
 use milp_core::{check, clock, exec, raw, scale};
 use milp_exact::number;
 use milp_format::mps as format_mps;
-use milp_lp::mps as lp_mps;
 use milp_mip::config::types;
 use milp_mip::{config, executive, telemetry};
 
@@ -482,7 +481,7 @@ fn run_one(
         parsed
     };
 
-    let raw_model = match lp_mps::to_raw(&permuted) {
+    let raw_model = match format_mps::to_raw(&permuted) {
         Ok(rm) => rm,
         Err(err) => {
             return InstanceRow {

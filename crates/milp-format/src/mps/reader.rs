@@ -103,11 +103,12 @@ mod names {
 mod fixed {
     use milp_exact::decimal;
 
+    use crate::mps;
     use crate::mps::reader::names;
-    use crate::{instance, mps};
+    use milp_core::raw as core_raw;
 
     pub(super) enum ColumnCard<'a> {
-        Marker(instance::Kind),
+        Marker(core_raw::RawVarKind),
         Entries { column: &'a str },
     }
 
@@ -288,10 +289,10 @@ mod fixed {
             && is_blank(line, 61, line.len())
     }
 
-    fn marker(number: usize, token: &str) -> Result<instance::Kind, mps::Error> {
+    fn marker(number: usize, token: &str) -> Result<core_raw::RawVarKind, mps::Error> {
         match token {
-            "'INTORG'" => Ok(instance::Kind::Integer),
-            "'INTEND'" => Ok(instance::Kind::Continuous),
+            "'INTORG'" => Ok(core_raw::RawVarKind::Integer),
+            "'INTEND'" => Ok(core_raw::RawVarKind::Continuous),
             _ => Err(mps::Error::Malformed {
                 line: number,
                 reason: "unknown marker",
@@ -380,9 +381,10 @@ mod section {
     }
 }
 
+use milp_core::raw as core_raw;
 use milp_exact::decimal;
 
-use crate::{instance, mps};
+use crate::mps;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Format {
@@ -417,7 +419,7 @@ struct Parser<'a> {
     section: section::Section,
     format: Format,
     // The kind the last MARKER line set for the columns that follow it.
-    marker: instance::Kind,
+    marker: core_raw::RawVarKind,
     entries_buf: Vec<mps::Entry>,
 }
 
@@ -433,7 +435,7 @@ impl<'a> Parser<'a> {
             last_column: None,
             section: section::Section::Start,
             format: Format::Free,
-            marker: instance::Kind::Continuous,
+            marker: core_raw::RawVarKind::Continuous,
             entries_buf: Vec::with_capacity(4),
         }
     }
@@ -704,8 +706,8 @@ impl<'a> Parser<'a> {
     ) -> Result<fixed::ColumnCard<'a>, mps::Error> {
         if let [_, "'MARKER'", marker] = tokens {
             let kind = match *marker {
-                "'INTORG'" => instance::Kind::Integer,
-                "'INTEND'" => instance::Kind::Continuous,
+                "'INTORG'" => core_raw::RawVarKind::Integer,
+                "'INTEND'" => core_raw::RawVarKind::Continuous,
                 _ => {
                     return Err(mps::Error::Malformed {
                         line: number,
@@ -908,9 +910,10 @@ impl<'a> Parser<'a> {
 
 #[cfg(test)]
 mod tests {
+    use milp_core::raw as core_raw;
     use milp_exact::decimal;
 
-    use crate::{instance, mps};
+    use crate::mps;
 
     #[test]
     fn parses_fixed_column_names_with_embedded_spaces_across_sections() {
@@ -990,9 +993,9 @@ ENDATA
                 .map(|column| (column.name.as_str(), column.kind))
                 .collect::<Vec<_>>(),
             vec![
-                ("CONT 1", instance::Kind::Continuous),
-                ("INT  1", instance::Kind::Integer),
-                ("CONT 2", instance::Kind::Continuous),
+                ("CONT 1", core_raw::RawVarKind::Continuous),
+                ("INT  1", core_raw::RawVarKind::Integer),
+                ("CONT 2", core_raw::RawVarKind::Continuous),
             ]
         );
     }

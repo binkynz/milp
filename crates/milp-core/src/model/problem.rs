@@ -1,15 +1,10 @@
-//! Immutable MIP problem representation and LP engine lowering.
-
-use std::collections::BTreeSet;
+//! Immutable MIP problem representation.
 
 use milp_exact::integer;
-use milp_simplex::column as engine_column;
-use milp_simplex::model::builder;
-use milp_simplex::term;
 
 use crate::model::{
-    annotation, builder as model_builder, column, ids, indicator, key, level, objective, priority,
-    row, tie,
+    annotation, builder as model_builder, column, indicator, key, level, objective, priority, row,
+    tie,
 };
 use crate::space::{lazy, validity};
 use crate::{domain, raw, scale};
@@ -237,11 +232,9 @@ impl MipProblem {
         self.columns.free() == 0
     }
 
-    /// Computes steering engine bounds for each column (finite bounds preserved; free sides given
+    /// Computes steering box bounds for each column (finite bounds preserved; free sides given
     /// power-of-two steering bounds).
-    pub fn steering_bounds(
-        &self,
-    ) -> Vec<Result<milp_simplex::column::Bounds, milp_simplex::column::BoundsError>> {
+    pub fn steering_bounds(&self) -> Vec<Result<domain::Bounds, domain::DomainError>> {
         let steering = Steering::of(self);
 
         self.columns
@@ -253,101 +246,6 @@ impl MipProblem {
     /// Returns global all-levels validity derived from this problem's rows and column bounds.
     pub fn validity(&self) -> validity::Validity {
         validity::Validity::new(validity::Reach::AllLevels)
-    }
-
-    /// Lowers the entire problem into a `simplex` LP model and its [`ids::EngineIds`] mapping.
-    pub fn engine(&self) -> Result<(milp_simplex::model::Model, ids::EngineIds), Error> {
-        self.engine_without(&[])
-    }
-
-    /// Lowers the problem into a `simplex` LP model while holding out the rows listed in `out`.
-    pub fn engine_without(
-        &self,
-        out: &[row::Id],
-    ) -> Result<(milp_simplex::model::Model, ids::EngineIds), Error> {
-        let out: BTreeSet<row::Id> = out.iter().copied().collect();
-        let mut built = builder::Builder::new();
-        let steering = match self.boxed() {
-            true => None,
-            false => Some(Steering::of(self)),
-        };
-        let col_ids = self
-            .columns
-            .iter()
-            .map(|(id, listed)| {
-                let pushed = match &steering {
-                    None => built.column(listed.bounds()),
-                    Some(_) if listed.finite().is_some() => built.column(listed.bounds()),
-                    Some(steering) => built.steered(
-                        steering.bounds(id, listed).map_err(|_| Error::Engine)?,
-                        milp_simplex::column::Steering {
-                            lower: listed.lower().is_free(),
-                            upper: listed.upper().is_free(),
-                        },
-                    ),
-                };
-
-                pushed.map_err(|_| Error::Engine)
-            })
-            .collect::<Result<Vec<milp_simplex::column::Id>, _>>()?;
-        let terms = |listed: &[(column::Id, i64)]| {
-            let resolved = term::Terms::from_values(
-                listed
-                    .iter()
-                    .filter_map(|(id, value)| col_ids.get(id.slot()).map(|col| (*col, *value))),
-            )
-            .map_err(|_| Error::Engine)?;
-
-            match resolved.len() == listed.len() {
-                true => Ok(resolved),
-                false => Err(Error::Engine),
-            }
-        };
-
-        let mut rows = Vec::with_capacity(self.rows.len());
-        for (id, listed) in self.rows.iter() {
-            let terms = terms(listed.terms())?;
-            if out.contains(&id) {
-                rows.push(None);
-                continue;
-            }
-            match built.row(terms, listed.range()) {
-                Ok(id) => rows.push(Some(id)),
-                Err(builder::Error::UnreachableRange { .. }) if steering.is_none() => {
-                    return Err(Error::Unreachable);
-                }
-                Err(_) => return Err(Error::Engine),
-            }
-        }
-        let single_level =
-            self.objectives.levels().count() <= 1 && self.objectives.objectives().len() == 1;
-        let objectives = self
-            .objectives
-            .objectives()
-            .iter()
-            .map(|obj| terms(obj.terms()))
-            .collect::<Result<Vec<_>, _>>()?;
-        let (built, engine) = match built.objectives(objectives) {
-            Ok(pair) => pair,
-            Err(rejected)
-                if single_level
-                    && matches!(
-                        rejected.error(),
-                        builder::Error::ObjectiveNotRepresentable { .. }
-                    ) =>
-            {
-                let first = self.objectives.objectives().first().ok_or(Error::Engine)?;
-                let first_terms = terms(first.terms())?;
-                let (built, id) = rejected
-                    .into_builder()
-                    .lp_objective(first_terms)
-                    .map_err(|_| Error::Engine)?;
-                (built, vec![id])
-            }
-            Err(_) => return Err(Error::Engine),
-        };
-
-        Ok((built.build(), ids::EngineIds::new(col_ids, rows, engine)))
     }
 }
 
@@ -387,7 +285,7 @@ struct Steering {
 
 impl Steering {
     fn of(problem: &MipProblem) -> Steering {
-        let limit = i128::from(engine_column::Bounds::LIMIT);
+        let limit = i128::from(domain::Bounds::LIMIT);
         let columns: Vec<&column::Column> =
             problem.columns().iter().map(|(_, listed)| listed).collect();
         let free = |id: column::Id| {
@@ -455,11 +353,11 @@ impl Steering {
         &self,
         id: column::Id,
         listed: &column::Column,
-    ) -> Result<engine_column::Bounds, engine_column::BoundsError> {
+    ) -> Result<domain::Bounds, domain::DomainError> {
         if let Some(finite) = listed.finite() {
             return Ok(finite);
         }
-        let most = engine_column::Bounds::LIMIT;
+        let most = domain::Bounds::LIMIT;
         let limit = self.limits.get(id.slot()).copied().unwrap_or(most);
         let lower = match (listed.lower().finite(), listed.upper().finite()) {
             (Some(lower), _) => lower,
@@ -472,7 +370,7 @@ impl Steering {
             None => limit,
         };
 
-        engine_column::Bounds::new(lower, upper)
+        domain::Bounds::new(lower, upper)
     }
 }
 
@@ -562,9 +460,7 @@ fn maybe_add_level_row(
 mod tests {
     use std::sync::Arc;
 
-    use milp_simplex::{column as engine_column, row as engine_row};
-
-    use crate::control::work;
+    use crate::domain;
     use crate::model::{builder, column, key, level, problem, row};
     use crate::space::{lazy, point};
 
@@ -575,7 +471,7 @@ mod tests {
         for _ in 0..3 {
             built
                 .column(
-                    engine_column::Bounds::new(0, 4).unwrap(),
+                    domain::Bounds::new(0, 4).unwrap(),
                     column::Integrality::Integer,
                 )
                 .unwrap();
@@ -585,7 +481,7 @@ mod tests {
             built
                 .row(
                     vec![(column(*first), 1), (column(*second), 1)],
-                    engine_row::Range::AtMost(5),
+                    domain::Range::AtMost(5),
                     row::Origin::Model(row::Tag::new(slot as u32)),
                 )
                 .unwrap();
@@ -605,38 +501,8 @@ mod tests {
         built.build()
     }
 
-    // A row left out gets no id and no row of the model; every other row gets the id it has in the
-    // model of the problem that never held the row, whose ids, the row's aside, are the same. With
-    // none left out the model and the ids are `engine`'s.
-    #[test]
-    fn the_engine_model_without_a_row_is_the_model_of_the_problem_less_it() {
-        let whole = paired(&[(0, 1), (1, 2), (0, 2)]);
-        let less = paired(&[(0, 1), (0, 2)]);
-        let out = row::Id::new(1);
-
-        let (model, ids) = whole.engine_without(&[out]).unwrap();
-        let (expected, least) = less.engine().unwrap();
-        assert_eq!(model.rows(), expected.rows());
-        assert_eq!(model.columns(), expected.columns());
-        assert_eq!(ids.row(out), None);
-        assert_eq!(ids.row(row::Id::new(0)), least.row(row::Id::new(0)));
-        assert_eq!(ids.row(row::Id::new(2)), least.row(row::Id::new(1)));
-        assert_eq!(ids.columns(), least.columns());
-        assert_eq!(
-            format!("{ids:?}").replace(", None", ""),
-            format!("{least:?}")
-        );
-
-        let (model, ids) = whole.engine_without(&[]).unwrap();
-        let (expected, all) = whole.engine().unwrap();
-        assert_eq!(model.rows(), expected.rows());
-        assert_eq!(ids, all);
-        assert_eq!(format!("{ids:?}"), format!("{all:?}"));
-    }
-
     // The caller's keys are taken one per column and one per row, or none at all, and refused at any
-    // other count; a key two columns hold is left out of the unique keys, and the engine model does not
-    // read them.
+    // other count; a key two columns hold is left out of the unique keys.
     #[test]
     fn keys_are_taken_one_per_column_and_row_or_none_and_a_shared_one_is_not_unique() {
         let problem = paired(&[(0, 1), (1, 2)]);
@@ -665,10 +531,6 @@ mod tests {
         ] {
             assert_eq!(problem.clone().keyed(wrong), Err(problem::Error::Keys));
         }
-        assert_eq!(
-            format!("{:?}", keyed.engine().unwrap().1),
-            format!("{:?}", problem.engine().unwrap().1)
-        );
     }
 
     // A family that reads and owns the columns given and holds everywhere.
@@ -695,15 +557,15 @@ mod tests {
             &self.owned
         }
 
-        fn check(&self, _: &point::Point, _: &mut work::Meter) -> lazy::Verdict {
+        fn check(&self, _: &point::Point, _: &mut lazy::Meter) -> lazy::Verdict {
             lazy::Verdict::Holds
         }
 
-        fn complete(&self, point: &point::Point, _: &mut work::Meter) -> Option<point::Point> {
+        fn complete(&self, point: &point::Point, _: &mut lazy::Meter) -> Option<point::Point> {
             Some(point.clone())
         }
 
-        fn separate(&self, _: &point::Relaxed, _: &mut Vec<row::Row>, _: &mut work::Meter) {}
+        fn separate(&self, _: &point::Relaxed, _: &mut Vec<row::Row>, _: &mut lazy::Meter) {}
 
         fn locks(&self, _: column::Id) -> Option<lazy::Locks> {
             None
@@ -754,12 +616,11 @@ mod tests {
     }
 
     mod steering_tests {
-        use milp_simplex::{column as engine_column, row as engine_row};
-
+        use crate::domain;
         use crate::model::{builder, column, level, problem, row};
 
         // A free column and one on [0, 4], with the rows given over them and the free column's cost.
-        fn free(rows: &[(i64, i64, engine_row::Range)]) -> problem::MipProblem {
+        fn free(rows: &[(i64, i64, domain::Range)]) -> problem::MipProblem {
             let mut built = builder::Builder::new();
             let free = column::Column::sided(
                 column::Side::Free,
@@ -770,7 +631,7 @@ mod tests {
             let x = built.sided(free).unwrap();
             let y = built
                 .column(
-                    engine_column::Bounds::new(0, 4).unwrap(),
+                    domain::Bounds::new(0, 4).unwrap(),
                     column::Integrality::Integer,
                 )
                 .unwrap();
@@ -803,7 +664,7 @@ mod tests {
 
         #[test]
         fn a_problem_with_a_free_side_is_not_boxed() {
-            let problem = free(&[(1, 1, engine_row::Range::AtMost(5))]);
+            let problem = free(&[(1, 1, domain::Range::AtMost(5))]);
 
             assert!(!problem.boxed());
             assert_eq!(problem.columns().free(), 2);
@@ -811,31 +672,30 @@ mod tests {
 
         #[test]
         fn a_free_side_steers_at_the_largest_power_of_two_its_rows_leave() {
-            let limit = engine_column::Bounds::LIMIT;
+            let limit = domain::Bounds::LIMIT;
             // The finite term takes 2^32 of the limit, so the free column's box is 2^52.
-            let wide = free(&[(1, 1 << 30, engine_row::Range::AtMost(5))]);
+            let wide = free(&[(1, 1 << 30, domain::Range::AtMost(5))]);
             let steering = problem::Steering::of(&wide);
             let (x, listed) = wide.columns().iter().next().unwrap();
 
             assert_eq!(
                 steering.bounds(x, listed),
-                engine_column::Bounds::new(-(limit >> 1), limit >> 1)
+                domain::Bounds::new(-(limit >> 1), limit >> 1)
             );
 
             // A coefficient of a million leaves 2^53 / 10^6, whose power of two is 2^33.
-            let narrow = free(&[(1_000_000, 0, engine_row::Range::AtMost(5))]);
+            let narrow = free(&[(1_000_000, 0, domain::Range::AtMost(5))]);
             let steering = problem::Steering::of(&narrow);
             let (x, listed) = narrow.columns().iter().next().unwrap();
             assert_eq!(
                 steering.bounds(x, listed),
-                engine_column::Bounds::new(-(1 << 33), 1 << 33)
+                domain::Bounds::new(-(1 << 33), 1 << 33)
             );
-            assert!(narrow.engine().is_ok());
         }
 
         #[test]
         fn a_finite_column_keeps_its_box_beside_a_free_one() {
-            let problem = free(&[(1, 1, engine_row::Range::AtMost(5))]);
+            let problem = free(&[(1, 1, domain::Range::AtMost(5))]);
             let steering = problem::Steering::of(&problem);
             let (y, listed) = problem.columns().iter().nth(1).unwrap();
 
@@ -855,7 +715,7 @@ mod tests {
             built
                 .row(
                     vec![(x, 1 << 40)],
-                    engine_row::Range::AtLeast(-engine_column::Bounds::LIMIT),
+                    domain::Range::AtLeast(-domain::Bounds::LIMIT),
                     row::Origin::Model(row::Tag::new(0)),
                 )
                 .unwrap();
@@ -883,65 +743,17 @@ mod tests {
             let (x, listed) = problem.columns().iter().next().unwrap();
             assert_eq!(
                 steering.bounds(x, listed),
-                engine_column::Bounds::new(-8128, -8000)
+                domain::Bounds::new(-8128, -8000)
             );
-            assert!(problem.engine().is_ok());
 
             let (problem, steering) = half(column::Side::Finite(8000), column::Side::Free);
             let (x, listed) = problem.columns().iter().next().unwrap();
-            assert_eq!(
-                steering.bounds(x, listed),
-                engine_column::Bounds::new(8000, 8128)
-            );
-            assert!(problem.engine().is_ok());
+            assert_eq!(steering.bounds(x, listed), domain::Bounds::new(8000, 8128));
 
             // A finite side of 3 leaves 8,189, so the limit is 4,096, inside which the side lies.
             let (problem, steering) = half(column::Side::Free, column::Side::Finite(3));
             let (x, listed) = problem.columns().iter().next().unwrap();
-            assert_eq!(
-                steering.bounds(x, listed),
-                engine_column::Bounds::new(-4096, 3)
-            );
-        }
-
-        #[test]
-        fn a_free_side_past_its_steering_box_is_not_reported_out_of_reach() {
-            // x at or below -2^20 meets both rows; the first holds x's steering box to 2^14. The engine,
-            // told the box only steers, meets the second row past it instead of refusing it.
-            let problem = free(&[
-                (1 << 39, 0, engine_row::Range::AtMost(0)),
-                (1, 0, engine_row::Range::AtMost(-(1 << 20))),
-            ]);
-
-            assert!(problem.engine().is_ok());
-        }
-
-        #[test]
-        fn the_engine_is_told_which_sides_only_steer() {
-            let problem = free(&[(1, 1, engine_row::Range::AtMost(5))]);
-            let (model, ids) = problem.engine().unwrap();
-            let mut columns = problem
-                .columns()
-                .iter()
-                .map(|(id, _)| ids.column(id).unwrap());
-            let (x, y) = (columns.next().unwrap(), columns.next().unwrap());
-
-            assert_eq!(
-                model.steering(milp_simplex::bound::Target::Column(x)),
-                Some(milp_simplex::column::Steering {
-                    lower: true,
-                    upper: true
-                })
-            );
-            assert_eq!(
-                model.steering(milp_simplex::bound::Target::Column(y)),
-                Some(milp_simplex::column::Steering::NONE)
-            );
-
-            // A problem with every side finite builds the model it always did, which prints no steering.
-            let (boxed, _) = half(column::Side::Finite(-2), column::Side::Finite(3));
-            let (model, _) = boxed.engine().unwrap();
-            assert!(!format!("{model:?}").contains("steering"));
+            assert_eq!(steering.bounds(x, listed), domain::Bounds::new(-4096, 3));
         }
     }
 
@@ -1008,13 +820,6 @@ mod tests {
             assert_eq!(lvl.row(), None);
             assert_eq!(lvl.position(), level::Position::Last);
 
-            let (engine_model, _) = problem.engine().unwrap();
-            assert_eq!(
-                engine_model.columns(),
-                u32::try_from(spec.columns.len()).unwrap()
-            );
-            assert_eq!(engine_model.rows(), u32::try_from(spec.rows.len()).unwrap());
-
             let orig_pt = vec![
                 number::Rational::new(3, 2).unwrap(),
                 number::Rational::one(),
@@ -1071,17 +876,6 @@ mod tests {
             }
 
             assert!(problem.steering_bounds().iter().all(Result::is_ok));
-            let (engine_model, ids) = problem.engine().unwrap();
-            for ((id, _), spec_col) in problem.columns().iter().zip(&spec.columns) {
-                let engine_id = ids.column(id).unwrap();
-                assert_eq!(
-                    engine_model.steering(milp_simplex::bound::Target::Column(engine_id)),
-                    Some(milp_simplex::column::Steering {
-                        lower: spec_col.lower_side.is_free(),
-                        upper: spec_col.upper_side.is_free(),
-                    })
-                );
-            }
         }
 
         #[test]
@@ -1125,7 +919,6 @@ mod tests {
             assert_eq!(l1.position(), level::Position::Last);
             assert_eq!(l1.grid(), Some(1));
             assert_eq!(l1.row(), None);
-            assert!(problem.engine().is_ok());
         }
 
         #[test]

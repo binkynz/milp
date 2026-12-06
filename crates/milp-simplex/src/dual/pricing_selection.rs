@@ -119,14 +119,14 @@ use crate::engine::settings;
 use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::state::{domain, partition, primal};
-use crate::{index, invariant, state};
+use crate::{index, invariant, slot, state};
 
 #[derive(Clone, Debug, PartialEq)]
 struct Shortlist {
-    entries: Vec<index::Position>,
-    in_entries: index::Vec<index::Position, bool>,
-    dirty: Vec<index::Position>,
-    in_dirty: index::Vec<index::Position, bool>,
+    entries: Vec<slot::Position>,
+    in_entries: index::Vec<slot::Position, bool>,
+    dirty: Vec<slot::Position>,
+    in_dirty: index::Vec<slot::Position, bool>,
     floor: Option<f64>,
 }
 
@@ -196,7 +196,7 @@ impl Shortlist {
     }
 
     #[inline]
-    fn mark(&mut self, position: index::Position) {
+    fn mark(&mut self, position: slot::Position) {
         if self.floor.is_none() {
             return;
         }
@@ -208,7 +208,7 @@ impl Shortlist {
         }
     }
 
-    fn touch(&mut self, moved: &[&scattered::Scattered<index::Position>]) {
+    fn touch(&mut self, moved: &[&scattered::Scattered<slot::Position>]) {
         if self.floor.is_none() {
             return;
         }
@@ -279,7 +279,7 @@ impl Selection {
     }
 
     // The weight of `position` was written.
-    pub(crate) fn mark(&mut self, position: index::Position) -> Result<(), invariant::Error> {
+    pub(crate) fn mark(&mut self, position: slot::Position) -> Result<(), invariant::Error> {
         self.shortlist.mark(position);
         self.candidates.mark(position)
     }
@@ -287,7 +287,7 @@ impl Selection {
     // After a pivot, x_B moved where α_q and the flips' column have entries.
     pub(crate) fn touch(
         &mut self,
-        moved: &[&scattered::Scattered<index::Position>],
+        moved: &[&scattered::Scattered<slot::Position>],
     ) -> Result<(), invariant::Error> {
         self.shortlist.touch(moved);
         let _ = self.candidates.touch(moved)?;
@@ -331,7 +331,7 @@ impl Selection {
         state: &state::State,
         weights: &weight::Weights,
         allowance: domain::Allowance,
-        excluded: impl Fn(index::Position) -> bool,
+        excluded: impl Fn(slot::Position) -> bool,
     ) -> Result<Option<pivot::Leaving>, invariant::Error> {
         if self.allowance != Some(allowance) {
             self.allowance = Some(allowance);
@@ -379,7 +379,7 @@ impl Selection {
     fn listed_from_shortlist(
         &mut self,
         rows: &Rows<'_>,
-        excluded: &impl Fn(index::Position) -> bool,
+        excluded: &impl Fn(slot::Position) -> bool,
     ) -> Result<Option<Choice>, invariant::Error> {
         let Some(floor) = self.shortlist.floor else {
             return Ok(None);
@@ -486,7 +486,7 @@ impl Selection {
         state: &state::State,
         weights: &weight::Weights,
         allowance: domain::Allowance,
-        excluded: impl Fn(index::Position) -> bool,
+        excluded: impl Fn(slot::Position) -> bool,
     ) -> Result<Option<pivot::Leaving>, invariant::Error> {
         let rows = Rows::new(state, weights, allowance, "pricing::listed");
         let examined = self.candidates.listed();
@@ -502,7 +502,7 @@ impl Selection {
         let mut best_threshold = 0.0_f64;
         let mut ordered = Order::Free;
         let collect_shortlist = examined >= Shortlist::MIN_LISTED;
-        let mut top_k: Vec<(f64, index::Position)> = if collect_shortlist {
+        let mut top_k: Vec<(f64, slot::Position)> = if collect_shortlist {
             Vec::with_capacity(Shortlist::LIMIT + 1)
         } else {
             Vec::new()
@@ -624,7 +624,7 @@ impl Selection {
         state: &state::State,
         weights: &weight::Weights,
         allowance: domain::Allowance,
-        excluded: impl Fn(index::Position) -> bool,
+        excluded: impl Fn(slot::Position) -> bool,
     ) -> Result<Option<pivot::Leaving>, invariant::Error> {
         let rows = Rows::new(state, weights, allowance, "pricing::ranked");
         let (work, _built) = self.candidates.rank(|position| {
@@ -659,7 +659,7 @@ impl Selection {
         state: &state::State,
         weights: &weight::Weights,
         allowance: domain::Allowance,
-        excluded: impl Fn(index::Position) -> bool,
+        excluded: impl Fn(slot::Position) -> bool,
     ) -> Result<Option<pivot::Leaving>, invariant::Error> {
         self.examined = self.examined.saturating_add(u64::from(weights.count()));
 
@@ -674,7 +674,7 @@ impl Selection {
         state: &state::State,
         weights: &weight::Weights,
         allowance: domain::Allowance,
-        excluded: impl Fn(index::Position) -> bool,
+        excluded: impl Fn(slot::Position) -> bool,
     ) -> Result<Option<Choice>, invariant::Error> {
         let mut best: Option<Choice> = None;
         let rows = Rows::new(state, weights, allowance, "pricing::best_choice");
@@ -695,7 +695,7 @@ impl Selection {
 
 #[derive(Clone, Copy)]
 struct Rows<'a> {
-    basics: &'a [index::Var],
+    basics: &'a [slot::Var],
     primal: &'a [f64],
     scaled: &'a [domain::Scaled],
     strict: &'a [f64],
@@ -725,15 +725,15 @@ impl<'a> Rows<'a> {
     #[inline]
     fn row_infeasibility(
         &self,
-        position: index::Position,
-    ) -> Result<(index::Var, f64), invariant::Error> {
+        position: slot::Position,
+    ) -> Result<(slot::Var, f64), invariant::Error> {
         let var = *self.basics.get(position.slot()).ok_or(self.missing)?;
         let infeasibility = self.var_infeasibility(var)?;
         Ok((var, infeasibility))
     }
 
     #[inline]
-    fn var_infeasibility(&self, var: index::Var) -> Result<f64, invariant::Error> {
+    fn var_infeasibility(&self, var: slot::Var) -> Result<f64, invariant::Error> {
         let slot = var.slot();
         let value = *self.primal.get(slot).ok_or(self.missing)?;
         let bounds = *self.scaled.get(slot).ok_or(self.missing)?;
@@ -747,7 +747,7 @@ impl<'a> Rows<'a> {
     }
 
     #[inline]
-    fn weight(&self, position: index::Position) -> Result<f64, invariant::Error> {
+    fn weight(&self, position: slot::Position) -> Result<f64, invariant::Error> {
         self.weights
             .get(position.slot())
             .copied()
@@ -791,8 +791,8 @@ impl Choice {
     // The larger score, ties to the smaller basic variable.
     pub(crate) fn better(
         current: Option<Choice>,
-        position: index::Position,
-        var: index::Var,
+        position: slot::Position,
+        var: slot::Var,
         (infeasibility, weight): (f64, f64),
     ) -> Option<Choice> {
         let score = Choice::score(infeasibility, weight);
@@ -873,8 +873,8 @@ impl Tally {
 #[cfg(test)]
 mod tests {
     use crate::dual::{pivot, pricing_selection as selection};
-    use crate::index;
     use crate::index::Key as _;
+    use crate::slot;
 
     fn chosen(candidates: &[(u32, f64)]) -> selection::Choice {
         candidates
@@ -882,8 +882,8 @@ mod tests {
             .fold(None, |best, &(slot, infeasibility)| {
                 selection::Choice::better(
                     best,
-                    index::Position::from_slot(slot),
-                    index::Var::from_slot(slot),
+                    slot::Position::from_slot(slot),
+                    slot::Var::from_slot(slot),
                     (infeasibility, 1.0),
                 )
             })
@@ -907,7 +907,7 @@ mod tests {
         );
         assert_eq!(
             chosen(&[(3, 2.0), (1, 2.0)]).leaving().var,
-            index::Var::from_slot(1)
+            slot::Var::from_slot(1)
         );
     }
 
@@ -919,8 +919,8 @@ mod tests {
         let sq = infeas * infeas;
         let top = selection::Choice::better(
             None,
-            index::Position::from_slot(1),
-            index::Var::from_slot(10),
+            slot::Position::from_slot(1),
+            slot::Var::from_slot(10),
             (infeas, weight),
         )
         .unwrap();
@@ -943,12 +943,12 @@ mod tests {
         assert!(!below);
         let next = selection::Choice::better(
             Some(top),
-            index::Position::from_slot(0),
-            index::Var::from_slot(2),
+            slot::Position::from_slot(0),
+            slot::Var::from_slot(2),
             (infeas, weight),
         )
         .unwrap();
-        assert_eq!(next.leaving().var, index::Var::from_slot(2));
+        assert_eq!(next.leaving().var, slot::Var::from_slot(2));
     }
     #[test]
     fn chuzr_crossover_defers_small_lists_and_switches_on_measured_work() {

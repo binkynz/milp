@@ -4,11 +4,10 @@
 //! - LP optimality (within scaled engine tolerances and exact rational vertex optimality via
 //!   [`milp_exact::dixon`]), exact safe dual bounds, exact Farkas infeasibility certificates, and
 //!   exact primal recession rays ([`lp`]).
-//! - Raw MPS primal solutions, objective values, recession rays, and entry-unreachable proofs
-//!   using fast `i128` accumulation with arbitrary-precision `BigInt`/`BigRational` overflow
-//!   fallback ([`mps`]).
-//! - Lowered [`milp_core::model::problem::MipProblem`] and [`milp_format::instance::Instance`]
-//!   MILP solution feasibility, integrality, objective value, and weak duality bounds ([`mps`]).
+//! - Raw MPS primal solutions, objective values, and recession rays using fast `i128`
+//!   accumulation with arbitrary-precision `BigInt`/`BigRational` overflow fallback ([`mps`]).
+//! - Lowered [`milp_core::model::problem::MipProblem`] and [`milp_core::raw::RawModel`] MILP
+//!   solution feasibility, integrality, objective value, and weak duality bounds ([`mps`]).
 //!
 //! # References
 //!

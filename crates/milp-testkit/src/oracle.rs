@@ -8,10 +8,9 @@ use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::Zero as _;
 
-use milp_core::clock;
-use milp_core::domain;
 use milp_core::model::{builder, column, level, problem, row};
-use milp_format::instance;
+use milp_core::{clock, domain, raw};
+use milp_exact::decimal;
 use milp_lp::completion;
 
 /// Canonical small MILP description suitable for brute-force enumeration and solver lowering.
@@ -36,7 +35,7 @@ pub struct ColumnSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowSpec {
     pub terms: Vec<(usize, i64)>,
-    pub range: instance::Range,
+    pub range: domain::Range,
 }
 
 /// Exact outcome returned by [`BruteForce::solve`].
@@ -55,42 +54,49 @@ pub enum OracleOutcome {
 }
 
 impl SmallMilp {
-    /// Converts this specification into a [`milp_format::instance::Instance`].
-    pub fn to_instance(&self) -> instance::Instance {
-        let mut inst = instance::Instance::new(self.name.clone());
-        for (idx, col) in self.columns.iter().enumerate() {
-            let kind = if col.integer {
-                instance::Kind::Integer
-            } else {
-                instance::Kind::Continuous
-            };
-            inst.column(format!("x{idx}"), col.lower, col.upper, kind);
-        }
-        for (idx, r) in self.rows.iter().enumerate() {
-            let terms = r
-                .terms
-                .iter()
-                .filter_map(|&(c, v)| {
-                    u32::try_from(c)
-                        .ok()
-                        .map(|column| instance::Term { column, value: v })
-                })
-                .collect::<Vec<_>>();
-            inst.row(format!("r{idx}"), terms, r.range);
-        }
-        for (idx, obj) in self.objectives.iter().enumerate() {
-            let terms = obj
-                .iter()
-                .filter_map(|&(c, v)| {
-                    u32::try_from(c)
-                        .ok()
-                        .map(|column| instance::Term { column, value: v })
-                })
-                .collect::<Vec<_>>();
-            inst.objective(format!("obj{idx}"), terms);
-        }
+    /// Converts this specification into a [`raw::RawModel`].
+    pub fn to_raw(&self) -> raw::RawModel {
+        let d = decimal::Decimal::integer;
+        let columns = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(idx, col)| {
+                let kind = if col.integer {
+                    raw::RawVarKind::Integer
+                } else {
+                    raw::RawVarKind::Continuous
+                };
+                raw::RawColumn::new(
+                    format!("x{idx}"),
+                    kind,
+                    raw::RawBounds::new(Some(d(col.lower)), Some(d(col.upper))),
+                )
+            })
+            .collect();
+        let rows = self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                let terms = r.terms.iter().map(|&(c, v)| (c, d(v))).collect();
+                let (lo, hi) = r.range.bounds();
+                raw::RawRow::new(format!("r{idx}"), terms, lo.map(d), hi.map(d))
+                    .unwrap_or_else(|err| unreachable!("invalid SmallMilp row: {err}"))
+            })
+            .collect();
+        let objectives = self
+            .objectives
+            .iter()
+            .enumerate()
+            .map(|(idx, obj)| {
+                let terms = obj.iter().map(|&(c, v)| (c, d(v))).collect();
+                raw::RawObjective::minimize(format!("obj{idx}"), terms)
+            })
+            .collect();
 
-        inst
+        raw::RawModel::new(self.name.clone(), columns, rows, objectives)
+            .unwrap_or_else(|err| unreachable!("invalid SmallMilp model: {err}"))
     }
 
     /// Lowers this specification into a [`problem::MipProblem`].
@@ -113,14 +119,7 @@ impl SmallMilp {
                 .iter()
                 .map(|&(c, v)| cols.get(c).map(|&id| (id, v)))
                 .collect::<Option<Vec<_>>>()?;
-            let range = match r.range {
-                instance::Range::Equal(v) => domain::Range::Equal(v),
-                instance::Range::AtLeast(v) => domain::Range::AtLeast(v),
-                instance::Range::AtMost(v) => domain::Range::AtMost(v),
-                instance::Range::Between { lower, upper } => {
-                    domain::Range::between(lower, upper).ok()?
-                }
-            };
+            let range = r.range;
             let tag = u32::try_from(idx).ok()?;
             built
                 .row_domain(terms, range, row::Origin::Model(row::Tag::new(tag)))
@@ -365,11 +364,11 @@ fn check_integer_rows(milp: &SmallMilp, values: &[i64]) -> bool {
             sum += i128::from(coeff) * i128::from(val);
         }
         match row.range {
-            instance::Range::Equal(v) => sum == i128::from(v),
-            instance::Range::AtLeast(v) => sum >= i128::from(v),
-            instance::Range::AtMost(v) => sum <= i128::from(v),
-            instance::Range::Between { lower, upper } => {
-                sum >= i128::from(lower) && sum <= i128::from(upper)
+            domain::Range::Equal(v) => sum == i128::from(v),
+            domain::Range::AtLeast(v) => sum >= i128::from(v),
+            domain::Range::AtMost(v) => sum <= i128::from(v),
+            domain::Range::Between(b) => {
+                sum >= i128::from(b.lower()) && sum <= i128::from(b.upper())
             }
         }
     })

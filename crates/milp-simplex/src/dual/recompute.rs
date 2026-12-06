@@ -12,17 +12,17 @@ use crate::dual::{basis, inverse};
 use crate::factor::route;
 use crate::index::Key as _;
 use crate::sparse::scattered;
-use crate::{counter, index, invariant, scale, state, tolerance};
+use crate::{counter, invariant, scale, slot, state, tolerance};
 
 // Recomputes x, y and d from scratch on the factored basis and measures how far the result is
 // from solving the system it claims to. Every check folds with a comparison that a NaN fails, so
 // a non-finite value anywhere fails the check instead of slipping past it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Recompute {
-    rows: scattered::Scattered<index::Row>,
-    positions: scattered::Scattered<index::Position>,
-    solved: scattered::Scattered<index::Position>,
-    duals: scattered::Scattered<index::Row>,
+    rows: scattered::Scattered<slot::Row>,
+    positions: scattered::Scattered<slot::Position>,
+    solved: scattered::Scattered<slot::Position>,
+    duals: scattered::Scattered<slot::Row>,
     passed: counter::Pass,
 }
 

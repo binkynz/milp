@@ -10,7 +10,7 @@
 
 use crate::index::Key as _;
 use crate::sparse::scattered;
-use crate::{index, invariant, model, sparse, tolerance};
+use crate::{index, invariant, model, slot, sparse, tolerance};
 
 // Exact power-of-two scales: row i by 2^-e_i, structural j by 2^-k_j, so the matrix the
 // iterations see is ã_ij = 2^-e_i · a_ij · 2^k_j and a scaled value x̃_j is x_j · 2^-k_j.
@@ -18,12 +18,12 @@ use crate::{index, invariant, model, sparse, tolerance};
 pub(crate) struct Scaling {
     structurals: u32,
     columns: Columns,
-    exponents: index::Vec<index::Row, i32>,
+    exponents: index::Vec<slot::Row, i32>,
     // Each row's exponent from its own coefficients, without the column exponents.
-    raw: index::Vec<index::Row, i32>,
+    raw: index::Vec<slot::Row, i32>,
     width: Width,
-    by_column: sparse::Lines<index::Row, f64>,
-    by_row: sparse::Lines<index::Var, f64>,
+    by_column: sparse::Lines<slot::Row, f64>,
+    by_row: sparse::Lines<slot::Var, f64>,
     largest: f64,
     // The least column or row exponent, i32::MAX while there is none, so that appending a row
     // lowers it to what `new` finds over the grown model.
@@ -111,7 +111,7 @@ impl Scaling {
         let mut min_k = Vec::with_capacity(cols);
         let mut col_exp = Vec::with_capacity(cols);
         for slot in 0..col_count {
-            let var = index::Var::from_slot(slot);
+            let var = slot::Var::from_slot(slot);
             let box_k = box_cols.exponent(var);
             let finite_max = match (model.boxes().get(var), model.column_steering().get(var)) {
                 (Some(bounds), Some(steering)) => {
@@ -255,7 +255,7 @@ impl Scaling {
 
         let by_row = sparse::Lines::from_lines((0..rows.count()).map(|row| {
             let exponent = exponents
-                .get(index::Row::from_slot(row))
+                .get(slot::Row::from_slot(row))
                 .copied()
                 .unwrap_or(0);
             Scaling::scaled(&columns, exponent, rows.line(row).into_iter().flatten())
@@ -294,7 +294,7 @@ impl Scaling {
         for row in first..rows.count() {
             let line = rows.line(row).into_iter().flatten();
             let (exponent, raw) = Scaling::row_exponents(&self.columns, line.clone());
-            let scaled: Vec<(index::Var, f64)> =
+            let scaled: Vec<(slot::Var, f64)> =
                 Scaling::scaled(&self.columns, exponent, line).collect();
             self.largest = scaled
                 .iter()
@@ -309,7 +309,7 @@ impl Scaling {
 
         match rows.count().checked_sub(first) {
             Some(1) => {
-                let row = index::Row::from_slot(first);
+                let row = slot::Row::from_slot(first);
                 if let Some(line) = self.by_row.line(first) {
                     self.by_column.extend_across(row, line);
                 }
@@ -320,7 +320,7 @@ impl Scaling {
     }
 
     // From the largest scaled cost |c_j|·2^k_j, which is the cost the iterations price with.
-    pub(crate) fn objective_exponent(&self, costs: &[(index::Var, i64)]) -> i32 {
+    pub(crate) fn objective_exponent(&self, costs: &[(slot::Var, i64)]) -> i32 {
         let largest = costs
             .iter()
             .filter(|&&(_, cost)| cost != 0)
@@ -334,7 +334,7 @@ impl Scaling {
     }
 
     // x_j = 2^k_j · x̃_j for a structural; 1 for a logical.
-    pub(crate) fn column_factor(&self, var: index::Var) -> f64 {
+    pub(crate) fn column_factor(&self, var: slot::Var) -> f64 {
         Scaling::power(self.columns.exponent(var))
     }
 
@@ -361,8 +361,8 @@ impl Scaling {
         let mut new_slot = 0_u32;
         for (old_slot, &keep) in (0_u32..).zip(kept) {
             if keep {
-                if self.exponent(index::Row::from_slot(new_slot))
-                    != old.exponent(index::Row::from_slot(old_slot))
+                if self.exponent(slot::Row::from_slot(new_slot))
+                    != old.exponent(slot::Row::from_slot(old_slot))
                 {
                     return false;
                 }
@@ -372,16 +372,16 @@ impl Scaling {
         true
     }
 
-    pub(crate) fn exponent(&self, row: index::Row) -> Option<i32> {
+    pub(crate) fn exponent(&self, row: slot::Row) -> Option<i32> {
         self.exponents.get(row).copied()
     }
 
-    pub(crate) fn factor(&self, row: index::Row) -> Option<f64> {
+    pub(crate) fn factor(&self, row: slot::Row) -> Option<f64> {
         self.exponent(row).map(|exponent| Scaling::power(-exponent))
     }
 
     // The scale of a variable's box: its row's for a logical, 2^-k_j for a structural.
-    pub(crate) fn box_factor(&self, var: index::Var) -> f64 {
+    pub(crate) fn box_factor(&self, var: slot::Var) -> f64 {
         match self.logical(var) {
             Some(row) => self.factor(row).unwrap_or(1.0),
             None => Scaling::power(-self.columns.exponent(var)),
@@ -395,7 +395,7 @@ impl Scaling {
     // The exponent a variable's primal tolerance is held at in model units under the strict
     // tolerance and by the vertex check: its scale, with what the column scales add to it capped
     // at 2^STRICT_COLUMN_LIMIT.
-    pub(crate) fn primal_exponent(&self, var: index::Var) -> i32 {
+    pub(crate) fn primal_exponent(&self, var: slot::Var) -> i32 {
         let limit = tolerance::STRICT_COLUMN_LIMIT;
 
         match self.logical(var) {
@@ -410,7 +410,7 @@ impl Scaling {
 
     // What the strict tolerance multiplies the loose one by, in the variable's scaled units: a
     // power of two, at most 2^-STRICT_SHIFT.
-    pub(crate) fn strict(&self, var: index::Var) -> f64 {
+    pub(crate) fn strict(&self, var: slot::Var) -> f64 {
         let scale = match self.logical(var) {
             Some(row) => self.exponent(row).unwrap_or(0),
             None => self.columns.exponent(var),
@@ -431,33 +431,33 @@ impl Scaling {
         self.largest
     }
 
-    pub(crate) fn by_column(&self) -> &sparse::Lines<index::Row, f64> {
+    pub(crate) fn by_column(&self) -> &sparse::Lines<slot::Row, f64> {
         &self.by_column
     }
 
-    pub(crate) fn by_row(&self) -> &sparse::Lines<index::Var, f64> {
+    pub(crate) fn by_row(&self) -> &sparse::Lines<slot::Var, f64> {
         &self.by_row
     }
 
-    pub(crate) fn logical(&self, var: index::Var) -> Option<index::Row> {
+    pub(crate) fn logical(&self, var: slot::Var) -> Option<slot::Row> {
         let slot = u32::try_from(var.slot()).ok()?;
 
         slot.checked_sub(self.structurals)
             .filter(|&row| row < self.rows())
-            .map(index::Row::from_slot)
+            .map(slot::Row::from_slot)
     }
 
-    pub(crate) fn logical_of(&self, row: index::Row) -> Option<index::Var> {
+    pub(crate) fn logical_of(&self, row: slot::Row) -> Option<slot::Var> {
         u32::try_from(row.slot())
             .ok()
             .and_then(|row| row.checked_add(self.structurals))
-            .map(index::Var::from_slot)
+            .map(slot::Var::from_slot)
     }
 
     pub(crate) fn entries(
         &self,
-        var: index::Var,
-    ) -> Result<impl Iterator<Item = (index::Row, f64)> + '_, invariant::Error> {
+        var: slot::Var,
+    ) -> Result<impl Iterator<Item = (slot::Row, f64)> + '_, invariant::Error> {
         let logical = self.logical(var).map(|row| (row, -1.0));
         let structural = match logical {
             Some(_) => None,
@@ -476,9 +476,9 @@ impl Scaling {
 
     pub(crate) fn add_column(
         &self,
-        var: index::Var,
+        var: slot::Var,
         times: f64,
-        target: &mut scattered::Scattered<index::Row>,
+        target: &mut scattered::Scattered<slot::Row>,
     ) -> Result<(), invariant::Error> {
         for (row, value) in self.entries(var)? {
             target.add(row, value * times, scattered::Mode::Sparse)?;
@@ -489,16 +489,16 @@ impl Scaling {
     #[cfg(any(test, debug_assertions))]
     pub(crate) fn dot(
         &self,
-        var: index::Var,
-        values: &index::Vec<index::Row, f64>,
+        var: slot::Var,
+        values: &index::Vec<slot::Row, f64>,
     ) -> Result<f64, invariant::Error> {
         self.dot_counted(var, values).map(|(total, _)| total)
     }
 
     pub(crate) fn dot_counted(
         &self,
-        var: index::Var,
-        values: &index::Vec<index::Row, f64>,
+        var: slot::Var,
+        values: &index::Vec<slot::Row, f64>,
     ) -> Result<(f64, u64), invariant::Error> {
         let mut total = 0.0;
         let mut entries: u64 = 0;
@@ -521,7 +521,7 @@ impl Scaling {
     // units.
     fn row_exponents(
         columns: &Columns,
-        line: impl Iterator<Item = (index::Var, i64)> + Clone,
+        line: impl Iterator<Item = (slot::Var, i64)> + Clone,
     ) -> (i32, i32) {
         let magnitudes = line
             .filter(|&(_, value)| value != 0)
@@ -541,8 +541,8 @@ impl Scaling {
     fn scaled<'c>(
         columns: &'c Columns,
         exponent: i32,
-        line: impl Iterator<Item = (index::Var, i64)> + 'c,
-    ) -> impl Iterator<Item = (index::Var, f64)> + 'c {
+        line: impl Iterator<Item = (slot::Var, i64)> + 'c,
+    ) -> impl Iterator<Item = (slot::Var, f64)> + 'c {
         let factor = Scaling::power(-exponent);
 
         line.map(move |(var, value)| {
@@ -616,7 +616,7 @@ impl Width {
 // solve ends in pivot instability.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Columns {
-    exponents: index::Vec<index::Var, i32>,
+    exponents: index::Vec<slot::Var, i32>,
 }
 
 impl Columns {
@@ -638,7 +638,7 @@ impl Columns {
     }
 
     // 0 for a logical, whose scale is its row's.
-    fn exponent(&self, var: index::Var) -> i32 {
+    fn exponent(&self, var: slot::Var) -> i32 {
         self.exponents.get(var).copied().unwrap_or(0)
     }
 
@@ -666,10 +666,11 @@ mod tests {
     use std::sync::Arc;
 
     use crate::engine::{self, settings};
-    use crate::index::{self, Key as _};
+    use crate::index::Key as _;
     use crate::model::builder;
     use crate::model::builder::fixture::{bounds, terms};
     use crate::row::Range;
+    use crate::slot;
     use crate::{outcome, scale, solve};
 
     // used ∈ [0, 1] and spend ∈ [0, 10^8] linked by spend − 10^8·used ≤ 0, with spend ≥ 3·10^7, at
@@ -694,23 +695,23 @@ mod tests {
         let (model, [used, spend]) = relief();
         let scaling = scale::Scaling::new(&model);
 
-        assert_eq!(scaling.column_factor(index::Var::from(used)), 1.0);
+        assert_eq!(scaling.column_factor(slot::Var::from(used)), 1.0);
         // 10^8 has 27 bits, so the box comes down below 2^4.
         assert_eq!(
-            scaling.column_factor(index::Var::from(spend)),
+            scaling.column_factor(slot::Var::from(spend)),
             f64::from(1 << 23)
         );
         assert_eq!(
-            scaling.box_factor(index::Var::from(spend)),
+            scaling.box_factor(slot::Var::from(spend)),
             1.0 / f64::from(1 << 23)
         );
         // The first row's column-scaled magnitudes are 2^23 and about 2^26, the second's 2^23.
-        assert_eq!(scaling.exponent(index::Row::from_slot(0)), Some(25));
-        assert_eq!(scaling.exponent(index::Row::from_slot(1)), Some(23));
+        assert_eq!(scaling.exponent(slot::Row::from_slot(0)), Some(25));
+        assert_eq!(scaling.exponent(slot::Row::from_slot(1)), Some(23));
     }
 
     // x0 ∈ [0, 2^width] and x1 ∈ [0, 2^40] in x0 + x1 ≤ 1.
-    fn wide(width: u32) -> (crate::model::Model, [index::Var; 3]) {
+    fn wide(width: u32) -> (crate::model::Model, [slot::Var; 3]) {
         let mut builder = builder::Builder::new();
         let first = builder.column(bounds(0, 1 << width)).unwrap();
         let second = builder.column(bounds(0, 1 << 40)).unwrap();
@@ -720,10 +721,10 @@ mod tests {
         let (builder, _) = builder.objective(terms([(first, 1)])).unwrap();
         let model = builder.build();
 
-        let logical = index::Var::from_slot(2);
+        let logical = slot::Var::from_slot(2);
         (
             model,
-            [index::Var::from(first), index::Var::from(second), logical],
+            [slot::Var::from(first), slot::Var::from(second), logical],
         )
     }
 
@@ -737,7 +738,7 @@ mod tests {
         assert_eq!(scaling.width(), scale::Width::Wide);
         assert_eq!(scaling.column_factor(first), f64::from(1 << 16));
         assert_eq!(scaling.column_factor(second), f64::from(1 << 16));
-        assert_eq!(scaling.exponent(index::Row::from_slot(0)), Some(16));
+        assert_eq!(scaling.exponent(slot::Row::from_slot(0)), Some(16));
         assert_eq!(scaling.primal_exponent(first), 10);
         assert_eq!(scaling.primal_exponent(logical), 10);
         assert_eq!(scaling.strict(first), scale::Scaling::power(-9));
@@ -770,7 +771,7 @@ mod tests {
 
             assert_eq!(scaling.width(), width);
             assert_eq!(
-                scaling.column_factor(index::Var::from(column)),
+                scaling.column_factor(slot::Var::from(column)),
                 scale::Scaling::power(exponent)
             );
         }
@@ -799,12 +800,12 @@ mod tests {
             let model = builder.build();
             let scaling = scale::Scaling::new(&model);
             let exponent = scaling.objective_exponent(&[
-                (index::Var::from(narrow), -1),
-                (index::Var::from(free), 32768),
+                (slot::Var::from(narrow), -1),
+                (slot::Var::from(free), 32768),
             ]);
             (
                 scaling.width(),
-                scaling.column_factor(index::Var::from(free)),
+                scaling.column_factor(slot::Var::from(free)),
                 exponent,
             )
         };
@@ -946,7 +947,7 @@ mod tests {
             let mut max_abs = 0.0_f64;
             for r in 0..scaling.rows() {
                 for (var, val) in scaling.by_row().line(r).unwrap() {
-                    if var != index::Var::from(wide) {
+                    if var != slot::Var::from(wide) {
                         min_abs = min_abs.min(val.abs());
                         max_abs = max_abs.max(val.abs());
                     }
@@ -957,7 +958,7 @@ mod tests {
         assert!(ratio(&box_row) >= 1_000_000.0);
         assert!(ratio(&eq) <= 16.0, "equilibrated ratio {}", ratio(&eq));
         // Wide-box column keeps wide positive scaling protection rather than scaling down below box need.
-        assert!(eq.column_factor(index::Var::from(wide)) >= scale::Scaling::power(16));
+        assert!(eq.column_factor(slot::Var::from(wide)) >= scale::Scaling::power(16));
 
         // Appending rows works cleanly and keeps column scales fixed.
         let mut engine = engine::Engine::new(
@@ -970,11 +971,11 @@ mod tests {
                 ..settings::Settings::default()
             },
         );
-        let before = engine.scaling().column_factor(index::Var::from(c0));
+        let before = engine.scaling().column_factor(slot::Var::from(c0));
         engine
             .append_row(terms([(c0, 1), (c1, -1)]), Range::AtMost(1))
             .unwrap();
-        assert_eq!(engine.scaling().column_factor(index::Var::from(c0)), before);
+        assert_eq!(engine.scaling().column_factor(slot::Var::from(c0)), before);
     }
 
     #[test]
@@ -999,7 +1000,7 @@ mod tests {
         let eq = scale::Scaling::equilibrated(&built);
         assert!(
             eq.width() != scale::Width::Narrow
-                || eq.column_factor(index::Var::from(x0)) <= scale::Scaling::power(10)
+                || eq.column_factor(slot::Var::from(x0)) <= scale::Scaling::power(10)
         );
 
         let eq_settings = settings::Settings {
@@ -1080,12 +1081,12 @@ mod tests {
         let well_box = scale::Scaling::new(&well_model);
         let well_eq = scale::Scaling::equilibrated(&well_model);
         assert_eq!(
-            well_eq.column_factor(index::Var::from(w0)),
-            well_box.column_factor(index::Var::from(w0))
+            well_eq.column_factor(slot::Var::from(w0)),
+            well_box.column_factor(slot::Var::from(w0))
         );
         assert_eq!(
-            well_eq.column_factor(index::Var::from(w1)),
-            well_box.column_factor(index::Var::from(w1))
+            well_eq.column_factor(slot::Var::from(w1)),
+            well_box.column_factor(slot::Var::from(w1))
         );
 
         // Exact boundary spread = 4 still stays on BoxRow; spread = 5 equilibrates.
@@ -1102,7 +1103,7 @@ mod tests {
             let bx = scale::Scaling::new(&built);
             let eq = scale::Scaling::equilibrated(&built);
             assert_eq!(
-                eq.column_factor(index::Var::from(x1)) != bx.column_factor(index::Var::from(x1)),
+                eq.column_factor(slot::Var::from(x1)) != bx.column_factor(slot::Var::from(x1)),
                 expect_eq,
                 "coeff={coeff}"
             );

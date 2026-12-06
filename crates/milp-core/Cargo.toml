@@ -6,32 +6,36 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Core MIP problem model, node LP, reversible bound trail, exact presolve, cutting-plane separation, and exact continuous completion"
+description = "Core exact MIP domain types, problem representation, coordinate spaces, deterministic work clocks, and scaling"
 readme = "README.md"
 include = ["src/**", "examples/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
-keywords = ["milp", "mip", "presolve", "cutting-planes", "optimization"]
+keywords = ["milp", "mip", "optimization", "exact-arithmetic", "scaling"]
 categories = ["algorithms", "mathematics", "science"]
 
 [package.metadata.docs.rs]
-features = []
+all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = []
-# White-box test hooks and deterministic problem generators for downstream integration tests.
-testing = []
+# Enables exact decimal IR, rational scaling, problem representation, coordinate spaces, and exact verification.
+bigint = ["milp-exact/bigint", "dep:num-bigint", "dep:num-rational", "dep:num-traits"]
 
 [dependencies]
-milp-exact = { workspace = true, features = ["bigint"] }
-milp-simplex.workspace = true
-num-bigint.workspace = true
-num-rational.workspace = true
-num-traits.workspace = true
+milp-exact.workspace = true
+num-bigint = { workspace = true, optional = true }
+num-rational = { workspace = true, optional = true }
+num-traits = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+
+[[example]]
+name = "clock_and_scale"
+path = "examples/clock_and_scale.rs"
+required-features = ["bigint"]
 
 [lints]
 workspace = true

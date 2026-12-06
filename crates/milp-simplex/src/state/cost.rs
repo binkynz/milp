@@ -8,7 +8,7 @@
 //! - Philip E. Gill, Walter Murray, Michael A. Saunders, Margaret H. Wright (1989). A practical anti-cycling procedure for linearly constrained optimization. Mathematical Programming 45(1-3):437-474.
 
 use crate::index::Key as _;
-use crate::{counter, index, invariant, model, objective, scale};
+use crate::{counter, index, invariant, model, objective, scale, slot};
 
 // The active objective's true costs in its scaled units, and the working costs the iterations
 // price with: true costs plus the perturbation plus the shifts, kept equal to their sum. The
@@ -16,12 +16,12 @@ use crate::{counter, index, invariant, model, objective, scale};
 // and the support holds every variable whose working cost may be nonzero.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Costs {
-    base: index::Vec<index::Var, f64>,
-    perturbation: index::Vec<index::Var, f64>,
-    shift: index::Vec<index::Var, f64>,
-    working: index::Vec<index::Var, f64>,
-    altered: Vec<index::Var>,
-    listed: index::Vec<index::Var, Listed>,
+    base: index::Vec<slot::Var, f64>,
+    perturbation: index::Vec<slot::Var, f64>,
+    shift: index::Vec<slot::Var, f64>,
+    working: index::Vec<slot::Var, f64>,
+    altered: Vec<slot::Var>,
+    listed: index::Vec<slot::Var, Listed>,
     support: Support,
     objective: objective::Id,
     // The exponent the active objective is scaled by now, and the one its activation chose.
@@ -178,7 +178,7 @@ impl Costs {
         self.altered.len()
     }
 
-    pub(crate) fn altered_at(&self, slot: usize) -> Option<index::Var> {
+    pub(crate) fn altered_at(&self, slot: usize) -> Option<slot::Var> {
         self.altered.get(slot).copied()
     }
 
@@ -187,7 +187,7 @@ impl Costs {
         self.working.values() != self.base.values()
     }
 
-    pub(crate) fn base(&self, var: index::Var) -> Result<f64, invariant::Error> {
+    pub(crate) fn base(&self, var: slot::Var) -> Result<f64, invariant::Error> {
         self.base
             .get(var)
             .copied()
@@ -205,7 +205,7 @@ impl Costs {
         self.working.values()
     }
 
-    pub(crate) fn working(&self, var: index::Var) -> Result<f64, invariant::Error> {
+    pub(crate) fn working(&self, var: slot::Var) -> Result<f64, invariant::Error> {
         self.working.get(var).copied().ok_or(invariant::Error {
             at: "cost::working",
         })
@@ -219,7 +219,7 @@ impl Costs {
         &self.support
     }
 
-    pub(crate) fn shift(&mut self, var: index::Var, delta: f64) -> Result<(), invariant::Error> {
+    pub(crate) fn shift(&mut self, var: slot::Var, delta: f64) -> Result<(), invariant::Error> {
         let missing = invariant::Error { at: "cost::shift" };
         if delta != 0.0 {
             self.alter(var)?;
@@ -231,7 +231,7 @@ impl Costs {
     }
 
     // Replaces the variable's perturbation and returns how far its working cost moved.
-    pub(crate) fn perturb(&mut self, var: index::Var, value: f64) -> Result<f64, invariant::Error> {
+    pub(crate) fn perturb(&mut self, var: slot::Var, value: f64) -> Result<f64, invariant::Error> {
         let missing = invariant::Error {
             at: "cost::perturb",
         };
@@ -247,7 +247,7 @@ impl Costs {
     }
 
     // Lists the variable the first time its working cost leaves the true one.
-    fn alter(&mut self, var: index::Var) -> Result<(), invariant::Error> {
+    fn alter(&mut self, var: slot::Var) -> Result<(), invariant::Error> {
         let missing = invariant::Error { at: "cost::alter" };
         let listed = self.listed.get_mut(var).ok_or(missing)?;
 
@@ -301,7 +301,7 @@ impl Support {
             }));
     }
 
-    fn insert(&mut self, var: index::Var) -> Result<(), invariant::Error> {
+    fn insert(&mut self, var: slot::Var) -> Result<(), invariant::Error> {
         let word = self
             .words
             .get_mut(var.slot() / Support::BITS as usize)
@@ -313,13 +313,13 @@ impl Support {
     }
 
     // A variable outside the words is no member, so there is nothing to remove.
-    fn remove(&mut self, var: index::Var) {
+    fn remove(&mut self, var: slot::Var) {
         if let Some(word) = self.words.get_mut(var.slot() / Support::BITS as usize) {
             *word &= !Support::bit(var);
         }
     }
 
-    fn bit(var: index::Var) -> u64 {
+    fn bit(var: slot::Var) -> u64 {
         1 << (var.slot() % Support::BITS as usize)
     }
 }

@@ -9,7 +9,7 @@
 use crate::bound::proof;
 use crate::cut;
 use crate::engine::{self, rebuilt, run};
-use crate::{basis, column, dual, index, invariant, row, term};
+use crate::{basis, column, dual, invariant, row, slot, term};
 
 impl engine::Engine {
     /// Appends one global cut row (`terms ∈ range`) valid across the entire search, advancing the
@@ -63,7 +63,7 @@ impl engine::Engine {
             .iter()
             .zip(bounds)
             .map(|(&row, bounds)| {
-                let row = index::Row::from(row);
+                let row = slot::Row::from(row);
                 let strict = scaling
                     .logical_of(row)
                     .map_or(1.0, |var| scaling.strict(var));
@@ -146,11 +146,11 @@ impl engine::Engine {
         let (model, scaling) = (self.spec.problem.model(), self.spec.problem.scaling());
 
         let strict = scaling
-            .logical_of(index::Row::from(row))
+            .logical_of(slot::Row::from(row))
             .map_or(1.0, |var| scaling.strict(var));
         self.state.append(
             bounds,
-            scaling.factor(index::Row::from(row)).unwrap_or(1.0),
+            scaling.factor(slot::Row::from(row)).unwrap_or(1.0),
             strict,
             scaling,
         )?;

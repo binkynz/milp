@@ -25,8 +25,8 @@ use num_rational::BigRational;
 use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 use thiserror::Error;
 
-use milp_exact::{dixon, rational};
-use milp_format::instance;
+use milp_core::{domain, raw};
+use milp_exact::{decimal, dixon, rational};
 
 /// Claimed LP basis, primal/dual iterate, and safe dual bound witness produced by an LP solve.
 #[derive(Clone, Debug, PartialEq)]
@@ -120,61 +120,147 @@ pub struct Report {
     pub delta: BigRational,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ExtractedTerm {
+    column: u32,
+    value: i64,
+}
+
+#[derive(Clone, Debug)]
+struct ExtractedRow {
+    terms: Vec<ExtractedTerm>,
+    range: domain::Range,
+}
+
+#[derive(Clone, Debug)]
+struct ExtractedLp {
+    columns: Vec<(i64, i64)>,
+    rows: Vec<ExtractedRow>,
+    objective_terms: Vec<ExtractedTerm>,
+}
+
+impl ExtractedLp {
+    fn from_raw(model: &raw::RawModel, objective: usize) -> Result<ExtractedLp, Failure> {
+        let mut columns = Vec::with_capacity(model.columns.len());
+        for col in &model.columns {
+            let lo = col
+                .bounds
+                .lower()
+                .ok_or(Failure::Shape)
+                .and_then(decimal_to_i64)?;
+            let hi = col
+                .bounds
+                .upper()
+                .ok_or(Failure::Shape)
+                .and_then(decimal_to_i64)?;
+            columns.push((lo, hi));
+        }
+
+        let mut rows = Vec::with_capacity(model.rows.len());
+        for row in &model.rows {
+            let mut terms = Vec::with_capacity(row.terms.len());
+            for (c, d) in &row.terms {
+                let column = u32::try_from(*c).map_err(|_| Failure::Shape)?;
+                let value = decimal_to_i64(d)?;
+                terms.push(ExtractedTerm { column, value });
+            }
+            let range = match (row.lower.as_ref(), row.upper.as_ref()) {
+                (Some(lo), Some(hi)) => {
+                    let lo_i = decimal_to_i64(lo)?;
+                    let hi_i = decimal_to_i64(hi)?;
+                    if lo_i == hi_i {
+                        domain::Range::Equal(lo_i)
+                    } else {
+                        domain::Range::between(lo_i, hi_i).map_err(|_| Failure::Shape)?
+                    }
+                }
+                (Some(lo), None) => domain::Range::AtLeast(decimal_to_i64(lo)?),
+                (None, Some(hi)) => domain::Range::AtMost(decimal_to_i64(hi)?),
+                (None, None) => return Err(Failure::Shape),
+            };
+            rows.push(ExtractedRow { terms, range });
+        }
+
+        let obj = model.objectives.get(objective).ok_or(Failure::Shape)?;
+        let mut objective_terms = Vec::with_capacity(obj.terms.len());
+        for (c, d) in &obj.terms {
+            let column = u32::try_from(*c).map_err(|_| Failure::Shape)?;
+            let raw_val = decimal_to_i64(d)?;
+            let value = match obj.sense {
+                raw::RawSense::Minimize => raw_val,
+                raw::RawSense::Maximize => raw_val.checked_neg().ok_or(Failure::Shape)?,
+            };
+            objective_terms.push(ExtractedTerm { column, value });
+        }
+
+        Ok(ExtractedLp {
+            columns,
+            rows,
+            objective_terms,
+        })
+    }
+}
+
+fn decimal_to_i64(d: &decimal::Decimal) -> Result<i64, Failure> {
+    let r = d.rational();
+    if !r.is_integer() {
+        return Err(Failure::Shape);
+    }
+
+    r.numer().to_i64().ok_or(Failure::Shape)
+}
+
 /// Independent exact LP checker sharing no numerical state with the LP engine.
 #[derive(Clone, Debug)]
-pub struct LpChecker<'i> {
-    instance: &'i instance::Instance,
+pub struct LpChecker {
+    lp: ExtractedLp,
     costs: Vec<BigRational>,
     boxes: Boxes,
     scale: Scale,
 }
 
-impl<'i> LpChecker<'i> {
+impl LpChecker {
     const PRIMAL_FEASIBILITY: i64 = 10_000_000;
     const DUAL_FEASIBILITY: i64 = 10_000_000;
     const SAFETY: i64 = 10;
     const TOLERANCE_FACTOR: u64 = 1_000_000;
 
-    /// Builds an exact checker for a fully boxed [`instance::Instance`].
-    pub fn new(
-        instance: &'i instance::Instance,
-        objective: usize,
-    ) -> Result<LpChecker<'i>, Failure> {
-        LpChecker::assembled(instance, objective, &[], || Boxes::new(instance))
+    /// Builds an exact checker for a fully boxed [`raw::RawModel`].
+    pub fn new(model: &raw::RawModel, objective: usize) -> Result<LpChecker, Failure> {
+        let lp = ExtractedLp::from_raw(model, objective)?;
+        let boxes = Boxes::new(&lp)?;
+        LpChecker::assembled(lp, &[], boxes)
     }
 
     /// Builds an exact checker for a model whose free column sides (`free` per column as
     /// `(free_lower, free_upper)`) are represented as steering sides at `±2^53`.
     pub fn steered(
-        instance: &'i instance::Instance,
+        model: &raw::RawModel,
         objective: usize,
         free: &[(bool, bool)],
-    ) -> Result<LpChecker<'i>, Failure> {
-        LpChecker::assembled(instance, objective, free, || Boxes::steered(instance, free))
+    ) -> Result<LpChecker, Failure> {
+        let lp = ExtractedLp::from_raw(model, objective)?;
+        let boxes = Boxes::steered(&lp, free)?;
+        LpChecker::assembled(lp, free, boxes)
     }
 
     fn assembled(
-        instance: &'i instance::Instance,
-        objective: usize,
+        lp: ExtractedLp,
         free: &[(bool, bool)],
-        make_boxes: impl FnOnce() -> Result<Boxes, Failure>,
-    ) -> Result<LpChecker<'i>, Failure> {
-        let terms = instance
-            .objectives
-            .get(objective)
-            .map(|obj| obj.terms.as_slice())
-            .ok_or(Failure::Shape)?;
-        let mut costs = vec![BigRational::zero(); instance.columns.len()];
-        for term in terms {
+        boxes: Boxes,
+    ) -> Result<LpChecker, Failure> {
+        let mut costs = vec![BigRational::zero(); lp.columns.len()];
+        for term in &lp.objective_terms {
             *costs.get_mut(term.column as usize).ok_or(Failure::Shape)? =
                 rational::Rational::integer(term.value);
         }
+        let scale = Scale::new(&lp, free);
 
         Ok(LpChecker {
-            instance,
+            lp,
             costs,
-            boxes: make_boxes()?,
-            scale: Scale::new(instance, terms, free),
+            boxes,
+            scale,
         })
     }
 
@@ -183,7 +269,7 @@ impl<'i> LpChecker<'i> {
         self,
         columns: Vec<(i64, i64)>,
         rows: Vec<(i64, i64)>,
-    ) -> Result<LpChecker<'i>, Failure> {
+    ) -> Result<LpChecker, Failure> {
         let boxes = self.boxes.replaced(columns, rows)?;
         Ok(LpChecker { boxes, ..self })
     }
@@ -263,7 +349,7 @@ impl<'i> LpChecker<'i> {
     /// and returns `Ok(Some(exact_objective))` when the basis is exactly primal and dual feasible.
     pub fn optimum(&self, claim: &Claim) -> Result<Option<BigRational>, Failure> {
         Vertex {
-            instance: self.instance,
+            rows: &self.lp.rows,
             costs: &self.costs,
             boxes: &self.boxes,
         }
@@ -277,7 +363,7 @@ impl<'i> LpChecker<'i> {
         claim: &Claim,
     ) -> Result<Option<(BigRational, Vec<BigRational>)>, Failure> {
         Vertex {
-            instance: self.instance,
+            rows: &self.lp.rows,
             costs: &self.costs,
             boxes: &self.boxes,
         }
@@ -291,7 +377,7 @@ impl<'i> LpChecker<'i> {
         claim: &Claim,
     ) -> Result<Option<(BigInt, Vec<BigInt>, BigInt)>, Failure> {
         Vertex {
-            instance: self.instance,
+            rows: &self.lp.rows,
             costs: &self.costs,
             boxes: &self.boxes,
         }
@@ -577,7 +663,7 @@ impl<'i> LpChecker<'i> {
             .iter()
             .map(|v| rational::Rational::scale_to(v, &common_den))
             .collect();
-        self.instance
+        self.lp
             .rows
             .iter()
             .map(|row| {
@@ -601,7 +687,7 @@ impl<'i> LpChecker<'i> {
     }
 
     fn activity_dyadic(&self, x: &[rational::Dyadic]) -> Vec<(BigInt, u32)> {
-        self.instance
+        self.lp
             .rows
             .iter()
             .map(|row| {
@@ -671,7 +757,7 @@ impl<'i> LpChecker<'i> {
                 }
             })
             .collect();
-        for (row, y_i) in self.instance.rows.iter().zip(y_int) {
+        for (row, y_i) in self.lp.rows.iter().zip(y_int) {
             if y_i.is_zero() {
                 continue;
             }
@@ -717,7 +803,7 @@ impl<'i> LpChecker<'i> {
                 }
             })
             .collect();
-        for (row, y_i) in self.instance.rows.iter().zip(&y_int) {
+        for (row, y_i) in self.lp.rows.iter().zip(&y_int) {
             if y_i.is_zero() {
                 continue;
             }
@@ -741,7 +827,7 @@ impl<'i> LpChecker<'i> {
             return rational::Rational::to_rationals(&d_num, &common_den);
         }
         let mut d = costs.to_vec();
-        for (row, y_i) in self.instance.rows.iter().zip(y) {
+        for (row, y_i) in self.lp.rows.iter().zip(y) {
             for term in &row.terms {
                 if let Some(slot) = d.get_mut(term.column as usize) {
                     *slot -= y_i * rational::Rational::integer(term.value);
@@ -779,13 +865,9 @@ struct Boxes {
 }
 
 impl Boxes {
-    fn new(instance: &instance::Instance) -> Result<Boxes, Failure> {
-        let columns: Vec<(i64, i64)> = instance
-            .columns
-            .iter()
-            .map(|c| (c.lower, c.upper))
-            .collect();
-        let rows = instance
+    fn new(lp: &ExtractedLp) -> Result<Boxes, Failure> {
+        let columns = lp.columns.clone();
+        let rows = lp
             .rows
             .iter()
             .map(|r| Boxes::clip(&columns, r))
@@ -798,13 +880,9 @@ impl Boxes {
         })
     }
 
-    fn steered(instance: &instance::Instance, free: &[(bool, bool)]) -> Result<Boxes, Failure> {
-        let columns: Vec<(i64, i64)> = instance
-            .columns
-            .iter()
-            .map(|c| (c.lower, c.upper))
-            .collect();
-        let (steering, rows) = Steering::clip(&columns, free, &instance.rows)?;
+    fn steered(lp: &ExtractedLp, free: &[(bool, bool)]) -> Result<Boxes, Failure> {
+        let columns = lp.columns.clone();
+        let (steering, rows) = Steering::clip(&columns, free, &lp.rows)?;
         Ok(Boxes {
             built: columns.clone(),
             columns,
@@ -969,7 +1047,7 @@ impl Boxes {
         }
     }
 
-    fn clip(columns: &[(i64, i64)], row: &instance::Row) -> Result<(i64, i64), Failure> {
+    fn clip(columns: &[(i64, i64)], row: &ExtractedRow) -> Result<(i64, i64), Failure> {
         let (act_lo, act_hi) = row
             .terms
             .iter()
@@ -984,10 +1062,10 @@ impl Boxes {
             })
             .ok_or(Failure::Shape)?;
         let (lo, hi) = match row.range {
-            instance::Range::Equal(v) => (i128::from(v), i128::from(v)),
-            instance::Range::AtLeast(v) => (i128::from(v), act_hi),
-            instance::Range::AtMost(v) => (act_lo, i128::from(v)),
-            instance::Range::Between { lower, upper } => (i128::from(lower), i128::from(upper)),
+            domain::Range::Equal(v) => (i128::from(v), i128::from(v)),
+            domain::Range::AtLeast(v) => (i128::from(v), act_hi),
+            domain::Range::AtMost(v) => (act_lo, i128::from(v)),
+            domain::Range::Between(b) => (i128::from(b.lower()), i128::from(b.upper())),
         };
         let lower = i64::try_from(lo.max(act_lo)).map_err(|_| Failure::Shape)?;
         let upper = i64::try_from(hi.min(act_hi)).map_err(|_| Failure::Shape)?;
@@ -1009,7 +1087,7 @@ impl Steering {
     fn clip(
         columns: &[(i64, i64)],
         free: &[(bool, bool)],
-        rows: &[instance::Row],
+        rows: &[ExtractedRow],
     ) -> Result<(Steering, Vec<(i64, i64)>), Failure> {
         if free.len() != columns.len() {
             return Err(Failure::Shape);
@@ -1037,7 +1115,7 @@ impl Steering {
     fn clip_row(
         columns: &[(i64, i64)],
         free: &[(bool, bool)],
-        row: &instance::Row,
+        row: &ExtractedRow,
     ) -> Result<ClippedRow, Failure> {
         let mut low = 0_i128;
         let mut high = 0_i128;
@@ -1058,12 +1136,7 @@ impl Steering {
             st_lo |= to_lo;
             st_hi |= to_hi;
         }
-        let (own_lo, own_hi) = match row.range {
-            instance::Range::Equal(v) => (Some(v), Some(v)),
-            instance::Range::AtLeast(v) => (Some(v), None),
-            instance::Range::AtMost(v) => (None, Some(v)),
-            instance::Range::Between { lower, upper } => (Some(lower), Some(upper)),
-        };
+        let (own_lo, own_hi) = row.range.bounds();
         let req_lo = own_lo.map_or(low, i128::from);
         let req_hi = own_hi.map_or(high, i128::from);
         let mut lower = req_lo.max(low);
@@ -1112,19 +1185,10 @@ impl Scale {
     const WIDE_COLUMN_LIMIT: i32 = 16;
     const PRIMAL_COLUMN_LIMIT: i32 = 10;
 
-    fn new(
-        instance: &instance::Instance,
-        costs: &[instance::Term],
-        free: &[(bool, bool)],
-    ) -> Scale {
-        let largest = |c: &instance::Column| c.lower.unsigned_abs().max(c.upper.unsigned_abs());
+    fn new(lp: &ExtractedLp, free: &[(bool, bool)]) -> Scale {
+        let largest = |&(lo, hi): &(i64, i64)| lo.unsigned_abs().max(hi.unsigned_abs());
         let has_free = free.iter().any(|&(lo, hi)| lo || hi);
-        let reaches = |exp: u32| {
-            instance
-                .columns
-                .iter()
-                .any(|c| largest(c) >= (1_u64 << exp))
-        };
+        let reaches = |exp: u32| lp.columns.iter().any(|c| largest(c) >= (1_u64 << exp));
         let limit = if (has_free && reaches(Self::CHECKED_BOX_EXPONENT))
             || reaches(Self::WIDE_BOX_EXPONENT)
         {
@@ -1132,13 +1196,13 @@ impl Scale {
         } else {
             Self::COLUMN_LIMIT
         };
-        let columns: Vec<i32> = instance
+        let columns: Vec<i32> = lp
             .columns
             .iter()
             .map(|c| Self::column(largest(c), limit))
             .collect();
-        let col_shift = |t: &instance::Term| columns.get(t.column as usize).copied().unwrap_or(0);
-        let rows: Vec<i32> = instance
+        let col_shift = |t: &ExtractedTerm| columns.get(t.column as usize).copied().unwrap_or(0);
+        let rows: Vec<i32> = lp
             .rows
             .iter()
             .map(|r| {
@@ -1150,7 +1214,7 @@ impl Scale {
                 )
             })
             .collect();
-        let primal_rows: Vec<i32> = instance
+        let primal_rows: Vec<i32> = lp
             .rows
             .iter()
             .map(|r| {
@@ -1164,7 +1228,8 @@ impl Scale {
             .zip(&rows)
             .map(|(raw, &scaled)| scaled.min(raw + Self::PRIMAL_COLUMN_LIMIT))
             .collect();
-        let max_cost = costs
+        let max_cost = lp
+            .objective_terms
             .iter()
             .filter(|t| t.value != 0)
             .map(|t| Self::ceil_log2(t.value.unsigned_abs()) + col_shift(t))
@@ -1466,8 +1531,8 @@ fn dual_violation(d_num: &BigInt, status: Status, fixed: bool) -> Option<BigInt>
     }
 }
 
-struct Vertex<'c, 'i> {
-    instance: &'i instance::Instance,
+struct Vertex<'c> {
+    rows: &'c [ExtractedRow],
     costs: &'c [BigRational],
     boxes: &'c Boxes,
 }
@@ -1487,7 +1552,7 @@ enum ReturnPrimals {
     Yes,
 }
 
-impl<'c, 'i> Vertex<'c, 'i> {
+impl<'c> Vertex<'c> {
     fn optimum(&self, claim: &Claim) -> Result<Option<BigRational>, Failure> {
         Ok(self
             .solve_optimum(claim, ReturnPrimals::No)?
@@ -1563,7 +1628,7 @@ impl<'c, 'i> Vertex<'c, 'i> {
             .unwrap_or_else(|| {
                 let y_rat = rational::Rational::to_rationals(&y_nums, &y_den);
                 let mut d = self.costs.to_vec();
-                for (row, y_i) in self.instance.rows.iter().zip(&y_rat) {
+                for (row, y_i) in self.rows.iter().zip(&y_rat) {
                     for term in &row.terms {
                         if let Some(slot) = d.get_mut(term.column as usize) {
                             *slot -= y_i * rational::Rational::integer(term.value);
@@ -1696,7 +1761,7 @@ impl<'c, 'i> Vertex<'c, 'i> {
         } else {
             self.costs.iter().map(|c| c.numer() * y_den).collect()
         };
-        for (row, y_i) in self.instance.rows.iter().zip(y_nums) {
+        for (row, y_i) in self.rows.iter().zip(y_nums) {
             if y_i.is_zero() {
                 continue;
             }
@@ -1723,7 +1788,7 @@ impl<'c, 'i> Vertex<'c, 'i> {
             let c_i128 = cost.numer().to_i128()?;
             d_num.push(c_i128.checked_mul(den_i128)?);
         }
-        for (row, &y_i) in self.instance.rows.iter().zip(&y_i128) {
+        for (row, &y_i) in self.rows.iter().zip(&y_i128) {
             if y_i == 0 {
                 continue;
             }
@@ -1779,7 +1844,7 @@ impl<'c, 'i> Vertex<'c, 'i> {
         let mut basic_logical_nb_big: Vec<Option<BigInt>> = Vec::new();
         let mut scratch: Vec<(u32, i64)> = Vec::new();
 
-        for (row_idx, constraint) in self.instance.rows.iter().enumerate() {
+        for (row_idx, constraint) in self.rows.iter().enumerate() {
             scratch.clear();
             let mut nb_small = 0_i128;
             let mut nb_big: Option<BigInt> = None;
@@ -1888,7 +1953,7 @@ impl<'c, 'i> Vertex<'c, 'i> {
             x_s_nums.iter().map(BigInt::to_i128).collect()
         };
 
-        for (row_idx, constraint) in self.instance.rows.iter().enumerate() {
+        for (row_idx, constraint) in self.rows.iter().enumerate() {
             let Some(full_slot) = layout.unknown.get(layout.n + row_idx).copied().flatten() else {
                 continue;
             };
@@ -1989,7 +2054,7 @@ impl<'c, 'i> Vertex<'c, 'i> {
         let mut primal_rows = Vec::with_capacity(layout.m);
         let mut primal_rhs = Vec::with_capacity(layout.m);
         let mut scratch: Vec<(u32, i64)> = Vec::new();
-        for (row_idx, constraint) in self.instance.rows.iter().enumerate() {
+        for (row_idx, constraint) in self.rows.iter().enumerate() {
             scratch.clear();
             let mut rhs_small = 0_i128;
             let mut rhs_big: Option<BigInt> = None;
@@ -2086,7 +2151,7 @@ impl<'c, 'i> Vertex<'c, 'i> {
     ) -> Result<(RationalSystem, RationalSystem), Failure> {
         let mut primal = RationalSystem::new(layout.m);
         let mut by_col: Vec<Vec<(usize, i64)>> = vec![Vec::new(); layout.n];
-        for (row_idx, constraint) in self.instance.rows.iter().enumerate() {
+        for (row_idx, constraint) in self.rows.iter().enumerate() {
             let mut coeffs = BTreeMap::new();
             let mut rhs = BigRational::zero();
             let logical = (layout.n + row_idx, -1_i64);

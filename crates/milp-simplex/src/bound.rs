@@ -20,7 +20,9 @@ pub(crate) mod vertex;
 
 use std::fmt;
 
-use crate::{certificate, column, exact, index, invariant, model, row, scale};
+use milp_core::domain;
+
+use crate::{certificate, column, exact, invariant, model, row, scale, slot};
 
 /// Errors returned when tightening, restricting, or relaxing bounds on an engine.
 #[non_exhaustive]
@@ -207,14 +209,12 @@ impl Target {
         self,
         model: &model::Model,
         scaling: &scale::Scaling,
-    ) -> Result<index::Var, Error> {
+    ) -> Result<slot::Var, Error> {
         match self {
-            Target::Column(column) if column.get() < model.columns() => {
-                Ok(index::Var::from(column))
-            }
+            Target::Column(column) if column.get() < model.columns() => Ok(slot::Var::from(column)),
             Target::Column(column) => Err(Error::UnknownColumn(column)),
             Target::Row(row) => scaling
-                .logical_of(index::Row::from(row))
+                .logical_of(slot::Row::from(row))
                 .filter(|_| row.get() < model.rows())
                 .ok_or(Error::UnknownRow(row)),
         }
@@ -222,13 +222,7 @@ impl Target {
 }
 
 /// Identifies the lower or upper side of a column box or row range.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Side {
-    /// Lower bound side.
-    Lower,
-    /// Upper bound side.
-    Upper,
-}
+pub type Side = domain::Side;
 
 /// Result of [`crate::engine::Engine::tighten`] or [`crate::engine::Engine::restrict`].
 #[must_use]

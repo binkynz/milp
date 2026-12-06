@@ -1,8 +1,8 @@
 use proptest::prelude::*;
 use proptest::sample;
 
+use milp_core::raw;
 use milp_exact::decimal;
-use milp_format::instance;
 use milp_format::mps;
 
 // Names the writer and reader could confuse with their keywords, markers, values or bound sets.
@@ -115,10 +115,10 @@ fn bound(column: usize) -> BoxedStrategy<mps::Bound> {
     .boxed()
 }
 
-fn kind() -> BoxedStrategy<instance::Kind> {
+fn kind() -> BoxedStrategy<raw::RawVarKind> {
     prop_oneof![
-        Just(instance::Kind::Continuous),
-        Just(instance::Kind::Integer)
+        Just(raw::RawVarKind::Continuous),
+        Just(raw::RawVarKind::Integer)
     ]
     .boxed()
 }
@@ -187,40 +187,38 @@ fn bounds() -> BoxedStrategy<(i64, i64)> {
     .boxed()
 }
 
-fn terms(columns: usize) -> BoxedStrategy<Vec<instance::Term>> {
+fn terms(columns: usize) -> BoxedStrategy<Vec<(usize, decimal::Decimal)>> {
     prop::collection::vec(prop::option::weighted(0.5, nonzero()), columns)
         .prop_map(|values| {
             values
                 .into_iter()
                 .enumerate()
-                .filter_map(|(column, value)| {
-                    Some(instance::Term {
-                        column: u32::try_from(column).unwrap(),
-                        value: value?,
-                    })
-                })
+                .filter_map(|(column, value)| Some((column, decimal::Decimal::integer(value?))))
                 .collect()
         })
         .boxed()
 }
 
-fn range() -> BoxedStrategy<instance::Range> {
+fn row_bounds() -> BoxedStrategy<(Option<decimal::Decimal>, Option<decimal::Decimal>)> {
     prop_oneof![
-        integer().prop_map(instance::Range::Equal),
-        integer().prop_map(instance::Range::AtLeast),
-        integer().prop_map(instance::Range::AtMost),
-        (integer(), integer()).prop_map(|(a, b)| instance::Range::Between {
-            lower: a.min(b),
-            upper: a.max(b)
+        integer().prop_map(|v| {
+            let d = decimal::Decimal::integer(v);
+            (Some(d.clone()), Some(d))
         }),
+        integer().prop_map(|v| (Some(decimal::Decimal::integer(v)), None)),
+        integer().prop_map(|v| (None, Some(decimal::Decimal::integer(v)))),
+        (integer(), integer()).prop_map(|(a, b)| (
+            Some(decimal::Decimal::integer(a.min(b))),
+            Some(decimal::Decimal::integer(a.max(b))),
+        )),
     ]
     .boxed()
 }
 
-// An instance in the form the reader lowers to: unique row and objective names, terms sorted by
-// column with no zero, and no range wider than its sides.
-pub fn instance() -> BoxedStrategy<instance::Instance> {
-    (0usize..=5, 0usize..=4, 0usize..=2)
+// A `RawModel` in the form `mps::to_raw` lowers to: unique row and objective names, sorted
+// nonzero terms, and valid row intervals.
+pub fn raw_model() -> BoxedStrategy<raw::RawModel> {
+    (0usize..=5, 0usize..=4, 0usize..=1)
         .prop_flat_map(|(columns, rows, objectives)| {
             (
                 sample::select(&MODEL_NAMES[..]),
@@ -229,7 +227,7 @@ pub fn instance() -> BoxedStrategy<instance::Instance> {
                     names(columns, "c", &COLUMN_NAMES),
                 ),
                 (
-                    prop::collection::vec((terms(columns), range()), rows),
+                    prop::collection::vec((terms(columns), row_bounds()), rows),
                     names(rows + objectives, "r", &ROW_NAMES),
                 ),
                 prop::collection::vec(terms(columns), objectives),
@@ -238,36 +236,34 @@ pub fn instance() -> BoxedStrategy<instance::Instance> {
         .prop_map(
             |(name, (columns, column_names), (rows, row_names), objectives)| {
                 let (objective_names, row_names) = row_names.split_at(objectives.len());
-                instance::Instance {
-                    name: name.to_owned(),
-                    columns: columns
-                        .into_iter()
-                        .zip(column_names)
-                        .map(|((kind, (lower, upper)), name)| instance::Column {
+                let raw_cols = columns
+                    .into_iter()
+                    .zip(column_names)
+                    .map(|((kind, (lower, upper)), name)| {
+                        raw::RawColumn::new(
                             name,
-                            lower,
-                            upper,
                             kind,
-                        })
-                        .collect(),
-                    rows: rows
-                        .into_iter()
-                        .zip(row_names)
-                        .map(|((terms, range), name)| instance::Row {
-                            name: name.clone(),
-                            terms,
-                            range,
-                        })
-                        .collect(),
-                    objectives: objectives
-                        .into_iter()
-                        .zip(objective_names)
-                        .map(|(terms, name)| instance::Objective {
-                            name: name.clone(),
-                            terms,
-                        })
-                        .collect(),
-                }
+                            raw::RawBounds::new(
+                                Some(decimal::Decimal::integer(lower)),
+                                Some(decimal::Decimal::integer(upper)),
+                            ),
+                        )
+                    })
+                    .collect();
+                let raw_rows = rows
+                    .into_iter()
+                    .zip(row_names)
+                    .map(|((terms, (lower, upper)), name)| {
+                        raw::RawRow::new(name.clone(), terms, lower, upper).unwrap()
+                    })
+                    .collect();
+                let raw_objs = objectives
+                    .into_iter()
+                    .zip(objective_names)
+                    .map(|(terms, name)| raw::RawObjective::minimize(name.clone(), terms))
+                    .collect();
+
+                raw::RawModel::new(name, raw_cols, raw_rows, raw_objs).unwrap()
             },
         )
         .boxed()

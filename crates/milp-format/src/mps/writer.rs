@@ -1,8 +1,8 @@
 //! Canonical MPS text serializer matching the reader's grammar.
 
+use milp_core::raw as core_raw;
 use milp_exact::decimal;
 
-use crate::instance;
 use crate::mps;
 
 // The text of an MPS file, in the form the reader reads back to the same Mps.
@@ -73,13 +73,13 @@ impl<'m> Writer<'m> {
     }
 
     fn columns(&self, lines: &mut Vec<String>) -> Result<(), mps::Error> {
-        let mut marker = instance::Kind::Continuous;
+        let mut marker = core_raw::RawVarKind::Continuous;
 
         for column in self.mps.columns() {
             if column.kind != marker {
                 let token = match column.kind {
-                    instance::Kind::Integer => "'INTORG'",
-                    instance::Kind::Continuous => "'INTEND'",
+                    core_raw::RawVarKind::Integer => "'INTORG'",
+                    core_raw::RawVarKind::Continuous => "'INTEND'",
                 };
                 lines.push(format!("    MARKER    'MARKER'    {token}"));
                 marker = column.kind;
@@ -104,7 +104,7 @@ impl<'m> Writer<'m> {
                 ));
             }
         }
-        if marker == instance::Kind::Integer {
+        if marker == core_raw::RawVarKind::Integer {
             lines.push("    MARKER    'MARKER'    'INTEND'".to_owned());
         }
 

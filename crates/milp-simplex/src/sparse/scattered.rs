@@ -830,12 +830,13 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
 
 #[cfg(test)]
 mod tests {
-    use crate::index::{self, Key as _};
+    use crate::index::Key as _;
+    use crate::slot;
     use crate::sparse::scattered;
 
     #[test]
     fn cancelled_key_is_indexed_once() {
-        let key = index::Row::from_slot(1);
+        let key = slot::Row::from_slot(1);
         let mut source = scattered::Scattered::new(3);
         source.add(key, 1.0, scattered::Mode::Sparse).unwrap();
         source.add(key, -1.0, scattered::Mode::Sparse).unwrap();
@@ -850,7 +851,7 @@ mod tests {
 
     #[test]
     fn taken_key_is_indexed_once() {
-        let key = index::Row::from_slot(0);
+        let key = slot::Row::from_slot(0);
         let mut source = scattered::Scattered::new(2);
         source.add(key, 3.0, scattered::Mode::Sparse).unwrap();
         assert_eq!(source.take(key).unwrap(), 3.0);
@@ -864,7 +865,7 @@ mod tests {
 
     #[test]
     fn tidy_forgets_cancelled_keys() {
-        let key = index::Row::from_slot(2);
+        let key = slot::Row::from_slot(2);
         let mut vector = scattered::Scattered::new(3);
         vector.add(key, 1.0, scattered::Mode::Sparse).unwrap();
         vector.add(key, -1.0, scattered::Mode::Sparse).unwrap();
@@ -885,20 +886,20 @@ mod tests {
         for (&slot, value) in slots.iter().zip(1..) {
             let value = f64::from(value);
             dense
-                .add(index::Row::from_slot(slot), value, scattered::Mode::Sparse)
+                .add(slot::Row::from_slot(slot), value, scattered::Mode::Sparse)
                 .unwrap();
             sparse
-                .add(index::Row::from_slot(slot), value, scattered::Mode::Sparse)
+                .add(slot::Row::from_slot(slot), value, scattered::Mode::Sparse)
                 .unwrap();
         }
         for vector in [&mut dense, &mut sparse] {
             vector
-                .add(index::Row::from_slot(9), -3.0, scattered::Mode::Sparse)
+                .add(slot::Row::from_slot(9), -3.0, scattered::Mode::Sparse)
                 .unwrap();
             vector.tidy();
         }
 
-        let keys = |vector: &scattered::Scattered<index::Row>| vector.entries().collect::<Vec<_>>();
+        let keys = |vector: &scattered::Scattered<slot::Row>| vector.entries().collect::<Vec<_>>();
         assert_eq!(keys(&dense), keys(&sparse));
         assert_eq!(dense.count(), slots.len() - 1);
         assert!(
@@ -913,12 +914,12 @@ mod tests {
     // result see it.
     #[test]
     fn a_nan_survives_tidying_dense_or_sparse() {
-        let nan = index::Row::from_slot(3);
+        let nan = slot::Row::from_slot(3);
         let mut dense = scattered::Scattered::new(4);
         let mut sparse = scattered::Scattered::new(400);
         for vector in [&mut dense, &mut sparse] {
             vector
-                .add(index::Row::from_slot(1), 1.0, scattered::Mode::Sparse)
+                .add(slot::Row::from_slot(1), 1.0, scattered::Mode::Sparse)
                 .unwrap();
             vector.add(nan, f64::NAN, scattered::Mode::Sparse).unwrap();
             vector.tidy();
@@ -948,7 +949,7 @@ mod tests {
         let mut sparse = scattered::Scattered::new(size * 64);
         let mut lost = scattered::Scattered::new(size);
         for &slot in &slots {
-            let key = index::Row::from_slot(slot);
+            let key = slot::Row::from_slot(slot);
             dense
                 .add(key, value(slot), scattered::Mode::Sparse)
                 .unwrap();
@@ -961,7 +962,7 @@ mod tests {
             vector.tidy();
         }
 
-        let bits = |vector: &scattered::Scattered<index::Row>| {
+        let bits = |vector: &scattered::Scattered<slot::Row>| {
             vector
                 .entries()
                 .map(|(key, value)| (key, value.to_bits()))
@@ -982,14 +983,14 @@ mod tests {
             kept
         );
         for slot in 0..size {
-            let key = index::Row::from_slot(slot);
+            let key = slot::Row::from_slot(slot);
             if !kept.contains(&slot) {
                 assert_eq!(dense.value(key).unwrap().to_bits(), 0.0_f64.to_bits());
                 assert_eq!(lost.value(key).unwrap().to_bits(), 0.0_f64.to_bits());
             }
         }
         dense
-            .add(index::Row::from_slot(1), 2.0, scattered::Mode::Sparse)
+            .add(slot::Row::from_slot(1), 2.0, scattered::Mode::Sparse)
             .unwrap();
         assert_eq!(dense.count(), kept.len() + 1);
     }
@@ -1010,7 +1011,7 @@ mod tests {
         let mut sorted = scattered::Scattered::new(size * 512);
         let mut scanned = scattered::Scattered::new(size);
         for &slot in &slots {
-            let key = index::Row::from_slot(slot);
+            let key = slot::Row::from_slot(slot);
             walked
                 .add(key, value(slot), scattered::Mode::Sparse)
                 .unwrap();
@@ -1025,7 +1026,7 @@ mod tests {
             vector.tidy();
         }
 
-        let bits = |vector: &scattered::Scattered<index::Row>| {
+        let bits = |vector: &scattered::Scattered<slot::Row>| {
             vector
                 .entries()
                 .map(|(key, value)| (key, value.to_bits()))
@@ -1037,7 +1038,7 @@ mod tests {
             let before = vector.count();
             for slot in 0..size {
                 vector
-                    .add(index::Row::from_slot(slot), 0.0, scattered::Mode::Sparse)
+                    .add(slot::Row::from_slot(slot), 0.0, scattered::Mode::Sparse)
                     .unwrap();
             }
             assert_eq!(vector.count(), size as usize);
@@ -1049,8 +1050,8 @@ mod tests {
 
     #[test]
     fn add_marked_reports_only_first_insertion_and_accumulates_deltas() {
-        let key = index::Row::from_slot(2);
-        let other = index::Row::from_slot(5);
+        let key = slot::Row::from_slot(2);
+        let other = slot::Row::from_slot(5);
         let mut vector = scattered::Scattered::new(8);
 
         assert!(vector.add_marked(key, 1.5).unwrap());
@@ -1080,13 +1081,13 @@ mod tests {
         let mut via_add = scattered::Scattered::new(140);
 
         for &(slot, value) in &entries {
-            let key = index::Row::from_slot(slot);
+            let key = slot::Row::from_slot(slot);
             ordered.push_ordered(key, value).unwrap();
             via_add.add(key, value, scattered::Mode::Sparse).unwrap();
         }
         via_add.tidy();
 
-        let to_bits = |vec: &scattered::Scattered<index::Row>| {
+        let to_bits = |vec: &scattered::Scattered<slot::Row>| {
             vec.entries()
                 .map(|(k, v)| (k, v.to_bits()))
                 .collect::<Vec<_>>()
@@ -1097,7 +1098,7 @@ mod tests {
         ordered.clear();
         assert_eq!(ordered.count(), 0);
         for &(slot, _) in &entries {
-            let key = index::Row::from_slot(slot);
+            let key = slot::Row::from_slot(slot);
             assert_eq!(ordered.value(key), Some(0.0));
             ordered.push_ordered(key, 1.0).unwrap();
         }
@@ -1124,14 +1125,14 @@ mod tests {
             (120, 10.0),
         ];
         for &(slot, value) in &ops {
-            let key = index::Row::from_slot(slot);
+            let key = slot::Row::from_slot(slot);
             dense.add(key, value, scattered::Mode::Sparse).unwrap();
             sparse.add(key, value, scattered::Mode::Sparse).unwrap();
         }
         dense.tidy();
         sparse.tidy();
 
-        let to_bits = |vec: &scattered::Scattered<index::Row>| {
+        let to_bits = |vec: &scattered::Scattered<slot::Row>| {
             vec.entries()
                 .map(|(k, v)| (k, v.to_bits()))
                 .collect::<Vec<_>>()
@@ -1139,7 +1140,7 @@ mod tests {
         assert_eq!(to_bits(&dense), to_bits(&sparse));
         dense.clear();
         for slot in 0..130_u32 {
-            assert_eq!(dense.value(index::Row::from_slot(slot)), Some(0.0));
+            assert_eq!(dense.value(slot::Row::from_slot(slot)), Some(0.0));
         }
     }
 
@@ -1152,7 +1153,7 @@ mod tests {
 
         // Populate chunk 0 and chunk 2, leaving chunk 1 and chunk 3 all +0.0.
         // Mark a stale bit in chunk 1 via add_sparse + take before switching to Lost.
-        let stale = index::Row::from_slot(70);
+        let stale = slot::Row::from_slot(70);
         lost.add(stale, 3.0, scattered::Mode::Sparse).unwrap();
         assert_eq!(lost.pattern(), scattered::Pattern::Dirty);
         assert_eq!(lost.take(stale).unwrap(), 3.0);
@@ -1168,7 +1169,7 @@ mod tests {
             (191, 1e-16),
         ];
         for &(slot, value) in &entries {
-            let key = index::Row::from_slot(slot);
+            let key = slot::Row::from_slot(slot);
             lost.add(key, value, scattered::Mode::Dense).unwrap();
             exact.add(key, value, scattered::Mode::Sparse).unwrap();
         }
@@ -1180,7 +1181,7 @@ mod tests {
         assert_eq!(lost.tracking(), scattered::Index::Exact);
         assert_eq!(lost.pattern(), scattered::Pattern::Tidy);
 
-        let to_bits = |vec: &scattered::Scattered<index::Row>| {
+        let to_bits = |vec: &scattered::Scattered<slot::Row>| {
             vec.entries()
                 .map(|(k, v)| (k, v.to_bits()))
                 .collect::<Vec<_>>()
@@ -1188,7 +1189,7 @@ mod tests {
         assert_eq!(to_bits(&lost), to_bits(&exact));
         for slot in [0_u32, 3, 70, 135, 191] {
             assert_eq!(
-                lost.value(index::Row::from_slot(slot)).unwrap().to_bits(),
+                lost.value(slot::Row::from_slot(slot)).unwrap().to_bits(),
                 0.0_f64.to_bits()
             );
         }
@@ -1198,19 +1199,19 @@ mod tests {
         assert_eq!(lost.pattern(), scattered::Pattern::Dirty);
         lost.clear();
         assert_eq!(lost.pattern(), scattered::Pattern::Tidy);
-        lost.push_ordered(index::Row::from_slot(2), 1.5).unwrap();
-        lost.push_ordered(index::Row::from_slot(4), 1e-16).unwrap();
+        lost.push_ordered(slot::Row::from_slot(2), 1.5).unwrap();
+        lost.push_ordered(slot::Row::from_slot(4), 1e-16).unwrap();
         assert_eq!(lost.pattern(), scattered::Pattern::Tidy);
     }
 
     #[test]
     fn add_scaled_slice_matches_add_sparse_bit_for_bit() {
         let keys = [
-            index::Row::from_slot(1),
-            index::Row::from_slot(63),
-            index::Row::from_slot(1),
-            index::Row::from_slot(7),
-            index::Row::from_slot(129),
+            slot::Row::from_slot(1),
+            slot::Row::from_slot(63),
+            slot::Row::from_slot(1),
+            slot::Row::from_slot(7),
+            slot::Row::from_slot(129),
         ];
         let values = [2.25, -0.0, -2.25, 1.375, 0.5];
         let scales = [0.0, -0.0, 3.125, -0.125];
@@ -1275,23 +1276,23 @@ mod tests {
             (131, -7.5),
         ];
         for &(slot, value) in &entries {
-            let key = index::Row::from_slot(slot);
+            let key = slot::Row::from_slot(slot);
             lost.add(key, value, scattered::Mode::Dense).unwrap();
             exact.add(key, value, scattered::Mode::Sparse).unwrap();
         }
         lost.tidy();
         exact.tidy();
 
-        let to_bits = |vec: &scattered::Scattered<index::Row>| {
+        let to_bits = |vec: &scattered::Scattered<slot::Row>| {
             vec.entries()
                 .map(|(k, v)| (k, v.to_bits()))
                 .collect::<Vec<_>>()
         };
         assert_eq!(to_bits(&lost), to_bits(&exact));
         for slot in 0..size {
-            if !exact.keys_slice().contains(&index::Row::from_slot(slot)) {
+            if !exact.keys_slice().contains(&slot::Row::from_slot(slot)) {
                 assert_eq!(
-                    lost.value(index::Row::from_slot(slot)).unwrap().to_bits(),
+                    lost.value(slot::Row::from_slot(slot)).unwrap().to_bits(),
                     0.0_f64.to_bits()
                 );
             }
@@ -1301,15 +1302,15 @@ mod tests {
     #[test]
     fn copy_entries_into_matches_entries_and_replaces_prior_buffer() {
         let mut vec = scattered::Scattered::new(16);
-        vec.add(index::Row::from_slot(9), -3.5, scattered::Mode::Sparse)
+        vec.add(slot::Row::from_slot(9), -3.5, scattered::Mode::Sparse)
             .unwrap();
-        vec.add(index::Row::from_slot(2), 1.25, scattered::Mode::Sparse)
+        vec.add(slot::Row::from_slot(2), 1.25, scattered::Mode::Sparse)
             .unwrap();
-        vec.add(index::Row::from_slot(5), f64::NAN, scattered::Mode::Sparse)
+        vec.add(slot::Row::from_slot(5), f64::NAN, scattered::Mode::Sparse)
             .unwrap();
         vec.tidy();
 
-        let mut out = vec![(index::Row::from_slot(15), 99.0)];
+        let mut out = vec![(slot::Row::from_slot(15), 99.0)];
         vec.copy_entries_into(&mut out).unwrap();
 
         let expected: Vec<_> = vec.entries().map(|(k, v)| (k, v.to_bits())).collect();
@@ -1327,7 +1328,7 @@ mod tests {
             let mut dense = scattered::Scattered::new(size);
             let mut reference = scattered::Scattered::new(size);
             for slot in 0..size {
-                let key = index::Row::from_slot(slot);
+                let key = slot::Row::from_slot(slot);
                 let value = if slot % stride != 0 {
                     0.0
                 } else {
@@ -1359,7 +1360,7 @@ mod tests {
                 assert!(dense.is_dense_tidy());
             }
             for slot in 0..size {
-                let key = index::Row::from_slot(slot);
+                let key = slot::Row::from_slot(slot);
                 assert_eq!(
                     dense.value(key).unwrap().to_bits(),
                     reference.value(key).unwrap().to_bits(),
@@ -1377,8 +1378,8 @@ mod tests {
     #[test]
     fn tidy_dense_clears_prior_sparse_members_before_listed_and_clear() {
         let mut vec = scattered::Scattered::new(128);
-        let dropped = index::Row::from_slot(11);
-        let kept = index::Row::from_slot(25);
+        let dropped = slot::Row::from_slot(11);
+        let kept = slot::Row::from_slot(25);
         vec.add_sparse(dropped, 1.0).unwrap();
         vec.add_sparse(kept, 2.0).unwrap();
 
@@ -1397,9 +1398,9 @@ mod tests {
 
     #[test]
     fn sparse_mutators_after_listed_tidy_dense_avoid_duplicate_keys() {
-        let k0 = index::Row::from_slot(4);
-        let k1 = index::Row::from_slot(19);
-        let k2 = index::Row::from_slot(40);
+        let k0 = slot::Row::from_slot(4);
+        let k1 = slot::Row::from_slot(19);
+        let k2 = slot::Row::from_slot(40);
         let make_listed = || {
             let mut vec = scattered::Scattered::new(128);
             vec.add(k0, 1.5, scattered::Mode::Dense).unwrap();
@@ -1449,7 +1450,7 @@ mod tests {
         let mut source = scattered::Scattered::new(40);
         for (slot, val) in [(3_u32, 1.5), (17, -2.25), (39, 4.0)] {
             source
-                .add(index::Row::from_slot(slot), val, scattered::Mode::Sparse)
+                .add(slot::Row::from_slot(slot), val, scattered::Mode::Sparse)
                 .unwrap();
         }
 
@@ -1459,15 +1460,15 @@ mod tests {
             .unwrap();
         assert_eq!(sparse.tracking(), scattered::Index::Exact);
         assert_eq!(sparse.count(), 3);
-        assert_eq!(sparse.value(index::Row::from_slot(17)), Some(-2.25));
+        assert_eq!(sparse.value(slot::Row::from_slot(17)), Some(-2.25));
 
         let mut dense = scattered::Scattered::new(40);
         dense
             .load_for_mode(&source, scattered::Mode::Dense)
             .unwrap();
         assert_eq!(dense.tracking(), scattered::Index::Lost);
-        assert_eq!(dense.value(index::Row::from_slot(3)), Some(1.5));
-        assert_eq!(dense.value(index::Row::from_slot(39)), Some(4.0));
+        assert_eq!(dense.value(slot::Row::from_slot(3)), Some(1.5));
+        assert_eq!(dense.value(slot::Row::from_slot(39)), Some(4.0));
 
         // Manually zero values (mirroring an exhaustive dense U sweep) and mark zeroed.
         dense.values_mut().fill(0.0);
@@ -1475,10 +1476,10 @@ mod tests {
         assert_eq!(dense.tracking(), scattered::Index::Exact);
         assert_eq!(dense.pattern(), scattered::Pattern::Tidy);
         assert_eq!(dense.count(), 0);
-        dense.add_sparse(index::Row::from_slot(5), 9.0).unwrap();
+        dense.add_sparse(slot::Row::from_slot(5), 9.0).unwrap();
         assert_eq!(
             dense.entries().collect::<Vec<_>>(),
-            vec![(index::Row::from_slot(5), 9.0)]
+            vec![(slot::Row::from_slot(5), 9.0)]
         );
     }
 
@@ -1487,7 +1488,7 @@ mod tests {
         // All-8 nonzero chunk (0xFF mask) plus tail remainder, sparse enough to stay Listed.
         let mut vec = scattered::Scattered::new(128);
         for slot in (8_u32..16).chain([125_u32, 127]) {
-            let key = index::Row::from_slot(slot);
+            let key = slot::Row::from_slot(slot);
             vec.add(key, f64::from(slot) + 0.5, scattered::Mode::Dense)
                 .unwrap();
         }
@@ -1496,33 +1497,33 @@ mod tests {
         assert_eq!(vec.count(), 10);
         assert_eq!(
             vec.keys_slice(),
-            &[8_u32, 9, 10, 11, 12, 13, 14, 15, 125, 127].map(index::Row::from_slot)
+            &[8_u32, 9, 10, 11, 12, 13, 14, 15, 125, 127].map(slot::Row::from_slot)
         );
 
         // Sub-tolerance noise is zeroed by tidy_listed_from_dense while full chunks are kept.
         let mut dirty = scattered::Scattered::new(128);
         for slot in 0_u32..8 {
             dirty
-                .add(index::Row::from_slot(slot), 2.0, scattered::Mode::Dense)
+                .add(slot::Row::from_slot(slot), 2.0, scattered::Mode::Dense)
                 .unwrap();
         }
         dirty
-            .add(index::Row::from_slot(20), 1e-16, scattered::Mode::Dense)
+            .add(slot::Row::from_slot(20), 1e-16, scattered::Mode::Dense)
             .unwrap();
         dirty
-            .add(index::Row::from_slot(126), -3.0, scattered::Mode::Dense)
+            .add(slot::Row::from_slot(126), -3.0, scattered::Mode::Dense)
             .unwrap();
         dirty.tidy_listed_from_dense();
         assert_eq!(dirty.tracking(), scattered::Index::Listed);
         assert_eq!(dirty.count(), 9);
-        assert_eq!(dirty.value(index::Row::from_slot(20)), Some(0.0));
-        assert_eq!(dirty.value(index::Row::from_slot(126)), Some(-3.0));
+        assert_eq!(dirty.value(slot::Row::from_slot(20)), Some(0.0));
+        assert_eq!(dirty.value(slot::Row::from_slot(126)), Some(-3.0));
 
         // Dense rebuild always populates sorted Listed keys without touching the bitmap.
         let mut heavy = scattered::Scattered::new(64);
         for slot in 0_u32..48 {
             heavy
-                .add(index::Row::from_slot(slot), 1.0, scattered::Mode::Dense)
+                .add(slot::Row::from_slot(slot), 1.0, scattered::Mode::Dense)
                 .unwrap();
         }
         heavy.rebuild_listed_from_tidy_dense();
@@ -1536,7 +1537,7 @@ mod tests {
             let (values, keys) = unsorted.listed_parts_mut();
             for (slot, val) in [(30_u32, 3.0), (5, 1.0), (12, 2.0)] {
                 *values.get_mut(slot as usize).unwrap() = val;
-                keys.push(index::Row::from_slot(slot));
+                keys.push(slot::Row::from_slot(slot));
             }
         }
         unsorted.sort_listed();
@@ -1544,9 +1545,9 @@ mod tests {
         assert_eq!(
             unsorted.entries().collect::<Vec<_>>(),
             vec![
-                (index::Row::from_slot(5), 1.0),
-                (index::Row::from_slot(12), 2.0),
-                (index::Row::from_slot(30), 3.0),
+                (slot::Row::from_slot(5), 1.0),
+                (slot::Row::from_slot(12), 2.0),
+                (slot::Row::from_slot(30), 3.0),
             ]
         );
     }

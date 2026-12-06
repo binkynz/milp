@@ -1,8 +1,9 @@
-//! Exact decimal-preserving MPS parser, writer, and integer instance lowering.
+//! Exact decimal-preserving MPS parser, writer, and [`core_raw::RawModel`] conversion.
 
 pub mod reader;
 
 mod lowering;
+mod raw;
 mod writer;
 
 use std::fs;
@@ -13,9 +14,8 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 
+use milp_core::raw as core_raw;
 use milp_exact::decimal;
-
-use crate::instance;
 
 /// Parsed MPS linear / mixed-integer program retaining exact decimal literals and section order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,7 +190,7 @@ impl Mps {
 
     /// Resolves each column's integrality kind from `INTORG`/`INTEND` markers and `LI`/`UI`/`BV`
     /// bounds.
-    pub fn kinds(&self) -> Vec<instance::Kind> {
+    pub fn kinds(&self) -> Vec<core_raw::RawVarKind> {
         lowering::boxing::Boxing::new(self).kinds()
     }
 
@@ -261,14 +261,19 @@ impl Mps {
             .collect()
     }
 
-    /// Lowers an already-integer, finite-box MPS model directly into an [`instance::Instance`].
-    pub fn instance(&self) -> Result<instance::Instance, Error> {
-        lowering::Lowering::new(self).instance()
+    /// Lowers this parsed MPS model into an unscaled exact-decimal [`core_raw::RawModel`].
+    pub fn to_raw(&self) -> Result<core_raw::RawModel, MpsRawError> {
+        raw::to_raw(self)
     }
 
-    /// Builds a canonical `Mps` representation of an [`instance::Instance`].
-    pub fn from_instance(instance: &instance::Instance) -> Mps {
-        lowering::canonical::Canonical::new(instance).mps()
+    /// Lowers this parsed MPS model into a deterministically permuted [`core_raw::RawModel`].
+    pub fn to_raw_permuted(&self, seed: u64) -> Result<core_raw::RawModel, MpsRawError> {
+        raw::to_raw_permuted(self, seed)
+    }
+
+    /// Reconstructs a canonical `Mps` model from an unscaled [`core_raw::RawModel`].
+    pub fn from_raw(model: &core_raw::RawModel) -> Result<Mps, MpsRawError> {
+        raw::from_raw(model)
     }
 
     /// Returns a copy with constraint rows and variable columns deterministically permuted via
@@ -384,6 +389,67 @@ impl Mps {
 
         values
     }
+}
+
+/// Errors returned while converting between [`Mps`] and [`core_raw::RawModel`].
+#[non_exhaustive]
+#[derive(Debug, thiserror::Error)]
+pub enum MpsRawError {
+    /// MPS parsing, bound, or row validation failure.
+    #[error(transparent)]
+    Mps(#[from] Error),
+    /// Validation failure from [`core_raw::RawModel`].
+    #[error(transparent)]
+    Raw(#[from] core_raw::RawError),
+    /// Multi-objective [`core_raw::RawModel`] cannot be represented as a single-sense MPS model.
+    #[error("MPS conversion supports at most one objective, got {count}")]
+    MultipleObjectives {
+        /// Number of objectives present in the raw model.
+        count: usize,
+    },
+    /// Decimal arithmetic overflow while computing a range width or infinity threshold.
+    #[error(transparent)]
+    Decimal(#[from] decimal::Error),
+    /// Constraint row became infinite under the MPS infinity threshold.
+    #[error("row {row} has an infinite bound under the MPS infinity threshold")]
+    InfiniteRow {
+        /// Offending row name.
+        row: String,
+    },
+    /// A column appeared more than once with non-zero coefficients on the same row.
+    #[error("column {column} appears twice in one row")]
+    DuplicateEntry {
+        /// Offending column name.
+        column: String,
+    },
+    /// Internal row or column index out of bounds during conversion.
+    #[error("the model refers to {what} {index}, which it does not have")]
+    Dangling {
+        /// Entity kind (`"row"` or `"column"`).
+        what: &'static str,
+        /// Out-of-range index.
+        index: usize,
+    },
+}
+
+/// Lowers a parsed [`Mps`] model into an unscaled exact-decimal [`core_raw::RawModel`].
+///
+/// Preserves free variable sides, exact decimal literals, `INTORG`/`INTEND` and `LI`/`UI`/`BV`
+/// integrality, `OBJSENSE`, `OBJNAME` selection (or the first `N` row) and its constant offset,
+/// and `RHS`/`RANGES` constraint bounds. Secondary `N` rows are ignored.
+pub fn to_raw(model: &Mps) -> Result<core_raw::RawModel, MpsRawError> {
+    raw::to_raw(model)
+}
+
+/// Lowers `model` into an unscaled [`core_raw::RawModel`] with constraint rows and variable columns
+/// deterministically permuted via [`milp_core::clock::DeterministicRng`] seeded by `seed`.
+pub fn to_raw_permuted(model: &Mps, seed: u64) -> Result<core_raw::RawModel, MpsRawError> {
+    raw::to_raw_permuted(model, seed)
+}
+
+/// Reconstructs a canonical [`Mps`] model from an unscaled [`core_raw::RawModel`].
+pub fn from_raw(model: &core_raw::RawModel) -> Result<Mps, MpsRawError> {
+    raw::from_raw(model)
 }
 
 /// Errors returned while reading, writing, validating, or lowering an MPS model.
@@ -544,7 +610,7 @@ pub struct Column {
     /// Column identifier.
     pub name: String,
     /// Integrality kind derived from `INTORG`/`INTEND` markers.
-    pub kind: instance::Kind,
+    pub kind: core_raw::RawVarKind,
     /// Sparse `(row, value)` entries in file order.
     pub entries: Vec<Entry>,
 }
@@ -912,11 +978,11 @@ ENDATA
         assert_eq!(p1_a.rows().len(), orig.rows().len());
         assert_eq!(p1_a.columns().len(), orig.columns().len());
 
-        // Round-tripping permuted MPS text preserves boxes, kinds, sides, and instance lowering.
+        // Round-tripping permuted MPS text preserves boxes, kinds, sides, and raw lowering.
         let reparsed = mps::Mps::parse(&p1_a.text().unwrap()).unwrap();
         assert_eq!(reparsed.boxes().unwrap(), p1_a.boxes().unwrap());
         assert_eq!(reparsed.kinds(), p1_a.kinds());
         assert_eq!(reparsed.sides().unwrap(), p1_a.sides().unwrap());
-        assert_eq!(reparsed.instance().unwrap(), p1_a.instance().unwrap());
+        assert_eq!(mps::to_raw(&reparsed).unwrap(), mps::to_raw(&p1_a).unwrap());
     }
 }

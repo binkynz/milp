@@ -10,7 +10,7 @@
 use crate::factor::{eta, reach, route};
 use crate::index::Key as _;
 use crate::sparse::scattered;
-use crate::{index, invariant};
+use crate::{index, invariant, slot};
 
 // L as the column etas factorising produced, with the links that let a sparse right-hand side
 // find the etas it reaches and the search that follows them. The links always describe the etas:
@@ -70,7 +70,7 @@ impl Lower {
 
     pub(crate) fn ftran(
         &mut self,
-        x: &mut scattered::Scattered<index::Row>,
+        x: &mut scattered::Scattered<slot::Row>,
         route: route::Route,
         queue: &mut reach::Queue,
     ) -> Result<u64, invariant::Error> {
@@ -99,7 +99,7 @@ impl Lower {
             }
         }
         while let Some(eta_key) = self.reach.pop_row() {
-            let eta = index::Eta::from_slot(u32::try_from(eta_key.slot()).unwrap_or(u32::MAX));
+            let eta = slot::Eta::from_slot(u32::try_from(eta_key.slot()).unwrap_or(u32::MAX));
             let rows = self.etas.eta_rows(eta).unwrap_or_default();
             searched = searched.saturating_add(1 + rows.len() as u64);
             for &succ in rows {
@@ -117,7 +117,7 @@ impl Lower {
         self.reach
             .sort(reach::Direction::Forward, self.etas.count())?;
 
-        let reached = self.reach.places().map(index::Eta::from_slot);
+        let reached = self.reach.places().map(slot::Eta::from_slot);
         let applied = self.etas.ftran_column_at(reached, x, route.mode())?;
         let _ = missing;
         Ok(searched + applied)
@@ -130,7 +130,7 @@ impl Lower {
     // slot popped from the forward queue.
     fn ftran_walked(
         &self,
-        x: &mut scattered::Scattered<index::Row>,
+        x: &mut scattered::Scattered<slot::Row>,
         queue: &mut reach::Queue,
     ) -> Result<u64, invariant::Error> {
         let count = self.etas.count();
@@ -154,7 +154,7 @@ impl Lower {
         }
         let (x_values, x_member, x_index) = x.sparse_parts_mut();
         while let Some(slot) = queue.pop_forward() {
-            let eta = index::Eta::from_slot(slot);
+            let eta = slot::Eta::from_slot(slot);
             let (pivot, rows, multipliers) = self.etas.eta_slices(eta).ok_or(missing)?;
             let value = *x_values.get(pivot.slot()).ok_or(missing)?;
             touched += 1;
@@ -183,7 +183,7 @@ impl Lower {
     // A walk through L reads in links at most 1/8 of what sweeping L reads before it falls back.
     pub(crate) fn btran(
         &mut self,
-        x: &mut scattered::Scattered<index::Row>,
+        x: &mut scattered::Scattered<slot::Row>,
         route: route::Route,
         queue: &mut reach::Queue,
         rows: u32,
@@ -220,7 +220,7 @@ impl Lower {
         self.reach
             .sort(reach::Direction::Backward, self.etas.count())?;
 
-        let reached = self.reach.places().map(index::Eta::from_slot);
+        let reached = self.reach.places().map(slot::Eta::from_slot);
         let applied = self.etas.btran_column_at(reached, x, route.mode())?;
         Ok(searched + applied)
     }
@@ -235,7 +235,7 @@ impl Lower {
     // swept, which again changes no bit: the sweep from any eta down gives what the walk would.
     fn btran_walked(
         &self,
-        x: &mut scattered::Scattered<index::Row>,
+        x: &mut scattered::Scattered<slot::Row>,
         queue: &mut reach::Queue,
         rows: u32,
     ) -> Result<u64, invariant::Error> {
@@ -257,7 +257,7 @@ impl Lower {
             links += self
                 .links
                 .containing(row)
-                .map_or(0, <[(index::Eta, index::Row)]>::len) as u64;
+                .map_or(0, <[(slot::Eta, slot::Row)]>::len) as u64;
         }
         if links.saturating_mul(LINK_VS_SWEEP_RATIO) > swept {
             return Ok(touched + self.etas.btran_column(x, scattered::Mode::Sparse)?);
@@ -276,7 +276,7 @@ impl Lower {
             while let Some(slot) = queue.pop_backward() {
                 let (pivot, rows, multipliers) = self
                     .etas
-                    .eta_slices(index::Eta::from_slot(slot))
+                    .eta_slices(slot::Eta::from_slot(slot))
                     .ok_or(missing)?;
                 let mut sum = 0.0;
                 for (&row, &multiplier) in rows.iter().zip(multipliers) {
@@ -300,7 +300,7 @@ impl Lower {
                 let more = self
                     .links
                     .containing(pivot)
-                    .map_or(0, <[(index::Eta, index::Row)]>::len) as u64;
+                    .map_or(0, <[(slot::Eta, slot::Row)]>::len) as u64;
                 if (links + more).saturating_mul(LINK_VS_SWEEP_RATIO) > swept {
                     overflow_slot = Some(slot);
                     break;
@@ -309,7 +309,7 @@ impl Lower {
             }
         }
         if let Some(slot) = overflow_slot {
-            let rest = (0..slot).rev().map(index::Eta::from_slot);
+            let rest = (0..slot).rev().map(slot::Eta::from_slot);
             touched += self
                 .etas
                 .btran_column_at(rest, x, scattered::Mode::Sparse)?;
@@ -321,7 +321,7 @@ impl Lower {
     // Queues every eta with an entry in the row; returns the links read.
     fn enqueue(
         links: &Links,
-        row: index::Row,
+        row: slot::Row,
         queue: &mut reach::Queue,
     ) -> Result<u64, invariant::Error> {
         let containing = links.containing(row).ok_or(invariant::Error {
@@ -339,7 +339,7 @@ impl Lower {
 
     // An eta's place in L's order is its slot; a row that pivots no eta has none, and the
     // solve applies nothing for it.
-    fn place(eta: index::Eta) -> u32 {
+    fn place(eta: slot::Eta) -> u32 {
         u32::try_from(eta.slot()).unwrap_or(u32::MAX)
     }
 }
@@ -367,9 +367,9 @@ impl Clone for Lower {
 // side reaches: the eta each row pivots, and the etas each row has an entry in.
 #[derive(Debug, PartialEq, Eq)]
 struct Links {
-    by_pivot: index::Vec<index::Row, u32>,
+    by_pivot: index::Vec<slot::Row, u32>,
     start: Vec<u32>,
-    entries: Vec<(index::Eta, index::Row)>,
+    entries: Vec<(slot::Eta, slot::Row)>,
     cursor: Vec<u32>,
 }
 
@@ -409,7 +409,7 @@ impl Links {
         self.entries.clear();
         self.entries.resize(
             total as usize,
-            (index::Eta::from_slot(0), index::Row::from_slot(0)),
+            (slot::Eta::from_slot(0), slot::Row::from_slot(0)),
         );
         for eta in lower.all() {
             let (pivot, entries) = lower.eta(eta).ok_or(missing)?;
@@ -425,14 +425,14 @@ impl Links {
 
     // The eta whose pivot is the row, if it has one.
     #[inline]
-    fn pivoted(&self, row: index::Row) -> Option<index::Eta> {
+    fn pivoted(&self, row: slot::Row) -> Option<slot::Eta> {
         let slot = *self.by_pivot.get(row)?;
-        (slot != Links::NONE).then(|| index::Eta::from_slot(slot))
+        (slot != Links::NONE).then(|| slot::Eta::from_slot(slot))
     }
 
     // The `(eta, pivot_row)` pairs with an entry in the row, in creation order.
     #[inline]
-    fn containing(&self, row: index::Row) -> Option<&[(index::Eta, index::Row)]> {
+    fn containing(&self, row: slot::Row) -> Option<&[(slot::Eta, slot::Row)]> {
         let begin = *self.start.get(row.slot())? as usize;
         let end = *self.start.get(row.slot() + 1)? as usize;
 
@@ -463,8 +463,8 @@ impl Clone for Links {
 mod tests {
     use crate::factor::lower as factor_lower;
     use crate::factor::{reach, route};
-    use crate::index;
     use crate::index::Key as _;
+    use crate::slot;
     use crate::sparse::scattered;
 
     struct Rng(u64);
@@ -501,9 +501,9 @@ mod tests {
                     let later = order.get(at + 1..).unwrap();
                     for _ in 0..rng.below(entries) {
                         let row = *later.get(rng.below(later.len() as u32) as usize).unwrap();
-                        etas.push(index::Row::from_slot(row), rng.unit());
+                        etas.push(slot::Row::from_slot(row), rng.unit());
                     }
-                    etas.finish(index::Row::from_slot(pivot))?;
+                    etas.finish(slot::Row::from_slot(pivot))?;
                 }
                 Ok(())
             })
@@ -519,7 +519,7 @@ mod tests {
     ) -> (Vec<u64>, Vec<u32>, u64) {
         let mut x = scattered::Scattered::new(rows);
         for &(row, value) in rhs {
-            x.add(index::Row::from_slot(row), value, scattered::Mode::Sparse)
+            x.add(slot::Row::from_slot(row), value, scattered::Mode::Sparse)
                 .unwrap();
         }
         let mut queue = reach::Queue::new();
@@ -527,7 +527,7 @@ mod tests {
         assert_eq!(queue, reach::Queue::new());
 
         let values = (0..rows)
-            .map(|row| x.value(index::Row::from_slot(row)).unwrap().to_bits())
+            .map(|row| x.value(slot::Row::from_slot(row)).unwrap().to_bits())
             .collect();
         let mut pattern: Vec<u32> = x
             .keys()
@@ -581,7 +581,7 @@ mod tests {
     ) -> (Vec<u64>, Vec<u32>, u64) {
         let mut x = scattered::Scattered::new(rows);
         for &(row, value) in rhs {
-            x.add(index::Row::from_slot(row), value, scattered::Mode::Sparse)
+            x.add(slot::Row::from_slot(row), value, scattered::Mode::Sparse)
                 .unwrap();
         }
         let mut queue = reach::Queue::new();
@@ -589,7 +589,7 @@ mod tests {
         assert_eq!(queue, reach::Queue::new());
 
         let values = (0..rows)
-            .map(|row| x.value(index::Row::from_slot(row)).unwrap().to_bits())
+            .map(|row| x.value(slot::Row::from_slot(row)).unwrap().to_bits())
             .collect();
         let mut pattern: Vec<u32> = x
             .keys()

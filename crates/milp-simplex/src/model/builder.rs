@@ -7,7 +7,7 @@ pub(crate) mod activity {
 
     use crate::model::builder;
     use crate::row;
-    use crate::{column, index, model, term};
+    use crate::{column, index, model, slot, term};
 
     // Terms resolved against a set of column boxes, with their activity range.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,8 +32,8 @@ pub(crate) mod activity {
         // each column's steering sides beside its box.
         pub(crate) fn resolve(
             (boxes, steering): (
-                &index::Vec<index::Var, column::Bounds>,
-                &index::Vec<index::Var, column::Steering>,
+                &index::Vec<slot::Var, column::Bounds>,
+                &index::Vec<slot::Var, column::Steering>,
             ),
             terms: &term::Terms,
         ) -> Result<Line, builder::Error> {
@@ -41,7 +41,7 @@ pub(crate) mod activity {
             let entries = terms
                 .iter()
                 .map(|(column, coefficient)| {
-                    let var = index::Var::from(column);
+                    let var = slot::Var::from(column);
                     let &bounds = boxes
                         .get(var)
                         .ok_or(builder::Error::UnknownColumn { column })?;
@@ -110,7 +110,8 @@ pub(crate) mod activity {
         // free column behind it, so that activity side is met at the requested one and steers,
         // instead of the row being refused as unreachable: only real sides prove a row unreachable.
         pub(crate) fn clip(self, range: row::Range) -> Result<row::Clipped, builder::Error> {
-            let (requested_lower, requested_upper) = range.sides(self.lower, self.upper);
+            let (requested_lower, requested_upper) =
+                row::range_sides(range, self.lower, self.upper);
             let mut lower = requested_lower.max(self.lower);
             let mut upper = requested_upper.min(self.upper);
 
@@ -128,7 +129,7 @@ pub(crate) mod activity {
                 });
             }
 
-            let (own_lower, own_upper) = range.requested();
+            let (own_lower, own_upper) = range.bounds();
             let steering = column::Steering {
                 lower: self.steering_lower != 0
                     && own_lower.is_none_or(|own| i128::from(own) < self.lower),
@@ -203,7 +204,7 @@ pub(crate) mod activity {
 use std::fmt;
 
 use crate::row;
-use crate::{column, index, model, objective, sparse, term};
+use crate::{column, index, model, objective, slot, sparse, term};
 
 /// Typestate builder for a [`model::Model`].
 ///
@@ -639,9 +640,9 @@ impl Limits {
 // appears in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Columns {
-    boxes: index::Vec<index::Var, column::Bounds>,
-    steering: index::Vec<index::Var, column::Steering>,
-    nonzeros: index::Vec<index::Var, u32>,
+    boxes: index::Vec<slot::Var, column::Bounds>,
+    steering: index::Vec<slot::Var, column::Steering>,
+    nonzeros: index::Vec<slot::Var, u32>,
 }
 
 impl Columns {
@@ -693,8 +694,8 @@ impl Columns {
     fn into_boxes(
         self,
     ) -> (
-        index::Vec<index::Var, column::Bounds>,
-        index::Vec<index::Var, column::Steering>,
+        index::Vec<slot::Var, column::Bounds>,
+        index::Vec<slot::Var, column::Steering>,
     ) {
         (self.boxes, self.steering)
     }
@@ -703,7 +704,7 @@ impl Columns {
 // The rows built so far: their clipped ranges, their terms, and the nonzeros they hold.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Rows {
-    ranges: index::Vec<index::Row, row::Clipped>,
+    ranges: index::Vec<slot::Row, row::Clipped>,
     lines: Vec<model::Entries>,
     nonzeros: u64,
 }
@@ -732,7 +733,7 @@ impl Rows {
         self.nonzeros = nonzeros;
     }
 
-    fn by_row(&self) -> sparse::Lines<index::Var> {
+    fn by_row(&self) -> sparse::Lines<slot::Var> {
         sparse::Lines::from_lines(
             self.lines
                 .iter()
@@ -740,7 +741,7 @@ impl Rows {
         )
     }
 
-    fn into_ranges(self) -> index::Vec<index::Row, row::Clipped> {
+    fn into_ranges(self) -> index::Vec<slot::Row, row::Clipped> {
         self.ranges
     }
 }
@@ -1914,7 +1915,7 @@ pub(crate) mod fixture {
 mod tests {
     use crate::index::Key as _;
     use crate::model::builder::{self, fixture};
-    use crate::{column, index, objective, row};
+    use crate::{column, objective, row, slot};
 
     const BOUND: i64 = column::Bounds::LIMIT;
 
@@ -2214,7 +2215,7 @@ mod tests {
         let range = |row: row::Id| {
             model
                 .rows
-                .get(index::Row::from(row))
+                .get(slot::Row::from(row))
                 .map(|range| (range.lower(), range.upper()))
         };
         assert_eq!(range(at_least), Some((-4, 12)));
@@ -2287,7 +2288,7 @@ mod tests {
         assert_eq!(model.by_column.count(), 4);
         assert_eq!(
             model.objective(objective::Id::new(0)),
-            Some([(index::Var::from(*b), 2), (index::Var::from(*d), 1)].as_slice())
+            Some([(slot::Var::from(*b), 2), (slot::Var::from(*d), 1)].as_slice())
         );
         assert_eq!(
             (model.columns(), model.rows(), model.objectives()),
@@ -2309,7 +2310,7 @@ mod tests {
         assert_eq!(ids, vec![objective::Id::new(0), objective::Id::new(1)]);
         assert_eq!(
             model.objective(objective::Id::new(1)),
-            Some([(index::Var::from(y), -2)].as_slice())
+            Some([(slot::Var::from(y), -2)].as_slice())
         );
     }
 

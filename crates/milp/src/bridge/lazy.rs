@@ -3,7 +3,6 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
-use milp_core::control::{tally, work};
 use milp_core::model::{column, row};
 use milp_core::space::{lazy as core_lazy, point};
 use milp_core::{clock, domain};
@@ -153,8 +152,8 @@ impl core_lazy::LazyFamily for Adapter {
         &self.spec.owned_cols
     }
 
-    fn check(&self, pt: &point::Point, meter: &mut work::Meter) -> core_lazy::Verdict {
-        meter.charge(work::Units::new(1), tally::Tally::default());
+    fn check(&self, pt: &point::Point, meter: &mut core_lazy::Meter) -> core_lazy::Verdict {
+        meter.charge(1);
         let public_pt = public_lazy::Point::from_raw(pt.values().to_vec());
         match self.spec.family.check(&public_pt) {
             public_lazy::LazyVerdict::Accept => core_lazy::Verdict::Holds,
@@ -179,8 +178,8 @@ impl core_lazy::LazyFamily for Adapter {
         }
     }
 
-    fn complete(&self, pt: &point::Point, meter: &mut work::Meter) -> Option<point::Point> {
-        meter.charge(work::Units::new(1), tally::Tally::default());
+    fn complete(&self, pt: &point::Point, meter: &mut core_lazy::Meter) -> Option<point::Point> {
+        meter.charge(1);
         let public_pt = public_lazy::Point::from_raw(pt.values().to_vec());
         let completed = self.spec.family.complete(&public_pt)?;
         if completed.as_raw().len() != pt.values().len() {
@@ -194,7 +193,7 @@ impl core_lazy::LazyFamily for Adapter {
         &self,
         values: &[i64],
         out: &mut [i64],
-        meter: &mut work::Meter,
+        meter: &mut core_lazy::Meter,
     ) -> core_lazy::Evaluated {
         if out.len() != self.spec.owned_cols.len()
             || self
@@ -219,7 +218,7 @@ impl core_lazy::LazyFamily for Adapter {
             support_vals.push(val);
         }
 
-        meter.charge(work::Units::new(1), tally::Tally::default());
+        meter.charge(1);
         match self.spec.family.evaluate_owned(&support_vals, out) {
             public_lazy::LazyEvaluated::Evaluated => core_lazy::Evaluated::Counted,
             public_lazy::LazyEvaluated::Infeasible => core_lazy::Evaluated::Refused,
@@ -239,8 +238,8 @@ impl core_lazy::LazyFamily for Adapter {
         }
     }
 
-    fn separate(&self, pt: &point::Relaxed, out: &mut Vec<row::Row>, meter: &mut work::Meter) {
-        meter.charge(work::Units::new(1), tally::Tally::default());
+    fn separate(&self, pt: &point::Relaxed, out: &mut Vec<row::Row>, meter: &mut core_lazy::Meter) {
+        meter.charge(1);
         let mut vals = Vec::with_capacity(pt.width());
         for idx in 0..pt.width() {
             let Some(raw_idx) = u32::try_from(idx).ok() else {

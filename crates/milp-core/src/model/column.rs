@@ -1,28 +1,26 @@
 //! Column definitions, finite/free sides, integrality, identifiers, and dense column storage.
 
-use milp_simplex::column;
-
 use crate::domain;
 
 /// A structural column of a MIP problem: lower/upper sides and integrality.
 ///
 /// Finite bounds are stored directly; a free side has no finite bound and is represented at
-/// `±milp_simplex::column::Bounds::LIMIT` only for readers that have already checked `finite()` or
+/// `±domain::Bounds::LIMIT` only for readers that have already checked `finite()` or
 /// `MipProblem::boxed()`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Column {
     lower: Side,
     upper: Side,
-    bounds: column::Bounds,
+    bounds: domain::Bounds,
     integrality: Integrality,
 }
 
 impl Column {
     /// Maximum allowed absolute value (`2^53`) for any finite column bound.
-    pub const BOUND_LIMIT: i64 = column::Bounds::LIMIT;
+    pub const BOUND_LIMIT: i64 = domain::Bounds::LIMIT;
 
     /// Creates a column with finite `bounds` and `integrality`.
-    pub fn new(bounds: column::Bounds, integrality: Integrality) -> Column {
+    pub fn new(bounds: domain::Bounds, integrality: Integrality) -> Column {
         Column {
             lower: Side::Finite(bounds.lower()),
             upper: Side::Finite(bounds.upper()),
@@ -33,10 +31,7 @@ impl Column {
 
     /// Creates a column with finite [`domain::Bounds`] and `integrality`.
     pub fn from_domain(bounds: domain::Bounds, integrality: Integrality) -> Column {
-        let engine_bounds =
-            column::Bounds::new(bounds.lower(), bounds.upper()).unwrap_or(column::Bounds::ZERO);
-
-        Column::new(engine_bounds, integrality)
+        Column::new(bounds, integrality)
     }
 
     /// Creates a column with finite integer bounds `[lower, upper]` and `integrality`.
@@ -44,7 +39,7 @@ impl Column {
     /// Returns [`Error::Bounds`] if either endpoint exceeds [`Column::BOUND_LIMIT`] in magnitude
     /// or if `lower > upper`.
     pub fn bounded(lower: i64, upper: i64, integrality: Integrality) -> Result<Column, Error> {
-        let bounds = column::Bounds::new(lower, upper)?;
+        let bounds = domain::Bounds::new(lower, upper)?;
 
         Ok(Column::new(bounds, integrality))
     }
@@ -69,9 +64,9 @@ impl Column {
     /// Returns [`Error::Bounds`] if any finite side exceeds [`Column::BOUND_LIMIT`] or
     /// if `lower > upper`.
     pub fn sided(lower: Side, upper: Side, integrality: Integrality) -> Result<Column, Error> {
-        let bounds = column::Bounds::new(
-            lower.finite().unwrap_or(-column::Bounds::LIMIT),
-            upper.finite().unwrap_or(column::Bounds::LIMIT),
+        let bounds = domain::Bounds::new(
+            lower.finite().unwrap_or(-domain::Bounds::LIMIT),
+            upper.finite().unwrap_or(domain::Bounds::LIMIT),
         )?;
 
         Ok(Column {
@@ -93,23 +88,22 @@ impl Column {
     }
 
     /// Returns the finite box when both sides are finite, or `None` if either side is free.
-    pub fn finite(&self) -> Option<column::Bounds> {
+    pub fn finite(&self) -> Option<domain::Bounds> {
         match (self.lower, self.upper) {
             (Side::Finite(_), Side::Finite(_)) => Some(self.bounds),
             _ => None,
         }
     }
 
-    /// Returns the column's box with any free side placed at the engine magnitude limit.
-    pub fn bounds(&self) -> column::Bounds {
+    /// Returns the column's box with any free side placed at the domain magnitude limit.
+    pub fn bounds(&self) -> domain::Bounds {
         self.bounds
     }
 
     /// Returns the column's box as [`domain::Bounds`], with any free side placed at the
     /// magnitude limit.
     pub fn domain_bounds(&self) -> domain::Bounds {
-        domain::Bounds::new(self.bounds.lower(), self.bounds.upper())
-            .unwrap_or(domain::Bounds::ZERO)
+        self.bounds
     }
 
     /// Returns whether the column is integer or continuous.
@@ -224,15 +218,13 @@ impl Side {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
-    /// The finite sides violate box ordering or engine magnitude limits.
+    /// The finite sides violate box ordering or domain magnitude limits.
     #[error("the column's finite sides are not a box: {0}")]
-    Bounds(#[from] column::BoundsError),
+    Bounds(#[from] domain::DomainError),
 }
 
 #[cfg(test)]
 mod tests {
-    use milp_simplex::column as engine_column;
-
     use crate::domain;
     use crate::model::column;
 
@@ -246,7 +238,7 @@ mod tests {
 
     #[test]
     fn a_finite_column_reads_its_box_whole() {
-        let bounds = engine_column::Bounds::new(-2, 5).unwrap();
+        let bounds = domain::Bounds::new(-2, 5).unwrap();
         let col = column::Column::new(bounds, column::Integrality::Integer);
 
         assert_eq!(col.finite(), Some(bounds));
@@ -273,7 +265,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(col.finite(), None);
-        assert_eq!(col.bounds().lower(), -engine_column::Bounds::LIMIT);
+        assert_eq!(col.bounds().lower(), -domain::Bounds::LIMIT);
         assert_eq!(col.bounds().upper(), 3);
         assert_eq!(col.lower(), column::Side::Free);
     }
@@ -284,7 +276,7 @@ mod tests {
 
         assert!(
             column::Column::sided(
-                column::Side::Finite(engine_column::Bounds::LIMIT + 1),
+                column::Side::Finite(domain::Bounds::LIMIT + 1),
                 column::Side::Free,
                 continuous
             )
@@ -297,7 +289,7 @@ mod tests {
         assert!(
             column::Column::sided(
                 column::Side::Free,
-                column::Side::Finite(-engine_column::Bounds::LIMIT - 1),
+                column::Side::Finite(-domain::Bounds::LIMIT - 1),
                 continuous
             )
             .is_err()
@@ -305,8 +297,8 @@ mod tests {
     }
 
     #[test]
-    fn bound_limit_matches_engine_limit() {
-        assert_eq!(column::Column::BOUND_LIMIT, engine_column::Bounds::LIMIT);
+    fn bound_limit_matches_domain_limit() {
+        assert_eq!(column::Column::BOUND_LIMIT, domain::Bounds::LIMIT);
         assert_eq!(column::Column::BOUND_LIMIT, 1_i64 << 53);
     }
 
@@ -319,7 +311,7 @@ mod tests {
         assert_eq!(
             bounded,
             column::Column::new(
-                engine_column::Bounds::new(-4, 7).unwrap(),
+                domain::Bounds::new(-4, 7).unwrap(),
                 column::Integrality::Continuous,
             )
         );

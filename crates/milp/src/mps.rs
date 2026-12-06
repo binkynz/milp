@@ -16,7 +16,6 @@ use milp_core::model::problem;
 use milp_core::{raw, scale};
 use milp_exact::decimal as exact_decimal;
 use milp_format::mps as format_mps;
-use milp_lp::mps as lp_mps;
 
 use crate::bridge::runner;
 use crate::{model, options, solve};
@@ -199,8 +198,8 @@ pub fn load_file(path: impl AsRef<Path>) -> Result<LoadedMps, MpsError> {
 }
 
 fn lower_parsed(parsed: &format_mps::Mps) -> Result<LoadedMps, MpsError> {
-    let mut raw_model = lp_mps::to_raw(parsed).map_err(|err| match err {
-        lp_mps::MpsRawError::Mps(e) => MpsError::Parse {
+    let mut raw_model = format_mps::to_raw(parsed).map_err(|err| match err {
+        format_mps::MpsRawError::Mps(e) => MpsError::Parse {
             message: e.to_string(),
         },
         other => MpsError::Unrepresentable {

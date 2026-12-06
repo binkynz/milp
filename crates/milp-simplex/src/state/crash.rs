@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 
 use crate::index::Key as _;
-use crate::{index, model, objective, scale};
+use crate::{model, objective, scale, slot};
 
 // Pivot acceptance thresholds on the scaled matrix, ensuring the triangular diagonal stays
 // bounded away from zero and avoiding huge multipliers during initial LU factorisation.
@@ -40,7 +40,7 @@ struct Profile<'a> {
 }
 
 struct Work {
-    placed: Vec<Option<index::Var>>,
+    placed: Vec<Option<slot::Var>>,
     row_removed: Vec<bool>,
     col_used: Vec<bool>,
     col_deg: Vec<usize>,
@@ -54,7 +54,7 @@ struct Work {
 // sparse columns onto rows untouched by earlier `bixby` columns), every entry strictly below the
 // diagonal of the selected basis matrix is identically zero and every diagonal entry satisfies
 // the numerical pivot thresholds.
-pub(crate) fn crash(model: &model::Model, scaling: &scale::Scaling) -> Vec<Option<index::Var>> {
+pub(crate) fn crash(model: &model::Model, scaling: &scale::Scaling) -> Vec<Option<slot::Var>> {
     let row_count = model.rows();
     let col_count = model.columns();
     if row_count == 0 || col_count == 0 {
@@ -84,7 +84,7 @@ impl<'a> Profile<'a> {
         for slot in 0..row_count {
             let tier = model
                 .ranges()
-                .get(index::Row::from_slot(slot))
+                .get(slot::Row::from_slot(slot))
                 .and_then(|c| {
                     let steering = c.steering();
                     if steering.lower && steering.upper {
@@ -123,7 +123,7 @@ impl<'a> Profile<'a> {
         }
 
         for slot in 0..col_count {
-            let var = index::Var::from_slot(slot);
+            let var = slot::Var::from_slot(slot);
             let tier = match (model.boxes().get(var), model.column_steering().get(var)) {
                 (Some(bounds), Some(steering)) => {
                     if bounds.lower() == bounds.upper() {
@@ -204,7 +204,7 @@ impl<'a> Profile<'a> {
             }
 
             if let Some(slot) = work.placed.get_mut(r) {
-                *slot = Some(index::Var::from_slot(c_u32));
+                *slot = Some(slot::Var::from_slot(c_u32));
             }
             if let Some(flag) = work.col_used.get_mut(c) {
                 *flag = true;
@@ -297,7 +297,7 @@ impl<'a> Profile<'a> {
 
             if let Some((_, _, r_u32)) = best {
                 if let Some(slot) = work.placed.get_mut(r_u32 as usize) {
-                    *slot = Some(index::Var::from_slot(c_u32));
+                    *slot = Some(slot::Var::from_slot(c_u32));
                 }
                 if let Some(flag) = work.col_used.get_mut(c) {
                     *flag = true;
@@ -322,9 +322,8 @@ mod tests {
         column,
         dual::pricing_weight as weight,
         engine::{self, settings},
-        index,
         model::{builder, builder::fixture},
-        outcome, row, scale, solve, state,
+        outcome, row, scale, slot, solve, state,
     };
 
     #[test]
@@ -367,8 +366,8 @@ mod tests {
         let placed = super::crash(&built, &scaling);
         let placed_vars: Vec<_> = placed.iter().copied().flatten().collect();
         // Fixed steered x0 must never enter; free x2 enters ahead of bounded columns.
-        assert!(!placed_vars.contains(&index::Var::from(x0)));
-        assert!(placed_vars.contains(&index::Var::from(x2)));
+        assert!(!placed_vars.contains(&slot::Var::from(x0)));
+        assert!(placed_vars.contains(&slot::Var::from(x2)));
 
         let partition = state::partition::Partition::crash(built.columns(), built.rows(), &placed);
         let mut nonbasic = state::nonbasic::Nonbasic::new(scaling.by_row(), built.columns());

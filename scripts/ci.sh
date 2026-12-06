@@ -76,22 +76,25 @@ if command -v cargo-nextest >/dev/null 2>&1; then
   cargo nextest run --profile ci --cargo-profile ci --workspace --all-features
   step "Tests (profile.ci, published crate defaults)"
   cargo nextest run --profile ci --cargo-profile ci \
-    -p milp-exact -p milp-simplex -p milp-format -p milp-core -p milp-search -p milp
+    -p milp-exact -p milp-core -p milp-simplex -p milp-format -p milp-lp -p milp-presolve -p milp-cuts -p milp-mip -p milp
 else
   echo "warning: cargo-nextest not installed; falling back to cargo test" >&2
   cargo test --profile ci --workspace --all-features
   step "Tests (profile.ci, published crate defaults)"
   cargo test --profile ci \
-    -p milp-exact -p milp-simplex -p milp-format -p milp-core -p milp-search -p milp
+    -p milp-exact -p milp-core -p milp-simplex -p milp-format -p milp-lp -p milp-presolve -p milp-cuts -p milp-mip -p milp
 fi
 
 step "Crate boundary assertions"
 test "$(cargo tree -p milp-exact -e normal --locked | wc -l)" -eq 1
-! cargo tree -p milp-simplex -e normal --locked | grep -Eq '\b(num-bigint|milp-format|milp-core|milp-search|milp-testkit)\b'
-! cargo tree -p milp-format -e normal --locked | grep -Eq '\b(milp-simplex|milp-core|milp-search|milp-testkit)\b'
-! cargo tree -p milp-core -e normal --locked | grep -Eq '\b(milp-format|milp-search|milp-testkit)\b'
-! cargo tree -p milp-search -e normal --locked | grep -Eq '\b(milp-format|milp-testkit|serde)\b'
-! cargo tree -p milp -e normal --locked | grep -Eq '\b(milp-format|flate2|serde|clap|milp-testkit)\b'
+! cargo tree -p milp-core -e normal --locked | grep -Eq '\b(num-bigint|num-rational|milp-simplex|milp-format|milp-testkit)\b'
+! cargo tree -p milp-simplex -e normal --locked | grep -Eq '\b(num-bigint|num-rational|milp-format|milp-testkit)\b'
+! cargo tree -p milp-format -e normal --locked | grep -Eq '\b(milp-simplex|milp-lp|milp-presolve|milp-cuts|milp-mip|milp-testkit)\b'
+! cargo tree -p milp-presolve -e normal --depth 1 --locked | grep -Eq '\bmilp-simplex\b'
+! cargo tree -p milp-mip -e normal --depth 1 --locked | grep -Eq '\bmilp-simplex\b'
+! cargo tree -p milp -e normal --locked | grep -Eq '\b(milp-format|flate2|serde|clap|milp-testkit|rayon|tokio)\b'
+! cargo tree -p milp-cli -e normal --locked | grep -Eq '\b(milp-testkit|proptest)\b'
+! cargo tree -p milp-cli -e normal --depth 1 --locked | grep -Eq '\bmilp-simplex\b'
 
 if [ -f crates/milp-testkit/tests/fuzz_corpus.rs ]; then
   step "Fuzz corpus replay"

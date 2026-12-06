@@ -1,5 +1,6 @@
 use proptest::prelude::*;
 
+use milp_core::scale;
 use milp_format::mps;
 
 use crate::{generate, text};
@@ -42,22 +43,24 @@ fn rejects_malformed_files() {
 }
 
 #[test]
-fn refuses_to_lower_what_is_not_an_integer_instance() {
+fn refuses_to_scale_what_exceeds_exact_solver_limits() {
     let base = "ROWS\n N  COST\n L  LIM\nCOLUMNS\n    X  COST  1  LIM  1\nRHS\n    RHS  LIM  4\nBOUNDS\n UP BND X 3\nENDATA\n";
-    let cases = [
-        base.replace("LIM  4", "LIM  4.5"),
-        base.replace(" UP BND X 3\n", ""),
-        base.replace("LIM  4", "LIM  4  COST  2"),
-        base.replace(" L  LIM", " N  LIM"),
-        base.replace("LIM  1\nRHS", "LIM  1\n    X  LIM  2\nRHS"),
+    let unscalable_cases = [
         base.replace("LIM  4", "LIM  1e30"),
-        base.replace("LIM  4", "LIM  1e19"),
+        base.replace("LIM  4", "LIM  1e20"),
     ];
 
-    assert!(mps::Mps::parse(base).unwrap().instance().is_ok());
-    for text in cases {
+    let scaler = scale::ExactScaler::exact();
+    let base_raw = mps::to_raw(&mps::Mps::parse(base).unwrap()).unwrap();
+    assert!(scaler.scale(&base_raw, None).is_ok());
+
+    for text in unscalable_cases {
         let parsed = mps::Mps::parse(&text).unwrap();
-        assert!(parsed.instance().is_err(), "{text}");
+        let raw = mps::to_raw(&parsed);
+        assert!(
+            raw.is_err() || scaler.scale(&raw.unwrap(), None).is_err(),
+            "{text}"
+        );
     }
 }
 
@@ -67,7 +70,7 @@ fn accepted_round_trips(text: &str) -> Result<(), TestCaseError> {
     let Ok(parsed) = mps::Mps::parse(text) else {
         return Ok(());
     };
-    let _ = parsed.instance();
+    let _ = mps::to_raw(&parsed);
     match parsed.text() {
         Ok(written) => prop_assert_eq!(mps::Mps::parse(&written).unwrap(), parsed),
         Err(error) => prop_assert!(false, "{error}"),

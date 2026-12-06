@@ -20,7 +20,6 @@ milp-format = { version = "=0.1.0-dev", path = "crates/milp-format" }
 milp-lp = { version = "=0.1.0-dev", path = "crates/milp-lp", default-features = false }
 milp-mip = { version = "=0.1.0-dev", path = "crates/milp-mip" }
 milp-presolve = { version = "=0.1.0-dev", path = "crates/milp-presolve" }
-milp-search = { version = "=0.1.0-dev", path = "crates/milp-search" }
 milp-simplex = { version = "=0.1.0-dev", path = "crates/milp-simplex" }
 milp-testkit = { path = "crates/milp-testkit" }
 

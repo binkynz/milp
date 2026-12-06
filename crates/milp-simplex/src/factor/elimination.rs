@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::factor::{active, eta, submatrix, upper};
 use crate::index::Key as _;
-use crate::{index, invariant, sparse, tolerance};
+use crate::{index, invariant, slot, sparse, tolerance};
 
 #[inline]
 fn cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -78,7 +78,7 @@ pub(crate) struct Elimination {
     prepass: Prepass,
     kernel: Kernel,
     workspace: submatrix::Workspace,
-    placement: index::Vec<index::Row, Placement>,
+    placement: index::Vec<slot::Row, Placement>,
     #[cfg(test)]
     trip: CancelTrip,
 }
@@ -145,8 +145,8 @@ impl Elimination {
 
     pub(crate) fn fits(
         &self,
-        basic: &index::Vec<index::Position, index::Var>,
-        matrix: &sparse::Lines<index::Row, f64>,
+        basic: &index::Vec<slot::Position, slot::Var>,
+        matrix: &sparse::Lines<slot::Row, f64>,
     ) -> bool {
         basic.count() == self.rows && matrix.count() == self.structurals
     }
@@ -155,8 +155,8 @@ impl Elimination {
     // the kernel.
     pub(crate) fn run(
         &mut self,
-        basic: &index::Vec<index::Position, index::Var>,
-        matrix: &sparse::Lines<index::Row, f64>,
+        basic: &index::Vec<slot::Position, slot::Var>,
+        matrix: &sparse::Lines<slot::Row, f64>,
         threshold: f64,
         (upper, lower): (&mut upper::Upper, &mut eta::Etas),
         cancel: Option<&AtomicBool>,
@@ -243,8 +243,8 @@ impl Elimination {
     // Each row left unpivoted takes the place of a remaining position with its own logical.
     pub(crate) fn repair(
         &self,
-        basic: &mut index::Vec<index::Position, index::Var>,
-        replacements: &mut Vec<(index::Position, index::Var)>,
+        basic: &mut index::Vec<slot::Position, slot::Var>,
+        replacements: &mut Vec<(slot::Position, slot::Var)>,
     ) -> Result<(), invariant::Error> {
         let missing = invariant::Error {
             at: "elimination::repair",
@@ -258,17 +258,17 @@ impl Elimination {
             let slot = basic.get_mut(position).ok_or(missing)?;
 
             replacements.push((position, *slot));
-            *slot = index::Var::from_slot(logical);
+            *slot = slot::Var::from_slot(logical);
         }
         Ok(())
     }
 
-    fn logical(&self, var: index::Var) -> Option<index::Row> {
+    fn logical(&self, var: slot::Var) -> Option<slot::Row> {
         let slot = u32::try_from(var.slot()).ok()?;
 
         slot.checked_sub(self.structurals)
             .filter(|&row| row < self.rows)
-            .map(index::Row::from_slot)
+            .map(slot::Row::from_slot)
     }
 }
 
@@ -283,8 +283,8 @@ enum Placement {
 // Row and column singleton passes before the Markowitz kernel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Prepass {
-    columns: Vec<(index::Var, index::Position)>,
-    rows: Vec<index::Row>,
+    columns: Vec<(slot::Var, slot::Position)>,
+    rows: Vec<slot::Row>,
 }
 
 impl Prepass {
@@ -297,7 +297,7 @@ impl Prepass {
 
     fn run(
         &mut self,
-        basic: &index::Vec<index::Position, index::Var>,
+        basic: &index::Vec<slot::Position, slot::Var>,
         threshold: f64,
         active: &mut active::Active,
         (upper, lower): (&mut upper::Upper, &mut eta::Etas),
@@ -314,7 +314,7 @@ impl Prepass {
 
     fn column_singletons(
         &mut self,
-        basic: &index::Vec<index::Position, index::Var>,
+        basic: &index::Vec<slot::Position, slot::Var>,
         active: &mut active::Active,
         (upper, lower): (&mut upper::Upper, &mut eta::Etas),
         workspace: &mut submatrix::Workspace,
@@ -420,8 +420,8 @@ struct Kernel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Candidate {
     cost: u64,
-    position: index::Position,
-    row: index::Row,
+    position: slot::Position,
+    row: slot::Row,
 }
 
 // Whether the Markowitz search has seen enough candidates.
@@ -548,7 +548,7 @@ impl Kernel {
         &mut self,
         threshold: f64,
         active: &mut active::Active,
-        position: index::Position,
+        position: slot::Position,
         count: u32,
     ) -> Result<Option<Candidate>, invariant::Error> {
         let missing = invariant::Error {
@@ -581,7 +581,7 @@ impl Kernel {
         &mut self,
         threshold: f64,
         active: &mut active::Active,
-        row: index::Row,
+        row: slot::Row,
         count: u32,
     ) -> Result<Option<Candidate>, invariant::Error> {
         active.know_maxima(row)?;
@@ -626,8 +626,8 @@ impl Kernel {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct DenseBump {
     matrix: Vec<f64>,
-    row_ids: Vec<index::Row>,
-    col_pos: Vec<index::Position>,
+    row_ids: Vec<slot::Row>,
+    col_pos: Vec<slot::Position>,
     pos_to_col: Vec<u32>,
 }
 
@@ -740,9 +740,9 @@ impl DenseBump {
         missing: invariant::Error,
     ) -> Result<(Option<(usize, usize)>, u64), invariant::Error> {
         let mut scanned = 0_u64;
-        let mut fallback: Option<(f64, index::Row, index::Position, usize, usize)> = None;
+        let mut fallback: Option<(f64, slot::Row, slot::Position, usize, usize)> = None;
         for c in step..k {
-            let mut best: Option<(f64, index::Row, usize)> = None;
+            let mut best: Option<(f64, slot::Row, usize)> = None;
             for r in step..k {
                 let abs_val = self.matrix.get(r * k + c).ok_or(missing)?.abs();
                 scanned = scanned.saturating_add(1);
@@ -853,7 +853,7 @@ impl DenseBump {
         &self,
         step: usize,
         k: usize,
-        piv_row_id: index::Row,
+        piv_row_id: slot::Row,
         upper: &mut upper::Upper,
         missing: invariant::Error,
     ) -> Result<(), invariant::Error> {
@@ -875,7 +875,7 @@ impl DenseBump {
         &mut self,
         step: usize,
         k: usize,
-        piv_row_id: index::Row,
+        piv_row_id: slot::Row,
         piv_val: f64,
         lower: &mut eta::Etas,
         missing: invariant::Error,

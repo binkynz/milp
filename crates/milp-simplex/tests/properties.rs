@@ -151,10 +151,12 @@ impl Reference {
             .into_iter()
             .find(|value| value.unsigned_abs() > Reference::BOUND.unsigned_abs())
         {
-            return Err(Failure::Bounds(column::BoundsError::OutOfRange { value }));
+            return Err(Failure::Bounds(column::BoundsError::BoundOutOfRange {
+                value,
+            }));
         }
         if lower > upper {
-            return Err(Failure::Bounds(column::BoundsError::Inverted {
+            return Err(Failure::Bounds(column::BoundsError::InvertedBounds {
                 lower,
                 upper,
             }));
@@ -165,12 +167,12 @@ impl Reference {
     fn terms(terms: &[(usize, i64)]) -> Result<(), Failure> {
         for &(_, value) in terms {
             if value == 0 {
-                return Err(Failure::Coefficient(coefficient::Error::Zero));
+                return Err(Failure::Coefficient(coefficient::Error::ZeroCoefficient));
             }
             if value.unsigned_abs() > Reference::COEFFICIENT {
-                return Err(Failure::Coefficient(coefficient::Error::OutOfRange {
-                    value,
-                }));
+                return Err(Failure::Coefficient(
+                    coefficient::Error::CoefficientOutOfRange { value },
+                ));
             }
         }
 
@@ -190,7 +192,10 @@ impl Reference {
     fn range(sides: Sides) -> Result<(), Failure> {
         match sides {
             Sides::Between(lower, upper) if lower > upper => {
-                Err(Failure::Range(row::BetweenError::Empty { lower, upper }))
+                Err(Failure::Range(row::BetweenError::EmptyRange {
+                    lower,
+                    upper,
+                }))
             }
             _ => Ok(()),
         }

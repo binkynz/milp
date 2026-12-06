@@ -2472,9 +2472,10 @@ mod held {
     use std::sync::Arc;
 
     use crate::engine::{self, settings};
-    use crate::index::{self, Key as _};
+    use crate::index::Key as _;
     use crate::model::builder::{self, fixture};
     use crate::row;
+    use crate::slot;
     use crate::{column, outcome, solve};
     // The retried test's twenty blocks, x_i + z_i + z_(i−1) ≤ 1 and x_i − w_i ≤ 1 with x_i at cost −1
     // and z_i at cost 100·2^30, but with w_i free above, a steering side at 2^33 standing in for it.
@@ -2552,7 +2553,7 @@ mod held {
         engine.dual.spend_retry();
         engine
             .state
-            .set_dual(index::Row::from_slot(0), -1.0)
+            .set_dual(slot::Row::from_slot(0), -1.0)
             .unwrap();
         let capped = unsolved(engine.solve(request(u32::MAX)).unwrap());
         assert_eq!(
@@ -2623,8 +2624,9 @@ mod kept {
     use crate::bound;
     use crate::dual::inverse::fault;
     use crate::engine::{self, settings};
-    use crate::index::{self, Key as _};
+    use crate::index::Key as _;
     use crate::model::builder::fixture;
+    use crate::slot;
     use crate::state::nonbasic;
     use crate::{column, outcome, row, solve};
 
@@ -2653,7 +2655,7 @@ mod kept {
         let by_row = scaling.by_row();
         let mut kept = 0;
         for slot in 0..by_row.count() {
-            let row = index::Row::from_slot(slot);
+            let row = slot::Row::from_slot(slot);
             kept += usize::from(state.nonbasic().keeps(row));
             assert!(
                 state
@@ -3005,7 +3007,7 @@ mod rebuilt {
     use crate::model::builder;
     use crate::model::builder::fixture;
     use crate::model::builder::fixture::generator::catalogue;
-    use crate::{basis, column, index, outcome, row, solve, tolerance};
+    use crate::{basis, column, outcome, row, slot, solve, tolerance};
 
     pub(super) const INSTANCES: [&str; 4] = [
         "stress-15x25-p10-s1",
@@ -3075,7 +3077,7 @@ mod rebuilt {
     // The weights of the basics that stay, in variable order.
     fn kept_weights(engine: &engine::Engine, drop: &[row::Id]) -> Vec<f64> {
         let structurals = engine.model().columns();
-        let mut kept: Vec<(index::Var, f64)> = engine
+        let mut kept: Vec<(slot::Var, f64)> = engine
             .state()
             .partition()
             .positions()
@@ -3511,7 +3513,7 @@ mod restoration {
     use crate::model::builder::fixture;
     use crate::row;
     use crate::state::partition;
-    use crate::{index, objective};
+    use crate::{objective, slot};
     // Restoring altered working costs when only nonbasic variables were perturbed or shifted recomputes
     // those nonbasics directly from y without a BTRAN or full matrix scan and agrees with a cold solve.
 
@@ -3521,9 +3523,9 @@ mod restoration {
         let mut engine = engine::Engine::new(model, warm_bounds::ranked_settings());
         let _ = warm_bounds::exact_outcome(&mut engine, warm_bounds::request(None));
 
-        let nonbasics: Vec<index::Var> = columns
+        let nonbasics: Vec<slot::Var> = columns
             .iter()
-            .map(|&column| index::Var::from(column))
+            .map(|&column| slot::Var::from(column))
             .filter(|&var| !engine.state.partition().is_basic(var).unwrap())
             .take(4)
             .collect();
@@ -3572,7 +3574,7 @@ mod restoration {
                 engine
                     .state
                     .partition()
-                    .is_basic(index::Var::from(column))
+                    .is_basic(slot::Var::from(column))
                     .unwrap()
             })
             .unwrap();
@@ -3590,9 +3592,9 @@ mod restoration {
         let mut engine = engine::Engine::new(model, settings::Settings::default());
         let _ = warm_bounds::exact_outcome(&mut engine, warm_bounds::request(None));
 
-        let nonbasics: Vec<index::Var> = columns
+        let nonbasics: Vec<slot::Var> = columns
             .iter()
-            .map(|&column| index::Var::from(column))
+            .map(|&column| slot::Var::from(column))
             .filter(|&var| !engine.state.partition().is_basic(var).unwrap())
             .take(5)
             .collect();
@@ -3601,7 +3603,7 @@ mod restoration {
         }
         let basic = columns
             .iter()
-            .map(|&column| index::Var::from(column))
+            .map(|&column| slot::Var::from(column))
             .find(|&var| engine.state.partition().is_basic(var).unwrap())
             .unwrap();
         engine.state.perturb(basic, 1e-5).unwrap();
@@ -3655,7 +3657,7 @@ mod restoration {
             .reprice(&mut engine.state, engine.spec.problem.scaling())
             .unwrap();
 
-        let var = index::Var::from(wide);
+        let var = slot::Var::from(wide);
         assert!(!engine.state.partition().is_basic(var).unwrap());
         let original_d = engine.state.price().reduced(var).unwrap();
 
@@ -3784,7 +3786,7 @@ mod restoration {
         // Perturb a nonbasic so the solve enters Acceptance::accept with altered costs and no flip.
         let nonbasic = columns
             .iter()
-            .map(|&column| index::Var::from(column))
+            .map(|&column| slot::Var::from(column))
             .find(|&var| !engine.state.partition().is_basic(var).unwrap())
             .unwrap();
         let sign = match engine.state.partition().status(nonbasic).unwrap() {
@@ -3799,7 +3801,7 @@ mod restoration {
                 engine
                     .state
                     .partition()
-                    .is_basic(index::Var::from(column))
+                    .is_basic(slot::Var::from(column))
                     .unwrap()
             })
             .unwrap();
@@ -4157,7 +4159,7 @@ mod warm {
     use crate::model::builder;
     use crate::model::builder::fixture;
     use crate::state::partition;
-    use crate::{basis, column, hot, index, outcome, row, tolerance, trail};
+    use crate::{basis, column, hot, outcome, row, slot, tolerance, trail};
     // x0 + x1 + x2 ≥ 1 over unit boxes at costs 2, 1 and 3: the optimum takes x1, with y = 1.
 
     fn cheapest_of_three() -> (engine::Engine, [column::Id; 3]) {
@@ -4210,7 +4212,7 @@ mod warm {
         let _ = engine.tighten(first, bound::Side::Upper, 0).unwrap();
         let _ = engine.tighten(second, bound::Side::Upper, 0).unwrap();
         assert_eq!(objective(&mut engine), 3.0);
-        let x0 = index::Var::from(first);
+        let x0 = slot::Var::from(first);
         assert_eq!(
             engine.state().partition().status(x0).unwrap(),
             partition::Status::Lower
@@ -4469,7 +4471,7 @@ mod warm_bounds {
     use crate::bound;
     use crate::engine::{self, settings};
     use crate::state::primal;
-    use crate::{column, index, objective, outcome, solve};
+    use crate::{column, objective, outcome, slot, solve};
 
     pub(super) const BUDGET: solve::Budget = solve::Budget {
         pivots: solve::Pivots::new(100_000),
@@ -4580,7 +4582,7 @@ mod warm_bounds {
                 .iter()
                 .copied()
                 .filter(|&column| {
-                    let var = index::Var::from(column);
+                    let var = slot::Var::from(column);
                     engine.state.partition().is_basic(var).unwrap()
                         && engine
                             .bounds(bound::Target::Column(column))
@@ -4646,7 +4648,7 @@ mod warm_bounds {
                 !engine
                     .state
                     .partition()
-                    .is_basic(index::Var::from(column))
+                    .is_basic(slot::Var::from(column))
                     .unwrap()
             })
             .take(5)
@@ -4709,7 +4711,7 @@ mod warm_bounds {
         let bought: Vec<column::Id> = columns
             .iter()
             .copied()
-            .filter(|&column| warm.state.primal().value(index::Var::from(column)).unwrap() > 0.5)
+            .filter(|&column| warm.state.primal().value(slot::Var::from(column)).unwrap() > 0.5)
             .take(8)
             .collect();
         assert!(bought.len() >= 6);
@@ -5128,12 +5130,12 @@ mod weights {
             .restore((&[0.1, 1.0, 100.0], weight::Provenance::Exact))
             .unwrap();
 
-        let pos = |slot| crate::index::Position::from_slot(slot);
+        let pos = |slot| crate::slot::Position::from_slot(slot);
         let rho_of = |value: f64| {
             let mut vector = crate::sparse::scattered::Scattered::new(3);
             vector
                 .add(
-                    crate::index::Row::from_slot(0),
+                    crate::slot::Row::from_slot(0),
                     value,
                     crate::sparse::scattered::Mode::Sparse,
                 )

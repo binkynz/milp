@@ -12,11 +12,19 @@ use num_rational::BigRational;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 use thiserror::Error;
 
-use milp_core::domain;
 use milp_core::model::column as core_column;
 use milp_core::model::problem;
-use milp_format::entry;
-use milp_format::{instance, mps};
+use milp_core::{domain, raw};
+use milp_format::mps;
+
+/// Whether integrality restrictions on variables are enforced or relaxed when checking an MPS model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Integrality {
+    /// Check variable values and recession rays against integrality markers (`INTORG`/`BV`/`LI`/`UI`).
+    Kept,
+    /// Ignore integrality markers and check linear constraints and bounds only.
+    Relaxed,
+}
 
 /// Reason why a candidate solution, bound, or certificate failed exact verification.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -161,7 +169,7 @@ impl<'m> MpsChecker<'m> {
     /// Verifies exact feasibility and integrality of `values` and returns its exact objective value
     /// in the file's own sense (including the negated objective RHS constant).
     pub fn check_feasible(&self, values: &[BigRational]) -> Result<BigRational, Rejection> {
-        self.check_feasible_with_integrality(values, entry::Integrality::Kept)
+        self.check_feasible_with_integrality(values, Integrality::Kept)
     }
 
     /// Verifies exact feasibility of `values` (optionally relaxing integrality for pure-LP mode)
@@ -169,7 +177,7 @@ impl<'m> MpsChecker<'m> {
     pub fn check_feasible_with_integrality(
         &self,
         values: &[BigRational],
-        integrality: entry::Integrality,
+        integrality: Integrality,
     ) -> Result<BigRational, Rejection> {
         let columns = self.file.columns();
         if values.len() != columns.len() {
@@ -232,7 +240,7 @@ impl<'m> MpsChecker<'m> {
     pub fn check_ray(
         &self,
         entries: &[(usize, BigRational)],
-        integrality: entry::Integrality,
+        integrality: Integrality,
     ) -> Result<(), Rejection> {
         let refused = |reason: String| Rejection::Certificate {
             certificate: "ray".to_owned(),
@@ -256,8 +264,8 @@ impl<'m> MpsChecker<'m> {
             } else {
                 delta.is_negative() && limit.lower.is_some()
             };
-            let fractional = integrality == entry::Integrality::Kept
-                && limit.kind == instance::Kind::Integer
+            let fractional = integrality == Integrality::Kept
+                && limit.kind == raw::RawVarKind::Integer
                 && !delta.is_integer();
             if finite || fractional {
                 return Err(refused(format!(
@@ -296,74 +304,6 @@ impl<'m> MpsChecker<'m> {
         }
 
         Ok(())
-    }
-
-    /// Independently verifies an entry-detected unreachability proof (either an empty rounded
-    /// integer column box or an unreachable row activity) after re-proving every adopted free-side
-    /// bound from its row.
-    pub fn check_unreachable(
-        &self,
-        unreachable: &entry::Unreachable,
-        adopted: &[entry::Adopted],
-        integrality: entry::Integrality,
-    ) -> Result<(), Rejection> {
-        let refused = |reason: &str| Rejection::Certificate {
-            certificate: format!("{unreachable:?}"),
-            reason: reason.to_owned(),
-        };
-        let proven =
-            ProvenBoxes::of(self.file, adopted, integrality).map_err(|reason| refused(&reason))?;
-        let rounded = proven.rounded();
-
-        match unreachable {
-            entry::Unreachable::Column(name) => {
-                let slot = self
-                    .file
-                    .columns()
-                    .iter()
-                    .position(|column| column.name == *name)
-                    .ok_or_else(|| refused("no such column"))?;
-                let empty = matches!(rounded.get(slot), Some((Some(lo), Some(hi))) if lo > hi);
-                match (proven.is_integer(slot), empty) {
-                    (true, true) => Ok(()),
-                    (true, false) => Err(refused("column box holds an integer")),
-                    (false, _) => Err(refused("column is not read as integer")),
-                }
-            }
-            entry::Unreachable::Row(name) => {
-                let row = self
-                    .file
-                    .rows()
-                    .iter()
-                    .position(|row| row.name == *name)
-                    .ok_or_else(|| refused("no such row"))?;
-                let mut least = Some(BigRational::zero());
-                let mut most = Some(BigRational::zero());
-                for (column, (lower, upper)) in self.file.columns().iter().zip(&rounded) {
-                    for entry in column.entries.iter().filter(|entry| entry.row == row) {
-                        let coeff = entry.value.rational();
-                        let (lo, hi) = if coeff.is_negative() {
-                            (upper, lower)
-                        } else {
-                            (lower, upper)
-                        };
-                        least = least
-                            .zip(lo.as_ref())
-                            .map(|(sum, side)| sum + &coeff * side);
-                        most = most.zip(hi.as_ref()).map(|(sum, side)| sum + &coeff * side);
-                    }
-                }
-                let sides = RowSides::of(self.file);
-                let side = sides.get(row).ok_or_else(|| refused("no such row"))?;
-                let below = matches!((&most, side.lower()), (Some(m), Some(lo)) if m < lo);
-                let above = matches!((&least, side.upper()), (Some(l), Some(hi)) if l > hi);
-                if below || above {
-                    Ok(())
-                } else {
-                    Err(refused("row activity meets its sides"))
-                }
-            }
-        }
     }
 
     fn activities(&self, values: &[BigRational]) -> Vec<BigRational> {
@@ -438,7 +378,7 @@ impl<'m> MpsChecker<'m> {
     }
 }
 
-/// Independent exact checker for lowered [`problem::MipProblem`] and [`instance::Instance`] MILP
+/// Independent exact checker for lowered [`problem::MipProblem`] and [`raw::RawModel`] MILP
 /// models.
 ///
 /// Uses checked `i128` accumulation with [`BigInt`]/[`BigRational`] overflow fallback for row
@@ -557,15 +497,15 @@ impl MilpChecker {
         Ok(obj)
     }
 
-    /// Verifies exact feasibility, integrality, objective value, and optional dual bound on an
-    /// [`instance::Instance`] for rational solution `values` (minimized primary objective `0`).
-    pub fn check_instance(
-        inst: &instance::Instance,
+    /// Verifies exact feasibility, integrality, objective value, and optional dual bound on a
+    /// [`raw::RawModel`] for rational solution `values` (primary objective `0`).
+    pub fn check_raw_model(
+        model: &raw::RawModel,
         values: &[BigRational],
         claimed_objective: Option<&BigRational>,
         proven_bound: Option<&BigRational>,
     ) -> Result<BigRational, Rejection> {
-        let n = inst.columns.len();
+        let n = model.columns.len();
         if values.len() != n {
             return Err(Rejection::Count {
                 columns: n,
@@ -573,24 +513,28 @@ impl MilpChecker {
             });
         }
 
-        for (col, value) in inst.columns.iter().zip(values) {
-            let lo = BigRational::from_integer(BigInt::from(col.lower));
-            let hi = BigRational::from_integer(BigInt::from(col.upper));
-            if *value < lo {
-                return Err(Rejection::Column {
-                    column: col.name.clone(),
-                    value: value.to_string(),
-                    reason: format!("below lower bound {lo}"),
-                });
+        for (col, value) in model.columns.iter().zip(values) {
+            if let Some(lower) = col.bounds.lower() {
+                let lo = lower.rational();
+                if *value < lo {
+                    return Err(Rejection::Column {
+                        column: col.name.clone(),
+                        value: value.to_string(),
+                        reason: format!("below lower bound {lo}"),
+                    });
+                }
             }
-            if *value > hi {
-                return Err(Rejection::Column {
-                    column: col.name.clone(),
-                    value: value.to_string(),
-                    reason: format!("above upper bound {hi}"),
-                });
+            if let Some(upper) = col.bounds.upper() {
+                let hi = upper.rational();
+                if *value > hi {
+                    return Err(Rejection::Column {
+                        column: col.name.clone(),
+                        value: value.to_string(),
+                        reason: format!("above upper bound {hi}"),
+                    });
+                }
             }
-            if col.kind == instance::Kind::Integer && !value.is_integer() {
+            if col.kind == raw::RawVarKind::Integer && !value.is_integer() {
                 return Err(Rejection::Column {
                     column: col.name.clone(),
                     value: value.to_string(),
@@ -599,19 +543,11 @@ impl MilpChecker {
             }
         }
 
-        for row in &inst.rows {
-            let activity = eval_linear_terms(
-                row.terms.iter().map(|t| (t.column as usize, t.value)),
-                values,
-            );
-            let (lo, hi) = match row.range {
-                instance::Range::Equal(v) => (Some(v), Some(v)),
-                instance::Range::AtLeast(v) => (Some(v), None),
-                instance::Range::AtMost(v) => (None, Some(v)),
-                instance::Range::Between { lower, upper } => (Some(lower), Some(upper)),
-            };
-            if let Some(lower) = lo {
-                let lower_rat = BigRational::from_integer(BigInt::from(lower));
+        for row in &model.rows {
+            let activity =
+                eval_rational_terms(row.terms.iter().map(|(c, d)| (*c, d.rational())), values);
+            if let Some(lower) = &row.lower {
+                let lower_rat = lower.rational();
                 if activity < lower_rat {
                     return Err(Rejection::Row {
                         row: row.name.clone(),
@@ -620,8 +556,8 @@ impl MilpChecker {
                     });
                 }
             }
-            if let Some(upper) = hi {
-                let upper_rat = BigRational::from_integer(BigInt::from(upper));
+            if let Some(upper) = &row.upper {
+                let upper_rat = upper.rational();
                 if activity > upper_rat {
                     return Err(Rejection::Row {
                         row: row.name.clone(),
@@ -632,11 +568,14 @@ impl MilpChecker {
             }
         }
 
-        let terms = inst
-            .objectives
-            .first()
-            .map_or(&[][..], |obj| obj.terms.as_slice());
-        let obj = eval_linear_terms(terms.iter().map(|t| (t.column as usize, t.value)), values);
+        let obj_def = model.objectives.first();
+        let obj = match obj_def {
+            Some(o) => {
+                eval_rational_terms(o.terms.iter().map(|(c, d)| (*c, d.rational())), values)
+                    + o.constant.rational()
+            }
+            None => BigRational::zero(),
+        };
 
         if let Some(claimed) = claimed_objective
             && obj != *claimed
@@ -646,18 +585,45 @@ impl MilpChecker {
                 recomputed: obj.to_string(),
             });
         }
-        if let Some(bound) = proven_bound
-            && *bound > obj
-        {
-            return Err(Rejection::Duality {
-                bound: bound.to_string(),
-                objective: obj.to_string(),
-                sense: "min",
-            });
+        if let Some(bound) = proven_bound {
+            let sense = obj_def.map_or(raw::RawSense::Minimize, |o| o.sense);
+            let violated = match sense {
+                raw::RawSense::Minimize => *bound > obj,
+                raw::RawSense::Maximize => *bound < obj,
+            };
+            if violated {
+                return Err(Rejection::Duality {
+                    bound: bound.to_string(),
+                    objective: obj.to_string(),
+                    sense: match sense {
+                        raw::RawSense::Minimize => "min",
+                        raw::RawSense::Maximize => "max",
+                    },
+                });
+            }
         }
 
         Ok(obj)
     }
+}
+
+fn eval_rational_terms(
+    terms: impl Iterator<Item = (usize, BigRational)>,
+    values: &[BigRational],
+) -> BigRational {
+    let mut total = BigRational::zero();
+    for (slot, coeff) in terms {
+        if coeff.is_zero() {
+            continue;
+        }
+        if let Some(val) = values.get(slot)
+            && !val.is_zero()
+        {
+            total += coeff * val;
+        }
+    }
+
+    total
 }
 
 /// Evaluates `sum_k coeff_k * values[col_k]` using a fast checked `i128` path for integral
@@ -709,7 +675,7 @@ fn eval_linear_terms(
 struct ColumnLimits {
     lower: Option<BigRational>,
     upper: Option<BigRational>,
-    kind: instance::Kind,
+    kind: raw::RawVarKind,
 }
 
 impl ColumnLimits {
@@ -739,7 +705,7 @@ impl ColumnLimits {
             .collect()
     }
 
-    fn holds(&self, value: &BigRational, integrality: entry::Integrality) -> Result<(), String> {
+    fn holds(&self, value: &BigRational, integrality: Integrality) -> Result<(), String> {
         if let Some(lower) = &self.lower
             && value < lower
         {
@@ -750,8 +716,8 @@ impl ColumnLimits {
         {
             return Err(format!("above upper bound {upper}"));
         }
-        if integrality == entry::Integrality::Kept
-            && self.kind == instance::Kind::Integer
+        if integrality == Integrality::Kept
+            && self.kind == raw::RawVarKind::Integer
             && !value.is_integer()
         {
             return Err("not whole on an integer column".to_owned());
@@ -763,11 +729,11 @@ impl ColumnLimits {
     fn apply(self, kind: mps::Limit, value: Option<BigRational>) -> ColumnLimits {
         match (kind, value) {
             (mps::Limit::IntegerUpper, value) => ColumnLimits {
-                kind: instance::Kind::Integer,
+                kind: raw::RawVarKind::Integer,
                 ..self.apply(mps::Limit::Upper, value)
             },
             (mps::Limit::IntegerLower, value) => ColumnLimits {
-                kind: instance::Kind::Integer,
+                kind: raw::RawVarKind::Integer,
                 ..self.apply(mps::Limit::Lower, value)
             },
             (mps::Limit::Upper, Some(value)) => ColumnLimits {
@@ -803,172 +769,9 @@ impl ColumnLimits {
             (mps::Limit::Binary, _) => ColumnLimits {
                 lower: Some(BigRational::zero()),
                 upper: Some(BigRational::from_integer(BigInt::from(1))),
-                kind: instance::Kind::Integer,
+                kind: raw::RawVarKind::Integer,
             },
             (mps::Limit::Upper | mps::Limit::Lower | mps::Limit::Fixed, None) => self,
-        }
-    }
-}
-
-struct ProvenBoxes {
-    lower: Vec<Option<BigRational>>,
-    upper: Vec<Option<BigRational>>,
-    integer: Vec<bool>,
-}
-
-impl ProvenBoxes {
-    fn of(
-        file: &mps::Mps,
-        adopted: &[entry::Adopted],
-        integrality: entry::Integrality,
-    ) -> Result<ProvenBoxes, String> {
-        let limits = ColumnLimits::of(file);
-        let mut proven = ProvenBoxes {
-            lower: limits.iter().map(|l| l.lower.clone()).collect(),
-            upper: limits.iter().map(|l| l.upper.clone()).collect(),
-            integer: limits
-                .iter()
-                .map(|l| {
-                    integrality == entry::Integrality::Kept && l.kind == instance::Kind::Integer
-                })
-                .collect(),
-        };
-        let sides = RowSides::of(file);
-        let mut pending: Vec<&entry::Adopted> = adopted.iter().collect();
-        while let Some(first) = pending.first().copied() {
-            let before = pending.len();
-            let mut left = Vec::new();
-            for item in pending {
-                let col = file
-                    .columns()
-                    .iter()
-                    .position(|c| c.name == item.column())
-                    .ok_or_else(|| format!("no column {}", item.column()))?;
-                if proven.proves(file, &sides, item, col)? {
-                    let val = BigRational::from_integer(BigInt::from(item.value()));
-                    proven.take(col, item.side(), val);
-                } else {
-                    left.push(item);
-                }
-            }
-            if left.len() == before {
-                return Err(format!(
-                    "row {} does not prove {:?} side {} of column {}",
-                    first.row(),
-                    first.side(),
-                    first.value(),
-                    first.column()
-                ));
-            }
-            pending = left;
-        }
-
-        Ok(proven)
-    }
-
-    fn rounded(&self) -> Vec<(Option<BigRational>, Option<BigRational>)> {
-        (0..self.integer.len()).map(|c| self.extremes(c)).collect()
-    }
-
-    fn is_integer(&self, col: usize) -> bool {
-        self.integer.get(col).copied().unwrap_or(false)
-    }
-
-    fn proves(
-        &self,
-        file: &mps::Mps,
-        sides: &[RowSides],
-        item: &entry::Adopted,
-        col: usize,
-    ) -> Result<bool, String> {
-        let row = file
-            .rows()
-            .iter()
-            .position(|r| r.name == item.row())
-            .ok_or_else(|| format!("no row {}", item.row()))?;
-        let stated = match item.side() {
-            entry::Side::Lower => self.lower.get(col),
-            entry::Side::Upper => self.upper.get(col),
-        };
-        if stated.is_some_and(Option::is_some) {
-            return Ok(true);
-        }
-        let Some(row_sides) = sides.get(row) else {
-            return Ok(false);
-        };
-        let terms: Vec<BigRational> = file
-            .columns()
-            .iter()
-            .map(|column| {
-                column
-                    .entries
-                    .iter()
-                    .filter(|e| e.row == row)
-                    .fold(BigRational::zero(), |sum, e| sum + e.value.rational())
-            })
-            .collect();
-        let own = terms.get(col).cloned().unwrap_or_else(BigRational::zero);
-        if own.is_zero() {
-            return Ok(false);
-        }
-        let mut least = Some(BigRational::zero());
-        let mut most = Some(BigRational::zero());
-        for (other, coeff) in terms.iter().enumerate() {
-            if other == col || coeff.is_zero() {
-                continue;
-            }
-            let (lower, upper) = self.extremes(other);
-            let (lo, hi) = if coeff.is_negative() {
-                (upper, lower)
-            } else {
-                (lower, upper)
-            };
-            least = least.zip(lo).map(|(sum, side)| sum + coeff * side);
-            most = most.zip(hi).map(|(sum, side)| sum + coeff * side);
-        }
-        let from_upper = row_sides
-            .upper()
-            .zip(least)
-            .map(|(side, rest)| ((side - rest) / &own, own.is_positive()));
-        let from_lower = row_sides
-            .lower()
-            .zip(most)
-            .map(|(side, rest)| ((side - rest) / &own, own.is_negative()));
-        let value = BigRational::from_integer(BigInt::from(item.value()));
-        let is_int = self.is_integer(col);
-
-        Ok([from_upper, from_lower]
-            .into_iter()
-            .flatten()
-            .any(|(bound, upward)| match (item.side(), upward) {
-                (entry::Side::Upper, true) if is_int => value >= bound.floor(),
-                (entry::Side::Upper, true) => value >= bound,
-                (entry::Side::Lower, false) if is_int => value <= bound.ceil(),
-                (entry::Side::Lower, false) => value <= bound,
-                _ => false,
-            }))
-    }
-
-    fn take(&mut self, col: usize, side: entry::Side, value: BigRational) {
-        let slot = match side {
-            entry::Side::Lower => self.lower.get_mut(col),
-            entry::Side::Upper => self.upper.get_mut(col),
-        };
-        if let Some(slot @ None) = slot {
-            *slot = Some(value);
-        }
-    }
-
-    fn extremes(&self, col: usize) -> (Option<BigRational>, Option<BigRational>) {
-        let lower = self.lower.get(col).cloned().flatten();
-        let upper = self.upper.get(col).cloned().flatten();
-        if self.is_integer(col) {
-            (
-                lower.as_ref().map(BigRational::ceil),
-                upper.as_ref().map(BigRational::floor),
-            )
-        } else {
-            (lower, upper)
         }
     }
 }

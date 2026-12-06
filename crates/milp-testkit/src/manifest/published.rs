@@ -240,11 +240,11 @@ mod tests {
     use milp_core::{check, clock, scale};
     use milp_exact::number;
     use milp_format::mps;
-    use milp_lp::{mps as lp_mps, solver as lp_solver};
+    use milp_lp::solver as lp_solver;
 
     fn solve_and_check_exact(text: &str) -> BigRational {
         let parsed = mps::Mps::parse(text).unwrap();
-        let raw_model = lp_mps::to_raw(&parsed).unwrap();
+        let raw_model = mps::to_raw(&parsed).unwrap();
         let spec =
             scale::ExactScaler::new(scale::ScalePolicy::Compat(scale::CompatPolicy::standard()))
                 .scale(&raw_model, None)
@@ -376,7 +376,7 @@ ENDATA
 
         for mps_text in [overlimit, overrange] {
             let parsed = mps::Mps::parse(mps_text).unwrap();
-            let raw_model = lp_mps::to_raw(&parsed).unwrap();
+            let raw_model = mps::to_raw(&parsed).unwrap();
             let spec = scale::ExactScaler::new(scale::ScalePolicy::Compat(
                 scale::CompatPolicy::standard(),
             ))

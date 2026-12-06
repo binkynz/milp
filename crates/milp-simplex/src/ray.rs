@@ -5,7 +5,7 @@
 use crate::bound::{effort, kernel};
 use crate::exact::{integer, wide};
 use crate::index::Key as _;
-use crate::{basis, column, engine, index};
+use crate::{basis, column, engine, slot};
 
 /// An exact integral direction over structural columns in model units, reduced to lowest terms.
 ///
@@ -39,7 +39,7 @@ impl Ray {
     pub(crate) fn edge(engine: &engine::Engine, column: column::Id) -> Option<Ray> {
         let model = engine.model();
         let partition = engine.state().partition();
-        let entering = index::Var::from(column);
+        let entering = slot::Var::from(column);
         let step: i64 = match basis::Status::from(partition.status(entering).ok()?) {
             basis::Status::Lower => -1,
             basis::Status::Upper => 1,
@@ -50,7 +50,7 @@ impl Ray {
         let mut unknown_of = vec![None; usize::try_from(model.columns()).ok()?];
         let mut basic = Vec::new();
         for slot in 0..model.columns() {
-            if partition.is_basic(index::Var::from_slot(slot)).ok()? {
+            if partition.is_basic(slot::Var::from_slot(slot)).ok()? {
                 *unknown_of.get_mut(usize::try_from(slot).ok()?)? =
                     Some(u32::try_from(basic.len()).ok()?);
                 basic.push(slot);
@@ -61,7 +61,7 @@ impl Ray {
         // the basic structurals j.
         let mut equations = Vec::new();
         for row in 0..model.rows() {
-            let logical = engine.scaling().logical_of(index::Row::from_slot(row))?;
+            let logical = engine.scaling().logical_of(slot::Row::from_slot(row))?;
             if partition.is_basic(logical).ok()? {
                 continue;
             }

@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::counter;
 use crate::engine::settings;
 use crate::sparse::scattered;
-use crate::{index, invariant, sparse};
+use crate::{index, invariant, slot, sparse};
 
 #[inline]
 fn cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -67,7 +67,7 @@ pub(crate) struct Tally {
 pub(crate) enum Factorised {
     Complete,
     Repaired {
-        replacements: Vec<(index::Position, index::Var)>,
+        replacements: Vec<(slot::Position, slot::Var)>,
     },
     Cancelled,
 }
@@ -126,16 +126,16 @@ impl Factor {
     #[cfg(test)]
     pub(crate) fn factorise(
         &mut self,
-        basic: &mut index::Vec<index::Position, index::Var>,
-        matrix: &sparse::Lines<index::Row, f64>,
+        basic: &mut index::Vec<slot::Position, slot::Var>,
+        matrix: &sparse::Lines<slot::Row, f64>,
     ) -> Result<Factorised, invariant::Error> {
         self.factorise_with_cancel(basic, matrix, None)
     }
 
     pub(crate) fn factorise_with_cancel(
         &mut self,
-        basic: &mut index::Vec<index::Position, index::Var>,
-        matrix: &sparse::Lines<index::Row, f64>,
+        basic: &mut index::Vec<slot::Position, slot::Var>,
+        matrix: &sparse::Lines<slot::Row, f64>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Factorised, invariant::Error> {
         if !self.workspace.elimination.fits(basic, matrix) {
@@ -184,8 +184,8 @@ impl Factor {
     }
 
     fn rollback(
-        basic: &mut index::Vec<index::Position, index::Var>,
-        replacements: &[(index::Position, index::Var)],
+        basic: &mut index::Vec<slot::Position, slot::Var>,
+        replacements: &[(slot::Position, slot::Var)],
     ) -> Result<(), invariant::Error> {
         let missing = invariant::Error {
             at: "factor::rollback",
@@ -198,8 +198,8 @@ impl Factor {
 
     pub(crate) fn ftran(
         &mut self,
-        rhs: &scattered::Scattered<index::Row>,
-        result: &mut scattered::Scattered<index::Position>,
+        rhs: &scattered::Scattered<slot::Row>,
+        result: &mut scattered::Scattered<slot::Position>,
         purpose: route::Purpose,
     ) -> Result<(), invariant::Error> {
         let route = self.schedule.density.route(purpose);
@@ -254,8 +254,8 @@ impl Factor {
 
     pub(crate) fn btran(
         &mut self,
-        rhs: &scattered::Scattered<index::Position>,
-        result: &mut scattered::Scattered<index::Row>,
+        rhs: &scattered::Scattered<slot::Position>,
+        result: &mut scattered::Scattered<slot::Row>,
         purpose: route::Purpose,
     ) -> Result<(), invariant::Error> {
         let route = self.schedule.density.route(purpose);
@@ -407,7 +407,7 @@ impl Factor {
 
     pub(crate) fn update(
         &mut self,
-        position: index::Position,
+        position: slot::Position,
     ) -> Result<Option<policy::Reason>, invariant::Error> {
         let (spike, work) = self.workspace.scratch.take_spike()?;
         let replaced =
@@ -496,8 +496,8 @@ impl Factor {
 
     fn attempt(
         &mut self,
-        basic: &index::Vec<index::Position, index::Var>,
-        matrix: &sparse::Lines<index::Row, f64>,
+        basic: &index::Vec<slot::Position, slot::Var>,
+        matrix: &sparse::Lines<slot::Row, f64>,
         cancel: Option<&AtomicBool>,
     ) -> Result<elimination::Completion, invariant::Error> {
         self.factors.update.clear();

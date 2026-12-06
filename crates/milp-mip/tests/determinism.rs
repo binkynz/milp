@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use milp_core::control::work;
 use milp_core::model::{builder, column, level, problem, row};
 use milp_core::space::{lazy, point};
 use milp_core::{clock, domain, exec};
@@ -188,7 +187,7 @@ impl lazy::LazyFamily for MaxTwoSumLazyFamily {
         &self.owned
     }
 
-    fn check(&self, point: &point::Point, _meter: &mut work::Meter) -> lazy::Verdict {
+    fn check(&self, point: &point::Point, _meter: &mut lazy::Meter) -> lazy::Verdict {
         let total: i64 = self.support.iter().filter_map(|&c| point.value(c)).sum();
         if total <= self.limit {
             lazy::Verdict::Holds
@@ -203,7 +202,7 @@ impl lazy::LazyFamily for MaxTwoSumLazyFamily {
         }
     }
 
-    fn complete(&self, point: &point::Point, meter: &mut work::Meter) -> Option<point::Point> {
+    fn complete(&self, point: &point::Point, meter: &mut lazy::Meter) -> Option<point::Point> {
         match self.check(point, meter) {
             lazy::Verdict::Holds => Some(point.clone()),
             lazy::Verdict::Violated { .. } => None,
@@ -214,7 +213,7 @@ impl lazy::LazyFamily for MaxTwoSumLazyFamily {
         &self,
         _point: &point::Relaxed,
         _out: &mut Vec<row::Row>,
-        _meter: &mut work::Meter,
+        _meter: &mut lazy::Meter,
     ) {
     }
 

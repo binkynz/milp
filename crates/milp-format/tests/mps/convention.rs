@@ -1,5 +1,6 @@
+use milp_core::raw;
 use milp_exact::decimal;
-use milp_format::{instance, mps};
+use milp_format::mps;
 
 fn decimal(text: &str) -> Option<decimal::Decimal> {
     Some(text.parse().unwrap())
@@ -92,7 +93,10 @@ fn a_bound_at_the_infinity_on_the_side_it_cannot_free_is_refused() {
             "{line}"
         );
         assert!(
-            matches!(model.instance(), Err(mps::Error::InfiniteBound { .. })),
+            matches!(
+                mps::to_raw(&model),
+                Err(mps::MpsRawError::Mps(mps::Error::InfiniteBound { .. }))
+            ),
             "{line}"
         );
     }
@@ -153,14 +157,17 @@ fn a_side_at_the_infinity_where_it_cannot_be_free_is_refused() {
             "{kind} {rhs} {range:?}"
         );
         assert!(
-            matches!(model.instance(), Err(mps::Error::InfiniteSide { .. })),
+            matches!(
+                mps::to_raw(&model),
+                Err(mps::MpsRawError::Mps(mps::Error::InfiniteSide { .. }))
+            ),
             "{kind} {rhs} {range:?}"
         );
     }
 }
 
 #[test]
-fn a_row_the_infinity_leaves_a_side_free_on_is_refused_by_the_lowering() {
+fn a_row_the_infinity_leaves_infinite_on_both_or_ranged_sides_is_refused_by_to_raw() {
     for (kind, rhs, range) in [
         ("L", "1e20", None),
         ("G", "-1e30", None),
@@ -173,15 +180,11 @@ fn a_row_the_infinity_leaves_a_side_free_on_is_refused_by_the_lowering() {
 
         assert!(row_sides(&model).is_ok(), "{kind} {rhs} {range:?}");
         assert!(
-            matches!(model.instance(), Err(mps::Error::InfiniteRow { ref row }) if row == "R"),
+            matches!(mps::to_raw(&model), Err(mps::MpsRawError::InfiniteRow { ref row }) if row == "R"),
             "{kind} {rhs} {range:?}"
         );
     }
-    assert!(matches!(
-        sided("L", "4", Some("9.99e19")).instance(),
-        Err(mps::Error::NotInteger { .. })
-    ));
-    assert!(sided("L", "4", Some("3")).instance().is_ok());
+    assert!(mps::to_raw(&sided("L", "4", Some("3"))).is_ok());
 }
 
 #[test]
@@ -208,11 +211,7 @@ fn an_infinite_bound_a_later_line_sets_again_is_judged_on_the_last() {
     ] {
         assert_eq!(one_box(&bounded(lines)), expected, "{lines}");
     }
-    assert!(
-        bounded(" LO BND X 1e30\n LO BND X 0\n UP BND X 5\n")
-            .instance()
-            .is_ok()
-    );
+    assert!(mps::to_raw(&bounded(" LO BND X 1e30\n LO BND X 0\n UP BND X 5\n")).is_ok());
     for (lines, limit) in [
         (" FX BND X 1e20\n LO BND X 1\n", mps::Limit::Fixed),
         (" LO BND X 1\n UP BND X -1e20\n", mps::Limit::Upper),
@@ -234,27 +233,26 @@ fn li_and_ui_bound_like_lo_and_up_and_make_the_column_integer() {
     let model = bounded(" LI BND X -3\n UI BND X 7\n");
 
     assert_eq!(one_box(&model), (decimal("-3"), decimal("7")));
-    assert_eq!(model.kinds(), vec![instance::Kind::Integer]);
+    assert_eq!(model.kinds(), vec![raw::RawVarKind::Integer]);
     assert_eq!(
         model.columns().first().unwrap().kind,
-        instance::Kind::Continuous
+        raw::RawVarKind::Continuous
     );
     assert_eq!(
-        model
-            .instance()
+        mps::to_raw(&model)
             .unwrap()
             .columns
             .first()
             .map(|column| column.kind),
-        Some(instance::Kind::Integer)
+        Some(raw::RawVarKind::Integer)
     );
 
     let negative = bounded(" UI BND X -5\n");
     assert_eq!(one_box(&negative), (None, decimal("-5")));
-    assert_eq!(negative.kinds(), vec![instance::Kind::Integer]);
+    assert_eq!(negative.kinds(), vec![raw::RawVarKind::Integer]);
     assert_eq!(
         bounded(" LI BND X 2\n").kinds(),
-        vec![instance::Kind::Integer]
+        vec![raw::RawVarKind::Integer]
     );
 
     let written = model.text().unwrap();
@@ -281,14 +279,14 @@ fn a_binary_bound_outside_the_markers_makes_its_column_integer() {
     assert_eq!(
         model.kinds(),
         vec![
-            instance::Kind::Integer,
-            instance::Kind::Integer,
-            instance::Kind::Continuous,
+            raw::RawVarKind::Integer,
+            raw::RawVarKind::Integer,
+            raw::RawVarKind::Continuous,
         ]
     );
     assert_eq!(
         model.columns().get(1).map(|column| column.kind),
-        Some(instance::Kind::Continuous)
+        Some(raw::RawVarKind::Continuous)
     );
 }
 
@@ -298,17 +296,20 @@ fn a_binary_bound_with_or_without_a_value_reads_integer_on_zero_and_one() {
         let model = bounded(line);
 
         assert_eq!(one_box(&model), (decimal("0"), decimal("1")), "{line}");
-        assert_eq!(model.kinds(), vec![instance::Kind::Integer], "{line}");
-        let column = model
-            .instance()
+        assert_eq!(model.kinds(), vec![raw::RawVarKind::Integer], "{line}");
+        let column = mps::to_raw(&model)
             .unwrap()
             .columns
             .into_iter()
             .next()
             .unwrap();
         assert_eq!(
-            (column.lower, column.upper, column.kind),
-            (0, 1, instance::Kind::Integer),
+            (
+                column.bounds.lower().cloned(),
+                column.bounds.upper().cloned(),
+                column.kind
+            ),
+            (decimal("0"), decimal("1"), raw::RawVarKind::Integer),
             "{line}"
         );
         assert_eq!(
@@ -332,14 +333,14 @@ fn a_bound_after_a_binary_one_changes_only_the_box() {
     for (lines, expected) in cases {
         let model = bounded(lines);
         assert_eq!(one_box(&model), expected, "{lines}");
-        assert_eq!(model.kinds(), vec![instance::Kind::Integer], "{lines}");
+        assert_eq!(model.kinds(), vec![raw::RawVarKind::Integer], "{lines}");
     }
 }
 
 #[test]
 fn every_bound_form_reads_its_box_and_kind() {
-    let continuous = instance::Kind::Continuous;
-    let integer = instance::Kind::Integer;
+    let continuous = raw::RawVarKind::Continuous;
+    let integer = raw::RawVarKind::Integer;
     let cases = [
         (" UP BND X 4\n", (decimal("0"), decimal("4")), continuous),
         (" UP BND X -4\n", (None, decimal("-4")), continuous),
@@ -404,8 +405,10 @@ fn the_objective_constant_is_the_negated_right_hand_side_of_the_first_free_row()
         let read = mps::Mps::parse(&model.text().unwrap()).unwrap();
         assert_eq!(read.constant(), model.constant(), "{sense}");
         assert_eq!(read, model);
-        assert!(
-            matches!(model.instance(), Err(mps::Error::ObjectiveConstant { .. })),
+        let raw = mps::to_raw(&model).unwrap();
+        assert_eq!(
+            raw.objectives.first().map(|obj| &obj.constant),
+            Some(&model.constant()),
             "{sense}"
         );
     }

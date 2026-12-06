@@ -22,7 +22,7 @@ use crate::dual::{
 use crate::engine::settings;
 use crate::sparse::scattered;
 use crate::state::{domain, partition};
-use crate::{basis, index, invariant, state, tolerance};
+use crate::{basis, invariant, slot, state, tolerance};
 
 /// Snapshot of the pricing-mode and CHUZR regime crossover controllers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,7 +160,7 @@ impl Pricing {
     // After a pivot, x_B moved where α_q and the flips' column have entries.
     pub(crate) fn touch(
         &mut self,
-        moved: &[&scattered::Scattered<index::Position>],
+        moved: &[&scattered::Scattered<slot::Position>],
     ) -> Result<(), invariant::Error> {
         self.selection.touch(moved)
     }
@@ -188,7 +188,7 @@ impl Pricing {
     }
 
     // A new position, after every other.
-    pub(crate) fn append(&mut self, weight: f64) -> index::Position {
+    pub(crate) fn append(&mut self, weight: f64) -> slot::Position {
         self.selection.append();
         self.weights.append(weight)
     }
@@ -197,8 +197,8 @@ impl Pricing {
     // is marked so a ranked CHUZR keys it again, which the regime counts as work.
     pub(crate) fn refresh(
         &mut self,
-        position: index::Position,
-        rho: &scattered::Scattered<index::Row>,
+        position: slot::Position,
+        rho: &scattered::Scattered<slot::Row>,
         btran_touched: u64,
         tolerances: tolerance::Pricing,
     ) -> Result<weight::Refresh, invariant::Error> {
@@ -218,9 +218,9 @@ impl Pricing {
     // The Devex check of the leaving row, which may start every weight afresh. Returns reset work.
     pub(crate) fn check(
         &mut self,
-        position: index::Position,
+        position: slot::Position,
         partition: &partition::Partition,
-        row: &scattered::Scattered<index::Var>,
+        row: &scattered::Scattered<slot::Var>,
         factor: f64,
     ) -> Result<u64, invariant::Error> {
         let reset_work = self.weights.check(position, partition, row, factor)?;
@@ -244,8 +244,8 @@ impl Pricing {
     pub(crate) fn update(
         &mut self,
         update: weight::Update,
-        column: &scattered::Scattered<index::Position>,
-        tau: &scattered::Scattered<index::Position>,
+        column: &scattered::Scattered<slot::Position>,
+        tau: &scattered::Scattered<slot::Position>,
         tolerances: tolerance::Pricing,
     ) -> Result<(), invariant::Error> {
         self.weights.update(update, column, tau, tolerances)
@@ -253,13 +253,13 @@ impl Pricing {
 
     pub(crate) fn exchanged(
         &mut self,
-        leaving: index::Var,
-        entering: index::Var,
+        leaving: slot::Var,
+        entering: slot::Var,
     ) -> Result<(), invariant::Error> {
         self.weights.exchanged(leaving, entering)
     }
 
-    pub(crate) fn reset(&mut self, position: index::Position) -> Result<(), invariant::Error> {
+    pub(crate) fn reset(&mut self, position: slot::Position) -> Result<(), invariant::Error> {
         self.weights.reset(position)?;
         self.selection.mark(position)
     }
@@ -288,7 +288,7 @@ impl Pricing {
 
     pub(crate) fn reweigh_listed(
         &mut self,
-        positions: &[index::Position],
+        positions: &[slot::Position],
         inverse: &mut inverse::Inverse,
         workspace: &mut workspace::Workspace,
         floor: f64,
@@ -312,7 +312,7 @@ impl Pricing {
     pub(crate) fn at(
         &self,
         state: &state::State,
-        position: index::Position,
+        position: slot::Position,
         allowance: domain::Allowance,
     ) -> Result<Option<pivot::Leaving>, invariant::Error> {
         let var = state.partition().basic_at(position)?;
@@ -333,7 +333,7 @@ impl Pricing {
         &mut self,
         state: &state::State,
         allowance: domain::Allowance,
-        excluded: impl Fn(index::Position) -> bool,
+        excluded: impl Fn(slot::Position) -> bool,
     ) -> Result<Option<pivot::Leaving>, invariant::Error> {
         let before = self.selection.examined_total();
         let chosen = self

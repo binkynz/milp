@@ -6,7 +6,7 @@ use std::fmt;
 
 use crate::bound::{effort, evaluation, proof};
 use crate::{
-    certificate, column, exact, index, invariant, model, objective, row, scale, state, trail,
+    certificate, column, exact, index, invariant, model, objective, row, scale, slot, state, trail,
 };
 
 /// Captures the inputs of an exact safe dual bound without running the exact pass immediately.
@@ -113,7 +113,7 @@ impl Deferred {
             return Err(stale);
         }
 
-        let mut boxes: index::Vec<index::Var, column::Bounds> = state.domain().boxes().clone();
+        let mut boxes: index::Vec<slot::Var, column::Bounds> = state.domain().boxes().clone();
         for &captured in &self.boxes {
             *boxes.get_mut(captured.var).ok_or(stale)? = captured.bounds;
         }
@@ -163,6 +163,6 @@ struct Scope {
 // One variable's finite bounds recorded at capture relative to the anchor mark.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CapturedBox {
-    var: index::Var,
+    var: slot::Var,
     bounds: column::Bounds,
 }

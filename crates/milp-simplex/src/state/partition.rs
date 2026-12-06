@@ -11,11 +11,11 @@
 use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::state::{domain, nonbasic, price, primal};
-use crate::{basis, column, factor, hash, index, invariant, scale, sparse};
+use crate::{basis, column, factor, hash, index, invariant, scale, slot, sparse};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Status {
-    Basic(index::Position),
+    Basic(slot::Position),
     Lower,
     Upper,
 }
@@ -36,9 +36,9 @@ impl Status {
 // status names the position that holds the variable.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Partition {
-    status: index::Vec<index::Var, Status>,
-    side: index::Vec<index::Var, i8>,
-    basic: index::Vec<index::Position, index::Var>,
+    status: index::Vec<slot::Var, Status>,
+    side: index::Vec<slot::Var, i8>,
+    basic: index::Vec<slot::Position, slot::Var>,
     structurals: u32,
     upper_structurals: u32,
     fingerprint: Fingerprint,
@@ -67,7 +67,7 @@ impl Partition {
 
     // Build an initial partition placing optional distinct valid structural variables from `placed`
     // in place of each row's logical, falling back to the logical column whenever empty or invalid.
-    pub(crate) fn crash(structurals: u32, rows: u32, placed: &[Option<index::Var>]) -> Partition {
+    pub(crate) fn crash(structurals: u32, rows: u32, placed: &[Option<slot::Var>]) -> Partition {
         let total = structurals.saturating_add(rows);
         let mut status = index::Vec::new();
         status.fill(total, Status::Lower);
@@ -76,7 +76,7 @@ impl Partition {
         let mut basic = index::Vec::new();
 
         for row in 0..rows {
-            let logical = index::Var::from_slot(structurals.saturating_add(row));
+            let logical = slot::Var::from_slot(structurals.saturating_add(row));
             let chosen = placed
                 .get(row as usize)
                 .copied()
@@ -125,7 +125,7 @@ impl Partition {
         let mut upper_structurals = 0_u32;
         for (slot, packed) in (0_u32..).zip(statuses.iter().chain(appended)) {
             let entry = match packed.ok_or(missing)? {
-                basis::Status::Basic => Status::Basic(basic.push(index::Var::from_slot(slot))),
+                basis::Status::Basic => Status::Basic(basic.push(slot::Var::from_slot(slot))),
                 basis::Status::Lower => Status::Lower,
                 basis::Status::Upper => {
                     upper_structurals =
@@ -154,7 +154,7 @@ impl Partition {
     // A new row's logical, after every variable there is and basic in a new position after
     // every other.
     pub(crate) fn append(&mut self) {
-        let var = index::Var::from_slot(self.status.count());
+        let var = slot::Var::from_slot(self.status.count());
 
         self.status.push(Status::Basic(self.basic.push(var)));
         self.side.push(0);
@@ -184,24 +184,21 @@ impl Partition {
         self.upper_structurals
     }
 
-    pub(crate) fn status(&self, var: index::Var) -> Result<Status, invariant::Error> {
+    pub(crate) fn status(&self, var: slot::Var) -> Result<Status, invariant::Error> {
         self.status.get(var).copied().ok_or(invariant::Error {
             at: "partition::status",
         })
     }
 
-    pub(crate) fn is_basic(&self, var: index::Var) -> Result<bool, invariant::Error> {
+    pub(crate) fn is_basic(&self, var: slot::Var) -> Result<bool, invariant::Error> {
         Ok(matches!(self.status(var)?, Status::Basic(_)))
     }
 
-    pub(crate) fn basic_slice(&self) -> &[index::Var] {
+    pub(crate) fn basic_slice(&self) -> &[slot::Var] {
         self.basic.values()
     }
 
-    pub(crate) fn basic_at(
-        &self,
-        position: index::Position,
-    ) -> Result<index::Var, invariant::Error> {
+    pub(crate) fn basic_at(&self, position: slot::Position) -> Result<slot::Var, invariant::Error> {
         self.basic.get(position).copied().ok_or(invariant::Error {
             at: "partition::basic_at",
         })
@@ -215,16 +212,16 @@ impl Partition {
         self.basic.count()
     }
 
-    pub(crate) fn positions(&self) -> impl Iterator<Item = (index::Position, index::Var)> + '_ {
+    pub(crate) fn positions(&self) -> impl Iterator<Item = (slot::Position, slot::Var)> + '_ {
         self.basic.iter().map(|(position, &var)| (position, var))
     }
 
-    pub(crate) fn statuses(&self) -> impl Iterator<Item = (index::Var, Status)> + '_ {
+    pub(crate) fn statuses(&self) -> impl Iterator<Item = (slot::Var, Status)> + '_ {
         self.status.iter().map(|(var, &status)| (var, status))
     }
 
     // Moves a nonbasic to the other side; a basic variable changes only through `exchange`.
-    pub(crate) fn rest(&mut self, var: index::Var, side: Status) -> Result<(), invariant::Error> {
+    pub(crate) fn rest(&mut self, var: slot::Var, side: Status) -> Result<(), invariant::Error> {
         let status = self.status.get_mut(var).ok_or(invariant::Error {
             at: "partition::rest",
         })?;
@@ -246,10 +243,10 @@ impl Partition {
 
     pub(crate) fn exchange(
         &mut self,
-        position: index::Position,
-        entering: index::Var,
+        position: slot::Position,
+        entering: slot::Var,
         side: Status,
-    ) -> Result<index::Var, invariant::Error> {
+    ) -> Result<slot::Var, invariant::Error> {
         let missing = invariant::Error {
             at: "partition::exchange",
         };
@@ -275,7 +272,7 @@ impl Partition {
     pub(crate) fn factorise(
         &mut self,
         factor: &mut factor::Factor,
-        matrix: &sparse::Lines<index::Row, f64>,
+        matrix: &sparse::Lines<slot::Row, f64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<factor::Factorised, invariant::Error> {
         factor.factorise_with_cancel(&mut self.basic, matrix, cancel)
@@ -283,8 +280,8 @@ impl Partition {
 
     pub(crate) fn displace(
         &mut self,
-        position: index::Position,
-        displaced: index::Var,
+        position: slot::Position,
+        displaced: slot::Var,
         side: Status,
     ) -> Result<(), invariant::Error> {
         let missing = invariant::Error {
@@ -304,7 +301,7 @@ impl Partition {
         Ok(())
     }
 
-    fn adjust_upper(&mut self, var: index::Var, old: Status, new: Status) {
+    fn adjust_upper(&mut self, var: slot::Var, old: Status, new: Status) {
         if var.slot() < self.structurals as usize
             && (old == Status::Upper) != (new == Status::Upper)
         {
@@ -342,16 +339,16 @@ impl Clone for Partition {
 impl Fingerprint {
     const SEED: u64 = 0xD1B5_4A32_D192_ED03;
 
-    fn of(basics: impl Iterator<Item = index::Var>) -> Fingerprint {
+    fn of(basics: impl Iterator<Item = slot::Var>) -> Fingerprint {
         basics.fold(Fingerprint::default(), Fingerprint::toggled)
     }
 
     // With the variable added to the basic set, or taken out of it.
-    fn toggled(self, var: index::Var) -> Fingerprint {
+    fn toggled(self, var: slot::Var) -> Fingerprint {
         Fingerprint(self.0 ^ Fingerprint::key(var))
     }
 
-    fn key(var: index::Var) -> u64 {
+    fn key(var: slot::Var) -> u64 {
         hash::SplitMix::mix(Fingerprint::SEED ^ var.slot() as u64)
     }
 }
@@ -382,7 +379,7 @@ impl<'s> Placement<'s> {
     // for that solve.
     pub(crate) fn reshape(
         &mut self,
-        var: index::Var,
+        var: slot::Var,
         bounds: column::Bounds,
         scaling: &scale::Scaling,
     ) -> Result<(), invariant::Error> {
@@ -390,7 +387,7 @@ impl<'s> Placement<'s> {
         self.domain.set(var, bounds, scaling.box_factor(var))?;
 
         let basic = self.partition.is_basic(var)?;
-        if !basic && (was_fixed || bounds.fixed()) {
+        if !basic && (was_fixed || bounds.is_fixed()) {
             let side = if self.price.reduced(var)? >= 0.0 {
                 Status::Lower
             } else {
@@ -418,7 +415,7 @@ impl<'s> Placement<'s> {
 
     pub(crate) fn settle_nonbasics(&mut self) -> Result<(), invariant::Error> {
         for slot in 0..self.partition.vars() {
-            self.settle(index::Var::from_slot(slot))?;
+            self.settle(slot::Var::from_slot(slot))?;
         }
         Ok(())
     }
@@ -430,7 +427,7 @@ impl<'s> Placement<'s> {
         let mut flipped: u32 = 0;
 
         for slot in 0..self.partition.vars() {
-            if self.flip_if_infeasible(index::Var::from_slot(slot), tolerance)? {
+            if self.flip_if_infeasible(slot::Var::from_slot(slot), tolerance)? {
                 flipped = flipped.saturating_add(1);
             }
         }
@@ -441,7 +438,7 @@ impl<'s> Placement<'s> {
     // tolerance; returns whether it flipped.
     pub(crate) fn flip_if_infeasible(
         &mut self,
-        var: index::Var,
+        var: slot::Var,
         tolerance: f64,
     ) -> Result<bool, invariant::Error> {
         if self.domain.fixed(var)? {
@@ -464,8 +461,8 @@ impl<'s> Placement<'s> {
     // beforehand; returns how many moved.
     pub(crate) fn flip(
         &mut self,
-        vars: &[index::Var],
-        column: &scattered::Scattered<index::Position>,
+        vars: &[slot::Var],
+        column: &scattered::Scattered<slot::Position>,
     ) -> Result<u32, invariant::Error> {
         for &var in vars {
             let side = match self.partition.status(var)? {
@@ -491,9 +488,9 @@ impl<'s> Placement<'s> {
     // variable takes its place while the leaving one becomes nonbasic on that same side.
     pub(crate) fn pivot(
         &mut self,
-        position: index::Position,
-        entering: index::Var,
-        column: &scattered::Scattered<index::Position>,
+        position: slot::Position,
+        entering: slot::Var,
+        column: &scattered::Scattered<slot::Position>,
         side: Status,
     ) -> Result<(), invariant::Error> {
         let missing = invariant::Error { at: "state::pivot" };
@@ -516,19 +513,19 @@ impl<'s> Placement<'s> {
     // x_B −= `column`, for B⁻¹ Σ a_j Δx_j over the moves just recorded.
     pub(crate) fn follow(
         &mut self,
-        column: &scattered::Scattered<index::Position>,
+        column: &scattered::Scattered<slot::Position>,
     ) -> Result<(), invariant::Error> {
         self.move_basics(column, 1.0)
     }
 
-    pub(crate) fn settle(&mut self, var: index::Var) -> Result<(), invariant::Error> {
+    pub(crate) fn settle(&mut self, var: slot::Var) -> Result<(), invariant::Error> {
         match self.domain.rest(var, self.partition.status(var)?)? {
             Some(value) => self.primal.set(var, value),
             None => Ok(()),
         }
     }
 
-    pub(crate) fn rest(&mut self, var: index::Var, side: Status) -> Result<(), invariant::Error> {
+    pub(crate) fn rest(&mut self, var: slot::Var, side: Status) -> Result<(), invariant::Error> {
         self.partition.rest(var, side)?;
         let (before, after) = self.settle_moving(var)?;
         self.moved.record_nonbasic(var, before, after);
@@ -538,7 +535,7 @@ impl<'s> Placement<'s> {
     // x_B −= times · column, for a column indexed by basis position.
     fn move_basics(
         &mut self,
-        column: &scattered::Scattered<index::Position>,
+        column: &scattered::Scattered<slot::Position>,
         times: f64,
     ) -> Result<(), invariant::Error> {
         for (position, value) in column.entries() {
@@ -549,7 +546,7 @@ impl<'s> Placement<'s> {
     }
 
     // Settles the variable and returns its value before and after.
-    fn settle_moving(&mut self, var: index::Var) -> Result<(f64, f64), invariant::Error> {
+    fn settle_moving(&mut self, var: slot::Var) -> Result<(f64, f64), invariant::Error> {
         let before = self.primal.value(var)?;
 
         self.settle(var)?;

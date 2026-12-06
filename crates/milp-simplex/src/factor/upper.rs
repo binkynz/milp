@@ -16,13 +16,13 @@ mod sweep {
 
     use crate::index::Key as _;
     use crate::sparse::scattered;
-    use crate::{index, invariant, tolerance};
+    use crate::{invariant, slot, tolerance};
 
     impl super::Upper {
         pub(super) fn ftran_sweep_sparse(
             &mut self,
-            y: &mut scattered::Scattered<index::Row>,
-            x: &mut scattered::Scattered<index::Position>,
+            y: &mut scattered::Scattered<slot::Row>,
+            x: &mut scattered::Scattered<slot::Position>,
         ) -> Result<u64, invariant::Error> {
             let missing = invariant::Error { at: "upper::ftran" };
             let mut touched: u64 = 0;
@@ -64,8 +64,8 @@ mod sweep {
 
         pub(super) fn btran_sweep_sparse(
             &mut self,
-            w: &mut scattered::Scattered<index::Position>,
-            z: &mut scattered::Scattered<index::Row>,
+            w: &mut scattered::Scattered<slot::Position>,
+            z: &mut scattered::Scattered<slot::Row>,
         ) -> Result<u64, invariant::Error> {
             let missing = invariant::Error { at: "upper::btran" };
             let mut touched: u64 = 0;
@@ -112,13 +112,13 @@ mod table {
 
     use crate::factor::arena;
     use crate::index::Key as _;
-    use crate::{index, invariant};
+    use crate::{index, invariant, slot};
 
     // U's off-diagonal entries, by row and by position, and how many there are.
     #[derive(Debug, PartialEq)]
     pub(super) struct Entries {
-        rows: arena::Paired<index::Row, index::Position, f64>,
-        columns: arena::Paired<index::Position, index::Row, f64>,
+        rows: arena::Paired<slot::Row, slot::Position, f64>,
+        columns: arena::Paired<slot::Position, slot::Row, f64>,
         nonzeros: usize,
     }
 
@@ -142,45 +142,45 @@ mod table {
         }
 
         #[inline]
-        pub(super) fn row(&self, row: index::Row) -> Option<(&[index::Position], &[f64])> {
+        pub(super) fn row(&self, row: slot::Row) -> Option<(&[slot::Position], &[f64])> {
             self.rows.line(row)
         }
 
         #[inline]
-        pub(super) fn row_keys(&self, row: index::Row) -> Option<&[index::Position]> {
+        pub(super) fn row_keys(&self, row: slot::Row) -> Option<&[slot::Position]> {
             self.rows.keys(row)
         }
 
         #[inline]
-        pub(super) fn column(&self, position: index::Position) -> Option<(&[index::Row], &[f64])> {
+        pub(super) fn column(&self, position: slot::Position) -> Option<(&[slot::Row], &[f64])> {
             self.columns.line(position)
         }
 
         #[inline]
-        pub(super) fn column_keys(&self, position: index::Position) -> Option<&[index::Row]> {
+        pub(super) fn column_keys(&self, position: slot::Position) -> Option<&[slot::Row]> {
             self.columns.keys(position)
         }
 
         pub(super) fn pack_columns(
             &mut self,
-            order: impl Iterator<Item = index::Position>,
+            order: impl Iterator<Item = slot::Position>,
         ) -> Result<(), invariant::Error> {
             self.columns
-                .compact_ordered(order, (index::Row::from_slot(0), 0.0), 2)
+                .compact_ordered(order, (slot::Row::from_slot(0), 0.0), 2)
         }
 
         pub(super) fn pack_rows(
             &mut self,
-            order: impl Iterator<Item = index::Row>,
+            order: impl Iterator<Item = slot::Row>,
         ) -> Result<(), invariant::Error> {
             self.rows
-                .compact_ordered(order, (index::Position::from_slot(0), 0.0), 2)
+                .compact_ordered(order, (slot::Position::from_slot(0), 0.0), 2)
         }
 
         pub(super) fn push(
             &mut self,
-            row: index::Row,
-            position: index::Position,
+            row: slot::Row,
+            position: slot::Position,
             value: f64,
         ) -> Result<(), invariant::Error> {
             let missing = invariant::Error {
@@ -197,7 +197,7 @@ mod table {
         // Twin-indexed O(1) removal per entry.
         pub(super) fn remove_column(
             &mut self,
-            position: index::Position,
+            position: slot::Position,
         ) -> Result<u64, invariant::Error> {
             let missing = invariant::Error {
                 at: "entries::remove_column",
@@ -216,7 +216,7 @@ mod table {
             Ok(u64::try_from(len).unwrap_or(u64::MAX))
         }
 
-        pub(super) fn remove_row(&mut self, row: index::Row) -> Result<u64, invariant::Error> {
+        pub(super) fn remove_row(&mut self, row: slot::Row) -> Result<u64, invariant::Error> {
             let missing = invariant::Error {
                 at: "entries::remove_row",
             };
@@ -256,8 +256,8 @@ mod table {
     // Each row's basis position and rank, and each position's row and rank in the elimination order.
     #[derive(Debug, PartialEq, Eq)]
     pub(super) struct Pivots {
-        by_row: index::Vec<index::Row, (index::Position, u32)>,
-        by_position: index::Vec<index::Position, (index::Row, u32)>,
+        by_row: index::Vec<slot::Row, (slot::Position, u32)>,
+        by_position: index::Vec<slot::Position, (slot::Row, u32)>,
     }
 
     impl Pivots {
@@ -269,14 +269,14 @@ mod table {
         }
 
         pub(super) fn reset(&mut self, size: u32) {
-            self.by_row.fill(size, (index::Position::from_slot(0), 0));
-            self.by_position.fill(size, (index::Row::from_slot(0), 0));
+            self.by_row.fill(size, (slot::Position::from_slot(0), 0));
+            self.by_position.fill(size, (slot::Row::from_slot(0), 0));
         }
 
         pub(super) fn set(
             &mut self,
-            row: index::Row,
-            position: index::Position,
+            row: slot::Row,
+            position: slot::Position,
             rank: u32,
         ) -> Result<(), invariant::Error> {
             let missing = invariant::Error { at: "pivots::set" };
@@ -288,8 +288,8 @@ mod table {
 
         pub(super) fn set_rank(
             &mut self,
-            row: index::Row,
-            position: index::Position,
+            row: slot::Row,
+            position: slot::Position,
             rank: u32,
         ) -> Result<(), invariant::Error> {
             let missing = invariant::Error {
@@ -301,16 +301,16 @@ mod table {
         }
 
         #[inline]
-        pub(super) fn by_row_slice(&self) -> &[(index::Position, u32)] {
+        pub(super) fn by_row_slice(&self) -> &[(slot::Position, u32)] {
             self.by_row.values()
         }
 
-        pub(super) fn row(&self, position: index::Position) -> Option<index::Row> {
+        pub(super) fn row(&self, position: slot::Position) -> Option<slot::Row> {
             self.by_position.get(position).map(|&(row, _)| row)
         }
 
         #[inline]
-        pub(super) fn by_position_slice(&self) -> &[(index::Row, u32)] {
+        pub(super) fn by_position_slice(&self) -> &[(slot::Row, u32)] {
             self.by_position.values()
         }
     }
@@ -333,8 +333,8 @@ mod table {
     // One active pivot packed in rank order so solves read row, position, and diagonal together.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub(super) struct RankPivot {
-        pub(super) row: index::Row,
-        pub(super) position: index::Position,
+        pub(super) row: slot::Row,
+        pub(super) position: slot::Position,
         pub(super) diagonal: f64,
     }
 
@@ -342,15 +342,15 @@ mod table {
         #[inline]
         fn hole() -> RankPivot {
             RankPivot {
-                row: index::Row::from_slot(u32::MAX),
-                position: index::Position::from_slot(u32::MAX),
+                row: slot::Row::from_slot(u32::MAX),
+                position: slot::Position::from_slot(u32::MAX),
                 diagonal: 0.0,
             }
         }
 
         #[inline]
         fn is_hole(self) -> bool {
-            self.row == index::Row::from_slot(u32::MAX)
+            self.row == slot::Row::from_slot(u32::MAX)
         }
     }
 
@@ -366,7 +366,7 @@ mod table {
     pub(super) struct Order {
         sequence: Vec<RankPivot>,
         dense: Vec<RankPivot>,
-        rank: index::Vec<index::Row, u32>,
+        rank: index::Vec<slot::Row, u32>,
         active: usize,
         dense_cache: DenseCache,
     }
@@ -435,7 +435,7 @@ mod table {
         }
 
         #[inline]
-        pub(super) fn rank(&self, row: index::Row) -> Option<u32> {
+        pub(super) fn rank(&self, row: slot::Row) -> Option<u32> {
             self.rank.get(row).copied()
         }
 
@@ -446,8 +446,8 @@ mod table {
 
         pub(super) fn append(
             &mut self,
-            row: index::Row,
-            position: index::Position,
+            row: slot::Row,
+            position: slot::Position,
             diagonal: f64,
         ) -> Result<u32, invariant::Error> {
             let missing = invariant::Error {
@@ -467,8 +467,8 @@ mod table {
 
         pub(super) fn move_to_end(
             &mut self,
-            row: index::Row,
-            position: index::Position,
+            row: slot::Row,
+            position: slot::Position,
             diagonal: f64,
         ) -> Result<u32, invariant::Error> {
             let missing = invariant::Error {
@@ -485,7 +485,7 @@ mod table {
         #[cfg(test)]
         pub(super) fn set_diagonal(
             &mut self,
-            row: index::Row,
+            row: slot::Row,
             diagonal: f64,
         ) -> Result<(), invariant::Error> {
             let missing = invariant::Error {
@@ -538,7 +538,7 @@ use std::collections::BinaryHeap;
 use crate::factor::{eta, reach, route};
 use crate::index::Key as _;
 use crate::sparse::scattered;
-use crate::{index, invariant, tolerance};
+use crate::{invariant, slot, tolerance};
 
 // U by rows: its off-diagonal entries, each row's pivot, the order the rows pivot in, and the
 // search a sparse right-hand side's solve follows through them.
@@ -613,7 +613,7 @@ impl Upper {
     }
 
     #[cfg(test)]
-    pub(crate) fn rank(&self, row: index::Row) -> Option<u32> {
+    pub(crate) fn rank(&self, row: slot::Row) -> Option<u32> {
         self.order.rank(row)
     }
 
@@ -634,8 +634,8 @@ impl Upper {
 
     pub(crate) fn pivot(
         &mut self,
-        row: index::Row,
-        position: index::Position,
+        row: slot::Row,
+        position: slot::Position,
         diagonal: f64,
     ) -> Result<(), invariant::Error> {
         let rank = self.order.append(row, position, diagonal)?;
@@ -644,8 +644,8 @@ impl Upper {
 
     pub(crate) fn push(
         &mut self,
-        row: index::Row,
-        position: index::Position,
+        row: slot::Row,
+        position: slot::Position,
         value: f64,
     ) -> Result<(), invariant::Error> {
         self.entries.push(row, position, value)
@@ -658,8 +658,8 @@ impl Upper {
     // before the solve finishes, so `y` does not track fill-in in its sparse index or bitmap.
     pub(crate) fn ftran(
         &mut self,
-        y: &mut scattered::Scattered<index::Row>,
-        x: &mut scattered::Scattered<index::Position>,
+        y: &mut scattered::Scattered<slot::Row>,
+        x: &mut scattered::Scattered<slot::Position>,
         route: route::Route,
         queue: &mut reach::Queue,
     ) -> Result<u64, invariant::Error> {
@@ -774,7 +774,7 @@ impl Upper {
         while let Some(pos_slot) = self.reach.pop_bfs_slot() {
             let Some(rows) = self
                 .entries
-                .column_keys(index::Position::from_slot(pos_slot))
+                .column_keys(slot::Position::from_slot(pos_slot))
             else {
                 return Err(missing);
             };
@@ -830,8 +830,8 @@ impl Upper {
     // Uᵀ z = w, first pivot first, walked like the FTRAN.
     pub(crate) fn btran(
         &mut self,
-        w: &mut scattered::Scattered<index::Position>,
-        z: &mut scattered::Scattered<index::Row>,
+        w: &mut scattered::Scattered<slot::Position>,
+        z: &mut scattered::Scattered<slot::Row>,
         route: route::Route,
         queue: &mut reach::Queue,
     ) -> Result<u64, invariant::Error> {
@@ -983,9 +983,9 @@ impl Upper {
     // with row etas against the rows after it, and it moves to the end of the order.
     pub(crate) fn replace(
         &mut self,
-        position: index::Position,
-        spike: &[(index::Row, f64)],
-        work: &mut scattered::Scattered<index::Position>,
+        position: slot::Position,
+        spike: &[(slot::Row, f64)],
+        work: &mut scattered::Scattered<slot::Position>,
         etas: &mut eta::Etas,
     ) -> Result<Replaced, invariant::Error> {
         let missing = invariant::Error {

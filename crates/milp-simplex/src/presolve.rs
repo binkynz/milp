@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use crate::index::Key as _;
 use crate::model::builder;
-use crate::{coefficient, column, exact, index, model, objective, row, term};
+use crate::{coefficient, column, exact, model, objective, row, slot, term};
 
 #[inline]
 fn cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -543,7 +543,7 @@ impl Working {
         let num_rows = model.rows() as usize;
         let mut cols = Vec::with_capacity(num_cols);
         for slot in 0..model.columns() {
-            let var = index::Var::from_slot(slot);
+            let var = slot::Var::from_slot(slot);
             let (lower, upper) = model
                 .boxes()
                 .get(var)
@@ -572,7 +572,7 @@ impl Working {
         let mut rows = Vec::with_capacity(num_rows);
         let mut col_rows = vec![Vec::new(); num_cols];
         for r_slot in 0..model.rows() {
-            let row_id = index::Row::from_slot(r_slot);
+            let row_id = slot::Row::from_slot(r_slot);
             let clipped = model.ranges().get(row_id).copied();
             let (lower, upper) = match clipped {
                 Some(c) => {

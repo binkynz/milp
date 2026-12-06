@@ -1,4 +1,4 @@
-error[E0451]: fields `lower` and `upper` of struct `Bounds` are private
+error[E0451]: fields `lower` and `upper` of struct `milp_core::domain::Bounds` are private
  --> tests/ui/bounds_private_fields.rs:4:36
   |
 4 |     let _bounds = column::Bounds { lower: 10, upper: 0 };

@@ -13,8 +13,8 @@ use crate::engine::settings;
 use crate::index::Key as _;
 use crate::model::builder;
 use crate::{
-    certificate, column, counter, engine, exact, index, invariant, model, objective, outcome, row,
-    scale, solve, state, term,
+    certificate, column, counter, engine, exact, invariant, model, objective, outcome, row, scale,
+    slot, solve, state, term,
 };
 
 // A caller's request for a root or relaxation reading the correction refused: where it refused
@@ -234,7 +234,7 @@ impl Auxiliary {
     fn solve(
         model: &model::Model,
         barred: &[bool],
-        (objective, largest): (&[(index::Var, i64)], f64),
+        (objective, largest): (&[(slot::Var, i64)], f64),
         cap: solve::Pivots,
         (counters, effort): (&mut counter::Counters, &mut effort::Effort),
     ) -> Option<Point> {

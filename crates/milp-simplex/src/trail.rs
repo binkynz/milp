@@ -2,7 +2,7 @@
 //!
 //! Record bound and objective changes on a trail with never-reused stamps, so a popped sibling's mark goes stale instead of aliasing.
 
-use crate::{column, identity, index, invariant, objective};
+use crate::{column, identity, invariant, objective, slot};
 
 /// Errors returned when unwinding or referencing an engine's undo trail.
 #[non_exhaustive]
@@ -66,7 +66,7 @@ pub(crate) struct Trail {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Entry {
     Box {
-        var: index::Var,
+        var: slot::Var,
         previous: column::Bounds,
     },
     Objective {
@@ -215,12 +215,13 @@ impl Top {
 
 #[cfg(test)]
 mod tests {
-    use crate::index::{self, Key as _};
+    use crate::index::Key as _;
+    use crate::slot;
     use crate::{column, identity, invariant, trail};
 
     fn entry(slot: u32) -> trail::Entry {
         trail::Entry::Box {
-            var: index::Var::from_slot(slot),
+            var: slot::Var::from_slot(slot),
             previous: column::Bounds::new(0, i64::from(slot)).unwrap(),
         }
     }

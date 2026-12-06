@@ -7,7 +7,7 @@ use crate::dual::{inverse, iteration, recovery, retry, unscaled};
 use crate::factor::policy;
 use crate::index::Key as _;
 use crate::state::{domain, partition};
-use crate::{certificate, counter, exact, index, invariant, model, outcome, scale, state};
+use crate::{certificate, counter, exact, invariant, model, outcome, scale, slot, state};
 
 // Whether the engine currently holds an un-solved crashed basis from construction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -152,7 +152,7 @@ impl super::Dual {
     // A ray whose certificate failed: rebuild and price the row again, or give it up.
     pub(crate) fn uncertified(
         &mut self,
-        position: index::Position,
+        position: slot::Position,
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
@@ -246,7 +246,7 @@ impl super::Dual {
 
         let mut retreated: u32 = 0;
         for slot in 0..state.partition().vars() {
-            let var = index::Var::from_slot(slot);
+            let var = slot::Var::from_slot(slot);
             if state.domain().fixed(var)? || state.rows().saved(var).is_some() {
                 continue;
             }

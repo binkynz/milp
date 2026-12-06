@@ -1,15 +1,15 @@
 //! Reusable FTRAN/BTRAN work vectors and single-use spike handoff for Forrest-Tomlin updates, because keeping the spike lifecycle explicit prevents stale updates.
 
 use crate::sparse::scattered;
-use crate::{index, invariant};
+use crate::{invariant, slot};
 
 // Work vectors for the solves, and the partially transformed spike an FTRAN keeps for the
 // Forrest-Tomlin update that follows it.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Scratch {
-    rows: scattered::Scattered<index::Row>,
-    positions: scattered::Scattered<index::Position>,
-    spike: Vec<(index::Row, f64)>,
+    rows: scattered::Scattered<slot::Row>,
+    positions: scattered::Scattered<slot::Position>,
+    spike: Vec<(slot::Row, f64)>,
     held: Held,
 }
 
@@ -23,11 +23,11 @@ impl Scratch {
         }
     }
 
-    pub(super) fn rows(&mut self) -> &mut scattered::Scattered<index::Row> {
+    pub(super) fn rows(&mut self) -> &mut scattered::Scattered<slot::Row> {
         &mut self.rows
     }
 
-    pub(super) fn positions(&mut self) -> &mut scattered::Scattered<index::Position> {
+    pub(super) fn positions(&mut self) -> &mut scattered::Scattered<slot::Position> {
         &mut self.positions
     }
 
@@ -47,8 +47,8 @@ impl Scratch {
         &mut self,
     ) -> Result<
         (
-            &[(index::Row, f64)],
-            &mut scattered::Scattered<index::Position>,
+            &[(slot::Row, f64)],
+            &mut scattered::Scattered<slot::Position>,
         ),
         invariant::Error,
     > {

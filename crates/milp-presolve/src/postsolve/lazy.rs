@@ -7,7 +7,6 @@
 
 use std::sync::Arc;
 
-use milp_core::control::work;
 use milp_core::model::{column, row};
 use milp_core::space::{lazy, point};
 
@@ -88,7 +87,7 @@ impl lazy::LazyFamily for ReducedFamily {
         &self.owned
     }
 
-    fn check(&self, pt: &point::Point, meter: &mut work::Meter) -> lazy::Verdict {
+    fn check(&self, pt: &point::Point, meter: &mut lazy::Meter) -> lazy::Verdict {
         let original = self.postsolve.uncrush(pt);
 
         match self.family.check(&original, meter) {
@@ -99,14 +98,14 @@ impl lazy::LazyFamily for ReducedFamily {
         }
     }
 
-    fn complete(&self, pt: &point::Point, meter: &mut work::Meter) -> Option<point::Point> {
+    fn complete(&self, pt: &point::Point, meter: &mut lazy::Meter) -> Option<point::Point> {
         let original = self.postsolve.uncrush(pt);
         let completed = self.family.complete(&original, meter)?;
 
         self.postsolve.crush(completed)
     }
 
-    fn separate(&self, pt: &point::Relaxed, out: &mut Vec<row::Row>, meter: &mut work::Meter) {
+    fn separate(&self, pt: &point::Relaxed, out: &mut Vec<row::Row>, meter: &mut lazy::Meter) {
         let original = self.postsolve.uncrush_relaxed(pt.clone());
         let mut stated = Vec::new();
         self.family.separate(&original, &mut stated, meter);

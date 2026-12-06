@@ -8,7 +8,7 @@ use std::{fmt, sync};
 
 use crate::cut;
 use crate::index::Key as _;
-use crate::{bound, column, counter, identity, index, objective, row, sparse};
+use crate::{bound, column, counter, identity, index, objective, row, slot, sparse};
 
 /// Whether a model admits additional lexicographic objectives or is locked to one LP objective.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -26,16 +26,16 @@ pub(crate) enum ObjectiveMode {
 #[must_use]
 #[derive(Clone, PartialEq, Eq)]
 pub struct Model {
-    columns: index::Vec<index::Var, column::Bounds>,
+    columns: index::Vec<slot::Var, column::Bounds>,
     // Each column's steering sides; a row's logical carries its own in its clipped range.
-    steering: index::Vec<index::Var, column::Steering>,
+    steering: index::Vec<slot::Var, column::Steering>,
     // Whether any column or row has a steering side, so a model with none skips every check.
     steered: bool,
     mode: ObjectiveMode,
-    rows: index::Vec<index::Row, row::Clipped>,
+    rows: index::Vec<slot::Row, row::Clipped>,
     objectives: Vec<Entries>,
-    by_column: sparse::Lines<index::Row>,
-    by_row: sparse::Lines<index::Var>,
+    by_column: sparse::Lines<slot::Row>,
+    by_row: sparse::Lines<slot::Var>,
     lineage: Lineage,
 }
 
@@ -62,10 +62,10 @@ impl Model {
     /// built steering flags.
     pub fn steering(&self, target: bound::Target) -> Option<column::Steering> {
         match target {
-            bound::Target::Column(column) => self.steering.get(index::Var::from(column)).copied(),
+            bound::Target::Column(column) => self.steering.get(slot::Var::from(column)).copied(),
             bound::Target::Row(row) => self
                 .rows
-                .get(index::Row::from(row))
+                .get(slot::Row::from(row))
                 .map(|range| range.steering()),
         }
     }
@@ -91,15 +91,15 @@ impl Model {
         u64::try_from(self.by_row.nonzeros()).unwrap_or(u64::MAX)
     }
 
-    pub(crate) fn boxes(&self) -> &index::Vec<index::Var, column::Bounds> {
+    pub(crate) fn boxes(&self) -> &index::Vec<slot::Var, column::Bounds> {
         &self.columns
     }
 
-    pub(crate) fn ranges(&self) -> &index::Vec<index::Row, row::Clipped> {
+    pub(crate) fn ranges(&self) -> &index::Vec<slot::Row, row::Clipped> {
         &self.rows
     }
 
-    pub(crate) fn column_steering(&self) -> &index::Vec<index::Var, column::Steering> {
+    pub(crate) fn column_steering(&self) -> &index::Vec<slot::Var, column::Steering> {
         &self.steering
     }
 
@@ -111,8 +111,8 @@ impl Model {
     // logicals after the structurals: a side steers only while its box holds the built value.
     pub(crate) fn column_steering_in_force(
         &self,
-        boxes: &index::Vec<index::Var, column::Bounds>,
-    ) -> index::Vec<index::Var, column::Steering> {
+        boxes: &index::Vec<slot::Var, column::Bounds>,
+    ) -> index::Vec<slot::Var, column::Steering> {
         // A column with no box in `boxes` keeps its built flags, so a short vector never reads
         // a steering side as a bound.
         self.steering
@@ -130,7 +130,7 @@ impl Model {
     }
 
     // The steering sides of a variable, a column's or a row's logical's.
-    pub(crate) fn steering_of(&self, var: index::Var) -> column::Steering {
+    pub(crate) fn steering_of(&self, var: slot::Var) -> column::Steering {
         if !self.steered {
             return column::Steering::NONE;
         }
@@ -141,7 +141,7 @@ impl Model {
         u32::try_from(var.slot())
             .ok()
             .and_then(|slot| slot.checked_sub(self.columns()))
-            .and_then(|row| self.rows.get(index::Row::from_slot(row)))
+            .and_then(|row| self.rows.get(slot::Row::from_slot(row)))
             .map_or(column::Steering::NONE, |range| range.steering())
     }
 
@@ -149,13 +149,13 @@ impl Model {
         self.mode
     }
 
-    pub(crate) fn objective(&self, objective: objective::Id) -> Option<&[(index::Var, i64)]> {
+    pub(crate) fn objective(&self, objective: objective::Id) -> Option<&[(slot::Var, i64)]> {
         self.objectives
             .get(objective.get() as usize)
             .map(Entries::as_slice)
     }
 
-    pub(crate) fn by_column(&self) -> &sparse::Lines<index::Row> {
+    pub(crate) fn by_column(&self) -> &sparse::Lines<slot::Row> {
         &self.by_column
     }
 
@@ -164,7 +164,7 @@ impl Model {
     }
 
     // The box as built, of a column or of a row's logical.
-    pub(crate) fn bounds(&self, var: index::Var) -> Option<column::Bounds> {
+    pub(crate) fn bounds(&self, var: slot::Var) -> Option<column::Bounds> {
         if let Some(bounds) = self.columns.get(var) {
             return Some(*bounds);
         }
@@ -173,11 +173,11 @@ impl Model {
             .ok()?
             .checked_sub(self.columns())?;
         self.rows
-            .get(index::Row::from_slot(row))
+            .get(slot::Row::from_slot(row))
             .map(|range| range.bounds())
     }
 
-    pub(crate) fn by_row(&self) -> &sparse::Lines<index::Var> {
+    pub(crate) fn by_row(&self) -> &sparse::Lines<slot::Var> {
         &self.by_row
     }
 
@@ -191,7 +191,7 @@ impl Model {
     }
 
     // How many rows a column appears in.
-    pub(crate) fn appearances(&self, var: index::Var) -> u32 {
+    pub(crate) fn appearances(&self, var: slot::Var) -> u32 {
         u32::try_from(var.slot())
             .ok()
             .and_then(|column| self.by_column.length(column))
@@ -202,7 +202,7 @@ impl Model {
     // The model without the rows `kept` marks false, in their order, under a new lineage: no
     // basis or mark of the model it came from fits it.
     pub(crate) fn compacted(&self, kept: &[bool]) -> Model {
-        let keeps = |row: index::Row| kept.get(row.slot()).copied().unwrap_or(false);
+        let keeps = |row: slot::Row| kept.get(row.slot()).copied().unwrap_or(false);
         let rows = self
             .rows
             .iter()
@@ -214,7 +214,7 @@ impl Model {
             });
         let by_row = sparse::Lines::from_lines(
             (0..self.rows())
-                .filter(|&row| keeps(index::Row::from_slot(row)))
+                .filter(|&row| keeps(slot::Row::from_slot(row)))
                 .map(|row| self.by_row.line(row).into_iter().flatten()),
         );
 
@@ -242,7 +242,7 @@ impl Model {
         // The new row has the largest index, so its entries go at the end of each column's
         // line: the column view grown in place is the one a transpose would build.
         self.by_column
-            .extend_across(index::Row::from(row), entries.as_slice().iter().copied());
+            .extend_across(slot::Row::from(row), entries.as_slice().iter().copied());
         debug_assert_eq!(self.by_column, self.by_row.transposed(self.columns()));
         self.lineage.extend();
         row
@@ -265,8 +265,8 @@ impl Model {
     }
 
     fn any_steering(
-        columns: &index::Vec<index::Var, column::Steering>,
-        rows: &index::Vec<index::Row, row::Clipped>,
+        columns: &index::Vec<slot::Var, column::Steering>,
+        rows: &index::Vec<slot::Row, row::Clipped>,
     ) -> bool {
         columns.values().iter().any(|steering| steering.any())
             || rows.values().iter().any(|range| range.steering().any())
@@ -295,14 +295,14 @@ impl fmt::Debug for Model {
 // A row's or objective's terms resolved to variables: in variable order, at most one per
 // variable, every value a non-zero coefficient.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Entries(Vec<(index::Var, i64)>);
+pub(crate) struct Entries(Vec<(slot::Var, i64)>);
 
 impl Entries {
-    pub(crate) fn new(entries: Vec<(index::Var, i64)>) -> Entries {
+    pub(crate) fn new(entries: Vec<(slot::Var, i64)>) -> Entries {
         Entries(entries)
     }
 
-    pub(crate) fn as_slice(&self) -> &[(index::Var, i64)] {
+    pub(crate) fn as_slice(&self) -> &[(slot::Var, i64)] {
         &self.0
     }
 

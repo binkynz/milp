@@ -1,30 +1,40 @@
-// Build a small MILP as plain `Instance` data, round-trip it through MPS text, and
+// Build a small MILP as plain `RawModel` data, round-trip it through MPS text, and
 // round-trip an exact rational `SolutionRecord` through both `.sol` and `.json` formats.
 use std::collections::BTreeMap;
 use std::error::Error;
 
-use milp_exact::number;
-use milp_format::{instance, mps, sol};
+use milp_core::raw;
+use milp_exact::{decimal, number};
+use milp_format::{mps, sol};
 
 fn main() -> Result<(), Box<dyn Error>> {
     // min 3x + 2y subject to x + y >= 4 and x - y in [-2, 2], with x and y integers in [0, 10]
-    let mut lp = instance::Instance::new("tiny");
-    let x = lp.column("x", 0, 10, instance::Kind::Integer);
-    let y = lp.column("y", 0, 10, instance::Kind::Integer);
-    let term = |column, value| instance::Term { column, value };
-    lp.row(
-        "cover",
-        [term(x, 1), term(y, 1)],
-        instance::Range::AtLeast(4),
-    );
-    let gap = instance::Range::Between {
-        lower: -2,
-        upper: 2,
-    };
-    lp.row("balance", [term(x, 1), term(y, -1)], gap);
-    lp.objective("cost", [term(x, 3), term(y, 2)]);
+    let d = decimal::Decimal::integer;
+    let model = raw::RawModel::new(
+        "tiny",
+        vec![
+            raw::RawColumn::new(
+                "x",
+                raw::RawVarKind::Integer,
+                raw::RawBounds::new(Some(d(0)), Some(d(10))),
+            ),
+            raw::RawColumn::new(
+                "y",
+                raw::RawVarKind::Integer,
+                raw::RawBounds::new(Some(d(0)), Some(d(10))),
+            ),
+        ],
+        vec![
+            raw::RawRow::at_least("cover", vec![(0, d(1)), (1, d(1))], d(4)),
+            raw::RawRow::between("balance", vec![(0, d(1)), (1, d(-1))], d(-2), d(2))?,
+        ],
+        vec![raw::RawObjective::minimize(
+            "cost",
+            vec![(0, d(3)), (1, d(2))],
+        )],
+    )?;
 
-    let text = mps::Mps::from_instance(&lp).text()?;
+    let text = mps::from_raw(&model)?.text()?;
     print!("{text}");
 
     let read = mps::Mps::parse(&text)?;
@@ -33,7 +43,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         read.rows().len(),
         read.columns().len()
     );
-    println!("same instance: {}", read.instance()? == lp);
+    println!("same model: {}", mps::to_raw(&read)? == model);
 
     let mut values = BTreeMap::new();
     values.insert(String::from("x"), number::Rational::from(1));

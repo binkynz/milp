@@ -5,7 +5,8 @@ mod system {
 
     use crate::bound::effort;
     use crate::exact::integer;
-    use crate::index::{self, Key as _};
+    use crate::index::Key as _;
+    use crate::{index, slot};
 
     // Typed index of an unknown row delta inside a peeling system.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -38,7 +39,7 @@ mod system {
     // Per-unknown row identity and live peeling status.
     #[derive(Clone, Copy, Debug)]
     pub(super) struct Unknown {
-        pub(super) row: index::Row,
+        pub(super) row: slot::Row,
         pub(super) live: u32,
         pub(super) done: bool,
     }
@@ -259,7 +260,7 @@ mod system {
 use crate::bound::{effort, kernel};
 use crate::exact::{integer, wide};
 use crate::index::Key as _;
-use crate::{index, model};
+use crate::{index, model, slot};
 
 // One equation Σ_i a_ij δ_i = R_j per column j of the system, in the unknowns δ_i of the rows
 // those columns meet that may move. An equation left with one live unknown fixes it from the
@@ -291,7 +292,7 @@ impl<I: integer::Integer> Peeling<I> {
         model: &model::Model,
         equations: &[u32],
         barred: &[bool],
-        (reduced, effort): (&index::Vec<index::Var, wide::Wide>, &mut effort::Effort),
+        (reduced, effort): (&index::Vec<slot::Var, wide::Wide>, &mut effort::Effort),
     ) -> Option<Peeling<I>> {
         let mut unknown_of: Vec<Option<system::UnknownId>> =
             vec![None; usize::try_from(model.rows()).ok()?];
@@ -327,7 +328,7 @@ impl<I: integer::Integer> Peeling<I> {
             starts.push(terms.len());
             effort.integer::<I>(1);
             rhs.push(integer::Fraction::integer(I::from_wide(
-                *reduced.get(index::Var::from_slot(column))?,
+                *reduced.get(slot::Var::from_slot(column))?,
             )));
         }
 
@@ -356,7 +357,7 @@ impl<I: integer::Integer> Peeling<I> {
     pub(crate) fn solve(
         self,
         (allowance, effort): (&mut u64, &mut effort::Effort),
-    ) -> Option<(Vec<(index::Row, integer::Fraction<I>)>, Torn)> {
+    ) -> Option<(Vec<(slot::Row, integer::Fraction<I>)>, Torn)> {
         let torn = self
             .copied(effort)
             .values(Tearing::On, (allowance, &mut *effort));
@@ -686,9 +687,9 @@ mod tests {
     use crate::column::Bounds;
     use crate::exact::vast::Vast;
     use crate::exact::wide::Wide;
-    use crate::index;
     use crate::model::builder::fixture::{between, bounds, terms};
     use crate::model::{self, builder};
+    use crate::{index, slot};
 
     const BOUND: i64 = Bounds::LIMIT;
 
@@ -725,7 +726,7 @@ mod tests {
         builder.build()
     }
 
-    fn reduced(size: u32) -> index::Vec<index::Var, Wide> {
+    fn reduced(size: u32) -> index::Vec<slot::Var, Wide> {
         let mut reduced = index::Vec::new();
         for column in 0..size {
             reduced.push(Wide::from_i128(i128::from(column) + 1));

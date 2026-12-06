@@ -9,7 +9,7 @@
 use crate::exact::wide;
 use crate::index::Key as _;
 use crate::state::partition;
-use crate::{index, invariant, model, scale, state, tolerance};
+use crate::{invariant, model, scale, slot, state, tolerance};
 
 // The exact check of an optimum's vertex. Every structural's value x_j = x̃_j·2^k_j is a dyadic
 // f64, so it and every row's activity Σ a_ij·x_j are evaluated exactly on a grid of 2^-GRID,
@@ -64,7 +64,7 @@ impl Vertex {
         self.columns
             .reserve(usize::try_from(model.columns()).unwrap_or(0));
         for slot in 0..model.columns() {
-            let var = index::Var::from_slot(slot);
+            let var = slot::Var::from_slot(slot);
             let value = state.primal().value(var)? * scaling.column_factor(var);
             let Some(grid) = Vertex::grid(value) else {
                 return Ok(Fit::Outside);
@@ -81,7 +81,7 @@ impl Vertex {
                 return Ok(Fit::Outside);
             };
             let logical = scaling
-                .logical_of(index::Row::from_slot(slot))
+                .logical_of(slot::Row::from_slot(slot))
                 .ok_or(missing)?;
             if Vertex::fits(scaling, state, logical, activity)? == Fit::Outside {
                 return Ok(Fit::Outside);
@@ -93,7 +93,7 @@ impl Vertex {
     // Σ a_ij·x_j rounded down and up; None if it leaves the wide range.
     fn activity(
         &self,
-        line: impl Iterator<Item = (index::Var, i64)>,
+        line: impl Iterator<Item = (slot::Var, i64)>,
     ) -> Result<Option<Interval>, invariant::Error> {
         let mut low = wide::Wide::ZERO;
         let mut high = wide::Wide::ZERO;
@@ -136,7 +136,7 @@ impl Vertex {
     fn fits(
         scaling: &scale::Scaling,
         state: &state::State,
-        var: index::Var,
+        var: slot::Var,
         interval: Interval,
     ) -> Result<Fit, invariant::Error> {
         let bounds = state.domain().bounds(var)?;

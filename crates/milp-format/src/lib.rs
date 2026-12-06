@@ -1,16 +1,14 @@
-//! MPS parsing/writing, exact rational boxing/scaling/snapping, exact solution files, and VIPR 1.0
+//! MPS parsing/writing, [`milp_core::raw::RawModel`] conversion, exact solution files, and VIPR 1.0
 //! certificate tools.
 //!
 //! All numeric literals are parsed into exact [`milp_exact::decimal::Decimal`] or
-//! [`milp_exact::number::Rational`] values so that formatting, rounding, scaling, solution
+//! [`milp_exact::number::Rational`] values so that formatting, lowering, solution
 //! serialization, and proof verification never lose precision through intermediate floating-point
 //! conversion.
 
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-pub mod entry;
-pub mod instance;
 pub mod mps;
 pub mod sol;
 

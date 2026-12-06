@@ -24,12 +24,12 @@ default = []
 # Export and verify independently checkable VIPR 1.0 proof files and multi-level proof directories.
 vipr = ["dep:sha2", "dep:milp-format", "milp-format/vipr", "milp-mip/vipr"]
 # Parse and solve MPS files (plain or .gz) with exact rational scaling back to original units.
-mps = ["dep:milp-format", "milp-lp/mps"]
+mps = ["dep:milp-format"]
 # Expose lossless `From` conversions between exact values and `num_rational::BigRational`.
 num-rational-interop = []
 
 [dependencies]
-milp-core.workspace = true
+milp-core = { workspace = true, features = ["bigint"] }
 milp-exact = { workspace = true, features = ["bigint"] }
 milp-format = { workspace = true, optional = true }
 milp-lp.workspace = true

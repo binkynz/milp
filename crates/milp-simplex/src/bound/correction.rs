@@ -9,7 +9,7 @@
 use crate::bound::{effort, evaluation, kernel, listing, peeling};
 use crate::exact::{integer, vast, wide};
 use crate::index::Key as _;
-use crate::{column, exact, index, model, row, state};
+use crate::{column, exact, index, model, row, slot, state};
 
 /// Exact non-zero row multipliers in model units behind a corrected or shifted safe dual bound.
 ///
@@ -65,7 +65,7 @@ pub(crate) struct Corrected<I> {
     denominator: I,
     multipliers: Vec<I>,
     reduced: Vec<I>,
-    moved: Vec<index::Row>,
+    moved: Vec<slot::Row>,
 }
 
 impl Corrector {
@@ -85,11 +85,8 @@ impl Corrector {
     pub(crate) fn bound(
         evaluation: &evaluation::Evaluation,
         model: &model::Model,
-        (boxes, rows): (
-            &index::Vec<index::Var, column::Bounds>,
-            &state::domain::Rows,
-        ),
-        steering: &index::Vec<index::Var, column::Steering>,
+        (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
+        steering: &index::Vec<slot::Var, column::Steering>,
         effort: &mut effort::Effort,
     ) -> Option<(exact::Value, Option<Correction>, Option<listing::Widened>)> {
         let (scaled, reduced, common) = evaluation.parts();
@@ -115,11 +112,11 @@ impl Corrector {
         model: &model::Model,
         (rows, steering): (
             &state::domain::Rows,
-            &index::Vec<index::Var, column::Steering>,
+            &index::Vec<slot::Var, column::Steering>,
         ),
         (scaled, reduced): (
-            &index::Vec<index::Row, i128>,
-            &index::Vec<index::Var, wide::Wide>,
+            &index::Vec<slot::Row, i128>,
+            &index::Vec<slot::Var, wide::Wide>,
         ),
         effort: &mut effort::Effort,
     ) -> Attempt<I> {
@@ -131,11 +128,11 @@ impl Corrector {
         model: &model::Model,
         (rows, steering): (
             &state::domain::Rows,
-            &index::Vec<index::Var, column::Steering>,
+            &index::Vec<slot::Var, column::Steering>,
         ),
         (scaled, reduced): (
-            &index::Vec<index::Row, i128>,
-            &index::Vec<index::Var, wide::Wide>,
+            &index::Vec<slot::Row, i128>,
+            &index::Vec<slot::Var, wide::Wide>,
         ),
         effort: &mut effort::Effort,
     ) -> Option<Attempt<I>> {
@@ -205,9 +202,9 @@ impl Corrector {
 impl<I: integer::Integer> Corrected<I> {
     pub(crate) fn new(
         model: &model::Model,
-        scaled: &index::Vec<index::Row, i128>,
-        reduced: &index::Vec<index::Var, wide::Wide>,
-        deltas: &[(index::Row, integer::Fraction<I>)],
+        scaled: &index::Vec<slot::Row, i128>,
+        reduced: &index::Vec<slot::Var, wide::Wide>,
+        deltas: &[(slot::Row, integer::Fraction<I>)],
         effort: &mut effort::Effort,
     ) -> Option<Corrected<I>> {
         // The common denominator and each delta's share of it are fraction operations; every
@@ -281,7 +278,7 @@ impl<I: integer::Integer> Corrected<I> {
     pub(crate) fn total(
         &self,
         model: &model::Model,
-        boxes: &index::Vec<index::Var, column::Bounds>,
+        boxes: &index::Vec<slot::Var, column::Bounds>,
         effort: &mut effort::Effort,
     ) -> Option<I> {
         effort.integer::<I>(effort::Effort::count(
@@ -337,7 +334,7 @@ impl<I: integer::Integer> Corrected<I> {
     fn bound(
         &self,
         model: &model::Model,
-        boxes: &index::Vec<index::Var, column::Bounds>,
+        boxes: &index::Vec<slot::Var, column::Bounds>,
         common: u16,
         effort: &mut effort::Effort,
     ) -> Option<(exact::Value, Correction)> {
@@ -352,7 +349,7 @@ impl<I: integer::Integer> Corrected<I> {
         &self,
         model: &model::Model,
         effort: &mut effort::Effort,
-    ) -> Option<Vec<index::Row>> {
+    ) -> Option<Vec<slot::Row>> {
         effort.scanned(effort::Effort::count(self.moved.len()));
         let mut picked = Vec::new();
         for &row in &self.moved {
@@ -368,7 +365,7 @@ impl<I: integer::Integer> Corrected<I> {
     // each column's sides in force in `steering`.
     fn picked_columns(
         &self,
-        steering: &index::Vec<index::Var, column::Steering>,
+        steering: &index::Vec<slot::Var, column::Steering>,
         effort: &mut effort::Effort,
     ) -> Vec<u32> {
         effort.scanned(effort::Effort::count(self.reduced.len()));
@@ -424,11 +421,8 @@ impl Widening {
     fn bound(
         evaluation: &evaluation::Evaluation,
         model: &model::Model,
-        (boxes, rows): (
-            &index::Vec<index::Var, column::Bounds>,
-            &state::domain::Rows,
-        ),
-        steering: &index::Vec<index::Var, column::Steering>,
+        (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
+        steering: &index::Vec<slot::Var, column::Steering>,
         effort: &mut effort::Effort,
     ) -> Option<(exact::Value, Option<Correction>, Option<listing::Widened>)> {
         let (scaled, reduced, common) = evaluation.parts();

@@ -25,7 +25,6 @@ use num_traits::ToPrimitive as _;
 use thiserror::Error;
 
 use milp_core::certificate::proof;
-use milp_core::control::work;
 use milp_core::model::{column, level, problem, row, value};
 use milp_core::space::{hold, lazy, point};
 use milp_core::{check, clock, raw, scale};
@@ -286,7 +285,7 @@ impl CandidateEvaluator {
                 continue;
             }
             let mut rows = Vec::new();
-            let mut meter = work::Meter::default();
+            let mut meter = lazy::Meter::default();
             family.separate(relaxed, &mut rows, &mut meter);
             charge_meter(clock, &meter, 1);
             for r in rows {
@@ -549,8 +548,8 @@ fn value_to_rational(val: value::Value) -> number::Rational {
         .unwrap_or_else(|_| number::Rational::from(val.numerator()))
 }
 
-fn charge_meter(clock: &mut clock::WorkClock, meter: &work::Meter, fallback_ops: u64) {
-    let spent = meter.spent().get().max(meter.reported()).max(fallback_ops);
+fn charge_meter(clock: &mut clock::WorkClock, meter: &lazy::Meter, fallback_ops: u64) {
+    let spent = meter.spent().max(meter.reported()).max(fallback_ops);
     clock.record(clock::CounterFamily::Polish, spent);
 }
 
@@ -659,7 +658,7 @@ fn enforce_lazy_families(
         for family in ctx.problem.families().iter() {
             if family.capabilities() == lazy::Capabilities::Fractional {
                 let mut rows = Vec::new();
-                let mut meter = work::Meter::default();
+                let mut meter = lazy::Meter::default();
                 family.separate(&relaxed, &mut rows, &mut meter);
                 charge_meter(clock, &meter, 1);
                 if !rows.is_empty() {
@@ -712,7 +711,7 @@ fn enforce_lazy_families(
             }
             let fam_idx = integral_families.len();
             integral_families.push(family);
-            let mut meter = work::Meter::default();
+            let mut meter = lazy::Meter::default();
             let verdict = family.check(&cur_point, &mut meter);
             charge_meter(clock, &meter, 1);
             if let lazy::Verdict::Violated { rows } = verdict {
@@ -730,7 +729,7 @@ fn enforce_lazy_families(
             let Some(family) = integral_families.get(idx) else {
                 return Err(RejectionReason::LazyViolated);
             };
-            let mut meter = work::Meter::default();
+            let mut meter = lazy::Meter::default();
             let Some(next_point) = family.complete(&cur_point, &mut meter) else {
                 charge_meter(clock, &meter, 1);
                 return Err(RejectionReason::LazyViolated);
@@ -739,7 +738,7 @@ fn enforce_lazy_families(
             cur_point = next_point;
         }
         for family in &integral_families {
-            let mut meter = work::Meter::default();
+            let mut meter = lazy::Meter::default();
             let verdict = family.check(&cur_point, &mut meter);
             charge_meter(clock, &meter, 1);
             if let lazy::Verdict::Violated { rows } = verdict {
@@ -773,7 +772,7 @@ fn enforce_lazy_families(
         if is_cancelled(ctx.cancel) {
             return Err(RejectionReason::Cancelled);
         }
-        let mut meter = work::Meter::default();
+        let mut meter = lazy::Meter::default();
         let verdict = family.check(&cur_point, &mut meter);
         charge_meter(clock, &meter, 1);
         if let lazy::Verdict::Violated { rows } = verdict {
@@ -793,7 +792,7 @@ fn enforce_lazy_families(
         let Some(family) = families.get(idx) else {
             return Err(RejectionReason::LazyViolated);
         };
-        let mut meter = work::Meter::default();
+        let mut meter = lazy::Meter::default();
         let Some(next_point) = family.complete(&cur_point, &mut meter) else {
             charge_meter(clock, &meter, 1);
             return Err(RejectionReason::LazyViolated);
@@ -804,7 +803,7 @@ fn enforce_lazy_families(
 
     // Re-verify all registered lazy families and all previously emitted violated rows.
     for family in &families {
-        let mut meter = work::Meter::default();
+        let mut meter = lazy::Meter::default();
         let verdict = family.check(&cur_point, &mut meter);
         charge_meter(clock, &meter, 1);
         if let lazy::Verdict::Violated { rows } = verdict {
@@ -852,7 +851,6 @@ fn row_holds_i64(r: &row::Row, pt: &point::Point) -> bool {
 mod tests {
     use std::sync::Arc;
 
-    use milp_core::control::work;
     use milp_core::model::{builder, column, level, problem, row, value};
     use milp_core::space::{acceptor, hold, lazy, point};
     use milp_core::{clock, domain, raw, scale};
@@ -886,7 +884,7 @@ mod tests {
             &self.owned
         }
 
-        fn check(&self, pt: &point::Point, meter: &mut work::Meter) -> lazy::Verdict {
+        fn check(&self, pt: &point::Point, meter: &mut lazy::Meter) -> lazy::Verdict {
             meter.report(1);
             let sup = self.support.first().copied().unwrap_or(column::Id::new(0));
             let own = self.owned.first().copied().unwrap_or(column::Id::new(0));
@@ -905,7 +903,7 @@ mod tests {
             }
         }
 
-        fn complete(&self, pt: &point::Point, meter: &mut work::Meter) -> Option<point::Point> {
+        fn complete(&self, pt: &point::Point, meter: &mut lazy::Meter) -> Option<point::Point> {
             meter.report(1);
             let sup = self.support.first().copied()?;
             let own = self.owned.first().copied()?;
@@ -917,7 +915,7 @@ mod tests {
             Some(point::Point::new(vals))
         }
 
-        fn separate(&self, pt: &point::Relaxed, out: &mut Vec<row::Row>, meter: &mut work::Meter) {
+        fn separate(&self, pt: &point::Relaxed, out: &mut Vec<row::Row>, meter: &mut lazy::Meter) {
             meter.report(1);
             let sup = self.support.first().copied().unwrap_or(column::Id::new(0));
             let own = self.owned.first().copied().unwrap_or(column::Id::new(0));

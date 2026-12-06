@@ -9,7 +9,8 @@ use proptest::prelude::*;
 use rand::{Rng as _, SeedableRng as _};
 use rand_chacha::ChaCha8Rng;
 
-use milp_format::instance;
+use milp_core::{domain, raw};
+use milp_exact::decimal;
 
 use crate::oracle;
 
@@ -34,20 +35,26 @@ pub fn proptest_config() -> proptest::test_runner::Config {
     }
 }
 
-/// Generates a deterministic bounded continuous LP [`instance::Instance`] from `seed`.
-pub fn random_lp(seed: u64, cols: usize, rows: usize) -> instance::Instance {
+/// Generates a deterministic bounded continuous LP [`raw::RawModel`] from `seed`.
+pub fn random_lp(seed: u64, cols: usize, rows: usize) -> raw::RawModel {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let mut inst = instance::Instance::new(format!("rand_lp_{seed}"));
+    let d = decimal::Decimal::integer;
 
     let mut feasible_point = Vec::with_capacity(cols);
+    let mut raw_cols = Vec::with_capacity(cols);
     for c in 0..cols {
         let lower = rng.gen_range(-5_i64..=2);
         let upper = lower + rng.gen_range(1_i64..=12);
         let x = rng.gen_range(lower..=upper);
         feasible_point.push(x);
-        inst.column(format!("x{c}"), lower, upper, instance::Kind::Continuous);
+        raw_cols.push(raw::RawColumn::new(
+            format!("x{c}"),
+            raw::RawVarKind::Continuous,
+            raw::RawBounds::new(Some(d(lower)), Some(d(upper))),
+        ));
     }
 
+    let mut raw_rows = Vec::with_capacity(rows);
     for r in 0..rows {
         let mut terms = Vec::new();
         let mut activity = 0_i64;
@@ -55,81 +62,65 @@ pub fn random_lp(seed: u64, cols: usize, rows: usize) -> instance::Instance {
             if rng.gen_bool(0.55) || (terms.is_empty() && c + 1 == cols) {
                 let coeff = nonzero_small(&mut rng, 6);
                 activity += coeff * x;
-                if let Ok(col_u32) = u32::try_from(c) {
-                    terms.push(instance::Term {
-                        column: col_u32,
-                        value: coeff,
-                    });
-                }
+                terms.push((c, d(coeff)));
             }
         }
-        let range = match rng.gen_range(0_u8..4) {
-            0 => instance::Range::AtMost(activity + rng.gen_range(0_i64..=6)),
-            1 => instance::Range::AtLeast(activity - rng.gen_range(0_i64..=6)),
-            2 => instance::Range::Between {
-                lower: activity - rng.gen_range(0_i64..=4),
-                upper: activity + rng.gen_range(0_i64..=4),
-            },
-            _ => instance::Range::Equal(activity),
+        let (lo, hi) = match rng.gen_range(0_u8..4) {
+            0 => (None, Some(d(activity + rng.gen_range(0_i64..=6)))),
+            1 => (Some(d(activity - rng.gen_range(0_i64..=6))), None),
+            2 => (
+                Some(d(activity - rng.gen_range(0_i64..=4))),
+                Some(d(activity + rng.gen_range(0_i64..=4))),
+            ),
+            _ => (Some(d(activity)), Some(d(activity))),
         };
-        inst.row(format!("r{r}"), terms, range);
+        raw_rows.push(
+            raw::RawRow::new(format!("r{r}"), terms, lo, hi)
+                .unwrap_or_else(|err| unreachable!("valid generated row: {err}")),
+        );
     }
 
-    let obj_terms: Vec<instance::Term> = (0..cols)
+    let obj_terms: Vec<(usize, decimal::Decimal)> = (0..cols)
         .filter_map(|c| {
             let coeff = rng.gen_range(-8_i64..=8);
-            (coeff != 0)
-                .then(|| u32::try_from(c).ok())
-                .flatten()
-                .map(|column| instance::Term {
-                    column,
-                    value: coeff,
-                })
+            (coeff != 0).then_some((c, d(coeff)))
         })
         .collect();
-    inst.objective("obj".to_owned(), obj_terms);
+    let objectives = vec![raw::RawObjective::minimize("obj", obj_terms)];
 
-    inst
+    raw::RawModel::new(format!("rand_lp_{seed}"), raw_cols, raw_rows, objectives)
+        .unwrap_or_else(|err| unreachable!("valid generated model: {err}"))
 }
 
-/// Generates a deterministic infeasible continuous LP [`instance::Instance`] from `seed`.
-pub fn random_infeasible_lp(seed: u64, cols: usize, rows: usize) -> instance::Instance {
-    let mut inst = random_lp(seed, cols.max(2), rows.max(2));
-    inst.name = format!("rand_infeas_lp_{seed}");
+/// Generates a deterministic infeasible continuous LP [`raw::RawModel`] from `seed`.
+pub fn random_infeasible_lp(seed: u64, cols: usize, rows: usize) -> raw::RawModel {
+    let mut model = random_lp(seed, cols.max(2), rows.max(2));
+    model.name = format!("rand_infeas_lp_{seed}");
     // Pick a cut point strictly inside the box activity range of x0 + x1 so each row is
     // individually reachable while the pair is jointly infeasible.
-    let (lo0, hi0) = inst.columns.first().map_or((0, 10), |c| (c.lower, c.upper));
-    let (lo1, hi1) = inst.columns.get(1).map_or((0, 10), |c| (c.lower, c.upper));
+    let col_i64 = |col: Option<&raw::RawColumn>| -> (i64, i64) {
+        col.and_then(|c| {
+            let lo = c.bounds.lower()?.rational().numer().try_into().ok()?;
+            let hi = c.bounds.upper()?.rational().numer().try_into().ok()?;
+            Some((lo, hi))
+        })
+        .unwrap_or((0, 10))
+    };
+    let (lo0, hi0) = col_i64(model.columns.first());
+    let (lo1, hi1) = col_i64(model.columns.get(1));
     let mid = (lo0 + lo1 + hi0 + hi1) / 2;
-    inst.row(
-        "contradict_lo".to_owned(),
-        vec![
-            instance::Term {
-                column: 0,
-                value: 1,
-            },
-            instance::Term {
-                column: 1,
-                value: 1,
-            },
-        ],
-        instance::Range::AtLeast(mid + 1),
-    );
-    inst.row(
-        "contradict_hi".to_owned(),
-        vec![
-            instance::Term {
-                column: 0,
-                value: 1,
-            },
-            instance::Term {
-                column: 1,
-                value: 1,
-            },
-        ],
-        instance::Range::AtMost(mid),
-    );
-    inst
+    let d = decimal::Decimal::integer;
+    model.rows.push(raw::RawRow::at_least(
+        "contradict_lo",
+        vec![(0, d(1)), (1, d(1))],
+        d(mid + 1),
+    ));
+    model.rows.push(raw::RawRow::at_most(
+        "contradict_hi",
+        vec![(0, d(1)), (1, d(1))],
+        d(mid),
+    ));
+    model
 }
 
 /// Generates a deterministic small pure-integer or mixed-integer [`oracle::SmallMilp`] suitable for
@@ -174,13 +165,14 @@ pub fn random_small_milp(
         }
         let rhs = rng.gen_range(-4_i64..=8);
         let range = match rng.gen_range(0_u8..4) {
-            0 => instance::Range::AtMost(rhs),
-            1 => instance::Range::AtLeast(rhs),
-            2 => instance::Range::Between {
-                lower: rhs - rng.gen_range(1_i64..=4),
-                upper: rhs + rng.gen_range(1_i64..=4),
-            },
-            _ => instance::Range::Equal(rhs),
+            0 => domain::Range::AtMost(rhs),
+            1 => domain::Range::AtLeast(rhs),
+            2 => domain::Range::between(
+                rhs - rng.gen_range(1_i64..=4),
+                rhs + rng.gen_range(1_i64..=4),
+            )
+            .unwrap_or(domain::Range::Equal(rhs)),
+            _ => domain::Range::Equal(rhs),
         };
         row_specs.push(oracle::RowSpec { terms, range });
     }
@@ -211,7 +203,7 @@ pub fn random_small_milp(
 }
 
 /// `proptest` strategy producing small bounded continuous LPs (2..=6 columns, 1..=6 rows).
-pub fn arb_lp() -> impl Strategy<Value = instance::Instance> {
+pub fn arb_lp() -> impl Strategy<Value = raw::RawModel> {
     (any::<u64>(), 2_usize..=6, 1_usize..=6)
         .prop_map(|(seed, cols, rows)| random_lp(seed, cols, rows))
 }

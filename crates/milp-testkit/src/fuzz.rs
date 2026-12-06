@@ -48,8 +48,8 @@ use milp::{
 use milp_core::model::level as core_level;
 use milp_core::{clock, domain, raw};
 use milp_cuts::{pool, round, scheduler, settings as cut_settings};
-use milp_exact::number;
-use milp_format::{instance, mps};
+use milp_exact::{decimal, number};
+use milp_format::mps;
 use milp_lp::{node as lp_node, solver as lp_solver, structure};
 
 use crate::{checker, oracle};
@@ -108,7 +108,7 @@ pub struct FuzzRow {
     /// Deduplicated `(column, coefficient)` terms in ascending column order.
     pub terms: Vec<(usize, i64)>,
     /// Row constraint range.
-    pub range: instance::Range,
+    pub range: domain::Range,
 }
 
 /// Structure-aware LP input for [`check_lp_exact`].
@@ -407,22 +407,22 @@ fn encode_row(out: &mut Vec<u8>, row: &FuzzRow, ncols: usize) {
         out.extend_from_slice(&coeff.to_le_bytes());
     }
     match row.range {
-        instance::Range::AtMost(v) => {
+        domain::Range::AtMost(v) => {
             out.push(0);
             out.extend_from_slice(&v.to_le_bytes());
         }
-        instance::Range::AtLeast(v) => {
+        domain::Range::AtLeast(v) => {
             out.push(1);
             out.extend_from_slice(&v.to_le_bytes());
         }
-        instance::Range::Equal(v) => {
+        domain::Range::Equal(v) => {
             out.push(2);
             out.extend_from_slice(&v.to_le_bytes());
         }
-        instance::Range::Between { lower, upper } => {
+        domain::Range::Between(b) => {
             out.push(3);
-            out.extend_from_slice(&lower.to_le_bytes());
-            out.extend_from_slice(&upper.to_le_bytes());
+            out.extend_from_slice(&b.lower().to_le_bytes());
+            out.extend_from_slice(&b.upper().to_le_bytes());
         }
     }
 }
@@ -457,16 +457,14 @@ fn decode_row(
         }
     };
     let range = match kind {
-        0 => instance::Range::AtMost(clamp_side(i64::arbitrary(u)?)),
-        1 => instance::Range::AtLeast(clamp_side(i64::arbitrary(u)?)),
-        2 => instance::Range::Equal(clamp_side(i64::arbitrary(u)?)),
+        0 => domain::Range::AtMost(clamp_side(i64::arbitrary(u)?)),
+        1 => domain::Range::AtLeast(clamp_side(i64::arbitrary(u)?)),
+        2 => domain::Range::Equal(clamp_side(i64::arbitrary(u)?)),
         _ => {
             let a = clamp_side(i64::arbitrary(u)?);
             let b = clamp_side(i64::arbitrary(u)?);
-            instance::Range::Between {
-                lower: a.min(b),
-                upper: a.max(b),
-            }
+            domain::Range::between(a.min(b), a.max(b))
+                .map_err(|_| arbitrary::Error::IncorrectFormat)?
         }
     };
 
@@ -596,8 +594,8 @@ pub fn verify_lp_spec(spec: &FuzzLp) -> Result<(), FuzzFailure> {
         .solve_with_pivots(10_000)
         .map_err(|e| FuzzFailure::Lp(format!("lp solve error: {e}")))?;
 
-    let (inst, free) = lp_to_instance(spec);
-    let chk = checker::LpChecker::steered(&inst, 0, &free)
+    let (raw_model, free) = lp_to_raw(spec)?;
+    let chk = checker::LpChecker::steered(&raw_model, 0, &free)
         .map_err(|e| FuzzFailure::Lp(format!("steered checker build failed: {e}")))?;
 
     match outcome.status() {
@@ -625,7 +623,7 @@ pub fn verify_lp_spec(spec: &FuzzLp) -> Result<(), FuzzFailure> {
 
     // When every column has finite bounds, also verify directly through `milp_lp::solver::LpSolver`.
     if free.iter().all(|&(lo, hi)| !lo && !hi) {
-        verify_boxed_lp_solver(&inst)?;
+        verify_boxed_lp_solver(spec)?;
     }
 
     Ok(())
@@ -695,12 +693,12 @@ fn verify_lp_optimal(
             }
         }
         let ok = match row.range {
-            instance::Range::Equal(v) => act == BigRational::from_integer(BigInt::from(v)),
-            instance::Range::AtLeast(v) => act >= BigRational::from_integer(BigInt::from(v)),
-            instance::Range::AtMost(v) => act <= BigRational::from_integer(BigInt::from(v)),
-            instance::Range::Between { lower, upper } => {
-                act >= BigRational::from_integer(BigInt::from(lower))
-                    && act <= BigRational::from_integer(BigInt::from(upper))
+            domain::Range::Equal(v) => act == BigRational::from_integer(BigInt::from(v)),
+            domain::Range::AtLeast(v) => act >= BigRational::from_integer(BigInt::from(v)),
+            domain::Range::AtMost(v) => act <= BigRational::from_integer(BigInt::from(v)),
+            domain::Range::Between(b) => {
+                act >= BigRational::from_integer(BigInt::from(b.lower()))
+                    && act <= BigRational::from_integer(BigInt::from(b.upper()))
             }
         };
         if !ok {
@@ -735,9 +733,9 @@ fn verify_lp_optimal(
         };
         let y_i = BigRational::from(dv.clone()) * BigRational::from_integer(sign.clone());
         let sign_ok = match row.range {
-            instance::Range::AtLeast(_) => !y_i.is_negative(),
-            instance::Range::AtMost(_) => !y_i.is_positive(),
-            instance::Range::Equal(_) | instance::Range::Between { .. } => true,
+            domain::Range::AtLeast(_) => !y_i.is_negative(),
+            domain::Range::AtMost(_) => !y_i.is_positive(),
+            domain::Range::Equal(_) | domain::Range::Between(_) => true,
         };
         if !sign_ok {
             return Err(FuzzFailure::Lp(format!(
@@ -836,10 +834,9 @@ fn verify_lp_infeasible(
         }
         let side = if v_i.is_positive() {
             match row.range {
-                instance::Range::Equal(b)
-                | instance::Range::AtLeast(b)
-                | instance::Range::Between { lower: b, .. } => b,
-                instance::Range::AtMost(_) => {
+                domain::Range::Equal(b) | domain::Range::AtLeast(b) => b,
+                domain::Range::Between(b) => b.lower(),
+                domain::Range::AtMost(_) => {
                     return Err(FuzzFailure::Lp(format!(
                         "Farkas multiplier v[{idx}] > 0 uses missing lower bound on AtMost row"
                     )));
@@ -847,10 +844,9 @@ fn verify_lp_infeasible(
             }
         } else {
             match row.range {
-                instance::Range::Equal(b)
-                | instance::Range::AtMost(b)
-                | instance::Range::Between { upper: b, .. } => b,
-                instance::Range::AtLeast(_) => {
+                domain::Range::Equal(b) | domain::Range::AtMost(b) => b,
+                domain::Range::Between(b) => b.upper(),
+                domain::Range::AtLeast(_) => {
                     return Err(FuzzFailure::Lp(format!(
                         "Farkas multiplier v[{idx}] < 0 uses missing upper bound on AtLeast row"
                     )));
@@ -909,44 +905,41 @@ fn verify_lp_infeasible(
     Ok(())
 }
 
-fn verify_boxed_lp_solver(inst: &instance::Instance) -> Result<(), FuzzFailure> {
+fn verify_boxed_lp_solver(spec: &FuzzLp) -> Result<(), FuzzFailure> {
     let mut b = lp_solver::LpBuilder::new();
-    let mut cols = Vec::with_capacity(inst.columns.len());
-    for col in &inst.columns {
-        let Ok(v) = b.add_bounded(col.lower, col.upper) else {
+    let mut cols = Vec::with_capacity(spec.bounds.len());
+    let mut col_bounds = Vec::with_capacity(spec.bounds.len());
+    for &bound in &spec.bounds {
+        let FuzzLpBound::Bounded { lower, upper } = bound else {
+            return Ok(());
+        };
+        let Ok(v) = b.add_bounded(lower, upper) else {
             return Ok(());
         };
         cols.push(v);
+        col_bounds.push((lower, upper));
     }
-    let mut rows = Vec::with_capacity(inst.rows.len());
-    for r in &inst.rows {
+    let mut rows = Vec::with_capacity(spec.rows.len());
+    for r in &spec.rows {
         let pairs: Vec<(lp_solver::Var, i64)> = r
             .terms
             .iter()
-            .filter_map(|t| cols.get(t.column as usize).map(|&v| (v, t.value)))
+            .filter_map(|&(c, val)| cols.get(c).map(|&v| (v, val)))
             .collect();
-        let range = match r.range {
-            instance::Range::Equal(v) => domain::Range::Equal(v),
-            instance::Range::AtLeast(v) => domain::Range::AtLeast(v),
-            instance::Range::AtMost(v) => domain::Range::AtMost(v),
-            instance::Range::Between { lower, upper } => {
-                let Ok(rng) = domain::Range::between(lower, upper) else {
-                    return Ok(());
-                };
-                rng
-            }
-        };
-        let Ok(rid) = b.add_row(pairs, range) else {
+        let Ok(rid) = b.add_row(pairs, r.range) else {
             return Ok(());
         };
         rows.push(rid);
     }
-    let obj_pairs: Vec<(lp_solver::Var, i64)> = inst
-        .objectives
-        .first()
-        .into_iter()
-        .flat_map(|o| &o.terms)
-        .filter_map(|t| cols.get(t.column as usize).map(|&v| (v, t.value)))
+    let obj_pairs: Vec<(lp_solver::Var, i64)> = spec
+        .costs
+        .iter()
+        .enumerate()
+        .filter(|&(_, &c)| c != 0)
+        .filter_map(|(idx, &c)| {
+            let cost = if spec.maximize { c.saturating_neg() } else { c };
+            cols.get(idx).map(|&v| (v, cost))
+        })
         .collect();
     if b.set_objective(raw::RawSense::Minimize, obj_pairs).is_err() {
         return Ok(());
@@ -972,41 +965,38 @@ fn verify_boxed_lp_solver(inst: &instance::Instance) -> Result<(), FuzzFailure> 
                 )));
             }
             let mut x = Vec::with_capacity(cols.len());
-            for (idx, (&v, col)) in cols.iter().zip(&inst.columns).enumerate() {
+            for (idx, (&v, &(lower, upper))) in cols.iter().zip(&col_bounds).enumerate() {
                 let xv = outcome.primal(v).ok_or_else(|| {
                     FuzzFailure::Lp(format!("boxed LpSolver missing primal for var {idx}"))
                 })?;
                 let xr = xv.to_big_rational();
-                if xr < BigRational::from_integer(BigInt::from(col.lower))
-                    || xr > BigRational::from_integer(BigInt::from(col.upper))
+                if xr < BigRational::from_integer(BigInt::from(lower))
+                    || xr > BigRational::from_integer(BigInt::from(upper))
                 {
                     return Err(FuzzFailure::Lp(format!(
-                        "boxed col {idx} primal {xr} outside [{}, {}]",
-                        col.lower, col.upper
+                        "boxed col {idx} primal {xr} outside [{lower}, {upper}]"
                     )));
                 }
                 x.push(xr);
             }
-            for (ridx, row) in inst.rows.iter().enumerate() {
+            for (ridx, row) in spec.rows.iter().enumerate() {
                 let mut act = BigRational::zero();
-                for t in &row.terms {
-                    if let Some(xv) = x.get(t.column as usize) {
-                        act += xv * BigRational::from_integer(BigInt::from(t.value));
+                for &(c, val) in &row.terms {
+                    if let Some(xv) = x.get(c) {
+                        act += xv * BigRational::from_integer(BigInt::from(val));
                     }
                 }
                 let ok = match row.range {
-                    instance::Range::Equal(rhs) => {
+                    domain::Range::Equal(rhs) => {
                         act == BigRational::from_integer(BigInt::from(rhs))
                     }
-                    instance::Range::AtLeast(lo) => {
+                    domain::Range::AtLeast(lo) => {
                         act >= BigRational::from_integer(BigInt::from(lo))
                     }
-                    instance::Range::AtMost(hi) => {
-                        act <= BigRational::from_integer(BigInt::from(hi))
-                    }
-                    instance::Range::Between { lower, upper } => {
-                        act >= BigRational::from_integer(BigInt::from(lower))
-                            && act <= BigRational::from_integer(BigInt::from(upper))
+                    domain::Range::AtMost(hi) => act <= BigRational::from_integer(BigInt::from(hi)),
+                    domain::Range::Between(b) => {
+                        act >= BigRational::from_integer(BigInt::from(b.lower()))
+                            && act <= BigRational::from_integer(BigInt::from(b.upper()))
                     }
                 };
                 if !ok {
@@ -1017,12 +1007,13 @@ fn verify_boxed_lp_solver(inst: &instance::Instance) -> Result<(), FuzzFailure> 
                 }
             }
             let mut calc_obj = BigRational::zero();
-            if let Some(obj_def) = inst.objectives.first() {
-                for t in &obj_def.terms {
-                    if let Some(xv) = x.get(t.column as usize) {
-                        calc_obj += xv * BigRational::from_integer(BigInt::from(t.value));
-                    }
-                }
+            for (xv, &cost) in x.iter().zip(&spec.costs) {
+                let c = if spec.maximize {
+                    cost.saturating_neg()
+                } else {
+                    cost
+                };
+                calc_obj += xv * BigRational::from_integer(BigInt::from(c));
             }
             if calc_obj != obj.to_big_rational() {
                 return Err(FuzzFailure::Lp(format!(
@@ -1048,17 +1039,16 @@ fn verify_boxed_lp_solver(inst: &instance::Instance) -> Result<(), FuzzFailure> 
                 *slot += coeff.to_big_rational();
             }
             let mut row_part = BigRational::zero();
-            let mut col_coeff = vec![BigRational::zero(); inst.columns.len()];
-            for (row, v_i) in inst.rows.iter().zip(&mults) {
+            let mut col_coeff = vec![BigRational::zero(); col_bounds.len()];
+            for (row, v_i) in spec.rows.iter().zip(&mults) {
                 if v_i.is_zero() {
                     continue;
                 }
                 let side = if v_i.is_positive() {
                     match row.range {
-                        instance::Range::Equal(v)
-                        | instance::Range::AtLeast(v)
-                        | instance::Range::Between { lower: v, .. } => v,
-                        instance::Range::AtMost(_) => {
+                        domain::Range::Equal(v) | domain::Range::AtLeast(v) => v,
+                        domain::Range::Between(b) => b.lower(),
+                        domain::Range::AtMost(_) => {
                             return Err(FuzzFailure::Lp(
                                 "boxed Farkas multiplier > 0 uses missing lower bound".into(),
                             ));
@@ -1066,10 +1056,9 @@ fn verify_boxed_lp_solver(inst: &instance::Instance) -> Result<(), FuzzFailure> 
                     }
                 } else {
                     match row.range {
-                        instance::Range::Equal(v)
-                        | instance::Range::AtMost(v)
-                        | instance::Range::Between { upper: v, .. } => v,
-                        instance::Range::AtLeast(_) => {
+                        domain::Range::Equal(v) | domain::Range::AtMost(v) => v,
+                        domain::Range::Between(b) => b.upper(),
+                        domain::Range::AtLeast(_) => {
                             return Err(FuzzFailure::Lp(
                                 "boxed Farkas multiplier < 0 uses missing upper bound".into(),
                             ));
@@ -1077,18 +1066,18 @@ fn verify_boxed_lp_solver(inst: &instance::Instance) -> Result<(), FuzzFailure> 
                     }
                 };
                 row_part += v_i * BigRational::from_integer(BigInt::from(side));
-                for t in &row.terms {
-                    if let Some(slot) = col_coeff.get_mut(t.column as usize) {
-                        *slot -= v_i * BigRational::from_integer(BigInt::from(t.value));
+                for &(c, val) in &row.terms {
+                    if let Some(slot) = col_coeff.get_mut(c) {
+                        *slot -= v_i * BigRational::from_integer(BigInt::from(val));
                     }
                 }
             }
             let mut col_part = BigRational::zero();
-            for (d_j, col) in col_coeff.iter().zip(&inst.columns) {
+            for (d_j, &(lower, upper)) in col_coeff.iter().zip(&col_bounds) {
                 if d_j.is_positive() {
-                    col_part += d_j * BigRational::from_integer(BigInt::from(col.lower));
+                    col_part += d_j * BigRational::from_integer(BigInt::from(lower));
                 } else if d_j.is_negative() {
-                    col_part += d_j * BigRational::from_integer(BigInt::from(col.upper));
+                    col_part += d_j * BigRational::from_integer(BigInt::from(upper));
                 }
             }
             let margin = row_part + col_part;
@@ -1104,8 +1093,9 @@ fn verify_boxed_lp_solver(inst: &instance::Instance) -> Result<(), FuzzFailure> 
     Ok(())
 }
 
-fn lp_to_instance(spec: &FuzzLp) -> (instance::Instance, Vec<(bool, bool)>) {
-    let mut inst = instance::Instance::new("fuzz_lp");
+fn lp_to_raw(spec: &FuzzLp) -> Result<(raw::RawModel, Vec<(bool, bool)>), FuzzFailure> {
+    let d = decimal::Decimal::integer;
+    let mut cols = Vec::with_capacity(spec.bounds.len());
     let mut free = Vec::with_capacity(spec.bounds.len());
     for (idx, &b) in spec.bounds.iter().enumerate() {
         let (lo, hi, flags) = match b {
@@ -1118,41 +1108,42 @@ fn lp_to_instance(spec: &FuzzLp) -> (instance::Instance, Vec<(bool, bool)>) {
                 (true, true),
             ),
         };
-        inst.column(format!("x{idx}"), lo, hi, instance::Kind::Continuous);
+        cols.push(raw::RawColumn::new(
+            format!("x{idx}"),
+            raw::RawVarKind::Continuous,
+            raw::RawBounds::new(Some(d(lo)), Some(d(hi))),
+        ));
         free.push(flags);
     }
+    let mut rows = Vec::with_capacity(spec.rows.len());
     for (idx, r) in spec.rows.iter().enumerate() {
-        let terms: Vec<_> = r
-            .terms
-            .iter()
-            .filter_map(|&(c, v)| {
-                u32::try_from(c)
-                    .ok()
-                    .map(|column| instance::Term { column, value: v })
-            })
-            .collect();
-        inst.row(format!("r{idx}"), terms, r.range);
+        let terms: Vec<_> = r.terms.iter().map(|&(c, v)| (c, d(v))).collect();
+        let (lo, hi) = r.range.bounds();
+        let row = raw::RawRow::new(format!("r{idx}"), terms, lo.map(d), hi.map(d))
+            .map_err(|e| FuzzFailure::Lp(format!("invalid fuzz row: {e}")))?;
+        rows.push(row);
     }
     let obj_terms: Vec<_> = spec
         .costs
         .iter()
         .enumerate()
         .filter(|&(_, &c)| c != 0)
-        .filter_map(|(idx, &c)| {
-            u32::try_from(idx).ok().map(|column| instance::Term {
-                column,
-                value: if spec.maximize { c.saturating_neg() } else { c },
-            })
-        })
+        .map(|(idx, &c)| (idx, d(if spec.maximize { c.saturating_neg() } else { c })))
         .collect();
-    inst.objective("obj", obj_terms);
+    let model = raw::RawModel::new(
+        "fuzz_lp",
+        cols,
+        rows,
+        vec![raw::RawObjective::minimize("obj", obj_terms)],
+    )
+    .map_err(|e| FuzzFailure::Lp(format!("invalid fuzz model: {e}")))?;
 
-    (inst, free)
+    Ok((model, free))
 }
 
 /// Fuzz target 3 (`milp_exact`): solves arbitrary tiny MILPs (`<= 6` vars, `<= 6` rows) via
-/// [`milp::model::Model::solve`] and checks exact agreement with [`BruteForce`] and
-/// [`MilpChecker`].
+/// [`milp::model::Model::solve`] and checks exact agreement with [`oracle::BruteForce`] and
+/// [`checker::MilpChecker`].
 pub fn check_milp_exact(data: &[u8]) -> Result<(), FuzzFailure> {
     let mut u = Unstructured::new(data);
     let Ok(mut spec) = FuzzMilp::arbitrary(&mut u) else {
@@ -1247,9 +1238,9 @@ pub fn verify_milp_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
                 let r = BigRational::from(b.clone());
                 if negate { -r } else { r }
             });
-            let inst = small.to_instance();
-            checker::MilpChecker::check_instance(
-                &inst,
+            let raw_model = small.to_raw();
+            checker::MilpChecker::check_raw_model(
+                &raw_model,
                 &sol_vec,
                 objectives.first(),
                 bound.as_ref(),
@@ -1601,14 +1592,12 @@ fn build_facade_milp(
     }
 }
 
-fn to_facade_range(
-    range: instance::Range,
-) -> Result<facade_model::Range, facade_model::BoundsError> {
+fn to_facade_range(range: domain::Range) -> Result<facade_model::Range, facade_model::BoundsError> {
     match range {
-        instance::Range::Equal(v) => Ok(facade_model::Range::equal(v)),
-        instance::Range::AtLeast(v) => Ok(facade_model::Range::at_least(v)),
-        instance::Range::AtMost(v) => Ok(facade_model::Range::at_most(v)),
-        instance::Range::Between { lower, upper } => facade_model::Range::between(lower, upper),
+        domain::Range::Equal(v) => Ok(facade_model::Range::equal(v)),
+        domain::Range::AtLeast(v) => Ok(facade_model::Range::at_least(v)),
+        domain::Range::AtMost(v) => Ok(facade_model::Range::at_most(v)),
+        domain::Range::Between(b) => facade_model::Range::between(b.lower(), b.upper()),
     }
 }
 
@@ -1651,11 +1640,11 @@ fn check_pure_rows(milp: &oracle::SmallMilp, values: &[i64]) -> bool {
             sum += i128::from(coeff) * i128::from(val);
         }
         match row.range {
-            instance::Range::Equal(v) => sum == i128::from(v),
-            instance::Range::AtLeast(v) => sum >= i128::from(v),
-            instance::Range::AtMost(v) => sum <= i128::from(v),
-            instance::Range::Between { lower, upper } => {
-                sum >= i128::from(lower) && sum <= i128::from(upper)
+            domain::Range::Equal(v) => sum == i128::from(v),
+            domain::Range::AtLeast(v) => sum >= i128::from(v),
+            domain::Range::AtMost(v) => sum <= i128::from(v),
+            domain::Range::Between(b) => {
+                sum >= i128::from(b.lower()) && sum <= i128::from(b.upper())
             }
         }
     })
@@ -1664,7 +1653,7 @@ fn check_pure_rows(milp: &oracle::SmallMilp, values: &[i64]) -> bool {
 /// Helper building canonical deterministic rows for tests and seed generation.
 pub fn canonical_row(
     terms: impl IntoIterator<Item = (usize, i64)>,
-    range: instance::Range,
+    range: domain::Range,
 ) -> FuzzRow {
     let mut map = BTreeMap::new();
     for (col, coeff) in terms {
@@ -1699,14 +1688,11 @@ pub fn curated_lp_seeds() -> Vec<(&'static str, FuzzLp)> {
                     },
                 ],
                 rows: vec![
-                    canonical_row([(0, 2), (1, 1)], instance::Range::AtLeast(5)),
-                    canonical_row([(0, 1), (1, 3), (2, -1)], instance::Range::AtLeast(6)),
+                    canonical_row([(0, 2), (1, 1)], domain::Range::AtLeast(5)),
+                    canonical_row([(0, 1), (1, 3), (2, -1)], domain::Range::AtLeast(6)),
                     canonical_row(
                         [(0, 1), (1, 1), (2, 1)],
-                        instance::Range::Between {
-                            lower: 2,
-                            upper: 12,
-                        },
+                        domain::Range::between(2, 12).unwrap_or(domain::Range::Equal(2)),
                     ),
                 ],
                 costs: vec![3, 2, 1],
@@ -1727,8 +1713,8 @@ pub fn curated_lp_seeds() -> Vec<(&'static str, FuzzLp)> {
                     },
                 ],
                 rows: vec![
-                    canonical_row([(0, 1), (1, 1)], instance::Range::AtLeast(9)),
-                    canonical_row([(0, 1), (1, 1)], instance::Range::AtMost(5)),
+                    canonical_row([(0, 1), (1, 1)], domain::Range::AtLeast(9)),
+                    canonical_row([(0, 1), (1, 1)], domain::Range::AtMost(5)),
                 ],
                 costs: vec![1, 1],
             },
@@ -1738,7 +1724,7 @@ pub fn curated_lp_seeds() -> Vec<(&'static str, FuzzLp)> {
             FuzzLp {
                 maximize: true,
                 bounds: vec![FuzzLpBound::AtLeast(0), FuzzLpBound::Free],
-                rows: vec![canonical_row([(0, 1), (1, -1)], instance::Range::AtMost(2))],
+                rows: vec![canonical_row([(0, 1), (1, -1)], domain::Range::AtMost(2))],
                 costs: vec![1, 1],
             },
         ),
@@ -1761,10 +1747,10 @@ pub fn curated_lp_seeds() -> Vec<(&'static str, FuzzLp)> {
                     },
                 ],
                 rows: vec![
-                    canonical_row([(0, 1), (1, 1)], instance::Range::AtLeast(4)),
-                    canonical_row([(0, 2), (1, 1)], instance::Range::AtLeast(6)),
-                    canonical_row([(0, 1), (1, 2)], instance::Range::AtLeast(6)),
-                    canonical_row([(0, 1), (1, 1), (2, 1)], instance::Range::AtLeast(4)),
+                    canonical_row([(0, 1), (1, 1)], domain::Range::AtLeast(4)),
+                    canonical_row([(0, 2), (1, 1)], domain::Range::AtLeast(6)),
+                    canonical_row([(0, 1), (1, 2)], domain::Range::AtLeast(6)),
+                    canonical_row([(0, 1), (1, 1), (2, 1)], domain::Range::AtLeast(4)),
                 ],
                 costs: vec![1, 1, 0],
             },
@@ -1785,7 +1771,7 @@ pub fn curated_lp_seeds() -> Vec<(&'static str, FuzzLp)> {
                 ],
                 rows: vec![canonical_row(
                     [(0, 1), (1, 1)],
-                    instance::Range::AtLeast(NEAR_MIN_BASE.saturating_mul(2) + 5),
+                    domain::Range::AtLeast(NEAR_MIN_BASE.saturating_mul(2) + 5),
                 )],
                 costs: vec![3, 2],
             },
@@ -1805,12 +1791,9 @@ pub fn curated_lp_seeds() -> Vec<(&'static str, FuzzLp)> {
                 rows: vec![
                     canonical_row(
                         [(0, 1), (1, 2), (2, 1)],
-                        instance::Range::Between {
-                            lower: 1,
-                            upper: 11,
-                        },
+                        domain::Range::between(1, 11).unwrap_or(domain::Range::Equal(1)),
                     ),
-                    canonical_row([(1, -1), (2, 1)], instance::Range::AtLeast(-2)),
+                    canonical_row([(1, -1), (2, 1)], domain::Range::AtLeast(-2)),
                 ],
                 costs: vec![4, 3, 2],
             },
@@ -1837,9 +1820,9 @@ pub fn curated_milp_seeds() -> Vec<(&'static str, FuzzMilp)> {
                 rows: vec![
                     canonical_row(
                         [(0, 4), (1, 5), (2, 6), (3, 7), (4, 3)],
-                        instance::Range::AtMost(13),
+                        domain::Range::AtMost(13),
                     ),
-                    canonical_row([(0, 1), (1, 1), (2, 1)], instance::Range::AtMost(2)),
+                    canonical_row([(0, 1), (1, 1), (2, 1)], domain::Range::AtMost(2)),
                 ],
                 objectives: vec![vec![9, 11, 13, 15, 7]],
             },
@@ -1872,9 +1855,9 @@ pub fn curated_milp_seeds() -> Vec<(&'static str, FuzzMilp)> {
                     },
                 ],
                 rows: vec![
-                    canonical_row([(0, -3), (2, 1)], instance::Range::AtMost(0)),
-                    canonical_row([(1, -4), (3, 1)], instance::Range::AtMost(0)),
-                    canonical_row([(2, 2), (3, 3)], instance::Range::AtLeast(7)),
+                    canonical_row([(0, -3), (2, 1)], domain::Range::AtMost(0)),
+                    canonical_row([(1, -4), (3, 1)], domain::Range::AtMost(0)),
+                    canonical_row([(2, 2), (3, 3)], domain::Range::AtLeast(7)),
                 ],
                 objectives: vec![vec![4, 5, 2, 1]],
             },
@@ -1894,7 +1877,7 @@ pub fn curated_milp_seeds() -> Vec<(&'static str, FuzzMilp)> {
                 ],
                 rows: vec![canonical_row(
                     [(0, 2), (1, 2), (2, 2)],
-                    instance::Range::Equal(3),
+                    domain::Range::Equal(3),
                 )],
                 objectives: vec![vec![1, 2, 3]],
             },
@@ -1913,9 +1896,9 @@ pub fn curated_milp_seeds() -> Vec<(&'static str, FuzzMilp)> {
                     4
                 ],
                 rows: vec![
-                    canonical_row([(0, 1), (1, 1), (2, 1), (3, 1)], instance::Range::Equal(2)),
-                    canonical_row([(0, 1), (1, 1)], instance::Range::AtLeast(1)),
-                    canonical_row([(2, 1), (3, 1)], instance::Range::AtMost(1)),
+                    canonical_row([(0, 1), (1, 1), (2, 1), (3, 1)], domain::Range::Equal(2)),
+                    canonical_row([(0, 1), (1, 1)], domain::Range::AtLeast(1)),
+                    canonical_row([(2, 1), (3, 1)], domain::Range::AtMost(1)),
                 ],
                 objectives: vec![vec![3, 3, 3, 3]],
             },
@@ -1934,11 +1917,8 @@ pub fn curated_milp_seeds() -> Vec<(&'static str, FuzzMilp)> {
                     4
                 ],
                 rows: vec![
-                    canonical_row(
-                        [(0, 1), (1, 1), (2, 1), (3, 1)],
-                        instance::Range::AtLeast(2),
-                    ),
-                    canonical_row([(0, 2), (1, 2), (2, 3), (3, 3)], instance::Range::AtMost(5)),
+                    canonical_row([(0, 1), (1, 1), (2, 1), (3, 1)], domain::Range::AtLeast(2)),
+                    canonical_row([(0, 2), (1, 2), (2, 3), (3, 3)], domain::Range::AtMost(5)),
                 ],
                 objectives: vec![vec![2, 2, 3, 3], vec![5, 1, 4, 2]],
             },
@@ -1962,7 +1942,7 @@ pub fn curated_milp_seeds() -> Vec<(&'static str, FuzzMilp)> {
                 ],
                 rows: vec![canonical_row(
                     [(0, 1), (1, 1)],
-                    instance::Range::AtLeast(NEAR_MIN_BASE.saturating_mul(2) + 3),
+                    domain::Range::AtLeast(NEAR_MIN_BASE.saturating_mul(2) + 3),
                 )],
                 objectives: vec![vec![2, 3]],
             },
@@ -1988,7 +1968,7 @@ pub fn curated_cut_seeds() -> Vec<(&'static str, FuzzMilp)> {
                 ],
                 rows: vec![canonical_row(
                     [(0, 4), (1, 4), (2, 4), (3, 3), (4, 3)],
-                    instance::Range::AtMost(9),
+                    domain::Range::AtMost(9),
                 )],
                 objectives: vec![vec![-5, -5, -5, -4, -4]],
             },
@@ -2007,8 +1987,8 @@ pub fn curated_cut_seeds() -> Vec<(&'static str, FuzzMilp)> {
                     3
                 ],
                 rows: vec![
-                    canonical_row([(0, 2), (1, 3), (2, 2)], instance::Range::AtLeast(5)),
-                    canonical_row([(0, 3), (1, 2), (2, 2)], instance::Range::AtLeast(5)),
+                    canonical_row([(0, 2), (1, 3), (2, 2)], domain::Range::AtLeast(5)),
+                    canonical_row([(0, 3), (1, 2), (2, 2)], domain::Range::AtLeast(5)),
                 ],
                 objectives: vec![vec![1, 1, 1]],
             },
@@ -2027,12 +2007,12 @@ pub fn curated_cut_seeds() -> Vec<(&'static str, FuzzMilp)> {
                     4
                 ],
                 rows: vec![
-                    canonical_row([(0, 1), (1, 1)], instance::Range::AtMost(1)),
-                    canonical_row([(0, 1), (2, 1)], instance::Range::AtMost(1)),
-                    canonical_row([(0, 1), (3, 1)], instance::Range::AtMost(1)),
-                    canonical_row([(1, 1), (2, 1)], instance::Range::AtMost(1)),
-                    canonical_row([(1, 1), (3, 1)], instance::Range::AtMost(1)),
-                    canonical_row([(2, 1), (3, 1)], instance::Range::AtMost(1)),
+                    canonical_row([(0, 1), (1, 1)], domain::Range::AtMost(1)),
+                    canonical_row([(0, 1), (2, 1)], domain::Range::AtMost(1)),
+                    canonical_row([(0, 1), (3, 1)], domain::Range::AtMost(1)),
+                    canonical_row([(1, 1), (2, 1)], domain::Range::AtMost(1)),
+                    canonical_row([(1, 1), (3, 1)], domain::Range::AtMost(1)),
+                    canonical_row([(2, 1), (3, 1)], domain::Range::AtMost(1)),
                 ],
                 objectives: vec![vec![-1, -1, -1, -1]],
             },
@@ -2051,10 +2031,10 @@ pub fn curated_cut_seeds() -> Vec<(&'static str, FuzzMilp)> {
                     4
                 ],
                 rows: vec![
-                    canonical_row([(0, 1), (1, 1)], instance::Range::AtMost(1)),
-                    canonical_row([(1, 1), (2, 1)], instance::Range::AtMost(1)),
-                    canonical_row([(0, 1), (2, 1)], instance::Range::AtMost(1)),
-                    canonical_row([(2, 1), (3, 1)], instance::Range::AtMost(1)),
+                    canonical_row([(0, 1), (1, 1)], domain::Range::AtMost(1)),
+                    canonical_row([(1, 1), (2, 1)], domain::Range::AtMost(1)),
+                    canonical_row([(0, 1), (2, 1)], domain::Range::AtMost(1)),
+                    canonical_row([(2, 1), (3, 1)], domain::Range::AtMost(1)),
                 ],
                 objectives: vec![vec![-3, -3, -3, -2]],
             },
@@ -2087,9 +2067,9 @@ pub fn curated_cut_seeds() -> Vec<(&'static str, FuzzMilp)> {
                     },
                 ],
                 rows: vec![
-                    canonical_row([(0, -4), (2, 1)], instance::Range::AtMost(0)),
-                    canonical_row([(1, -4), (3, 1)], instance::Range::AtMost(0)),
-                    canonical_row([(2, 1), (3, 1)], instance::Range::AtLeast(5)),
+                    canonical_row([(0, -4), (2, 1)], domain::Range::AtMost(0)),
+                    canonical_row([(1, -4), (3, 1)], domain::Range::AtMost(0)),
+                    canonical_row([(2, 1), (3, 1)], domain::Range::AtLeast(5)),
                 ],
                 objectives: vec![vec![3, 4, 1, 1]],
             },
@@ -2109,7 +2089,7 @@ pub fn curated_cut_seeds() -> Vec<(&'static str, FuzzMilp)> {
                 ],
                 rows: vec![canonical_row(
                     [(0, 2), (1, 2), (2, 2)],
-                    instance::Range::Equal(3),
+                    domain::Range::Equal(3),
                 )],
                 objectives: vec![vec![1, 1, 1]],
             },
@@ -2136,10 +2116,10 @@ pub fn curated_vipr_seeds() -> Vec<(&'static str, FuzzMilp)> {
                 rows: vec![
                     canonical_row(
                         [(0, 5), (1, 7), (2, 9), (3, 11), (4, 13)],
-                        instance::Range::AtMost(20),
+                        domain::Range::AtMost(20),
                     ),
-                    canonical_row([(0, 2), (1, 2), (2, 2)], instance::Range::AtMost(3)),
-                    canonical_row([(2, 2), (3, 2), (4, 2)], instance::Range::AtMost(3)),
+                    canonical_row([(0, 2), (1, 2), (2, 2)], domain::Range::AtMost(3)),
+                    canonical_row([(2, 2), (3, 2), (4, 2)], domain::Range::AtMost(3)),
                 ],
                 objectives: vec![vec![10, 15, 19, 23, 27]],
             },
@@ -2159,7 +2139,7 @@ pub fn curated_vipr_seeds() -> Vec<(&'static str, FuzzMilp)> {
                 ],
                 rows: vec![canonical_row(
                     [(0, 2), (1, 2), (2, 2)],
-                    instance::Range::Equal(3),
+                    domain::Range::Equal(3),
                 )],
                 objectives: vec![vec![1, 2, 3]],
             },
@@ -2188,7 +2168,7 @@ pub fn curated_vipr_seeds() -> Vec<(&'static str, FuzzMilp)> {
                 ],
                 rows: vec![canonical_row(
                     [(0, 1), (1, 1), (2, 2)],
-                    instance::Range::AtLeast(3),
+                    domain::Range::AtLeast(3),
                 )],
                 objectives: vec![vec![4, 5, 3]],
             },
@@ -2208,7 +2188,7 @@ pub fn curated_vipr_seeds() -> Vec<(&'static str, FuzzMilp)> {
                 ],
                 rows: vec![canonical_row(
                     [(0, 2), (1, 2), (2, 2)],
-                    instance::Range::AtLeast(3),
+                    domain::Range::AtLeast(3),
                 )],
                 objectives: vec![vec![2, 4, 6]],
             },
@@ -2236,8 +2216,8 @@ pub fn curated_vipr_seeds() -> Vec<(&'static str, FuzzMilp)> {
                     },
                 ],
                 rows: vec![
-                    canonical_row([(0, 1), (1, 1), (2, 1)], instance::Range::Equal(5)),
-                    canonical_row([(1, 1), (2, 1)], instance::Range::AtLeast(3)),
+                    canonical_row([(0, 1), (1, 1), (2, 1)], domain::Range::Equal(5)),
+                    canonical_row([(1, 1), (2, 1)], domain::Range::AtLeast(3)),
                 ],
                 objectives: vec![vec![1, 2, 2]],
             },
@@ -2261,7 +2241,7 @@ pub fn curated_vipr_seeds() -> Vec<(&'static str, FuzzMilp)> {
                 ],
                 rows: vec![canonical_row(
                     [(0, 1), (1, 1)],
-                    instance::Range::AtLeast(NEAR_MIN_BASE.saturating_mul(2) + 3),
+                    domain::Range::AtLeast(NEAR_MIN_BASE.saturating_mul(2) + 3),
                 )],
                 objectives: vec![vec![2, 3]],
             },

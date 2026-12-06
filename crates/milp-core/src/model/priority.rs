@@ -2,8 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use milp_simplex::row as engine_row;
-
+use crate::domain;
 use crate::model::{annotation, column, row};
 
 /// Per-column branching priority classes (lower class branched first) plus optional indicator
@@ -173,7 +172,7 @@ impl<'p> Pattern<'p> {
     }
 
     fn choice(&self, listed: &row::Row) -> bool {
-        listed.range() == engine_row::Range::Equal(1)
+        listed.range() == domain::Range::Equal(1)
             && listed.terms().len() >= 2
             && listed.terms().iter().all(|(id, value)| {
                 *value == 1 && self.columns.get(id.slot()).is_some_and(Pattern::binary)
@@ -188,8 +187,8 @@ impl<'p> Pattern<'p> {
 
     fn head(&self, listed: &row::Row) -> Option<column::Id> {
         let sign: i64 = match listed.range() {
-            engine_row::Range::AtMost(0) => 1,
-            engine_row::Range::AtLeast(0) => -1,
+            domain::Range::AtMost(0) => 1,
+            domain::Range::AtLeast(0) => -1,
             _ => return None,
         };
         let terms: Vec<(column::Id, i64)> = listed

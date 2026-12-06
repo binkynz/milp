@@ -4,7 +4,7 @@
 
 use crate::index::Key as _;
 use crate::model::builder::{self, activity};
-use crate::{column, cut, index, invariant, model, row, term};
+use crate::{column, cut, invariant, model, row, slot, term};
 
 /// Controls how [`crate::engine::Engine::append_rows`] charges deterministic work counters and
 /// advances the row-set version.
@@ -137,7 +137,7 @@ impl Accepted {
                 .ok()
                 .and_then(|count| model.rows().checked_add(count))
                 .unwrap_or(u32::MAX);
-            let appearances = |var: index::Var| {
+            let appearances = |var: slot::Var| {
                 let extra = added.get(var.slot()).copied().unwrap_or(0);
                 model.appearances(var).saturating_add(extra)
             };
@@ -220,7 +220,7 @@ impl Checked {
         range: row::Range,
         rows: u32,
         nonzeros: u64,
-        appearances: impl Fn(index::Var) -> u32,
+        appearances: impl Fn(slot::Var) -> u32,
     ) -> Result<Checked, cut::Error> {
         let limits = builder::Limits::STANDARD;
         limits.row(rows)?;

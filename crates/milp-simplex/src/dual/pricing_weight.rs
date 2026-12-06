@@ -205,7 +205,7 @@ use crate::dual::{inverse, iteration, pricing, pricing_devex as devex, workspace
 use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::state::partition;
-use crate::{basis, index, invariant, tolerance};
+use crate::{basis, index, invariant, slot, tolerance};
 
 // Dual steepest-edge weights per basis position, which depend on B alone, so bound changes
 // leave them exact; whether pivots update them as steepest-edge or Devex weights and the
@@ -215,7 +215,7 @@ use crate::{basis, index, invariant, tolerance};
 // exact.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Weights {
-    values: index::Vec<index::Position, f64>,
+    values: index::Vec<slot::Position, f64>,
     devex: devex::Devex,
     provenance: Provenance,
     pending: Pending,
@@ -242,7 +242,7 @@ impl Weights {
         self.values.values()
     }
 
-    pub(crate) fn get(&self, position: index::Position) -> Result<f64, invariant::Error> {
+    pub(crate) fn get(&self, position: slot::Position) -> Result<f64, invariant::Error> {
         self.values
             .get(position)
             .copied()
@@ -302,9 +302,9 @@ impl Weights {
     // starts every weight at 1. Returns the reset work if a framework restart occurred.
     pub(crate) fn check(
         &mut self,
-        position: index::Position,
+        position: slot::Position,
         partition: &partition::Partition,
-        row: &scattered::Scattered<index::Var>,
+        row: &scattered::Scattered<slot::Var>,
         factor: f64,
     ) -> Result<u64, invariant::Error> {
         if self.mode() != pricing::Mode::Devex {
@@ -346,8 +346,8 @@ impl Weights {
     // weight is a reference weight and stays.
     pub(crate) fn refresh(
         &mut self,
-        position: index::Position,
-        rho: &scattered::Scattered<index::Row>,
+        position: slot::Position,
+        rho: &scattered::Scattered<slot::Row>,
         tolerances: tolerance::Pricing,
     ) -> Result<(Refresh, WeightDrift), invariant::Error> {
         let carried = self.values.get(position).copied().ok_or(invariant::Error {
@@ -398,14 +398,14 @@ impl Weights {
     // `leaving` gave its place to `entering` at a pivot under Devex weights.
     pub(crate) fn exchanged(
         &mut self,
-        leaving: index::Var,
-        entering: index::Var,
+        leaving: slot::Var,
+        entering: slot::Var,
     ) -> Result<(), invariant::Error> {
         self.devex.exchanged(leaving, entering)
     }
 
     // A repaired factor's position; the basis changed other than by a pivot.
-    pub(crate) fn reset(&mut self, position: index::Position) -> Result<(), invariant::Error> {
+    pub(crate) fn reset(&mut self, position: slot::Position) -> Result<(), invariant::Error> {
         self.devex.lose();
         *self.values.get_mut(position).ok_or(invariant::Error {
             at: "weights::reset",
@@ -414,7 +414,7 @@ impl Weights {
     }
 
     // A new position, after every other.
-    pub(crate) fn append(&mut self, weight: f64) -> index::Position {
+    pub(crate) fn append(&mut self, weight: f64) -> slot::Position {
         self.devex.append();
         self.values.push(weight)
     }
@@ -465,7 +465,7 @@ impl Weights {
         }
 
         for slot in slots {
-            self.weigh(index::Position::from_slot(slot), inverse, workspace, floor)?;
+            self.weigh(slot::Position::from_slot(slot), inverse, workspace, floor)?;
         }
         Ok(work)
     }
@@ -474,7 +474,7 @@ impl Weights {
     // the positions a load's carried weights name as no longer estimating their norms.
     pub(crate) fn reweigh_listed(
         &mut self,
-        positions: &[index::Position],
+        positions: &[slot::Position],
         inverse: &mut inverse::Inverse,
         workspace: &mut workspace::Workspace,
         floor: f64,
@@ -515,8 +515,8 @@ impl Weights {
     pub(crate) fn update(
         &mut self,
         update: Update,
-        column: &scattered::Scattered<index::Position>,
-        tau: &scattered::Scattered<index::Position>,
+        column: &scattered::Scattered<slot::Position>,
+        tau: &scattered::Scattered<slot::Position>,
         tolerances: tolerance::Pricing,
     ) -> Result<(), invariant::Error> {
         let clamp = tally::Clamp::new(tolerances.dse_weight_floor);
@@ -528,13 +528,13 @@ impl Weights {
         update.carried(&mut self.values, column, tau, clamp, &mut self.tally)
     }
 
-    fn norm_squared(rho: &scattered::Scattered<index::Row>) -> f64 {
+    fn norm_squared(rho: &scattered::Scattered<slot::Row>) -> f64 {
         rho.entries().map(|(_, value)| value * value).sum::<f64>()
     }
 
     fn weigh(
         &mut self,
-        position: index::Position,
+        position: slot::Position,
         inverse: &mut inverse::Inverse,
         workspace: &mut workspace::Workspace,
         floor: f64,
@@ -578,12 +578,12 @@ impl Clone for Weights {
 // pattern is carried to the new basis, and the leaving position's to the entering variable.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Update {
-    leaving: index::Position,
+    leaving: slot::Position,
     pivot: f64,
 }
 
 impl Update {
-    pub(crate) fn new(leaving: index::Position, pivot: f64) -> Update {
+    pub(crate) fn new(leaving: slot::Position, pivot: f64) -> Update {
         Update { leaving, pivot }
     }
 
@@ -593,9 +593,9 @@ impl Update {
     // range and a NaN never reaches the floor.
     fn carried(
         &self,
-        weights: &mut index::Vec<index::Position, f64>,
-        column: &scattered::Scattered<index::Position>,
-        tau: &scattered::Scattered<index::Position>,
+        weights: &mut index::Vec<slot::Position, f64>,
+        column: &scattered::Scattered<slot::Position>,
+        tau: &scattered::Scattered<slot::Position>,
         clamp: tally::Clamp,
         tally: &mut tally::Tally,
     ) -> Result<(), invariant::Error> {
@@ -628,8 +628,8 @@ impl Update {
     // Each goes through the clamp, so a weight stays finite and a NaN cannot reach the floor.
     fn devex(
         &self,
-        weights: &mut index::Vec<index::Position, f64>,
-        column: &scattered::Scattered<index::Position>,
+        weights: &mut index::Vec<slot::Position, f64>,
+        column: &scattered::Scattered<slot::Position>,
         clamp: tally::Clamp,
         tally: &mut tally::Tally,
     ) -> Result<(), invariant::Error> {
@@ -718,17 +718,17 @@ mod tests {
     mod update {
         use crate::counter;
         use crate::dual::{pricing, pricing_weight as weight};
-        use crate::index;
         use crate::index::Key as _;
+        use crate::slot;
         use crate::sparse::scattered;
         use crate::tolerance;
 
-        fn column(entries: &[(u32, f64)]) -> scattered::Scattered<index::Position> {
+        fn column(entries: &[(u32, f64)]) -> scattered::Scattered<slot::Position> {
             let mut column = scattered::Scattered::new(4);
             for &(slot, value) in entries {
                 column
                     .add(
-                        index::Position::from_slot(slot),
+                        slot::Position::from_slot(slot),
                         value,
                         scattered::Mode::Sparse,
                     )
@@ -743,7 +743,7 @@ mod tests {
         fn a_devex_pivot_takes_the_larger_weight_and_never_reads_tau() {
             let tolerances = tolerance::Tolerances::default().pricing;
             let mut weights = weight::Weights::new((4, 0), pricing::Mode::Devex);
-            let pivot = index::Position::from_slot(0);
+            let pivot = slot::Position::from_slot(0);
             let alpha = column(&[(0, 0.5), (1, 4.0), (2, 0.25), (3, 1e300)]);
             let stale = column(&[(1, f64::NAN), (2, f64::NAN)]);
 
@@ -762,7 +762,7 @@ mod tests {
         fn under_steepest_edge_the_mode_leaves_the_update_as_it_was() {
             let tolerances = tolerance::Tolerances::default().pricing;
             let mut weights = weight::Weights::new((4, 0), pricing::Mode::Dse);
-            let pivot = index::Position::from_slot(0);
+            let pivot = slot::Position::from_slot(0);
             let alpha = column(&[(0, 0.5), (1, 4.0)]);
             let tau = column(&[(0, 1.0), (1, 2.0)]);
 
@@ -784,7 +784,7 @@ mod tests {
             let exact = (weights.values().to_vec(), weights.provenance());
             weights
                 .update(
-                    weight::Update::new(index::Position::from_slot(0), 0.5),
+                    weight::Update::new(slot::Position::from_slot(0), 0.5),
                     &column(&[(0, 0.5), (1, 4.0)]),
                     &column(&[]),
                     tolerances,
@@ -809,7 +809,7 @@ mod tests {
         #[test]
         fn carried_update_divides_before_squaring_and_avoids_spurious_overflow_or_underflow() {
             let tolerances = tolerance::Tolerances::default().pricing;
-            let pivot = index::Position::from_slot(0);
+            let pivot = slot::Position::from_slot(0);
 
             // Matching extreme scales: κ_i = 1 regardless of whether |alpha| = |pivot| is 1e200, 1e-200 or
             // f64::MAX.
@@ -874,7 +874,7 @@ mod tests {
         fn carried_update_clamps_overflow_and_resets_non_finite_without_hitting_floor() {
             let tolerances = tolerance::Tolerances::default().pricing;
             let floor = tolerances.dse_weight_floor;
-            let pivot = index::Position::from_slot(0);
+            let pivot = slot::Position::from_slot(0);
 
             // Position 1: huge product (1e200 * 2e200 = +Inf) -> non-finite reset to 1.0.
             // Position 2: finite above ceiling (2 * 1e152² = 2e304 > 2^1000) -> clamped to WEIGHT_CEILING.
@@ -941,7 +941,7 @@ mod tests {
         fn devex_update_divides_before_squaring_and_stays_finite_on_extremes() {
             let tolerances = tolerance::Tolerances::default().pricing;
             let floor = tolerances.dse_weight_floor;
-            let pivot = index::Position::from_slot(0);
+            let pivot = slot::Position::from_slot(0);
 
             let mut weights = weight::Weights::new((4, 0), pricing::Mode::Devex);
             weights
@@ -981,7 +981,7 @@ mod tests {
         fn carried_and_devex_updates_always_produce_finite_in_range_weights() {
             let tolerances = tolerance::Tolerances::default().pricing;
             let floor = tolerances.dse_weight_floor;
-            let pivot = index::Position::from_slot(0);
+            let pivot = slot::Position::from_slot(0);
             let extremes = [
                 0.0,
                 -0.0,
@@ -1069,7 +1069,7 @@ mod tests {
     use crate::dual::{pricing, pricing_weight as weight};
     use crate::index::Key as _;
     use crate::sparse::scattered;
-    use crate::{basis, index, tolerance};
+    use crate::{basis, slot, tolerance};
 
     // The default pricing tolerances with another weight floor.
     fn floored(floor: f64) -> tolerance::Pricing {
@@ -1169,11 +1169,11 @@ mod tests {
         assert_eq!(weights.edge_weight(0), Some(1.0));
     }
 
-    fn rho(entries: &[(u32, f64)]) -> scattered::Scattered<index::Row> {
+    fn rho(entries: &[(u32, f64)]) -> scattered::Scattered<slot::Row> {
         let mut vector = scattered::Scattered::new(4);
         for &(slot, value) in entries {
             vector
-                .add(index::Row::from_slot(slot), value, scattered::Mode::Sparse)
+                .add(slot::Row::from_slot(slot), value, scattered::Mode::Sparse)
                 .unwrap();
         }
         vector
@@ -1184,8 +1184,8 @@ mod tests {
     #[test]
     fn refresh_writes_back_clamped_exact_norm_under_dse_and_leaves_devex_alone() {
         let tolerances = floored(1e-4);
-        let pos0 = index::Position::from_slot(0);
-        let pos1 = index::Position::from_slot(1);
+        let pos0 = slot::Position::from_slot(0);
+        let pos1 = slot::Position::from_slot(1);
 
         let mut dse = weight::Weights::new((4, 0), pricing::Mode::Dse);
         dse.restore((&[100.0, 0.01, 1.0, 1.0], weight::Provenance::Exact))
@@ -1241,9 +1241,9 @@ mod tests {
     #[test]
     fn refresh_requests_repick_only_on_severe_dse_underestimation() {
         let tolerances = floored(1e-4);
-        let pos0 = index::Position::from_slot(0);
-        let pos1 = index::Position::from_slot(1);
-        let pos2 = index::Position::from_slot(2);
+        let pos0 = slot::Position::from_slot(0);
+        let pos1 = slot::Position::from_slot(1);
+        let pos2 = slot::Position::from_slot(2);
         let exact = rho(&[(0, 2.0)]); // ||rho||^2 = 4.0
 
         let mut dse = weight::Weights::new((4, 0), pricing::Mode::Dse);

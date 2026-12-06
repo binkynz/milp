@@ -4,7 +4,7 @@ use crate::index::Key as _;
 use crate::model::builder::{self, fixture};
 use crate::sparse::scattered;
 use crate::state::partition;
-use crate::{column, counter, index, row, scale, state, tolerance};
+use crate::{column, counter, row, scale, slot, state, tolerance};
 
 mod cycle {
     use crate::dual::{self, basis, iteration, pivot, ratio, recovery};
@@ -12,7 +12,7 @@ mod cycle {
     use crate::index::Key as _;
     use crate::model::builder::{self, fixture};
     use crate::state::partition;
-    use crate::{counter, index, scale, solve, state, tolerance};
+    use crate::{counter, scale, slot, solve, state, tolerance};
 
     // One row x1 + … + x11 in [0, 11] over unit boxes at zero cost, on the slack basis: every basis
     // that holds one of the twelve variables at the row's position is optimal at x = 0, so a pivot
@@ -39,16 +39,16 @@ mod cycle {
 
     // The variable at the row's position after `step` pivots around the ring: the logical, then
     // x1 to x11, then the logical again.
-    fn member(step: usize) -> index::Var {
+    fn member(step: usize) -> slot::Var {
         match u32::try_from(step % RING).unwrap() {
-            0 => index::Var::from_slot(11),
-            column => index::Var::from_slot(column - 1),
+            0 => slot::Var::from_slot(11),
+            column => slot::Var::from_slot(column - 1),
         }
     }
 
     fn recovery_around_the_ring(rule: settings::Window) -> (bool, bool) {
         let (state, _) = ring();
-        let position = index::Position::from_slot(0);
+        let position = slot::Position::from_slot(0);
         let mut recovery = recovery::Recovery::new(rule);
         let mut partition = state.partition().clone();
         recovery.begin(&partition);
@@ -90,7 +90,7 @@ mod cycle {
     #[test]
     fn a_rebuild_that_changed_the_basis_starts_the_window_afresh() {
         let (state, _) = ring();
-        let position = index::Position::from_slot(0);
+        let position = slot::Position::from_slot(0);
         for moved in [
             basis::Moved::Repaired,
             basis::Moved::Backtracked(pivot::Change::new(position, member(1))),
@@ -172,7 +172,7 @@ mod cycle {
         dual.begin(solve::Pivots::new(1_000), None);
         dual.start(&mut state, &scaling, &mut counters, None)
             .unwrap();
-        let position = index::Position::from_slot(0);
+        let position = slot::Position::from_slot(0);
         let mut caught = Caught {
             cycles: 0,
             refactorisations_before: None,
@@ -515,7 +515,7 @@ mod remedies {
     use crate::index::Key as _;
     use crate::model::builder::{self, fixture};
     use crate::state::partition;
-    use crate::{bound, column, counter, index, outcome, row, scale, solve, state};
+    use crate::{bound, column, counter, outcome, row, scale, slot, solve, state};
 
     // x1 + x2 ≥ 2 and x1 + x2 ≥ 1 over unit boxes at costs 1 and 2, on the slack basis: both
     // logicals are below their lower bounds, by 2 and by 1, with exact weights 1.
@@ -664,13 +664,13 @@ mod remedies {
             .unwrap();
 
         // Place x0 at its steering upper bound with zero reduced cost (opposing basic x1).
-        let v0 = index::Var::from_slot(0);
-        let v1 = index::Var::from_slot(1);
-        let v2 = index::Var::from_slot(2);
+        let v0 = slot::Var::from_slot(0);
+        let v1 = slot::Var::from_slot(1);
+        let v2 = slot::Var::from_slot(2);
         let mut dummy_col = crate::sparse::scattered::Scattered::new(2);
         dummy_col
             .add(
-                index::Position::from_slot(0),
+                slot::Position::from_slot(0),
                 3.0,
                 crate::sparse::scattered::Mode::Sparse,
             )
@@ -678,7 +678,7 @@ mod remedies {
         state
             .placement()
             .pivot(
-                index::Position::from_slot(0),
+                slot::Position::from_slot(0),
                 v2,
                 &dummy_col,
                 partition::Status::Lower,
@@ -687,7 +687,7 @@ mod remedies {
         dummy_col.clear();
         dummy_col
             .add(
-                index::Position::from_slot(1),
+                slot::Position::from_slot(1),
                 1.0,
                 crate::sparse::scattered::Mode::Sparse,
             )
@@ -695,7 +695,7 @@ mod remedies {
         state
             .placement()
             .pivot(
-                index::Position::from_slot(1),
+                slot::Position::from_slot(1),
                 v1,
                 &dummy_col,
                 partition::Status::Lower,
@@ -954,7 +954,7 @@ mod remedies {
             .leaving(&state, allowance, |_| false)
             .unwrap()
             .unwrap();
-        assert_eq!(initial.position, index::Position::from_slot(0));
+        assert_eq!(initial.position, slot::Position::from_slot(0));
 
         let _ = dual
             .iteration()
@@ -972,23 +972,23 @@ mod remedies {
             dual.basis
                 .pricing()
                 .weights()
-                .get(index::Position::from_slot(0))
+                .get(slot::Position::from_slot(0))
                 .unwrap(),
             1.0
         );
         assert_eq!(
             state
                 .partition()
-                .basic_at(index::Position::from_slot(0))
+                .basic_at(slot::Position::from_slot(0))
                 .unwrap(),
-            index::Var::from_slot(4)
+            slot::Var::from_slot(4)
         );
         assert_eq!(
             state
                 .partition()
-                .basic_at(index::Position::from_slot(3))
+                .basic_at(slot::Position::from_slot(3))
                 .unwrap(),
-            index::Var::from_slot(3)
+            slot::Var::from_slot(3)
         );
 
         // When 3 remaining rows are all severely underestimated, repicks stop at DSE_MAX_REPICKS = 2.
@@ -1010,7 +1010,7 @@ mod remedies {
             .leaving(&state2, allowance, |_| false)
             .unwrap()
             .unwrap();
-        assert_eq!(initial2.position, index::Position::from_slot(0));
+        assert_eq!(initial2.position, slot::Position::from_slot(0));
         let _ = dual2
             .iteration()
             .run(
@@ -1025,17 +1025,17 @@ mod remedies {
         assert_eq!(
             state2
                 .partition()
-                .basic_at(index::Position::from_slot(2))
+                .basic_at(slot::Position::from_slot(2))
                 .unwrap(),
-            index::Var::from_slot(2)
+            slot::Var::from_slot(2)
         );
         // Row 3 was not reached due to DSE_MAX_REPICKS = 2 cap.
         assert_eq!(
             state2
                 .partition()
-                .basic_at(index::Position::from_slot(3))
+                .basic_at(slot::Position::from_slot(3))
                 .unwrap(),
-            index::Var::from_slot(7)
+            slot::Var::from_slot(7)
         );
 
         // Certificate retries (Attempt::Retry) never repick away from the retried row.
@@ -1069,9 +1069,9 @@ mod remedies {
         assert_eq!(
             state3
                 .partition()
-                .basic_at(index::Position::from_slot(0))
+                .basic_at(slot::Position::from_slot(0))
                 .unwrap(),
-            index::Var::from_slot(0)
+            slot::Var::from_slot(0)
         );
     }
 }
@@ -1172,16 +1172,16 @@ fn covering_at_least(lower: i64) -> (state::State, scale::Scaling) {
 fn reduced(state: &mut state::State, values: [f64; 4]) {
     for (slot, value) in (0..).zip(values) {
         state
-            .set_reduced(index::Var::from_slot(slot), value)
+            .set_reduced(slot::Var::from_slot(slot), value)
             .unwrap();
     }
 }
 
 // ρ_r = B⁻ᵀe_r = −e_r on the slack basis, so the pivot row is −1 on every structural.
-fn pivot_row() -> scattered::Scattered<index::Var> {
+fn pivot_row() -> scattered::Scattered<slot::Var> {
     let mut row = scattered::Scattered::new(4);
     for slot in 0..3 {
-        row.add(index::Var::from_slot(slot), -1.0, scattered::Mode::Sparse)
+        row.add(slot::Var::from_slot(slot), -1.0, scattered::Mode::Sparse)
             .unwrap();
     }
     row
@@ -1221,13 +1221,13 @@ fn the_ratio_test_flips_through_breakpoints_until_the_slope_turns() {
     assert_eq!(
         choice,
         ratio::Choice::Enter {
-            var: index::Var::from_slot(1),
+            var: slot::Var::from_slot(1),
             alpha: -1.0,
             step: 2.0
         }
     );
-    assert_eq!(ratio.flips(), &[index::Var::from_slot(0)]);
-    assert_eq!(ratio.group(), &[index::Var::from_slot(1)]);
+    assert_eq!(ratio.flips(), &[slot::Var::from_slot(0)]);
+    assert_eq!(ratio.group(), &[slot::Var::from_slot(1)]);
 }
 
 // x1's breakpoint lies 1e-8 past x0's, inside the dual tolerance: with the relaxation the larger
@@ -1238,7 +1238,7 @@ fn without_the_relaxation_the_ratio_test_takes_the_first_breakpoint_as_it_is() {
     reduced(&mut state, [1.0, 2.0 * (1.0 + 1e-8), 3.0, 0.0]);
     let mut row = scattered::Scattered::new(4);
     for (slot, alpha) in (0..).zip([-1.0, -2.0, -1.0]) {
-        row.add(index::Var::from_slot(slot), alpha, scattered::Mode::Sparse)
+        row.add(slot::Var::from_slot(slot), alpha, scattered::Mode::Sparse)
             .unwrap();
     }
     let textbook = ratio::Limits::of(
@@ -1283,7 +1283,7 @@ fn without_the_relaxation_the_ratio_test_takes_the_first_breakpoint_as_it_is() {
     assert_eq!(
         relaxed,
         ratio::Choice::Enter {
-            var: index::Var::from_slot(1),
+            var: slot::Var::from_slot(1),
             alpha: -2.0,
             step: 1.0 + 1e-8
         }
@@ -1291,7 +1291,7 @@ fn without_the_relaxation_the_ratio_test_takes_the_first_breakpoint_as_it_is() {
     assert_eq!(
         exact,
         ratio::Choice::Enter {
-            var: index::Var::from_slot(0),
+            var: slot::Var::from_slot(0),
             alpha: -1.0,
             step: 1.0
         }
@@ -1328,7 +1328,7 @@ fn a_retried_row_enters_at_its_strongest_passed_group_instead_of_reporting_a_ray
     let mut ratio = ratio::Ratio::default();
     let mut row = scattered::Scattered::new(4);
     for (slot, alpha) in (0..).zip([-1.0, -1.0, -2.0]) {
-        row.add(index::Var::from_slot(slot), alpha, scattered::Mode::Sparse)
+        row.add(slot::Var::from_slot(slot), alpha, scattered::Mode::Sparse)
             .unwrap();
     }
     let strongest = limits_of(recovery::Attempt::Retry, 1e-9);
@@ -1362,13 +1362,13 @@ fn a_retried_row_enters_at_its_strongest_passed_group_instead_of_reporting_a_ray
     assert_eq!(
         choice,
         ratio::Choice::Enter {
-            var: index::Var::from_slot(2),
+            var: slot::Var::from_slot(2),
             alpha: -2.0,
             step: 1.5
         }
     );
-    assert_eq!(ratio.flips(), &[index::Var::from_slot(0)]);
-    assert_eq!(ratio.group(), &[index::Var::from_slot(2)]);
+    assert_eq!(ratio.flips(), &[slot::Var::from_slot(0)]);
+    assert_eq!(ratio.group(), &[slot::Var::from_slot(2)]);
 }
 
 // x2 at its upper bound has the wrong sign for this row. Excluding x0 keeps it from entering
@@ -1378,9 +1378,9 @@ fn an_excluded_candidate_still_flips_but_never_enters() {
     let (mut state, scaling) = covering();
     state
         .placement()
-        .rest(index::Var::from_slot(2), partition::Status::Upper)
+        .rest(slot::Var::from_slot(2), partition::Status::Upper)
         .unwrap();
-    let excluded = |var| var == index::Var::from_slot(0);
+    let excluded = |var| var == slot::Var::from_slot(0);
     let mut ratio = ratio::Ratio::default();
 
     let choice = ratio
@@ -1400,12 +1400,12 @@ fn an_excluded_candidate_still_flips_but_never_enters() {
     assert_eq!(
         choice,
         ratio::Choice::Enter {
-            var: index::Var::from_slot(1),
+            var: slot::Var::from_slot(1),
             alpha: -1.0,
             step: 2.0
         }
     );
-    assert_eq!(ratio.flips(), &[index::Var::from_slot(0)]);
+    assert_eq!(ratio.flips(), &[slot::Var::from_slot(0)]);
 
     let choice = ratio
         .choose(
@@ -1462,7 +1462,7 @@ fn a_slope_left_within_rounding_enters_instead_of_reporting_a_ray() {
     assert_eq!(
         tie,
         ratio::Choice::Enter {
-            var: index::Var::from_slot(0),
+            var: slot::Var::from_slot(0),
             alpha: -1.0,
             step: 1.0
         }
@@ -1477,7 +1477,7 @@ fn a_slope_entries_below_the_pivot_tolerance_could_absorb_is_no_ray() {
     let (state, scaling) = covering();
     let mut row = scattered::Scattered::new(4);
     for (slot, alpha) in (0..).zip([-1.0, -1.0, -0.1]) {
-        row.add(index::Var::from_slot(slot), alpha, scattered::Mode::Sparse)
+        row.add(slot::Var::from_slot(slot), alpha, scattered::Mode::Sparse)
             .unwrap();
     }
     let limits = limits_of(recovery::Attempt::First, 0.5);
@@ -1511,7 +1511,7 @@ fn a_slope_entries_below_the_pivot_tolerance_could_absorb_is_no_ray() {
         .unwrap();
 
     assert!(
-        matches!(absorbed, ratio::Choice::Enter { var, .. } if var != index::Var::from_slot(2)),
+        matches!(absorbed, ratio::Choice::Enter { var, .. } if var != slot::Var::from_slot(2)),
         "{absorbed:?}"
     );
     assert_eq!(ray, ratio::Choice::Ray);
@@ -1524,7 +1524,7 @@ fn a_slope_only_entries_below_the_pivot_tolerance_could_absorb_asks_for_a_smalle
     let (state, scaling) = covering();
     let mut row = scattered::Scattered::new(4);
     for slot in 0..3 {
-        row.add(index::Var::from_slot(slot), -0.1, scattered::Mode::Sparse)
+        row.add(slot::Var::from_slot(slot), -0.1, scattered::Mode::Sparse)
             .unwrap();
     }
     let mut ratio = ratio::Ratio::default();
@@ -1562,7 +1562,7 @@ fn harris_groups_near_ties_and_picks_the_largest_pivot() {
         [1.0, 2.0 + 0.5 * tolerance::DUAL_FEASIBILITY, 3.0, 0.0],
     );
     let mut row = pivot_row();
-    row.add(index::Var::from_slot(1), -1.0, scattered::Mode::Sparse)
+    row.add(slot::Var::from_slot(1), -1.0, scattered::Mode::Sparse)
         .unwrap();
     let mut ratio = ratio::Ratio::default();
 
@@ -1583,10 +1583,10 @@ fn harris_groups_near_ties_and_picks_the_largest_pivot() {
     let ratio::Choice::Enter { var, alpha, .. } = choice else {
         panic!("{choice:?}");
     };
-    assert_eq!((var, alpha), (index::Var::from_slot(1), -2.0));
+    assert_eq!((var, alpha), (slot::Var::from_slot(1), -2.0));
     assert_eq!(
         ratio.group(),
-        &[index::Var::from_slot(0), index::Var::from_slot(1)]
+        &[slot::Var::from_slot(0), slot::Var::from_slot(1)]
     );
 }
 
@@ -1600,7 +1600,7 @@ fn a_turning_group_that_may_not_enter_gives_way_to_the_strongest() {
     let mut pivot_row = scattered::Scattered::new(4);
     for (slot, alpha) in [(0, -1.0), (1, -0.5), (2, -1.0)] {
         pivot_row
-            .add(index::Var::from_slot(slot), alpha, scattered::Mode::Sparse)
+            .add(slot::Var::from_slot(slot), alpha, scattered::Mode::Sparse)
             .unwrap();
     }
     let mut ratio = ratio::Ratio::default();
@@ -1615,14 +1615,14 @@ fn a_turning_group_that_may_not_enter_gives_way_to_the_strongest() {
             },
             &state,
             &scaling,
-            |var| var == index::Var::from_slot(2),
+            |var| var == slot::Var::from_slot(2),
         )
         .unwrap();
 
     assert_eq!(
         choice,
         ratio::Choice::Enter {
-            var: index::Var::from_slot(0),
+            var: slot::Var::from_slot(0),
             alpha: -1.0,
             step: 1.0,
         }
@@ -1637,7 +1637,7 @@ fn perturbing_a_dual_degenerate_basis_keeps_every_reduced_cost_feasible() {
     for slot in [1, 2] {
         state
             .placement()
-            .rest(index::Var::from_slot(slot), partition::Status::Upper)
+            .rest(slot::Var::from_slot(slot), partition::Status::Upper)
             .unwrap();
     }
     let mut perturbation =
@@ -1652,7 +1652,7 @@ fn perturbing_a_dual_degenerate_basis_keeps_every_reduced_cost_feasible() {
         )
         .unwrap();
 
-    let d = |slot| state.price().reduced(index::Var::from_slot(slot)).unwrap();
+    let d = |slot| state.price().reduced(slot::Var::from_slot(slot)).unwrap();
     assert!(d(0) > 0.0);
     assert!(d(1) < 0.0);
     assert!(d(2) < -1.0);
@@ -1723,8 +1723,8 @@ fn a_sign_disagreeing_pivot_is_rejected_and_a_loose_one_refactorises() {
 fn a_row_whose_ray_keeps_failing_is_retried_then_forbidden() {
     let (state, _) = covering();
     let mut recovery = recovery::Recovery::new(settings::Window::Reset);
-    let first = index::Position::from_slot(0);
-    let second = index::Position::from_slot(1);
+    let first = slot::Position::from_slot(0);
+    let second = slot::Position::from_slot(1);
 
     assert_eq!(recovery.uncertified(first), recovery::Uncertified::Retry);
     assert_eq!(recovery.uncertified(first), recovery::Uncertified::Forbid);
@@ -1743,8 +1743,8 @@ fn a_pivot_back_to_a_recent_basis_is_forbidden() {
     let (state, _) = covering();
     let mut recovery = recovery::Recovery::new(settings::Window::Reset);
     recovery.begin(state.partition());
-    let position = index::Position::from_slot(0);
-    let (logical, column) = (index::Var::from_slot(3), index::Var::from_slot(0));
+    let position = slot::Position::from_slot(0);
+    let (logical, column) = (slot::Var::from_slot(3), slot::Var::from_slot(0));
     let mut partition = state.partition().clone();
 
     partition
@@ -1810,8 +1810,8 @@ fn started(
 // The slack row's logical is below its lower bound of 2 at x = 0.
 fn below_lower() -> pivot::Leaving {
     pivot::Leaving {
-        position: index::Position::from_slot(0),
-        var: index::Var::from_slot(3),
+        position: slot::Position::from_slot(0),
+        var: slot::Var::from_slot(3),
         infeasibility: -2.0,
     }
 }
@@ -1820,8 +1820,8 @@ fn below_lower() -> pivot::Leaving {
 fn a_pivot_whose_priced_sign_disagrees_with_the_fresh_column_is_rejected_and_made_tabu() {
     let (mut state, scaling) = covering();
     let (mut dual, mut counters) = started(&mut state, &scaling, settings::Perturbation::Off);
-    let entering = index::Var::from_slot(0);
-    let position = index::Position::from_slot(0);
+    let entering = slot::Var::from_slot(0);
+    let position = slot::Position::from_slot(0);
     dual.basis.pivoting().btran(position).unwrap();
     dual.basis
         .pivoting()
@@ -1854,8 +1854,8 @@ fn a_pivot_whose_priced_sign_disagrees_with_the_fresh_column_is_rejected_and_mad
 fn a_pivot_that_agrees_only_loosely_is_taken_and_refactorised_after() {
     let (mut state, scaling) = covering();
     let (mut dual, mut counters) = started(&mut state, &scaling, settings::Perturbation::Off);
-    let entering = index::Var::from_slot(0);
-    let position = index::Position::from_slot(0);
+    let entering = slot::Var::from_slot(0);
+    let position = slot::Position::from_slot(0);
     dual.basis.pivoting().btran(position).unwrap();
     dual.basis
         .pivoting()
@@ -1882,8 +1882,8 @@ fn a_pivot_that_agrees_only_loosely_is_taken_and_refactorised_after() {
 fn a_row_whose_only_entering_choice_is_tabu_waits_instead_of_stepping_past_it() {
     let (mut state, scaling) = covering_at_least(1);
     let (mut dual, mut counters) = started(&mut state, &scaling, settings::Perturbation::Off);
-    let entering = index::Var::from_slot(0);
-    let position = index::Position::from_slot(0);
+    let entering = slot::Var::from_slot(0);
+    let position = slot::Position::from_slot(0);
     dual.step
         .recovery
         .forbid(pivot::Change::new(position, entering));
@@ -1945,7 +1945,7 @@ fn the_start_of_a_solve_is_dual_feasible_under_its_perturbed_working_costs() {
     let epsilon = tolerance::DUAL_FEASIBILITY;
     assert!(state.costs().altered());
     assert_eq!(
-        state.partition().status(index::Var::from_slot(3)).unwrap(),
+        state.partition().status(slot::Var::from_slot(3)).unwrap(),
         partition::Status::Upper
     );
     for (var, status) in state.partition().statuses() {

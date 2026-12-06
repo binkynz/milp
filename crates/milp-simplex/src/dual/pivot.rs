@@ -10,20 +10,20 @@
 use crate::dual::{basis, iteration, ratio, workspace};
 use crate::factor::policy;
 use crate::state::partition;
-use crate::{counter, index, invariant, scale, state, tolerance};
+use crate::{counter, invariant, scale, slot, state, tolerance};
 
 // One basis change as the ratio test chose it: the leaving row, the entering variable, the dual
 // step length and the pivot element α_rq as the pivot row priced it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Pivot {
     leaving: Leaving,
-    entering: index::Var,
+    entering: slot::Var,
     step: f64,
     priced: f64,
 }
 
 impl Pivot {
-    pub(crate) fn new(leaving: Leaving, entering: index::Var, step: f64, priced: f64) -> Pivot {
+    pub(crate) fn new(leaving: Leaving, entering: slot::Var, step: f64, priced: f64) -> Pivot {
         Pivot {
             leaving,
             entering,
@@ -32,7 +32,7 @@ impl Pivot {
         }
     }
 
-    pub(crate) fn position(&self) -> index::Position {
+    pub(crate) fn position(&self) -> slot::Position {
         self.leaving.position
     }
 
@@ -41,11 +41,11 @@ impl Pivot {
         self.step
     }
 
-    pub(crate) fn leaving(&self) -> index::Var {
+    pub(crate) fn leaving(&self) -> slot::Var {
         self.leaving.var
     }
 
-    pub(crate) fn entering(&self) -> index::Var {
+    pub(crate) fn entering(&self) -> slot::Var {
         self.entering
     }
 
@@ -92,7 +92,7 @@ impl Pivot {
         &self,
         state: &mut state::State,
         (workspace, tolerance): (&workspace::Workspace, f64),
-        group: &[index::Var],
+        group: &[slot::Var],
         counters: &mut counter::Counters,
     ) -> Result<(), invariant::Error> {
         let theta = self.leaving.direction() * self.step;
@@ -123,7 +123,7 @@ impl Pivot {
         &self,
         state: &mut state::State,
         workspace: &workspace::Workspace,
-        flips: &[index::Var],
+        flips: &[slot::Var],
         counters: &mut counter::Counters,
     ) -> Result<(), invariant::Error> {
         let side = if self.leaving.direction() > 0.0 {
@@ -147,8 +147,8 @@ impl Pivot {
 // The row chosen to leave, with its signed bound violation: positive above the upper bound.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Leaving {
-    pub(crate) position: index::Position,
-    pub(crate) var: index::Var,
+    pub(crate) position: slot::Position,
+    pub(crate) var: slot::Var,
     pub(crate) infeasibility: f64,
 }
 
@@ -170,12 +170,12 @@ impl Leaving {
 // variable, so a sorted list of them is searched by binary search.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Change {
-    position: index::Position,
-    entering: index::Var,
+    position: slot::Position,
+    entering: slot::Var,
 }
 
 impl Change {
-    pub(crate) fn new(position: index::Position, entering: index::Var) -> Change {
+    pub(crate) fn new(position: slot::Position, entering: slot::Var) -> Change {
         Change { position, entering }
     }
 }

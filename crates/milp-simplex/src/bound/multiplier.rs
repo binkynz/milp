@@ -1,7 +1,7 @@
 //! Round duals to dyadic multipliers in scaled space, coarsening the grid rather than clamping, so the safe bound stays exact in integers.
 
 use crate::index::Key as _;
-use crate::{bound, index, invariant, model, row, scale, tolerance};
+use crate::{bound, index, invariant, model, row, scale, slot, tolerance};
 
 // Row multipliers rounded for an exact bound. Each ỹ_i is rounded in scaled space, where the
 // duals are O(1), on a 2^-SAFE_SHIFT grid: that grid is the f64 roundoff of such a dual, so
@@ -12,8 +12,8 @@ use crate::{bound, index, invariant, model, row, scale, tolerance};
 // model units, so the multiplier in model units is rounded · 2^-exponent exactly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Multipliers {
-    rounded: index::Vec<index::Row, i64>,
-    exponents: index::Vec<index::Row, i32>,
+    rounded: index::Vec<slot::Row, i64>,
+    exponents: index::Vec<slot::Row, i32>,
     listed: Vec<(row::Id, bound::Multiplier)>,
 }
 
@@ -45,7 +45,7 @@ impl Multipliers {
         };
         let mut multipliers = Multipliers::new(rows);
         for &(row, multiplier) in listed {
-            let row = index::Row::from(row);
+            let row = slot::Row::from(row);
             *multipliers.rounded.get_mut(row).ok_or(unknown)? = multiplier.numerator();
             *multipliers.exponents.get_mut(row).ok_or(unknown)? = i32::from(multiplier.exponent());
         }
@@ -59,7 +59,7 @@ impl Multipliers {
     }
 
     // (row, rounded, exponent) for every row in order.
-    pub(crate) fn terms(&self) -> impl Iterator<Item = (index::Row, i64, i32)> + '_ {
+    pub(crate) fn terms(&self) -> impl Iterator<Item = (slot::Row, i64, i32)> + '_ {
         self.rounded
             .iter()
             .zip(self.exponents.values())
@@ -88,7 +88,7 @@ impl Multipliers {
             .enumerate()
             .zip(self.exponents.values_mut())
         {
-            let row = index::Row::from_slot(u32::try_from(row).map_err(|_| invariant::Error {
+            let row = slot::Row::from_slot(u32::try_from(row).map_err(|_| invariant::Error {
                 at: "multiplier::round",
             })?);
             let dual = duals.next().unwrap_or(0.0);
@@ -227,7 +227,7 @@ mod tests {
     use crate::bound::{evaluation, multiplier};
     use crate::index::Key as _;
     use crate::model::builder::{self, fixture};
-    use crate::{coefficient, column, exact, index, model, scale, state, tolerance};
+    use crate::{coefficient, column, exact, index, model, scale, slot, state, tolerance};
 
     type Fraction = integer::Fraction<vast::Vast>;
 
@@ -266,7 +266,7 @@ mod tests {
     // from the listed multipliers in model units.
     fn reference(
         model: &model::Model,
-        boxes: &index::Vec<index::Var, column::Bounds>,
+        boxes: &index::Vec<slot::Var, column::Bounds>,
         multipliers: &multiplier::Multipliers,
         costs: &[i64],
     ) -> Fraction {
@@ -300,7 +300,7 @@ mod tests {
 
         let mut total = Fraction::ZERO;
         for (row, &value) in y.iter().enumerate() {
-            let logical = index::Var::from_slot(model.columns() + u32::try_from(row).unwrap());
+            let logical = slot::Var::from_slot(model.columns() + u32::try_from(row).unwrap());
             total = total
                 .checked_add(lower_of(value, *boxes.get(logical).unwrap()))
                 .unwrap();
@@ -319,7 +319,7 @@ mod tests {
                 .checked_add(lower_of(
                     reduced,
                     *boxes
-                        .get(index::Var::from_slot(u32::try_from(column).unwrap()))
+                        .get(slot::Var::from_slot(u32::try_from(column).unwrap()))
                         .unwrap(),
                 ))
                 .unwrap();

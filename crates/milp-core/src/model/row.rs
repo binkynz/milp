@@ -1,7 +1,5 @@
 //! Linear constraint rows, canonical term summation, origins, tags, and dense row storage.
 
-use milp_simplex::{coefficient, row};
-
 use crate::domain;
 use crate::model::{column, level};
 
@@ -10,16 +8,16 @@ use crate::model::{column, level};
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Row {
     terms: Vec<(column::Id, i64)>,
-    range: row::Range,
+    range: domain::Range,
     origin: Origin,
 }
 
 impl Row {
     /// Maximum allowed absolute value (`2^46`) for any row or objective coefficient.
-    pub const COEFFICIENT_LIMIT: i64 = coefficient::Coefficient::LIMIT;
+    pub const COEFFICIENT_LIMIT: i64 = domain::Coefficient::LIMIT;
 
     /// Creates a row from canonical `terms`, `range`, and `origin`.
-    pub fn new(terms: Vec<(column::Id, i64)>, range: row::Range, origin: Origin) -> Row {
+    pub fn new(terms: Vec<(column::Id, i64)>, range: domain::Range, origin: Origin) -> Row {
         Row {
             terms,
             range,
@@ -29,32 +27,22 @@ impl Row {
 
     /// Creates a row from canonical `terms`, a [`domain::Range`], and `origin`.
     pub fn from_domain(terms: Vec<(column::Id, i64)>, range: domain::Range, origin: Origin) -> Row {
-        let engine_range = match range {
-            domain::Range::Equal(value) => row::Range::Equal(value),
-            domain::Range::AtLeast(value) => row::Range::AtLeast(value),
-            domain::Range::AtMost(value) => row::Range::AtMost(value),
-            domain::Range::Between(between) => {
-                row::Range::between(between.lower(), between.upper())
-                    .unwrap_or_else(|_| row::Range::Equal(between.lower()))
-            }
-        };
-
-        Row::new(terms, engine_range, origin)
+        Row::new(terms, range, origin)
     }
 
     /// Creates a lower-bounded linear row `a^T x >= lower`.
     pub fn at_least(terms: Vec<(column::Id, i64)>, lower: i64, origin: Origin) -> Row {
-        Row::new(terms, row::Range::AtLeast(lower), origin)
+        Row::new(terms, domain::Range::AtLeast(lower), origin)
     }
 
     /// Creates an upper-bounded linear row `a^T x <= upper`.
     pub fn at_most(terms: Vec<(column::Id, i64)>, upper: i64, origin: Origin) -> Row {
-        Row::new(terms, row::Range::AtMost(upper), origin)
+        Row::new(terms, domain::Range::AtMost(upper), origin)
     }
 
     /// Creates an equality linear row `a^T x = value`.
     pub fn equal(terms: Vec<(column::Id, i64)>, value: i64, origin: Origin) -> Row {
-        Row::new(terms, row::Range::Equal(value), origin)
+        Row::new(terms, domain::Range::Equal(value), origin)
     }
 
     /// Creates a two-sided linear row `lower <= a^T x <= upper`.
@@ -66,8 +54,8 @@ impl Row {
         upper: i64,
         origin: Origin,
     ) -> Result<Row, RangeError> {
-        let range =
-            row::Range::between(lower, upper).map_err(|_| RangeError::Inverted { lower, upper })?;
+        let range = domain::Range::between(lower, upper)
+            .map_err(|_| RangeError::Inverted { lower, upper })?;
 
         Ok(Row::new(terms, range, origin))
     }
@@ -78,31 +66,18 @@ impl Row {
     }
 
     /// Returns the row's linear activity range.
-    pub fn range(&self) -> row::Range {
+    pub fn range(&self) -> domain::Range {
         self.range
     }
 
     /// Returns the row's linear activity range as a [`domain::Range`].
     pub fn domain_range(&self) -> domain::Range {
-        match self.range {
-            row::Range::Equal(value) => domain::Range::Equal(value),
-            row::Range::AtLeast(value) => domain::Range::AtLeast(value),
-            row::Range::AtMost(value) => domain::Range::AtMost(value),
-            row::Range::Between(between) => {
-                domain::Range::between(between.lower(), between.upper())
-                    .unwrap_or_else(|_| domain::Range::Equal(between.lower()))
-            }
-        }
+        self.range
     }
 
     /// Returns the row's `(lower, upper)` activity bounds, with `None` on any unbounded side.
     pub fn bounds(&self) -> (Option<i64>, Option<i64>) {
-        match self.range {
-            row::Range::Equal(value) => (Some(value), Some(value)),
-            row::Range::AtLeast(lower) => (Some(lower), None),
-            row::Range::AtMost(upper) => (None, Some(upper)),
-            row::Range::Between(between) => (Some(between.lower()), Some(between.upper())),
-        }
+        self.range.bounds()
     }
 
     /// Returns where this row originated.
@@ -307,12 +282,12 @@ impl Activity {
         })
     }
 
-    pub(crate) fn meets(self, range: row::Range) -> bool {
+    pub(crate) fn meets(self, range: domain::Range) -> bool {
         let (lower, upper) = match range {
-            row::Range::Equal(value) => (Some(i128::from(value)), Some(i128::from(value))),
-            row::Range::AtLeast(value) => (Some(i128::from(value)), self.upper),
-            row::Range::AtMost(value) => (self.lower, Some(i128::from(value))),
-            row::Range::Between(between) => (
+            domain::Range::Equal(value) => (Some(i128::from(value)), Some(i128::from(value))),
+            domain::Range::AtLeast(value) => (Some(i128::from(value)), self.upper),
+            domain::Range::AtMost(value) => (self.lower, Some(i128::from(value))),
+            domain::Range::Between(between) => (
                 Some(i128::from(between.lower())),
                 Some(i128::from(between.upper())),
             ),
@@ -335,8 +310,6 @@ impl Activity {
 
 #[cfg(test)]
 mod tests {
-    use milp_simplex::{coefficient, column as engine_column, row as engine_row};
-
     use crate::domain;
     use crate::model::{column, row};
 
@@ -389,7 +362,7 @@ mod tests {
         let continuous = column::Integrality::Continuous;
 
         vec![
-            column::Column::new(engine_column::Bounds::new(0, 4).unwrap(), continuous),
+            column::Column::new(domain::Bounds::new(0, 4).unwrap(), continuous),
             column::Column::sided(column::Side::Free, column::Side::Finite(2), continuous).unwrap(),
             column::Column::sided(column::Side::Free, column::Side::Free, continuous).unwrap(),
         ]
@@ -406,9 +379,9 @@ mod tests {
                 upper: Some(0)
             }
         );
-        assert!(activity.meets(engine_row::Range::AtMost(-12)));
-        assert!(!activity.meets(engine_row::Range::AtMost(-13)));
-        assert!(!activity.meets(engine_row::Range::AtLeast(1)));
+        assert!(activity.meets(domain::Range::AtMost(-12)));
+        assert!(!activity.meets(domain::Range::AtMost(-13)));
+        assert!(!activity.meets(domain::Range::AtLeast(1)));
     }
 
     #[test]
@@ -431,9 +404,9 @@ mod tests {
                 upper: None
             }
         );
-        assert!(up.meets(engine_row::Range::AtMost(-(1 << 60))));
-        assert!(!up.meets(engine_row::Range::AtLeast(3)));
-        assert!(down.meets(engine_row::Range::Equal(1 << 60)));
+        assert!(up.meets(domain::Range::AtMost(-(1 << 60))));
+        assert!(!up.meets(domain::Range::AtLeast(3)));
+        assert!(down.meets(domain::Range::Equal(1 << 60)));
     }
 
     #[test]
@@ -450,8 +423,8 @@ mod tests {
     }
 
     #[test]
-    fn coefficient_limit_matches_engine_limit() {
-        assert_eq!(row::Row::COEFFICIENT_LIMIT, coefficient::Coefficient::LIMIT);
+    fn coefficient_limit_matches_domain_limit() {
+        assert_eq!(row::Row::COEFFICIENT_LIMIT, domain::Coefficient::LIMIT);
         assert_eq!(row::Row::COEFFICIENT_LIMIT, 1_i64 << 46);
     }
 
@@ -463,19 +436,19 @@ mod tests {
         let lower = row::Row::at_least(terms.clone(), 3, origin);
         assert_eq!(lower.terms(), terms.as_slice());
         assert_eq!(lower.origin(), origin);
-        assert_eq!(lower.range(), engine_row::Range::AtLeast(3));
+        assert_eq!(lower.range(), domain::Range::AtLeast(3));
         assert_eq!(lower.bounds(), (Some(3), None));
 
         let upper = row::Row::at_most(terms.clone(), -5, origin);
-        assert_eq!(upper.range(), engine_row::Range::AtMost(-5));
+        assert_eq!(upper.range(), domain::Range::AtMost(-5));
         assert_eq!(upper.bounds(), (None, Some(-5)));
 
         let equal = row::Row::equal(terms.clone(), 0, origin);
-        assert_eq!(equal.range(), engine_row::Range::Equal(0));
+        assert_eq!(equal.range(), domain::Range::Equal(0));
         assert_eq!(equal.bounds(), (Some(0), Some(0)));
 
         let between = row::Row::between(terms.clone(), -2, 4, origin).unwrap();
-        assert_eq!(between.range(), engine_row::Range::between(-2, 4).unwrap());
+        assert_eq!(between.range(), domain::Range::between(-2, 4).unwrap());
         assert_eq!(between.bounds(), (Some(-2), Some(4)));
 
         let point = row::Row::between(terms.clone(), 6, 6, origin).unwrap();

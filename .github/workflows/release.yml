@@ -44,7 +44,7 @@ jobs:
         run: |
           set -euo pipefail
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "milp") | .version')
-          order=(milp-exact milp-format milp-simplex milp-core milp-search milp)
+          order=(milp-exact milp-core milp-simplex milp-format milp-lp milp-presolve milp-cuts milp-mip milp)
           todo=()
           for name in "${order[@]}"; do
             # Sparse index path for crate names of 4 or more characters.

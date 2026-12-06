@@ -1,18 +1,191 @@
 //! Construction, cut management, holdouts, and basis/crossover state for [`node::NodeLp`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::sync::Arc;
 
-use milp_core::model::{column as model_col, level as model_level, problem, row as model_row};
+use milp_core::model::{
+    column as model_col, level as model_level, objective as model_obj, problem, row as model_row,
+};
 use milp_core::space::{node as space_node, validity};
 use milp_core::{domain, invariant as core_invariant, row_origin};
+use milp_simplex::model as simplex_model;
+use milp_simplex::model::builder as simplex_builder;
 use milp_simplex::{
     bound as simplex_bound, column as simplex_column, cut as simplex_cut, engine as simplex_engine,
-    row as simplex_row, term as simplex_term,
+    objective as simplex_obj, row as simplex_row, term as simplex_term,
 };
 
 use crate::node::{cuts, solve};
 use crate::{basis, node, solver};
+
+/// Mapping from problem column, row, and objective identifiers to simplex engine identifiers.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+pub(crate) struct EngineIds {
+    columns: Vec<simplex_column::Id>,
+    rows: Vec<Option<simplex_row::Id>>,
+    objectives: Vec<simplex_obj::Id>,
+}
+
+impl EngineIds {
+    pub(crate) fn new(
+        columns: Vec<simplex_column::Id>,
+        rows: Vec<Option<simplex_row::Id>>,
+        objectives: Vec<simplex_obj::Id>,
+    ) -> Self {
+        Self {
+            columns,
+            rows,
+            objectives,
+        }
+    }
+
+    pub(crate) fn column(&self, id: model_col::Id) -> Option<simplex_column::Id> {
+        self.columns.get(id.slot()).copied()
+    }
+
+    pub(crate) fn row(&self, id: model_row::Id) -> Option<simplex_row::Id> {
+        self.rows.get(id.slot()).copied().flatten()
+    }
+
+    pub(crate) fn objective(&self, id: model_obj::Id) -> Option<simplex_obj::Id> {
+        self.objectives.get(id.slot()).copied()
+    }
+
+    pub(crate) fn columns(&self) -> &[simplex_column::Id] {
+        &self.columns
+    }
+}
+
+impl fmt::Debug for EngineIds {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let rows: Vec<&dyn fmt::Debug> = self
+            .rows
+            .iter()
+            .map(|id| match id {
+                Some(id) => id as &dyn fmt::Debug,
+                None => &None::<simplex_row::Id> as &dyn fmt::Debug,
+            })
+            .collect();
+
+        f.debug_struct("EngineIds")
+            .field("columns", &self.columns)
+            .field("rows", &rows)
+            .field("objectives", &self.objectives)
+            .finish()
+    }
+}
+
+pub(crate) fn lower_problem_without(
+    problem: &problem::MipProblem,
+    out: &[model_row::Id],
+) -> Result<(simplex_model::Model, EngineIds), problem::Error> {
+    let out: BTreeSet<model_row::Id> = out.iter().copied().collect();
+    let mut built = simplex_builder::Builder::new();
+    let steered = if problem.boxed() {
+        Vec::new()
+    } else {
+        problem.steering_bounds()
+    };
+    let to_simplex_bounds = |b: domain::Bounds| {
+        simplex_column::Bounds::new(b.lower(), b.upper()).map_err(|_| problem::Error::Engine)
+    };
+    let to_simplex_range = |r: domain::Range| -> Result<simplex_row::Range, problem::Error> {
+        match r {
+            domain::Range::Equal(v) => Ok(simplex_row::Range::Equal(v)),
+            domain::Range::AtLeast(v) => Ok(simplex_row::Range::AtLeast(v)),
+            domain::Range::AtMost(v) => Ok(simplex_row::Range::AtMost(v)),
+            domain::Range::Between(b) => simplex_row::Range::between(b.lower(), b.upper())
+                .map_err(|_| problem::Error::Engine),
+        }
+    };
+    let col_ids = problem
+        .columns()
+        .iter()
+        .map(|(id, listed)| {
+            let pushed = if problem.boxed() || listed.finite().is_some() {
+                built.column(to_simplex_bounds(listed.bounds())?)
+            } else {
+                let bounds = steered
+                    .get(id.slot())
+                    .copied()
+                    .ok_or(problem::Error::Engine)?
+                    .map_err(|_| problem::Error::Engine)?;
+                built.steered(
+                    to_simplex_bounds(bounds)?,
+                    simplex_column::Steering {
+                        lower: listed.lower().is_free(),
+                        upper: listed.upper().is_free(),
+                    },
+                )
+            };
+
+            pushed.map_err(|_| problem::Error::Engine)
+        })
+        .collect::<Result<Vec<simplex_column::Id>, _>>()?;
+    let terms = |listed: &[(model_col::Id, i64)]| {
+        let resolved = simplex_term::Terms::from_values(
+            listed
+                .iter()
+                .filter_map(|(id, value)| col_ids.get(id.slot()).map(|col| (*col, *value))),
+        )
+        .map_err(|_| problem::Error::Engine)?;
+
+        match resolved.len() == listed.len() {
+            true => Ok(resolved),
+            false => Err(problem::Error::Engine),
+        }
+    };
+
+    let mut rows = Vec::with_capacity(problem.rows().len());
+    for (id, listed) in problem.rows().iter() {
+        let terms = terms(listed.terms())?;
+        if out.contains(&id) {
+            rows.push(None);
+            continue;
+        }
+        match built.row(terms, to_simplex_range(listed.domain_range())?) {
+            Ok(id) => rows.push(Some(id)),
+            Err(simplex_builder::Error::UnreachableRange { .. }) if problem.boxed() => {
+                return Err(problem::Error::Unreachable);
+            }
+            Err(_) => return Err(problem::Error::Engine),
+        }
+    }
+    let single_level =
+        problem.objectives().levels().count() <= 1 && problem.objectives().objectives().len() == 1;
+    let objectives = problem
+        .objectives()
+        .objectives()
+        .iter()
+        .map(|obj| terms(obj.terms()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (built, engine) = match built.objectives(objectives) {
+        Ok(pair) => pair,
+        Err(rejected)
+            if single_level
+                && matches!(
+                    rejected.error(),
+                    simplex_builder::Error::ObjectiveNotRepresentable { .. }
+                ) =>
+        {
+            let first = problem
+                .objectives()
+                .objectives()
+                .first()
+                .ok_or(problem::Error::Engine)?;
+            let first_terms = terms(first.terms())?;
+            let (built, id) = rejected
+                .into_builder()
+                .lp_objective(first_terms)
+                .map_err(|_| problem::Error::Engine)?;
+            (built, vec![id])
+        }
+        Err(_) => return Err(problem::Error::Engine),
+    };
+
+    Ok((built.build(), EngineIds::new(col_ids, rows, engine)))
+}
 
 impl node::NodeLp {
     /// Constructs a [`node::NodeLp`] over `problem` with all problem rows active.
@@ -31,14 +204,12 @@ impl node::NodeLp {
         options: solver::LpOptions,
     ) -> Result<Self, node::NodeError> {
         let (built, engine_ids) =
-            problem
-                .engine_without(holdouts)
-                .map_err(|err| node::NodeError::Lowering {
-                    reason: match err {
-                        problem::Error::Unreachable => "unreachable finite row",
-                        _ => "engine rejected lowered problem",
-                    },
-                })?;
+            lower_problem_without(&problem, holdouts).map_err(|err| node::NodeError::Lowering {
+                reason: match err {
+                    problem::Error::Unreachable => "unreachable finite row",
+                    _ => "engine rejected lowered problem",
+                },
+            })?;
         let num_rows = usize::try_from(built.rows()).unwrap_or(usize::MAX);
         let settings = solve::build_node_settings(options, num_rows);
         let engine = simplex_engine::Engine::new(Arc::new(built), settings);
@@ -351,5 +522,161 @@ impl node::NodeLp {
     /// Restores adaptive simplex selectors from `snapshot`.
     pub fn restore_crossover(&mut self, snapshot: &basis::CrossoverSnapshot) {
         self.engine.restore_crossover(snapshot.as_simplex());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::domain;
+    use milp_core::model::{builder, column, key, level, problem, row};
+    use milp_simplex::{bound as simplex_bound, column as simplex_column};
+
+    use crate::node::manage;
+
+    fn paired(pairs: &[(u32, u32)]) -> problem::MipProblem {
+        let mut built = builder::Builder::new();
+        for _ in 0..3 {
+            built
+                .column(
+                    domain::Bounds::new(0, 4).unwrap(),
+                    column::Integrality::Integer,
+                )
+                .unwrap();
+        }
+        let col = column::Id::new;
+        for (slot, (first, second)) in pairs.iter().enumerate() {
+            built
+                .row(
+                    vec![(col(*first), 1), (col(*second), 1)],
+                    domain::Range::AtMost(5),
+                    row::Origin::Model(row::Tag::new(u32::try_from(slot).unwrap_or(u32::MAX))),
+                )
+                .unwrap();
+        }
+        let objective = built.objective(vec![(col(0), 1)]).unwrap();
+        built
+            .level(level::Level::new(
+                objective,
+                0,
+                Some(1),
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+
+        built.build()
+    }
+
+    #[test]
+    fn lowered_engine_model_without_a_row_matches_model_without_it() {
+        let whole = paired(&[(0, 1), (1, 2), (0, 2)]);
+        let less = paired(&[(0, 1), (0, 2)]);
+        let out = row::Id::new(1);
+
+        let (model, ids) = manage::lower_problem_without(&whole, &[out]).unwrap();
+        let (expected, least) = manage::lower_problem_without(&less, &[]).unwrap();
+        assert_eq!(model.rows(), expected.rows());
+        assert_eq!(model.columns(), expected.columns());
+        assert_eq!(ids.row(out), None);
+        assert_eq!(ids.row(row::Id::new(0)), least.row(row::Id::new(0)));
+        assert_eq!(ids.row(row::Id::new(2)), least.row(row::Id::new(1)));
+        assert_eq!(ids.columns(), least.columns());
+        assert_eq!(
+            format!("{ids:?}").replace(", None", ""),
+            format!("{least:?}")
+        );
+
+        let (model, ids) = manage::lower_problem_without(&whole, &[]).unwrap();
+        let (expected, all) = manage::lower_problem_without(&whole, &[]).unwrap();
+        assert_eq!(model.rows(), expected.rows());
+        assert_eq!(ids, all);
+        assert_eq!(format!("{ids:?}"), format!("{all:?}"));
+
+        let keyed = whole
+            .clone()
+            .keyed(key::Keys::new(
+                vec![Some(key::Key::new(7)), Some(key::Key::new(8)), None],
+                vec![None, Some(key::Key::new(2)), None],
+            ))
+            .unwrap();
+        assert_eq!(
+            format!(
+                "{:?}",
+                manage::lower_problem_without(&keyed, &[]).unwrap().1
+            ),
+            format!("{all:?}")
+        );
+    }
+
+    fn free_problem(rows: &[(i64, i64, domain::Range)]) -> problem::MipProblem {
+        let mut built = builder::Builder::new();
+        let free_col = column::Column::sided(
+            column::Side::Free,
+            column::Side::Free,
+            column::Integrality::Continuous,
+        )
+        .unwrap();
+        let x = built.sided(free_col).unwrap();
+        let y = built
+            .column(
+                domain::Bounds::new(0, 4).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        for (slot, (on_x, on_y, range)) in rows.iter().enumerate() {
+            built
+                .row(
+                    [(x, *on_x), (y, *on_y)]
+                        .into_iter()
+                        .filter(|(_, value)| *value != 0)
+                        .collect(),
+                    *range,
+                    row::Origin::Model(row::Tag::new(u32::try_from(slot).unwrap_or(u32::MAX))),
+                )
+                .unwrap();
+        }
+        let objective = built.objective(vec![(x, 1)]).unwrap();
+        built
+            .level(level::Level::new(
+                objective,
+                0,
+                Some(1),
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+
+        built.build()
+    }
+
+    #[test]
+    fn steering_sides_are_forwarded_and_free_sides_stay_reachable() {
+        let problem = free_problem(&[
+            (1 << 39, 0, domain::Range::AtMost(0)),
+            (1, 0, domain::Range::AtMost(-(1 << 20))),
+        ]);
+        assert!(manage::lower_problem_without(&problem, &[]).is_ok());
+
+        let problem = free_problem(&[(1, 1, domain::Range::AtMost(5))]);
+        let (model, ids) = manage::lower_problem_without(&problem, &[]).unwrap();
+        let mut columns = problem
+            .columns()
+            .iter()
+            .map(|(id, _)| ids.column(id).unwrap());
+        let (x, y) = (columns.next().unwrap(), columns.next().unwrap());
+
+        assert_eq!(
+            model.steering(simplex_bound::Target::Column(x)),
+            Some(simplex_column::Steering {
+                lower: true,
+                upper: true
+            })
+        );
+        assert_eq!(
+            model.steering(simplex_bound::Target::Column(y)),
+            Some(simplex_column::Steering::NONE)
+        );
     }
 }

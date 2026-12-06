@@ -690,6 +690,7 @@ dependencies = [
  "flate2",
  "insta",
  "milp",
+ "milp-core",
  "milp-exact",
  "milp-format",
  "serde_json",
@@ -701,7 +702,6 @@ name = "milp-core"
 version = "0.1.0-dev"
 dependencies = [
  "milp-exact",
- "milp-simplex",
  "num-bigint",
  "num-rational",
  "num-traits",
@@ -740,6 +740,7 @@ name = "milp-format"
 version = "0.1.0-dev"
 dependencies = [
  "flate2",
+ "milp-core",
  "milp-exact",
  "num-bigint",
  "num-integer",
@@ -800,27 +801,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "milp-search"
-version = "0.1.0-dev"
-dependencies = [
- "milp-core",
- "milp-format",
- "milp-simplex",
- "num-bigint",
- "num-integer",
- "num-rational",
- "num-traits",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "tracing",
-]
-
-[[package]]
 name = "milp-simplex"
 version = "0.1.0-dev"
 dependencies = [
+ "milp-core",
  "milp-exact",
  "proptest",
  "rand 0.8.8",

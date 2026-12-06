@@ -10,7 +10,7 @@ use num_traits::ToPrimitive as _;
 use milp_core::{check, clock, raw, scale};
 use milp_exact::decimal;
 use milp_format::mps;
-use milp_lp::{mps as lp_mps, solver as lp_solver};
+use milp_lp::solver as lp_solver;
 use milp_testkit::manifest;
 const NETLIB_PIVOT_BUDGET: u32 = 1_000_000;
 
@@ -64,7 +64,7 @@ pub fn run_instance(
     let orig_rows = parsed.rows().len();
     let orig_cols = parsed.columns().len();
 
-    let mut raw_model = match lp_mps::to_raw(&parsed) {
+    let mut raw_model = match mps::to_raw(&parsed) {
         Ok(m) => m,
         Err(err) => {
             return make_row(

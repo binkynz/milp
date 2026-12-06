@@ -3,14 +3,14 @@
 
 use std::collections::BTreeMap;
 
-use milp_core::model::{column as model_col, ids, row as model_row};
+use milp_core::model::{column as model_col, row as model_row};
 use milp_core::{domain, invariant as core_invariant, row_origin};
 use milp_simplex::{
     column as simplex_column, iterate as simplex_iterate, row as simplex_row,
     tableau as simplex_tableau,
 };
 
-use crate::node::cuts;
+use crate::node::{cuts, manage};
 use crate::{basis, node};
 
 /// Whether a bound side on [`node::NodeLp`] rests on an exact domain bound or an internal
@@ -116,14 +116,14 @@ impl TableauHeaderEntry {
 /// problem/trail arithmetic.
 pub struct NodeIterate<'e> {
     iterate: simplex_iterate::Iterate<'e>,
-    ids: &'e ids::EngineIds,
+    ids: &'e manage::EngineIds,
     cuts: &'e cuts::CutTable,
 }
 
 impl<'e> NodeIterate<'e> {
     pub(crate) fn new(
         iterate: simplex_iterate::Iterate<'e>,
-        ids: &'e ids::EngineIds,
+        ids: &'e manage::EngineIds,
         cuts: &'e cuts::CutTable,
     ) -> Self {
         Self { iterate, ids, cuts }
@@ -207,7 +207,7 @@ pub struct NodeTableau<'e> {
     positions: Vec<simplex_tableau::Position<'e>>,
     basics: Vec<TableauBasic>,
     weights: Vec<Option<f64>>,
-    ids: &'e ids::EngineIds,
+    ids: &'e manage::EngineIds,
     cuts: &'e cuts::CutTable,
     engine_to_problem_col: &'e BTreeMap<simplex_column::Id, model_col::Id>,
     engine_to_problem_row: &'e BTreeMap<simplex_row::Id, model_row::Id>,
@@ -216,7 +216,7 @@ pub struct NodeTableau<'e> {
 impl<'e> NodeTableau<'e> {
     pub(crate) fn new(
         tableau: simplex_tableau::Tableau<'e>,
-        ids: &'e ids::EngineIds,
+        ids: &'e manage::EngineIds,
         cuts: &'e cuts::CutTable,
         engine_to_problem_col: &'e BTreeMap<simplex_column::Id, model_col::Id>,
         engine_to_problem_row: &'e BTreeMap<simplex_row::Id, model_row::Id>,

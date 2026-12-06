@@ -12,18 +12,18 @@ use crate::factor;
 use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::state::partition;
-use crate::{index, invariant, scale, state, tolerance};
+use crate::{invariant, scale, slot, state, tolerance};
 
 // The scattered vectors one iteration solves into, allocated once per engine.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Workspace {
-    rho: scattered::Scattered<index::Row>,
-    unit: scattered::Scattered<index::Position>,
-    row: scattered::Scattered<index::Var>,
-    column: scattered::Scattered<index::Position>,
-    tau: scattered::Scattered<index::Position>,
-    flip: scattered::Scattered<index::Position>,
-    rhs: scattered::Scattered<index::Row>,
+    rho: scattered::Scattered<slot::Row>,
+    unit: scattered::Scattered<slot::Position>,
+    row: scattered::Scattered<slot::Var>,
+    column: scattered::Scattered<slot::Position>,
+    tau: scattered::Scattered<slot::Position>,
+    flip: scattered::Scattered<slot::Position>,
+    rhs: scattered::Scattered<slot::Row>,
     rho_bits: Vec<u64>,
     priced: u64,
 }
@@ -46,38 +46,38 @@ impl Workspace {
     }
 
     // ρ_r = B⁻ᵀe_r.
-    pub(crate) fn rho(&self) -> &scattered::Scattered<index::Row> {
+    pub(crate) fn rho(&self) -> &scattered::Scattered<slot::Row> {
         &self.rho
     }
 
     // α_r = ρ_rᵀ[A −I].
-    pub(crate) fn row(&self) -> &scattered::Scattered<index::Var> {
+    pub(crate) fn row(&self) -> &scattered::Scattered<slot::Var> {
         &self.row
     }
 
-    pub(crate) fn row_mut(&mut self) -> &mut scattered::Scattered<index::Var> {
+    pub(crate) fn row_mut(&mut self) -> &mut scattered::Scattered<slot::Var> {
         &mut self.row
     }
 
     // α_q = B⁻¹a_q.
-    pub(crate) fn column(&self) -> &scattered::Scattered<index::Position> {
+    pub(crate) fn column(&self) -> &scattered::Scattered<slot::Position> {
         &self.column
     }
 
     // τ = B⁻¹ρ_r.
-    pub(crate) fn tau(&self) -> &scattered::Scattered<index::Position> {
+    pub(crate) fn tau(&self) -> &scattered::Scattered<slot::Position> {
         &self.tau
     }
 
     // B⁻¹ Σ a_j Δx_j over the flipped nonbasics.
-    pub(crate) fn flip(&self) -> &scattered::Scattered<index::Position> {
+    pub(crate) fn flip(&self) -> &scattered::Scattered<slot::Position> {
         &self.flip
     }
 
     pub(crate) fn btran_unit(
         &mut self,
         inverse: &mut inverse::Inverse,
-        position: index::Position,
+        position: slot::Position,
     ) -> Result<(), invariant::Error> {
         self.unit.clear();
         self.unit.add(position, 1.0, scattered::Mode::Sparse)?;
@@ -88,7 +88,7 @@ impl Workspace {
     pub(crate) fn btran_tableau(
         &mut self,
         inverse: &mut inverse::Inverse,
-        position: index::Position,
+        position: slot::Position,
     ) -> Result<(), invariant::Error> {
         self.unit.clear();
         self.unit.add(position, 1.0, scattered::Mode::Sparse)?;
@@ -195,7 +195,7 @@ impl Workspace {
         &mut self,
         inverse: &mut inverse::Inverse,
         scaling: &scale::Scaling,
-        entering: index::Var,
+        entering: slot::Var,
     ) -> Result<(), invariant::Error> {
         self.rhs.clear();
         scaling.add_column(entering, 1.0, &mut self.rhs)?;
@@ -243,7 +243,7 @@ impl Workspace {
         inverse: &mut inverse::Inverse,
         scaling: &scale::Scaling,
         state: &state::State,
-        flips: &[index::Var],
+        flips: &[slot::Var],
     ) -> Result<(), invariant::Error> {
         self.rhs.clear();
         for &var in flips {
@@ -436,7 +436,7 @@ impl Workspace {
                 }
                 if hit && (sum.abs() >= tolerance::ZERO || sum.is_nan()) {
                     *row_values.get_mut(column as usize).ok_or(missing)? = sum;
-                    row_index.push(index::Var::from_slot(column));
+                    row_index.push(slot::Var::from_slot(column));
                 }
             }
 
@@ -458,7 +458,7 @@ impl Workspace {
         }
 
         for column in 0..scaling.structurals() {
-            let var = index::Var::from_slot(column);
+            let var = slot::Var::from_slot(column);
             self.priced += 1;
             if partition.is_basic(var)? {
                 continue;

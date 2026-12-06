@@ -4,8 +4,6 @@
 //!
 //! - M. W. P. Savelsbergh (1994). Preprocessing and probing techniques for mixed integer programming problems. ORSA Journal on Computing 6(4):445-454.
 
-use milp_simplex::{column as engine_column, row as engine_row};
-
 use crate::model::{annotation, column, indicator, level, objective, priority, problem, row, tie};
 use crate::{domain, invariant};
 
@@ -34,7 +32,7 @@ impl Builder {
     /// Adds a finite-bounded column and returns its [`column::Id`].
     pub fn column(
         &mut self,
-        bounds: engine_column::Bounds,
+        bounds: domain::Bounds,
         integrality: column::Integrality,
     ) -> Result<column::Id, invariant::Error> {
         let slot = u32::try_from(self.columns.len())
@@ -50,12 +48,7 @@ impl Builder {
         bounds: domain::Bounds,
         integrality: column::Integrality,
     ) -> Result<column::Id, invariant::Error> {
-        let slot = u32::try_from(self.columns.len())
-            .map_err(|_| invariant::Error::new(&"builder::column_domain"))?;
-
-        self.columns
-            .push(column::Column::from_domain(bounds, integrality));
-        Ok(column::Id::new(slot))
+        self.column(bounds, integrality)
     }
 
     /// Adds a column constructed via [`column::Column::sided`] (which may have free sides).
@@ -83,7 +76,7 @@ impl Builder {
     pub fn row(
         &mut self,
         terms: Vec<(column::Id, i64)>,
-        range: engine_row::Range,
+        range: domain::Range,
         origin: row::Origin,
     ) -> Result<row::Id, Error> {
         let at = || invariant::Error::new(&"builder::row");
@@ -172,7 +165,7 @@ impl Builder {
         let stated = self.rows.get(row.slot()).ok_or_else(at)?;
         let switch = self.columns.get(literal.slot()).ok_or_else(at)?;
         let held = self.columns.get(forced.slot()).ok_or_else(at)?;
-        let engine_row::Range::AtMost(scale) = stated.range() else {
+        let domain::Range::AtMost(scale) = stated.range() else {
             return Err(at());
         };
         let binary = switch.integrality() == column::Integrality::Integer
@@ -285,8 +278,6 @@ pub enum Error {
 
 #[cfg(test)]
 mod tests {
-    use milp_simplex::{column as engine_column, row as engine_row};
-
     use crate::domain;
     use crate::model::{annotation, builder, column, priority, row, tie};
 
@@ -298,12 +289,8 @@ mod tests {
     #[test]
     fn a_row_whose_activity_passes_i128_is_an_invariant_fault_not_unreachable() {
         let mut builder = builder::Builder::new();
-        let low = engine_column::Bounds::new(-engine_column::Bounds::LIMIT, 0).unwrap();
-        let high = engine_column::Bounds::new(
-            engine_column::Bounds::LIMIT - 1,
-            engine_column::Bounds::LIMIT,
-        )
-        .unwrap();
+        let low = domain::Bounds::new(-domain::Bounds::LIMIT, 0).unwrap();
+        let high = domain::Bounds::new(domain::Bounds::LIMIT - 1, domain::Bounds::LIMIT).unwrap();
         let terms: Vec<(column::Id, i64)> = (0..CARRIED)
             .map(|_| low)
             .chain((0..LIFTED).map(|_| high))
@@ -317,7 +304,7 @@ mod tests {
 
         let refused = builder.row(
             terms,
-            engine_row::Range::AtMost(0),
+            domain::Range::AtMost(0),
             row::Origin::Model(row::Tag::new(0)),
         );
 
@@ -327,17 +314,17 @@ mod tests {
     #[test]
     fn a_row_out_of_reach_of_its_boxes_is_unreachable() {
         let mut builder = builder::Builder::new();
-        let unit = engine_column::Bounds::new(0, 1).unwrap();
+        let unit = domain::Bounds::new(0, 1).unwrap();
         let id = builder.column(unit, column::Integrality::Integer).unwrap();
 
         let refused = builder.row(
             vec![(id, 3)],
-            engine_row::Range::AtLeast(4),
+            domain::Range::AtLeast(4),
             row::Origin::Model(row::Tag::new(0)),
         );
         let kept = builder.row(
             vec![(id, 3)],
-            engine_row::Range::AtLeast(3),
+            domain::Range::AtLeast(3),
             row::Origin::Model(row::Tag::new(1)),
         );
 
@@ -349,7 +336,7 @@ mod tests {
     #[test]
     fn a_tie_entry_on_a_continuous_column_is_refused() {
         let mut builder = builder::Builder::new();
-        let unit = engine_column::Bounds::new(0, 1).unwrap();
+        let unit = domain::Bounds::new(0, 1).unwrap();
         let continuous = builder
             .column(unit, column::Integrality::Continuous)
             .unwrap();
@@ -390,8 +377,8 @@ mod tests {
     // column and an integer one in none of these get none. With no annotations there is no order.
     #[test]
     fn the_order_is_read_from_the_patterns_when_none_is_given() {
-        let unit = engine_column::Bounds::new(0, 1).unwrap();
-        let wide = engine_column::Bounds::new(0, 4).unwrap();
+        let unit = domain::Bounds::new(0, 1).unwrap();
+        let wide = domain::Bounds::new(0, 4).unwrap();
         let build = |annotated: bool| {
             let mut builder = builder::Builder::new();
             let mut column = |bounds, integrality| builder.column(bounds, integrality).unwrap();
@@ -405,11 +392,11 @@ mod tests {
             let rows = [
                 (
                     vec![(owned, 1), (other, 1), (chosen, -2)],
-                    engine_row::Range::Equal(0),
+                    domain::Range::Equal(0),
                 ),
-                (vec![(chosen, 1), (escape, 1)], engine_row::Range::Equal(1)),
-                (vec![(other, 1), (head, -4)], engine_row::Range::AtMost(0)),
-                (vec![(flow, 1), (loose, 1)], engine_row::Range::AtMost(3)),
+                (vec![(chosen, 1), (escape, 1)], domain::Range::Equal(1)),
+                (vec![(other, 1), (head, -4)], domain::Range::AtMost(0)),
+                (vec![(flow, 1), (loose, 1)], domain::Range::AtMost(3)),
             ];
             for (terms, range) in rows {
                 builder
@@ -462,9 +449,9 @@ mod tests {
     #[test]
     fn an_indicator_record_is_taken_only_with_the_row_that_states_it() {
         let mut built = builder::Builder::new();
-        let unit = engine_column::Bounds::new(0, 1).unwrap();
-        let wide = engine_column::Bounds::new(-3, 5).unwrap();
-        let shut = engine_column::Bounds::new(-2, 0).unwrap();
+        let unit = domain::Bounds::new(0, 1).unwrap();
+        let wide = domain::Bounds::new(-3, 5).unwrap();
+        let shut = domain::Bounds::new(-2, 0).unwrap();
         let mut column = |bounds, kind| built.column(bounds, kind).unwrap();
         let literal = column(unit, column::Integrality::Integer);
         let forced = column(wide, column::Integrality::Continuous);
@@ -472,7 +459,7 @@ mod tests {
         let relaxed = column(unit, column::Integrality::Continuous);
         let closed = column(shut, column::Integrality::Continuous);
         let two = column(
-            engine_column::Bounds::new(0, 2).unwrap(),
+            domain::Bounds::new(0, 2).unwrap(),
             column::Integrality::Integer,
         );
         let mut row = |terms: Vec<(column::Id, i64)>, range| {
@@ -480,89 +467,62 @@ mod tests {
                 .row(terms, range, row::Origin::Model(row::Tag::new(0)))
                 .unwrap()
         };
-        let exact = row(
-            vec![(literal, 5), (forced, 1)],
-            engine_row::Range::AtMost(5),
-        );
-        let wider = row(
-            vec![(forced, 1), (literal, 7)],
-            engine_row::Range::AtMost(7),
-        );
-        let integer = row(
-            vec![(literal, 5), (general, 1)],
-            engine_row::Range::AtMost(5),
-        );
+        let exact = row(vec![(literal, 5), (forced, 1)], domain::Range::AtMost(5));
+        let wider = row(vec![(forced, 1), (literal, 7)], domain::Range::AtMost(7));
+        let integer = row(vec![(literal, 5), (general, 1)], domain::Range::AtMost(5));
         let refusals = [
             (
                 literal,
                 forced,
-                row(
-                    vec![(literal, 4), (forced, 1)],
-                    engine_row::Range::AtMost(4),
-                ),
+                row(vec![(literal, 4), (forced, 1)], domain::Range::AtMost(4)),
             ),
             (
                 literal,
                 forced,
-                row(
-                    vec![(literal, 5), (forced, 1)],
-                    engine_row::Range::AtMost(6),
-                ),
+                row(vec![(literal, 5), (forced, 1)], domain::Range::AtMost(6)),
             ),
             (
                 literal,
                 forced,
-                row(
-                    vec![(literal, 5), (forced, 2)],
-                    engine_row::Range::AtMost(5),
-                ),
+                row(vec![(literal, 5), (forced, 2)], domain::Range::AtMost(5)),
             ),
             (
                 literal,
                 forced,
-                row(
-                    vec![(literal, 5), (forced, 1)],
-                    engine_row::Range::AtLeast(0),
-                ),
+                row(vec![(literal, 5), (forced, 1)], domain::Range::AtLeast(0)),
             ),
             (
                 literal,
                 forced,
-                row(vec![(literal, 5), (forced, 1)], engine_row::Range::Equal(5)),
+                row(vec![(literal, 5), (forced, 1)], domain::Range::Equal(5)),
             ),
             (
                 literal,
                 forced,
                 row(
                     vec![(literal, 5), (forced, 1), (general, 1)],
-                    engine_row::Range::AtMost(5),
+                    domain::Range::AtMost(5),
                 ),
             ),
             (
                 literal,
                 forced,
-                row(vec![(forced, 1)], engine_row::Range::AtMost(5)),
+                row(vec![(forced, 1)], domain::Range::AtMost(5)),
             ),
             (
                 two,
                 forced,
-                row(vec![(forced, 1), (two, 5)], engine_row::Range::AtMost(5)),
+                row(vec![(forced, 1), (two, 5)], domain::Range::AtMost(5)),
             ),
             (
                 relaxed,
                 forced,
-                row(
-                    vec![(forced, 1), (relaxed, 5)],
-                    engine_row::Range::AtMost(5),
-                ),
+                row(vec![(forced, 1), (relaxed, 5)], domain::Range::AtMost(5)),
             ),
             (
                 literal,
                 closed,
-                row(
-                    vec![(literal, 1), (closed, 1)],
-                    engine_row::Range::AtMost(1),
-                ),
+                row(vec![(literal, 1), (closed, 1)], domain::Range::AtMost(1)),
             ),
             (literal, forced, row::Id::new(99)),
             (forced, literal, exact),
@@ -608,20 +568,20 @@ mod tests {
             let mut built = builder::Builder::new();
             let literal = built
                 .column(
-                    engine_column::Bounds::new(0, 1).unwrap(),
+                    domain::Bounds::new(0, 1).unwrap(),
                     column::Integrality::Integer,
                 )
                 .unwrap();
             let forced = built
                 .column(
-                    engine_column::Bounds::new(lower, upper).unwrap(),
+                    domain::Bounds::new(lower, upper).unwrap(),
                     column::Integrality::Integer,
                 )
                 .unwrap();
             let row = built
                 .row(
                     vec![(forced, 1), (literal, scale)],
-                    engine_row::Range::AtMost(scale),
+                    domain::Range::AtMost(scale),
                     row::Origin::Model(row::Tag::new(0)),
                 )
                 .unwrap();

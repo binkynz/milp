@@ -4,15 +4,15 @@ use crate::index::Key as _;
 use crate::model::builder::activity;
 use crate::sparse::bitmap;
 use crate::state::partition;
-use crate::{column, index, invariant, model, row, scale};
+use crate::{column, index, invariant, model, row, scale, slot};
 
 // Each variable's box in model units, and the same box in the scaled units the iterations use.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Domain {
-    boxes: index::Vec<index::Var, column::Bounds>,
-    scaled: index::Vec<index::Var, Scaled>,
+    boxes: index::Vec<slot::Var, column::Bounds>,
+    scaled: index::Vec<slot::Var, Scaled>,
     // What the strict primal tolerance multiplies the loose one by, per variable.
-    strict: index::Vec<index::Var, f64>,
+    strict: index::Vec<slot::Var, f64>,
     // One bit per fixed variable (`scaled.lower == scaled.upper`), kept in lockstep with `scaled`.
     fixed: bitmap::Bitmap,
     fixed_count: u32,
@@ -39,14 +39,14 @@ pub(crate) enum Allowance {
 // box change that undo restores lands here instead of on the logical.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Rows {
-    saved: index::Vec<index::Row, Option<column::Bounds>>,
+    saved: index::Vec<slot::Row, Option<column::Bounds>>,
     structurals: u32,
     deactivated: u32,
 }
 
 impl Domain {
     pub(crate) fn new(model: &model::Model, scaling: &scale::Scaling) -> Domain {
-        let mut boxes: index::Vec<index::Var, column::Bounds> = index::Vec::new();
+        let mut boxes: index::Vec<slot::Var, column::Bounds> = index::Vec::new();
         let mut scaled = index::Vec::new();
         let mut strict = index::Vec::new();
         let total = u32::try_from(
@@ -110,14 +110,14 @@ impl Domain {
         self.strict.values()
     }
 
-    pub(crate) fn get(&self, var: index::Var) -> Result<(f64, f64), invariant::Error> {
+    pub(crate) fn get(&self, var: slot::Var) -> Result<(f64, f64), invariant::Error> {
         self.scaled
             .get(var)
             .map(|scaled| (scaled.lower, scaled.upper))
             .ok_or(invariant::Error { at: "domain::get" })
     }
 
-    pub(crate) fn bounds(&self, var: index::Var) -> Result<column::Bounds, invariant::Error> {
+    pub(crate) fn bounds(&self, var: slot::Var) -> Result<column::Bounds, invariant::Error> {
         self.boxes.get(var).copied().ok_or(invariant::Error {
             at: "domain::bounds",
         })
@@ -127,7 +127,7 @@ impl Domain {
     // The scaled box is computed exactly as `new` computes it, so restoring a box restores its bits.
     pub(crate) fn set(
         &mut self,
-        var: index::Var,
+        var: slot::Var,
         bounds: column::Bounds,
         factor: f64,
     ) -> Result<(), invariant::Error> {
@@ -155,12 +155,7 @@ impl Domain {
     }
 
     // The box of a new row's logical, after every variable there is; returns that variable.
-    pub(crate) fn append(
-        &mut self,
-        bounds: column::Bounds,
-        factor: f64,
-        strict: f64,
-    ) -> index::Var {
+    pub(crate) fn append(&mut self, bounds: column::Bounds, factor: f64, strict: f64) -> slot::Var {
         let (low, high) = (bounds.lower(), bounds.upper());
         let lower = low as f64 * factor;
         let upper = high as f64 * factor;
@@ -180,7 +175,7 @@ impl Domain {
         var
     }
 
-    pub(crate) fn fixed(&self, var: index::Var) -> Result<bool, invariant::Error> {
+    pub(crate) fn fixed(&self, var: slot::Var) -> Result<bool, invariant::Error> {
         let (lower, upper) = self.get(var)?;
 
         Ok(lower == upper)
@@ -189,7 +184,7 @@ impl Domain {
     // The value a nonbasic with this status rests at; None for a basic.
     pub(crate) fn rest(
         &self,
-        var: index::Var,
+        var: slot::Var,
         status: partition::Status,
     ) -> Result<Option<f64>, invariant::Error> {
         let (lower, upper) = self.get(var)?;
@@ -217,7 +212,7 @@ impl Domain {
     // finite is never within its bounds, so it comes back as NaN rather than as feasible.
     pub(crate) fn violation(
         &self,
-        var: index::Var,
+        var: slot::Var,
         value: f64,
         allowance: Allowance,
     ) -> Result<f64, invariant::Error> {
@@ -241,7 +236,7 @@ impl Domain {
     // The change in x_j if a nonbasic with this status moved to its other bound.
     pub(crate) fn flip(
         &self,
-        var: index::Var,
+        var: slot::Var,
         status: partition::Status,
     ) -> Result<f64, invariant::Error> {
         let (lower, upper) = self.get(var)?;
@@ -258,7 +253,7 @@ impl Domain {
     // The bound nearer to `value`, the lower one on a tie.
     pub(crate) fn nearer(
         &self,
-        var: index::Var,
+        var: slot::Var,
         value: f64,
     ) -> Result<partition::Status, invariant::Error> {
         let (lower, upper) = self.get(var)?;
@@ -270,7 +265,7 @@ impl Domain {
         })
     }
 
-    pub(crate) fn boxes(&self) -> &index::Vec<index::Var, column::Bounds> {
+    pub(crate) fn boxes(&self) -> &index::Vec<slot::Var, column::Bounds> {
         &self.boxes
     }
 }
@@ -295,12 +290,12 @@ impl Rows {
         self.deactivated != 0
     }
 
-    pub(crate) fn deactivated(&self, row: index::Row) -> bool {
+    pub(crate) fn deactivated(&self, row: slot::Row) -> bool {
         self.saved.get(row).is_some_and(Option::is_some)
     }
 
     // The saved box of a deactivated row's logical; None for any other variable.
-    pub(crate) fn saved(&self, var: index::Var) -> Option<column::Bounds> {
+    pub(crate) fn saved(&self, var: slot::Var) -> Option<column::Bounds> {
         self.row(var)
             .and_then(|row| self.saved.get(row).copied().flatten())
     }
@@ -309,7 +304,7 @@ impl Rows {
     pub(crate) fn excludes(
         &self,
         partition: &partition::Partition,
-        position: index::Position,
+        position: slot::Position,
     ) -> bool {
         self.any()
             && partition
@@ -326,7 +321,7 @@ impl Rows {
         let any = self.any();
 
         (0_u32..).zip(values).map(move |(row, value)| {
-            if any && self.deactivated(index::Row::from_slot(row)) {
+            if any && self.deactivated(slot::Row::from_slot(row)) {
                 0.0
             } else {
                 value
@@ -370,7 +365,7 @@ impl Rows {
 
     pub(crate) fn deactivate(
         &mut self,
-        row: index::Row,
+        row: slot::Row,
         bounds: column::Bounds,
     ) -> Result<(), invariant::Error> {
         let saved = self.saved.get_mut(row).ok_or(invariant::Error {
@@ -385,7 +380,7 @@ impl Rows {
     // The row's own box, which it is active with again; None if it was not deactivated.
     pub(crate) fn reactivate(
         &mut self,
-        row: index::Row,
+        row: slot::Row,
     ) -> Result<Option<column::Bounds>, invariant::Error> {
         let saved = self.saved.get_mut(row).ok_or(invariant::Error {
             at: "rows::reactivate",
@@ -400,7 +395,7 @@ impl Rows {
     // A deactivated logical's box as an undo restores it, kept until the row is active again.
     pub(crate) fn keep(
         &mut self,
-        var: index::Var,
+        var: slot::Var,
         bounds: column::Bounds,
     ) -> Result<(), invariant::Error> {
         let missing = invariant::Error { at: "rows::keep" };
@@ -414,10 +409,10 @@ impl Rows {
         Ok(())
     }
 
-    fn row(&self, var: index::Var) -> Option<index::Row> {
+    fn row(&self, var: slot::Var) -> Option<slot::Row> {
         u32::try_from(var.slot())
             .ok()?
             .checked_sub(self.structurals)
-            .map(index::Row::from_slot)
+            .map(slot::Row::from_slot)
     }
 }

@@ -9,7 +9,7 @@
 
 use crate::index::Key as _;
 use crate::sparse::bitmap;
-use crate::{index, invariant};
+use crate::{index, invariant, slot};
 
 // The pivots a sparse right-hand side reaches through a factor's dependency graph, found by a
 // breadth-first search, then put in the order the solve must visit them, each by its
@@ -19,11 +19,11 @@ use crate::{index, invariant};
 // not listed.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Reach {
-    mark: index::Vec<index::Row, u32>,
+    mark: index::Vec<slot::Row, u32>,
     generation: u32,
     #[cfg(test)]
-    stack: Vec<(index::Row, usize)>,
-    bfs: Vec<index::Row>,
+    stack: Vec<(slot::Row, usize)>,
+    bfs: Vec<slot::Row>,
     bfs_head: usize,
     found: Vec<u32>,
     order: bitmap::Bitmap,
@@ -107,7 +107,7 @@ impl Reach {
 
     // Marks `row` in the current exploration without enqueuing; false if already marked.
     #[inline]
-    pub(crate) fn mark_row(&mut self, row: index::Row) -> Result<bool, invariant::Error> {
+    pub(crate) fn mark_row(&mut self, row: slot::Row) -> Result<bool, invariant::Error> {
         let mark = self
             .mark
             .get_mut(row)
@@ -121,7 +121,7 @@ impl Reach {
 
     // Marks `row` in the current exploration and enqueues it if not yet seen.
     #[inline]
-    pub(crate) fn try_mark(&mut self, row: index::Row) -> Result<bool, invariant::Error> {
+    pub(crate) fn try_mark(&mut self, row: slot::Row) -> Result<bool, invariant::Error> {
         if !self.mark_row(row)? {
             return Ok(false);
         }
@@ -132,7 +132,7 @@ impl Reach {
     // Enqueues a raw slot key into the breadth-first queue.
     #[inline]
     pub(crate) fn push_bfs_slot(&mut self, slot: usize) {
-        self.bfs.push(index::Row::from_slot(
+        self.bfs.push(slot::Row::from_slot(
             u32::try_from(slot).unwrap_or(u32::MAX),
         ));
     }
@@ -145,7 +145,7 @@ impl Reach {
 
     // Next row to expand in the breadth-first exploration.
     #[inline]
-    pub(crate) fn pop_row(&mut self) -> Option<index::Row> {
+    pub(crate) fn pop_row(&mut self) -> Option<slot::Row> {
         let Some(&row) = self.bfs.get(self.bfs_head) else {
             self.bfs.clear();
             self.bfs_head = 0;
@@ -168,9 +168,9 @@ impl Reach {
     #[cfg(test)]
     pub(crate) fn explore(
         &mut self,
-        starts: impl Iterator<Item = index::Row>,
-        neighbour: impl Fn(index::Row, usize) -> Result<Option<index::Row>, invariant::Error>,
-        place: impl Fn(index::Row) -> Result<Option<u32>, invariant::Error>,
+        starts: impl Iterator<Item = slot::Row>,
+        neighbour: impl Fn(slot::Row, usize) -> Result<Option<slot::Row>, invariant::Error>,
+        place: impl Fn(slot::Row) -> Result<Option<u32>, invariant::Error>,
     ) -> Result<u64, invariant::Error> {
         self.begin();
         self.found.clear();
@@ -252,8 +252,8 @@ impl Reach {
     #[cfg(test)]
     fn visit(
         &mut self,
-        row: index::Row,
-        place: &impl Fn(index::Row) -> Result<Option<u32>, invariant::Error>,
+        row: slot::Row,
+        place: &impl Fn(slot::Row) -> Result<Option<u32>, invariant::Error>,
     ) -> Result<bool, invariant::Error> {
         let mark = self
             .mark
@@ -501,8 +501,9 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::{Direction, Queue, Reach};
-    use crate::index::{self, Key as _};
+    use crate::index::Key as _;
     use crate::invariant;
+    use crate::slot;
 
     // A chain of rows, each reaching the next, and every row placed at its slot reversed but
     // those `unplaced` holds.
@@ -510,12 +511,12 @@ mod tests {
         reach.reset(rows);
         reach
             .explore(
-                starts.iter().map(|&slot| index::Row::from_slot(slot)),
+                starts.iter().map(|&slot| slot::Row::from_slot(slot)),
                 |row, next| {
                     let slot = u32::try_from(row.slot()).unwrap();
                     Ok::<_, invariant::Error>(
                         (next == 0 && slot % 3 == 0 && slot + 1 < rows)
-                            .then(|| index::Row::from_slot(slot + 1)),
+                            .then(|| slot::Row::from_slot(slot + 1)),
                     )
                 },
                 |row| {

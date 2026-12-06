@@ -13,11 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::state::{cost, partition};
-use crate::{index, invariant};
+use crate::{index, invariant, slot};
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Primal {
-    x: index::Vec<index::Var, f64>,
+    x: index::Vec<slot::Var, f64>,
     finiteness: Finiteness,
 }
 
@@ -37,8 +37,8 @@ pub(crate) enum Finiteness {
 // and past `limit` net-moved nonbasics recomputing x_B is cheaper, so the record is then lost.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Moved {
-    nonbasics: BTreeMap<index::Var, (f64, f64)>,
-    basics: BTreeSet<index::Var>,
+    nonbasics: BTreeMap<slot::Var, (f64, f64)>,
+    basics: BTreeSet<slot::Var>,
     tracking: Tracking,
     limit: usize,
 }
@@ -67,13 +67,13 @@ impl Primal {
         self.x.push(0.0);
     }
 
-    pub(crate) fn value(&self, var: index::Var) -> Result<f64, invariant::Error> {
+    pub(crate) fn value(&self, var: slot::Var) -> Result<f64, invariant::Error> {
         self.x.get(var).copied().ok_or(invariant::Error {
             at: "primal::value",
         })
     }
 
-    pub(crate) fn set(&mut self, var: index::Var, value: f64) -> Result<(), invariant::Error> {
+    pub(crate) fn set(&mut self, var: slot::Var, value: f64) -> Result<(), invariant::Error> {
         let slot = self
             .x
             .get_mut(var)
@@ -86,7 +86,7 @@ impl Primal {
         Ok(())
     }
 
-    pub(crate) fn add(&mut self, var: index::Var, delta: f64) -> Result<(), invariant::Error> {
+    pub(crate) fn add(&mut self, var: slot::Var, delta: f64) -> Result<(), invariant::Error> {
         let slot = self
             .x
             .get_mut(var)
@@ -163,11 +163,11 @@ impl Primal {
 
     pub(crate) fn load(
         &mut self,
-        solved: &scattered::Scattered<index::Position>,
+        solved: &scattered::Scattered<slot::Position>,
         partition: &partition::Partition,
     ) -> Result<(), invariant::Error> {
         for slot in 0..partition.rows() {
-            let position = index::Position::from_slot(slot);
+            let position = slot::Position::from_slot(slot);
             let value = solved
                 .value(position)
                 .ok_or(invariant::Error { at: "primal::load" })?;
@@ -210,7 +210,7 @@ impl Moved {
     // Records a nonbasic moving from `before` to `after`. Repeated moves on the same variable
     // keep its original value so an undo back to it removes the entry with zero drift; only
     // distinct net-moved nonbasics count against the FTRAN threshold.
-    pub(crate) fn record_nonbasic(&mut self, var: index::Var, before: f64, after: f64) {
+    pub(crate) fn record_nonbasic(&mut self, var: slot::Var, before: f64, after: f64) {
         if self.tracking == Tracking::Lost || before == after {
             return;
         }
@@ -232,7 +232,7 @@ impl Moved {
 
     // Records a basic whose box changed: x_B does not move, so this never counts against the
     // nonbasic FTRAN limit and never loses tracking.
-    pub(crate) fn record_basic(&mut self, var: index::Var) {
+    pub(crate) fn record_basic(&mut self, var: slot::Var) {
         if self.tracking == Tracking::Lost {
             return;
         }
@@ -272,14 +272,14 @@ impl Moved {
     }
 
     // Net-moved nonbasics in variable order, each with its delta from the last settled value.
-    pub(crate) fn nonbasics(&self) -> impl Iterator<Item = (index::Var, f64)> + '_ {
+    pub(crate) fn nonbasics(&self) -> impl Iterator<Item = (slot::Var, f64)> + '_ {
         self.nonbasics
             .iter()
             .map(|(&var, &(origin, current))| (var, current - origin))
     }
 
     // Basics whose own boxes changed since the last settle, in variable order.
-    pub(crate) fn basics(&self) -> impl Iterator<Item = index::Var> + '_ {
+    pub(crate) fn basics(&self) -> impl Iterator<Item = slot::Var> + '_ {
         self.basics.iter().copied()
     }
 
