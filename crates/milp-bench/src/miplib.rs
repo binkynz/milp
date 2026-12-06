@@ -15,13 +15,16 @@ use milp_format::mps;
 use milp_mip::config::types as config_types;
 use milp_mip::{config, solve};
 use milp_testkit::manifest;
+
+use crate::runner;
+
 /// Request parameters for solving a single MIPLIB 2017 benchmark instance.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug)]
 pub struct MiplibRunRequest<'a> {
     /// Directory containing downloaded `.mps.gz` files.
     pub data_dir: &'a Path,
-    /// Calibrated deterministic work budget multiplier (each unit = `441_706` ticks).
+    /// Calibrated deterministic work budget multiplier (each unit = `441_706` work units).
     pub budget_multiple: u32,
     /// Number of parallel solver worker threads (`>= 1`).
     pub threads: u16,
@@ -154,7 +157,7 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
     };
 
     let mut cfg = req.engine_config;
-    cfg.control.work.work_limit = Some(crate::calibrated_work_ticks(req.budget_multiple));
+    cfg.control.work.work_limit = Some(crate::work_unit_budget(req.budget_multiple));
     let (cfg_exec, core_exec) = if req.threads <= 1 {
         (
             config_types::ExecutionMode::Inline,
@@ -196,9 +199,11 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
         .with_raw(Arc::clone(&raw_arc), Arc::clone(&rescale))
         .with_cancel(cancel.clone());
 
-    let (lex_res, timed_out) = crate::run_with_timeout(req.timeout, &cancel, || {
+    let timed = runner::run_with_timeout(req.timeout, &cancel, || {
         solve::LexOrchestrator::new().solve(mip_problem, &cfg, &solve_opts)
     });
+    let lex_res = timed.value;
+    let timed_out = timed.outcome == runner::TimeoutOutcome::TimedOut;
 
     let lex_out = match lex_res {
         Ok(out) => out,
@@ -344,22 +349,28 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
     };
 
     crate::BenchRow {
-        suite: "miplib".to_owned(),
-        instance: entry.name.clone(),
-        group,
-        rows,
-        cols,
-        status: status.to_owned(),
-        verdict,
-        objective: fmt_rat(objective.as_ref()),
-        bound: fmt_rat(bound.as_ref()),
-        published: published_str,
-        check: check_str,
-        work: lex_out.metrics.total_raw(),
-        nodes: lex_out.metrics.nodes_processed(),
-        pivots: 0,
-        wall_ms: started.elapsed().as_millis(),
-        detail,
+        id: crate::BenchIdentity {
+            suite: "miplib".to_owned(),
+            instance: entry.name.clone(),
+            group,
+            rows,
+            cols,
+        },
+        outcome: crate::BenchOutcome {
+            status: status.to_owned(),
+            verdict,
+            objective: fmt_rat(objective.as_ref()),
+            bound: fmt_rat(bound.as_ref()),
+            published: published_str,
+            check: check_str,
+            detail,
+        },
+        stats: crate::BenchStats {
+            work: lex_out.metrics.total_raw(),
+            nodes: lex_out.metrics.nodes_processed(),
+            pivots: 0,
+            wall_ms: started.elapsed().as_millis(),
+        },
     }
 }
 
@@ -385,22 +396,28 @@ fn judge_trivial_infeasible(
     };
 
     crate::BenchRow {
-        suite: "miplib".to_owned(),
-        instance: entry.name.clone(),
-        group: group.to_owned(),
-        rows,
-        cols,
-        status: "infeasible".to_owned(),
-        verdict,
-        objective: "-".to_owned(),
-        bound: "-".to_owned(),
-        published: published_str.to_owned(),
-        check: "none".to_owned(),
-        work: 0,
-        nodes: 0,
-        pivots: 0,
-        wall_ms: started.elapsed().as_millis(),
-        detail,
+        id: crate::BenchIdentity {
+            suite: "miplib".to_owned(),
+            instance: entry.name.clone(),
+            group: group.to_owned(),
+            rows,
+            cols,
+        },
+        outcome: crate::BenchOutcome {
+            status: "infeasible".to_owned(),
+            verdict,
+            objective: "-".to_owned(),
+            bound: "-".to_owned(),
+            published: published_str.to_owned(),
+            check: "none".to_owned(),
+            detail,
+        },
+        stats: crate::BenchStats {
+            work: 0,
+            nodes: 0,
+            pivots: 0,
+            wall_ms: started.elapsed().as_millis(),
+        },
     }
 }
 
@@ -414,21 +431,27 @@ fn error_row(
     detail: String,
 ) -> crate::BenchRow {
     crate::BenchRow {
-        suite: "miplib".to_owned(),
-        instance: entry.name.clone(),
-        group: group.to_owned(),
-        rows,
-        cols,
-        status: status.to_owned(),
-        verdict: verdict.to_owned(),
-        objective: "-".to_owned(),
-        bound: "-".to_owned(),
-        published: published.to_owned(),
-        check: "none".to_owned(),
-        work: 0,
-        nodes: 0,
-        pivots: 0,
-        wall_ms: started.elapsed().as_millis(),
-        detail,
+        id: crate::BenchIdentity {
+            suite: "miplib".to_owned(),
+            instance: entry.name.clone(),
+            group: group.to_owned(),
+            rows,
+            cols,
+        },
+        outcome: crate::BenchOutcome {
+            status: status.to_owned(),
+            verdict: verdict.to_owned(),
+            objective: "-".to_owned(),
+            bound: "-".to_owned(),
+            published: published.to_owned(),
+            check: "none".to_owned(),
+            detail,
+        },
+        stats: crate::BenchStats {
+            work: 0,
+            nodes: 0,
+            pivots: 0,
+            wall_ms: started.elapsed().as_millis(),
+        },
     }
 }

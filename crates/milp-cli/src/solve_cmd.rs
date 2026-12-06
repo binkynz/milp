@@ -8,6 +8,9 @@ use std::time::Instant;
 use milp::{exact, exec, model, mps as facade_mps, options, solve};
 use milp_exact::number;
 use milp_format::{mps, sol};
+
+const MILLIS_PER_DAY: f64 = 86_400_000.0;
+
 /// Input file and dispatch mode recorded on [`SolveSummary`].
 #[non_exhaustive]
 #[derive(Clone, Debug)]
@@ -231,7 +234,7 @@ fn build_time_limit(secs: Option<f64>) -> Result<Option<options::TimeLimit>, cra
         ));
     }
     let ms_f64 = (secs * 1000.0).ceil();
-    if ms_f64 > 86_400_000.0 {
+    if ms_f64 > MILLIS_PER_DAY {
         return Err(crate::CliError::InvalidArg(
             "time limit exceeds 24 hour maximum".to_owned(),
         ));

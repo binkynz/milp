@@ -29,6 +29,7 @@ jobs:
           test ! -d crates/milp-search || { echo "crates/milp-search must remain deleted"; exit 1; }
           ! git ls-files | grep -Eq '\.(mps|mps\.gz)$' || { echo "tracked .mps/.mps.gz fixtures are forbidden"; exit 1; }
           diff -u README.md crates/milp/README.md
+          python3 scripts/check_imports.py
           bash -n scripts/tla.sh
           shopt -s nullglob
           tla_specs=(specs/*.tla)
@@ -134,7 +135,7 @@ jobs:
           done
           cargo run --profile ci -p milp-presolve --example presolve_roundtrip >/dev/null
           cargo run --profile ci -p milp-cuts --example separate_cuts >/dev/null
-          cargo run --profile ci -p milp-mip --all-features --example executive >/dev/null
+          cargo run --profile ci -p milp-mip --all-features --example solve_levels >/dev/null
           for ex in lp milp lexicographic lazy check warm_start certified mps; do
             cargo run --profile ci -p milp --all-features --example "$ex" >/dev/null
           done

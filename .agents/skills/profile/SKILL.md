@@ -18,7 +18,7 @@ target/release/milp solve path/to/instance.mps.gz --mode auto --budget 16 --json
 ```
 
 Use `--mode lp` to isolate pure dual simplex (`milp-lp` / `milp-simplex`) from branch-and-cut (`milp-mip`).
-Pass `--vipr /tmp/proof.vipr` and verify with `milp verify` to measure certification overhead.
+Pass `--vipr path/to/proof.vipr` and verify with `milp verify` to measure certification overhead.
 
 ## 2. Wall-Time Micro-Comparison with `hyperfine`
 

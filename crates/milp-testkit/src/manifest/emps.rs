@@ -438,10 +438,12 @@ impl<'t> Cursor<'t> {
         self.take()?;
 
         let mut kind = code - Self::HALF;
-        let negative = kind >= Self::SHORT;
-        if negative {
+        let sign = if kind >= Self::SHORT {
             kind -= Self::SHORT;
-        }
+            NumberSign::Negative
+        } else {
+            NumberSign::Positive
+        };
         if kind >= Self::INTEGER {
             let small = kind - Self::INTEGER;
             let value = if small >= Self::SMALL {
@@ -449,7 +451,7 @@ impl<'t> Cursor<'t> {
             } else {
                 self.continued(u64::from(small))?
             };
-            return Ok(Number::integer(negative, value));
+            return Ok(Number::integer(sign, value));
         }
 
         let exponent = i64::from(self.take()?) - Self::BIAS;
@@ -464,7 +466,7 @@ impl<'t> Cursor<'t> {
                 low = low * u64::from(Self::BASE) + digit;
             }
         }
-        Ok(Number::float(negative, high, low, exponent))
+        Ok(Number::float(sign, high, low, exponent))
     }
 
     fn continued(&mut self, first: u64) -> Result<u64, Error> {
@@ -506,6 +508,21 @@ impl<'t> Cursor<'t> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumberSign {
+    Positive,
+    Negative,
+}
+
+impl NumberSign {
+    fn prefix(self) -> &'static str {
+        match self {
+            NumberSign::Positive => "",
+            NumberSign::Negative => "-",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Number {
     text: String,
@@ -515,16 +532,16 @@ struct Number {
 impl Number {
     const WIDTH: usize = 12;
 
-    fn integer(negative: bool, value: u64) -> Number {
-        let sign = if negative { "-" } else { "" };
+    fn integer(sign: NumberSign, value: u64) -> Number {
+        let prefix = sign.prefix();
         Number {
-            text: Self::aligned(format!("{sign}{value}.")),
-            exact: format!("{sign}{value}"),
+            text: Self::aligned(format!("{prefix}{value}.")),
+            exact: format!("{prefix}{value}"),
         }
     }
 
-    fn float(negative: bool, high: u64, low: u64, exponent: i64) -> Number {
-        let sign = if negative { "-" } else { "" };
+    fn float(sign: NumberSign, high: u64, low: u64, exponent: i64) -> Number {
+        let prefix = sign.prefix();
         let mut digits = Vec::new();
         if high != 0 {
             let mut rem = low;
@@ -539,11 +556,14 @@ impl Number {
             digits.push(b'0');
         }
         let mantissa: String = digits.iter().rev().map(|&d| char::from(d)).collect();
-        let limit = if negative { 11 } else { 12 };
+        let limit = if sign == NumberSign::Negative { 11 } else { 12 };
 
         Number {
-            text: Self::aligned(format!("{sign}{}", Self::printed(digits, exponent, limit))),
-            exact: format!("{sign}{mantissa}e{exponent}"),
+            text: Self::aligned(format!(
+                "{prefix}{}",
+                Self::printed(digits, exponent, limit)
+            )),
+            exact: format!("{prefix}{mantissa}e{exponent}"),
         }
     }
 

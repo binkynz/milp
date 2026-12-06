@@ -47,15 +47,15 @@ dependency order (`milp-lp` and `milp-mip` dev-depend on `milp-format`):
   [`milp_core::index`] types. Maintains a sparse LU basis factorization (`factor`), dual
   steepest-edge pricing (`dual`), trailed bound tightening (`trail`), equilibration scaling
   (`scale`), cooperative cancellation, opaque crossover snapshots (`crossover`), and exact
-  primal/dual/Farkas/ray verification (`exact`, `certificate`, `ray`). Never depends on
-  `num-bigint` or `milp-format`.
+  primal/dual/Farkas/ray verification (`bound`, `certificate`, `ray`, `solution`). Never depends
+  on `num-bigint` or `milp-format`.
 - **`milp-format`**: Fixed-field and free-format `.mps` / `.mps.gz` parsing, writing, deterministic
   permutation, and [`milp_core::raw::RawModel`] conversion (`mps`), exact `.sol`/`.sol.gz`/`.json`
   codecs (`sol`), and optional VIPR 1.0 certificate formatting and independent verification
   (`vipr`). Independent of `milp-simplex`, `milp-lp`, `milp-presolve`, `milp-cuts`, and `milp-mip`.
 - **`milp-lp`**: Incremental node LP solver (`solver`), basis inspection (`basis`), continuous
-  completion (`completion`), domain propagation (`propagation`), and structural analysis (`structure`)
-  bridging [`milp_core::model`] to `milp-simplex`.
+  completion (`completion`), domain propagation (`propagation`), structural analysis (`structure`),
+  and node relaxation wrapper (`node`) bridging [`milp_core::model`] to `milp-simplex`.
 - **`milp-presolve`**: Reversible exact MIP presolve reductions, solution/ray postsolve uncrushing,
   independent infeasibility replay (`replay`), and work-clocked scheduling (`scheduler`) bridging
   `milp-core` and `milp-lp` with zero direct `milp-simplex` dependency.
@@ -65,18 +65,21 @@ dependency order (`milp-lp` and `milp-mip` dev-depend on `milp-format`):
   (`scheduler`) with zero `milp-simplex` types in its public API.
 - **`milp-mip`**: Deterministic epoch-synchronized single-level branch-and-cut coordinator, outer
   lexicographic orchestrator, and pure-LP direct dispatch (`solve` +
-  `solve/{holds, root, barrier, pure_lp}`), pure-policy epoch scheduler (`schedule` +
-  `schedule/{heuristics, restart}`), unified node execution and search state (`node` +
-  `node/{store, state, branch, conflict, candidate}`), primal heuristics (`primal` +
-  `primal/{rounding, jump, dive, pump, submip}`), per-phase search metrics (`metrics`), validated
-  solver configuration (`config` + `config/types`), and optional single-worker and parallel
-  iterative VIPR 1.0 proof assembly (`vipr` + `vipr/{dag, stitch, emit}`). Zero direct
+  `solve/{barrier, commit, coordinator, epoch_exec, holds, holds_apply, levels, level_state, node_tasks, pure_lp, root, root_cuts, root_heuristics, root_tasks, tree_heur, walk_tasks}`),
+  pure-policy epoch scheduler (`schedule` + `schedule/{epoch, heuristics, restart}`), unified node
+  execution and search state (`node` +
+  `node/{branch, branch_select, candidate, candidate_lazy, conflict, eval, explain, learn, probe, pseudocost, reduced_costs, spawn, state, store, store_keys, store_ops, trail, worker}`),
+  primal heuristics (`primal` +
+  `primal/{dive, interval_sweep, jump, jump_walk, lock_fixing, neighborhood, pump, pump_lp, rounding, row_eval, shift, sprint, submip, submip_build}`),
+  per-phase search metrics (`metrics`), validated solver configuration (`config` +
+  `config/{defaults, presets, types}`), and optional single-worker and parallel iterative VIPR 1.0
+  proof assembly (`vipr` + `vipr/{basis, dag, derive, emit, leaf, remap, stitch}`). Zero direct
   `milp-simplex` dependency.
-- **`milp`**: Caller-facing facade exposing `model` (`model/{bounds, builder}`), `lp` (`lp/builder`),
-  `exact`, `options` (`options/values`), `solve` (`solve/{driver, lazy}`), `lazy`, `certificate`,
-  `check`, `exec`, and optional `mps`. Pure linear programs dispatch directly to `milp-lp` with no
-  branch-and-bound overhead. Default features exclude `milp-format`, `flate2`, `serde`, `clap`,
-  `rayon`, and `tokio`.
+- **`milp`**: Caller-facing facade exposing `model` (`model/{bounds, construct, lower}`), `lp`
+  (`lp/{build, runner}`), `exact`, `options` (`options/{builders, limits}`), `solve`
+  (`solve/{driver, lazy, translate}`), `lazy`, `certificate`, `check`, `exec`, and optional `mps`.
+  Pure linear programs dispatch directly to `milp-lp` with no branch-and-bound overhead. Default
+  features exclude `milp-format`, `flate2`, `serde`, `clap`, `rayon`, and `tokio`.
 - **`milp-testkit`** *(unpublished)*: Independent exact LP/MILP/MPS checkers (`checker`), small-N
   brute-force oracle (`oracle`), seeded random generators (`generator`), structure-aware fuzz
   harnesses (`fuzz`), and Netlib/MIPLIB manifest loaders, `emps` expander, and published-bound

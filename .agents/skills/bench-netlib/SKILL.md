@@ -30,7 +30,7 @@ target/release/milp-bench run \
   --suite netlib \
   --scale equilibrated \
   --workers 4 \
-  --out /tmp/netlib-base.tsv
+  --out netlib-base.tsv
 ```
 
 Use `--scale none` to ablate equilibration scaling, or `--only <csv>` for focused iteration. Every
@@ -42,7 +42,7 @@ and the published optimal value.
 Compare baseline and candidate TSV ledgers using the Netlib regression gate:
 
 ```sh
-target/release/milp-bench diff /tmp/netlib-base.tsv /tmp/netlib-cand.tsv --gate-netlib
+target/release/milp-bench diff netlib-base.tsv netlib-cand.tsv --gate-netlib
 ```
 
 ## Acceptance Criteria

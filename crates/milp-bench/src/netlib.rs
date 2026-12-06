@@ -12,6 +12,9 @@ use milp_exact::decimal;
 use milp_format::mps;
 use milp_lp::solver as lp_solver;
 use milp_testkit::manifest;
+
+use crate::runner;
+
 const NETLIB_PIVOT_BUDGET: u32 = 1_000_000;
 
 /// Solves and independently checks one Netlib or Kennington LP instance.
@@ -140,7 +143,7 @@ pub fn run_instance(
     let cancel = clock::CancelToken::new();
     let mut work_clock =
         clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-    let (solve_res, timed_out) = crate::run_with_timeout(timeout, &cancel, || {
+    let timed = runner::run_with_timeout(timeout, &cancel, || {
         lp_solver::LpSolver::solve_scaled(
             &spec,
             &lp_opts,
@@ -148,6 +151,8 @@ pub fn run_instance(
             Some(cancel.as_atomic()),
         )
     });
+    let solve_res = timed.value;
+    let timed_out = timed.outcome == runner::TimeoutOutcome::TimedOut;
     let work = work_clock.spent_raw();
 
     let outcome = match solve_res {
@@ -175,22 +180,28 @@ pub fn run_instance(
 
     match outcome.verdict() {
         lp_solver::LpVerdict::Cancelled if timed_out => crate::BenchRow {
-            suite: "netlib".to_owned(),
-            instance: entry.name.clone(),
-            group: entry.group.clone(),
-            rows: orig_rows,
-            cols: orig_cols,
-            status: "timeout".to_owned(),
-            verdict: "timeout".to_owned(),
-            objective: "-".to_owned(),
-            bound: "-".to_owned(),
-            published: published_str,
-            check: "none".to_owned(),
-            work,
-            nodes: 0,
-            pivots,
-            wall_ms: started.elapsed().as_millis(),
-            detail: "wall-clock timeout".to_owned(),
+            id: crate::BenchIdentity {
+                suite: "netlib".to_owned(),
+                instance: entry.name.clone(),
+                group: entry.group.clone(),
+                rows: orig_rows,
+                cols: orig_cols,
+            },
+            outcome: crate::BenchOutcome {
+                status: "timeout".to_owned(),
+                verdict: "timeout".to_owned(),
+                objective: "-".to_owned(),
+                bound: "-".to_owned(),
+                published: published_str,
+                check: "none".to_owned(),
+                detail: "wall-clock timeout".to_owned(),
+            },
+            stats: crate::BenchStats {
+                work,
+                nodes: 0,
+                pivots,
+                wall_ms: started.elapsed().as_millis(),
+            },
         },
         lp_solver::LpVerdict::Infeasible => infeasible_row(
             entry,
@@ -229,22 +240,28 @@ pub fn run_instance(
                 ("unproven", "unbounded with no published reference")
             };
             crate::BenchRow {
-                suite: "netlib".to_owned(),
-                instance: entry.name.clone(),
-                group: entry.group.clone(),
-                rows: orig_rows,
-                cols: orig_cols,
-                status: status.to_owned(),
-                verdict: verdict.to_owned(),
-                objective: "-".to_owned(),
-                bound: "-".to_owned(),
-                published: published_str,
-                check: "none".to_owned(),
-                work,
-                nodes: 0,
-                pivots,
-                wall_ms: started.elapsed().as_millis(),
-                detail: detail.to_owned(),
+                id: crate::BenchIdentity {
+                    suite: "netlib".to_owned(),
+                    instance: entry.name.clone(),
+                    group: entry.group.clone(),
+                    rows: orig_rows,
+                    cols: orig_cols,
+                },
+                outcome: crate::BenchOutcome {
+                    status: status.to_owned(),
+                    verdict: verdict.to_owned(),
+                    objective: "-".to_owned(),
+                    bound: "-".to_owned(),
+                    published: published_str,
+                    check: "none".to_owned(),
+                    detail: detail.to_owned(),
+                },
+                stats: crate::BenchStats {
+                    work,
+                    nodes: 0,
+                    pivots,
+                    wall_ms: started.elapsed().as_millis(),
+                },
             }
         }
         other => {
@@ -259,25 +276,31 @@ pub fn run_instance(
                 detail = "safe bound lies above published optimum".to_owned();
             }
             crate::BenchRow {
-                suite: "netlib".to_owned(),
-                instance: entry.name.clone(),
-                group: entry.group.clone(),
-                rows: orig_rows,
-                cols: orig_cols,
-                status: "unsolved".to_owned(),
-                verdict,
-                objective: "-".to_owned(),
-                bound: bound.as_ref().map_or_else(
-                    || "-".to_owned(),
-                    |b| manifest::format_significant_decimal(b, 16),
-                ),
-                published: published_str,
-                check: "none".to_owned(),
-                work,
-                nodes: 0,
-                pivots,
-                wall_ms: started.elapsed().as_millis(),
-                detail,
+                id: crate::BenchIdentity {
+                    suite: "netlib".to_owned(),
+                    instance: entry.name.clone(),
+                    group: entry.group.clone(),
+                    rows: orig_rows,
+                    cols: orig_cols,
+                },
+                outcome: crate::BenchOutcome {
+                    status: "unsolved".to_owned(),
+                    verdict,
+                    objective: "-".to_owned(),
+                    bound: bound.as_ref().map_or_else(
+                        || "-".to_owned(),
+                        |b| manifest::format_significant_decimal(b, 16),
+                    ),
+                    published: published_str,
+                    check: "none".to_owned(),
+                    detail,
+                },
+                stats: crate::BenchStats {
+                    work,
+                    nodes: 0,
+                    pivots,
+                    wall_ms: started.elapsed().as_millis(),
+                },
             }
         }
     }
@@ -327,22 +350,28 @@ fn evaluate_optimal(
         Ok(objs) => objs,
         Err(violation) => {
             return crate::BenchRow {
-                suite: "netlib".to_owned(),
-                instance: entry.name.clone(),
-                group: entry.group.clone(),
-                rows: orig_rows,
-                cols: orig_cols,
-                status: "optimal".to_owned(),
-                verdict: "wrong".to_owned(),
-                objective: "-".to_owned(),
-                bound: "-".to_owned(),
-                published: published_str.to_owned(),
-                check: format!("rejected: {violation}"),
-                work,
-                nodes: 0,
-                pivots,
-                wall_ms: started.elapsed().as_millis(),
-                detail: format!("raw check failed: {violation}"),
+                id: crate::BenchIdentity {
+                    suite: "netlib".to_owned(),
+                    instance: entry.name.clone(),
+                    group: entry.group.clone(),
+                    rows: orig_rows,
+                    cols: orig_cols,
+                },
+                outcome: crate::BenchOutcome {
+                    status: "optimal".to_owned(),
+                    verdict: "wrong".to_owned(),
+                    objective: "-".to_owned(),
+                    bound: "-".to_owned(),
+                    published: published_str.to_owned(),
+                    check: format!("rejected: {violation}"),
+                    detail: format!("raw check failed: {violation}"),
+                },
+                stats: crate::BenchStats {
+                    work,
+                    nodes: 0,
+                    pivots,
+                    wall_ms: started.elapsed().as_millis(),
+                },
             };
         }
     };
@@ -355,22 +384,28 @@ fn evaluate_optimal(
         && *checked != claimed.to_big_rational()
     {
         return crate::BenchRow {
-            suite: "netlib".to_owned(),
-            instance: entry.name.clone(),
-            group: entry.group.clone(),
-            rows: orig_rows,
-            cols: orig_cols,
-            status: "optimal".to_owned(),
-            verdict: "wrong".to_owned(),
-            objective: "-".to_owned(),
-            bound: "-".to_owned(),
-            published: published_str.to_owned(),
-            check: "rejected: objective mismatch".to_owned(),
-            work,
-            nodes: 0,
-            pivots,
-            wall_ms: started.elapsed().as_millis(),
-            detail: format!("checked objective {checked} != claimed {claimed}"),
+            id: crate::BenchIdentity {
+                suite: "netlib".to_owned(),
+                instance: entry.name.clone(),
+                group: entry.group.clone(),
+                rows: orig_rows,
+                cols: orig_cols,
+            },
+            outcome: crate::BenchOutcome {
+                status: "optimal".to_owned(),
+                verdict: "wrong".to_owned(),
+                objective: "-".to_owned(),
+                bound: "-".to_owned(),
+                published: published_str.to_owned(),
+                check: "rejected: objective mismatch".to_owned(),
+                detail: format!("checked objective {checked} != claimed {claimed}"),
+            },
+            stats: crate::BenchStats {
+                work,
+                nodes: 0,
+                pivots,
+                wall_ms: started.elapsed().as_millis(),
+            },
         };
     }
 
@@ -379,26 +414,32 @@ fn evaluate_optimal(
         && bound_exceeds_optimum(sense, bnd, obj)
     {
         return crate::BenchRow {
-            suite: "netlib".to_owned(),
-            instance: entry.name.clone(),
-            group: entry.group.clone(),
-            rows: orig_rows,
-            cols: orig_cols,
-            status: "optimal".to_owned(),
-            verdict: "wrong".to_owned(),
-            objective: manifest::format_significant_decimal(obj, 20),
-            bound: manifest::format_significant_decimal(bnd, 16),
-            published: published_str.to_owned(),
-            check: "rejected: safe bound exceeds optimum".to_owned(),
-            work,
-            nodes: 0,
-            pivots,
-            wall_ms: started.elapsed().as_millis(),
-            detail: format!(
-                "safe bound {} lies past optimum {}",
-                bnd.to_f64().unwrap_or(f64::NAN),
-                obj.to_f64().unwrap_or(f64::NAN)
-            ),
+            id: crate::BenchIdentity {
+                suite: "netlib".to_owned(),
+                instance: entry.name.clone(),
+                group: entry.group.clone(),
+                rows: orig_rows,
+                cols: orig_cols,
+            },
+            outcome: crate::BenchOutcome {
+                status: "optimal".to_owned(),
+                verdict: "wrong".to_owned(),
+                objective: manifest::format_significant_decimal(obj, 20),
+                bound: manifest::format_significant_decimal(bnd, 16),
+                published: published_str.to_owned(),
+                check: "rejected: safe bound exceeds optimum".to_owned(),
+                detail: format!(
+                    "safe bound {} lies past optimum {}",
+                    bnd.to_f64().unwrap_or(f64::NAN),
+                    obj.to_f64().unwrap_or(f64::NAN)
+                ),
+            },
+            stats: crate::BenchStats {
+                work,
+                nodes: 0,
+                pivots,
+                wall_ms: started.elapsed().as_millis(),
+            },
         };
     }
 
@@ -440,28 +481,34 @@ fn evaluate_optimal(
     }
 
     crate::BenchRow {
-        suite: "netlib".to_owned(),
-        instance: entry.name.clone(),
-        group: entry.group.clone(),
-        rows: orig_rows,
-        cols: orig_cols,
-        status: "optimal".to_owned(),
-        verdict,
-        objective: exact_without_const.as_ref().map_or_else(
-            || "-".to_owned(),
-            |v| manifest::format_significant_decimal(v, 20),
-        ),
-        bound: bound_without_const.as_ref().map_or_else(
-            || "-".to_owned(),
-            |b| manifest::format_significant_decimal(b, 16),
-        ),
-        published: published_str.to_owned(),
-        check: check_str,
-        work,
-        nodes: 0,
-        pivots,
-        wall_ms: started.elapsed().as_millis(),
-        detail,
+        id: crate::BenchIdentity {
+            suite: "netlib".to_owned(),
+            instance: entry.name.clone(),
+            group: entry.group.clone(),
+            rows: orig_rows,
+            cols: orig_cols,
+        },
+        outcome: crate::BenchOutcome {
+            status: "optimal".to_owned(),
+            verdict,
+            objective: exact_without_const.as_ref().map_or_else(
+                || "-".to_owned(),
+                |v| manifest::format_significant_decimal(v, 20),
+            ),
+            bound: bound_without_const.as_ref().map_or_else(
+                || "-".to_owned(),
+                |b| manifest::format_significant_decimal(b, 16),
+            ),
+            published: published_str.to_owned(),
+            check: check_str,
+            detail,
+        },
+        stats: crate::BenchStats {
+            work,
+            nodes: 0,
+            pivots,
+            wall_ms: started.elapsed().as_millis(),
+        },
     }
 }
 
@@ -488,22 +535,28 @@ fn infeasible_row(
     };
 
     crate::BenchRow {
-        suite: "netlib".to_owned(),
-        instance: entry.name.clone(),
-        group: entry.group.clone(),
-        rows: orig_rows,
-        cols: orig_cols,
-        status: "infeasible".to_owned(),
-        verdict: verdict.to_owned(),
-        objective: "-".to_owned(),
-        bound: "-".to_owned(),
-        published: published_str.to_owned(),
-        check: "none".to_owned(),
-        work,
-        nodes: 0,
-        pivots,
-        wall_ms: started.elapsed().as_millis(),
-        detail: detail.to_owned(),
+        id: crate::BenchIdentity {
+            suite: "netlib".to_owned(),
+            instance: entry.name.clone(),
+            group: entry.group.clone(),
+            rows: orig_rows,
+            cols: orig_cols,
+        },
+        outcome: crate::BenchOutcome {
+            status: "infeasible".to_owned(),
+            verdict: verdict.to_owned(),
+            objective: "-".to_owned(),
+            bound: "-".to_owned(),
+            published: published_str.to_owned(),
+            check: "none".to_owned(),
+            detail: detail.to_owned(),
+        },
+        stats: crate::BenchStats {
+            work,
+            nodes: 0,
+            pivots,
+            wall_ms: started.elapsed().as_millis(),
+        },
     }
 }
 
@@ -516,21 +569,27 @@ fn make_row(
     detail: String,
 ) -> crate::BenchRow {
     crate::BenchRow {
-        suite: "netlib".to_owned(),
-        instance: entry.name.clone(),
-        group: entry.group.clone(),
-        rows,
-        cols,
-        status: status.to_owned(),
-        verdict: verdict.to_owned(),
-        objective: "-".to_owned(),
-        bound: "-".to_owned(),
-        published: published.to_owned(),
-        check: "none".to_owned(),
-        work: 0,
-        nodes: 0,
-        pivots: 0,
-        wall_ms: started.elapsed().as_millis(),
-        detail,
+        id: crate::BenchIdentity {
+            suite: "netlib".to_owned(),
+            instance: entry.name.clone(),
+            group: entry.group.clone(),
+            rows,
+            cols,
+        },
+        outcome: crate::BenchOutcome {
+            status: status.to_owned(),
+            verdict: verdict.to_owned(),
+            objective: "-".to_owned(),
+            bound: "-".to_owned(),
+            published: published.to_owned(),
+            check: "none".to_owned(),
+            detail,
+        },
+        stats: crate::BenchStats {
+            work: 0,
+            nodes: 0,
+            pivots: 0,
+            wall_ms: started.elapsed().as_millis(),
+        },
     }
 }

@@ -9,6 +9,7 @@ use milp::{certificate, check, exact, mps as facade_mps};
 use milp_exact::number;
 use milp_format::vipr as format_vipr;
 use milp_format::{mps, sol};
+
 /// Executes `milp check <file> <solution>`.
 pub fn run_check(args: crate::CheckArgs) -> Result<ExitCode, crate::CliError> {
     let loaded =
@@ -220,30 +221,29 @@ fn verify_vipr_matches_mps(file: &mps::Mps, proof: &str) -> Option<String> {
     mps_obj.retain(|_, v| !v.is_zero());
 
     let vipr_obj = header.objective_rationals();
-    match file.sense() {
-        mps::Sense::Minimise => {
-            if !header.minimise {
-                return Some(
-                    "VIPR objective sense 'max' does not match MPS sense 'min'".to_owned(),
-                );
-            }
+    match (file.sense(), header.sense) {
+        (mps::Sense::Minimise, format_vipr::checker::Sense::Maximise) => {
+            return Some("VIPR objective sense 'max' does not match MPS sense 'min'".to_owned());
+        }
+        (mps::Sense::Minimise, format_vipr::checker::Sense::Minimise) => {
             if vipr_obj != mps_obj {
                 return Some("VIPR objective coefficients do not match MPS objective".to_owned());
             }
         }
-        mps::Sense::Maximise => {
-            if header.minimise {
-                let negated_obj: BTreeMap<usize, number::Rational> = mps_obj
-                    .iter()
-                    .map(|(&col, coeff)| (col, coeff.negated()))
-                    .collect();
-                if vipr_obj != negated_obj {
-                    return Some(
-                        "VIPR minimized objective coefficients do not match negated MPS MAXIMIZE objective"
-                            .to_owned(),
-                    );
-                }
-            } else if vipr_obj != mps_obj {
+        (mps::Sense::Maximise, format_vipr::checker::Sense::Minimise) => {
+            let negated_obj: BTreeMap<usize, number::Rational> = mps_obj
+                .iter()
+                .map(|(&col, coeff)| (col, coeff.negated()))
+                .collect();
+            if vipr_obj != negated_obj {
+                return Some(
+                    "VIPR minimized objective coefficients do not match negated MPS MAXIMIZE objective"
+                        .to_owned(),
+                );
+            }
+        }
+        (mps::Sense::Maximise, format_vipr::checker::Sense::Maximise) => {
+            if vipr_obj != mps_obj {
                 return Some(
                     "VIPR maximized objective coefficients do not match MPS MAXIMIZE objective"
                         .to_owned(),

@@ -27,9 +27,15 @@ use rand_chacha::ChaCha8Rng;
 use milp_exact::integer::{self, Integer as _};
 use milp_exact::{decimal, dixon, vast, wide};
 
+struct SparseBasisSystem {
+    rows: Vec<Vec<(u32, i64)>>,
+    primal_rhs: Vec<BigInt>,
+    dual_rhs: Vec<BigInt>,
+}
+
 /// Builds a deterministic sparse diagonally-dominant nonsingular `n x n` integer basis matrix
 /// paired with primal and dual `BigInt` right-hand sides.
-fn sparse_basis_system(seed: u64, n: usize) -> (Vec<Vec<(u32, i64)>>, Vec<BigInt>, Vec<BigInt>) {
+fn sparse_basis_system(seed: u64, n: usize) -> SparseBasisSystem {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut rows = Vec::with_capacity(n);
     let mut primal_rhs = Vec::with_capacity(n);
@@ -61,7 +67,11 @@ fn sparse_basis_system(seed: u64, n: usize) -> (Vec<Vec<(u32, i64)>>, Vec<BigInt
         dual_rhs.push(BigInt::from(rng.gen_range(-250_i64..=250)));
     }
 
-    (rows, primal_rhs, dual_rhs)
+    SparseBasisSystem {
+        rows,
+        primal_rhs,
+        dual_rhs,
+    }
 }
 
 fn bench_wide_arithmetic(c: &mut Criterion) {
@@ -166,7 +176,11 @@ fn bench_dixon_padic(c: &mut Criterion) {
     let mut group = c.benchmark_group("exact_math/dixon");
 
     for size in [16_usize, 32_usize] {
-        let (rows, primal_rhs, dual_rhs) = sparse_basis_system(42 + size as u64, size);
+        let SparseBasisSystem {
+            rows,
+            primal_rhs,
+            dual_rhs,
+        } = sparse_basis_system(42 + size as u64, size);
 
         group.bench_function(format!("solve_i64_scaled_{size}x{size}"), |bencher| {
             bencher.iter(|| {

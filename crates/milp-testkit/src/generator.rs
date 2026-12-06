@@ -9,6 +9,7 @@ use proptest::prelude::*;
 use rand::{Rng as _, SeedableRng as _};
 use rand_chacha::ChaCha8Rng;
 
+use milp_core::model::column;
 use milp_core::{domain, raw};
 use milp_exact::decimal;
 
@@ -142,7 +143,7 @@ pub fn random_small_milp(
         columns.push(oracle::ColumnSpec {
             lower,
             upper,
-            integer: true,
+            kind: column::Integrality::Integer,
         });
     }
     for _ in 0..cont_cols {
@@ -151,7 +152,7 @@ pub fn random_small_milp(
         columns.push(oracle::ColumnSpec {
             lower,
             upper,
-            integer: false,
+            kind: column::Integrality::Continuous,
         });
     }
 

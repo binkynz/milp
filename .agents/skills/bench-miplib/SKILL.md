@@ -33,14 +33,14 @@ target/release/milp-bench run \
   --only tight-gap,proven \
   --budget 16 \
   --workers 4 \
-  --out /tmp/miplib-panel.tsv
+  --out miplib-panel.tsv
 
 # Full 185-instance calibrated sweep:
 target/release/milp-bench run \
   --suite miplib \
   --budget 16 \
   --workers 4 \
-  --out /tmp/miplib-cand.tsv
+  --out miplib-cand.tsv
 ```
 
 Pass `--settings path/to/settings.json` to test solver configuration overrides without editing code,
@@ -49,7 +49,7 @@ and `--timeout <secs>` as an optional per-instance wall-clock safety net.
 ## 3. Diff and Gate
 
 ```sh
-target/release/milp-bench diff /tmp/miplib-base.tsv /tmp/miplib-cand.tsv --gate-miplib
+target/release/milp-bench diff miplib-base.tsv miplib-cand.tsv --gate-miplib
 ```
 
 ## Acceptance Criteria

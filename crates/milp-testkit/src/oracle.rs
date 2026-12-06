@@ -28,7 +28,7 @@ pub struct SmallMilp {
 pub struct ColumnSpec {
     pub lower: i64,
     pub upper: i64,
-    pub integer: bool,
+    pub kind: column::Integrality,
 }
 
 /// Linear constraint row in a [`SmallMilp`].
@@ -63,10 +63,9 @@ impl SmallMilp {
             .iter()
             .enumerate()
             .map(|(idx, col)| {
-                let kind = if col.integer {
-                    raw::RawVarKind::Integer
-                } else {
-                    raw::RawVarKind::Continuous
+                let kind = match col.kind {
+                    column::Integrality::Integer => raw::RawVarKind::Integer,
+                    column::Integrality::Continuous => raw::RawVarKind::Continuous,
                 };
                 raw::RawColumn::new(
                     format!("x{idx}"),
@@ -106,12 +105,7 @@ impl SmallMilp {
         let mut cols = Vec::with_capacity(self.columns.len());
         for col in &self.columns {
             let bounds = domain::Bounds::new(col.lower, col.upper).ok()?;
-            let integrality = if col.integer {
-                column::Integrality::Integer
-            } else {
-                column::Integrality::Continuous
-            };
-            cols.push(built.column_domain(bounds, integrality).ok()?);
+            cols.push(built.column_domain(bounds, col.kind).ok()?);
         }
 
         for (idx, r) in self.rows.iter().enumerate() {
@@ -171,7 +165,7 @@ impl SmallMilp {
     pub fn integer_cardinality(&self) -> Option<u64> {
         let mut total = 1_u64;
         for col in &self.columns {
-            if !col.integer {
+            if col.kind != column::Integrality::Integer {
                 continue;
             }
             if col.upper < col.lower {
@@ -224,7 +218,10 @@ impl BruteForce {
             return OracleOutcome::Incomplete;
         }
 
-        let has_continuous = milp.columns.iter().any(|c| !c.integer);
+        let has_continuous = milp
+            .columns
+            .iter()
+            .any(|c| c.kind == column::Integrality::Continuous);
         if !has_continuous {
             return self.solve_pure_integer(milp);
         }
@@ -281,7 +278,7 @@ impl BruteForce {
             .columns
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.integer)
+            .filter(|(_, c)| c.kind == column::Integrality::Integer)
             .map(|(idx, _)| idx)
             .collect();
         let int_ids: Vec<column::Id> = int_cols

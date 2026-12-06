@@ -28,6 +28,20 @@ WORKSPACE_CRATES = {
     "milp_bench": "milp-bench",
 }
 
+STD_ROOTS = {"std", "core", "alloc"}
+CRATE_LOCAL_ROOTS = {"crate", "super", "self"}
+
+
+def import_group(root: str) -> int:
+    """Return Rule-4 import group index (1=std, 2=external, 3=workspace, 4=crate/super)."""
+    if root in STD_ROOTS:
+        return 1
+    if root in CRATE_LOCAL_ROOTS:
+        return 4
+    if root in WORKSPACE_CRATES:
+        return 3
+    return 2
+
 
 def strip_comments_and_strings(source: str) -> str:
     """Return source with comments and string/byte literals replaced by spaces."""
@@ -286,6 +300,88 @@ def expand_use_tree(tree_text: str) -> list[tuple[list[str], str | None]]:
     return out
 
 
+def check_import_groups(
+    rel: pathlib.Path,
+    raw_lines: list[str],
+    clean_lines: list[str],
+    scoped_uses: list[tuple[int, bool, tuple[str, ...], str]],
+) -> list[tuple[pathlib.Path, int, str]]:
+    """Enforce Rule-4 4-group ordering and blank-line separators on contiguous import blocks."""
+    issues: list[tuple[pathlib.Path, int, str]] = []
+    by_mod: dict[tuple[str, ...], list[tuple[int, int, str]]] = {}
+
+    for line_no, is_pub, eff_mod, body in scoped_uses:
+        if is_pub:
+            continue
+        roots = {import_group(segs[0]) for segs, _ in expand_use_tree(body) if segs}
+        if not roots:
+            continue
+        if len(roots) > 1:
+            issues.append(
+                (rel, line_no, f"mixed Rule-4 import groups in `{body.strip()}`")
+            )
+            continue
+        grp = next(iter(roots))
+        by_mod.setdefault(eff_mod, []).append((line_no, grp, body))
+
+    for items in by_mod.values():
+        for idx in range(1, len(items)):
+            prev_lno, prev_grp, _ = items[idx - 1]
+            lno, grp, _ = items[idx]
+
+            p_end = prev_lno - 1
+            while p_end < len(clean_lines) and ";" not in clean_lines[p_end]:
+                p_end += 1
+
+            is_contiguous = True
+            has_blank = False
+            for bl_idx in range(p_end + 2, lno):
+                clean_s = clean_lines[bl_idx - 1].strip()
+                if not clean_s:
+                    if raw_lines[bl_idx - 1].strip() == "":
+                        has_blank = True
+                    continue
+                if (
+                    clean_s.startswith("#[")
+                    or clean_s.startswith("#")
+                    or clean_s.startswith("]")
+                    or clean_s.startswith("cfg(")
+                ):
+                    continue
+                is_contiguous = False
+                break
+
+            if not is_contiguous:
+                continue
+
+            if grp < prev_grp:
+                issues.append(
+                    (
+                        rel,
+                        lno,
+                        f"Rule-4 import order violation: group {grp} appears after group {prev_grp}",
+                    )
+                )
+            elif grp == prev_grp and has_blank:
+                issues.append(
+                    (
+                        rel,
+                        lno,
+                        f"Rule-4 import violation: blank line splits group {grp} imports",
+                    )
+                )
+            elif grp > prev_grp and not has_blank:
+                issues.append(
+                    (
+                        rel,
+                        lno,
+                        f"Rule-4 import violation: missing blank line between group {prev_grp} and group {grp}",
+                    )
+                )
+
+    return issues
+
+
 def build_workspace_trees() -> tuple[
     dict[str, dict[tuple[str, ...], set[str]]],
     dict[str, dict[tuple[str, ...], tuple[str, list[str]]]],
@@ -303,6 +399,9 @@ def build_workspace_trees() -> tuple[
     benches_dir = WORKSPACE_ROOT / "benches"
     if benches_dir.is_dir():
         all_roots.append(("milp-benches", benches_dir))
+    fuzz_dir = WORKSPACE_ROOT / "fuzz"
+    if (fuzz_dir / "fuzz_targets").is_dir():
+        all_roots.append(("milp-fuzz", fuzz_dir))
 
     for crate_key, crate_dir in all_roots:
         tree: dict[tuple[str, ...], set[str]] = {}
@@ -431,12 +530,22 @@ def main() -> int:
         for rs_file in sorted(benches_dir.glob("*.rs")):
             files_to_check.append((f"milp-benches::{rs_file.stem}", [], rs_file))
 
+    fuzz_targets_dir = WORKSPACE_ROOT / "fuzz" / "fuzz_targets"
+    if fuzz_targets_dir.is_dir():
+        for rs_file in sorted(fuzz_targets_dir.glob("*.rs")):
+            files_to_check.append((f"milp-fuzz::{rs_file.stem}", [], rs_file))
+
     violations: list[tuple[pathlib.Path, int, str]] = []
     for root_key, mod_path, rs_file in files_to_check:
-        clean = strip_comments_and_strings(rs_file.read_text())
-        for line_no, is_pub, eff_mod_path, stmt in extract_scoped_use_statements(
-            clean, tuple(mod_path)
+        raw = rs_file.read_text()
+        clean = strip_comments_and_strings(raw)
+        scoped_uses = extract_scoped_use_statements(clean, tuple(mod_path))
+        rel = rs_file.relative_to(WORKSPACE_ROOT)
+        for rel_path, line_no, msg in check_import_groups(
+            rel, raw.splitlines(), clean.splitlines(), scoped_uses
         ):
+            violations.append((rel_path, line_no, msg))
+        for line_no, is_pub, eff_mod_path, stmt in scoped_uses:
             if is_pub:
                 continue
             for segs, alias in expand_use_tree(stmt):
@@ -485,8 +594,13 @@ def main() -> int:
                     violations.append((rs_file.relative_to(WORKSPACE_ROOT), line_no, pretty))
 
     if violations:
-        for rel, line_no, sym in violations:
-            print(f"{rel}:{line_no}: leaf/glob internal import `{sym}` violates module-level import rule")
+        for rel, line_no, msg in violations:
+            if msg.startswith("Rule-4 ") or msg.startswith("mixed Rule-4"):
+                print(f"{rel}:{line_no}: {msg}")
+            else:
+                print(
+                    f"{rel}:{line_no}: leaf/glob internal import `{msg}` violates module-level import rule"
+                )
         print(f"\nFound {len(violations)} workspace import violation(s).", file=sys.stderr)
         return 1
 

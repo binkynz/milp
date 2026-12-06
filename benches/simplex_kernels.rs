@@ -85,13 +85,7 @@ fn build_random_simplex_lp(seed: u64, rows: usize, cols: usize) -> Option<BuiltL
 }
 
 fn default_request(bound_mode: solve::Bound) -> solve::Request {
-    solve::Request {
-        budget: solve::Budget {
-            pivots: solve::Pivots::new(50_000),
-        },
-        cutoff: None,
-        bound: bound_mode,
-    }
+    solve::Request::new(solve::Budget::new(solve::Pivots::new(50_000))).with_bound(bound_mode)
 }
 
 fn bench_cold_solve(c: &mut Criterion) {

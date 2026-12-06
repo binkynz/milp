@@ -69,10 +69,9 @@ fn solve_small_milp_via_facade(spec: &oracle::SmallMilp) -> Option<facade_solve:
         .iter()
         .map(|c| {
             let bounds = model::Bounds::new(Some(c.lower), Some(c.upper)).unwrap();
-            let kind = if c.integer {
-                model::VarKind::Integer
-            } else {
-                model::VarKind::Continuous
+            let kind = match c.kind {
+                milp_core::model::column::Integrality::Integer => model::VarKind::Integer,
+                milp_core::model::column::Integrality::Continuous => model::VarKind::Continuous,
             };
             b.add_var(bounds, kind).unwrap()
         })
@@ -176,7 +175,7 @@ fn lp_solver_verifies_feasible_and_infeasible_random_lps() {
         let farkas = outcome.farkas().unwrap();
         let margin = farkas.margin().to_big_rational();
         assert!(margin.is_positive());
-        let _chk = checker::LpChecker::new(&raw_model, 0).unwrap();
+        let _chk = checker::lp::LpChecker::new(&raw_model, 0).unwrap();
     }
 }
 
@@ -202,7 +201,7 @@ BOUNDS
 ENDATA
 ";
     let parsed = mps::Mps::parse(mps_text).unwrap();
-    let chk = checker::MpsChecker::new(&parsed);
+    let chk = checker::mps::MpsChecker::new(&parsed);
 
     let x = BigRational::from_integer(BigInt::from(0));
     let y = BigRational::from_integer(BigInt::from(4));
@@ -263,7 +262,7 @@ fn proptest_small_pure_and_mixed_milps_agree_with_brute_force_oracle() {
                         .collect();
                     let raw_model = spec.to_raw();
                     let bound = actual.bound().map(|b| BigRational::from(b.clone()));
-                    checker::MilpChecker::check_raw_model(
+                    checker::mps::MilpChecker::check_raw_model(
                         &raw_model,
                         &sol,
                         objectives.first(),
@@ -303,7 +302,7 @@ fn proptest_small_pure_and_mixed_milps_agree_with_brute_force_oracle() {
                         .collect();
                     let raw_model = spec.to_raw();
                     let bound = actual.bound().map(|b| BigRational::from(b.clone()));
-                    checker::MilpChecker::check_raw_model(
+                    checker::mps::MilpChecker::check_raw_model(
                         &raw_model,
                         &sol,
                         objectives.first(),
