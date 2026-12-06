@@ -404,79 +404,98 @@ impl DivingDriver {
                 ));
             }
 
-            let step_mark = lp.mark();
-            let prop_mark = prop.mark();
-            let saved_boxes = active_boxes.clone();
-            let batch_size = if req.incumbent_values.is_none() && picks.len() > 16 && batch_cap > 1
-            {
-                (picks.len() / 8).clamp(1, batch_cap)
-            } else {
-                1
-            };
-
-            let mut tighten_ok = true;
-            for &(col, dir, below) in picks.iter().take(batch_size) {
-                let (side, val) = match dir {
-                    branch::BranchDirection::Down => (domain::Side::Upper, below),
-                    branch::BranchDirection::Up => match below.checked_add(1) {
-                        Some(v) => (domain::Side::Lower, v),
-                        None => {
-                            tighten_ok = false;
-                            break;
-                        }
-                    },
-                };
-                if !tighten_box(&mut active_boxes, col, side, val)
-                    || matches!(
-                        lp.tighten(col, side, val),
-                        Err(_) | Ok(solver::Tightened::Empty)
-                    )
-                    || prop.tighten(col, side, val)
-                        == propagation::activity::PropagationVerdict::Empty
-                {
-                    tighten_ok = false;
+            let mut step_advanced = false;
+            loop {
+                if frame.is_expired() || is_cancelled(req.cancel) {
                     break;
                 }
-            }
+                let step_mark = lp.mark();
+                let prop_mark = prop.mark();
+                let saved_boxes = active_boxes.clone();
+                let batch_size =
+                    if req.incumbent_values.is_none() && picks.len() > 16 && batch_cap > 1 {
+                        (picks.len() / 8).clamp(1, batch_cap)
+                    } else {
+                        1
+                    };
 
-            if tighten_ok {
-                if prop.propagate(4_096, frame.clock_mut())
-                    == propagation::activity::PropagationVerdict::Empty
-                {
-                    tighten_ok = false;
-                } else {
-                    sync_prop_into_lp(req.problem, &prop, &mut active_boxes, lp);
-                }
-            }
-
-            if tighten_ok {
-                let mut lp_req = lp_node::NodeSolveRequest::default();
-                lp_req.pivot_limit = solver::PivotLimit::new(req.config.pivots.get().max(512));
-                lp_req.cutoff = req.cutoff;
-                lp_req.bound_policy = lp_node::BoundEvaluationPolicy::OnDemand;
-
-                match lp.solve_with_cancel(lp_req, frame.clock_mut(), req.cancel) {
-                    Ok(lp_node::NodeOutcome::Optimal { .. }) => continue,
-                    Ok(lp_node::NodeOutcome::Unsolved { .. }) => {
-                        if let Some(pt) = tail_complete(req.problem, &active_boxes, lp, frame) {
-                            return DiveOutcome::Candidate(
-                                candidate::CandidatePoint::ReducedIntegral(pt),
-                            );
-                        }
+                let mut tighten_ok = true;
+                for &(col, dir, below) in picks.iter().take(batch_size) {
+                    let (side, val) = match dir {
+                        branch::BranchDirection::Down => (domain::Side::Upper, below),
+                        branch::BranchDirection::Up => match below.checked_add(1) {
+                            Some(v) => (domain::Side::Lower, v),
+                            None => {
+                                tighten_ok = false;
+                                break;
+                            }
+                        },
+                    };
+                    if !tighten_box(&mut active_boxes, col, side, val)
+                        || matches!(
+                            lp.tighten(col, side, val),
+                            Err(_) | Ok(solver::Tightened::Empty)
+                        )
+                        || prop.tighten(col, side, val)
+                            == propagation::activity::PropagationVerdict::Empty
+                    {
+                        tighten_ok = false;
+                        break;
                     }
-                    _ => {}
                 }
-            }
 
-            // Dead end: undo and shrink batch first before spending alternate-side backtracks.
-            let _ = lp.undo(step_mark);
-            prop.undo(prop_mark);
-            active_boxes = saved_boxes;
-            if batch_size > 1 {
-                batch_cap = (batch_cap / 2).max(1);
+                if tighten_ok {
+                    if prop.propagate(4_096, frame.clock_mut())
+                        == propagation::activity::PropagationVerdict::Empty
+                    {
+                        tighten_ok = false;
+                    } else {
+                        sync_prop_into_lp(req.problem, &prop, &mut active_boxes, lp);
+                    }
+                }
+
+                if tighten_ok {
+                    let mut lp_req = lp_node::NodeSolveRequest::default();
+                    lp_req.pivot_limit = solver::PivotLimit::new(req.config.pivots.get().max(512));
+                    lp_req.cutoff = req.cutoff;
+                    lp_req.bound_policy = lp_node::BoundEvaluationPolicy::OnDemand;
+
+                    match lp.solve_with_cancel(lp_req, frame.clock_mut(), req.cancel) {
+                        Ok(lp_node::NodeOutcome::Optimal { .. }) => {
+                            step_advanced = true;
+                            break;
+                        }
+                        Ok(lp_node::NodeOutcome::Unsolved { .. }) => {
+                            if let Some(pt) = tail_complete(req.problem, &active_boxes, lp, frame) {
+                                return DiveOutcome::Candidate(
+                                    candidate::CandidatePoint::ReducedIntegral(pt),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Dead end: undo and shrink batch first before spending alternate-side backtracks.
+                let _ = lp.undo(step_mark);
+                prop.undo(prop_mark);
+                active_boxes = saved_boxes;
+                if batch_size > 1 {
+                    batch_cap = (batch_cap / 2).max(1);
+                    continue;
+                }
+                break;
+            }
+            if step_advanced {
+                continue;
+            }
+            if frame.is_expired() || is_cancelled(req.cancel) {
                 continue;
             }
             if backtracks >= max_backtracks {
+                if let Some(pt) = tail_complete(req.problem, &active_boxes, lp, frame) {
+                    return DiveOutcome::Candidate(candidate::CandidatePoint::ReducedIntegral(pt));
+                }
                 return DiveOutcome::NoPoint;
             }
             backtracks = backtracks.saturating_add(1);
@@ -502,10 +521,13 @@ impl DivingDriver {
                 let mut lp_req = lp_node::NodeSolveRequest::default();
                 lp_req.pivot_limit = solver::PivotLimit::new(req.config.pivots.get().max(512));
                 lp_req.cutoff = req.cutoff;
-                if !matches!(
-                    lp.solve_with_cancel(lp_req, frame.clock_mut(), req.cancel),
-                    Ok(lp_node::NodeOutcome::Optimal { .. })
-                ) {
+                let alt_res = lp.solve_with_cancel(lp_req, frame.clock_mut(), req.cancel);
+                if !matches!(alt_res, Ok(lp_node::NodeOutcome::Optimal { .. })) {
+                    if let Some(pt) = tail_complete(req.problem, &active_boxes, lp, frame) {
+                        return DiveOutcome::Candidate(candidate::CandidatePoint::ReducedIntegral(
+                            pt,
+                        ));
+                    }
                     return DiveOutcome::NoPoint;
                 }
             } else {
@@ -596,7 +618,7 @@ impl RootSprint {
             .dive
             .root_sprint_factor
             .saturating_mul(cfg.dive.root_sprint_base.max(telemetry_snap.node_lp_raw()))
-            .min(1_048_576);
+            .min(2_097_152);
         let stage_cap = (budget / 3).max(16_384);
         let bounds = active_bounds_vec(problem, &[]);
         let parent_basis = lp.save_basis(basis::WeightRetention::Keep);

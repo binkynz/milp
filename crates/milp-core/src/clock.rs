@@ -679,6 +679,12 @@ impl WorkClock {
         self.weights.price(self.stats.counts())
     }
 
+    /// Returns cumulative priced raw work units recorded on this worker since the last
+    /// [`WorkClock::take_delta`].
+    pub fn unflushed_raw(&self) -> u64 {
+        self.spent_raw().saturating_sub(self.flushed_raw)
+    }
+
     /// Returns cumulative coarse work ticks recorded on this worker.
     pub fn spent_ticks(&self) -> WorkTicks {
         WorkTicks::from_raw(self.spent_raw())

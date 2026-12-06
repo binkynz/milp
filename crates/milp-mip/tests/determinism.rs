@@ -897,8 +897,8 @@ fn parallel_workers_4_vipr_verifies_and_is_byte_exact_deterministic() {
     // Pick a deterministic budget after an incumbent is found (activating gridded CutoffRef)
     // while open branches remain so WorkLimit stops with a partial lower bound.
     let mut chosen_part = None;
-    for frac in [8_u64, 7, 6, 5, 4, 3, 2] {
-        let cand_limit = (full_work * frac / 10).max(1);
+    for pct in (10_u64..=98).rev() {
+        let cand_limit = (full_work * pct / 100).max(1);
         let cand_cfg = base_cfg.with_work_limit(Some(cand_limit));
         let probe =
             executive::solve_with(Arc::clone(&part_prob), &cand_cfg, ded_exec.clone(), None)

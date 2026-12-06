@@ -449,7 +449,7 @@ impl Default for HeurConfig {
             rins_enabled: types::FeatureSwitch::On,
             rins_floor_per_mille: types::PerMille::new(250).unwrap_or_default(),
             tree_rens_period: 8,
-            tree_rens_max_runs: 3,
+            tree_rens_max_runs: 8,
             local_branching_enabled: types::FeatureSwitch::On,
             local_branching_radius: 20,
             proximity_enabled: types::FeatureSwitch::On,
@@ -806,7 +806,7 @@ impl EngineConfig {
             cuts: CutConfig::off(),
             branch: BranchConfig {
                 lookahead: types::LookaheadCap::new(0).unwrap_or_default(),
-                lookahead_schedule: types::LookaheadSchedule::Fixed,
+                lookahead_schedule: types::LookaheadSchedule::DepthDecayed,
                 node_probe_cap: types::NodeProbeCapMode::Off,
                 hybrid: types::HybridBranchMode::UnobservedOnly,
                 ..BranchConfig::default()

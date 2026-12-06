@@ -452,91 +452,101 @@ impl SubMipRunner {
             SubMipKind::Fixing | SubMipKind::Rens | SubMipKind::Rins => 65_536,
             SubMipKind::LocalBranching | SubMipKind::Proximity => 20_000,
         };
-        let (reduced_problem, postsolve_map, sub_structure, child_problem) =
-            if cfg.presolve.enabled.is_on()
-                && child_problem.columns().len() > 32
-                && child_problem.columns().len() <= presolve_col_cap
-            {
-                let mut pset = cfg.presolve.to_presolve_settings().ok()?;
-                if let presolve_settings::PresolveMode::On(ref mut caps) = pset.mode {
-                    caps.rounds = presolve_settings::Rounds::new(2).unwrap_or(caps.rounds);
-                    caps.effort = presolve_settings::Effort::new(4).unwrap_or(caps.effort);
-                }
-                pset.strengthen = presolve_settings::StrengthenMode::Off;
-                pset.structure = presolve_settings::StructureMode::Off;
-                let mut sched = presolve_sched::PresolveScheduler::new(&mut pre_clock, cancel);
-                let no_hold = primal::NoHold::new();
-                let acceptance = if child_problem.families().is_empty() {
-                    acceptor::Acceptance::Every
-                } else {
-                    acceptor::Acceptance::Refusing
-                };
-                match primal::Presolve::run_scheduled(
-                    &child_problem,
-                    pset,
-                    &no_hold,
-                    acceptance,
-                    &mut sched,
-                ) {
-                    presolve_outcome::Outcome::Infeasible(_) => {
-                        if spec.kind == SubMipKind::Rens {
-                            let base_boxes = active_bounds_vec(spec.problem, spec.bounds);
-                            let relaxed_child = build_rens_with_mode(spec, &base_boxes, false)?;
-                            let child_prob = Arc::new(relaxed_child);
-                            let mut retry_sched =
-                                presolve_sched::PresolveScheduler::new(&mut pre_clock, cancel);
-                            match primal::Presolve::run_scheduled(
-                                &child_prob,
-                                pset,
-                                &no_hold,
-                                acceptance,
-                                &mut retry_sched,
-                            ) {
-                                presolve_outcome::Outcome::Infeasible(_) => return None,
-                                presolve_outcome::Outcome::Reduced(r) => (
-                                    Arc::clone(r.problem()),
-                                    Arc::clone(r.postsolve()),
-                                    r.structure().clone(),
-                                    child_prob,
-                                ),
-                                presolve_outcome::Outcome::Unchanged(_)
-                                | presolve_outcome::Outcome::Stopped { .. }
-                                | _ => (
-                                    Arc::clone(&child_prob),
-                                    Arc::new(postsolve::Postsolve::identity()),
-                                    structure::Structure::new(),
-                                    child_prob,
-                                ),
-                            }
-                        } else {
-                            return None;
-                        }
-                    }
-                    presolve_outcome::Outcome::Reduced(r) => (
-                        Arc::clone(r.problem()),
-                        Arc::clone(r.postsolve()),
-                        r.structure().clone(),
-                        child_problem,
-                    ),
-                    presolve_outcome::Outcome::Unchanged(_)
-                    | presolve_outcome::Outcome::Stopped { .. }
-                    | _ => (
-                        Arc::clone(&child_problem),
-                        Arc::new(postsolve::Postsolve::identity()),
-                        structure::Structure::new(),
-                        child_problem,
-                    ),
-                }
+        let pre_budget = (total_budget_raw / 4)
+            .clamp(32_768, 524_288)
+            .min(total_budget_raw);
+        let (reduced_problem, postsolve_map, sub_structure, child_problem) = if cfg
+            .presolve
+            .enabled
+            .is_on()
+            && child_problem.columns().len() > 32
+            && child_problem.columns().len() <= presolve_col_cap
+        {
+            let mut pset = cfg.presolve.to_presolve_settings().ok()?;
+            if let presolve_settings::PresolveMode::On(ref mut caps) = pset.mode {
+                caps.rounds = presolve_settings::Rounds::new(2).unwrap_or(caps.rounds);
+                caps.effort = presolve_settings::Effort::new(4).unwrap_or(caps.effort);
+            }
+            pset.strengthen = presolve_settings::StrengthenMode::Off;
+            pset.structure = presolve_settings::StructureMode::Off;
+            let mut pre_frame = pre_clock.push_frame(pre_budget);
+            let mut sched = presolve_sched::PresolveScheduler::new(pre_frame.clock_mut(), cancel);
+            let no_hold = primal::NoHold::new();
+            let acceptance = if child_problem.families().is_empty() {
+                acceptor::Acceptance::Every
             } else {
-                (
+                acceptor::Acceptance::Refusing
+            };
+            match primal::Presolve::run_scheduled(
+                &child_problem,
+                pset,
+                &no_hold,
+                acceptance,
+                &mut sched,
+            ) {
+                presolve_outcome::Outcome::Infeasible(_) => {
+                    if spec.kind == SubMipKind::Rens && !pre_frame.is_expired() {
+                        let base_boxes = active_bounds_vec(spec.problem, spec.bounds);
+                        let zero_floor = types::PerMille::default();
+                        let tight_only = NeighborhoodSpec {
+                            floor_per_mille: zero_floor,
+                            ..*spec
+                        };
+                        let relaxed_child = build_rens_with_mode(&tight_only, &base_boxes, true)
+                            .or_else(|| build_rens_with_mode(spec, &base_boxes, false))?;
+                        let child_prob = Arc::new(relaxed_child);
+                        let mut retry_sched =
+                            presolve_sched::PresolveScheduler::new(pre_frame.clock_mut(), cancel);
+                        match primal::Presolve::run_scheduled(
+                            &child_prob,
+                            pset,
+                            &no_hold,
+                            acceptance,
+                            &mut retry_sched,
+                        ) {
+                            presolve_outcome::Outcome::Infeasible(_) => return None,
+                            presolve_outcome::Outcome::Reduced(r) => (
+                                Arc::clone(r.problem()),
+                                Arc::clone(r.postsolve()),
+                                r.structure().clone(),
+                                child_prob,
+                            ),
+                            presolve_outcome::Outcome::Unchanged(_)
+                            | presolve_outcome::Outcome::Stopped { .. }
+                            | _ => (
+                                Arc::clone(&child_prob),
+                                Arc::new(postsolve::Postsolve::identity()),
+                                structure::Structure::new(),
+                                child_prob,
+                            ),
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                presolve_outcome::Outcome::Reduced(r) => (
+                    Arc::clone(r.problem()),
+                    Arc::clone(r.postsolve()),
+                    r.structure().clone(),
+                    child_problem,
+                ),
+                presolve_outcome::Outcome::Unchanged(_)
+                | presolve_outcome::Outcome::Stopped { .. }
+                | _ => (
                     Arc::clone(&child_problem),
                     Arc::new(postsolve::Postsolve::identity()),
                     structure::Structure::new(),
                     child_problem,
-                )
-            };
-        let presolve_spent = pre_clock.spent_raw();
-
+                ),
+            }
+        } else {
+            (
+                Arc::clone(&child_problem),
+                Arc::new(postsolve::Postsolve::identity()),
+                structure::Structure::new(),
+                child_problem,
+            )
+        };
         let ctx = Arc::new(state::LevelContext::new(
             Arc::clone(&reduced_problem),
             Arc::clone(&child_problem),
@@ -547,10 +557,11 @@ impl SubMipRunner {
         ));
         let mut worker =
             state::WorkerState::new(&ctx, clock::WorkerId::MAIN, 0, &child_cfg).ok()?;
-        if presolve_spent > 0 {
-            worker
-                .clock
-                .record(clock::CounterFamily::Scan, presolve_spent);
+        for family in clock::CounterFamily::ALL {
+            let count = pre_clock.view().family_count(family);
+            if count > 0 {
+                worker.clock.record(family, count);
+            }
         }
         let mut store = node_store::NodeStore::new();
         let root = node_store::NodeRecord::new(

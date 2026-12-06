@@ -82,6 +82,7 @@ struct ActivityState {
     watch: lists::WatchLists<(usize, i64)>,
     boxes: Vec<row_activity::ColBox>,
     activities: Vec<row_activity::RowActivity>,
+    max_spreads: Vec<Option<i128>>,
     queue: BTreeSet<usize>,
     trail: Vec<TrailEntry>,
 }
@@ -276,12 +277,35 @@ impl ActivityState {
             .iter()
             .map(|(_, row)| row_activity::RowActivity::compute(row.terms(), &boxes))
             .collect();
+        let max_spreads: Vec<Option<i128>> = problem
+            .rows()
+            .iter()
+            .map(|(_, row)| {
+                let mut best: Option<i128> = Some(0);
+                for &(col, coeff) in row.terms() {
+                    if coeff == 0 {
+                        continue;
+                    }
+                    let &cbox = boxes.get(col.slot())?;
+                    let (lo, hi) = row_activity::RowActivity::term_ends(coeff, cbox);
+                    let (Some(lo), Some(hi)) = (lo, hi) else {
+                        return None;
+                    };
+                    let spread = hi.checked_sub(lo)?;
+                    if let Some(cur) = best {
+                        best = Some(cur.max(spread));
+                    }
+                }
+                best
+            })
+            .collect();
         let queue: BTreeSet<usize> = (0..problem.rows().len()).collect();
 
         Self {
             watch,
             boxes,
             activities,
+            max_spreads,
             queue,
             trail: Vec::new(),
         }
@@ -397,8 +421,21 @@ impl ActivityState {
                 return PropagationVerdict::Empty;
             }
 
-            let check_hi = row_hi.filter(|_| act.free_min <= 1);
-            let check_lo = row_lo.filter(|_| act.free_max <= 1);
+            let max_sp = self.max_spreads.get(row_slot).copied().flatten();
+            let check_hi = row_hi.filter(|&u| {
+                act.free_min <= 1
+                    && (act.free_max > 0 || act.max_finite > i128::from(u))
+                    && (act.free_min > 0
+                        || max_sp
+                            .is_none_or(|ms| i128::from(u).saturating_sub(act.min_finite) < ms))
+            });
+            let check_lo = row_lo.filter(|&l| {
+                act.free_max <= 1
+                    && (act.free_min > 0 || act.min_finite < i128::from(l))
+                    && (act.free_max > 0
+                        || max_sp
+                            .is_none_or(|ms| act.max_finite.saturating_sub(i128::from(l)) < ms))
+            });
             if check_hi.is_none() && check_lo.is_none() {
                 continue;
             }

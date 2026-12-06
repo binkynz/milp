@@ -99,7 +99,7 @@ pub(crate) fn run_completion(
         clock,
         cancel,
     );
-    if first.retry && !is_cancelled(cancel) {
+    if first.retry && !is_cancelled(cancel) && !clock.is_frame_expired() {
         let mut strict = primary;
         strict.perturbation = simplex_settings::Perturbation::Off;
         strict.tolerances.feasibility = simplex_tolerance::Feasibility {
@@ -124,6 +124,8 @@ pub(crate) fn run_completion(
     first.result
 }
 
+const COMPLETION_CHUNK_PIVOTS: u32 = 256;
+
 enum SimplexStop {
     Infeasible,
     Cancelled,
@@ -145,46 +147,79 @@ fn run_simplex_attempt(
     cancel: Option<&AtomicBool>,
 ) -> AttemptResult {
     let mut eng = simplex_engine::Engine::new(Arc::clone(model), settings);
-    let before = eng.counters();
-    let req_solve = simplex_solve::Request {
-        budget: simplex_solve::Budget {
-            pivots: simplex_solve::Pivots::new(cap),
-        },
-        cutoff: None,
-        bound: simplex_solve::Bound::Asked,
-    };
-    let stop = match eng.solve_with_cancel(req_solve, cancel) {
-        Err(_) => SimplexStop::Other,
-        Ok(simplex_outcome::Outcome::Infeasible(_)) => SimplexStop::Infeasible,
-        Ok(simplex_outcome::Outcome::Unsolved(u))
-            if u.cause == simplex_outcome::Cause::Cancelled =>
-        {
-            SimplexStop::Cancelled
+    let initial = eng.counters();
+    let mut pivots_rem = cap;
+
+    let stop = loop {
+        if is_cancelled(cancel) {
+            break SimplexStop::Cancelled;
         }
-        Ok(simplex_outcome::Outcome::Optimal(view)) => {
-            let cols_ok = sim_cols
-                .iter()
-                .map(|&id| view.status(id))
-                .collect::<Option<Vec<_>>>();
-            let rows_ok = sim_rows
-                .iter()
-                .map(|&id| view.row_status(id))
-                .collect::<Option<Vec<_>>>();
-            match (cols_ok, rows_ok) {
-                (Some(col_statuses), Some(row_statuses)) => SimplexStop::Optimal {
-                    col_statuses,
-                    row_statuses,
-                },
-                _ => SimplexStop::Retry,
+        if clock.is_frame_expired() || pivots_rem == 0 {
+            break SimplexStop::Other;
+        }
+        let ask = pivots_rem.min(COMPLETION_CHUNK_PIVOTS);
+        let chunk_before = eng.counters();
+        let req_solve = simplex_solve::Request {
+            budget: simplex_solve::Budget {
+                pivots: simplex_solve::Pivots::new(ask),
+            },
+            cutoff: None,
+            bound: simplex_solve::Bound::Asked,
+        };
+        enum ChunkOutcome {
+            Done(SimplexStop),
+            BudgetMore,
+        }
+        let chunk_out = match eng.solve_with_cancel(req_solve, cancel) {
+            Err(_) => ChunkOutcome::Done(SimplexStop::Other),
+            Ok(simplex_outcome::Outcome::Infeasible(_)) => {
+                ChunkOutcome::Done(SimplexStop::Infeasible)
             }
-        }
-        Ok(simplex_outcome::Outcome::Cutoff(_) | simplex_outcome::Outcome::Unsolved(_)) => {
-            SimplexStop::Other
+            Ok(simplex_outcome::Outcome::Unsolved(u))
+                if u.cause == simplex_outcome::Cause::Cancelled =>
+            {
+                ChunkOutcome::Done(SimplexStop::Cancelled)
+            }
+            Ok(simplex_outcome::Outcome::Unsolved(u))
+                if u.cause == simplex_outcome::Cause::Budget =>
+            {
+                ChunkOutcome::BudgetMore
+            }
+            Ok(simplex_outcome::Outcome::Optimal(view)) => {
+                let cols_ok = sim_cols
+                    .iter()
+                    .map(|&id| view.status(id))
+                    .collect::<Option<Vec<_>>>();
+                let rows_ok = sim_rows
+                    .iter()
+                    .map(|&id| view.row_status(id))
+                    .collect::<Option<Vec<_>>>();
+                ChunkOutcome::Done(match (cols_ok, rows_ok) {
+                    (Some(col_statuses), Some(row_statuses)) => SimplexStop::Optimal {
+                        col_statuses,
+                        row_statuses,
+                    },
+                    _ => SimplexStop::Retry,
+                })
+            }
+            Ok(simplex_outcome::Outcome::Cutoff(_) | simplex_outcome::Outcome::Unsolved(_)) => {
+                ChunkOutcome::Done(SimplexStop::Other)
+            }
+        };
+        let chunk_after = eng.counters();
+        solver::record_counters(clock, chunk_before, chunk_after);
+        match chunk_out {
+            ChunkOutcome::Done(stop) => break stop,
+            ChunkOutcome::BudgetMore => {
+                let took = u32::try_from(chunk_after.pivots.saturating_sub(chunk_before.pivots))
+                    .unwrap_or(0);
+                let deduct = if took == 0 { ask } else { took };
+                pivots_rem = pivots_rem.saturating_sub(deduct);
+            }
         }
     };
     let after = eng.counters();
-    solver::record_counters(clock, before, after);
-    let pivots = after.pivots;
+    let pivots = after.pivots.saturating_sub(initial.pivots);
 
     match stop {
         SimplexStop::Infeasible => AttemptResult {

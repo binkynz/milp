@@ -358,8 +358,13 @@ impl HeuristicManager {
         }
 
         // Failed-cost proportional cooldown: never let repeated failed calls consume
-        // multiple times the node LP budget since the last miss.
-        if ledger.calls > 0 && ledger.successes == 0 && ledger.failed_work_raw > 0 {
+        // multiple times the node LP budget since the last miss, while keeping early no-incumbent
+        // tree diving active instead of locking out after root misses.
+        if ledger.calls > 0
+            && ledger.successes == 0
+            && ledger.failed_work_raw > 0
+            && (has_incumbent || id != HeuristicId::Diving || telemetry.nodes_processed() >= 256)
+        {
             let avg_fail = ledger.failed_work_raw / ledger.calls;
             let mult = 1_u64 << ledger.consecutive_misses.min(4);
             cooldown = cooldown.max(avg_fail.saturating_mul(mult).min(16_000_000));
@@ -423,7 +428,9 @@ impl HeuristicManager {
                     .max(grain_raw)
                     .min(grain_raw.saturating_mul(cfg.submip_max_grains))
             }
-            HeuristicId::RootSprint => grain_raw.saturating_mul(16),
+            HeuristicId::RootSprint | HeuristicId::Diving => lp_context
+                .saturating_mul(2)
+                .clamp(grain_raw.saturating_mul(16), 2_097_152),
             HeuristicId::FeasibilityPump => lp_context
                 .saturating_mul(2)
                 .saturating_add(grain_raw.saturating_mul(8))
@@ -432,7 +439,6 @@ impl HeuristicManager {
                 grain_raw.saturating_mul(128).min(1_048_576)
             }
             HeuristicId::ShiftPropagate => grain_raw.saturating_mul(32).min(262_144),
-            HeuristicId::Diving => grain_raw.saturating_mul(16),
             _ => grain_raw.saturating_mul(4),
         };
         let boosted = u128::from(base)

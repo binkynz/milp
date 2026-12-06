@@ -71,81 +71,100 @@ pub(crate) fn record_counters(
         .touched
         .solves()
         .saturating_sub(before.touched.solves());
+    let chuzr_touched = after.touched.chuzr.saturating_sub(before.touched.chuzr);
+    let kernel_touched = after.touched.kernel.saturating_sub(before.touched.kernel);
+    let recomputed_touched = after
+        .touched
+        .recomputed
+        .saturating_sub(before.touched.recomputed);
+    let touched_total = solves_touched
+        .saturating_add(chuzr_touched)
+        .saturating_add(kernel_touched)
+        .saturating_add(recomputed_touched);
     let obj_touched = after
         .touched
         .objective
         .saturating_sub(before.touched.objective);
     let bound_touched = after.touched.bound.saturating_sub(before.touched.bound);
-    let engine_work = pivots
-        .saturating_add(solves_touched)
+    let net_touched = touched_total
+        .saturating_sub(obj_touched)
+        .saturating_sub(bound_touched);
+    let engine_work = net_touched
         .saturating_add(obj_touched)
-        .saturating_add(bound_touched);
+        .saturating_add(bound_touched.saturating_mul(2))
+        .saturating_add(pivots.saturating_mul(5_696));
     if engine_work > 0 {
         clock.record(clock::CounterFamily::Engine, engine_work);
     }
 
-    let refactors = after
-        .rebuilds
-        .refactors
-        .saturating_sub(before.rebuilds.refactors);
     let factor_touched = after.touched.factor.saturating_sub(before.touched.factor);
     let elim_touched = after
         .touched
         .eliminated
         .saturating_sub(before.touched.eliminated);
-    let factor_work = refactors
-        .saturating_add(factor_touched)
-        .saturating_add(elim_touched);
-    if factor_work > 0 {
-        clock.record(clock::CounterFamily::Factorisation, factor_work);
-    }
-
-    let update_touched = after.touched.update.saturating_sub(before.touched.update);
     let replace_touched = after
         .touched
         .replaced
         .saturating_sub(before.touched.replaced);
-    let update_work = update_touched.saturating_add(replace_touched);
+    let factor_work = factor_touched
+        .saturating_add(elim_touched)
+        .saturating_add(replace_touched);
+    if factor_work > 0 {
+        clock.record(clock::CounterFamily::Factorisation, factor_work);
+    }
+
+    let update_work = after.touched.update.saturating_sub(before.touched.update);
     if update_work > 0 {
         clock.record(clock::CounterFamily::Update, update_work);
     }
 
-    let c384 = after
+    let c384_int = after
+        .touched
+        .corrected_integer
+        .saturating_sub(before.touched.corrected_integer);
+    let c384_kernel = after
         .touched
         .corrected_kernel
-        .saturating_sub(before.touched.corrected_kernel)
-        .saturating_add(
-            after
-                .touched
-                .corrected_fraction
-                .saturating_sub(before.touched.corrected_fraction),
-        )
-        .saturating_add(
-            after
-                .touched
-                .corrected_integer
-                .saturating_sub(before.touched.corrected_integer),
-        );
+        .saturating_sub(before.touched.corrected_kernel);
+    let c384_frac = after
+        .touched
+        .corrected_fraction
+        .saturating_sub(before.touched.corrected_fraction);
+    let c384 = c384_int
+        .saturating_mul(3)
+        .saturating_add(c384_kernel.saturating_mul(12))
+        .saturating_add(c384_frac.saturating_mul(84));
     if c384 > 0 {
         clock.record(clock::CounterFamily::Correction384, c384);
     }
 
-    let cwide = after
+    let cw_verified = after
+        .touched
+        .verified
+        .saturating_sub(before.touched.verified);
+    let cw_projected = after
+        .touched
+        .projected
+        .saturating_sub(before.touched.projected);
+    let cw_shifted = after.touched.shifted.saturating_sub(before.touched.shifted);
+    let cw_int = after
+        .touched
+        .widened_integer
+        .saturating_sub(before.touched.widened_integer);
+    let cw_kernel = after
         .touched
         .widened_kernel
-        .saturating_sub(before.touched.widened_kernel)
-        .saturating_add(
-            after
-                .touched
-                .widened_fraction
-                .saturating_sub(before.touched.widened_fraction),
-        )
-        .saturating_add(
-            after
-                .touched
-                .widened_integer
-                .saturating_sub(before.touched.widened_integer),
-        );
+        .saturating_sub(before.touched.widened_kernel);
+    let cw_frac = after
+        .touched
+        .widened_fraction
+        .saturating_sub(before.touched.widened_fraction);
+    let cwide = cw_verified
+        .saturating_add(cw_projected.saturating_mul(7))
+        .saturating_add(cw_shifted.saturating_mul(13))
+        .saturating_add(cw_int.saturating_mul(14))
+        .saturating_add(cw_kernel.saturating_mul(38))
+        .saturating_add(cw_frac.saturating_mul(58));
     if cwide > 0 {
         clock.record(clock::CounterFamily::CorrectionWide, cwide);
     }
