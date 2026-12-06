@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use milp_core::domain;
 use milp_core::model::column as model_col;
+use milp_core::space::validity;
 use milp_lp::structure;
 
 use crate::{cut, exact, separate};
@@ -97,6 +98,7 @@ struct PureRow {
     integers: Vec<PureIntVar>,
     upper: i128,
     bound_premises: Vec<(cut::ColumnPremise, i128)>,
+    validity: validity::Validity,
 }
 
 impl PureRow {
@@ -107,6 +109,7 @@ impl PureRow {
         let mut integers: BTreeMap<model_col::Id, i128> = BTreeMap::new();
         let mut upper = base.derivation.upper();
         let mut bound_premises = Vec::new();
+        let mut validity = base.validity;
 
         for (col, coeff) in base.derivation.terms() {
             let info = env.problem.columns().get(col)?;
@@ -123,6 +126,7 @@ impl PureRow {
                         && separate::is_binary_column(env.problem, env.col_sides, vub.binary)
                         && vub.factor > 0
                     {
+                        validity = separate::join_validity(validity, vub.validity, env.lineage)?;
                         let entry = integers.entry(vub.binary).or_insert(0);
                         *entry = entry.checked_add(coeff.checked_mul(vub.factor)?)?;
                         upper = upper.checked_sub(coeff.checked_mul(vub.offset)?)?;
@@ -169,6 +173,7 @@ impl PureRow {
             integers: int_vars,
             upper,
             bound_premises,
+            validity,
         })
     }
 
@@ -191,6 +196,7 @@ impl PureRow {
             integers,
             upper: self.upper,
             bound_premises: self.bound_premises.clone(),
+            validity: self.validity,
         })
     }
 
@@ -255,7 +261,7 @@ impl PureRow {
 
         let deriv = exact::Derivation::new(restored_terms, final_upper)?;
         let proof = cut::CutProof::combined(
-            base.validity,
+            self.validity,
             cut::CombinedProof::new(
                 base.rows.clone(),
                 col_premises,

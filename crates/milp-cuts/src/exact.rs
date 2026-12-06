@@ -417,23 +417,38 @@ impl Derivation {
     }
 }
 
+fn steering_fallback_sides() -> lp_view::BoundSides {
+    let bounds = domain::Bounds::new(-domain::BOUND_LIMIT, domain::BOUND_LIMIT)
+        .unwrap_or(domain::Bounds::ZERO);
+
+    lp_view::BoundSides::new(
+        bounds,
+        lp_view::SideAuthority::Steering,
+        lp_view::SideAuthority::Steering,
+    )
+}
+
 /// Reads exact [`lp_view::BoundSides`] for all columns of `lp` in canonical column order.
 #[must_use]
 pub fn read_col_bound_sides(lp: &lp_node::NodeLp) -> Vec<lp_view::BoundSides> {
+    let fallback = steering_fallback_sides();
+
     lp.problem()
         .columns()
         .iter()
-        .filter_map(|(col, _)| lp.col_bound_sides(col))
+        .map(|(col, _)| lp.col_bound_sides(col).unwrap_or(fallback))
         .collect()
 }
 
 /// Reads exact [`lp_view::BoundSides`] for all problem rows of `lp` in canonical row order.
 #[must_use]
 pub fn read_row_bound_sides(lp: &lp_node::NodeLp) -> Vec<lp_view::BoundSides> {
+    let fallback = steering_fallback_sides();
+
     lp.problem()
         .rows()
         .iter()
-        .filter_map(|(row, _)| lp.row_bound_sides(row))
+        .map(|(row, _)| lp.row_bound_sides(row).unwrap_or(fallback))
         .collect()
 }
 

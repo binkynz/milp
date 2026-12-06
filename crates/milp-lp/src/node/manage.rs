@@ -70,8 +70,12 @@ impl node::NodeLp {
         for &row_id in holdouts {
             if let Some(row) = problem.rows().get(row_id) {
                 let (lo, hi) = row.bounds();
-                let clamped_lo = lo.unwrap_or(-domain::BOUND_LIMIT);
-                let clamped_hi = hi.unwrap_or(domain::BOUND_LIMIT);
+                let clamped_lo = lo
+                    .unwrap_or(-domain::BOUND_LIMIT)
+                    .clamp(-domain::BOUND_LIMIT, domain::BOUND_LIMIT);
+                let clamped_hi = hi
+                    .unwrap_or(domain::BOUND_LIMIT)
+                    .clamp(clamped_lo, domain::BOUND_LIMIT);
                 if let Ok(interval) = domain::Bounds::new(clamped_lo, clamped_hi) {
                     vub_holds.insert_held_row(cuts::HeldProblemRow {
                         row: row_id,

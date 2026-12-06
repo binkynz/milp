@@ -302,11 +302,27 @@ fn build_implication_cut(
     let deriv = exact::Derivation::new(terms, upper)?;
     let rows = cand
         .support_row
-        .map(|row| {
-            vec![(
-                cut::RowPremise::problem(row, cand.side, 1, cand.global_end),
+        .and_then(|row| {
+            let row_def = env.problem.rows().get(row)?;
+            let row_sides = env.row_sides.get(row.slot())?;
+            let coeff = row_def
+                .terms()
+                .iter()
+                .find(|&&(c, _)| c == cand.col)
+                .map(|&(_, a)| a)?;
+            let same_sense = match cand.side {
+                domain::Side::Upper => coeff > 0,
+                domain::Side::Lower => coeff < 0,
+            };
+            let (row_side, row_rhs) = if same_sense {
+                (domain::Side::Upper, row_sides.exact_upper()?)
+            } else {
+                (domain::Side::Lower, row_sides.exact_lower()?)
+            };
+            Some(vec![(
+                cut::RowPremise::problem(row, row_side, 1, row_rhs),
                 1,
-            )]
+            )])
         })
         .unwrap_or_default();
     let cols = vec![(

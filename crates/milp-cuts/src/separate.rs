@@ -71,6 +71,7 @@ pub enum SeparationStatus {
 }
 
 /// Shared read-only separation environment passed to row-based and structural separators.
+#[non_exhaustive]
 pub struct SeparationEnv<'a> {
     /// Immutable MIP problem model.
     pub problem: &'a problem::MipProblem,
@@ -129,6 +130,7 @@ impl<'a> SeparationEnv<'a> {
 }
 
 /// Exact base inequality `<=` built from one or more problem rows with premise provenance.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BaseInequality {
     /// Exact `i128` linear inequality.
@@ -137,6 +139,33 @@ pub struct BaseInequality {
     pub rows: Vec<(cut::RowPremise, i128)>,
     /// Joined validity scope of the base.
     pub validity: validity::Validity,
+}
+
+impl BaseInequality {
+    /// Constructs a [`BaseInequality`] from an exact derivation, row premises, and validity scope.
+    #[must_use]
+    pub const fn new(
+        derivation: exact::Derivation,
+        rows: Vec<(cut::RowPremise, i128)>,
+        validity: validity::Validity,
+    ) -> Self {
+        Self {
+            derivation,
+            rows,
+            validity,
+        }
+    }
+}
+
+pub(crate) fn join_validity(
+    left: validity::Validity,
+    right: validity::Validity,
+    lineage: Option<&space_node::Lineage>,
+) -> Option<validity::Validity> {
+    match lineage {
+        Some(lin) => left.join_along(right, lin),
+        None => left.join(right),
+    }
 }
 
 /// Builds canonical single-side [`BaseInequality`] rows from `problem` and exact `row_sides`.

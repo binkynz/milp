@@ -524,7 +524,7 @@ impl CutPool {
         if cut.validity().region() != validity::Region::Global {
             let lref = self.local.insert_local(cut, lineage)?;
             let rref = row_origin::RowRef::Local(lref);
-            self.proofs.insert(rref, proof);
+            self.proofs.entry(rref).or_insert(proof);
             self.counts.committed = self.counts.committed.saturating_add(1);
             return Some(rref);
         }

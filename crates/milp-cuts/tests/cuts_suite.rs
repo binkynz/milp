@@ -14,6 +14,7 @@ use milp_core::space::{node as space_node, validity};
 use milp_core::{clock, domain, row_origin};
 use milp_cuts::{cut, exact, pool, round, scheduler, separate, settings};
 use milp_exact::number;
+use milp_lp::node::view;
 use milp_lp::{node, solver, structure};
 
 fn build_problem_and_lp(
@@ -951,5 +952,421 @@ proptest! {
                 prop_assert!(cut_pool.proof(rref).is_some());
             }
         }
+    }
+}
+
+#[test]
+fn flow_relax_non_vub_negative_coeff_open_upper_uses_lower_bound() {
+    // y0 <= 3*z0, y1 <= 4*z1, continuous non-VUB w in [2, +oo) (open upper side!).
+    // Flow row: y0 + y1 - w <= 3 (so y0 + y1 <= 3 + w). At w = 2, y0 + y1 <= 5.
+    // relax_non_vub sees a = -1 < 0 on w with open upper and finite lo = 2: must add |a| * lo = 2
+    // to RHS -> y0 + y1 <= 5 (NOT subtract or drop to 3!).
+    let (prob, cols, mut lp, _) = build_problem_and_lp(|pb| {
+        let z0 = pb
+            .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let z1 = pb
+            .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let y0 = pb
+            .add_column(column::Column::bounded(0, 3, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let y1 = pb
+            .add_column(column::Column::bounded(0, 4, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let w = pb
+            .add_column(
+                column::Column::sided(
+                    column::Side::Finite(2),
+                    column::Side::Free,
+                    column::Integrality::Continuous,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        pb.add_row(row::Row::at_most(
+            vec![(y0, 1), (z0, -3)],
+            0,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        pb.add_row(row::Row::at_most(
+            vec![(y1, 1), (z1, -4)],
+            0,
+            row::Origin::Model(row::Tag::new(1)),
+        ))
+        .unwrap();
+        pb.add_row(row::Row::at_most(
+            vec![(y0, 1), (y1, 1), (w, -1)],
+            3,
+            row::Origin::Model(row::Tag::new(2)),
+        ))
+        .unwrap();
+        let obj = pb
+            .objective(vec![(z0, 10), (z1, 10), (y0, -10), (y1, -10), (w, 5)])
+            .unwrap();
+        pb.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        vec![z0, z1, y0, y1, w]
+    });
+    let [z0_id, z1_id, y0_id, y1_id, _w_id] = *cols.as_slice() else {
+        panic!("expected 5 columns");
+    };
+    let mut stores = structure::Structure::new();
+    stores.vubs.insert(structure::tables::VubEntry::new(
+        y0_id,
+        z0_id,
+        3,
+        0,
+        prob.validity(),
+    ));
+    stores.vubs.insert(structure::tables::VubEntry::new(
+        y1_id,
+        z1_id,
+        4,
+        0,
+        prob.validity(),
+    ));
+
+    let res = run_single_family(
+        cut::SeparatorSlot::Flow,
+        &prob,
+        &mut lp,
+        &stores,
+        prob.validity(),
+        10_000,
+        None,
+    );
+    // Any cut produced must hold at feasible points including (1, 1, 3, 2, 2) and (1, 1, 3, 4, 4).
+    for c in &res.cuts {
+        check_cut_on_points(
+            c,
+            &[
+                vec![0, 0, 0, 0, 2],
+                vec![1, 0, 3, 0, 2],
+                vec![0, 1, 0, 4, 2],
+                vec![1, 1, 3, 2, 2],
+                vec![1, 1, 3, 4, 4],
+            ],
+        );
+    }
+}
+
+#[test]
+fn mir_and_flow_join_vub_validity_below_node() {
+    let node_id = space_node::NodeId::new(0, 7);
+    let node_lineage = space_node::Lineage::root(node_id);
+    let node_validity = validity::Validity::below(node_id);
+
+    // 1. Flow with node-local VUB validity: separated cut must carry Below(node_id).
+    {
+        let (prob, cols, mut lp, _) = build_problem_and_lp(|pb| {
+            let z0 = pb
+                .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+                .unwrap();
+            let z1 = pb
+                .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+                .unwrap();
+            let y0 = pb
+                .add_column(column::Column::bounded(0, 3, column::Integrality::Continuous).unwrap())
+                .unwrap();
+            let y1 = pb
+                .add_column(column::Column::bounded(0, 4, column::Integrality::Continuous).unwrap())
+                .unwrap();
+            pb.add_row(row::Row::at_most(
+                vec![(y0, 1), (z0, -3)],
+                0,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+            pb.add_row(row::Row::at_most(
+                vec![(y1, 1), (z1, -4)],
+                0,
+                row::Origin::Model(row::Tag::new(1)),
+            ))
+            .unwrap();
+            pb.add_row(row::Row::at_most(
+                vec![(y0, 1), (y1, 1)],
+                5,
+                row::Origin::Model(row::Tag::new(2)),
+            ))
+            .unwrap();
+            let obj = pb
+                .objective(vec![(z0, 10), (z1, 10), (y0, -10), (y1, -10)])
+                .unwrap();
+            pb.level(level::Level::new(
+                obj,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+            vec![z0, z1, y0, y1]
+        });
+        let [z0_id, z1_id, y0_id, y1_id] = *cols.as_slice() else {
+            panic!("expected 4 columns");
+        };
+        let mut stores = structure::Structure::new();
+        stores.vubs.insert(structure::tables::VubEntry::new(
+            y0_id,
+            z0_id,
+            3,
+            0,
+            node_validity,
+        ));
+        stores.vubs.insert(structure::tables::VubEntry::new(
+            y1_id,
+            z1_id,
+            4,
+            0,
+            prob.validity(),
+        ));
+        let col_sides = exact::read_col_bound_sides(&lp);
+        let row_sides = exact::read_row_bound_sides(&lp);
+        let point = lp.iterate().unwrap().col_values();
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, node_validity);
+        let mut env = separate::SeparationEnv::new(
+            &prob,
+            &col_sides,
+            &row_sides,
+            &point,
+            node_validity,
+            level::Id::new(0),
+            &stores,
+        );
+        env.lineage = Some(&node_lineage);
+        env.budget = 10_000;
+        let flow_res = separate::run_separator(cut::SeparatorSlot::Flow, &mut lp, &env, &bases);
+        assert!(!flow_res.cuts.is_empty());
+        for c in &flow_res.cuts {
+            assert_eq!(
+                c.validity(),
+                node_validity,
+                "Flow cut substituting a node-local VUB must inherit Below(node) validity"
+            );
+        }
+
+        // MIR using node-local VUB on continuous variable y must also inherit Below(node).
+        let (mprob, mcols, mut mlp, _) = build_problem_and_lp(|pb| {
+            let z = pb
+                .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+                .unwrap();
+            let y = pb
+                .add_column(column::Column::bounded(0, 3, column::Integrality::Continuous).unwrap())
+                .unwrap();
+            let s = pb
+                .add_column(column::Column::bounded(0, 2, column::Integrality::Integer).unwrap())
+                .unwrap();
+            pb.add_row(row::Row::at_most(
+                vec![(s, 2), (y, 1)],
+                3,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+            pb.add_row(row::Row::at_most(
+                vec![(y, 1), (z, -3)],
+                0,
+                row::Origin::Model(row::Tag::new(1)),
+            ))
+            .unwrap();
+            let obj = pb.objective(vec![(s, -3), (y, -2), (z, 5)]).unwrap();
+            pb.level(level::Level::new(
+                obj,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+            vec![z, y, s]
+        });
+        let [mz, my, _ms] = *mcols.as_slice() else {
+            panic!("expected 3 columns");
+        };
+        let mut mstores = structure::Structure::new();
+        mstores.vubs.insert(structure::tables::VubEntry::new(
+            my,
+            mz,
+            3,
+            0,
+            node_validity,
+        ));
+        let mcol_sides = exact::read_col_bound_sides(&mlp);
+        let mrow_sides = exact::read_row_bound_sides(&mlp);
+        let mpoint = mlp.iterate().unwrap().col_values();
+        let mbases = separate::collect_base_inequalities(&mprob, &mrow_sides, node_validity);
+        let mut menv = separate::SeparationEnv::new(
+            &mprob,
+            &mcol_sides,
+            &mrow_sides,
+            &mpoint,
+            node_validity,
+            level::Id::new(0),
+            &mstores,
+        );
+        menv.lineage = Some(&node_lineage);
+        menv.budget = 10_000;
+        let mir_res = separate::run_separator(cut::SeparatorSlot::Mir, &mut mlp, &menv, &mbases);
+        for c in &mir_res.cuts {
+            let uses_vub_col = c.terms().iter().any(|&(col, _)| col == mz);
+            if uses_vub_col {
+                assert_eq!(c.validity(), node_validity);
+            }
+        }
+    }
+}
+
+#[test]
+fn node_lp_holdout_preserves_slot_alignment_and_authority() {
+    let mut pb = builder::Builder::new();
+    let x0 = pb
+        .add_column(column::Column::bounded(0, 3, column::Integrality::Integer).unwrap())
+        .unwrap();
+    let x1 = pb
+        .add_column(column::Column::bounded(0, 3, column::Integrality::Integer).unwrap())
+        .unwrap();
+    pb.add_row(row::Row::at_most(
+        vec![(x0, 1), (x1, 1)],
+        i64::MAX / 2,
+        row::Origin::Model(row::Tag::new(0)),
+    ))
+    .unwrap();
+    pb.add_row(row::Row::at_most(
+        vec![(x0, 1), (x1, -1)],
+        1,
+        row::Origin::Model(row::Tag::new(1)),
+    ))
+    .unwrap();
+    let obj = pb.objective(vec![(x0, -1), (x1, -1)]).unwrap();
+    pb.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let prob = Arc::new(pb.build());
+    let mut lp = node::NodeLp::with_holdouts(
+        Arc::clone(&prob),
+        &[row::Id::new(0)],
+        solver::LpOptions::default(),
+    )
+    .unwrap();
+    let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let _ = lp
+        .solve_with_cancel(node::NodeSolveRequest::default(), &mut clk, None)
+        .unwrap();
+
+    let sides = exact::read_row_bound_sides(&lp);
+    assert_eq!(sides.len(), prob.rows().len());
+    // Held Row 0 (clamped beyond BOUND_LIMIT) stays in vub_holds with Steering authority on both sides.
+    assert!(lp.vub_holds().held_row(row::Id::new(0)).is_some());
+    let row0 = sides.first().unwrap();
+    assert_eq!(row0.lower, view::SideAuthority::Steering);
+    assert_eq!(row0.upper, view::SideAuthority::Steering);
+    // Active Row 1 remains aligned at index 1 and keeps Exact upper authority.
+    assert_eq!(sides.get(1).unwrap().upper, view::SideAuthority::Exact);
+}
+
+#[test]
+fn cglp_and_gomory_respect_origin_level_validity() {
+    let (prob, _cols, mut lp, _) = build_problem_and_lp(|pb| {
+        let x = pb
+            .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let y = pb
+            .add_column(column::Column::bounded(0, 2, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        pb.add_row(row::Row::at_most(
+            vec![(x, 2), (y, 1)],
+            2,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        // Level 0 origin row: valid only after level 0 (`Validity::After(level 0)`).
+        pb.add_row(row::Row::at_most(
+            vec![(x, -2), (y, 1)],
+            0,
+            row::Origin::Level(level::Id::new(0)),
+        ))
+        .unwrap();
+        let obj0 = pb.objective(vec![(x, 1)]).unwrap();
+        pb.level(level::Level::new(
+            obj0,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Earlier,
+        ))
+        .unwrap();
+        let obj1 = pb.objective(vec![(y, -1)]).unwrap();
+        pb.level(level::Level::new(
+            obj1,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        vec![x, y]
+    });
+    lp.activate_objective(prob.objectives().levels().nth(1).unwrap().1.objective())
+        .unwrap();
+    let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let _ = lp
+        .solve_with_cancel(node::NodeSolveRequest::default(), &mut clk, None)
+        .unwrap();
+
+    let col_sides = exact::read_col_bound_sides(&lp);
+    let row_sides = exact::read_row_bound_sides(&lp);
+    let point = lp.iterate().unwrap().col_values();
+    let stores = structure::Structure::new();
+    let scope = level::View::new(level::Id::new(0), level::Position::Earlier).after();
+    let bases = separate::collect_base_inequalities(&prob, &row_sides, scope);
+    let mut env = separate::SeparationEnv::new(
+        &prob,
+        &col_sides,
+        &row_sides,
+        &point,
+        prob.validity(),
+        level::Id::new(1),
+        &stores,
+    );
+    env.budget = 100_000;
+
+    let cglp = separate::run_separator(cut::SeparatorSlot::Cglp, &mut lp, &env, &bases);
+    assert!(
+        !cglp.cuts.is_empty(),
+        "expected CGLP cut using Origin::Level row"
+    );
+    for c in &cglp.cuts {
+        assert_ne!(
+            c.validity().reach(),
+            validity::Reach::AllLevels,
+            "CGLP cut using Origin::Level row must not be labeled AllLevels"
+        );
+    }
+
+    let gmi = separate::run_separator(cut::SeparatorSlot::Gomory, &mut lp, &env, &bases);
+    for c in &gmi.cuts {
+        assert_ne!(
+            c.validity().reach(),
+            validity::Reach::AllLevels,
+            "Gomory cut using Origin::Level row must not be labeled AllLevels"
+        );
     }
 }

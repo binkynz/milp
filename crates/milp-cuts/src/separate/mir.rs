@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 use milp_core::domain;
 use milp_core::model::column as model_col;
+use milp_core::space::validity;
 use milp_lp::structure::{self, tables};
 
 use crate::{cut, exact, separate};
@@ -139,6 +140,7 @@ struct MirTransformed {
     integers: Vec<MirIntVar>,
     slacks: Vec<(i128, SlackOrigin)>,
     upper: i128,
+    validity: validity::Validity,
 }
 
 impl MirTransformed {
@@ -149,6 +151,7 @@ impl MirTransformed {
         let mut integers: BTreeMap<model_col::Id, i128> = BTreeMap::new();
         let mut slacks = Vec::new();
         let mut upper = base.derivation.upper();
+        let mut validity = base.validity;
 
         for (col, coeff) in base.derivation.terms() {
             let info = env.problem.columns().get(col)?;
@@ -177,6 +180,7 @@ impl MirTransformed {
                 });
 
             if let Some(vub) = vub_opt {
+                validity = separate::join_validity(validity, vub.validity, env.lineage)?;
                 let binary_entry = integers.entry(vub.binary).or_insert(0);
                 *binary_entry = binary_entry.checked_add(coeff.checked_mul(vub.factor)?)?;
                 upper = upper.checked_sub(coeff.checked_mul(vub.offset)?)?;
@@ -225,6 +229,7 @@ impl MirTransformed {
             integers: int_vars,
             slacks,
             upper,
+            validity,
         })
     }
 
@@ -247,6 +252,7 @@ impl MirTransformed {
             integers,
             slacks: self.slacks.clone(),
             upper: self.upper,
+            validity: self.validity,
         })
     }
 
@@ -295,7 +301,7 @@ impl MirTransformed {
             cut::RoundMode::Exact
         };
         let proof = cut::CutProof::combined(
-            base.validity,
+            self.validity,
             cut::CombinedProof::new(base.rows.clone(), col_premises, divisor, round_mode),
         );
         let cut = deriv.into_cut(cut::SeparatorSlot::Mir, env.problem, env.col_sides, proof)?;

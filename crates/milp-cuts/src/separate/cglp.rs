@@ -20,7 +20,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use milp_core::domain;
-use milp_core::model::column as model_col;
+use milp_core::model::{column as model_col, level as model_level, row as model_row};
+use milp_core::space::validity;
 use milp_lp::node as lp_node;
 use milp_lp::structure;
 use milp_simplex::engine::settings as simplex_settings;
@@ -53,6 +54,7 @@ struct LocalRow {
     rhs: i64,
     slack: f64,
     max_abs: i64,
+    validity: validity::Validity,
 }
 
 struct Submatrix {
@@ -157,6 +159,20 @@ fn collect_active_rows(
     let mut work = 0_u64;
 
     for (row_id, listed) in env.problem.rows().iter() {
+        let row_validity = match listed.origin() {
+            model_row::Origin::Model(_) => env.problem.validity(),
+            model_row::Origin::Level(lvl) => {
+                let view = model_level::View::new(lvl, model_level::Position::Earlier);
+                if env.level > lvl {
+                    view.after()
+                } else {
+                    model_level::View::new(env.level, model_level::Position::Last).at_cutoff()
+                }
+            }
+        };
+        if !structure::is_valid_at(row_validity, env.level, env.lineage) {
+            continue;
+        }
         let len = listed.terms().len();
         if len == 0 || len > MAX_CAND_ROW_LEN {
             continue;
@@ -199,6 +215,7 @@ fn collect_active_rows(
                     rhs: hi,
                     slack,
                     max_abs: max_term.max(hi.saturating_abs()),
+                    validity: row_validity,
                 });
             }
         }
@@ -224,6 +241,7 @@ fn collect_active_rows(
                     rhs: neg_rhs,
                     slack,
                     max_abs: max_term.max(neg_rhs.saturating_abs()),
+                    validity: row_validity,
                 });
             }
         }
@@ -233,7 +251,7 @@ fn collect_active_rows(
         if !structure::is_valid_at(ac.validity, env.level, env.lineage) {
             continue;
         }
-        if env.validity.join(ac.validity) != Some(env.validity) {
+        if separate::join_validity(env.validity, ac.validity, env.lineage).is_none() {
             continue;
         }
         let len = ac.terms.len();
@@ -270,6 +288,7 @@ fn collect_active_rows(
                 rhs: ac.upper,
                 slack,
                 max_abs: max_term.max(ac.upper.saturating_abs()),
+                validity: ac.validity,
             });
         }
     }
@@ -760,11 +779,14 @@ fn rationalize_and_strengthen(
     let mut beta_1 = v0_int.checked_mul(i128::from(disj.ceil))?.checked_neg()?;
     let mut arm0_rows = Vec::new();
     let mut arm1_rows = Vec::new();
+    let mut joined_validity = env.validity;
 
     for (i, row) in sub.rows.iter().enumerate() {
+        let mut row_used = false;
         if let Some(&uf) = mults.u.get(i)
             && let Some(ui) = to_int(uf)
         {
+            row_used = true;
             for &(col, coeff) in &row.terms {
                 let entry = raw0.entry(col).or_insert(0);
                 *entry = entry.checked_add(ui.checked_mul(i128::from(coeff))?)?;
@@ -775,12 +797,16 @@ fn rationalize_and_strengthen(
         if let Some(&vf) = mults.v.get(i)
             && let Some(vi) = to_int(vf)
         {
+            row_used = true;
             for &(col, coeff) in &row.terms {
                 let entry = raw1.entry(col).or_insert(0);
                 *entry = entry.checked_add(vi.checked_mul(i128::from(coeff))?)?;
             }
             beta_1 = beta_1.checked_add(vi.checked_mul(i128::from(row.rhs))?)?;
             arm1_rows.push((cut::SplitPremise::Row(row.premise), vi));
+        }
+        if row_used {
+            joined_validity = separate::join_validity(joined_validity, row.validity, env.lineage)?;
         }
     }
 
@@ -1067,7 +1093,7 @@ fn rationalize_and_strengthen(
         i128::from(disj.floor),
         [cut::SplitArm::new(1, w0), cut::SplitArm::new(1, w1)],
     );
-    let proof = cut::CutProof::split(env.validity, split_proof);
+    let proof = cut::CutProof::split(joined_validity, split_proof);
     let cut = deriv.into_cut(cut::SeparatorSlot::Cglp, env.problem, env.col_sides, proof)?;
 
     let cfg = env.settings.cglp;

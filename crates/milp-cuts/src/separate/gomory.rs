@@ -18,14 +18,14 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use milp_core::domain;
-use milp_core::model::{column as model_col, row as model_row};
+use milp_core::model::{column as model_col, level as model_level, row as model_row};
 use milp_core::row_origin;
-use milp_core::space::validity;
+use milp_core::space::{node as space_node, validity};
 use milp_exact::integer;
 use milp_lp::node::{self as lp_node, cuts as lp_cuts, view as lp_view};
 use milp_lp::{basis, structure};
 
-use crate::{cut, exact, separate};
+use crate::{cut, exact, separate, settings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum TableauVar {
@@ -78,7 +78,11 @@ pub fn separate(
     let active_cuts: BTreeMap<row_origin::RowRef, lp_cuts::ActiveCut> = lp
         .active_cuts_list()
         .into_iter()
-        .filter(|ac| structure::is_valid_at(ac.validity, env.level, env.lineage))
+        .filter(|ac| {
+            structure::is_valid_at(ac.validity, env.level, env.lineage)
+                && (cfg.scope == settings::GomoryScope::Node
+                    || ac.validity.region() == validity::Region::Global)
+        })
         .map(|ac| (ac.row_ref, ac))
         .collect();
 
@@ -281,12 +285,24 @@ fn derive_gmi_cut(
     // Build exact ActivityBase: sum_r mult_r * (a_r^T x - g_r * s_r) = 0.
     let mut terms: BTreeMap<TableauVar, i128> = BTreeMap::new();
     let mut activities: BTreeMap<lp_cuts::NodeRowOrigin, RowActivityInfo> = BTreeMap::new();
-    let mut joined_validity = ctx.env.validity;
-    let mut row_premises = Vec::with_capacity(multipliers.len());
+    let mut joined_validity = match cfg.scope {
+        settings::GomoryScope::Level => ctx.env.validity.unscoped(),
+        settings::GomoryScope::Node => {
+            if let Some(node) = ctx.env.lineage.and_then(space_node::Lineage::node) {
+                separate::join_validity(
+                    ctx.env.validity,
+                    validity::Validity::below(node),
+                    ctx.env.lineage,
+                )?
+            } else {
+                ctx.env.validity
+            }
+        }
+    };
 
     for &(origin, mult) in &multipliers {
         let info = read_row_activity(ctx, origin)?;
-        joined_validity = joined_validity.join(info.validity)?;
+        joined_validity = separate::join_validity(joined_validity, info.validity, ctx.env.lineage)?;
         *work = work.saturating_add(u64::try_from(info.terms.len()).unwrap_or(0));
         let m128 = i128::from(mult);
         for &(col, coeff) in &info.terms {
@@ -347,7 +363,7 @@ fn derive_gmi_cut(
         };
         let mut x_terms: Vec<(model_col::Id, i128)> = Vec::new();
         let mut col_premises: Vec<(cut::ColumnPremise, i128)> = Vec::new();
-        let mut local_row_premises = row_premises.clone();
+        let mut local_row_premises = Vec::with_capacity(multipliers.len());
         let mut ok = true;
 
         for &(var, s_coeff, shift) in &shifted_terms {
@@ -454,21 +470,27 @@ fn derive_gmi_cut(
             if let Some(act) = activities.get(&origin) {
                 match origin {
                     lp_cuts::NodeRowOrigin::Problem(row_id) => {
-                        let (side, val) = if mult >= 0 {
-                            (domain::Side::Upper, act.exact_upper.unwrap_or(0))
+                        let premise = if mult >= 0 {
+                            act.exact_upper
+                                .map(|val| (domain::Side::Upper, val))
+                                .or_else(|| act.exact_lower.map(|val| (domain::Side::Lower, val)))
                         } else {
-                            (domain::Side::Lower, act.exact_lower.unwrap_or(0))
+                            act.exact_lower
+                                .map(|val| (domain::Side::Lower, val))
+                                .or_else(|| act.exact_upper.map(|val| (domain::Side::Upper, val)))
                         };
-                        local_row_premises.push((
-                            cut::RowPremise::problem(row_id, side, act.divisor, val),
-                            i128::from(mult.abs()),
-                        ));
+                        if let Some((side, val)) = premise {
+                            local_row_premises.push((
+                                cut::RowPremise::problem(row_id, side, act.divisor, val),
+                                i128::from(mult.abs()),
+                            ));
+                        }
                     }
                     lp_cuts::NodeRowOrigin::Cut(rref) => {
-                        local_row_premises.push((
-                            cut::RowPremise::cut(rref, act.exact_upper.unwrap_or(0)),
-                            i128::from(mult.abs()),
-                        ));
+                        if let Some(val) = act.exact_upper {
+                            local_row_premises
+                                .push((cut::RowPremise::cut(rref, val), i128::from(mult.abs())));
+                        }
                     }
                     lp_cuts::NodeRowOrigin::Unmapped | _ => {}
                 }
@@ -487,10 +509,32 @@ fn derive_gmi_cut(
                 cut::RoundMode::Exact,
             ),
         );
+        let level_sides: Option<Vec<lp_view::BoundSides>> =
+            (cfg.scope == settings::GomoryScope::Level && ctx.env.lineage.is_some()).then(|| {
+                ctx.env
+                    .problem
+                    .columns()
+                    .iter()
+                    .map(|(_, col)| {
+                        let lo_auth = if col.lower().is_free() {
+                            lp_view::SideAuthority::Steering
+                        } else {
+                            lp_view::SideAuthority::Exact
+                        };
+                        let hi_auth = if col.upper().is_free() {
+                            lp_view::SideAuthority::Steering
+                        } else {
+                            lp_view::SideAuthority::Exact
+                        };
+                        lp_view::BoundSides::new(col.domain_bounds(), lo_auth, hi_auth)
+                    })
+                    .collect()
+            });
+        let bound_sides = level_sides.as_deref().unwrap_or(ctx.env.col_sides);
         let Some(cut) = deriv.into_cut(
             cut::SeparatorSlot::Gomory,
             ctx.env.problem,
-            ctx.env.col_sides,
+            bound_sides,
             proof,
         ) else {
             continue;
@@ -513,7 +557,6 @@ fn derive_gmi_cut(
             best_cut = Some(cut);
         }
     }
-    let _ = &mut row_premises;
 
     best_cut
 }
@@ -525,7 +568,35 @@ fn read_row_activity(
     match origin {
         lp_cuts::NodeRowOrigin::Problem(row_id) => {
             let row_def = ctx.env.problem.rows().get(row_id)?;
-            let sides = ctx.env.row_sides.get(row_id.slot())?;
+            let validity = match row_def.origin() {
+                model_row::Origin::Model(_) => ctx.env.problem.validity(),
+                model_row::Origin::Level(lvl) => {
+                    let view = model_level::View::new(lvl, model_level::Position::Earlier);
+                    if ctx.env.level > lvl {
+                        view.after()
+                    } else {
+                        model_level::View::new(ctx.env.level, model_level::Position::Last)
+                            .at_cutoff()
+                    }
+                }
+            };
+            if !structure::is_valid_at(validity, ctx.env.level, ctx.env.lineage) {
+                return None;
+            }
+            let (exact_lower, exact_upper) = if ctx.env.settings.gomory.scope
+                == settings::GomoryScope::Level
+                && ctx.env.lineage.is_some()
+                && matches!(row_def.origin(), model_row::Origin::Model(_))
+            {
+                let (lo, hi) = row_def.bounds();
+                (
+                    lo.filter(|&v| domain::Bounds::admits(i128::from(v))),
+                    hi.filter(|&v| domain::Bounds::admits(i128::from(v))),
+                )
+            } else {
+                let sides = ctx.env.row_sides.get(row_id.slot())?;
+                (sides.exact_lower(), sides.exact_upper())
+            };
             let terms = row_def.terms().to_vec();
             let all_int = !terms.is_empty()
                 && terms.iter().all(|&(c, _)| {
@@ -535,8 +606,6 @@ fn read_row_activity(
                         .get(c)
                         .is_some_and(|col| col.integrality() == model_col::Integrality::Integer)
                 });
-            let exact_lower = sides.exact_lower();
-            let exact_upper = sides.exact_upper();
             if let (Some(lo), Some(hi)) = (exact_lower, exact_upper)
                 && lo > hi
             {
@@ -553,7 +622,7 @@ fn read_row_activity(
                 divisor: 1,
                 exact_lower,
                 exact_upper,
-                validity: ctx.env.problem.validity(),
+                validity,
             })
         }
         lp_cuts::NodeRowOrigin::Cut(rref) => {
@@ -579,10 +648,18 @@ fn determine_var_shift(
 ) -> Option<separate::Shift> {
     let (status, exact_lo, exact_hi, val) = match var {
         TableauVar::Column(col) => {
-            let sides = ctx.env.col_sides.get(col.slot())?;
+            let (lo, hi) = if ctx.env.settings.gomory.scope == settings::GomoryScope::Level
+                && ctx.env.lineage.is_some()
+            {
+                let col_def = ctx.env.problem.columns().get(col)?;
+                (col_def.lower().finite(), col_def.upper().finite())
+            } else {
+                let sides = ctx.env.col_sides.get(col.slot())?;
+                (sides.exact_lower(), sides.exact_upper())
+            };
             let st = ctx.col_statuses.get(col.slot()).copied().flatten();
             let x = ctx.env.point.get(col.slot()).copied().unwrap_or(0.0);
-            (st, sides.exact_lower(), sides.exact_upper(), x)
+            (st, lo, hi, x)
         }
         TableauVar::ProblemRow(row_id) => {
             let act = activities.get(&lp_cuts::NodeRowOrigin::Problem(row_id))?;

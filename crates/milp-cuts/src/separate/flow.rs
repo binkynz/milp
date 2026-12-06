@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::domain;
 use milp_core::model::column as model_col;
+use milp_core::space::validity;
 use milp_lp::structure::{self, tables};
 
 use crate::{cut, exact, separate};
@@ -70,6 +71,7 @@ struct RelaxedFlowRow {
     outflows: Vec<FlowGroup>,
     slacks: Vec<SlackTerm>,
     rhs: i128,
+    validity: validity::Validity,
 }
 
 impl RelaxedFlowRow {
@@ -216,6 +218,7 @@ fn extract_flow_row(
     let mut direct_out: BTreeMap<model_col::Id, i128> = BTreeMap::new();
     let mut slacks: Vec<SlackTerm> = Vec::new();
     let mut rhs = base.derivation.upper();
+    let mut validity = base.validity;
 
     for (col, coeff) in base.derivation.terms() {
         let sides = env.col_sides.get(col.slot())?;
@@ -227,6 +230,7 @@ fn extract_flow_row(
         }
         if let Some(vub) = usable_vub(env, col, *sides, coeff > 0, &shared) {
             if separate::is_binary_column(env.problem, env.col_sides, vub.binary) {
+                validity = separate::join_validity(validity, vub.validity, env.lineage)?;
                 let cap_override = sides.exact_upper().map(i128::from);
                 if coeff > 0 {
                     inflow_vubs.push((col, coeff, cap_override, vub));
@@ -237,9 +241,11 @@ fn extract_flow_row(
             }
             let b_sides = env.col_sides.get(vub.binary.slot())?;
             if b_sides.exact_lower() == Some(0) && b_sides.exact_upper() == Some(0) {
+                validity = separate::join_validity(validity, vub.validity, env.lineage)?;
                 continue;
             }
             if b_sides.exact_lower() == Some(1) && b_sides.exact_upper() == Some(1) {
+                validity = separate::join_validity(validity, vub.validity, env.lineage)?;
                 let cap = match sides.exact_upper() {
                     Some(hi) if hi < 0 => return None,
                     Some(0) => continue,
@@ -281,6 +287,7 @@ fn extract_flow_row(
         outflows,
         slacks,
         rhs,
+        validity,
     })
 }
 
@@ -346,6 +353,8 @@ fn relax_non_vub(
         if let Some(upper) = hi {
             *rhs = rhs.checked_add(mag.checked_mul(i128::from(upper))?)?;
         } else {
+            // Substitute `x = lo + s` (`s >= 0`): `-mag * x = -mag * lo - mag * s`.
+            *rhs = rhs.checked_add(mag.checked_mul(i128::from(lo))?)?;
             slacks.push(SlackTerm {
                 column: col,
                 magnitude: mag,
@@ -511,7 +520,7 @@ fn separate_cover(
 
     let deriv = exact::Derivation::new(terms, upper)?;
     let proof = cut::CutProof::combined(
-        base.validity,
+        row.validity,
         cut::CombinedProof::new(base.rows.clone(), col_premises, 1, cut::RoundMode::Exact),
     );
     let cut = deriv.into_cut(cut::SeparatorSlot::Flow, env.problem, env.col_sides, proof)?;

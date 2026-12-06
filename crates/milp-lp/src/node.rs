@@ -387,15 +387,17 @@ impl NodeLp {
         }
 
         let held = self.vub_holds.held_row(row)?;
-        let lower = if prob_lo.is_some() {
-            view::SideAuthority::Exact
-        } else {
-            view::SideAuthority::Steering
+        let lower = match prob_lo {
+            Some(lo) if domain::Bounds::admits(i128::from(lo)) && lo == held.interval.lower() => {
+                view::SideAuthority::Exact
+            }
+            _ => view::SideAuthority::Steering,
         };
-        let upper = if prob_hi.is_some() {
-            view::SideAuthority::Exact
-        } else {
-            view::SideAuthority::Steering
+        let upper = match prob_hi {
+            Some(hi) if domain::Bounds::admits(i128::from(hi)) && hi == held.interval.upper() => {
+                view::SideAuthority::Exact
+            }
+            _ => view::SideAuthority::Steering,
         };
 
         Some(view::BoundSides::new(held.interval, lower, upper))
@@ -469,6 +471,18 @@ impl NodeLp {
 }
 
 #[cfg(test)]
+const _: fn() = || {
+    const fn assert_send_sync<T: Send + Sync>() {}
+
+    assert_send_sync::<NodeLp>();
+    assert_send_sync::<NodeOutcome>();
+    assert_send_sync::<NodeError>();
+    assert_send_sync::<NodeFarkas>();
+    assert_send_sync::<NodeSolveRequest>();
+    assert_send_sync::<NodeMark>();
+};
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
@@ -478,17 +492,8 @@ mod tests {
 
     use crate::{basis, node, solver};
 
-    const fn assert_send_sync<T: Send + Sync>() {}
-
     #[test]
     fn node_lp_is_send_and_solves_with_mark_undo_cuts_and_basis() {
-        assert_send_sync::<node::NodeLp>();
-        assert_send_sync::<node::NodeOutcome>();
-        assert_send_sync::<node::NodeError>();
-        assert_send_sync::<node::NodeFarkas>();
-        assert_send_sync::<node::NodeSolveRequest>();
-        assert_send_sync::<node::NodeMark>();
-
         let mut b = builder::Builder::new();
         let x = b
             .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
