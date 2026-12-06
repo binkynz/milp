@@ -272,19 +272,17 @@ impl CutRound {
                 break;
             }
             let budget = fam_budget.min(remaining_round);
-            let env = separate::SeparationEnv {
-                problem,
-                col_sides: &col_sides,
-                row_sides: &row_sides,
-                point: &point,
-                validity: request.validity,
-                level: request.level,
-                lineage: lineage_opt,
-                structure: request.structure,
-                settings: request.settings,
+            let env = separate::SeparationEnv::new(
+                separate::ModelContext::new(problem, request.structure),
+                separate::RelaxationState::new(&col_sides, &row_sides, &point),
+                separate::SeparationScope::root(request.validity, request.level)
+                    .with_lineage(lineage_opt),
+            )
+            .with_control(separate::PassControl::new(
+                request.settings,
                 budget,
-                cancel: request.cancel,
-            };
+                request.cancel,
+            ));
             let res = separate::run_separator(slot, lp, &env, &bases);
             round_work_spent = round_work_spent.saturating_add(res.work_spent);
 

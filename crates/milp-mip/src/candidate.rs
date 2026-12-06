@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use num_traits::ToPrimitive as _;
 use thiserror::Error;
 
-use milp_core::certificate::proof;
+use milp_core::certificate;
 use milp_core::model::{column, level, problem, row, value};
 use milp_core::space::{hold, lazy, point};
 use milp_core::{check, clock, raw, scale};
@@ -109,7 +109,7 @@ pub struct AcceptedCandidate {
     /// Exact objective value at the active lexicographic level.
     pub active_value: number::Rational,
     /// Whether continuous completion certified dual optimality for the integer assignment.
-    pub optimality: proof::Optimality,
+    pub optimality: certificate::Optimality,
 }
 
 impl AcceptedCandidate {
@@ -119,7 +119,7 @@ impl AcceptedCandidate {
         values: Vec<number::Rational>,
         level_values: Vec<number::Rational>,
         active_value: number::Rational,
-        optimality: proof::Optimality,
+        optimality: certificate::Optimality,
     ) -> Self {
         Self {
             values,
@@ -334,7 +334,7 @@ impl CandidateEvaluator {
             .any(|(_, col)| col.integrality() == column::Integrality::Continuous);
 
         let (mut rational_values, mut optimality) = match candidate {
-            CandidatePoint::OriginalRational(vals) => (vals, proof::Optimality::Unproved),
+            CandidatePoint::OriginalRational(vals) => (vals, certificate::Optimality::Unproved),
             CandidatePoint::OriginalIntegral(pt) => {
                 if has_continuous {
                     match complete_from_integral(ctx, &pt, clock) {
@@ -353,7 +353,7 @@ impl CandidateEvaluator {
                             .copied()
                             .map(number::Rational::from)
                             .collect(),
-                        proof::Optimality::Proved,
+                        certificate::Optimality::Proved,
                     )
                 }
             }
@@ -376,7 +376,7 @@ impl CandidateEvaluator {
                     .collect();
                 if check::check_problem(ctx.problem, &cand_vals, check::CheckMode::Integral).is_ok()
                 {
-                    (cand_vals, proof::Optimality::Unproved)
+                    (cand_vals, certificate::Optimality::Unproved)
                 } else if has_continuous {
                     match complete_from_integral(ctx, &lifted, clock) {
                         Ok(res) => res,
@@ -388,7 +388,7 @@ impl CandidateEvaluator {
                         }
                     }
                 } else {
-                    (cand_vals, proof::Optimality::Proved)
+                    (cand_vals, certificate::Optimality::Proved)
                 }
             }
             CandidatePoint::ReducedIntegral(pt) => {
@@ -420,7 +420,7 @@ impl CandidateEvaluator {
                             .copied()
                             .map(number::Rational::from)
                             .collect(),
-                        proof::Optimality::Proved,
+                        certificate::Optimality::Proved,
                     )
                 }
             }
@@ -432,7 +432,7 @@ impl CandidateEvaluator {
             {
                 Ok(completed_by_lazy) => {
                     if completed_by_lazy && has_continuous {
-                        optimality = proof::Optimality::Unproved;
+                        optimality = certificate::Optimality::Unproved;
                     }
                 }
                 Err(reason) => {
@@ -557,7 +557,7 @@ fn complete_from_integral(
     ctx: &EvaluationContext<'_>,
     point: &point::Point,
     clock: &mut clock::WorkClock,
-) -> Result<(Vec<number::Rational>, proof::Optimality), RejectionReason> {
+) -> Result<(Vec<number::Rational>, certificate::Optimality), RejectionReason> {
     let mut fixed = Vec::new();
     for (col_id, col_def) in ctx.problem.columns().iter() {
         if col_def.integrality() != column::Integrality::Integer {
@@ -611,13 +611,13 @@ fn complete_from_integral(
             let vals = result
                 .values
                 .ok_or(RejectionReason::Completion(result.status))?;
-            Ok((vals, proof::Optimality::Proved))
+            Ok((vals, certificate::Optimality::Proved))
         }
         completion::CompletionStatus::Feasible => {
             let vals = result
                 .values
                 .ok_or(RejectionReason::Completion(result.status))?;
-            Ok((vals, proof::Optimality::Unproved))
+            Ok((vals, certificate::Optimality::Unproved))
         }
         completion::CompletionStatus::Aborted => Err(RejectionReason::Cancelled),
         completion::CompletionStatus::Cutoff => Err(RejectionReason::Cutoff),

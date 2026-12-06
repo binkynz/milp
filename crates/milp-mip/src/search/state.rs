@@ -977,7 +977,7 @@ fn compute_tie_vector(problem: &problem::MipProblem, values: &[number::Rational]
 mod tests {
     use std::sync::Arc;
 
-    use milp_core::certificate::proof;
+    use milp_core::certificate;
     use milp_core::model::{builder, column, level, row};
     use milp_core::space::{node as space_node, validity};
     use milp_core::{clock, domain};
@@ -1077,7 +1077,7 @@ mod tests {
                 level_values: vec![number::Rational::from(1), number::Rational::from(1)],
                 raw_objectives: None,
                 active_value: number::Rational::from(1),
-                optimality: proof::Optimality::Proved,
+                optimality: certificate::Optimality::Proved,
             },
         ));
 

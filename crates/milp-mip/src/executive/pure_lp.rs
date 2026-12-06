@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use num_bigint::BigInt;
 use num_traits::{One as _, ToPrimitive as _, Zero as _};
 
-use milp_core::certificate::proof;
+use milp_core::certificate;
 use milp_core::model::{column, level, problem};
 use milp_core::{clock, domain, invariant, raw};
 use milp_exact::number;
@@ -405,7 +405,7 @@ fn integral_ray_from_lp(
     problem: &problem::MipProblem,
     lp_ray: &lp_solver::Ray,
     active_level: level::Id,
-) -> Option<proof::Ray> {
+) -> Option<certificate::Ray> {
     let mut raw_entries: BTreeMap<column::Id, num_rational::BigRational> = BTreeMap::new();
     let mut lcm = BigInt::one();
 
@@ -432,7 +432,7 @@ fn integral_ray_from_lp(
             entries.push((col_id, step));
         }
     }
-    let ray = proof::Ray::new(entries);
+    let ray = certificate::Ray::new(entries);
     if ray.check(problem, active_level, &[], &[]).is_ok() {
         Some(ray)
     } else {

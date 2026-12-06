@@ -27,6 +27,49 @@ use milp_lp::{basis, structure};
 
 use crate::{cut, exact, separate, settings};
 
+/// Smooth row-count taper for extra Gomory cut support allowance above `max_support`.
+///
+/// Small formulations (`rows <= FULL_BONUS_ROWS`) admit up to one full column-width of extra
+/// support (`cols`), tapering linearly across `(FULL_BONUS_ROWS, FLOOR_BONUS_ROWS]` down to a
+/// `cols / FLOOR_DIVISOR` floor on large matrices to avoid a discontinuous cliff at `512` rows.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SupportBudgetPolicy {
+    full_bonus_rows: usize,
+    floor_bonus_rows: usize,
+    floor_divisor: usize,
+}
+
+impl SupportBudgetPolicy {
+    const FULL_BONUS_ROWS: usize = 512;
+    const FLOOR_BONUS_ROWS: usize = 2_048;
+    const FLOOR_DIVISOR: usize = 4;
+
+    const DEFAULT: Self = Self {
+        full_bonus_rows: Self::FULL_BONUS_ROWS,
+        floor_bonus_rows: Self::FLOOR_BONUS_ROWS,
+        floor_divisor: Self::FLOOR_DIVISOR,
+    };
+
+    fn bonus(self, rows: usize, cols: usize) -> usize {
+        let floor_bonus = cols / self.floor_divisor.max(1);
+        if rows <= self.full_bonus_rows || self.floor_bonus_rows <= self.full_bonus_rows {
+            return cols;
+        }
+        if rows >= self.floor_bonus_rows {
+            return floor_bonus;
+        }
+        let span = u64::try_from(self.floor_bonus_rows.saturating_sub(self.full_bonus_rows))
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let remaining = u64::try_from(self.floor_bonus_rows.saturating_sub(rows)).unwrap_or(0);
+        let extra = u64::try_from(cols.saturating_sub(floor_bonus)).unwrap_or(u64::MAX);
+        let taper = u128::from(extra).saturating_mul(u128::from(remaining)) / u128::from(span);
+
+        floor_bonus.saturating_add(usize::try_from(taper).unwrap_or(usize::MAX))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum TableauVar {
     Column(model_col::Id),
@@ -57,23 +100,22 @@ pub fn separate(
     lp: &mut lp_node::NodeLp,
     env: &separate::SeparationEnv<'_>,
 ) -> separate::SeparationResult {
-    if env.budget == 0 {
+    if env.control.budget == 0 {
         return separate::SeparationResult::completed(Vec::new(), 0);
     }
     if env.is_cancelled() {
         return separate::SeparationResult::cancelled(Vec::new(), 0);
     }
 
-    let cfg = env.settings.gomory;
+    let cfg = env.control.settings.gomory;
     let away = cfg.away.approximate();
     let away_rhs = cfg.away_rhs.approximate();
     let min_eff = cfg.min_efficacy.approximate();
     let max_cand = cfg.candidates.as_usize();
-    let support_bonus = if env.problem.rows().len() <= 512 {
-        env.problem.columns().len()
-    } else {
-        env.problem.columns().len() / 4
-    };
+    let support_bonus = SupportBudgetPolicy::DEFAULT.bonus(
+        env.model.problem.rows().len(),
+        env.model.problem.columns().len(),
+    );
     let max_support = cfg.max_support.as_usize().saturating_add(support_bonus);
 
     // Preload active cut metadata so `with_tableau` only reads basis statuses and B^-1 rows.
@@ -81,7 +123,7 @@ pub fn separate(
         .active_cuts_list()
         .into_iter()
         .filter(|ac| {
-            structure::is_valid_at(ac.validity, env.level, env.lineage)
+            structure::is_valid_at(ac.validity, env.scope.level, env.scope.lineage)
                 && (cfg.scope == settings::GomoryScope::Node
                     || ac.validity.region() == validity::Region::Global)
         })
@@ -91,12 +133,12 @@ pub fn separate(
     let Some(iterate) = lp.iterate() else {
         return separate::SeparationResult::completed(Vec::new(), 0);
     };
-    let mut col_statuses = Vec::with_capacity(env.problem.columns().len());
-    for (col, _) in env.problem.columns().iter() {
+    let mut col_statuses = Vec::with_capacity(env.model.problem.columns().len());
+    for (col, _) in env.model.problem.columns().iter() {
         col_statuses.push(iterate.col_status(col));
     }
-    let mut row_statuses = Vec::with_capacity(env.problem.rows().len());
-    for (row, _) in env.problem.rows().iter() {
+    let mut row_statuses = Vec::with_capacity(env.model.problem.rows().len());
+    for (row, _) in env.model.problem.rows().iter() {
         row_statuses.push(iterate.row_status(row));
     }
     let mut cut_statuses: BTreeMap<row_origin::RowRef, basis::VarBasisStatus> = BTreeMap::new();
@@ -117,13 +159,13 @@ pub fn separate(
     for entry in &header {
         let (var, frac, weight) = match entry.basic {
             lp_view::TableauBasic::Column(col) => {
-                let Some(info) = env.problem.columns().get(col) else {
+                let Some(info) = env.model.problem.columns().get(col) else {
                     continue;
                 };
                 if info.integrality() != model_col::Integrality::Integer {
                     continue;
                 }
-                let val = env.point.get(col.slot()).copied().unwrap_or(0.0);
+                let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
                 let frac = (val - val.round()).abs();
                 if frac < away || !frac.is_finite() {
                     continue;
@@ -135,16 +177,16 @@ pub fn separate(
                 )
             }
             lp_view::TableauBasic::Row(lp_cuts::NodeRowOrigin::Problem(row_id)) => {
-                let Some(row_def) = env.problem.rows().get(row_id) else {
+                let Some(row_def) = env.model.problem.rows().get(row_id) else {
                     continue;
                 };
-                let all_int = !row_def.terms().is_empty()
-                    && row_def.terms().iter().all(|&(c, _)| {
-                        env.problem
-                            .columns()
-                            .get(c)
-                            .is_some_and(|col| col.integrality() == model_col::Integrality::Integer)
-                    });
+                let all_int =
+                    !row_def.terms().is_empty()
+                        && row_def.terms().iter().all(|&(c, _)| {
+                            env.model.problem.columns().get(c).is_some_and(|col| {
+                                col.integrality() == model_col::Integrality::Integer
+                            })
+                        });
                 if !all_int {
                     continue;
                 }
@@ -155,7 +197,9 @@ pub fn separate(
                 let act: f64 = row_def
                     .terms()
                     .iter()
-                    .map(|&(c, v)| (v as f64) * env.point.get(c.slot()).copied().unwrap_or(0.0))
+                    .map(|&(c, v)| {
+                        (v as f64) * env.relaxation.point.get(c.slot()).copied().unwrap_or(0.0)
+                    })
                     .sum();
                 let scaled = act / divisor;
                 let frac = (scaled - scaled.round()).abs();
@@ -188,7 +232,7 @@ pub fn separate(
     let mut inv_rows: Vec<(CandidateRow, Vec<(lp_cuts::NodeRowOrigin, f64)>)> = Vec::new();
     let mut buf = Vec::new();
     for cand in candidates {
-        if env.is_cancelled() || work >= env.budget {
+        if env.is_cancelled() || work >= env.control.budget {
             break;
         }
         if tableau.inverse_row(cand.position, &mut buf).is_ok() && !buf.is_empty() {
@@ -207,18 +251,22 @@ pub fn separate(
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
         }
-        if work >= env.budget {
+        if work >= env.control.budget {
             break;
         }
         let ctx = GomoryContext {
             env,
-            active_cuts: &active_cuts,
-            col_statuses: &col_statuses,
-            row_statuses: &row_statuses,
-            cut_statuses: &cut_statuses,
-            away_rhs,
-            min_eff,
-            max_support,
+            statuses: TableauStatuses {
+                active_cuts: &active_cuts,
+                col_statuses: &col_statuses,
+                row_statuses: &row_statuses,
+                cut_statuses: &cut_statuses,
+            },
+            limits: GomoryLimits {
+                away_rhs,
+                min_eff,
+                max_support,
+            },
         };
         if let Some(cut) = derive_gmi_cut(&ctx, cand, &raw_rho, &mut work) {
             cuts.push(cut);
@@ -228,15 +276,24 @@ pub fn separate(
     separate::SeparationResult::completed(cuts, work)
 }
 
-struct GomoryContext<'a> {
-    env: &'a separate::SeparationEnv<'a>,
+struct TableauStatuses<'a> {
     active_cuts: &'a BTreeMap<row_origin::RowRef, lp_cuts::ActiveCut>,
     col_statuses: &'a [Option<basis::VarBasisStatus>],
     row_statuses: &'a [Option<basis::VarBasisStatus>],
     cut_statuses: &'a BTreeMap<row_origin::RowRef, basis::VarBasisStatus>,
+}
+
+#[derive(Clone, Copy)]
+struct GomoryLimits {
     away_rhs: f64,
     min_eff: f64,
     max_support: usize,
+}
+
+struct GomoryContext<'a> {
+    env: &'a separate::SeparationEnv<'a>,
+    statuses: TableauStatuses<'a>,
+    limits: GomoryLimits,
 }
 
 fn derive_gmi_cut(
@@ -245,7 +302,7 @@ fn derive_gmi_cut(
     raw_rho: &[(lp_cuts::NodeRowOrigin, f64)],
     work: &mut u64,
 ) -> Option<cut::Cut> {
-    let cfg = ctx.env.settings.gomory;
+    let cfg = ctx.env.control.settings.gomory;
     let max_abs_rho = raw_rho
         .iter()
         .map(|&(_, v)| v.abs())
@@ -288,23 +345,24 @@ fn derive_gmi_cut(
     let mut terms: BTreeMap<TableauVar, i128> = BTreeMap::new();
     let mut activities: BTreeMap<lp_cuts::NodeRowOrigin, RowActivityInfo> = BTreeMap::new();
     let mut joined_validity = match cfg.scope {
-        settings::GomoryScope::Level => ctx.env.validity.unscoped(),
+        settings::GomoryScope::Level => ctx.env.scope.validity.unscoped(),
         settings::GomoryScope::Node => {
-            if let Some(node) = ctx.env.lineage.and_then(space_node::Lineage::node) {
+            if let Some(node) = ctx.env.scope.lineage.and_then(space_node::Lineage::node) {
                 separate::join_validity(
-                    ctx.env.validity,
+                    ctx.env.scope.validity,
                     validity::Validity::below(node),
-                    ctx.env.lineage,
+                    ctx.env.scope.lineage,
                 )?
             } else {
-                ctx.env.validity
+                ctx.env.scope.validity
             }
         }
     };
 
     for &(origin, mult) in &multipliers {
         let info = read_row_activity(ctx, origin)?;
-        joined_validity = separate::join_validity(joined_validity, info.validity, ctx.env.lineage)?;
+        joined_validity =
+            separate::join_validity(joined_validity, info.validity, ctx.env.scope.lineage)?;
         *work = work.saturating_add(u64::try_from(info.terms.len()).unwrap_or(0));
         let m128 = i128::from(mult);
         for &(col, coeff) in &info.terms {
@@ -357,7 +415,7 @@ fn derive_gmi_cut(
             continue;
         }
         let rem_frac = (rem as f64) / (divisor as f64);
-        if rem_frac < ctx.away_rhs || (1.0 - rem_frac) < ctx.away_rhs {
+        if rem_frac < ctx.limits.away_rhs || (1.0 - rem_frac) < ctx.limits.away_rhs {
             continue;
         }
         let Some(rounding) = exact::MirRounding::new(k_upper, divisor) else {
@@ -379,6 +437,7 @@ fn derive_gmi_cut(
             let is_int = match var {
                 TableauVar::Column(col) => ctx
                     .env
+                    .model
                     .problem
                     .columns()
                     .get(col)
@@ -514,50 +573,55 @@ fn derive_gmi_cut(
                 cut::RoundMode::Exact,
             ),
         );
-        let level_sides: Option<Vec<lp_view::BoundSides>> =
-            (cfg.scope == settings::GomoryScope::Level && ctx.env.lineage.is_some()).then(|| {
-                ctx.env
-                    .problem
-                    .columns()
-                    .iter()
-                    .map(|(_, col)| {
-                        let lo_auth = if col.lower().is_free() {
-                            lp_view::SideAuthority::Steering
-                        } else {
-                            lp_view::SideAuthority::Exact
-                        };
-                        let hi_auth = if col.upper().is_free() {
-                            lp_view::SideAuthority::Steering
-                        } else {
-                            lp_view::SideAuthority::Exact
-                        };
-                        lp_view::BoundSides::new(col.domain_bounds(), lo_auth, hi_auth)
-                    })
-                    .collect()
-            });
-        let bound_sides = level_sides.as_deref().unwrap_or(ctx.env.col_sides);
+        let level_sides: Option<Vec<lp_view::BoundSides>> = (cfg.scope
+            == settings::GomoryScope::Level
+            && ctx.env.scope.lineage.is_some())
+        .then(|| {
+            ctx.env
+                .model
+                .problem
+                .columns()
+                .iter()
+                .map(|(_, col)| {
+                    let lo_auth = if col.lower().is_free() {
+                        lp_view::SideAuthority::Steering
+                    } else {
+                        lp_view::SideAuthority::Exact
+                    };
+                    let hi_auth = if col.upper().is_free() {
+                        lp_view::SideAuthority::Steering
+                    } else {
+                        lp_view::SideAuthority::Exact
+                    };
+                    lp_view::BoundSides::new(col.domain_bounds(), lo_auth, hi_auth)
+                })
+                .collect()
+        });
+        let bound_sides = level_sides
+            .as_deref()
+            .unwrap_or(ctx.env.relaxation.col_sides);
         let Some(cut) = deriv.into_cut(
             cut::SeparatorSlot::Gomory,
-            ctx.env.problem,
+            ctx.env.model.problem,
             bound_sides,
             proof,
         ) else {
             continue;
         };
-        if cut.support() > ctx.max_support {
+        if cut.support() > ctx.limits.max_support {
             continue;
         }
         let max_range = u128::from(cfg.max_range.get());
         if !cut.dynamism().is_some_and(|d| d <= max_range) {
             continue;
         }
-        let eff = cut.efficacy(ctx.env.point);
-        if !eff.is_finite() || eff < ctx.min_eff {
+        let eff = cut.efficacy(ctx.env.relaxation.point);
+        if !eff.is_finite() || eff < ctx.limits.min_eff {
             continue;
         }
-        let better = best_cut
-            .as_ref()
-            .is_none_or(|prev| eff.total_cmp(&prev.efficacy(ctx.env.point)) == Ordering::Greater);
+        let better = best_cut.as_ref().is_none_or(|prev| {
+            eff.total_cmp(&prev.efficacy(ctx.env.relaxation.point)) == Ordering::Greater
+        });
         if better {
             best_cut = Some(cut);
         }
@@ -572,25 +636,25 @@ fn read_row_activity(
 ) -> Option<RowActivityInfo> {
     match origin {
         lp_cuts::NodeRowOrigin::Problem(row_id) => {
-            let row_def = ctx.env.problem.rows().get(row_id)?;
+            let row_def = ctx.env.model.problem.rows().get(row_id)?;
             let validity = match row_def.origin() {
-                model_row::Origin::Model(_) => ctx.env.problem.validity(),
+                model_row::Origin::Model(_) => ctx.env.model.problem.validity(),
                 model_row::Origin::Level(lvl) => {
                     let view = model_level::View::new(lvl, model_level::Position::Earlier);
-                    if ctx.env.level > lvl {
+                    if ctx.env.scope.level > lvl {
                         view.after()
                     } else {
-                        model_level::View::new(ctx.env.level, model_level::Position::Last)
+                        model_level::View::new(ctx.env.scope.level, model_level::Position::Last)
                             .at_cutoff()
                     }
                 }
             };
-            if !structure::is_valid_at(validity, ctx.env.level, ctx.env.lineage) {
+            if !structure::is_valid_at(validity, ctx.env.scope.level, ctx.env.scope.lineage) {
                 return None;
             }
-            let (exact_lower, exact_upper) = if ctx.env.settings.gomory.scope
+            let (exact_lower, exact_upper) = if ctx.env.control.settings.gomory.scope
                 == settings::GomoryScope::Level
-                && ctx.env.lineage.is_some()
+                && ctx.env.scope.lineage.is_some()
                 && matches!(row_def.origin(), model_row::Origin::Model(_))
             {
                 let (lo, hi) = row_def.bounds();
@@ -599,13 +663,14 @@ fn read_row_activity(
                     hi.filter(|&v| domain::Bounds::admits(i128::from(v))),
                 )
             } else {
-                let sides = ctx.env.row_sides.get(row_id.slot())?;
+                let sides = ctx.env.relaxation.row_sides.get(row_id.slot())?;
                 (sides.exact_lower(), sides.exact_upper())
             };
             let terms = row_def.terms().to_vec();
             let all_int = !terms.is_empty()
                 && terms.iter().all(|&(c, _)| {
                     ctx.env
+                        .model
                         .problem
                         .columns()
                         .get(c)
@@ -631,7 +696,7 @@ fn read_row_activity(
             })
         }
         lp_cuts::NodeRowOrigin::Cut(rref) => {
-            let ac = ctx.active_cuts.get(&rref)?;
+            let ac = ctx.statuses.active_cuts.get(&rref)?;
             Some(RowActivityInfo {
                 terms: ac.terms.clone(),
                 integrality: model_col::Integrality::Continuous,
@@ -653,26 +718,46 @@ fn determine_var_shift(
 ) -> Option<separate::Shift> {
     let (status, exact_lo, exact_hi, val) = match var {
         TableauVar::Column(col) => {
-            let (lo, hi) = if ctx.env.settings.gomory.scope == settings::GomoryScope::Level
-                && ctx.env.lineage.is_some()
+            let (lo, hi) = if ctx.env.control.settings.gomory.scope == settings::GomoryScope::Level
+                && ctx.env.scope.lineage.is_some()
             {
-                let col_def = ctx.env.problem.columns().get(col)?;
+                let col_def = ctx.env.model.problem.columns().get(col)?;
                 (col_def.lower().finite(), col_def.upper().finite())
             } else {
-                let sides = ctx.env.col_sides.get(col.slot())?;
+                let sides = ctx.env.relaxation.col_sides.get(col.slot())?;
                 (sides.exact_lower(), sides.exact_upper())
             };
-            let st = ctx.col_statuses.get(col.slot()).copied().flatten();
-            let x = ctx.env.point.get(col.slot()).copied().unwrap_or(0.0);
+            let st = ctx.statuses.col_statuses.get(col.slot()).copied().flatten();
+            let x = ctx
+                .env
+                .relaxation
+                .point
+                .get(col.slot())
+                .copied()
+                .unwrap_or(0.0);
             (st, lo, hi, x)
         }
         TableauVar::ProblemRow(row_id) => {
             let act = activities.get(&lp_cuts::NodeRowOrigin::Problem(row_id))?;
-            let st = ctx.row_statuses.get(row_id.slot()).copied().flatten();
+            let st = ctx
+                .statuses
+                .row_statuses
+                .get(row_id.slot())
+                .copied()
+                .flatten();
             let raw_act: f64 = act
                 .terms
                 .iter()
-                .map(|&(c, v)| (v as f64) * ctx.env.point.get(c.slot()).copied().unwrap_or(0.0))
+                .map(|&(c, v)| {
+                    (v as f64)
+                        * ctx
+                            .env
+                            .relaxation
+                            .point
+                            .get(c.slot())
+                            .copied()
+                            .unwrap_or(0.0)
+                })
                 .sum();
             (
                 st,
@@ -683,11 +768,20 @@ fn determine_var_shift(
         }
         TableauVar::CutRow(rref) => {
             let act = activities.get(&lp_cuts::NodeRowOrigin::Cut(rref))?;
-            let st = ctx.cut_statuses.get(&rref).copied();
+            let st = ctx.statuses.cut_statuses.get(&rref).copied();
             let raw_act: f64 = act
                 .terms
                 .iter()
-                .map(|&(c, v)| (v as f64) * ctx.env.point.get(c.slot()).copied().unwrap_or(0.0))
+                .map(|&(c, v)| {
+                    (v as f64)
+                        * ctx
+                            .env
+                            .relaxation
+                            .point
+                            .get(c.slot())
+                            .copied()
+                            .unwrap_or(0.0)
+                })
                 .sum();
             (st, None, act.exact_upper, raw_act)
         }
@@ -705,5 +799,31 @@ fn determine_var_shift(
             (None, Some(hi)) => Some(separate::Shift::Upper(hi)),
             (None, None) => None,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::separate::gomory;
+
+    #[test]
+    fn support_budget_tapers_monotonically_without_cliff() {
+        let policy = gomory::SupportBudgetPolicy::DEFAULT;
+        let cols = 400_usize;
+
+        assert_eq!(policy.bonus(0, cols), cols);
+        assert_eq!(policy.bonus(512, cols), cols);
+        let at_513 = policy.bonus(513, cols);
+        assert!(at_513 <= cols && at_513 >= cols - 1);
+        assert_eq!(policy.bonus(1_280, cols), 250);
+        assert_eq!(policy.bonus(2_048, cols), cols / 4);
+        assert_eq!(policy.bonus(10_000, cols), cols / 4);
+
+        let mut prev = policy.bonus(512, cols);
+        for rows in 513..=2_048 {
+            let cur = policy.bonus(rows, cols);
+            assert!(cur <= prev);
+            prev = cur;
+        }
     }
 }

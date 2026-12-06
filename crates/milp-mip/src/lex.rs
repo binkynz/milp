@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use milp_core::certificate::proof;
+use milp_core::certificate;
 use milp_core::model::{column, level, problem};
 use milp_core::{check, clock, domain, exec, raw, scale};
 use milp_exact::number;
@@ -228,7 +228,7 @@ pub struct SolveOutcome {
     /// Per-component incumbents (populated for multi-component solves).
     pub component_incumbents: Vec<Option<state::IncumbentState>>,
     /// Verified improving integral recession ray if unbounded or infeasible-or-unbounded.
-    pub ray: Option<proof::Ray>,
+    pub ray: Option<certificate::Ray>,
     /// Level at which `ray` improves the objective, if present.
     pub ray_level: Option<level::Id>,
     /// Aggregated deterministic search telemetry across all levels and components.
@@ -380,7 +380,7 @@ impl LexOrchestrator {
         let coordinator_drv = coordinator::EpochCoordinator::new();
         let mut final_verdict = executive::LevelVerdict::Optimal;
         let mut final_stop = executive::StopReason::Completed;
-        let mut final_ray: Option<proof::Ray> = None;
+        let mut final_ray: Option<certificate::Ray> = None;
         let mut final_ray_level: Option<level::Id> = None;
         let mut any_unsettled = false;
 

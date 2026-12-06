@@ -41,21 +41,21 @@ pub fn separate(env: &separate::SeparationEnv<'_>) -> separate::SeparationResult
         BTreeMap::new();
 
     // 1. VUB entries: `x <= factor * y + offset` => `x - factor * y <= offset`.
-    for entry in env.structure.vubs.iter() {
+    for entry in env.model.structure.vubs.iter() {
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(found, work);
         }
-        if work >= env.budget {
+        if work >= env.control.budget {
             break;
         }
         work = work.saturating_add(1);
-        if !structure::is_valid_at(entry.validity, env.level, env.lineage) {
+        if !structure::is_valid_at(entry.validity, env.scope.level, env.scope.lineage) {
             continue;
         }
-        if !separate::is_binary_column(env.problem, env.col_sides, entry.binary) {
+        if !separate::is_binary_column(env.model.problem, env.relaxation.col_sides, entry.binary) {
             continue;
         }
-        if let Some(joined) = env.validity.join(entry.validity)
+        if let Some(joined) = env.scope.validity.join(entry.validity)
             && let Some(neg_factor) = entry.factor.checked_neg()
             && let Some(deriv) = exact::Derivation::new(
                 [(entry.variable, 1_i128), (entry.binary, neg_factor)],
@@ -68,10 +68,10 @@ pub fn separate(env: &separate::SeparationEnv<'_>) -> separate::SeparationResult
             );
             if let Some(cut) = deriv.into_cut(
                 cut::SeparatorSlot::Implied,
-                env.problem,
-                env.col_sides,
+                env.model.problem,
+                env.relaxation.col_sides,
                 proof,
-            ) && cut.activity(env.point) > (cut.upper() as f64) + STRICT_TOL
+            ) && cut.activity(env.relaxation.point) > (cut.upper() as f64) + STRICT_TOL
             {
                 found.push(cut);
             }
@@ -79,21 +79,22 @@ pub fn separate(env: &separate::SeparationEnv<'_>) -> separate::SeparationResult
     }
 
     // 2. Binary implications `y == 0/1 => x <=/>= b`.
-    for rec in env.structure.implications.records() {
+    for rec in env.model.structure.implications.records() {
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(found, work);
         }
-        if work >= env.budget {
+        if work >= env.control.budget {
             break;
         }
         work = work.saturating_add(1);
-        if !structure::is_valid_at(rec.validity, env.level, env.lineage) {
+        if !structure::is_valid_at(rec.validity, env.scope.level, env.scope.lineage) {
             continue;
         }
-        if !separate::is_binary_column(env.problem, env.col_sides, rec.antecedent) {
+        if !separate::is_binary_column(env.model.problem, env.relaxation.col_sides, rec.antecedent)
+        {
             continue;
         }
-        let Some(joined) = env.validity.join(rec.validity) else {
+        let Some(joined) = env.scope.validity.join(rec.validity) else {
             continue;
         };
         for (when_one, imp_opt) in [(true, rec.when_one), (false, rec.when_zero)] {
@@ -113,21 +114,21 @@ pub fn separate(env: &separate::SeparationEnv<'_>) -> separate::SeparationResult
     }
 
     // 3. Binary probing deductions (infeasible branch fixings and implied tightenings).
-    for probe in env.structure.probing.records() {
+    for probe in env.model.structure.probing.records() {
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(found, work);
         }
-        if work >= env.budget {
+        if work >= env.control.budget {
             break;
         }
         work = work.saturating_add(1);
-        if !structure::is_valid_at(probe.validity, env.level, env.lineage) {
+        if !structure::is_valid_at(probe.validity, env.scope.level, env.scope.lineage) {
             continue;
         }
-        if !separate::is_binary_column(env.problem, env.col_sides, probe.binary) {
+        if !separate::is_binary_column(env.model.problem, env.relaxation.col_sides, probe.binary) {
             continue;
         }
-        let Some(joined) = env.validity.join(probe.validity) else {
+        let Some(joined) = env.scope.validity.join(probe.validity) else {
             continue;
         };
         match probe.outcome {
@@ -151,10 +152,10 @@ pub fn separate(env: &separate::SeparationEnv<'_>) -> separate::SeparationResult
                     );
                     if let Some(cut) = deriv.into_cut(
                         cut::SeparatorSlot::Implied,
-                        env.problem,
-                        env.col_sides,
+                        env.model.problem,
+                        env.relaxation.col_sides,
                         proof,
-                    ) && cut.activity(env.point) > (cut.upper() as f64) + STRICT_TOL
+                    ) && cut.activity(env.relaxation.point) > (cut.upper() as f64) + STRICT_TOL
                     {
                         found.push(cut);
                     }
@@ -179,7 +180,7 @@ pub fn separate(env: &separate::SeparationEnv<'_>) -> separate::SeparationResult
     }
 
     // Emit per-side implied cuts according to `ImpliedConfig`.
-    let per_side = env.settings.implied.per_side;
+    let per_side = env.control.settings.implied.per_side;
     for ((_, side), mut candidates) in by_side {
         candidates.sort_by(|l, r| match side {
             domain::Side::Upper => l
@@ -201,17 +202,17 @@ pub fn separate(env: &separate::SeparationEnv<'_>) -> separate::SeparationResult
         }
     }
 
-    let min_eff = env.settings.implied.min_efficacy.approximate();
+    let min_eff = env.control.settings.implied.min_efficacy.approximate();
     let mut ranked: Vec<(f64, usize, cut::Cut)> = found
         .into_iter()
         .enumerate()
         .filter_map(|(idx, cut)| {
-            let eff = cut.efficacy(env.point);
+            let eff = cut.efficacy(env.relaxation.point);
             (eff.is_finite() && eff >= min_eff).then_some((eff, idx, cut))
         })
         .collect();
     ranked.sort_by(|l, r| r.0.total_cmp(&l.0).then_with(|| l.1.cmp(&r.1)));
-    ranked.truncate(env.settings.implied.per_round.as_usize());
+    ranked.truncate(env.control.settings.implied.per_round.as_usize());
     ranked.sort_by_key(|&(_, idx, _)| idx);
 
     separate::SeparationResult::completed(ranked.into_iter().map(|(_, _, cut)| cut).collect(), work)
@@ -229,7 +230,7 @@ fn collect_implication_candidate(
     if imp.column == binary {
         return;
     }
-    let Some(col_sides) = env.col_sides.get(imp.column.slot()) else {
+    let Some(col_sides) = env.relaxation.col_sides.get(imp.column.slot()) else {
         return;
     };
     if col_sides.bounds.is_fixed() {
@@ -242,8 +243,18 @@ fn collect_implication_candidate(
     let Some(end) = global_end else {
         return;
     };
-    let y_val = env.point.get(binary.slot()).copied().unwrap_or(0.0);
-    let x_val = env.point.get(imp.column.slot()).copied().unwrap_or(0.0);
+    let y_val = env
+        .relaxation
+        .point
+        .get(binary.slot())
+        .copied()
+        .unwrap_or(0.0);
+    let x_val = env
+        .relaxation
+        .point
+        .get(imp.column.slot())
+        .copied()
+        .unwrap_or(0.0);
     let false_by = if when_one { 1.0 - y_val } else { y_val };
     let beta = imp.value as f64;
     let score = beta + (end as f64 - beta) * false_by;
@@ -303,8 +314,8 @@ fn build_implication_cut(
     let rows = cand
         .support_row
         .and_then(|row| {
-            let row_def = env.problem.rows().get(row)?;
-            let row_sides = env.row_sides.get(row.slot())?;
+            let row_def = env.model.problem.rows().get(row)?;
+            let row_sides = env.relaxation.row_sides.get(row.slot())?;
             let coeff = row_def
                 .terms()
                 .iter()
@@ -336,8 +347,8 @@ fn build_implication_cut(
 
     deriv.into_cut(
         cut::SeparatorSlot::Implied,
-        env.problem,
-        env.col_sides,
+        env.model.problem,
+        env.relaxation.col_sides,
         proof,
     )
 }

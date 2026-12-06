@@ -146,7 +146,7 @@ pub fn separate(
     env: &separate::SeparationEnv<'_>,
     bases: &[separate::BaseInequality],
 ) -> separate::SeparationResult {
-    if env.budget == 0 {
+    if env.control.budget == 0 {
         return separate::SeparationResult::completed(Vec::new(), 0);
     }
     let mut work = 0_u64;
@@ -155,7 +155,7 @@ pub fn separate(
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
         }
-        if work >= env.budget {
+        if work >= env.control.budget {
             break;
         }
         if base.derivation.len() > MAX_BASE_LEN {
@@ -194,8 +194,8 @@ fn separate_base(
         };
         for cand in [joint, pure_inflow].into_iter().flatten() {
             let better = best.as_ref().is_none_or(|prev| {
-                cand.efficacy(env.point)
-                    .total_cmp(&prev.efficacy(env.point))
+                cand.efficacy(env.relaxation.point)
+                    .total_cmp(&prev.efficacy(env.relaxation.point))
                     == Ordering::Greater
             });
             if better {
@@ -221,7 +221,7 @@ fn extract_flow_row(
     let mut validity = base.validity;
 
     for (col, coeff) in base.derivation.terms() {
-        let sides = env.col_sides.get(col.slot())?;
+        let sides = env.relaxation.col_sides.get(col.slot())?;
         if let (Some(lo), Some(hi)) = (sides.exact_lower(), sides.exact_upper())
             && lo == hi
         {
@@ -229,8 +229,8 @@ fn extract_flow_row(
             continue;
         }
         if let Some(vub) = usable_vub(env, col, *sides, coeff > 0, &shared) {
-            if separate::is_binary_column(env.problem, env.col_sides, vub.binary) {
-                validity = separate::join_validity(validity, vub.validity, env.lineage)?;
+            if separate::is_binary_column(env.model.problem, env.relaxation.col_sides, vub.binary) {
+                validity = separate::join_validity(validity, vub.validity, env.scope.lineage)?;
                 let cap_override = sides.exact_upper().map(i128::from);
                 if coeff > 0 {
                     inflow_vubs.push((col, coeff, cap_override, vub));
@@ -239,13 +239,13 @@ fn extract_flow_row(
                 }
                 continue;
             }
-            let b_sides = env.col_sides.get(vub.binary.slot())?;
+            let b_sides = env.relaxation.col_sides.get(vub.binary.slot())?;
             if b_sides.exact_lower() == Some(0) && b_sides.exact_upper() == Some(0) {
-                validity = separate::join_validity(validity, vub.validity, env.lineage)?;
+                validity = separate::join_validity(validity, vub.validity, env.scope.lineage)?;
                 continue;
             }
             if b_sides.exact_lower() == Some(1) && b_sides.exact_upper() == Some(1) {
-                validity = separate::join_validity(validity, vub.validity, env.lineage)?;
+                validity = separate::join_validity(validity, vub.validity, env.scope.lineage)?;
                 let cap = match sides.exact_upper() {
                     Some(hi) if hi < 0 => return None,
                     Some(0) => continue,
@@ -264,7 +264,7 @@ fn extract_flow_row(
             }
         }
 
-        if separate::is_binary_column(env.problem, env.col_sides, col) {
+        if separate::is_binary_column(env.model.problem, env.relaxation.col_sides, col) {
             if coeff > 0 {
                 let entry = direct_in.entry(col).or_insert(0);
                 *entry = entry.checked_add(coeff)?;
@@ -298,13 +298,17 @@ fn count_vub_binaries(
     let mut counts: BTreeMap<(model_col::Id, bool), usize> = BTreeMap::new();
     for (col, coeff) in base.derivation.terms() {
         let positive = coeff > 0;
-        if let Some(vub) = env.structure.vubs.of(col, env.level, env.lineage)
-            && structure::is_valid_at(vub.validity, env.level, env.lineage)
+        if let Some(vub) = env
+            .model
+            .structure
+            .vubs
+            .of(col, env.scope.level, env.scope.lineage)
+            && structure::is_valid_at(vub.validity, env.scope.level, env.scope.lineage)
         {
             let entry = counts.entry((vub.binary, positive)).or_insert(0);
             *entry = entry.saturating_add(1);
         }
-        if separate::is_binary_column(env.problem, env.col_sides, col) {
+        if separate::is_binary_column(env.model.problem, env.relaxation.col_sides, col) {
             let entry = counts.entry((col, positive)).or_insert(0);
             *entry = entry.saturating_add(1);
         }
@@ -320,15 +324,19 @@ fn usable_vub(
     positive: bool,
     shared: &BTreeMap<(model_col::Id, bool), usize>,
 ) -> Option<tables::VubEntry> {
-    let vub = env.structure.vubs.of(col, env.level, env.lineage)?;
-    if !structure::is_valid_at(vub.validity, env.level, env.lineage)
+    let vub = env
+        .model
+        .structure
+        .vubs
+        .of(col, env.scope.level, env.scope.lineage)?;
+    if !structure::is_valid_at(vub.validity, env.scope.level, env.scope.lineage)
         || vub.offset != 0
         || vub.factor <= 0
         || sides.exact_lower() != Some(0)
     {
         return None;
     }
-    if separate::is_binary_column(env.problem, env.col_sides, col) {
+    if separate::is_binary_column(env.model.problem, env.relaxation.col_sides, col) {
         let shared_same = shared.get(&(vub.binary, positive)).copied().unwrap_or(0) >= 2;
         if vub.binary == col || !shared_same {
             return None;
@@ -382,8 +390,13 @@ fn build_groups(
         if term_cap <= 0 {
             continue;
         }
-        let x_star = env.point.get(col.slot()).copied().unwrap_or(0.0);
-        let y_star = env.point.get(vub.binary.slot()).copied().unwrap_or(0.0);
+        let x_star = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+        let y_star = env
+            .relaxation
+            .point
+            .get(vub.binary.slot())
+            .copied()
+            .unwrap_or(0.0);
         let group = merged.entry(vub.binary).or_insert_with(|| FlowGroup {
             binary: vub.binary,
             terms: Vec::new(),
@@ -400,7 +413,12 @@ fn build_groups(
         if mag <= 0 {
             continue;
         }
-        let y_star = env.point.get(binary.slot()).copied().unwrap_or(0.0);
+        let y_star = env
+            .relaxation
+            .point
+            .get(binary.slot())
+            .copied()
+            .unwrap_or(0.0);
         let group = merged.entry(binary).or_insert_with(|| FlowGroup {
             binary,
             terms: Vec::new(),
@@ -523,9 +541,14 @@ fn separate_cover(
         row.validity,
         cut::CombinedProof::new(base.rows.clone(), col_premises, 1, cut::RoundMode::Exact),
     );
-    let cut = deriv.into_cut(cut::SeparatorSlot::Flow, env.problem, env.col_sides, proof)?;
+    let cut = deriv.into_cut(
+        cut::SeparatorSlot::Flow,
+        env.model.problem,
+        env.relaxation.col_sides,
+        proof,
+    )?;
     let dyn_ok = cut.dynamism().is_some_and(|d| d <= MAX_DYNAMISM);
-    let eff = cut.efficacy(env.point);
+    let eff = cut.efficacy(env.relaxation.point);
 
     (dyn_ok && eff.is_finite() && eff >= MIN_EFFICACY).then_some(cut)
 }

@@ -33,10 +33,9 @@ use thiserror::Error;
 
 use milp_core::{domain, invariant as core_invariant, raw, scale};
 use milp_exact::number;
-use milp_simplex::{counter as simplex_counter, engine as simplex_engine, trail as simplex_trail};
+use milp_simplex::{counter as simplex_counter, trail as simplex_trail};
 
 use crate::basis;
-use crate::solver::direct as solver_direct;
 use crate::solver::polish as solver_polish;
 use crate::solver::rebuild as solver_rebuild;
 use crate::solver::row_scale as solver_row_scale;
@@ -287,19 +286,10 @@ pub struct LpBuilder {
 /// Supports both one-shot solving of [`scale::ScaledSpec`] models ([`LpSolver::solve_scaled`])
 /// and incremental modeling with `mark`/`undo`, bound tightening, row appending, and basis
 /// snapshot warm-starting.
+#[non_exhaustive]
 pub struct LpSolver {
-    pub(crate) solver_id: u64,
-    pub(crate) engine: simplex_engine::Engine,
-    pub(crate) engine_gen: u64,
-    pub(crate) pivots_offset: u64,
-    pub(crate) sense: raw::RawSense,
-    pub(crate) costs_min: Vec<i64>,
-    pub(crate) offset_min: i128,
-    pub(crate) user_bounds: Vec<(domain::Endpoint, domain::Endpoint)>,
-    pub(crate) user_trail: Vec<solver_rebuild::UserTrailEntry>,
-    pub(crate) next_stamp: u64,
-    pub(crate) cols: Vec<solver_rebuild::ColMeta>,
-    pub(crate) rows: Vec<solver_direct::RowMeta>,
-    pub(crate) options: LpOptions,
-    pub(crate) rescale: Option<scale::Rescale>,
+    pub(crate) config: solver_rebuild::SolverConfig,
+    pub(crate) objective: solver_rebuild::ObjectiveSpec,
+    pub(crate) engine: solver_rebuild::EngineRuntime,
+    pub(crate) trail: solver_rebuild::BoundTrail,
 }

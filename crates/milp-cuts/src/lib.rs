@@ -77,6 +77,11 @@ const _: fn() = || {
     assert_send_sync::<pool::PoolSelection>();
     assert_send_sync::<scheduler::CutScheduler>();
     assert_send_sync::<scheduler::WorkerCutSnapshot>();
+    assert_send_sync::<separate::ModelContext<'_>>();
+    assert_send_sync::<separate::RelaxationState<'_>>();
+    assert_send_sync::<separate::SeparationScope<'_>>();
+    assert_send_sync::<separate::PassControl<'_>>();
+    assert_send_sync::<separate::SeparationEnv<'_>>();
     assert_send_sync::<round::CutRound>();
     assert_send_sync::<round::CutStats>();
     assert_send_sync::<round::RoundOutcome>();

@@ -52,7 +52,7 @@ pub fn separate(
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
         }
-        if !cuts.is_empty() && work >= env.budget {
+        if !cuts.is_empty() && work >= env.control.budget {
             break;
         }
         work = work.saturating_add(
@@ -65,7 +65,7 @@ pub fn separate(
         {
             cuts.push(cut);
         }
-        if work >= env.budget {
+        if work >= env.control.budget {
             break;
         }
     }
@@ -82,8 +82,8 @@ fn extract_knapsack(
     let mut bound_premises = Vec::new();
 
     for (col, coeff) in base.derivation.terms() {
-        let info = env.problem.columns().get(col)?;
-        let sides = env.col_sides.get(col.slot())?;
+        let info = env.model.problem.columns().get(col)?;
+        let sides = env.relaxation.col_sides.get(col.slot())?;
         if let (Some(lo), Some(hi)) = (sides.exact_lower(), sides.exact_upper())
             && lo == hi
         {
@@ -156,7 +156,7 @@ fn separate_knapsack(
     let mut frac = Vec::new();
     for &(lit, raw_weight) in &knapsack.weights {
         let weight = raw_weight / scale;
-        let val = separate::literal_value(lit, env.point);
+        let val = separate::literal_value(lit, env.relaxation.point);
         if val < FIX_TOL {
             f0.push((lit, weight));
         } else if val > 1.0 - FIX_TOL {
@@ -171,15 +171,23 @@ fn separate_knapsack(
         let Some(cut) = candidate else {
             return;
         };
-        let violation = cut.activity(env.point) - (cut.upper() as f64);
-        let eff = cut.efficacy(env.point);
+        let violation = cut.activity(env.relaxation.point) - (cut.upper() as f64);
+        let eff = cut.efficacy(env.relaxation.point);
         if !violation.is_finite() || !eff.is_finite() || eff <= MIN_EFFICACY {
             return;
         }
         let active_norm = cut
             .terms()
             .iter()
-            .filter(|&&(col, _)| env.point.get(col.slot()).copied().unwrap_or(0.0).abs() >= FIX_TOL)
+            .filter(|&&(col, _)| {
+                env.relaxation
+                    .point
+                    .get(col.slot())
+                    .copied()
+                    .unwrap_or(0.0)
+                    .abs()
+                    >= FIX_TOL
+            })
             .map(|&(_, coeff)| (coeff as f64).powi(2))
             .sum::<f64>()
             .sqrt()
@@ -207,9 +215,10 @@ fn separate_knapsack(
                 FixOrder::AscendingWeight => f1_sorted
                     .sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0))),
                 FixOrder::DescendingRatio => f1_sorted.sort_by(|left, right| {
-                    let lr = (1.0 - separate::literal_value(left.0, env.point)).max(0.0)
+                    let lr = (1.0 - separate::literal_value(left.0, env.relaxation.point)).max(0.0)
                         / (left.1 as f64);
-                    let rr = (1.0 - separate::literal_value(right.0, env.point)).max(0.0)
+                    let rr = (1.0 - separate::literal_value(right.0, env.relaxation.point))
+                        .max(0.0)
                         / (right.1 as f64);
                     rr.total_cmp(&lr)
                         .then_with(|| left.1.cmp(&right.1))
@@ -286,13 +295,15 @@ fn lift_cover(
     let mut ordered = cand.to_vec();
     match order {
         CoverOrder::Density => ordered.sort_by(|left, right| {
-            let lr = (1.0 - separate::literal_value(left.0, env.point)) / (left.1 as f64);
-            let rr = (1.0 - separate::literal_value(right.0, env.point)) / (right.1 as f64);
+            let lr =
+                (1.0 - separate::literal_value(left.0, env.relaxation.point)) / (left.1 as f64);
+            let rr =
+                (1.0 - separate::literal_value(right.0, env.relaxation.point)) / (right.1 as f64);
             lr.total_cmp(&rr).then_with(|| left.0.cmp(&right.0))
         }),
         CoverOrder::Value => ordered.sort_by(|left, right| {
-            separate::literal_value(right.0, env.point)
-                .total_cmp(&separate::literal_value(left.0, env.point))
+            separate::literal_value(right.0, env.relaxation.point)
+                .total_cmp(&separate::literal_value(left.0, env.relaxation.point))
                 .then_with(|| right.1.cmp(&left.1))
                 .then_with(|| left.0.cmp(&right.0))
         }),
@@ -313,7 +324,7 @@ fn lift_cover(
         return None;
     }
 
-    let minimal = minimal_cover(env.point, taken, capacity)?;
+    let minimal = minimal_cover(env.relaxation.point, taken, capacity)?;
     let size = i128::try_from(minimal.len()).ok()?;
     let mut rhs = size.checked_sub(1)?;
     let cover_lits: BTreeSet<graph::BinaryLiteral> = minimal.iter().map(|&(lit, _)| lit).collect();
@@ -324,8 +335,8 @@ fn lift_cover(
         .chain(f0.iter().copied())
         .collect();
     up_items.sort_by(|left, right| {
-        separate::literal_value(right.0, env.point)
-            .total_cmp(&separate::literal_value(left.0, env.point))
+        separate::literal_value(right.0, env.relaxation.point)
+            .total_cmp(&separate::literal_value(left.0, env.relaxation.point))
             .then_with(|| right.1.cmp(&left.1))
             .then_with(|| left.0.cmp(&right.0))
     });
@@ -434,8 +445,8 @@ fn lift_cover(
 
     deriv.into_cut(
         cut::SeparatorSlot::Knapsack,
-        env.problem,
-        env.col_sides,
+        env.model.problem,
+        env.relaxation.col_sides,
         proof,
     )
 }

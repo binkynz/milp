@@ -44,9 +44,9 @@ impl ConflictAdj {
     ) -> Self {
         let mut out = Self::default();
 
-        // 1. Ingest cliques from `Structure::cliques` valid at `(env.level, env.lineage)`.
-        for rec in env.structure.cliques.records() {
-            if !structure::is_valid_at(rec.validity, env.level, env.lineage) {
+        // 1. Ingest cliques from `Structure::cliques` valid at `(env.scope.level, env.scope.lineage)`.
+        for rec in env.model.structure.cliques.records() {
+            if !structure::is_valid_at(rec.validity, env.scope.level, env.scope.lineage) {
                 continue;
             }
             if rec.members.len() < 2 {
@@ -56,7 +56,13 @@ impl ConflictAdj {
                 .members
                 .iter()
                 .copied()
-                .filter(|lit| separate::is_binary_column(env.problem, env.col_sides, lit.column))
+                .filter(|lit| {
+                    separate::is_binary_column(
+                        env.model.problem,
+                        env.relaxation.col_sides,
+                        lit.column,
+                    )
+                })
                 .collect();
             if valid_members.len() >= 2 {
                 out.add_clique(valid_members, rec.support_row, rec.validity);
@@ -64,11 +70,15 @@ impl ConflictAdj {
         }
 
         // 2. Ingest binary-to-binary implications from `Structure::implications`.
-        for rec in env.structure.implications.records() {
-            if !structure::is_valid_at(rec.validity, env.level, env.lineage) {
+        for rec in env.model.structure.implications.records() {
+            if !structure::is_valid_at(rec.validity, env.scope.level, env.scope.lineage) {
                 continue;
             }
-            if !separate::is_binary_column(env.problem, env.col_sides, rec.antecedent) {
+            if !separate::is_binary_column(
+                env.model.problem,
+                env.relaxation.col_sides,
+                rec.antecedent,
+            ) {
                 continue;
             }
             for (pol_ant, imp_opt) in [
@@ -76,7 +86,11 @@ impl ConflictAdj {
                 (graph::LiteralPolarity::Negative, rec.when_zero),
             ] {
                 if let Some(imp) = imp_opt
-                    && separate::is_binary_column(env.problem, env.col_sides, imp.column)
+                    && separate::is_binary_column(
+                        env.model.problem,
+                        env.relaxation.col_sides,
+                        imp.column,
+                    )
                     && imp.column != rec.antecedent
                 {
                     let forbidden_other = match (imp.side, imp.value) {
@@ -169,7 +183,7 @@ pub fn separate(
     env: &separate::SeparationEnv<'_>,
     bases: &[separate::BaseInequality],
 ) -> separate::SeparationResult {
-    if env.budget == 0 {
+    if env.control.budget == 0 {
         return separate::SeparationResult::completed(Vec::new(), 0);
     }
     let graph = ConflictAdj::from_structure_and_bases(env, bases);
@@ -184,7 +198,7 @@ pub fn separate(
         }
         let sum: f64 = members
             .iter()
-            .map(|&lit| separate::literal_value(lit, env.point))
+            .map(|&lit| separate::literal_value(lit, env.relaxation.point))
             .sum();
         if sum > 1.0 + VIOLATION_EPS {
             let mut sorted = members.clone();
@@ -200,7 +214,7 @@ pub fn separate(
     // Pass 2: greedily grow maximal cliques from highest fractional literal pairs.
     let mut candidates: Vec<(graph::BinaryLiteral, f64)> = graph
         .literals()
-        .map(|lit| (lit, separate::literal_value(lit, env.point)))
+        .map(|lit| (lit, separate::literal_value(lit, env.relaxation.point)))
         .filter(|&(_, v)| v > VIOLATION_EPS)
         .collect();
     candidates.sort_by(|l, r| r.1.total_cmp(&l.1).then_with(|| l.0.cmp(&r.0)));
@@ -215,16 +229,16 @@ pub fn separate(
     for (i, &(u, val_u)) in candidates.iter().enumerate() {
         for &(v, val_v) in candidates.iter().skip(i + 1) {
             work = work.saturating_add(1);
-            if work >= env.budget {
+            if work >= env.control.budget {
                 break;
             }
             if let Some(edge) = graph.edge_between(u, v)
-                && let Some(joined) = env.validity.join(edge.validity)
+                && let Some(joined) = env.scope.validity.join(edge.validity)
             {
                 seed_edges.push((val_u + val_v, u, v, joined));
             }
         }
-        if work >= env.budget {
+        if work >= env.control.budget {
             break;
         }
     }
@@ -238,15 +252,16 @@ pub fn separate(
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
         }
-        if work >= env.budget {
+        if work >= env.control.budget {
             break;
         }
         let mut clique = vec![u, v];
         let mut scope = start_scope;
-        let mut sum = separate::literal_value(u, env.point) + separate::literal_value(v, env.point);
+        let mut sum = separate::literal_value(u, env.relaxation.point)
+            + separate::literal_value(v, env.relaxation.point);
 
         for &(cand, cand_val) in &candidates {
-            if env.is_cancelled() || work >= env.budget {
+            if env.is_cancelled() || work >= env.control.budget {
                 break;
             }
             if cand == u || cand == v {
@@ -304,7 +319,7 @@ fn separate_odd_cycles(
         .collect();
 
     for start in frac_seeds {
-        if env.is_cancelled() || *work >= env.budget {
+        if env.is_cancelled() || *work >= env.control.budget {
             break;
         }
         // Bipartite double-cover BFS for shortest odd cycle starting and ending at `start`:
@@ -318,7 +333,7 @@ fn separate_odd_cycles(
 
         let mut found_cycle: Option<Vec<graph::BinaryLiteral>> = None;
         while let Some((curr, parity)) = queue.pop_front() {
-            if *work >= env.budget {
+            if *work >= env.control.budget {
                 break;
             }
             let curr_depth = depth_map.get(&(curr, parity)).copied().unwrap_or(0);
@@ -332,8 +347,8 @@ fn separate_odd_cycles(
             for edge in neighbors {
                 *work = work.saturating_add(1);
                 let next_lit = edge.neighbor;
-                let next_val = separate::literal_value(next_lit, env.point);
-                let curr_val = separate::literal_value(curr, env.point);
+                let next_val = separate::literal_value(next_lit, env.relaxation.point);
+                let curr_val = separate::literal_value(curr, env.relaxation.point);
                 // Only traverse tight or near-tight conflict edges (`x_u + x_v >= 0.75`).
                 if curr_val + next_val < 0.75 {
                     continue;
@@ -378,12 +393,12 @@ fn separate_odd_cycles(
             }
             let sum: f64 = cycle
                 .iter()
-                .map(|&lit| separate::literal_value(lit, env.point))
+                .map(|&lit| separate::literal_value(lit, env.relaxation.point))
                 .sum();
             let rhs = i128::try_from((cycle.len().saturating_sub(1)) / 2).unwrap_or(0);
             if sum > (rhs as f64) + VIOLATION_EPS {
                 // Verify all cycle edges have compatible validity and join them.
-                let mut scope = env.validity;
+                let mut scope = env.scope.validity;
                 let mut valid_edges = true;
                 for idx in 0..cycle.len() {
                     let u = cycle.get(idx).copied();
@@ -450,8 +465,8 @@ fn build_clique_cut(
 
     deriv.into_cut(
         cut::SeparatorSlot::Clique,
-        env.problem,
-        env.col_sides,
+        env.model.problem,
+        env.relaxation.col_sides,
         proof,
     )
 }
@@ -484,8 +499,8 @@ fn build_odd_cycle_cut(
 
     deriv.into_cut(
         cut::SeparatorSlot::Clique,
-        env.problem,
-        env.col_sides,
+        env.model.problem,
+        env.relaxation.col_sides,
         proof,
     )
 }
@@ -500,7 +515,7 @@ fn extract_binary_packing(
     let mut lits = Vec::with_capacity(base.derivation.len());
     let mut rhs = base.derivation.upper();
     for (col, coeff) in base.derivation.terms() {
-        if !separate::is_binary_column(env.problem, env.col_sides, col) {
+        if !separate::is_binary_column(env.model.problem, env.relaxation.col_sides, col) {
             return None;
         }
         if coeff == 1 {

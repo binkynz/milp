@@ -3,12 +3,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use milp_core::{domain, invariant as core_invariant, raw};
+use milp_core::{domain, invariant as core_invariant, raw, scale};
 use milp_simplex::basis as simplex_basis;
 use milp_simplex::model::builder as simplex_builder;
 use milp_simplex::{
     bound as simplex_bound, column as simplex_column, engine as simplex_engine, row as simplex_row,
-    term as simplex_term,
+    term as simplex_term, trail as simplex_trail,
 };
 
 use crate::basis;
@@ -35,6 +35,162 @@ pub(crate) struct ColMeta {
     pub(crate) initially_free_upper: bool,
 }
 
+/// Immutable solver identity, options, and optional raw coordinate rescaling map.
+pub(crate) struct SolverConfig {
+    pub(crate) solver_id: u64,
+    pub(crate) options: solver::LpOptions,
+    pub(crate) rescale: Option<scale::Rescale>,
+}
+
+/// Linear objective sense, minimized coefficient vector, and integer offset.
+pub(crate) struct ObjectiveSpec {
+    pub(crate) sense: raw::RawSense,
+    pub(crate) costs_min: Vec<i64>,
+    pub(crate) offset_min: i128,
+}
+
+/// Active dual simplex engine, lowered column/row mappings, and cumulative pivot offset.
+pub(crate) struct EngineRuntime {
+    pub(crate) simplex: simplex_engine::Engine,
+    pub(crate) generation: u64,
+    pub(crate) pivots_offset: u64,
+    pub(crate) cols: Vec<ColMeta>,
+    pub(crate) rows: Vec<direct::RowMeta>,
+}
+
+impl EngineRuntime {
+    pub(crate) fn new(
+        simplex: simplex_engine::Engine,
+        cols: Vec<ColMeta>,
+        rows: Vec<direct::RowMeta>,
+    ) -> Self {
+        Self {
+            simplex,
+            generation: 0,
+            pivots_offset: 0,
+            cols,
+            rows,
+        }
+    }
+
+    pub(crate) fn pivots(&self) -> u64 {
+        self.pivots_offset
+            .saturating_add(self.simplex.counters().pivots)
+    }
+
+    pub(crate) fn replace(
+        &mut self,
+        rebuilt_engine: simplex_engine::Engine,
+        rebuilt_cols: Vec<ColMeta>,
+        rebuilt_rows: Vec<direct::RowMeta>,
+    ) {
+        self.pivots_offset = self
+            .pivots_offset
+            .saturating_add(self.simplex.counters().pivots);
+        self.simplex = rebuilt_engine;
+        self.cols = rebuilt_cols;
+        self.rows = rebuilt_rows;
+        self.generation = self.generation.saturating_add(1);
+    }
+
+    pub(crate) fn pending_rows(&self) -> Vec<PendingRow> {
+        self.rows
+            .iter()
+            .map(|r| PendingRow {
+                terms: r.terms.clone(),
+                range: r.range,
+            })
+            .collect()
+    }
+}
+
+/// Active domain-endpoint bounds and reversible undo trail for [`solver::LpSolver`].
+pub(crate) struct BoundTrail {
+    pub(crate) bounds: Vec<(domain::Endpoint, domain::Endpoint)>,
+    pub(crate) entries: Vec<UserTrailEntry>,
+    pub(crate) next_stamp: u64,
+}
+
+impl BoundTrail {
+    pub(crate) fn new(bounds: Vec<(domain::Endpoint, domain::Endpoint)>) -> Self {
+        Self {
+            bounds,
+            entries: Vec::new(),
+            next_stamp: 1,
+        }
+    }
+
+    pub(crate) fn mark(
+        &self,
+        solver_id: u64,
+        engine_mark: simplex_trail::Mark,
+        engine_gen: u64,
+    ) -> solver::Mark {
+        solver::Mark {
+            solver_id,
+            top_stamp: self.entries.last().map_or(0, |e| e.stamp),
+            top_len: self.entries.len(),
+            engine_mark,
+            engine_gen,
+        }
+    }
+
+    pub(crate) fn validate_mark(&self, solver_id: u64, mark: solver::Mark) -> bool {
+        if mark.solver_id != solver_id || mark.top_len > self.entries.len() {
+            return false;
+        }
+        match mark.top_len {
+            0 => mark.top_stamp == 0,
+            len => self
+                .entries
+                .get(len.saturating_sub(1))
+                .is_some_and(|e| e.stamp == mark.top_stamp),
+        }
+    }
+
+    pub(crate) fn record_tighten(
+        &mut self,
+        slot_idx: usize,
+        prev: (domain::Endpoint, domain::Endpoint),
+        next: (domain::Endpoint, domain::Endpoint),
+    ) {
+        let stamp = self.next_stamp;
+        self.next_stamp = self.next_stamp.saturating_add(1);
+        self.entries.push(UserTrailEntry {
+            stamp,
+            slot: slot_idx,
+            prev,
+        });
+        if let Some(slot) = self.bounds.get_mut(slot_idx) {
+            *slot = next;
+        }
+    }
+
+    pub(crate) fn pop_to(&mut self, target_len: usize) {
+        while self.entries.len() > target_len {
+            if let Some(entry) = self.entries.pop()
+                && let Some(slot) = self.bounds.get_mut(entry.slot)
+            {
+                *slot = entry.prev;
+            }
+        }
+    }
+
+    pub(crate) fn preview_restored(
+        &self,
+        target_len: usize,
+    ) -> Vec<(domain::Endpoint, domain::Endpoint)> {
+        let mut restored = self.bounds.clone();
+        for entry in self.entries.iter().skip(target_len).rev() {
+            if let Some(slot) = restored.get_mut(entry.slot) {
+                *slot = entry.prev;
+            }
+        }
+
+        restored
+    }
+}
+
 impl solver::LpSolver {
     pub(crate) fn row_exceeds_engine_box(
         &self,
@@ -43,10 +199,17 @@ impl solver::LpSolver {
     ) -> bool {
         let (mut min_act, mut max_act) = (0_i128, 0_i128);
         for &(slot, coeff) in terms {
-            let Some(meta) = usize::try_from(slot).ok().and_then(|i| self.cols.get(i)) else {
+            let Some(meta) = usize::try_from(slot)
+                .ok()
+                .and_then(|i| self.engine.cols.get(i))
+            else {
                 return false;
             };
-            let Some(bounds) = self.engine.bounds(simplex_bound::Target::Column(meta.id)) else {
+            let Some(bounds) = self
+                .engine
+                .simplex
+                .bounds(simplex_bound::Target::Column(meta.id))
+            else {
                 return false;
             };
             let c = i128::from(coeff);
@@ -70,42 +233,33 @@ impl solver::LpSolver {
         summed: Vec<(u32, i64)>,
         engine_range: simplex_row::Range,
     ) -> Result<(), solver::LpError> {
-        let mut pending_rows = self.pending_rows();
+        let mut pending_rows = self.engine.pending_rows();
         pending_rows.push(PendingRow {
             terms: summed,
             range: engine_range,
         });
         let rhs_mag = builder::range_magnitude(engine_range);
         let (rebuilt_engine, rebuilt_cols, rebuilt_rows) = build_engine_from_state(
-            &self.user_bounds,
+            &self.trail.bounds,
             &pending_rows,
-            &self.costs_min,
+            &self.objective.costs_min,
             rhs_mag,
-            self.options,
+            self.config.options,
         )
         .or_else(|err| match err {
             solver::LpError::UnreachableRow => build_engine_from_state(
-                &self.user_bounds,
+                &self.trail.bounds,
                 &pending_rows,
-                &self.costs_min,
+                &self.objective.costs_min,
                 domain::BOUND_LIMIT,
-                self.options,
+                self.config.options,
             ),
             other => Err(other),
         })?;
-        self.replace_engine(rebuilt_engine, rebuilt_cols, rebuilt_rows);
+        self.engine
+            .replace(rebuilt_engine, rebuilt_cols, rebuilt_rows);
 
         Ok(())
-    }
-
-    pub(crate) fn pending_rows(&self) -> Vec<PendingRow> {
-        self.rows
-            .iter()
-            .map(|r| PendingRow {
-                terms: r.terms.clone(),
-                range: r.range,
-            })
-            .collect()
     }
 
     pub(crate) fn replace_objective_warm(
@@ -113,21 +267,28 @@ impl solver::LpSolver {
         sense: raw::RawSense,
         terms: impl IntoIterator<Item = (solver::Var, i64)>,
     ) -> Result<(), solver::LpError> {
-        let raw_obj = builder::sum_lp_terms(self.cols.len(), terms)?;
-        let (costs_min, offset_min) = builder::sum_costs_min(self.cols.len(), sense, raw_obj, 0)?;
+        let raw_obj = builder::sum_lp_terms(self.engine.cols.len(), terms)?;
+        let (costs_min, offset_min) =
+            builder::sum_costs_min(self.engine.cols.len(), sense, raw_obj, 0)?;
 
         let prev_basis = self
             .engine
+            .simplex
             .basis(basis::WeightRetention::Discard.to_simplex());
-        let mut statuses = Vec::with_capacity(self.cols.len().saturating_add(self.rows.len()));
-        for col in &self.cols {
+        let mut statuses = Vec::with_capacity(
+            self.engine
+                .cols
+                .len()
+                .saturating_add(self.engine.rows.len()),
+        );
+        for col in &self.engine.cols {
             statuses.push(
                 prev_basis
                     .status(col.id)
                     .unwrap_or(simplex_basis::Status::Lower),
             );
         }
-        for row in &self.rows {
+        for row in &self.engine.rows {
             statuses.push(
                 prev_basis
                     .row_status(row.id)
@@ -135,47 +296,40 @@ impl solver::LpSolver {
             );
         }
 
-        let pending = self.pending_rows();
-        let (mut rebuilt_engine, rebuilt_cols, rebuilt_rows) =
-            build_engine_from_state(&self.user_bounds, &pending, &costs_min, 0, self.options)?;
+        let pending = self.engine.pending_rows();
+        let (mut rebuilt_engine, rebuilt_cols, rebuilt_rows) = build_engine_from_state(
+            &self.trail.bounds,
+            &pending,
+            &costs_min,
+            0,
+            self.config.options,
+        )?;
         let warm_opt =
             simplex_basis::Snapshot::from_statuses(rebuilt_engine.model(), &statuses).ok();
         if let Some(warm) = warm_opt {
             let _ = rebuilt_engine.load(&warm);
         }
 
-        self.sense = sense;
-        self.costs_min = costs_min;
-        self.offset_min = offset_min;
-        self.replace_engine(rebuilt_engine, rebuilt_cols, rebuilt_rows);
+        self.objective.sense = sense;
+        self.objective.costs_min = costs_min;
+        self.objective.offset_min = offset_min;
+        self.engine
+            .replace(rebuilt_engine, rebuilt_cols, rebuilt_rows);
 
         Ok(())
-    }
-
-    pub(crate) fn replace_engine(
-        &mut self,
-        rebuilt_engine: simplex_engine::Engine,
-        rebuilt_cols: Vec<ColMeta>,
-        rebuilt_rows: Vec<direct::RowMeta>,
-    ) {
-        self.pivots_offset = self
-            .pivots_offset
-            .saturating_add(self.engine.counters().pivots);
-        self.engine = rebuilt_engine;
-        self.cols = rebuilt_cols;
-        self.rows = rebuilt_rows;
-        self.engine_gen = self.engine_gen.saturating_add(1);
     }
 
     pub(crate) fn snapshot_active_columns(
         &self,
     ) -> Result<Vec<verify::ActiveCol>, solver::LpError> {
-        self.cols
+        self.engine
+            .cols
             .iter()
-            .zip(&self.user_bounds)
+            .zip(&self.trail.bounds)
             .map(|(meta, user)| {
                 let active = self
                     .engine
+                    .simplex
                     .bounds(simplex_bound::Target::Column(meta.id))
                     .ok_or_else(|| {
                         solver::LpError::Invariant(core_invariant::Error::new(
@@ -202,24 +356,22 @@ pub(crate) fn build_solver_from_parts(
     sense: raw::RawSense,
     options: solver::LpOptions,
 ) -> Result<solver::LpSolver, solver::LpError> {
-    let (engine, cols, rows) =
+    let (simplex, cols, rows) =
         build_engine_from_state(&user_bounds, &pending_rows, &costs_min, 0, options)?;
 
     Ok(solver::LpSolver {
-        solver_id: next_solver_id(),
-        engine,
-        engine_gen: 0,
-        pivots_offset: 0,
-        sense,
-        costs_min,
-        offset_min,
-        user_bounds,
-        user_trail: Vec::new(),
-        next_stamp: 1,
-        cols,
-        rows,
-        options,
-        rescale: None,
+        config: SolverConfig {
+            solver_id: next_solver_id(),
+            options,
+            rescale: None,
+        },
+        objective: ObjectiveSpec {
+            sense,
+            costs_min,
+            offset_min,
+        },
+        engine: EngineRuntime::new(simplex, cols, rows),
+        trail: BoundTrail::new(user_bounds),
     })
 }
 

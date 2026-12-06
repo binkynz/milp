@@ -112,8 +112,8 @@ impl PureRow {
         let mut validity = base.validity;
 
         for (col, coeff) in base.derivation.terms() {
-            let info = env.problem.columns().get(col)?;
-            let sides = env.col_sides.get(col.slot())?;
+            let info = env.model.problem.columns().get(col)?;
+            let sides = env.relaxation.col_sides.get(col.slot())?;
             match info.integrality() {
                 model_col::Integrality::Integer => {
                     let entry = integers.entry(col).or_insert(0);
@@ -121,12 +121,21 @@ impl PureRow {
                 }
                 model_col::Integrality::Continuous => {
                     if coeff < 0
-                        && let Some(vub) = env.structure.vubs.of(col, env.level, env.lineage)
-                        && structure::is_valid_at(vub.validity, env.level, env.lineage)
-                        && separate::is_binary_column(env.problem, env.col_sides, vub.binary)
+                        && let Some(vub) =
+                            env.model
+                                .structure
+                                .vubs
+                                .of(col, env.scope.level, env.scope.lineage)
+                        && structure::is_valid_at(vub.validity, env.scope.level, env.scope.lineage)
+                        && separate::is_binary_column(
+                            env.model.problem,
+                            env.relaxation.col_sides,
+                            vub.binary,
+                        )
                         && vub.factor > 0
                     {
-                        validity = separate::join_validity(validity, vub.validity, env.lineage)?;
+                        validity =
+                            separate::join_validity(validity, vub.validity, env.scope.lineage)?;
                         let entry = integers.entry(vub.binary).or_insert(0);
                         *entry = entry.checked_add(coeff.checked_mul(vub.factor)?)?;
                         upper = upper.checked_sub(coeff.checked_mul(vub.offset)?)?;
@@ -159,8 +168,8 @@ impl PureRow {
             .into_iter()
             .filter(|&(_, c)| c != 0)
             .map(|(col, coeff)| {
-                let sides = env.col_sides.get(col.slot())?;
-                let val = env.point.get(col.slot()).copied().unwrap_or(0.0);
+                let sides = env.relaxation.col_sides.get(col.slot())?;
+                let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
                 PureIntVar::new(col, sides.exact_lower(), sides.exact_upper(), coeff, val)
             })
             .collect::<Option<Vec<_>>>()?;
@@ -271,12 +280,12 @@ impl PureRow {
         );
         let cut = deriv.into_cut(
             cut::SeparatorSlot::StrongCg,
-            env.problem,
-            env.col_sides,
+            env.model.problem,
+            env.relaxation.col_sides,
             proof,
         )?;
         let dyn_ok = cut.dynamism().is_some_and(|d| d <= MAX_DYNAMISM);
-        let eff = cut.efficacy(env.point);
+        let eff = cut.efficacy(env.relaxation.point);
 
         (dyn_ok && eff.is_finite() && eff > MIN_EFFICACY).then_some(cut)
     }
@@ -288,7 +297,7 @@ pub fn separate(
     env: &separate::SeparationEnv<'_>,
     bases: &[separate::BaseInequality],
 ) -> separate::SeparationResult {
-    if env.budget == 0 {
+    if env.control.budget == 0 {
         return separate::SeparationResult::completed(Vec::new(), 0);
     }
     let mut work = 0_u64;
@@ -304,6 +313,7 @@ pub fn separate(
         let mut activity = 0.0_f64;
         for (col, coeff) in base.derivation.terms() {
             if env
+                .model
                 .problem
                 .columns()
                 .get(col)
@@ -313,7 +323,8 @@ pub fn separate(
                 break;
             }
             max_abs = max_abs.max(coeff.saturating_abs());
-            activity += (coeff as f64) * env.point.get(col.slot()).copied().unwrap_or(0.0);
+            activity +=
+                (coeff as f64) * env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
         }
         if !pure || max_abs < SELECTIVE_MIN_MAX_ABS || !activity.is_finite() {
             continue;
@@ -334,7 +345,7 @@ pub fn separate(
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
         }
-        if processed > 0 && work >= env.budget {
+        if processed > 0 && work >= env.control.budget {
             break;
         }
         if let Some(row) = PureRow::from_base(env, base)
@@ -375,8 +386,8 @@ fn separate_pure_row(
         })
         .filter_map(|d| Some((d, row.strengthen(env, base, d)?)))
         .max_by(|l, r| {
-            l.1.efficacy(env.point)
-                .total_cmp(&r.1.efficacy(env.point))
+            l.1.efficacy(env.relaxation.point)
+                .total_cmp(&r.1.efficacy(env.relaxation.point))
                 .then_with(|| r.0.cmp(&l.0))
         })?;
 
@@ -396,14 +407,18 @@ fn separate_pure_row(
     for cand in comp_cands.into_iter().take(MAX_COMPLEMENTS) {
         if let Some(flipped) = current.complemented(cand.col)
             && let Some(cand_cut) = flipped.strengthen(env, base, best_divisor)
-            && cand_cut.efficacy(env.point) > best_cut.efficacy(env.point)
+            && cand_cut.efficacy(env.relaxation.point) > best_cut.efficacy(env.relaxation.point)
         {
             current = flipped;
             best_cut = cand_cut;
         }
     }
 
-    (best_cut.efficacy(env.point).cmp_opt(MIN_EFFICACY) == Ordering::Greater).then_some(best_cut)
+    (best_cut
+        .efficacy(env.relaxation.point)
+        .cmp_opt(MIN_EFFICACY)
+        == Ordering::Greater)
+        .then_some(best_cut)
 }
 
 trait CmpFloatExt {

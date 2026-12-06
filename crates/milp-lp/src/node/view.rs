@@ -216,11 +216,12 @@ pub struct NodeTableau<'e> {
 impl<'e> NodeTableau<'e> {
     pub(crate) fn new(
         tableau: simplex_tableau::Tableau<'e>,
-        ids: &'e manage::EngineIds,
+        model: &'e manage::NodeModel,
         cuts: &'e cuts::CutTable,
-        engine_to_problem_col: &'e BTreeMap<simplex_column::Id, model_col::Id>,
-        engine_to_problem_row: &'e BTreeMap<simplex_row::Id, model_row::Id>,
     ) -> Self {
+        let ids = &model.ids;
+        let engine_to_problem_col = &model.engine_to_problem_col;
+        let engine_to_problem_row = &model.engine_to_problem_row;
         let raw_header = tableau.header();
         let mut positions = Vec::with_capacity(raw_header.len());
         let mut basics = Vec::with_capacity(raw_header.len());

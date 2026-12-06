@@ -357,6 +357,19 @@ impl Default for FamilyWeights {
     }
 }
 
+/// Base deterministic operation count recorded in [`CounterFamily::Node`] per visited
+/// branch-and-bound node.
+///
+/// Captures per-node dispatch, trail/bound-delta replay, and bookkeeping overhead, priced by
+/// [`FamilyWeights::default`] alongside path-depth and child-spawn operation counts.
+pub const NODE_BASE_OPS: u64 = 566;
+
+/// Deterministic operation cost recorded in [`CounterFamily::Engine`] per dual simplex pivot.
+///
+/// Priced alongside touched row, column, objective, and bound entries so simplex pivot cost
+/// stays aligned across direct LP, node relaxation, and continuous-completion solves.
+pub const SIMPLEX_PIVOT_OPS: u64 = 5_696;
+
 /// Coarse power-of-two deterministic work ticks (`raw_units >> WorkTicks::TICK_SHIFT`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WorkTicks(u64);

@@ -1493,9 +1493,10 @@ fn process_node_in_epoch(
         let path_ops = u64::try_from(node.deltas.len())
             .unwrap_or(0)
             .saturating_mul(6);
-        slot.state
-            .clock
-            .record(clock::CounterFamily::Node, 566_u64.saturating_add(path_ops));
+        slot.state.clock.record(
+            clock::CounterFamily::Node,
+            clock::NODE_BASE_OPS.saturating_add(path_ops),
+        );
         slot.state.pending_telemetry.nodes_processed = slot
             .state
             .pending_telemetry
@@ -1897,7 +1898,7 @@ fn process_node_in_epoch(
                             .saturating_mul(6);
                         slot.state.clock.record(
                             clock::CounterFamily::Node,
-                            566_u64
+                            clock::NODE_BASE_OPS
                                 .saturating_mul(slot.state.pending_telemetry.nodes_processed)
                                 .saturating_add(path_ops),
                         );
@@ -2273,7 +2274,7 @@ fn process_node_in_epoch(
             .saturating_mul(4);
         slot.state.clock.record(
             clock::CounterFamily::Node,
-            566_u64
+            clock::NODE_BASE_OPS
                 .saturating_mul(slot.state.pending_telemetry.nodes_processed)
                 .saturating_add(path_ops)
                 .saturating_add(child_ops),

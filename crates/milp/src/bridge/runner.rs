@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use milp_core::certificate::proof;
+use milp_core::certificate as core_certificate;
 use milp_core::model::{column, level, problem};
 use milp_core::space::point;
 use milp_core::{clock, exec as core_exec, invariant, raw, scale};
@@ -790,7 +790,7 @@ fn translate_outcome(
 }
 
 fn translate_ray(
-    raw_ray: &proof::Ray,
+    raw_ray: &core_certificate::Ray,
     ray_level: Option<level::Id>,
     rescale: Option<&scale::Rescale>,
 ) -> Result<solve::Ray, solve::SolveError> {

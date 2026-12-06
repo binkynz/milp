@@ -71,17 +71,13 @@ fn run_single_family(
     let row_sides = exact::read_row_bound_sides(lp);
     let point = lp.iterate().unwrap().col_values();
     let bases = separate::collect_base_inequalities(problem, &row_sides, scope);
-    let mut env = separate::SeparationEnv::new(
-        problem,
-        &col_sides,
-        &row_sides,
-        &point,
-        scope,
-        level::Id::new(0),
-        stores,
-    );
-    env.budget = budget;
-    env.cancel = cancel;
+    let env = separate::SeparationEnv::new(
+        separate::ModelContext::new(problem, stores),
+        separate::RelaxationState::new(&col_sides, &row_sides, &point),
+        separate::SeparationScope::root(scope, level::Id::new(0)),
+    )
+    .with_budget(budget)
+    .with_cancel(cancel);
 
     separate::run_separator(slot, lp, &env, &bases)
 }
@@ -1134,17 +1130,13 @@ fn mir_and_flow_join_vub_validity_below_node() {
         let row_sides = exact::read_row_bound_sides(&lp);
         let point = lp.iterate().unwrap().col_values();
         let bases = separate::collect_base_inequalities(&prob, &row_sides, node_validity);
-        let mut env = separate::SeparationEnv::new(
-            &prob,
-            &col_sides,
-            &row_sides,
-            &point,
-            node_validity,
-            level::Id::new(0),
-            &stores,
-        );
-        env.lineage = Some(&node_lineage);
-        env.budget = 10_000;
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(node_validity, level::Id::new(0))
+                .with_lineage(Some(&node_lineage)),
+        )
+        .with_budget(10_000);
         let flow_res = separate::run_separator(cut::SeparatorSlot::Flow, &mut lp, &env, &bases);
         assert!(!flow_res.cuts.is_empty());
         for c in &flow_res.cuts {
@@ -1205,17 +1197,13 @@ fn mir_and_flow_join_vub_validity_below_node() {
         let mrow_sides = exact::read_row_bound_sides(&mlp);
         let mpoint = mlp.iterate().unwrap().col_values();
         let mbases = separate::collect_base_inequalities(&mprob, &mrow_sides, node_validity);
-        let mut menv = separate::SeparationEnv::new(
-            &mprob,
-            &mcol_sides,
-            &mrow_sides,
-            &mpoint,
-            node_validity,
-            level::Id::new(0),
-            &mstores,
-        );
-        menv.lineage = Some(&node_lineage);
-        menv.budget = 10_000;
+        let menv = separate::SeparationEnv::new(
+            separate::ModelContext::new(&mprob, &mstores),
+            separate::RelaxationState::new(&mcol_sides, &mrow_sides, &mpoint),
+            separate::SeparationScope::root(node_validity, level::Id::new(0))
+                .with_lineage(Some(&node_lineage)),
+        )
+        .with_budget(10_000);
         let mir_res = separate::run_separator(cut::SeparatorSlot::Mir, &mut mlp, &menv, &mbases);
         for c in &mir_res.cuts {
             let uses_vub_col = c.terms().iter().any(|&(col, _)| col == mz);
@@ -1337,16 +1325,12 @@ fn cglp_and_gomory_respect_origin_level_validity() {
     let stores = structure::Structure::new();
     let scope = level::View::new(level::Id::new(0), level::Position::Earlier).after();
     let bases = separate::collect_base_inequalities(&prob, &row_sides, scope);
-    let mut env = separate::SeparationEnv::new(
-        &prob,
-        &col_sides,
-        &row_sides,
-        &point,
-        prob.validity(),
-        level::Id::new(1),
-        &stores,
-    );
-    env.budget = 100_000;
+    let env = separate::SeparationEnv::new(
+        separate::ModelContext::new(&prob, &stores),
+        separate::RelaxationState::new(&col_sides, &row_sides, &point),
+        separate::SeparationScope::root(prob.validity(), level::Id::new(1)),
+    )
+    .with_budget(100_000);
 
     let cglp = separate::run_separator(cut::SeparatorSlot::Cglp, &mut lp, &env, &bases);
     assert!(

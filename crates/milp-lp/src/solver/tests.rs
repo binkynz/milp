@@ -7,12 +7,11 @@ use milp_exact::{decimal, number};
 
 use crate::solver;
 
-const fn assert_send<T: Send>() {}
 const fn assert_send_sync<T: Send + Sync>() {}
 
 #[test]
 fn solver_types_satisfy_concurrency_contracts() {
-    assert_send::<solver::LpSolver>();
+    assert_send_sync::<solver::LpSolver>();
     assert_send_sync::<solver::LpOptions>();
     assert_send_sync::<solver::LpOutcome>();
     assert_send_sync::<solver::LpVerdict>();

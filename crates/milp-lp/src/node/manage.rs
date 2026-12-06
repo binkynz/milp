@@ -187,6 +187,36 @@ pub(crate) fn lower_problem_without(
     Ok((built.build(), EngineIds::new(col_ids, rows, engine)))
 }
 
+/// Immutable problem model, bidirectional engine identifier mappings, and built reference bounds.
+pub(crate) struct NodeModel {
+    pub(crate) problem: Arc<problem::MipProblem>,
+    pub(crate) ids: EngineIds,
+    pub(crate) engine_to_problem_col: BTreeMap<simplex_column::Id, model_col::Id>,
+    pub(crate) engine_to_problem_row: BTreeMap<simplex_row::Id, model_row::Id>,
+    pub(crate) built_col_bounds: Vec<simplex_column::Bounds>,
+    pub(crate) built_row_bounds: BTreeMap<simplex_row::Id, simplex_column::Bounds>,
+}
+
+/// Active dual simplex engine, cached warm-start basis pointer, and cumulative pivot offset.
+pub(crate) struct NodeRuntime {
+    pub(crate) engine: simplex_engine::Engine,
+    pub(crate) loaded_basis: Option<basis::BasisSnapshot>,
+    pub(crate) pivots_offset: u64,
+}
+
+impl NodeRuntime {
+    pub(crate) fn pivots(&self) -> u64 {
+        self.pivots_offset
+            .saturating_add(self.engine.counters().pivots)
+    }
+}
+
+/// Active search-tree lineage and value-typed VUB / row holdout table.
+pub(crate) struct NodeScope {
+    pub(crate) lineage: space_node::Lineage,
+    pub(crate) vub_holds: cuts::VubHoldTable,
+}
+
 impl node::NodeLp {
     /// Constructs a [`node::NodeLp`] over `problem` with all problem rows active.
     pub fn new(
@@ -258,18 +288,24 @@ impl node::NodeLp {
         }
 
         Ok(Self {
-            problem,
-            ids: engine_ids,
-            engine,
-            loaded_basis: None,
+            model: NodeModel {
+                problem,
+                ids: engine_ids,
+                engine_to_problem_col,
+                engine_to_problem_row,
+                built_col_bounds,
+                built_row_bounds,
+            },
+            runtime: NodeRuntime {
+                engine,
+                loaded_basis: None,
+                pivots_offset: 0,
+            },
             cuts: cuts::CutTable::default(),
-            vub_holds,
-            lineage: space_node::Lineage::default(),
-            engine_to_problem_col,
-            engine_to_problem_row,
-            built_col_bounds,
-            built_row_bounds,
-            pivots_offset: 0,
+            scope: NodeScope {
+                lineage: space_node::Lineage::default(),
+                vub_holds,
+            },
         })
     }
 
@@ -286,7 +322,7 @@ impl node::NodeLp {
         }
         let pairs = terms
             .iter()
-            .map(|&(col, coeff)| Some((self.ids.column(col)?, coeff)))
+            .map(|&(col, coeff)| Some((self.model.ids.column(col)?, coeff)))
             .collect::<Option<Vec<_>>>()
             .ok_or(node::NodeError::UnknownTarget)?;
         let simplex_terms = simplex_term::Terms::from_values(pairs).map_err(|_| {
@@ -294,13 +330,14 @@ impl node::NodeLp {
         })?;
 
         match self
+            .runtime
             .engine
             .append_row(simplex_terms, simplex_row::Range::AtMost(upper))
         {
             Ok(id) => {
                 let stored_terms: Arc<[(model_col::Id, i64)]> = Arc::from(terms);
                 let engine_row = self.cuts.insert(row_ref, id, stored_terms, upper, validity);
-                self.loaded_basis = None;
+                self.runtime.loaded_basis = None;
                 Ok(node::CutAppended::Applied(engine_row))
             }
             Err(simplex_cut::Error::Invariant(_)) => Err(node::NodeError::Invariant(
@@ -322,13 +359,13 @@ impl node::NodeLp {
         if ids.is_empty() {
             return Ok(());
         }
-        let _ = self.engine.deactivate(&ids).map_err(|_| {
+        let _ = self.runtime.engine.deactivate(&ids).map_err(|_| {
             node::NodeError::Invariant(core_invariant::Error::new(&"milp_lp::node::deactivate"))
         })?;
         for &r in refs {
             self.cuts.set_deactivated(r, true);
         }
-        self.loaded_basis = None;
+        self.runtime.loaded_basis = None;
 
         Ok(())
     }
@@ -367,13 +404,13 @@ impl node::NodeLp {
         if ids.is_empty() {
             return Ok(());
         }
-        let _ = self.engine.reactivate(&ids).map_err(|_| {
+        let _ = self.runtime.engine.reactivate(&ids).map_err(|_| {
             node::NodeError::Invariant(core_invariant::Error::new(&"milp_lp::node::reactivate"))
         })?;
         for &r in refs {
             self.cuts.set_deactivated(r, false);
         }
-        self.loaded_basis = None;
+        self.runtime.loaded_basis = None;
 
         Ok(())
     }
@@ -386,7 +423,7 @@ impl node::NodeLp {
     /// Returns the number of active cuts in scope at `level` and the current lineage.
     #[must_use]
     pub fn active_cuts(&self, level: model_level::Id) -> usize {
-        self.cuts.active_in_scope(level, Some(&self.lineage))
+        self.cuts.active_in_scope(level, Some(&self.scope.lineage))
     }
 
     /// Deactivates problem rows `rows` in place and records them in the value-typed holdout table.
@@ -394,13 +431,17 @@ impl node::NodeLp {
         let mut to_deactivate = Vec::new();
         let mut records = Vec::new();
         for &row_id in rows {
-            if self.vub_holds.held_row(row_id).is_some() {
+            if self.scope.vub_holds.held_row(row_id).is_some() {
                 continue;
             }
-            let Some(eng_row) = self.ids.row(row_id) else {
+            let Some(eng_row) = self.model.ids.row(row_id) else {
                 continue;
             };
-            let Some(bounds) = self.engine.bounds(simplex_bound::Target::Row(eng_row)) else {
+            let Some(bounds) = self
+                .runtime
+                .engine
+                .bounds(simplex_bound::Target::Row(eng_row))
+            else {
                 continue;
             };
             const { assert!(domain::BOUND_LIMIT == simplex_column::Bounds::LIMIT) };
@@ -419,14 +460,14 @@ impl node::NodeLp {
         if to_deactivate.is_empty() {
             return Ok(0);
         }
-        if self.engine.deactivate(&to_deactivate).is_err() {
+        if self.runtime.engine.deactivate(&to_deactivate).is_err() {
             return Ok(0);
         }
         let count = records.len();
         for rec in records {
-            self.vub_holds.insert_held_row(rec);
+            self.scope.vub_holds.insert_held_row(rec);
         }
-        self.loaded_basis = None;
+        self.runtime.loaded_basis = None;
 
         Ok(count)
     }
@@ -436,9 +477,9 @@ impl node::NodeLp {
         let mut to_reactivate = Vec::new();
         let mut reloaded = Vec::new();
         for &row_id in rows {
-            if let Some(rec) = self.vub_holds.held_row(row_id)
+            if let Some(rec) = self.scope.vub_holds.held_row(row_id)
                 && rec.place == cuts::HoldPlace::Deactivated
-                && let Some(eng_row) = self.ids.row(row_id)
+                && let Some(eng_row) = self.model.ids.row(row_id)
             {
                 to_reactivate.push(eng_row);
                 reloaded.push(row_id);
@@ -447,13 +488,19 @@ impl node::NodeLp {
         if to_reactivate.is_empty() {
             return Ok(0);
         }
-        let _ = self.engine.reactivate(&to_reactivate).map_err(|_| {
-            node::NodeError::Invariant(core_invariant::Error::new(&"milp_lp::node::reload_held"))
-        })?;
+        let _ = self
+            .runtime
+            .engine
+            .reactivate(&to_reactivate)
+            .map_err(|_| {
+                node::NodeError::Invariant(core_invariant::Error::new(
+                    &"milp_lp::node::reload_held",
+                ))
+            })?;
         for row_id in &reloaded {
-            self.vub_holds.remove_held_row(*row_id);
+            self.scope.vub_holds.remove_held_row(*row_id);
         }
-        self.loaded_basis = None;
+        self.runtime.loaded_basis = None;
 
         Ok(reloaded.len())
     }
@@ -461,8 +508,9 @@ impl node::NodeLp {
     /// Captures an opaque [`basis::BasisSnapshot`] and caches it as the loaded basis.
     #[must_use]
     pub fn save_basis(&mut self, retention: basis::WeightRetention) -> basis::BasisSnapshot {
-        let snap = basis::BasisSnapshot::from_simplex(self.engine.basis(retention.to_simplex()));
-        self.loaded_basis = Some(snap.clone());
+        let snap =
+            basis::BasisSnapshot::from_simplex(self.runtime.engine.basis(retention.to_simplex()));
+        self.runtime.loaded_basis = Some(snap.clone());
 
         snap
     }
@@ -470,23 +518,25 @@ impl node::NodeLp {
     /// Loads `snapshot` unless the exact same `Arc` snapshot is already active in this node LP.
     pub fn load_basis(&mut self, snapshot: &basis::BasisSnapshot) -> Result<(), node::NodeError> {
         if self
+            .runtime
             .loaded_basis
             .as_ref()
             .is_some_and(|cur| cur.ptr_eq(snapshot))
         {
             return Ok(());
         }
-        self.engine
+        self.runtime
+            .engine
             .load(snapshot.as_simplex())
             .map_err(basis::BasisError::from_simplex)?;
-        self.loaded_basis = Some(snapshot.clone());
+        self.runtime.loaded_basis = Some(snapshot.clone());
 
         Ok(())
     }
 
     /// Clears the cached loaded-basis pointer so the next [`node::NodeLp::load_basis`] reloads.
     pub fn forget_loaded_basis(&mut self) {
-        self.loaded_basis = None;
+        self.runtime.loaded_basis = None;
     }
 
     /// Queries the stored [`basis::VarBasisStatus`] of structural `col` inside `snapshot`.
@@ -496,7 +546,7 @@ impl node::NodeLp {
         snapshot: &basis::BasisSnapshot,
         col: model_col::Id,
     ) -> Option<basis::VarBasisStatus> {
-        let eng_col = self.ids.column(col)?;
+        let eng_col = self.model.ids.column(col)?;
 
         snapshot.col_status(eng_col)
     }
@@ -508,7 +558,7 @@ impl node::NodeLp {
         snapshot: &basis::BasisSnapshot,
         row: model_row::Id,
     ) -> Option<basis::VarBasisStatus> {
-        let eng_row = self.ids.row(row)?;
+        let eng_row = self.model.ids.row(row)?;
 
         snapshot.row_status(eng_row)
     }
@@ -516,12 +566,12 @@ impl node::NodeLp {
     /// Captures an opaque [`basis::CrossoverSnapshot`] of adaptive simplex selectors.
     #[must_use]
     pub fn crossover_snapshot(&self) -> basis::CrossoverSnapshot {
-        basis::CrossoverSnapshot::from_simplex(self.engine.crossover_snapshot())
+        basis::CrossoverSnapshot::from_simplex(self.runtime.engine.crossover_snapshot())
     }
 
     /// Restores adaptive simplex selectors from `snapshot`.
     pub fn restore_crossover(&mut self, snapshot: &basis::CrossoverSnapshot) {
-        self.engine.restore_crossover(snapshot.as_simplex());
+        self.runtime.engine.restore_crossover(snapshot.as_simplex());
     }
 }
 

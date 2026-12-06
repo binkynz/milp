@@ -6,7 +6,7 @@ use num_bigint::BigInt;
 use num_traits::{One as _, Signed as _};
 
 use milp_core::model::{column as model_col, value as model_value};
-use milp_core::space::validity;
+use milp_core::space::{node as space_node, validity};
 use milp_core::{clock, invariant as core_invariant};
 use milp_exact::number;
 use milp_simplex::engine::settings as simplex_settings;
@@ -27,7 +27,7 @@ impl node::NodeLp {
         clock: &mut clock::WorkClock,
         cancel: Option<&AtomicBool>,
     ) -> Result<node::NodeOutcome, node::NodeError> {
-        let before = self.engine.counters();
+        let before = self.runtime.engine.counters();
         let simplex_req = simplex_solve::Request {
             budget: simplex_solve::Budget {
                 pivots: simplex_solve::Pivots::new(request.pivot_limit.get()),
@@ -40,25 +40,24 @@ impl node::NodeLp {
         };
         let classified = {
             let raw = self
+                .runtime
                 .engine
                 .solve_with_cancel(simplex_req, cancel)
                 .map_err(|_| {
                     node::NodeError::Invariant(core_invariant::Error::new(&"milp_lp::node::solve"))
                 })?;
             classify_outcome_parts(
-                &self.problem,
-                &self.ids,
+                &self.model,
                 &self.cuts,
-                &self.lineage,
-                &self.engine_to_problem_row,
+                &self.scope.lineage,
                 raw,
                 request.collect_reduced_costs,
             )
         };
-        let after = self.engine.counters();
+        let after = self.runtime.engine.counters();
         solver::record_counters(clock, before, after);
         if after.pivots != before.pivots {
-            self.loaded_basis = None;
+            self.runtime.loaded_basis = None;
         }
 
         classified
@@ -66,14 +65,15 @@ impl node::NodeLp {
 }
 
 fn classify_outcome_parts(
-    problem: &milp_core::model::problem::MipProblem,
-    ids: &manage::EngineIds,
+    model: &manage::NodeModel,
     cuts: &cuts::CutTable,
-    lineage: &milp_core::space::node::Lineage,
-    engine_to_problem_row: &std::collections::BTreeMap<simplex_row::Id, milp_core::model::row::Id>,
+    lineage: &space_node::Lineage,
     raw: simplex_outcome::Outcome<'_>,
     collect_rc: node::CollectReducedCosts,
 ) -> Result<node::NodeOutcome, node::NodeError> {
+    let problem = &model.problem;
+    let ids = &model.ids;
+    let engine_to_problem_row = &model.engine_to_problem_row;
     match raw {
         simplex_outcome::Outcome::Optimal(view) => {
             let objective_approx = view.objective();

@@ -70,25 +70,90 @@ pub enum SeparationStatus {
     Cancelled,
 }
 
-/// Shared read-only separation environment passed to row-based and structural separators.
+/// Immutable problem model and precomputed structural stores shared across separators.
 #[non_exhaustive]
-pub struct SeparationEnv<'a> {
+#[derive(Clone, Copy)]
+pub struct ModelContext<'a> {
     /// Immutable MIP problem model.
     pub problem: &'a problem::MipProblem,
+    /// Precomputed level- and subtree-scoped structural analysis store.
+    pub structure: &'a structure::Structure,
+}
+
+impl<'a> ModelContext<'a> {
+    /// Pairs an immutable [`problem::MipProblem`] with its structural analysis store.
+    #[must_use]
+    pub const fn new(
+        problem: &'a problem::MipProblem,
+        structure: &'a structure::Structure,
+    ) -> Self {
+        Self { problem, structure }
+    }
+}
+
+/// Active LP relaxation bound authorities and floating-point primal iterate (steering only).
+#[non_exhaustive]
+#[derive(Clone, Copy)]
+pub struct RelaxationState<'a> {
     /// Exact/steering active column bound sides in column order.
     pub col_sides: &'a [lp_view::BoundSides],
     /// Exact/steering active problem row bound sides in row order.
     pub row_sides: &'a [lp_view::BoundSides],
     /// Current LP relaxation primal column values in column order (steering only).
     pub point: &'a [f64],
+}
+
+impl<'a> RelaxationState<'a> {
+    /// Bundles active column/row bound sides with the current LP primal point.
+    #[must_use]
+    pub const fn new(
+        col_sides: &'a [lp_view::BoundSides],
+        row_sides: &'a [lp_view::BoundSides],
+        point: &'a [f64],
+    ) -> Self {
+        Self {
+            col_sides,
+            row_sides,
+            point,
+        }
+    }
+}
+
+/// Active lexicographic level, validity region, and optional search-tree lineage.
+#[non_exhaustive]
+#[derive(Clone, Copy)]
+pub struct SeparationScope<'a> {
     /// Joined validity scope of the active column and row boxes.
     pub validity: validity::Validity,
     /// Active lexicographic objective level.
     pub level: model_level::Id,
     /// Active search-tree lineage (`None` at root).
     pub lineage: Option<&'a space_node::Lineage>,
-    /// Precomputed level- and subtree-scoped structural analysis store.
-    pub structure: &'a structure::Structure,
+}
+
+impl<'a> SeparationScope<'a> {
+    /// Creates a root [`SeparationScope`] with no tree lineage.
+    #[must_use]
+    pub const fn root(validity: validity::Validity, level: model_level::Id) -> Self {
+        Self {
+            validity,
+            level,
+            lineage: None,
+        }
+    }
+
+    /// Attaches an optional search-tree lineage to this scope.
+    #[must_use]
+    pub const fn with_lineage(mut self, lineage: Option<&'a space_node::Lineage>) -> Self {
+        self.lineage = lineage;
+        self
+    }
+}
+
+/// Separation settings, deterministic work budget, and cooperative cancellation token.
+#[non_exhaustive]
+#[derive(Clone, Copy)]
+pub struct PassControl<'a> {
     /// Cut separation settings.
     pub settings: settings::CutSettings,
     /// Deterministic work budget cap for this separator pass.
@@ -97,35 +162,100 @@ pub struct SeparationEnv<'a> {
     pub cancel: Option<&'a AtomicBool>,
 }
 
-impl<'a> SeparationEnv<'a> {
-    /// Creates a [`SeparationEnv`] with unbounded budget and no cancellation token.
-    #[must_use]
-    pub fn new(
-        problem: &'a problem::MipProblem,
-        col_sides: &'a [lp_view::BoundSides],
-        row_sides: &'a [lp_view::BoundSides],
-        point: &'a [f64],
-        validity: validity::Validity,
-        level: model_level::Id,
-        structure: &'a structure::Structure,
-    ) -> Self {
+impl Default for PassControl<'_> {
+    fn default() -> Self {
         Self {
-            problem,
-            col_sides,
-            row_sides,
-            point,
-            validity,
-            level,
-            lineage: None,
-            structure,
             settings: settings::CutSettings::default(),
             budget: u64::MAX,
             cancel: None,
         }
     }
+}
+
+impl<'a> PassControl<'a> {
+    /// Creates a [`PassControl`] from explicit settings, deterministic budget, and cancellation
+    /// token.
+    #[must_use]
+    pub const fn new(
+        settings: settings::CutSettings,
+        budget: u64,
+        cancel: Option<&'a AtomicBool>,
+    ) -> Self {
+        Self {
+            settings,
+            budget,
+            cancel,
+        }
+    }
+}
+
+/// Shared read-only separation environment passed to row-based and structural separators.
+#[non_exhaustive]
+pub struct SeparationEnv<'a> {
+    /// Immutable problem model and precomputed structural knowledge.
+    pub model: ModelContext<'a>,
+    /// Active LP relaxation point and exact/steering bound sides.
+    pub relaxation: RelaxationState<'a>,
+    /// Active lexicographic level, validity region, and optional search lineage.
+    pub scope: SeparationScope<'a>,
+    /// Separation settings, deterministic budget, and cooperative cancellation token.
+    pub control: PassControl<'a>,
+}
+
+impl<'a> SeparationEnv<'a> {
+    /// Creates a [`SeparationEnv`] with default settings, unbounded budget, and no cancellation
+    /// token.
+    #[must_use]
+    pub fn new(
+        model: ModelContext<'a>,
+        relaxation: RelaxationState<'a>,
+        scope: SeparationScope<'a>,
+    ) -> Self {
+        Self {
+            model,
+            relaxation,
+            scope,
+            control: PassControl::default(),
+        }
+    }
+
+    /// Replaces [`SeparationEnv::control`].
+    #[must_use]
+    pub const fn with_control(mut self, control: PassControl<'a>) -> Self {
+        self.control = control;
+        self
+    }
+
+    /// Attaches an optional search-tree lineage on [`SeparationEnv::scope`].
+    #[must_use]
+    pub const fn with_lineage(mut self, lineage: Option<&'a space_node::Lineage>) -> Self {
+        self.scope.lineage = lineage;
+        self
+    }
+
+    /// Sets cut separation settings on [`SeparationEnv::control`].
+    #[must_use]
+    pub const fn with_settings(mut self, settings: settings::CutSettings) -> Self {
+        self.control.settings = settings;
+        self
+    }
+
+    /// Sets deterministic work budget on [`SeparationEnv::control`].
+    #[must_use]
+    pub const fn with_budget(mut self, budget: u64) -> Self {
+        self.control.budget = budget;
+        self
+    }
+
+    /// Sets cooperative cancellation token on [`SeparationEnv::control`].
+    #[must_use]
+    pub const fn with_cancel(mut self, cancel: Option<&'a AtomicBool>) -> Self {
+        self.control.cancel = cancel;
+        self
+    }
 
     pub(crate) fn is_cancelled(&self) -> bool {
-        is_cancellation_requested(self.cancel)
+        is_cancellation_requested(self.control.cancel)
     }
 }
 

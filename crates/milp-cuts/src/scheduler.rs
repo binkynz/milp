@@ -418,28 +418,174 @@ impl WorkerCutSnapshot {
     }
 }
 
-/// Persistent cross-node cutting-plane scheduler accumulating per-family efficacy, generated vs.
-/// applied yields, stalls, cooldowns, and epoch statistics across the search tree.
+/// Active node and per-round cursor buffers inside [`CutScheduler`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CutScheduler {
+struct NodeRoundState {
     mode: ContextMode,
+    round_index: u64,
+    dual_stalls: u16,
+    round_work: [u64; cut::SEPARATOR_COUNT],
+    round_applied: [u32; cut::SEPARATOR_COUNT],
+}
+
+impl NodeRoundState {
+    const fn new() -> Self {
+        Self {
+            mode: ContextMode::Root,
+            round_index: 0,
+            dual_stalls: 0,
+            round_work: [0; cut::SEPARATOR_COUNT],
+            round_applied: [0; cut::SEPARATOR_COUNT],
+        }
+    }
+
+    fn enter(&mut self, mode: ContextMode) {
+        self.mode = mode;
+        self.round_index = 0;
+        self.dual_stalls = 0;
+        self.reset_round();
+    }
+
+    fn reset_round(&mut self) {
+        self.round_work = [0; cut::SEPARATOR_COUNT];
+        self.round_applied = [0; cut::SEPARATOR_COUNT];
+    }
+}
+
+/// Opening, last, and smoothed rolling LP resolve work driving separation budgets and density control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LpWorkHistory {
+    initial: u64,
+    last: u64,
+    rolling: u64,
+}
+
+impl LpWorkHistory {
+    const fn new(initial_lp_work: u64) -> Self {
+        Self {
+            initial: initial_lp_work,
+            last: initial_lp_work,
+            rolling: initial_lp_work,
+        }
+    }
+
+    fn seed_opening(&mut self, lp_work: u64) {
+        if lp_work > self.last {
+            self.last = lp_work;
+            self.initial = self.initial.max(lp_work);
+            self.rolling = self.rolling.max(lp_work);
+        }
+    }
+
+    fn record_lp(&mut self, lp_work: u64, first_round: bool) {
+        if lp_work > 0 {
+            self.last = lp_work;
+            self.rolling = if first_round || self.rolling == 0 {
+                lp_work
+            } else {
+                self.rolling.saturating_mul(3).saturating_add(lp_work) / 4
+            };
+        }
+    }
+}
+
+/// Persistent cumulative cross-node telemetry and work counters inside [`CutScheduler`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SchedulerTotals {
     telemetry: [FamilyTelemetry; cut::SEPARATOR_COUNT],
     nodes_visited: u64,
     rounds_completed: u64,
-    node_round_index: u64,
-    node_dual_stalls: u16,
     total_lp_work: u64,
     total_cut_work: u64,
-    initial_lp_work: u64,
-    last_lp_work: u64,
-    rolling_lp_work: u64,
-    round_work: [u64; cut::SEPARATOR_COUNT],
-    round_applied: [u32; cut::SEPARATOR_COUNT],
-    flushed_telemetry: [FamilyDelta; cut::SEPARATOR_COUNT],
-    flushed_nodes: u64,
-    flushed_rounds: u64,
-    flushed_lp: u64,
-    flushed_cut: u64,
+}
+
+impl SchedulerTotals {
+    const fn new(initial_lp_work: u64) -> Self {
+        Self {
+            telemetry: [FamilyTelemetry::new(); cut::SEPARATOR_COUNT],
+            nodes_visited: 1,
+            rounds_completed: 0,
+            total_lp_work: initial_lp_work,
+            total_cut_work: 0,
+        }
+    }
+}
+
+/// Flushed epoch-barrier checkpoint for computing incremental [`WorkerCutSnapshot`] deltas.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FlushedBaseline {
+    telemetry: [FamilyDelta; cut::SEPARATOR_COUNT],
+    nodes: u64,
+    rounds: u64,
+    lp_work: u64,
+    cut_work: u64,
+}
+
+impl FlushedBaseline {
+    const fn new(initial_lp_work: u64) -> Self {
+        Self {
+            telemetry: [FamilyDelta::new(); cut::SEPARATOR_COUNT],
+            nodes: 0,
+            rounds: 0,
+            lp_work: initial_lp_work,
+            cut_work: 0,
+        }
+    }
+
+    fn take_delta(
+        &mut self,
+        totals: &SchedulerTotals,
+        worker: clock::WorkerId,
+    ) -> WorkerCutSnapshot {
+        let mut per_family = [FamilyDelta::new(); cut::SEPARATOR_COUNT];
+        for ((dst, cur), flushed) in per_family
+            .iter_mut()
+            .zip(totals.telemetry.iter())
+            .zip(self.telemetry.iter_mut())
+        {
+            *dst = FamilyDelta {
+                work_spent: cur.work_spent.saturating_sub(flushed.work_spent),
+                cuts_generated: cur.cuts_generated.saturating_sub(flushed.cuts_generated),
+                cuts_applied: cur.cuts_applied.saturating_sub(flushed.cuts_applied),
+                efficacy_milli_sum: cur
+                    .efficacy_milli_sum
+                    .saturating_sub(flushed.efficacy_milli_sum),
+                dual_gain_score: cur.dual_gain_score.saturating_sub(flushed.dual_gain_score),
+            };
+            *flushed = FamilyDelta {
+                work_spent: cur.work_spent,
+                cuts_generated: cur.cuts_generated,
+                cuts_applied: cur.cuts_applied,
+                efficacy_milli_sum: cur.efficacy_milli_sum,
+                dual_gain_score: cur.dual_gain_score,
+            };
+        }
+        let snap = WorkerCutSnapshot {
+            worker,
+            nodes_visited: totals.nodes_visited.saturating_sub(self.nodes),
+            rounds_completed: totals.rounds_completed.saturating_sub(self.rounds),
+            lp_work: totals.total_lp_work.saturating_sub(self.lp_work),
+            cut_work: totals.total_cut_work.saturating_sub(self.cut_work),
+            per_family,
+        };
+        self.nodes = totals.nodes_visited;
+        self.rounds = totals.rounds_completed;
+        self.lp_work = totals.total_lp_work;
+        self.cut_work = totals.total_cut_work;
+
+        snap
+    }
+}
+
+/// Persistent cross-node cutting-plane scheduler accumulating per-family efficacy, generated vs.
+/// applied yields, stalls, cooldowns, and epoch statistics across the search tree.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CutScheduler {
+    node: NodeRoundState,
+    pressure: LpWorkHistory,
+    totals: SchedulerTotals,
+    flushed: FlushedBaseline,
 }
 
 impl Default for CutScheduler {
@@ -475,24 +621,10 @@ impl CutScheduler {
     #[must_use]
     pub fn new(initial_lp_work: u64) -> Self {
         Self {
-            mode: ContextMode::Root,
-            telemetry: [FamilyTelemetry::new(); cut::SEPARATOR_COUNT],
-            nodes_visited: 1,
-            rounds_completed: 0,
-            node_round_index: 0,
-            node_dual_stalls: 0,
-            total_lp_work: initial_lp_work,
-            total_cut_work: 0,
-            initial_lp_work,
-            last_lp_work: initial_lp_work,
-            rolling_lp_work: initial_lp_work,
-            round_work: [0; cut::SEPARATOR_COUNT],
-            round_applied: [0; cut::SEPARATOR_COUNT],
-            flushed_telemetry: [FamilyDelta::new(); cut::SEPARATOR_COUNT],
-            flushed_nodes: 0,
-            flushed_rounds: 0,
-            flushed_lp: initial_lp_work,
-            flushed_cut: 0,
+            node: NodeRoundState::new(),
+            pressure: LpWorkHistory::new(initial_lp_work),
+            totals: SchedulerTotals::new(initial_lp_work),
+            flushed: FlushedBaseline::new(initial_lp_work),
         }
     }
 
@@ -507,21 +639,13 @@ impl CutScheduler {
     /// Seeds the scheduler's opening relaxation LP work before the first cutting-plane round so
     /// large models start with proportional per-family separation budgets.
     pub fn seed_opening_lp(&mut self, lp_work: u64) {
-        if lp_work > self.last_lp_work {
-            self.last_lp_work = lp_work;
-            self.initial_lp_work = self.initial_lp_work.max(lp_work);
-            self.rolling_lp_work = self.rolling_lp_work.max(lp_work);
-        }
+        self.pressure.seed_opening(lp_work);
     }
 
     /// Mutable counterpart to [`CutScheduler::with_node_entered`].
     pub fn enter_node(&mut self, mode: ContextMode) {
-        self.mode = mode;
-        self.nodes_visited = self.nodes_visited.saturating_add(1);
-        self.node_round_index = 0;
-        self.node_dual_stalls = 0;
-        self.round_work = [0; cut::SEPARATOR_COUNT];
-        self.round_applied = [0; cut::SEPARATOR_COUNT];
+        self.node.enter(mode);
+        self.totals.nodes_visited = self.totals.nodes_visited.saturating_add(1);
     }
 
     /// Records separation work, generated/applied counts, and fixed-point efficacy for one family
@@ -535,7 +659,7 @@ impl CutScheduler {
     /// Mutable counterpart to [`CutScheduler::with_separation_observed`].
     pub fn observe_separation(&mut self, obs: SeparationObservation) {
         let idx = obs.slot.index();
-        if let Some(telem) = self.telemetry.get_mut(idx) {
+        if let Some(telem) = self.totals.telemetry.get_mut(idx) {
             telem.work_spent = telem.work_spent.saturating_add(obs.work_spent);
             telem.cuts_generated = telem
                 .cuts_generated
@@ -545,13 +669,13 @@ impl CutScheduler {
                 .efficacy_milli_sum
                 .saturating_add(u128::from(obs.efficacy_milli_sum));
         }
-        if let Some(rw) = self.round_work.get_mut(idx) {
+        if let Some(rw) = self.node.round_work.get_mut(idx) {
             *rw = rw.saturating_add(obs.work_spent);
         }
-        if let Some(ra) = self.round_applied.get_mut(idx) {
+        if let Some(ra) = self.node.round_applied.get_mut(idx) {
             *ra = ra.saturating_add(obs.applied);
         }
-        self.total_cut_work = self.total_cut_work.saturating_add(obs.work_spent);
+        self.totals.total_cut_work = self.totals.total_cut_work.saturating_add(obs.work_spent);
     }
 
     /// Finalizes the active cutting-plane round with LP re-solve work and dual-bound progress,
@@ -565,22 +689,14 @@ impl CutScheduler {
     /// Mutable counterpart to [`CutScheduler::with_round_finished`].
     pub fn finish_round(&mut self, summary: RoundOutcomeSummary) {
         let round_cut_work: u64 = self
+            .node
             .round_work
             .iter()
             .copied()
             .fold(0_u64, u64::saturating_add);
-        self.total_lp_work = self.total_lp_work.saturating_add(summary.lp_work);
-        if summary.lp_work > 0 {
-            self.last_lp_work = summary.lp_work;
-            self.rolling_lp_work = if self.rounds_completed == 0 || self.rolling_lp_work == 0 {
-                summary.lp_work
-            } else {
-                self.rolling_lp_work
-                    .saturating_mul(3)
-                    .saturating_add(summary.lp_work)
-                    / 4
-            };
-        }
+        self.totals.total_lp_work = self.totals.total_lp_work.saturating_add(summary.lp_work);
+        self.pressure
+            .record_lp(summary.lp_work, self.totals.rounds_completed == 0);
 
         let clean_delta = if summary.dual_bound_delta.is_finite() && summary.dual_bound_delta > 0.0
         {
@@ -601,6 +717,7 @@ impl CutScheduler {
         };
         let total_score = base_score.saturating_add(step_bonus);
         let total_applied: u64 = self
+            .node
             .round_applied
             .iter()
             .map(|&c| u64::from(c))
@@ -608,9 +725,9 @@ impl CutScheduler {
         let wake_early = summary.grid_step == GridStep::Stepped || rel_gain >= Self::WAKE_REL_GAIN;
 
         for idx in 0..cut::SEPARATOR_COUNT {
-            let ran_work = self.round_work.get(idx).copied().unwrap_or(0);
-            let applied = self.round_applied.get(idx).copied().unwrap_or(0);
-            let Some(telem) = self.telemetry.get_mut(idx) else {
+            let ran_work = self.node.round_work.get(idx).copied().unwrap_or(0);
+            let applied = self.node.round_applied.get(idx).copied().unwrap_or(0);
+            let Some(telem) = self.totals.telemetry.get_mut(idx) else {
                 continue;
             };
             if applied > 0 && total_applied > 0 && total_score > 0 {
@@ -650,16 +767,15 @@ impl CutScheduler {
         let gain_per_64k = rel_gain * 65_536.0 / (round_total_work as f64);
         let stalled = clean_delta <= 0.0
             || (summary.grid_step == GridStep::None && gain_per_64k < Self::MARGINAL_GAIN_PER_64K);
-        self.node_dual_stalls = if stalled {
-            self.node_dual_stalls.saturating_add(1)
+        self.node.dual_stalls = if stalled {
+            self.node.dual_stalls.saturating_add(1)
         } else {
             0
         };
 
-        self.rounds_completed = self.rounds_completed.saturating_add(1);
-        self.node_round_index = self.node_round_index.saturating_add(1);
-        self.round_work = [0; cut::SEPARATOR_COUNT];
-        self.round_applied = [0; cut::SEPARATOR_COUNT];
+        self.totals.rounds_completed = self.totals.rounds_completed.saturating_add(1);
+        self.node.round_index = self.node.round_index.saturating_add(1);
+        self.node.reset_round();
     }
 
     /// Wakes all cooled-down and retired families back to `Active` (for example on a level hold)
@@ -672,23 +788,24 @@ impl CutScheduler {
 
     /// Mutable counterpart to [`CutScheduler::with_cooled_woken`].
     pub fn wake_all(&mut self) {
-        for telem in &mut self.telemetry {
+        for telem in &mut self.totals.telemetry {
             telem.state = FamilyLifecycle::Active;
             telem.zero_rounds = 0;
         }
-        self.node_dual_stalls = 0;
+        self.node.dual_stalls = 0;
     }
 
     /// Returns the active execution context (`Root` or `TreeNode`).
     #[must_use]
     pub const fn mode(&self) -> ContextMode {
-        self.mode
+        self.node.mode
     }
 
     /// Returns persistent telemetry for `slot`.
     #[must_use]
     pub fn telemetry(&self, slot: cut::SeparatorSlot) -> FamilyTelemetry {
-        self.telemetry
+        self.totals
+            .telemetry
             .get(slot.index())
             .copied()
             .unwrap_or_default()
@@ -697,7 +814,7 @@ impl CutScheduler {
     /// Returns all nine persistent family telemetry slots in canonical [`cut::SeparatorSlot::ALL`] order.
     #[must_use]
     pub const fn all_telemetry(&self) -> &[FamilyTelemetry; cut::SEPARATOR_COUNT] {
-        &self.telemetry
+        &self.totals.telemetry
     }
 
     /// Returns cumulative cross-node epoch statistics.
@@ -705,36 +822,40 @@ impl CutScheduler {
     pub fn epoch_stats(&self) -> SchedulerEpochStats {
         let mut total_generated = 0_u64;
         let mut total_applied = 0_u64;
-        for telem in &self.telemetry {
+        for telem in &self.totals.telemetry {
             total_generated = total_generated.saturating_add(telem.cuts_generated);
             total_applied = total_applied.saturating_add(telem.cuts_applied);
         }
 
         SchedulerEpochStats {
-            nodes_visited: self.nodes_visited,
-            rounds_completed: self.rounds_completed,
+            nodes_visited: self.totals.nodes_visited,
+            rounds_completed: self.totals.rounds_completed,
             total_generated,
             total_applied,
-            total_cut_work: self.total_cut_work,
-            total_lp_work: self.total_lp_work,
+            total_cut_work: self.totals.total_cut_work,
+            total_lp_work: self.totals.total_lp_work,
         }
     }
 
     /// Computes the deterministic separation work budget for the upcoming round.
     #[must_use]
     pub fn round_budget(&self) -> u64 {
-        let floor = match self.mode {
+        let floor = match self.node.mode {
             ContextMode::Root => Self::ROOT_BASE_FLOOR,
             ContextMode::TreeNode => Self::NODE_BASE_FLOOR,
         };
-        let raw_budget = self.last_lp_work.saturating_add(floor);
-        let lp_ref = self.total_lp_work.max(self.initial_lp_work).max(floor);
-        if self.total_cut_work <= lp_ref {
+        let raw_budget = self.pressure.last.saturating_add(floor);
+        let lp_ref = self
+            .totals
+            .total_lp_work
+            .max(self.pressure.initial)
+            .max(floor);
+        if self.totals.total_cut_work <= lp_ref {
             return raw_budget;
         }
         let min_floor = (floor / 4).max(1);
         let scaled = u128::from(raw_budget).saturating_mul(u128::from(lp_ref))
-            / u128::from(self.total_cut_work.max(1));
+            / u128::from(self.totals.total_cut_work.max(1));
 
         u64::try_from(scaled).unwrap_or(u64::MAX).max(min_floor)
     }
@@ -749,7 +870,7 @@ impl CutScheduler {
 
         for slot in cut::SeparatorSlot::ALL {
             let idx = slot.index();
-            let Some(telem) = self.telemetry.get(idx) else {
+            let Some(telem) = self.totals.telemetry.get(idx) else {
                 continue;
             };
             if !active.runs(slot) || telem.state != FamilyLifecycle::Active {
@@ -772,7 +893,7 @@ impl CutScheduler {
         }
 
         let min_share = (round_budget / active_count).min(Self::MIN_FAMILY_FLOOR_WORK);
-        let exploration = self.rounds_completed < Self::EXPLORATION_ROUNDS;
+        let exploration = self.totals.rounds_completed < Self::EXPLORATION_ROUNDS;
         let equal_share = (round_budget / active_count.max(1)).max(1);
         for (idx, &w) in weights.iter().enumerate() {
             if w == 0 {
@@ -803,8 +924,8 @@ impl CutScheduler {
     /// Computes dynamic pool density thresholds from rolling LP work pressure.
     #[must_use]
     pub fn density_control(&self) -> DensityControl {
-        let baseline = self.initial_lp_work.max(Self::LP_BASELINE_FLOOR);
-        let growth_milli = self.rolling_lp_work.saturating_mul(1_000) / baseline;
+        let baseline = self.pressure.initial.max(Self::LP_BASELINE_FLOOR);
+        let growth_milli = self.pressure.rolling.saturating_mul(1_000) / baseline;
         let pressure_milli = if growth_milli <= Self::GROWTH_LOW_MILLI {
             0
         } else if growth_milli >= Self::GROWTH_HIGH_MILLI {
@@ -826,63 +947,31 @@ impl CutScheduler {
     /// dominates LP work past the smoothing horizon.
     #[must_use]
     pub fn should_stop_node(&self) -> bool {
-        let total_work = self.total_lp_work.saturating_add(self.total_cut_work);
-        let limit = match (self.mode, total_work >= Self::HEAVY_WORK_THRESHOLD) {
+        let total_work = self
+            .totals
+            .total_lp_work
+            .saturating_add(self.totals.total_cut_work);
+        let limit = match (self.node.mode, total_work >= Self::HEAVY_WORK_THRESHOLD) {
             (ContextMode::TreeNode, _) => 1,
             (ContextMode::Root, true) => 2,
             (ContextMode::Root, false) => 3,
         };
-        let cut_dominated = self.mode == ContextMode::Root
-            && self.node_round_index >= Self::CUT_DOMINATION_MIN_ROUND
-            && self.total_cut_work
+        let cut_dominated = self.node.mode == ContextMode::Root
+            && self.node.round_index >= Self::CUT_DOMINATION_MIN_ROUND
+            && self.totals.total_cut_work
                 > self
+                    .totals
                     .total_lp_work
                     .saturating_mul(Self::MAX_CUT_TO_LP_MULTIPLE)
                     .max(Self::CUT_DOMINATION_FLOOR_WORK);
 
-        self.node_dual_stalls >= limit || cut_dominated
+        self.node.dual_stalls >= limit || cut_dominated
     }
 
     /// Captures an incremental [`WorkerCutSnapshot`] since the previous snapshot on `worker`.
     #[must_use]
     pub fn take_worker_snapshot(&mut self, worker: clock::WorkerId) -> WorkerCutSnapshot {
-        let mut per_family = [FamilyDelta::new(); cut::SEPARATOR_COUNT];
-        for ((dst, cur), flushed) in per_family
-            .iter_mut()
-            .zip(self.telemetry.iter())
-            .zip(self.flushed_telemetry.iter_mut())
-        {
-            *dst = FamilyDelta {
-                work_spent: cur.work_spent.saturating_sub(flushed.work_spent),
-                cuts_generated: cur.cuts_generated.saturating_sub(flushed.cuts_generated),
-                cuts_applied: cur.cuts_applied.saturating_sub(flushed.cuts_applied),
-                efficacy_milli_sum: cur
-                    .efficacy_milli_sum
-                    .saturating_sub(flushed.efficacy_milli_sum),
-                dual_gain_score: cur.dual_gain_score.saturating_sub(flushed.dual_gain_score),
-            };
-            *flushed = FamilyDelta {
-                work_spent: cur.work_spent,
-                cuts_generated: cur.cuts_generated,
-                cuts_applied: cur.cuts_applied,
-                efficacy_milli_sum: cur.efficacy_milli_sum,
-                dual_gain_score: cur.dual_gain_score,
-            };
-        }
-        let snap = WorkerCutSnapshot {
-            worker,
-            nodes_visited: self.nodes_visited.saturating_sub(self.flushed_nodes),
-            rounds_completed: self.rounds_completed.saturating_sub(self.flushed_rounds),
-            lp_work: self.total_lp_work.saturating_sub(self.flushed_lp),
-            cut_work: self.total_cut_work.saturating_sub(self.flushed_cut),
-            per_family,
-        };
-        self.flushed_nodes = self.nodes_visited;
-        self.flushed_rounds = self.rounds_completed;
-        self.flushed_lp = self.total_lp_work;
-        self.flushed_cut = self.total_cut_work;
-
-        snap
+        self.flushed.take_delta(&self.totals, worker)
     }
 
     /// Merges parallel [`WorkerCutSnapshot`] deltas deterministically in canonical ascending
@@ -898,11 +987,15 @@ impl CutScheduler {
         let mut ordered: Vec<&WorkerCutSnapshot> = snapshots.iter().collect();
         ordered.sort_by_key(|snap| snap.worker);
         for snap in ordered {
-            self.nodes_visited = self.nodes_visited.saturating_add(snap.nodes_visited);
-            self.rounds_completed = self.rounds_completed.saturating_add(snap.rounds_completed);
-            self.total_lp_work = self.total_lp_work.saturating_add(snap.lp_work);
-            self.total_cut_work = self.total_cut_work.saturating_add(snap.cut_work);
-            for (dst, delta) in self.telemetry.iter_mut().zip(snap.per_family.iter()) {
+            self.totals.nodes_visited =
+                self.totals.nodes_visited.saturating_add(snap.nodes_visited);
+            self.totals.rounds_completed = self
+                .totals
+                .rounds_completed
+                .saturating_add(snap.rounds_completed);
+            self.totals.total_lp_work = self.totals.total_lp_work.saturating_add(snap.lp_work);
+            self.totals.total_cut_work = self.totals.total_cut_work.saturating_add(snap.cut_work);
+            for (dst, delta) in self.totals.telemetry.iter_mut().zip(snap.per_family.iter()) {
                 dst.work_spent = dst.work_spent.saturating_add(delta.work_spent);
                 dst.cuts_generated = dst.cuts_generated.saturating_add(delta.cuts_generated);
                 dst.cuts_applied = dst.cuts_applied.saturating_add(delta.cuts_applied);
@@ -915,7 +1008,7 @@ impl CutScheduler {
     }
 
     fn bandit_weight(&self, telem: &FamilyTelemetry) -> u64 {
-        if self.rounds_completed < Self::EXPLORATION_ROUNDS
+        if self.totals.rounds_completed < Self::EXPLORATION_ROUNDS
             || telem.work_spent < Self::EXPLORATION_FLOOR_WORK
         {
             return Self::EXPLORATION_WEIGHT;

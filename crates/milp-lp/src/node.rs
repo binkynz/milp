@@ -17,7 +17,6 @@ mod manage;
 mod solve;
 pub mod view;
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -30,7 +29,7 @@ use milp_core::{clock, domain, invariant as core_invariant, row_origin};
 use milp_exact::number;
 use milp_simplex::{
     bound as simplex_bound, certificate as simplex_cert, column as simplex_column,
-    engine as simplex_engine, row as simplex_row, trail as simplex_trail,
+    trail as simplex_trail,
 };
 
 use crate::{basis, solver};
@@ -248,52 +247,47 @@ pub enum NodeError {
 }
 
 /// Warm-started LP relaxation solver for a branch-and-bound search node.
+#[non_exhaustive]
 pub struct NodeLp {
-    pub(crate) problem: Arc<problem::MipProblem>,
-    pub(crate) ids: manage::EngineIds,
-    pub(crate) engine: simplex_engine::Engine,
-    pub(crate) loaded_basis: Option<basis::BasisSnapshot>,
+    pub(crate) model: manage::NodeModel,
+    pub(crate) runtime: manage::NodeRuntime,
     pub(crate) cuts: cuts::CutTable,
-    pub(crate) vub_holds: cuts::VubHoldTable,
-    pub(crate) lineage: space_node::Lineage,
-    pub(crate) engine_to_problem_col: BTreeMap<simplex_column::Id, model_col::Id>,
-    pub(crate) engine_to_problem_row: BTreeMap<simplex_row::Id, model_row::Id>,
-    pub(crate) built_col_bounds: Vec<simplex_column::Bounds>,
-    pub(crate) built_row_bounds: BTreeMap<simplex_row::Id, simplex_column::Bounds>,
-    pub(crate) pivots_offset: u64,
+    pub(crate) scope: manage::NodeScope,
 }
 
 impl NodeLp {
     /// Returns a shared reference to the immutable [`problem::MipProblem`].
     #[must_use]
     pub fn problem(&self) -> &Arc<problem::MipProblem> {
-        &self.problem
+        &self.model.problem
     }
 
     /// Returns the current search-tree lineage attached to this node LP.
     #[must_use]
     pub fn lineage(&self) -> &space_node::Lineage {
-        &self.lineage
+        &self.scope.lineage
     }
 
     /// Sets the active search-tree lineage without mutating the simplex engine.
     pub fn set_lineage(&mut self, lineage: space_node::Lineage) {
-        self.lineage = lineage;
+        self.scope.lineage = lineage;
     }
 
     /// Returns total simplex pivots executed on this node LP.
     #[must_use]
     pub fn pivots(&self) -> u64 {
-        self.pivots_offset
-            .saturating_add(self.engine.counters().pivots)
+        self.runtime.pivots()
     }
 
     /// Queries active finite/steered bounds for `col` directly from the engine's single trail.
     #[must_use]
     pub fn col_bounds(&self, col: model_col::Id) -> Option<domain::Bounds> {
         const { assert!(domain::BOUND_LIMIT == simplex_column::Bounds::LIMIT) };
-        let eng_col = self.ids.column(col)?;
-        let bounds = self.engine.bounds(simplex_bound::Target::Column(eng_col))?;
+        let eng_col = self.model.ids.column(col)?;
+        let bounds = self
+            .runtime
+            .engine
+            .bounds(simplex_bound::Target::Column(eng_col))?;
 
         domain::Bounds::new(bounds.lower(), bounds.upper()).ok()
     }
@@ -302,8 +296,11 @@ impl NodeLp {
     #[must_use]
     pub fn row_bounds(&self, row: model_row::Id) -> Option<domain::Bounds> {
         const { assert!(domain::BOUND_LIMIT == simplex_column::Bounds::LIMIT) };
-        let eng_row = self.ids.row(row)?;
-        let bounds = self.engine.bounds(simplex_bound::Target::Row(eng_row))?;
+        let eng_row = self.model.ids.row(row)?;
+        let bounds = self
+            .runtime
+            .engine
+            .bounds(simplex_bound::Target::Row(eng_row))?;
 
         domain::Bounds::new(bounds.lower(), bounds.upper()).ok()
     }
@@ -312,7 +309,7 @@ impl NodeLp {
     #[must_use]
     pub fn mark(&self) -> NodeMark {
         NodeMark {
-            engine_mark: self.engine.mark(),
+            engine_mark: self.runtime.engine.mark(),
             generation: self.cuts.generation(),
         }
     }
@@ -323,7 +320,8 @@ impl NodeLp {
             return Err(NodeError::StaleMark);
         }
 
-        self.engine
+        self.runtime
+            .engine
             .undo(mark.engine_mark)
             .map_err(|_| NodeError::StaleMark)
     }
@@ -335,12 +333,13 @@ impl NodeLp {
         side: domain::Side,
         value: i64,
     ) -> Result<solver::Tightened, NodeError> {
-        let eng_col = self.ids.column(col).ok_or(NodeError::UnknownTarget)?;
+        let eng_col = self.model.ids.column(col).ok_or(NodeError::UnknownTarget)?;
         let s = match side {
             domain::Side::Lower => simplex_bound::Side::Lower,
             domain::Side::Upper => simplex_bound::Side::Upper,
         };
         let res = self
+            .runtime
             .engine
             .tighten(eng_col, s, value)
             .map_err(|err| match err {
@@ -359,12 +358,13 @@ impl NodeLp {
         side: domain::Side,
         value: i64,
     ) -> Result<solver::Tightened, NodeError> {
-        let eng_row = self.ids.row(row).ok_or(NodeError::UnknownTarget)?;
+        let eng_row = self.model.ids.row(row).ok_or(NodeError::UnknownTarget)?;
         let s = match side {
             domain::Side::Lower => simplex_bound::Side::Lower,
             domain::Side::Upper => simplex_bound::Side::Upper,
         };
         let res = self
+            .runtime
             .engine
             .restrict(eng_row, s, value)
             .map_err(|err| match err {
@@ -380,8 +380,13 @@ impl NodeLp {
 
     /// Switches the active minimization objective in place while keeping the current basis.
     pub fn activate_objective(&mut self, obj: model_obj::Id) -> Result<(), NodeError> {
-        let eng_obj = self.ids.objective(obj).ok_or(NodeError::UnknownTarget)?;
-        self.engine
+        let eng_obj = self
+            .model
+            .ids
+            .objective(obj)
+            .ok_or(NodeError::UnknownTarget)?;
+        self.runtime
+            .engine
             .activate(eng_obj)
             .map_err(|_| NodeError::UnknownTarget)
     }
@@ -389,21 +394,21 @@ impl NodeLp {
     /// Returns a shared reference to the pure value-typed VUB / holdout table.
     #[must_use]
     pub const fn vub_holds(&self) -> &cuts::VubHoldTable {
-        &self.vub_holds
+        &self.scope.vub_holds
     }
 
     /// Returns a mutable reference to the pure value-typed VUB / holdout table.
     pub const fn vub_holds_mut(&mut self) -> &mut cuts::VubHoldTable {
-        &mut self.vub_holds
+        &mut self.scope.vub_holds
     }
 
     /// Computes the joined [`validity::Validity`] of the problem and all active appended cuts.
     #[must_use]
     pub fn validity(&self) -> Option<validity::Validity> {
         validity::Validity::joined_along(
-            self.problem.validity(),
+            self.model.problem.validity(),
             self.cuts.validities_iter(),
-            &self.lineage,
+            &self.scope.lineage,
         )
     }
 
@@ -411,8 +416,8 @@ impl NodeLp {
     #[must_use]
     pub fn col_bound_sides(&self, col: model_col::Id) -> Option<view::BoundSides> {
         let bounds = self.col_bounds(col)?;
-        let model_col_def = self.problem.columns().get(col)?;
-        let built = self.built_col_bounds.get(col.slot())?;
+        let model_col_def = self.model.problem.columns().get(col)?;
+        let built = self.model.built_col_bounds.get(col.slot())?;
         let lower = if !model_col_def.lower().is_free() || bounds.lower() != built.lower() {
             view::SideAuthority::Exact
         } else {
@@ -431,11 +436,11 @@ impl NodeLp {
     /// [`view::SideAuthority`].
     #[must_use]
     pub fn row_bound_sides(&self, row: model_row::Id) -> Option<view::BoundSides> {
-        let model_row_def = self.problem.rows().get(row)?;
+        let model_row_def = self.model.problem.rows().get(row)?;
         let (prob_lo, prob_hi) = model_row_def.bounds();
-        if let Some(eng_row) = self.ids.row(row) {
+        if let Some(eng_row) = self.model.ids.row(row) {
             let bounds = self.row_bounds(row)?;
-            let built = self.built_row_bounds.get(&eng_row);
+            let built = self.model.built_row_bounds.get(&eng_row);
             let lower = if prob_lo.is_some() || built.is_some_and(|b| bounds.lower() != b.lower()) {
                 view::SideAuthority::Exact
             } else {
@@ -450,7 +455,7 @@ impl NodeLp {
             return Some(view::BoundSides::new(bounds, lower, upper));
         }
 
-        let held = self.vub_holds.held_row(row)?;
+        let held = self.scope.vub_holds.held_row(row)?;
         let lower = match prob_lo {
             Some(lo) if domain::Bounds::admits(i128::from(lo)) && lo == held.interval.lower() => {
                 view::SideAuthority::Exact
@@ -471,24 +476,18 @@ impl NodeLp {
     /// unchanged since the solve.
     #[must_use]
     pub fn iterate(&self) -> Option<view::NodeIterate<'_>> {
-        let iterate = self.engine.iterate()?;
+        let iterate = self.runtime.engine.iterate()?;
 
-        Some(view::NodeIterate::new(iterate, &self.ids, &self.cuts))
+        Some(view::NodeIterate::new(iterate, &self.model.ids, &self.cuts))
     }
 
     /// Returns a read-only view of the optimal simplex basis and `B^{-1}` tableau rows, if the
     /// last solve ended optimal and no state mutation occurred since.
     #[must_use]
     pub fn tableau(&mut self) -> Option<view::NodeTableau<'_>> {
-        let tableau = self.engine.tableau()?;
+        let tableau = self.runtime.engine.tableau()?;
 
-        Some(view::NodeTableau::new(
-            tableau,
-            &self.ids,
-            &self.cuts,
-            &self.engine_to_problem_col,
-            &self.engine_to_problem_row,
-        ))
+        Some(view::NodeTableau::new(tableau, &self.model, &self.cuts))
     }
 
     /// Opens [`view::NodeTableau`], runs `f`, and charges all BTRAN/pricing work to `clock`.
@@ -497,12 +496,12 @@ impl NodeLp {
         clock: &mut clock::WorkClock,
         f: impl FnOnce(&mut view::NodeTableau<'_>) -> R,
     ) -> Option<R> {
-        let before = self.engine.counters();
+        let before = self.runtime.engine.counters();
         let result = {
             let mut tab = self.tableau()?;
             f(&mut tab)
         };
-        let after = self.engine.counters();
+        let after = self.runtime.engine.counters();
         solver::record_counters(clock, before, after);
 
         Some(result)

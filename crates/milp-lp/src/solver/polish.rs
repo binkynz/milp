@@ -92,7 +92,7 @@ pub(crate) fn record_counters(
     let engine_work = net_touched
         .saturating_add(obj_touched)
         .saturating_add(bound_touched.saturating_mul(2))
-        .saturating_add(pivots.saturating_mul(5_696));
+        .saturating_add(pivots.saturating_mul(clock::SIMPLEX_PIVOT_OPS));
     if engine_work > 0 {
         clock.record(clock::CounterFamily::Engine, engine_work);
     }

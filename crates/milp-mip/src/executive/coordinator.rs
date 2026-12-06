@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use num_bigint::BigInt;
 use num_traits::{One as _, ToPrimitive as _, Zero as _};
 
-use milp_core::certificate::proof;
+use milp_core::certificate;
 use milp_core::model::{column, level, problem};
 use milp_core::space::{acceptor, hold as hold_alias, lazy, node as space_node, point, solution};
 use milp_core::{clock, domain, exec, invariant, raw, row_origin, scale};
@@ -224,7 +224,7 @@ struct CoordinatorState {
     arc_cache: SharedArcCache,
     paused_nodes: BTreeMap<clock::WorkerId, node_store::NodeRecord>,
     pending_sb: Option<epoch::PendingStrongBranch>,
-    verified_ray: Option<proof::Ray>,
+    verified_ray: Option<certificate::Ray>,
     unbounded_relaxation: bool,
     generation: u16,
     restarts_done: u16,
@@ -3128,7 +3128,7 @@ fn extract_rounded_integers(problem: &problem::MipProblem, primals: &[f64]) -> V
 
 enum RootRayCheck {
     Infeasible,
-    Ray(proof::Ray),
+    Ray(certificate::Ray),
 }
 
 fn check_root_relaxation_ray(
@@ -3225,7 +3225,7 @@ fn check_root_relaxation_ray(
                     entries.push((cid, step));
                 }
             }
-            let ray = proof::Ray::new(entries);
+            let ray = certificate::Ray::new(entries);
             let fams: Vec<&dyn lazy::LazyFamily> = problem.families().listed();
             if ray.check(problem, active_level, &[], &fams).is_ok() {
                 Ok(Some(RootRayCheck::Ray(ray)))

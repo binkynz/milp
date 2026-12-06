@@ -89,13 +89,13 @@ struct RawMultipliers {
 }
 
 /// Separates disjunctive split cuts using localized lift-and-project CGLP subproblems with
-/// cooperative `env.cancel` polling.
+/// cooperative `env.control.cancel` polling.
 #[must_use]
 pub fn separate(
     lp: &mut lp_node::NodeLp,
     env: &separate::SeparationEnv<'_>,
 ) -> separate::SeparationResult {
-    if env.budget == 0 {
+    if env.control.budget == 0 {
         return separate::SeparationResult::completed(Vec::new(), 0);
     }
     if env.is_cancelled() {
@@ -112,7 +112,7 @@ pub fn separate(
         return separate::SeparationResult::completed(Vec::new(), work);
     }
 
-    let stall_limit = env.settings.cglp.stall_limit.as_usize();
+    let stall_limit = env.control.settings.cglp.stall_limit.as_usize();
     let mut cuts = Vec::new();
     let mut seen: BTreeSet<(Vec<(model_col::Id, i64)>, i64)> = BTreeSet::new();
     let mut zero_streak = 0_usize;
@@ -122,8 +122,9 @@ pub fn separate(
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
         }
-        let first_grace = attempted == 0 && work < env.budget.saturating_add(env.budget / 2);
-        if (!first_grace && work >= env.budget) || zero_streak >= stall_limit {
+        let first_grace =
+            attempted == 0 && work < env.control.budget.saturating_add(env.control.budget / 2);
+        if (!first_grace && work >= env.control.budget) || zero_streak >= stall_limit {
             break;
         }
         attempted = attempted.saturating_add(1);
@@ -158,19 +159,19 @@ fn collect_active_rows(
     let mut col_to_rows: BTreeMap<model_col::Id, Vec<usize>> = BTreeMap::new();
     let mut work = 0_u64;
 
-    for (row_id, listed) in env.problem.rows().iter() {
+    for (row_id, listed) in env.model.problem.rows().iter() {
         let row_validity = match listed.origin() {
-            model_row::Origin::Model(_) => env.problem.validity(),
+            model_row::Origin::Model(_) => env.model.problem.validity(),
             model_row::Origin::Level(lvl) => {
                 let view = model_level::View::new(lvl, model_level::Position::Earlier);
-                if env.level > lvl {
+                if env.scope.level > lvl {
                     view.after()
                 } else {
-                    model_level::View::new(env.level, model_level::Position::Last).at_cutoff()
+                    model_level::View::new(env.scope.level, model_level::Position::Last).at_cutoff()
                 }
             }
         };
-        if !structure::is_valid_at(row_validity, env.level, env.lineage) {
+        if !structure::is_valid_at(row_validity, env.scope.level, env.scope.lineage) {
             continue;
         }
         let len = listed.terms().len();
@@ -178,13 +179,13 @@ fn collect_active_rows(
             continue;
         }
         work = work.saturating_add(u64::try_from(len).unwrap_or(0));
-        let Some(&sides) = env.row_sides.get(row_id.slot()) else {
+        let Some(&sides) = env.relaxation.row_sides.get(row_id.slot()) else {
             continue;
         };
         let act: f64 = listed
             .terms()
             .iter()
-            .map(|&(c, v)| (v as f64) * env.point.get(c.slot()).copied().unwrap_or(0.0))
+            .map(|&(c, v)| (v as f64) * env.relaxation.point.get(c.slot()).copied().unwrap_or(0.0))
             .sum();
         if !act.is_finite() {
             continue;
@@ -248,10 +249,10 @@ fn collect_active_rows(
     }
 
     for ac in lp.active_cuts_list() {
-        if !structure::is_valid_at(ac.validity, env.level, env.lineage) {
+        if !structure::is_valid_at(ac.validity, env.scope.level, env.scope.lineage) {
             continue;
         }
-        if separate::join_validity(env.validity, ac.validity, env.lineage).is_none() {
+        if separate::join_validity(env.scope.validity, ac.validity, env.scope.lineage).is_none() {
             continue;
         }
         let len = ac.terms.len();
@@ -262,7 +263,7 @@ fn collect_active_rows(
         let act: f64 = ac
             .terms
             .iter()
-            .map(|&(c, v)| (v as f64) * env.point.get(c.slot()).copied().unwrap_or(0.0))
+            .map(|&(c, v)| (v as f64) * env.relaxation.point.get(c.slot()).copied().unwrap_or(0.0))
             .sum();
         if !act.is_finite() {
             continue;
@@ -319,13 +320,13 @@ fn select_disjunctions(
     rows: &[LocalRow],
     col_to_rows: &BTreeMap<model_col::Id, Vec<usize>>,
 ) -> Vec<Disjunction> {
-    let min_frac = env.settings.cglp.min_frac.approximate();
+    let min_frac = env.control.settings.cglp.min_frac.approximate();
     let mut ranked: Vec<(Disjunction, (bool, f64, usize))> = Vec::new();
-    for (col, info) in env.problem.columns().iter() {
+    for (col, info) in env.model.problem.columns().iter() {
         if info.integrality() != model_col::Integrality::Integer {
             continue;
         }
-        let val = env.point.get(col.slot()).copied().unwrap_or(0.0);
+        let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
         if !val.is_finite() {
             continue;
         }
@@ -341,7 +342,7 @@ fn select_disjunctions(
         if ceil.saturating_abs() > MAX_ROW_COEFF {
             continue;
         }
-        let Some(sides) = env.col_sides.get(col.slot()) else {
+        let Some(sides) = env.relaxation.col_sides.get(col.slot()) else {
             continue;
         };
         if sides.exact_lower().is_some_and(|l| floor < l)
@@ -390,8 +391,8 @@ fn extract_submatrix(
     col_to_rows: &BTreeMap<model_col::Id, Vec<usize>>,
     work: &mut u64,
 ) -> Submatrix {
-    let max_rows = env.settings.cglp.max_rows.as_usize();
-    let max_cols = env.settings.cglp.max_cols.as_usize();
+    let max_rows = env.control.settings.cglp.max_rows.as_usize();
+    let max_cols = env.control.settings.cglp.max_cols.as_usize();
     let mut chosen_rows = BTreeSet::new();
     let mut chosen_cols = BTreeSet::new();
     let mut queue = VecDeque::new();
@@ -494,7 +495,7 @@ fn solve_disjunction(
             return (None, 0, false);
         };
         alpha_vars.push(a_var);
-        let sides = env.col_sides.get(col.slot());
+        let sides = env.relaxation.col_sides.get(col.slot());
         let has_lo = sides
             .and_then(|s| s.exact_lower())
             .is_some_and(|l| l.saturating_abs() <= MAX_ROW_COEFF);
@@ -612,7 +613,7 @@ fn solve_disjunction(
         b1.push((v0, neg_ceil));
     }
     for (j, &col) in sub.cols.iter().enumerate() {
-        let sides = env.col_sides.get(col.slot());
+        let sides = env.relaxation.col_sides.get(col.slot());
         if let Some(lo) = sides.and_then(|s| s.exact_lower())
             && lo != 0
             && let Some(neg_lo) = lo.checked_neg()
@@ -653,7 +654,7 @@ fn solve_disjunction(
     const OBJ_SCALE: f64 = 1_000.0;
     let mut obj_terms: Vec<(simplex_col::Id, i64)> = Vec::new();
     for (j, &col) in sub.cols.iter().enumerate() {
-        let x_val = env.point.get(col.slot()).copied().unwrap_or(0.0);
+        let x_val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
         let scaled = (-x_val * OBJ_SCALE).round();
         if scaled.is_finite()
             && let Some(c) = i64_within_coeff_limit(scaled)
@@ -681,12 +682,12 @@ fn solve_disjunction(
     let vals: Option<BTreeMap<simplex_col::Id, f64>> = match sub_engine.solve_with_cancel(
         simplex_solve::Request {
             budget: simplex_solve::Budget {
-                pivots: simplex_solve::Pivots::new(env.settings.cglp.max_pivots.get()),
+                pivots: simplex_solve::Pivots::new(env.control.settings.cglp.max_pivots.get()),
             },
             cutoff: None,
             bound: simplex_solve::Bound::Asked,
         },
-        env.cancel,
+        env.control.cancel,
     ) {
         Ok(simplex_outcome::Outcome::Optimal(view)) => Some(view.values().collect()),
         Ok(simplex_outcome::Outcome::Unsolved(u))
@@ -779,7 +780,7 @@ fn rationalize_and_strengthen(
     let mut beta_1 = v0_int.checked_mul(i128::from(disj.ceil))?.checked_neg()?;
     let mut arm0_rows = Vec::new();
     let mut arm1_rows = Vec::new();
-    let mut joined_validity = env.validity;
+    let mut joined_validity = env.scope.validity;
 
     for (i, row) in sub.rows.iter().enumerate() {
         let mut row_used = false;
@@ -806,7 +807,8 @@ fn rationalize_and_strengthen(
             arm1_rows.push((cut::SplitPremise::Row(row.premise), vi));
         }
         if row_used {
-            joined_validity = separate::join_validity(joined_validity, row.validity, env.lineage)?;
+            joined_validity =
+                separate::join_validity(joined_validity, row.validity, env.scope.lineage)?;
         }
     }
 
@@ -835,6 +837,7 @@ fn rationalize_and_strengthen(
         let r0 = raw0.get(&col).copied().unwrap_or(0);
         let r1 = raw1.get(&col).copied().unwrap_or(0);
         let is_int = env
+            .model
             .problem
             .columns()
             .get(col)
@@ -843,7 +846,7 @@ fn rationalize_and_strengthen(
             int_indices.push((j, col, r0, r1));
             continue;
         }
-        let sides = env.col_sides.get(col.slot())?;
+        let sides = env.relaxation.col_sides.get(col.slot())?;
         let s0l = mults.s0_lo.get(j).copied().and_then(to_int).unwrap_or(0);
         let s0h = mults.s0_hi.get(j).copied().and_then(to_int).unwrap_or(0);
         let s1l = mults.s1_lo.get(j).copied().and_then(to_int).unwrap_or(0);
@@ -880,7 +883,7 @@ fn rationalize_and_strengthen(
                 .push((cut::ColumnPremise::new(col, domain::Side::Upper, hi), s1h));
         }
 
-        let val = env.point.get(col.slot()).copied().unwrap_or(0.0);
+        let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
         let reconciled = reconcile_column(col, a0, a1, *sides, val, &mut state)?;
         if reconciled != 0 {
             alpha.push((col, reconciled));
@@ -890,8 +893,8 @@ fn rationalize_and_strengthen(
     // Balas-Ceria-Cornuéjols modular split strengthening on integer columns (`col != disj.col`).
     let sum_uv = u0_int.checked_add(v0_int)?;
     for (j, col, r0, r1) in int_indices {
-        let sides = env.col_sides.get(col.slot())?;
-        let x_val = env.point.get(col.slot()).copied().unwrap_or(0.0);
+        let sides = env.relaxation.col_sides.get(col.slot())?;
+        let x_val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
         let mut cands_m = vec![0_i128];
         if let Some(diff) = r1.checked_sub(r0) {
             let m_floor = diff.div_euclid(sum_uv);
@@ -1094,9 +1097,14 @@ fn rationalize_and_strengthen(
         [cut::SplitArm::new(1, w0), cut::SplitArm::new(1, w1)],
     );
     let proof = cut::CutProof::split(joined_validity, split_proof);
-    let cut = deriv.into_cut(cut::SeparatorSlot::Cglp, env.problem, env.col_sides, proof)?;
+    let cut = deriv.into_cut(
+        cut::SeparatorSlot::Cglp,
+        env.model.problem,
+        env.relaxation.col_sides,
+        proof,
+    )?;
 
-    let cfg = env.settings.cglp;
+    let cfg = env.control.settings.cglp;
     if cut.support() > cfg.max_support.as_usize() {
         return None;
     }
@@ -1105,7 +1113,7 @@ fn rationalize_and_strengthen(
         return None;
     }
     let min_eff = cfg.min_efficacy.approximate().max(MIN_EFFICACY_RATIO);
-    let eff = cut.efficacy(env.point);
+    let eff = cut.efficacy(env.relaxation.point);
     let _ = disj.is_binary;
 
     (eff.is_finite() && eff >= min_eff).then_some(cut)

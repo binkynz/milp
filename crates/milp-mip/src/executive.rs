@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use milp_core::certificate::proof;
+use milp_core::certificate;
 use milp_core::model::{level, problem};
 use milp_core::space::hold;
 use milp_core::{clock, exec, invariant, raw, scale};
@@ -85,7 +85,7 @@ pub struct LevelResult {
     /// Conserved global exact dual lower bound at termination, if available.
     pub dual_bound: Option<number::Rational>,
     /// Verified exact integral recession ray if unbounded or infeasible-or-unbounded.
-    pub ray: Option<proof::Ray>,
+    pub ray: Option<certificate::Ray>,
     /// Opaque root/level basis snapshot for cross-level warm-starting.
     pub basis: Option<basis::BasisSnapshot>,
     /// Opaque crossover selector snapshot for cross-level warm-starting.

@@ -154,20 +154,30 @@ impl MirTransformed {
         let mut validity = base.validity;
 
         for (col, coeff) in base.derivation.terms() {
-            let info = env.problem.columns().get(col)?;
-            let sides = env.col_sides.get(col.slot())?;
-            let val = env.point.get(col.slot()).copied().unwrap_or(0.0);
+            let info = env.model.problem.columns().get(col)?;
+            let sides = env.relaxation.col_sides.get(col.slot())?;
+            let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
 
             let vub_opt = env
+                .model
                 .structure
                 .vubs
-                .of(col, env.level, env.lineage)
+                .of(col, env.scope.level, env.scope.lineage)
                 .filter(|vub| {
-                    structure::is_valid_at(vub.validity, env.level, env.lineage)
-                        && separate::is_binary_column(env.problem, env.col_sides, vub.binary)
+                    structure::is_valid_at(vub.validity, env.scope.level, env.scope.lineage)
+                        && separate::is_binary_column(
+                            env.model.problem,
+                            env.relaxation.col_sides,
+                            vub.binary,
+                        )
                         && vub.factor > 0
                         && {
-                            let y_val = env.point.get(vub.binary.slot()).copied().unwrap_or(0.0);
+                            let y_val = env
+                                .relaxation
+                                .point
+                                .get(vub.binary.slot())
+                                .copied()
+                                .unwrap_or(0.0);
                             let room = (vub.factor as f64) * y_val + (vub.offset as f64) - val;
                             let bound_room = match (sides.exact_lower(), sides.exact_upper()) {
                                 (Some(lo), Some(hi)) => (val - (lo as f64)).min((hi as f64) - val),
@@ -180,7 +190,7 @@ impl MirTransformed {
                 });
 
             if let Some(vub) = vub_opt {
-                validity = separate::join_validity(validity, vub.validity, env.lineage)?;
+                validity = separate::join_validity(validity, vub.validity, env.scope.lineage)?;
                 let binary_entry = integers.entry(vub.binary).or_insert(0);
                 *binary_entry = binary_entry.checked_add(coeff.checked_mul(vub.factor)?)?;
                 upper = upper.checked_sub(coeff.checked_mul(vub.offset)?)?;
@@ -215,8 +225,8 @@ impl MirTransformed {
             .into_iter()
             .filter(|&(_, c)| c != 0)
             .map(|(col, coeff)| {
-                let sides = env.col_sides.get(col.slot())?;
-                let val = env.point.get(col.slot()).copied().unwrap_or(0.0);
+                let sides = env.relaxation.col_sides.get(col.slot())?;
+                let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
                 MirIntVar::new(col, sides.exact_lower(), sides.exact_upper(), coeff, val)
             })
             .collect::<Option<Vec<_>>>()?;
@@ -304,9 +314,14 @@ impl MirTransformed {
             self.validity,
             cut::CombinedProof::new(base.rows.clone(), col_premises, divisor, round_mode),
         );
-        let cut = deriv.into_cut(cut::SeparatorSlot::Mir, env.problem, env.col_sides, proof)?;
+        let cut = deriv.into_cut(
+            cut::SeparatorSlot::Mir,
+            env.model.problem,
+            env.relaxation.col_sides,
+            proof,
+        )?;
         let dyn_ok = cut.dynamism().is_some_and(|d| d <= MAX_DYNAMISM);
-        let eff = cut.efficacy(env.point);
+        let eff = cut.efficacy(env.relaxation.point);
 
         (dyn_ok && eff.is_finite() && eff >= MIN_EFFICACY).then_some(cut)
     }
@@ -318,7 +333,7 @@ pub fn separate(
     env: &separate::SeparationEnv<'_>,
     bases: &[separate::BaseInequality],
 ) -> separate::SeparationResult {
-    if env.budget == 0 {
+    if env.control.budget == 0 {
         return separate::SeparationResult::completed(Vec::new(), 0);
     }
     let mut work = 0_u64;
@@ -329,7 +344,7 @@ pub fn separate(
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
         }
-        if !cuts.is_empty() && work >= env.budget {
+        if !cuts.is_empty() && work >= env.control.budget {
             break;
         }
         work = work.saturating_add(
@@ -340,19 +355,19 @@ pub fn separate(
         if let Some(cut) = separate_base(env, base) {
             cuts.push(cut);
         }
-        if work >= env.budget {
+        if work >= env.control.budget {
             break;
         }
     }
 
     // 2. LP-guided continuous-variable aggregation + c-MIR.
-    if work < env.budget && !env.is_cancelled() {
+    if work < env.control.budget && !env.is_cancelled() {
         let aggregated = collect_aggregated_bases(env, bases, &mut work);
         for base in &aggregated {
             if env.is_cancelled() {
                 return separate::SeparationResult::cancelled(cuts, work);
             }
-            if work >= env.budget {
+            if work >= env.control.budget {
                 break;
             }
             work = work.saturating_add(
@@ -394,8 +409,8 @@ fn separate_base(
         })
         .filter_map(|d| Some((d, transformed.round(env, base, d)?)))
         .max_by(|l, r| {
-            l.1.efficacy(env.point)
-                .total_cmp(&r.1.efficacy(env.point))
+            l.1.efficacy(env.relaxation.point)
+                .total_cmp(&r.1.efficacy(env.relaxation.point))
                 .then_with(|| r.0.cmp(&l.0))
         })?;
 
@@ -414,7 +429,7 @@ fn separate_base(
     for (cand_col, _) in comp_cols.into_iter().take(MAX_COMPLEMENTS) {
         if let Some(flipped) = current.complemented(cand_col)
             && let Some(cand_cut) = flipped.round(env, base, best_divisor)
-            && cand_cut.efficacy(env.point) > best_cut.efficacy(env.point)
+            && cand_cut.efficacy(env.relaxation.point) > best_cut.efficacy(env.relaxation.point)
         {
             current = flipped;
             best_cut = cand_cut;
@@ -449,7 +464,7 @@ fn collect_aggregated_bases(
     let mut seeds: Vec<(bool, f64, usize, usize, usize)> = Vec::new();
 
     for (base_idx, base) in bases.iter().enumerate() {
-        if *work >= env.budget {
+        if *work >= env.control.budget {
             break;
         }
         *work = work.saturating_add(u64::try_from(base.derivation.len()).unwrap_or(0));
@@ -458,9 +473,10 @@ fn collect_aggregated_bases(
         let mut bad_cont = 0_usize;
         let mut unbounded = false;
         for (col, coeff) in base.derivation.terms() {
-            let val = env.point.get(col.slot()).copied().unwrap_or(0.0);
+            let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
             act += (coeff as f64) * val;
             if env
+                .model
                 .problem
                 .columns()
                 .get(col)
@@ -485,6 +501,7 @@ fn collect_aggregated_bases(
         if slack < TIGHT_SLACK && cont_count > 0 {
             for (col, coeff) in base.derivation.terms() {
                 if env
+                    .model
                     .problem
                     .columns()
                     .get(col)
@@ -531,7 +548,7 @@ fn collect_aggregated_bases(
 
     let mut aggregated = Vec::new();
     for (_, _, _, _, seed_idx) in seeds {
-        if *work >= env.budget || env.is_cancelled() {
+        if *work >= env.control.budget || env.is_cancelled() {
             break;
         }
         let Some(seed) = bases.get(seed_idx) else {
@@ -555,12 +572,13 @@ fn aggregate_seed(
     let mut current = seed.clone();
     let mut used = vec![];
     for _step in 0..MAX_AGGR_STEPS {
-        if *work >= env.budget {
+        if *work >= env.control.budget {
             break;
         }
         let mut target: Option<(bool, f64, model_col::Id, i128)> = None;
         for (col, coeff) in current.derivation.terms() {
             if !env
+                .model
                 .problem
                 .columns()
                 .get(col)
@@ -568,7 +586,7 @@ fn aggregate_seed(
             {
                 continue;
             }
-            let val = env.point.get(col.slot()).copied().unwrap_or(0.0);
+            let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
             if let Some((is_unbounded, score)) = continuous_penalty(env, col, coeff, val) {
                 let replace = target.is_none_or(|(tu, ts, tc, _)| {
                     (is_unbounded && !tu)
@@ -660,9 +678,14 @@ fn continuous_penalty(
     coeff: i128,
     val: f64,
 ) -> Option<(bool, f64)> {
-    let sides = env.col_sides.get(col.slot())?;
+    let sides = env.relaxation.col_sides.get(col.slot())?;
     let (lo, hi) = (sides.exact_lower(), sides.exact_upper());
-    let has_vub = env.structure.vubs.of(col, env.level, env.lineage).is_some();
+    let has_vub = env
+        .model
+        .structure
+        .vubs
+        .of(col, env.scope.level, env.scope.lineage)
+        .is_some();
     if lo.is_none() && hi.is_none() && !has_vub {
         return Some((true, 100.0 + (coeff.abs() as f64)));
     }

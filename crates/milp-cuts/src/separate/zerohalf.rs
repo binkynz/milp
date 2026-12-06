@@ -31,7 +31,7 @@ pub fn separate(
     env: &separate::SeparationEnv<'_>,
     bases: &[separate::BaseInequality],
 ) -> separate::SeparationResult {
-    if env.budget == 0 {
+    if env.control.budget == 0 {
         return separate::SeparationResult::completed(Vec::new(), 0);
     }
     let integer_bases: Vec<&separate::BaseInequality> = bases
@@ -39,7 +39,8 @@ pub fn separate(
         .filter(|base| {
             !base.derivation.is_empty()
                 && base.derivation.terms().all(|(col, _)| {
-                    env.problem
+                    env.model
+                        .problem
                         .columns()
                         .get(col)
                         .is_some_and(|c| c.integrality() == model_col::Integrality::Integer)
@@ -64,7 +65,7 @@ pub fn separate(
                 .derivation
                 .terms()
                 .map(|(col, coeff)| {
-                    (coeff as f64) * env.point.get(col.slot()).copied().unwrap_or(0.0)
+                    (coeff as f64) * env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0)
                 })
                 .sum();
             let slack = ((base.derivation.upper() as f64) - act).max(0.0);
@@ -85,10 +86,10 @@ pub fn separate(
         }
     }
 
-    let elim_budget = if env.budget == u64::MAX {
+    let elim_budget = if env.control.budget == u64::MAX {
         u64::MAX
     } else {
-        (env.budget / 2).max(MIN_ELIM_BUDGET.min(env.budget))
+        (env.control.budget / 2).max(MIN_ELIM_BUDGET.min(env.control.budget))
     };
     let mut selected_bases: Vec<(&separate::BaseInequality, f64)> = Vec::new();
     let mut active_odd: BTreeSet<model_col::Id> = BTreeSet::new();
@@ -199,7 +200,7 @@ pub fn separate(
     }
 
     for col_slot in 0..odd_cols.len() {
-        if env.is_cancelled() || work >= env.budget || candidate_sets.len() >= MAX_SETS {
+        if env.is_cancelled() || work >= env.control.budget || candidate_sets.len() >= MAX_SETS {
             break;
         }
         let pivot_pos = active_rows
@@ -217,7 +218,7 @@ pub fn separate(
         };
         let pivot = active_rows.swap_remove(pivot_pos);
         for row in &mut active_rows {
-            if env.is_cancelled() || work >= env.budget {
+            if env.is_cancelled() || work >= env.control.budget {
                 break;
             }
             if !row.cols.contains(&col_slot) {
@@ -249,7 +250,7 @@ pub fn separate(
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
         }
-        if work >= env.budget {
+        if work >= env.control.budget {
             break;
         }
         if let Some(cut) = build_zerohalf_cut(env, &usable_bases, &shifts, &set, &mut work) {
@@ -278,10 +279,10 @@ fn collect_shifts(
             if shifts.contains_key(&col) {
                 continue;
             }
-            let Some(sides) = env.col_sides.get(col.slot()) else {
+            let Some(sides) = env.relaxation.col_sides.get(col.slot()) else {
                 continue;
             };
-            let val = env.point.get(col.slot()).copied().unwrap_or(0.0);
+            let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
             let shift_opt = match (sides.exact_lower(), sides.exact_upper()) {
                 (Some(lo), Some(hi)) => Some(separate::Shift::nearer(lo, hi, val)),
                 (Some(lo), None) => Some(separate::Shift::Lower(lo)),
@@ -314,7 +315,7 @@ fn build_zerohalf_cut(
     let mut sum_terms: BTreeMap<model_col::Id, i128> = BTreeMap::new();
     let mut sum_upper = 0_i128;
     let mut row_premises = Vec::new();
-    let mut joined_validity = env.validity;
+    let mut joined_validity = env.scope.validity;
 
     for &idx in set {
         let base = bases.get(idx)?;
@@ -370,11 +371,11 @@ fn build_zerohalf_cut(
     );
     let cut = deriv.into_cut(
         cut::SeparatorSlot::ZeroHalf,
-        env.problem,
-        env.col_sides,
+        env.model.problem,
+        env.relaxation.col_sides,
         proof,
     )?;
-    let eff = cut.efficacy(env.point);
+    let eff = cut.efficacy(env.relaxation.point);
 
     (eff.is_finite() && eff >= MIN_EFFICACY).then_some(cut)
 }

@@ -16,7 +16,7 @@ impl fmt::Debug for solver::LpSolver {
         f.debug_struct("LpSolver")
             .field("num_vars", &self.num_vars())
             .field("num_rows", &self.num_rows())
-            .field("sense", &self.sense)
+            .field("sense", &self.objective.sense)
             .field("pivots", &self.pivots())
             .finish()
     }
@@ -43,7 +43,7 @@ impl solver::LpSolver {
         let lowered = direct::lower_scaled_spec(spec)?;
         let num_rows = usize::try_from(lowered.model.rows()).unwrap_or(usize::MAX);
         let eng_settings = polish::build_engine_settings(options, num_rows);
-        let engine = simplex_engine::Engine::new(Arc::clone(&lowered.model), eng_settings);
+        let simplex = simplex_engine::Engine::new(Arc::clone(&lowered.model), eng_settings);
         let user_bounds = spec
             .columns
             .iter()
@@ -64,30 +64,28 @@ impl solver::LpSolver {
             .map_or(raw::RawSense::Minimize, |o| o.original_sense);
 
         Ok(Self {
-            solver_id: rebuild::next_solver_id(),
-            engine,
-            engine_gen: 0,
-            pivots_offset: 0,
-            sense,
-            costs_min: lowered.costs_min,
-            offset_min: 0,
-            user_bounds,
-            user_trail: Vec::new(),
-            next_stamp: 1,
-            cols,
-            rows: lowered.rows,
-            options: *options,
-            rescale: Some(spec.rescale.clone()),
+            config: rebuild::SolverConfig {
+                solver_id: rebuild::next_solver_id(),
+                options: *options,
+                rescale: Some(spec.rescale.clone()),
+            },
+            objective: rebuild::ObjectiveSpec {
+                sense,
+                costs_min: lowered.costs_min,
+                offset_min: 0,
+            },
+            engine: rebuild::EngineRuntime::new(simplex, cols, lowered.rows),
+            trail: rebuild::BoundTrail::new(user_bounds),
         })
     }
 
     /// Solves the current LP warm-started from the active basis with default pivot limit.
     pub fn solve(&mut self) -> Result<solver::LpOutcome, solver::LpError> {
-        let cap = self.options.pivot_limit.map_or_else(
+        let cap = self.config.options.pivot_limit.map_or_else(
             || {
-                let size = u64::try_from(self.cols.len())
+                let size = u64::try_from(self.engine.cols.len())
                     .unwrap_or(u64::MAX)
-                    .saturating_add(u64::try_from(self.rows.len()).unwrap_or(u64::MAX));
+                    .saturating_add(u64::try_from(self.engine.rows.len()).unwrap_or(u64::MAX));
                 u32::try_from(size.saturating_mul(64).clamp(100_000, u64::from(u32::MAX)))
                     .unwrap_or(u32::MAX)
             },
@@ -117,7 +115,7 @@ impl solver::LpSolver {
         clock: &mut clock::WorkClock,
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<Vec<f64>>, solver::LpError> {
-        let before = self.engine.counters();
+        let before = self.engine.simplex.counters();
         let req = simplex_solve::Request {
             budget: simplex_solve::Budget {
                 pivots: simplex_solve::Pivots::new(max_pivots),
@@ -126,23 +124,23 @@ impl solver::LpSolver {
             bound: simplex_solve::Bound::Asked,
         };
         let primals_res: Result<Option<Vec<f64>>, solver::LpError> =
-            match self.engine.solve_with_cancel(req, cancel) {
+            match self.engine.simplex.solve_with_cancel(req, cancel) {
                 Err(_) => Err(solver::LpError::Invariant(core_invariant::Error::new(
                     &"milp_lp::solver::solve_steered",
                 ))),
                 Ok(simplex_outcome::Outcome::Infeasible(_)) => Ok(None),
                 Ok(simplex_outcome::Outcome::Optimal(view)) => {
-                    let mut primals = Vec::with_capacity(self.cols.len());
-                    for meta in &self.cols {
+                    let mut primals = Vec::with_capacity(self.engine.cols.len());
+                    for meta in &self.engine.cols {
                         primals.push(view.value(meta.id).unwrap_or(0.0));
                     }
 
                     Ok(Some(primals))
                 }
                 Ok(simplex_outcome::Outcome::Cutoff(_) | simplex_outcome::Outcome::Unsolved(_)) => {
-                    if let Some(iter) = self.engine.iterate() {
-                        let mut primals = Vec::with_capacity(self.cols.len());
-                        for meta in &self.cols {
+                    if let Some(iter) = self.engine.simplex.iterate() {
+                        let mut primals = Vec::with_capacity(self.engine.cols.len());
+                        for meta in &self.engine.cols {
                             primals.push(iter.value(meta.id).unwrap_or(0.0));
                         }
 
@@ -152,7 +150,7 @@ impl solver::LpSolver {
                     }
                 }
             };
-        let after = self.engine.counters();
+        let after = self.engine.simplex.counters();
         polish::record_counters(clock, before, after);
 
         primals_res
@@ -181,6 +179,7 @@ impl solver::LpSolver {
         }
 
         let need_duals = if self
+            .config
             .rescale
             .as_ref()
             .is_none_or(scale::Rescale::is_identity)
@@ -192,7 +191,7 @@ impl solver::LpSolver {
 
         for attempt in 0..2 {
             let active_cols = self.snapshot_active_columns()?;
-            let before = self.engine.counters();
+            let before = self.engine.simplex.counters();
             let req = simplex_solve::Request {
                 budget: simplex_solve::Budget {
                     pivots: simplex_solve::Pivots::new(pivots_remaining),
@@ -200,9 +199,9 @@ impl solver::LpSolver {
                 cutoff: None,
                 bound: simplex_solve::Bound::Each,
             };
-            let step = match self.engine.solve_with_cancel(req, cancel) {
+            let step = match self.engine.simplex.solve_with_cancel(req, cancel) {
                 Err(_) => {
-                    let after = self.engine.counters();
+                    let after = self.engine.simplex.counters();
                     polish::record_counters(clock, before, after);
                     return Err(solver::LpError::Invariant(core_invariant::Error::new(
                         &"milp_lp::solver::solve",
@@ -213,6 +212,7 @@ impl solver::LpSolver {
                 }
                 Ok(simplex_outcome::Outcome::Optimal(view)) => {
                     let row_views = self
+                        .engine
                         .rows
                         .iter()
                         .map(|r| r.as_view(&active_cols))
@@ -222,8 +222,8 @@ impl solver::LpSolver {
                         &view,
                         &active_cols,
                         &row_views,
-                        &self.costs_min,
-                        self.offset_min,
+                        &self.objective.costs_min,
+                        self.objective.offset_min,
                         need_duals,
                         cancel,
                     ))
@@ -245,7 +245,7 @@ impl solver::LpSolver {
                 }
                 Ok(simplex_outcome::Outcome::Cutoff(_)) => SolveStep::Cutoff,
             };
-            let after = self.engine.counters();
+            let after = self.engine.simplex.counters();
             polish::record_counters(clock, before, after);
 
             let retry_wider = attempt == 0
@@ -257,7 +257,8 @@ impl solver::LpSolver {
                     }
                 )
                 && self
-                    .user_bounds
+                    .trail
+                    .bounds
                     .iter()
                     .any(|b| b.0.is_free() || b.1.is_free());
 
@@ -266,22 +267,24 @@ impl solver::LpSolver {
             pivots_remaining = pivots_remaining.saturating_sub(spent);
 
             if retry_wider && pivots_remaining > 0 {
-                let pending_rows = self.pending_rows();
+                let pending_rows = self.engine.pending_rows();
                 if let Ok((rebuilt_engine, rebuilt_cols, rebuilt_rows)) =
                     rebuild::build_engine_from_state(
-                        &self.user_bounds,
+                        &self.trail.bounds,
                         &pending_rows,
-                        &self.costs_min,
+                        &self.objective.costs_min,
                         domain::BOUND_LIMIT,
-                        self.options,
+                        self.config.options,
                     )
                 {
-                    self.replace_engine(rebuilt_engine, rebuilt_cols, rebuilt_rows);
+                    self.engine
+                        .replace(rebuilt_engine, rebuilt_cols, rebuilt_rows);
                     continue;
                 }
             }
 
             let row_views = self
+                .engine
                 .rows
                 .iter()
                 .map(|r| r.as_view(&active_cols))
@@ -303,22 +306,23 @@ impl solver::LpSolver {
                         return Ok(cancelled);
                     }
                     if matches!(check, verify::BasisCheck::InvalidBasis)
-                        && self.options.polish == solver::PolishMode::Auto
+                        && self.config.options.polish == solver::PolishMode::Auto
                     {
-                        let model_arc = Arc::new(self.engine.model().clone());
+                        let model_arc = Arc::new(self.engine.simplex.model().clone());
                         let num_rows = usize::try_from(model_arc.rows()).unwrap_or(usize::MAX);
-                        let base_settings = polish::build_engine_settings(&self.options, num_rows);
+                        let base_settings =
+                            polish::build_engine_settings(&self.config.options, num_rows);
                         let polished = polish::polish_basis(
                             polish::PolishContext {
                                 model: &model_arc,
                                 base_settings,
                                 cols: &active_cols,
                                 rows: &row_views,
-                                costs_min: &self.costs_min,
-                                offset_min: self.offset_min,
+                                costs_min: &self.objective.costs_min,
+                                offset_min: self.objective.offset_min,
                                 need_duals,
                             },
-                            &self.engine,
+                            &self.engine.simplex,
                             clock,
                             cancel,
                         );
@@ -380,12 +384,15 @@ impl solver::LpSolver {
         &self,
         val_min: &number::Rational,
     ) -> Result<number::Rational, solver::LpError> {
-        match &self.rescale {
+        match &self.config.rescale {
             Some(rescale) if !rescale.objectives().is_empty() => {
                 Ok(rescale.unscale_objective(0, val_min)?)
             }
             Some(_) => Ok(val_min.clone()),
-            None => Ok(verify::orient_rational(val_min.clone(), self.sense)),
+            None => Ok(verify::orient_rational(
+                val_min.clone(),
+                self.objective.sense,
+            )),
         }
     }
 
@@ -395,7 +402,7 @@ impl solver::LpSolver {
         include_duals: bool,
     ) -> Result<solver::LpOutcome, solver::LpError> {
         let objective = self.unscale_or_orient(&opt.objective_min)?;
-        let primals = match &self.rescale {
+        let primals = match &self.config.rescale {
             Some(rescale) => rescale.unscale_primal(&opt.primals)?,
             None => opt.primals.clone(),
         };
@@ -404,13 +411,13 @@ impl solver::LpSolver {
                 Some(
                     opt.duals_min
                         .into_iter()
-                        .map(|d| verify::orient_rational(d, self.sense))
+                        .map(|d| verify::orient_rational(d, self.objective.sense))
                         .collect(),
                 ),
                 Some(
                     opt.reduced_costs_min
                         .into_iter()
-                        .map(|r| verify::orient_rational(r, self.sense))
+                        .map(|r| verify::orient_rational(r, self.objective.sense))
                         .collect(),
                 ),
             )
@@ -443,15 +450,16 @@ impl solver::LpSolver {
         clock: &mut clock::WorkClock,
         cancel: Option<&AtomicBool>,
     ) -> Result<solver::LpOutcome, solver::LpError> {
-        let eng_settings = polish::build_engine_settings(&self.options, self.rows.len());
+        let eng_settings =
+            polish::build_engine_settings(&self.config.options, self.engine.rows.len());
         outcome::resolve_ray_outcome(
             outcome::RayOutcomeInput {
                 active_cols,
                 row_views,
                 eng_settings,
-                rescale: self.rescale.as_ref(),
-                col_count: self.cols.len(),
-                costs_min: Some(&self.costs_min),
+                rescale: self.config.rescale.as_ref(),
+                col_count: self.engine.cols.len(),
+                costs_min: Some(&self.objective.costs_min),
                 ray,
                 primals,
                 pivots: 0,
