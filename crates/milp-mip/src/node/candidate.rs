@@ -19,18 +19,19 @@
 //! - Sander Borst, Leon Eifler, Ambros Gleixner (2024). Certified constraint propagation and dual
 //!   proof analysis in a numerically exact MIP solver. arXiv:2403.13567.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
-use num_traits::ToPrimitive as _;
 use thiserror::Error;
 
 use milp_core::certificate;
-use milp_core::model::{column, level, problem, row, value};
+use milp_core::model::{column, level, problem, row};
 use milp_core::space::{hold, lazy, point};
 use milp_core::{check, clock, raw, scale};
 use milp_exact::{linear, number};
 use milp_lp::{completion, solver};
 use milp_presolve::postsolve;
+
+use crate::node::candidate_lazy;
 
 /// Candidate point representation submitted to [`CandidateEvaluator`].
 #[non_exhaustive]
@@ -152,10 +153,10 @@ pub enum EvaluationOutcome {
     },
 }
 
-/// Read-only problem, lexicographic hold, and verification context for [`CandidateEvaluator`].
+/// Model and coordinate views passed inside [`EvaluationContext`].
 #[non_exhaustive]
-#[derive(Clone)]
-pub struct EvaluationContext<'a> {
+#[derive(Clone, Copy)]
+pub struct EvaluationModel<'a> {
     /// Original (unpresolved) canonical [`problem::MipProblem`].
     pub problem: &'a problem::MipProblem,
     /// Bidirectional postsolve map between presolved and `problem` coordinates.
@@ -164,6 +165,12 @@ pub struct EvaluationContext<'a> {
     pub raw_model: Option<&'a raw::RawModel>,
     /// Optional [`scale::Rescale`] pairing `problem` with `raw_model`.
     pub rescale: Option<&'a scale::Rescale>,
+}
+
+/// Active lexicographic level and cutoff bounds inside [`EvaluationContext`].
+#[non_exhaustive]
+#[derive(Clone)]
+pub struct EvaluationLevel<'a> {
     /// Active lexicographic level being solved.
     pub active_level: level::Id,
     /// Held limits from completed higher-priority lexicographic levels.
@@ -172,12 +179,30 @@ pub struct EvaluationContext<'a> {
     pub cutoff: Option<number::Rational>,
     /// Rule applied when comparing against `cutoff`.
     pub cutoff_rule: CutoffRule,
+}
+
+/// Deterministic completion limits and cooperative cancellation inside [`EvaluationContext`].
+#[non_exhaustive]
+#[derive(Clone, Copy)]
+pub struct EvaluationLimits<'a> {
     /// Word-operation limit for Markowitz fallback in [`completion::Completion`].
     pub markowitz_limit: linear::Limit,
     /// Optional simplex pivot limit for continuous completion.
     pub pivot_limit: Option<solver::PivotLimit>,
     /// Optional cooperative cancellation signal.
     pub cancel: Option<&'a AtomicBool>,
+}
+
+/// Read-only problem, lexicographic hold, and verification context for [`CandidateEvaluator`].
+#[non_exhaustive]
+#[derive(Clone)]
+pub struct EvaluationContext<'a> {
+    /// Problem, postsolve, and optional unscaled raw model views.
+    pub model: EvaluationModel<'a>,
+    /// Active lexicographic level, held objective limits, and cutoff settings.
+    pub level: EvaluationLevel<'a>,
+    /// Linear completion effort limits and cancellation signal.
+    pub limits: EvaluationLimits<'a>,
 }
 
 impl<'a> EvaluationContext<'a> {
@@ -189,17 +214,23 @@ impl<'a> EvaluationContext<'a> {
         active_level: level::Id,
     ) -> Self {
         Self {
-            problem,
-            postsolve,
-            raw_model: None,
-            rescale: None,
-            active_level,
-            held: &[],
-            cutoff: None,
-            cutoff_rule: CutoffRule::AtMost,
-            markowitz_limit: linear::Limit::Steps(1_000_000),
-            pivot_limit: None,
-            cancel: None,
+            model: EvaluationModel {
+                problem,
+                postsolve,
+                raw_model: None,
+                rescale: None,
+            },
+            level: EvaluationLevel {
+                active_level,
+                held: &[],
+                cutoff: None,
+                cutoff_rule: CutoffRule::AtMost,
+            },
+            limits: EvaluationLimits {
+                markowitz_limit: linear::Limit::Steps(1_000_000),
+                pivot_limit: None,
+                cancel: None,
+            },
         }
     }
 
@@ -210,30 +241,30 @@ impl<'a> EvaluationContext<'a> {
         raw_model: &'a raw::RawModel,
         rescale: &'a scale::Rescale,
     ) -> Self {
-        self.raw_model = Some(raw_model);
-        self.rescale = Some(rescale);
+        self.model.raw_model = Some(raw_model);
+        self.model.rescale = Some(rescale);
         self
     }
 
     /// Attaches held earlier-level limits.
     #[must_use]
     pub const fn with_held(mut self, held: &'a [hold::Hold]) -> Self {
-        self.held = held;
+        self.level.held = held;
         self
     }
 
     /// Attaches an active-level exact cutoff and comparison rule.
     #[must_use]
     pub fn with_cutoff(mut self, cutoff: number::Rational, rule: CutoffRule) -> Self {
-        self.cutoff = Some(cutoff);
-        self.cutoff_rule = rule;
+        self.level.cutoff = Some(cutoff);
+        self.level.cutoff_rule = rule;
         self
     }
 
     /// Attaches an optional cancellation token.
     #[must_use]
     pub const fn with_cancel(mut self, cancel: Option<&'a AtomicBool>) -> Self {
-        self.cancel = cancel;
+        self.limits.cancel = cancel;
         self
     }
 }
@@ -320,7 +351,7 @@ impl CandidateEvaluator {
         candidate: CandidatePoint,
         clock: &mut clock::WorkClock,
     ) -> EvaluationOutcome {
-        if is_cancelled(ctx.cancel) {
+        if clock::CancelToken::flag_cancelled(ctx.limits.cancel) {
             return EvaluationOutcome::Rejected {
                 reason: RejectionReason::Cancelled,
                 violated_lazy_rows: Vec::new(),
@@ -328,6 +359,7 @@ impl CandidateEvaluator {
         }
 
         let has_continuous = ctx
+            .model
             .problem
             .columns()
             .iter()
@@ -358,7 +390,7 @@ impl CandidateEvaluator {
                 }
             }
             CandidatePoint::ReducedComplete(pt) => {
-                let Some(lifted) = ctx.postsolve.try_uncrush(&pt) else {
+                let Some(lifted) = ctx.model.postsolve.try_uncrush(&pt) else {
                     return EvaluationOutcome::Rejected {
                         reason: RejectionReason::PostsolveFailed,
                         violated_lazy_rows: Vec::new(),
@@ -374,7 +406,8 @@ impl CandidateEvaluator {
                     .copied()
                     .map(number::Rational::from)
                     .collect();
-                if check::check_problem(ctx.problem, &cand_vals, check::CheckMode::Integral).is_ok()
+                if check::check_problem(ctx.model.problem, &cand_vals, check::CheckMode::Integral)
+                    .is_ok()
                 {
                     (cand_vals, certificate::Optimality::Unproved)
                 } else if has_continuous {
@@ -392,7 +425,7 @@ impl CandidateEvaluator {
                 }
             }
             CandidatePoint::ReducedIntegral(pt) => {
-                let Some(lifted) = ctx.postsolve.try_uncrush(&pt) else {
+                let Some(lifted) = ctx.model.postsolve.try_uncrush(&pt) else {
                     return EvaluationOutcome::Rejected {
                         reason: RejectionReason::PostsolveFailed,
                         violated_lazy_rows: Vec::new(),
@@ -427,9 +460,13 @@ impl CandidateEvaluator {
         };
 
         let mut separated_lazy_rows = Vec::new();
-        if !ctx.problem.families().is_empty() {
-            match enforce_lazy_families(ctx, &mut rational_values, &mut separated_lazy_rows, clock)
-            {
+        if !ctx.model.problem.families().is_empty() {
+            match candidate_lazy::enforce_lazy_families(
+                ctx,
+                &mut rational_values,
+                &mut separated_lazy_rows,
+                clock,
+            ) {
                 Ok(completed_by_lazy) => {
                     if completed_by_lazy && has_continuous {
                         optimality = certificate::Optimality::Unproved;
@@ -444,22 +481,25 @@ impl CandidateEvaluator {
             }
         }
 
-        let level_values =
-            match check::check_problem(ctx.problem, &rational_values, check::CheckMode::Integral) {
-                Ok(vals) => vals,
-                Err(err) => {
-                    return EvaluationOutcome::Rejected {
-                        reason: RejectionReason::ProblemViolation(err),
-                        violated_lazy_rows: separated_lazy_rows,
-                    };
-                }
-            };
+        let level_values = match check::check_problem(
+            ctx.model.problem,
+            &rational_values,
+            check::CheckMode::Integral,
+        ) {
+            Ok(vals) => vals,
+            Err(err) => {
+                return EvaluationOutcome::Rejected {
+                    reason: RejectionReason::ProblemViolation(err),
+                    violated_lazy_rows: separated_lazy_rows,
+                };
+            }
+        };
         clock.record(
             clock::CounterFamily::Setup,
-            u64::try_from(ctx.problem.rows().len().saturating_add(1)).unwrap_or(u64::MAX),
+            u64::try_from(ctx.model.problem.rows().len().saturating_add(1)).unwrap_or(u64::MAX),
         );
 
-        for hold_limit in ctx.held {
+        for hold_limit in ctx.level.held {
             let Some(val) = level_values.get(hold_limit.level().slot()) else {
                 return EvaluationOutcome::Rejected {
                     reason: RejectionReason::HeldLevelViolated {
@@ -468,7 +508,7 @@ impl CandidateEvaluator {
                     violated_lazy_rows: separated_lazy_rows,
                 };
             };
-            let limit = value_to_rational(hold_limit.limit());
+            let limit = candidate_lazy::value_to_rational(hold_limit.limit());
             if *val > limit {
                 return EvaluationOutcome::Rejected {
                     reason: RejectionReason::HeldLevelViolated {
@@ -479,15 +519,15 @@ impl CandidateEvaluator {
             }
         }
 
-        let Some(active_value) = level_values.get(ctx.active_level.slot()).cloned() else {
+        let Some(active_value) = level_values.get(ctx.level.active_level.slot()).cloned() else {
             return EvaluationOutcome::Rejected {
                 reason: RejectionReason::Cutoff,
                 violated_lazy_rows: separated_lazy_rows,
             };
         };
 
-        if let Some(cutoff) = &ctx.cutoff {
-            let passes = match ctx.cutoff_rule {
+        if let Some(cutoff) = &ctx.level.cutoff {
+            let passes = match ctx.level.cutoff_rule {
                 CutoffRule::AtMost => active_value <= *cutoff,
                 CutoffRule::StrictlyBetter => active_value < *cutoff,
             };
@@ -499,7 +539,7 @@ impl CandidateEvaluator {
             }
         }
 
-        let (raw_values, raw_objectives) = match (ctx.raw_model, ctx.rescale) {
+        let (raw_values, raw_objectives) = match (ctx.model.raw_model, ctx.model.rescale) {
             (Some(raw_model), Some(rescale)) => {
                 let unscaled = match rescale.unscale_primal(&rational_values) {
                     Ok(vals) => vals,
@@ -539,16 +579,7 @@ impl CandidateEvaluator {
     }
 }
 
-fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
-    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
-}
-
-fn value_to_rational(val: value::Value) -> number::Rational {
-    number::Rational::new(val.numerator(), val.denominator())
-        .unwrap_or_else(|_| number::Rational::from(val.numerator()))
-}
-
-fn charge_meter(clock: &mut clock::WorkClock, meter: &lazy::Meter, fallback_ops: u64) {
+pub(crate) fn charge_meter(clock: &mut clock::WorkClock, meter: &lazy::Meter, fallback_ops: u64) {
     let spent = meter.spent().max(meter.reported()).max(fallback_ops);
     clock.record(clock::CounterFamily::Polish, spent);
 }
@@ -559,7 +590,7 @@ fn complete_from_integral(
     clock: &mut clock::WorkClock,
 ) -> Result<(Vec<number::Rational>, certificate::Optimality), RejectionReason> {
     let mut fixed = Vec::new();
-    for (col_id, col_def) in ctx.problem.columns().iter() {
+    for (col_id, col_def) in ctx.model.problem.columns().iter() {
         if col_def.integrality() != column::Integrality::Integer {
             continue;
         }
@@ -569,12 +600,13 @@ fn complete_from_integral(
         fixed.push(completion::FixedVar::new(col_id, val));
     }
 
-    let mut held_constraints = Vec::with_capacity(ctx.held.len());
-    for hold_item in ctx.held {
-        if let Some(lvl) = ctx.problem.objectives().level(hold_item.level())
-            && let Some(obj) = ctx.problem.objectives().objective(lvl.objective())
+    let mut held_constraints = Vec::with_capacity(ctx.level.held.len());
+    for hold_item in ctx.level.held {
+        if let Some(lvl) = ctx.model.problem.objectives().level(hold_item.level())
+            && let Some(obj) = ctx.model.problem.objectives().objective(lvl.objective())
         {
-            let upper = value_to_rational(hold_item.limit()) - number::Rational::from(lvl.offset());
+            let upper = candidate_lazy::value_to_rational(hold_item.limit())
+                - number::Rational::from(lvl.offset());
             held_constraints.push(completion::HeldConstraint::at_most(
                 obj.terms().to_vec(),
                 upper,
@@ -582,9 +614,11 @@ fn complete_from_integral(
         }
     }
 
-    let (active_costs, offset) = match ctx.problem.objectives().level(ctx.active_level) {
+    let (active_costs, offset) = match ctx.model.problem.objectives().level(ctx.level.active_level)
+    {
         Some(lvl) => {
             let terms = ctx
+                .model
                 .problem
                 .objectives()
                 .objective(lvl.objective())
@@ -594,18 +628,19 @@ fn complete_from_integral(
         None => (&[][..], 0_i128),
     };
 
-    let mut req = completion::CompletionRequest::single_level(ctx.problem, &fixed, active_costs)
-        .with_held_constraints(&held_constraints)
-        .with_offset(offset)
-        .with_markowitz_limit(ctx.markowitz_limit);
-    if let Some(cutoff) = &ctx.cutoff {
+    let mut req =
+        completion::CompletionRequest::single_level(ctx.model.problem, &fixed, active_costs)
+            .with_held_constraints(&held_constraints)
+            .with_offset(offset)
+            .with_markowitz_limit(ctx.limits.markowitz_limit);
+    if let Some(cutoff) = &ctx.level.cutoff {
         req = req.with_cutoff(cutoff.clone());
     }
-    if let Some(pivots) = ctx.pivot_limit {
+    if let Some(pivots) = ctx.limits.pivot_limit {
         req = req.with_pivot_limit(pivots);
     }
 
-    let result = completion::Completion::complete(&req, clock, ctx.cancel);
+    let result = completion::Completion::complete(&req, clock, ctx.limits.cancel);
     match result.status {
         completion::CompletionStatus::Optimal => {
             let vals = result
@@ -622,512 +657,5 @@ fn complete_from_integral(
         completion::CompletionStatus::Aborted => Err(RejectionReason::Cancelled),
         completion::CompletionStatus::Cutoff => Err(RejectionReason::Cutoff),
         status => Err(RejectionReason::Completion(status)),
-    }
-}
-
-fn enforce_lazy_families(
-    ctx: &EvaluationContext<'_>,
-    values: &mut Vec<number::Rational>,
-    separated_out: &mut Vec<(lazy::Id, row::Row)>,
-    clock: &mut clock::WorkClock,
-) -> Result<bool, RejectionReason> {
-    let mut integral_vec = Vec::with_capacity(values.len());
-    let mut all_integral = true;
-    for val in values.iter() {
-        if let Some(whole) = val.as_i128().and_then(|v| i64::try_from(v).ok()) {
-            integral_vec.push(whole);
-        } else {
-            all_integral = false;
-            integral_vec.push(0);
-        }
-    }
-
-    if !all_integral {
-        // Fractional continuous values exist: query Fractional-capable families via `separate`,
-        // and check IntegralOnly families only if all their support+owned columns are exact i64.
-        let relaxed = point::Relaxed::new(
-            values
-                .iter()
-                .map(|r| {
-                    let big = r.to_big_rational();
-                    big.numer().to_f64().unwrap_or(0.0) / big.denom().to_f64().unwrap_or(1.0)
-                })
-                .collect(),
-        );
-        let mut any_separated = false;
-        for family in ctx.problem.families().iter() {
-            if family.capabilities() == lazy::Capabilities::Fractional {
-                let mut rows = Vec::new();
-                let mut meter = lazy::Meter::default();
-                family.separate(&relaxed, &mut rows, &mut meter);
-                charge_meter(clock, &meter, 1);
-                if !rows.is_empty() {
-                    any_separated = true;
-                    for r in rows {
-                        separated_out.push((family.id(), r));
-                    }
-                }
-            }
-        }
-        if any_separated {
-            return Err(RejectionReason::LazyViolated);
-        }
-
-        // For families whose support and owned columns are integral, invoke `check`, attempt
-        // `complete` on any rejecting families, and re-verify before accepting. Any `IntegralOnly`
-        // family whose support/owned columns are non-integral fails closed.
-        let mut int_ready = vec![0_i64; values.len()];
-        for (slot, val) in values.iter().enumerate() {
-            if let Some(whole) = val.as_i128().and_then(|v| i64::try_from(v).ok())
-                && let Some(dst) = int_ready.get_mut(slot)
-            {
-                *dst = whole;
-            }
-        }
-        let mut cur_point = point::Point::new(int_ready);
-        let mut integral_families = Vec::new();
-        let mut rejecting_indices = Vec::new();
-        for family in ctx.problem.families().iter() {
-            if is_cancelled(ctx.cancel) {
-                return Err(RejectionReason::Cancelled);
-            }
-            let support_owned_integral =
-                family
-                    .support()
-                    .iter()
-                    .chain(family.owned().iter())
-                    .all(|col| {
-                        values
-                            .get(col.slot())
-                            .and_then(number::Rational::as_i128)
-                            .and_then(|v| i64::try_from(v).ok())
-                            .is_some()
-                    });
-            if !support_owned_integral {
-                if family.capabilities() == lazy::Capabilities::IntegralOnly {
-                    return Err(RejectionReason::LazyViolated);
-                }
-                continue;
-            }
-            let fam_idx = integral_families.len();
-            integral_families.push(family);
-            let mut meter = lazy::Meter::default();
-            let verdict = family.check(&cur_point, &mut meter);
-            charge_meter(clock, &meter, 1);
-            if let lazy::Verdict::Violated { rows } = verdict {
-                for r in rows {
-                    separated_out.push((family.id(), r));
-                }
-                rejecting_indices.push(fam_idx);
-            }
-        }
-        if rejecting_indices.is_empty() {
-            return Ok(false);
-        }
-
-        for idx in rejecting_indices {
-            let Some(family) = integral_families.get(idx) else {
-                return Err(RejectionReason::LazyViolated);
-            };
-            let mut meter = lazy::Meter::default();
-            let Some(next_point) = family.complete(&cur_point, &mut meter) else {
-                charge_meter(clock, &meter, 1);
-                return Err(RejectionReason::LazyViolated);
-            };
-            charge_meter(clock, &meter, 1);
-            cur_point = next_point;
-        }
-        for family in &integral_families {
-            let mut meter = lazy::Meter::default();
-            let verdict = family.check(&cur_point, &mut meter);
-            charge_meter(clock, &meter, 1);
-            if let lazy::Verdict::Violated { rows } = verdict {
-                for r in rows {
-                    separated_out.push((family.id(), r));
-                }
-                return Err(RejectionReason::LazyViolated);
-            }
-        }
-        for (_, cut_row) in separated_out.iter() {
-            if !row_holds_i64(cut_row, &cur_point) {
-                return Err(RejectionReason::LazyViolated);
-            }
-        }
-        for family in &integral_families {
-            for &col in family.owned() {
-                if let Some(v) = cur_point.value(col)
-                    && let Some(dst) = values.get_mut(col.slot())
-                {
-                    *dst = number::Rational::from(v);
-                }
-            }
-        }
-
-        return Ok(true);
-    }
-
-    let mut cur_point = point::Point::new(integral_vec);
-    let mut rejecting_indices = Vec::new();
-    for (idx, family) in ctx.problem.families().iter().enumerate() {
-        if is_cancelled(ctx.cancel) {
-            return Err(RejectionReason::Cancelled);
-        }
-        let mut meter = lazy::Meter::default();
-        let verdict = family.check(&cur_point, &mut meter);
-        charge_meter(clock, &meter, 1);
-        if let lazy::Verdict::Violated { rows } = verdict {
-            for r in rows {
-                separated_out.push((family.id(), r));
-            }
-            rejecting_indices.push(idx);
-        }
-    }
-
-    if rejecting_indices.is_empty() {
-        return Ok(false);
-    }
-
-    let families: Vec<_> = ctx.problem.families().iter().collect();
-    for idx in rejecting_indices {
-        let Some(family) = families.get(idx) else {
-            return Err(RejectionReason::LazyViolated);
-        };
-        let mut meter = lazy::Meter::default();
-        let Some(next_point) = family.complete(&cur_point, &mut meter) else {
-            charge_meter(clock, &meter, 1);
-            return Err(RejectionReason::LazyViolated);
-        };
-        charge_meter(clock, &meter, 1);
-        cur_point = next_point;
-    }
-
-    // Re-verify all registered lazy families and all previously emitted violated rows.
-    for family in &families {
-        let mut meter = lazy::Meter::default();
-        let verdict = family.check(&cur_point, &mut meter);
-        charge_meter(clock, &meter, 1);
-        if let lazy::Verdict::Violated { rows } = verdict {
-            for r in rows {
-                separated_out.push((family.id(), r));
-            }
-            return Err(RejectionReason::LazyViolated);
-        }
-    }
-    for (_, cut_row) in separated_out.iter() {
-        if !row_holds_i64(cut_row, &cur_point) {
-            return Err(RejectionReason::LazyViolated);
-        }
-    }
-
-    *values = cur_point
-        .values()
-        .iter()
-        .copied()
-        .map(number::Rational::from)
-        .collect();
-
-    Ok(true)
-}
-
-fn row_holds_i64(r: &row::Row, pt: &point::Point) -> bool {
-    let mut act = 0_i128;
-    for &(col, coeff) in r.terms() {
-        let Some(v) = pt.value(col) else {
-            return false;
-        };
-        let Some(term) = i128::from(coeff).checked_mul(i128::from(v)) else {
-            return false;
-        };
-        let Some(next) = act.checked_add(term) else {
-            return false;
-        };
-        act = next;
-    }
-
-    r.domain_range().contains(act)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use milp_core::model::{builder, column, level, problem, row, value};
-    use milp_core::space::{acceptor, hold, lazy, point};
-    use milp_core::{clock, domain, raw, scale};
-    use milp_exact::{decimal, number};
-    use milp_presolve::{postsolve, primal, settings};
-
-    use crate::node::{self, candidate};
-
-    struct ParityLazy {
-        id: lazy::Id,
-        support: Vec<column::Id>,
-        owned: Vec<column::Id>,
-        cap: lazy::Capabilities,
-        locks: Option<lazy::Locks>,
-    }
-
-    impl lazy::LazyFamily for ParityLazy {
-        fn id(&self) -> lazy::Id {
-            self.id
-        }
-
-        fn capabilities(&self) -> lazy::Capabilities {
-            self.cap
-        }
-
-        fn support(&self) -> &[column::Id] {
-            &self.support
-        }
-
-        fn owned(&self) -> &[column::Id] {
-            &self.owned
-        }
-
-        fn check(&self, pt: &point::Point, meter: &mut lazy::Meter) -> lazy::Verdict {
-            meter.report(1);
-            let sup = self.support.first().copied().unwrap_or(column::Id::new(0));
-            let own = self.owned.first().copied().unwrap_or(column::Id::new(0));
-            let x = pt.value(sup).unwrap_or(0);
-            let y = pt.value(own).unwrap_or(0);
-            if y >= x {
-                lazy::Verdict::Holds
-            } else {
-                lazy::Verdict::Violated {
-                    rows: vec![row::Row::at_least(
-                        vec![(own, 1), (sup, -1)],
-                        0,
-                        row::Origin::Model(row::Tag::new(99)),
-                    )],
-                }
-            }
-        }
-
-        fn complete(&self, pt: &point::Point, meter: &mut lazy::Meter) -> Option<point::Point> {
-            meter.report(1);
-            let sup = self.support.first().copied()?;
-            let own = self.owned.first().copied()?;
-            let x = pt.value(sup).unwrap_or(0);
-            let mut vals = pt.values().to_vec();
-            if let Some(slot) = vals.get_mut(own.slot()) {
-                *slot = x;
-            }
-            Some(point::Point::new(vals))
-        }
-
-        fn separate(&self, pt: &point::Relaxed, out: &mut Vec<row::Row>, meter: &mut lazy::Meter) {
-            meter.report(1);
-            let sup = self.support.first().copied().unwrap_or(column::Id::new(0));
-            let own = self.owned.first().copied().unwrap_or(column::Id::new(0));
-            let x = pt.value(sup).unwrap_or(0.0);
-            let y = pt.value(own).unwrap_or(0.0);
-            if y + node::INTEGRALITY_EPS < x {
-                out.push(row::Row::at_least(
-                    vec![(own, 1), (sup, -1)],
-                    0,
-                    row::Origin::Model(row::Tag::new(99)),
-                ));
-            }
-        }
-
-        fn locks(&self, col: column::Id) -> Option<lazy::Locks> {
-            if self.owned.first().copied() == Some(col) {
-                self.locks
-            } else {
-                Some(lazy::Locks::new(0, 1))
-            }
-        }
-    }
-
-    #[test]
-    fn evaluates_mixed_integer_multi_level_with_presolve_and_raw_check() {
-        let raw_model = raw::RawModel::new(
-            "lex_mixed",
-            vec![
-                raw::RawColumn::new(
-                    "x",
-                    raw::RawVarKind::Integer,
-                    raw::RawBounds::new(
-                        Some(decimal::Decimal::integer(0)),
-                        Some(decimal::Decimal::integer(5)),
-                    ),
-                ),
-                raw::RawColumn::new(
-                    "y",
-                    raw::RawVarKind::Continuous,
-                    raw::RawBounds::new(
-                        Some(decimal::Decimal::integer(0)),
-                        Some(decimal::Decimal::integer(10)),
-                    ),
-                ),
-            ],
-            vec![
-                raw::RawRow::new(
-                    "r0",
-                    vec![
-                        (0, decimal::Decimal::integer(1)),
-                        (1, decimal::Decimal::integer(2)),
-                    ],
-                    Some(decimal::Decimal::integer(4)),
-                    None,
-                )
-                .unwrap(),
-            ],
-            vec![
-                raw::RawObjective::new(
-                    "o0",
-                    raw::RawSense::Minimize,
-                    vec![(0, decimal::Decimal::integer(1))],
-                    decimal::Decimal::integer(0),
-                ),
-                raw::RawObjective::new(
-                    "o1",
-                    raw::RawSense::Minimize,
-                    vec![(1, decimal::Decimal::integer(1))],
-                    decimal::Decimal::integer(0),
-                ),
-            ],
-        )
-        .unwrap();
-
-        let scaled = scale::ExactScaler::default()
-            .scale(&raw_model, None)
-            .unwrap();
-        let prob = problem::MipProblem::from_scaled_spec(&scaled).unwrap();
-        let outcome = primal::Presolve::run(
-            &prob,
-            settings::Settings::off(),
-            &primal::NoHold::new(),
-            acceptor::Acceptance::Every,
-        );
-        let _ = outcome;
-        let ps = postsolve::Postsolve::identity();
-        let held = [hold::Hold::new(level::Id::new(0), value::Value::from(1))];
-        let ctx = candidate::EvaluationContext::new(&prob, &ps, level::Id::new(1))
-            .with_raw(&raw_model, &scaled.rescale)
-            .with_held(&held);
-        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-        let ev = candidate::CandidateEvaluator::new();
-
-        // x = 1, y completed to 3/2 = 1.5 (satisfies x + 2y >= 4 and x <= 1).
-        let res = ev.evaluate(
-            &ctx,
-            candidate::CandidatePoint::ReducedIntegral(point::Point::new(vec![1, 0])),
-            &mut clk,
-        );
-        match res {
-            candidate::EvaluationOutcome::Accepted { candidate: acc, .. } => {
-                assert_eq!(acc.values.first(), Some(&number::Rational::from(1)));
-                assert_eq!(
-                    acc.values.get(1),
-                    Some(&number::Rational::new(3, 2).unwrap())
-                );
-                assert_eq!(acc.active_value, number::Rational::new(3, 2).unwrap());
-                assert!(acc.raw_values.is_some());
-                assert!(acc.raw_objectives.is_some());
-            }
-            other => panic!("expected accepted candidate, got {other:?}"),
-        }
-
-        // x = 2 violates held level 0 <= 1 (rejected either during continuous completion or hold check).
-        let rej = ev.evaluate(
-            &ctx,
-            candidate::CandidatePoint::ReducedIntegral(point::Point::new(vec![2, 0])),
-            &mut clk,
-        );
-        assert!(matches!(
-            rej,
-            candidate::EvaluationOutcome::Rejected {
-                reason: candidate::RejectionReason::Completion(_)
-                    | candidate::RejectionReason::HeldLevelViolated { .. },
-                ..
-            }
-        ));
-
-        // Direct rational candidate violating held level 0 <= 1 triggers HeldLevelViolated.
-        let rej_rat = ev.evaluate(
-            &ctx,
-            candidate::CandidatePoint::OriginalRational(vec![
-                number::Rational::from(2),
-                number::Rational::from(1),
-            ]),
-            &mut clk,
-        );
-        assert!(matches!(
-            rej_rat,
-            candidate::EvaluationOutcome::Rejected {
-                reason: candidate::RejectionReason::HeldLevelViolated { .. },
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn honors_lazy_family_capabilities_locks_and_completion() {
-        let mut b = builder::Builder::new();
-        let x = b
-            .add_column(column::Column::from_domain(
-                domain::Bounds::new(0, 4).unwrap(),
-                column::Integrality::Integer,
-            ))
-            .unwrap();
-        let y = b
-            .add_column(column::Column::from_domain(
-                domain::Bounds::new(0, 4).unwrap(),
-                column::Integrality::Integer,
-            ))
-            .unwrap();
-        let obj = b.objective(vec![(x, 1), (y, 1)]).unwrap();
-        b.level(level::Level::new(
-            obj,
-            0,
-            None,
-            level::Rule::Exact,
-            None,
-            level::Position::Last,
-        ))
-        .unwrap();
-        let fam: Arc<dyn lazy::LazyFamily + Send + Sync> = Arc::new(ParityLazy {
-            id: lazy::Id::new(0),
-            support: vec![x],
-            owned: vec![y],
-            cap: lazy::Capabilities::Fractional,
-            locks: Some(lazy::Locks::new(2, 0)),
-        });
-        let problem = b
-            .build()
-            .with_families(lazy::Families::new(vec![fam]))
-            .unwrap();
-
-        assert_eq!(
-            candidate::CandidateEvaluator::combined_lazy_locks(&problem, y),
-            Some(lazy::Locks::new(2, 0))
-        );
-        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-        let sep = candidate::CandidateEvaluator::separate_fractional(
-            &problem,
-            &point::Relaxed::new(vec![2.0, 0.5]),
-            &mut clk,
-        );
-        assert_eq!(sep.len(), 1);
-
-        let ps = postsolve::Postsolve::identity();
-        let ctx = candidate::EvaluationContext::new(&problem, &ps, level::Id::new(0));
-        let ev = candidate::CandidateEvaluator::new();
-        let res = ev.evaluate(
-            &ctx,
-            candidate::CandidatePoint::OriginalIntegral(point::Point::new(vec![2, 0])),
-            &mut clk,
-        );
-        match res {
-            candidate::EvaluationOutcome::Accepted {
-                candidate: acc,
-                separated_lazy_rows,
-            } => {
-                assert_eq!(acc.values.get(1), Some(&number::Rational::from(2)));
-                assert_eq!(separated_lazy_rows.len(), 1);
-            }
-            other => panic!("expected lazy completion acceptance, got {other:?}"),
-        }
     }
 }

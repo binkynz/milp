@@ -169,22 +169,39 @@ impl FeasibilityPump {
 
         let mut tried: BTreeSet<Vec<i64>> = BTreeSet::new();
         let mut best_near: Option<(usize, Vec<i64>)> = None;
-        let stages: &[(bool, u32, u32)] =
-            match (binary_cols.is_empty(), general_int_cols.is_empty()) {
-                (false, false) => &[
-                    (true, cfg.pump.bounds.binary_rounds, 70),
-                    (false, cfg.pump.bounds.integer_rounds, 200),
-                ],
-                (false, true) => &[(true, cfg.pump.bounds.binary_rounds, 70)],
-                (true, false) => &[(false, cfg.pump.bounds.integer_rounds, 200)],
-                (true, true) => return dive::DiveOutcome::NoPoint,
-            };
+        struct PumpStageSpec {
+            scope: PumpStageScope,
+            max_rounds: u32,
+            stall_cap: u32,
+        }
+        let mut stages: Vec<PumpStageSpec> = Vec::with_capacity(2);
+        if !binary_cols.is_empty() {
+            stages.push(PumpStageSpec {
+                scope: PumpStageScope::BinaryOnly,
+                max_rounds: cfg.pump.bounds.binary_rounds.get(),
+                stall_cap: 70,
+            });
+        }
+        if !general_int_cols.is_empty() {
+            stages.push(PumpStageSpec {
+                scope: PumpStageScope::AllIntegers,
+                max_rounds: cfg.pump.bounds.integer_rounds.get(),
+                stall_cap: 200,
+            });
+        }
+        if stages.is_empty() {
+            return dive::DiveOutcome::NoPoint;
+        }
 
-        for &(binary_only, max_rounds, stall_cap) in stages {
-            let active_cols = if binary_only {
-                &binary_cols
-            } else {
-                &general_int_cols
+        for PumpStageSpec {
+            scope,
+            max_rounds,
+            stall_cap,
+        } in stages
+        {
+            let active_cols = match scope {
+                PumpStageScope::BinaryOnly => &binary_cols,
+                PumpStageScope::AllIntegers => &general_int_cols,
             };
             let mut history: Vec<Vec<i64>> = Vec::new();
             let mut stall_rounds = 0_u32;
@@ -196,7 +213,7 @@ impl FeasibilityPump {
             };
 
             for _round in 0..max_rounds {
-                if frame.is_expired() || primal::is_cancelled(cancel) {
+                if frame.is_expired() || clock::CancelToken::flag_cancelled(cancel) {
                     break;
                 }
                 let mut rounded = primal::round_nearest_direct(problem, &boxes, &lp_vals);
@@ -218,7 +235,7 @@ impl FeasibilityPump {
                 if (viols == 0
                     || (has_continuous
                         && all_active_near
-                        && (!binary_only || general_int_cols.is_empty())))
+                        && (scope != PumpStageScope::BinaryOnly || general_int_cols.is_empty())))
                     && tried.insert(rounded.clone())
                 {
                     let cont_ok = !has_continuous
@@ -249,8 +266,8 @@ impl FeasibilityPump {
                     .map(|c| rounded.get(c.slot()).copied().unwrap_or(0))
                     .collect();
                 if history.last() == Some(&key) {
-                    let lo_f = cfg.pump.flips.min.min(cfg.pump.flips.max);
-                    let hi_f = cfg.pump.flips.min.max(cfg.pump.flips.max);
+                    let lo_f = cfg.pump.flips.min.get().min(cfg.pump.flips.max.get());
+                    let hi_f = cfg.pump.flips.min.get().max(cfg.pump.flips.max.get());
                     let span = u64::from(hi_f.saturating_sub(lo_f)).saturating_add(1);
                     let flips =
                         usize::try_from(u64::from(lo_f) + rng.next_bounded(span)).unwrap_or(10);
@@ -306,7 +323,7 @@ impl FeasibilityPump {
                     locks: &locks_list,
                     costs: &costs,
                     blend_share_ppm: blend_share,
-                    binary_only,
+                    scope,
                 };
                 let Some(next_lp) = solve_projection_lp(&mut base_pump_lp, &proj, frame, cancel)
                 else {
@@ -333,7 +350,9 @@ impl FeasibilityPump {
                 if dist <= node::INTEGRALITY_EPS {
                     let final_pt = primal::round_nearest_direct(problem, &boxes, &lp_vals);
                     if (count_row_feasibility_violations(problem, &final_pt) == 0
-                        || (has_continuous && (!binary_only || general_int_cols.is_empty())))
+                        || (has_continuous
+                            && (scope != PumpStageScope::BinaryOnly
+                                || general_int_cols.is_empty())))
                         && tried.insert(final_pt.clone())
                     {
                         let cont_ok = !has_continuous
@@ -369,7 +388,7 @@ impl FeasibilityPump {
             }
         }
 
-        if primal::is_cancelled(cancel) {
+        if clock::CancelToken::flag_cancelled(cancel) {
             return dive::DiveOutcome::Cancelled;
         }
         if let Some((_, near_vals)) = best_near {
@@ -514,6 +533,12 @@ fn solve_initial_relaxation(
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PumpStageScope {
+    BinaryOnly,
+    AllIntegers,
+}
+
 struct ProjectionSpec<'a> {
     problem: &'a problem::MipProblem,
     boxes: &'a [domain::Bounds],
@@ -521,7 +546,7 @@ struct ProjectionSpec<'a> {
     locks: &'a [(u32, u32)],
     costs: &'a [i64],
     blend_share_ppm: u64,
-    binary_only: bool,
+    scope: PumpStageScope,
 }
 
 struct BasePumpLp {
@@ -633,11 +658,11 @@ fn solve_projection_lp(
     let locks = spec.locks;
     let costs = spec.costs;
     let blend_share_ppm = spec.blend_share_ppm;
-    let binary_only = spec.binary_only;
+    let scope = spec.scope;
 
     // Fast persistent warm-started path whenever no interior split slacks are needed
     // (always holds in binary stage and whenever general-integer targets sit at bounds).
-    let needs_interior = !binary_only
+    let needs_interior = scope != PumpStageScope::BinaryOnly
         && problem.columns().iter().any(|(col_id, col_def)| {
             if col_def.integrality() != column::Integrality::Integer {
                 return false;
@@ -671,7 +696,7 @@ fn solve_projection_lp(
                 continue;
             }
             let is_bin = b.lower() >= 0 && b.upper() <= 1;
-            if binary_only && !is_bin {
+            if scope == PumpStageScope::BinaryOnly && !is_bin {
                 continue;
             }
             let (dl, ul) = locks.get(col_id.slot()).copied().unwrap_or((0, 0));
@@ -744,7 +769,7 @@ fn solve_projection_lp(
             continue;
         }
         let is_bin = b.lower() >= 0 && b.upper() <= 1;
-        if binary_only && !is_bin {
+        if scope == PumpStageScope::BinaryOnly && !is_bin {
             continue;
         }
         let (dl, ul) = locks.get(col_id.slot()).copied().unwrap_or((0, 0));
@@ -841,7 +866,7 @@ mod tests {
         let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
         let mut rng = clock::DeterministicRng::new(1, 0, 0, clock::WorkerId::MAIN);
         let mut p_frame = clk.push_frame(100_000);
-        let preq = pump::PumpRequest::new(&problem, &store, level::Id::new(0), &cfg.dive)
+        let preq = pump::PumpRequest::new(&problem, &store, level::Id::new(0), &cfg.search.dive)
             .with_seed(Some(&[0.5, 0.5]));
         let p_out = pump::FeasibilityPump::new().run(&preq, &mut rng, &mut p_frame);
         assert!(matches!(p_out, dive::DiveOutcome::Candidate(_)));

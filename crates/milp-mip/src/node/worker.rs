@@ -1,0 +1,288 @@
+//! Worker-local domain trail, LP relaxation, policy cursors, and incumbent evaluation helpers.
+
+use std::sync::Arc;
+
+use num_traits::ToPrimitive as _;
+
+use milp_core::clock;
+use milp_core::model::{problem, value};
+use milp_core::space::validity;
+use milp_cuts::{pool, scheduler};
+use milp_exact::number;
+use milp_lp::{node as lp_node, propagation, solver};
+
+use crate::config;
+use crate::metrics;
+use crate::node::{branch, pseudocost, reduced_costs, state, store, trail};
+
+/// Worker identity, monotonic work clock, deterministic PRNG, and node-ID allocator.
+#[non_exhaustive]
+pub struct WorkerRuntime {
+    /// Logical worker identifier.
+    pub worker_id: clock::WorkerId,
+    /// Worker-local monotonic deterministic work clock.
+    pub clock: clock::WorkClock,
+    /// Deterministic PRNG keyed by `(seed, level, restart, worker)`.
+    pub rng: clock::DeterministicRng,
+    /// Worker-strided [`store::NodeId`] allocator.
+    pub node_allocator: store::WorkerNodeAllocator,
+}
+
+/// Worker-owned node LP solver, exact activity propagator, bound trail, and local cut store.
+#[non_exhaustive]
+pub struct WorkerRelaxation {
+    /// Warm-started search-node LP relaxation solver.
+    pub node_lp: lp_node::NodeLp,
+    /// Cached exact `i128` activity propagator reused cleanly across search nodes.
+    pub(crate) activity_prop: propagation::activity::OwnedActivityPropagator,
+    /// Reversible exact domain trail with justification reasons.
+    pub trail: trail::DomainTrail,
+    /// Worker-local cutting-plane cache.
+    pub local_cuts: pool::LocalCutStore,
+}
+
+/// Worker-local copies of cut and branching schedulers.
+#[non_exhaustive]
+pub struct WorkerPolicies {
+    /// Worker-local copy of the persistent cut scheduler.
+    pub cut_scheduler: scheduler::CutScheduler,
+    /// Worker-local branching scheduler.
+    pub branch_scheduler: branch::BranchScheduler,
+}
+
+/// Buffered worker deltas flushed into [`state::WorkerEpochOutput`] at each epoch barrier.
+#[non_exhaustive]
+pub struct WorkerPendingDeltas {
+    /// Pending pseudocost delta buffered for the next epoch barrier.
+    pub pseudocosts: pseudocost::PseudocostDelta,
+    /// Pending metrics delta buffered for the next epoch barrier.
+    pub metrics: metrics::MetricsDelta,
+}
+
+/// Lock-free worker-local search state (`Send`, zero interior mutability).
+#[non_exhaustive]
+pub struct WorkerState {
+    /// Identity, work clock, deterministic PRNG, and strided node allocator.
+    pub runtime: WorkerRuntime,
+    /// Warm-started node LP, activity propagator, reversible trail, and local cut cache.
+    pub relaxation: WorkerRelaxation,
+    /// Cut and branching policies.
+    pub policies: WorkerPolicies,
+    /// Buffered pseudocost and metrics deltas for the next barrier.
+    pub pending: WorkerPendingDeltas,
+}
+
+impl WorkerState {
+    /// Creates a new worker state initialized for `(ctx, worker_id, generation, cfg)`.
+    pub fn new(
+        ctx: &state::LevelContext,
+        worker_id: clock::WorkerId,
+        generation: u16,
+        cfg: &config::EngineConfig,
+    ) -> Result<Self, lp_node::NodeError> {
+        let lp_opts = cfg.relaxation.lp.to_lp_options();
+        let mut node_lp = lp_node::NodeLp::new(Arc::clone(&ctx.problems.problem), lp_opts)?;
+        if let Some(lvl) = ctx
+            .problems
+            .problem
+            .objectives()
+            .level(ctx.objective.active_level)
+        {
+            node_lp.activate_objective(lvl.objective())?;
+        }
+        let trail = trail::DomainTrail::from_problem(&ctx.problems.problem);
+        let activity_prop = propagation::activity::OwnedActivityPropagator::from_problem(
+            Arc::clone(&ctx.problems.problem),
+        );
+        let clock = clock::WorkClock::new(worker_id, cfg.control.work.family_weights());
+        let rng = clock::DeterministicRng::new(
+            cfg.runtime.seed,
+            ctx.objective.active_level.get(),
+            u32::from(generation),
+            worker_id,
+        );
+
+        Ok(Self {
+            runtime: WorkerRuntime {
+                worker_id,
+                clock,
+                rng,
+                node_allocator: store::WorkerNodeAllocator::new(worker_id, 1),
+            },
+            relaxation: WorkerRelaxation {
+                node_lp,
+                activity_prop,
+                trail,
+                local_cuts: pool::LocalCutStore::new(),
+            },
+            policies: WorkerPolicies {
+                cut_scheduler: scheduler::CutScheduler::new(cfg.search.heur.pace.lp_floor.get()),
+                branch_scheduler: branch::BranchScheduler::new(),
+            },
+            pending: WorkerPendingDeltas {
+                pseudocosts: pseudocost::PseudocostDelta::new(worker_id),
+                metrics: metrics::MetricsDelta::new(worker_id),
+            },
+        })
+    }
+
+    /// Runs exact `i128` activity propagation over `ctx.problems.problem` starting from exact
+    /// `trail` bounds, synchronizing any newly tightened bounds and row justifications back into
+    /// `trail` and `node_lp`.
+    pub fn propagate_activity(
+        &mut self,
+        ctx: &state::LevelContext,
+        max_entries: u64,
+        depth: u32,
+    ) -> propagation::activity::PropagationVerdict {
+        self.propagate_activity_deltas(ctx, &[], &[], max_entries, depth)
+    }
+
+    pub(crate) fn propagate_activity_deltas(
+        &mut self,
+        ctx: &state::LevelContext,
+        fixings: &[reduced_costs::GlobalFixing],
+        deltas: &[store::NodeBoundDelta],
+        max_entries: u64,
+        depth: u32,
+    ) -> propagation::activity::PropagationVerdict {
+        let prop_mark = self.relaxation.activity_prop.mark();
+        if depth == 0 {
+            self.relaxation.activity_prop.enqueue_all();
+        }
+        let mut domain_empty = false;
+        for fixing in fixings {
+            if fixing.validity.reach().holds_at(ctx.objective.active_level)
+                && fixing.validity.region() == validity::Region::Global
+                && self
+                    .relaxation
+                    .activity_prop
+                    .tighten(fixing.column, fixing.side, fixing.value)
+                    == propagation::activity::PropagationVerdict::Empty
+            {
+                domain_empty = true;
+                break;
+            }
+        }
+        if !domain_empty {
+            for delta in deltas {
+                if self
+                    .relaxation
+                    .activity_prop
+                    .tighten(delta.column, delta.side, delta.value)
+                    == propagation::activity::PropagationVerdict::Empty
+                {
+                    domain_empty = true;
+                    break;
+                }
+            }
+        }
+        let verdict = if domain_empty {
+            propagation::activity::PropagationVerdict::Empty
+        } else {
+            let prop_before = self.runtime.clock.spent_raw();
+            let v = self
+                .relaxation
+                .activity_prop
+                .propagate(max_entries, &mut self.runtime.clock);
+            let prop_spent = self.runtime.clock.spent_raw().saturating_sub(prop_before);
+            self.pending
+                .metrics
+                .record_phase(metrics::Phase::PropagationConflict, prop_spent);
+            if v == propagation::activity::PropagationVerdict::Empty {
+                propagation::activity::PropagationVerdict::Empty
+            } else {
+                let mut res = propagation::activity::PropagationVerdict::Holds;
+                for event in self.relaxation.activity_prop.propagated_bounds() {
+                    let out = self.relaxation.trail.tighten(
+                        event.column,
+                        event.side,
+                        event.value,
+                        depth,
+                        trail::TrailReason::Propagation { row: event.row },
+                        ctx.objective.base_validity,
+                    );
+                    if out == trail::TightenOutcome::Empty {
+                        res = propagation::activity::PropagationVerdict::Empty;
+                        break;
+                    }
+                    if out == trail::TightenOutcome::Tightened
+                        && matches!(
+                            self.relaxation
+                                .node_lp
+                                .tighten(event.column, event.side, event.value),
+                            Ok(solver::Tightened::Empty)
+                        )
+                    {
+                        res = propagation::activity::PropagationVerdict::Empty;
+                        break;
+                    }
+                }
+                res
+            }
+        };
+        self.relaxation.activity_prop.undo(prop_mark);
+
+        verdict
+    }
+
+    /// Flushes buffered clock, metrics, pseudocost, and cut-scheduler deltas into a
+    /// [`state::WorkerEpochOutput`] ready for epoch barrier synchronization.
+    pub fn flush_epoch_output(&mut self) -> state::WorkerEpochOutput {
+        let wid = self.runtime.worker_id;
+        let mut out = state::WorkerEpochOutput::new(wid);
+        let mut metrics_delta = self.pending.metrics;
+        metrics_delta.work.clock_delta = Some(self.runtime.clock.take_delta());
+        out.metrics = metrics_delta;
+        self.pending.metrics = metrics::MetricsDelta::new(wid);
+
+        out.learning.pseudocosts = std::mem::replace(
+            &mut self.pending.pseudocosts,
+            pseudocost::PseudocostDelta::new(wid),
+        );
+        out.learning.cuts.cut_snapshot = self.policies.cut_scheduler.take_worker_snapshot(wid);
+
+        out
+    }
+}
+
+pub(crate) fn rational_to_value_floor(r: &number::Rational) -> value::Value {
+    if let Some((n, d)) = r.as_ratio_i128()
+        && let Some(val) = value::Value::ratio(n, d)
+    {
+        return val;
+    }
+    let big = r.to_big_rational();
+    let floored = big.numer() / big.denom();
+
+    value::Value::from(floored.to_i128().unwrap_or(i128::MAX))
+}
+
+pub(crate) fn compute_tie_vector(
+    problem: &problem::MipProblem,
+    values: &[number::Rational],
+) -> Vec<i64> {
+    let entries = problem.tie().entries();
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let max_coord = entries
+        .iter()
+        .map(|e| e.coordinate().get())
+        .max()
+        .unwrap_or(0);
+    let mut acc = vec![0_i128; usize::try_from(max_coord).unwrap_or(0).saturating_add(1)];
+    for entry in entries {
+        if let Some(val) = values
+            .get(entry.column().slot())
+            .and_then(number::Rational::as_i128)
+            && let Some(slot) = acc.get_mut(usize::try_from(entry.coordinate().get()).unwrap_or(0))
+        {
+            *slot = slot.saturating_add(i128::from(entry.scale()).saturating_mul(val));
+        }
+    }
+
+    acc.into_iter()
+        .map(|v| i64::try_from(v.clamp(i128::from(i64::MIN), i128::from(i64::MAX))).unwrap_or(0))
+        .collect()
+}

@@ -1,0 +1,46 @@
+//! Unit tests for feasibility-jump, cutoff-jump, and breakout walks.
+
+use milp_core::clock;
+use milp_core::model::{builder, column, level, row};
+
+use crate::primal::{self, jump};
+
+#[test]
+fn feasibility_jump_and_breakout_find_feasible_points() {
+    let mut b = builder::Builder::new();
+    let x = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let y = b.add_column(column::Column::binary().unwrap()).unwrap();
+    b.add_row(row::Row::at_least(
+        vec![(x, 1), (y, 1)],
+        1,
+        row::Origin::Model(row::Tag::new(0)),
+    ))
+    .unwrap();
+    let obj = b.objective(vec![(x, 2), (y, 3)]).unwrap();
+    b.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let problem = b.build();
+
+    let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let mut frame = clk.push_frame(100_000);
+    let mut rng = clock::DeterministicRng::new(7, 0, 0, clock::WorkerId::MAIN);
+    let j_req = jump::JumpRequest::new(
+        &problem,
+        level::Id::new(0),
+        &[],
+        &[0, 0],
+        jump::JumpConfig::default(),
+    );
+    let j_out = jump::FeasibilityJump::new().run(&j_req, &mut rng, &mut frame);
+    assert!(matches!(j_out, primal::LpFreeOutcome::Candidate(_)));
+    let b_req = jump::BreakoutRequest::new(&problem, level::Id::new(0), &[], &[0, 0]);
+    let b_out = jump::Breakout::new().run(&b_req, &mut rng, &mut frame);
+    assert!(matches!(b_out, primal::LpFreeOutcome::Candidate(_)));
+}

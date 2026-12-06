@@ -5,7 +5,7 @@
 //! conflict clauses disabled, and 1-to-1 identity scaling) across `Inline`, `Dedicated`, and
 //! `Pool` execution backends, records worker-local [`stitch::WorkerProofFragment`]s during
 //! epochs, stitches fragments deterministically in ascending [`milp_core::clock::WorkerId`] order
-//! into immutable [`dag::ProofStepId`] handles independent of `CutPool` eviction, gates
+//! into immutable [`basis::ProofStepId`] handles independent of `CutPool` eviction, gates
 //! `CutoffRef` assumptions strictly on gridded integer objectives with clean discharge on
 //! optimal, infeasible, work-limited, memory-limited, and cancelled stops, and emits VIPR 1.0
 //! certificates via an explicit-stack iterative two-pass `Enter`/`Exit` traversal.
@@ -20,19 +20,26 @@
 //! - Tobias Achterberg, Daniel Junglas, Roland Wunderling (2012). Deterministic parallelization
 //!   through atomic task computation. US Patent 8,601,486 B2.
 
+pub mod basis;
 pub mod dag;
+pub mod derive;
 pub mod emit;
+pub mod leaf;
+pub mod remap;
 pub mod stitch;
+#[cfg(test)]
+mod stitch_tests;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use num_rational::BigRational;
-use num_traits::ToPrimitive as _;
 use thiserror::Error;
 
 use milp_core::model::{column, level, problem};
-use milp_core::{domain, exec, raw, scale};
+use milp_core::{domain, exec, scale};
 use milp_exact::number;
 use milp_lp::solver as lp_solver;
 
@@ -114,17 +121,17 @@ pub fn verify_prerequisites(
     execution: &exec::Execution,
     rescale: Option<&scale::Rescale>,
 ) -> Result<u64, ViprError> {
-    let proof_cap = match cfg.certified {
+    let proof_cap = match cfg.runtime.certified {
         types::CertifiedMode::On { proof_cap } => proof_cap,
         types::CertifiedMode::Off => return Ok(0),
     };
-    if cfg.presolve.enabled.is_on() {
+    if cfg.relaxation.presolve.enabled.is_on() {
         return Err(ViprError::PresolveEnabled);
     }
-    if cfg.cuts.policy.enabled.is_on() {
+    if cfg.relaxation.cuts.policy.enabled.is_on() {
         return Err(ViprError::CutsEnabled);
     }
-    if cfg.conflict.switches.clauses.is_on() {
+    if cfg.search.conflict.switches.clauses.is_on() {
         return Err(ViprError::ConflictClausesEnabled);
     }
     let _ = execution;
@@ -140,14 +147,14 @@ pub fn verify_prerequisites(
 #[derive(Clone, Debug)]
 pub(crate) struct BranchRecord {
     pub(crate) parent: Option<store::NodeId>,
-    pub(crate) asm_step: Option<dag::ProofStepId>,
+    pub(crate) asm_step: Option<basis::ProofStepId>,
     pub(crate) children: Option<[(store::NodeId, domain::Side); 2]>,
-    pub(crate) leaf_claim: Option<dag::ProvedClaim>,
-    pub(crate) active_bounds: dag::NodeActiveBounds,
+    pub(crate) leaf_claim: Option<basis::ProvedClaim>,
+    pub(crate) active_bounds: basis::NodeActiveBounds,
 }
 
 #[derive(Clone, Copy)]
-enum TreeFrame {
+pub(crate) enum TreeFrame {
     Enter(store::NodeId),
     Exit(store::NodeId),
 }
@@ -174,7 +181,7 @@ impl ViprRecorder {
     ) -> Result<Self, ViprError> {
         let proof_cap = verify_prerequisites(cfg, execution, rescale)?;
         let proof_dag = dag::ProofDag::from_problem(problem, active_level)?;
-        let initial_bounds = dag::NodeActiveBounds::from_dag(&proof_dag);
+        let initial_bounds = basis::NodeActiveBounds::from_dag(&proof_dag);
         let mut tree_nodes = BTreeMap::new();
         tree_nodes.insert(
             store::NodeId::ROOT,
@@ -209,7 +216,7 @@ impl ViprRecorder {
 
     /// Returns the active column bounds recorded for `node_id`.
     #[must_use]
-    pub fn node_bounds(&self, node_id: store::NodeId) -> Option<&dag::NodeActiveBounds> {
+    pub fn node_bounds(&self, node_id: store::NodeId) -> Option<&basis::NodeActiveBounds> {
         self.tree_nodes.get(&node_id).map(|rec| &rec.active_bounds)
     }
 
@@ -306,11 +313,11 @@ impl ViprRecorder {
         Ok(())
     }
 
-    /// Attaches an exact leaf [`dag::ProvedClaim`] to `node_id`.
+    /// Attaches an exact leaf [`basis::ProvedClaim`] to `node_id`.
     pub fn record_leaf(
         &mut self,
         node_id: store::NodeId,
-        claim: dag::ProvedClaim,
+        claim: basis::ProvedClaim,
     ) -> Result<(), ViprError> {
         let rec = self
             .tree_nodes
@@ -347,7 +354,7 @@ impl ViprRecorder {
     pub fn assume_gridded_cutoff(
         &mut self,
         incumbent_with_offset: &number::Rational,
-    ) -> Result<Option<(dag::ProofStepId, BigRational)>, ViprError> {
+    ) -> Result<Option<(basis::ProofStepId, BigRational)>, ViprError> {
         self.dag.assume_gridded_cutoff(incumbent_with_offset)
     }
 
@@ -386,7 +393,7 @@ impl ViprRecorder {
         &mut self,
         fragments: Vec<stitch::WorkerProofFragment>,
     ) -> Result<(), ViprError> {
-        stitch::stitch_epoch_fragments(&mut self.dag, &mut self.tree_nodes, fragments)
+        remap::stitch_epoch_fragments(&mut self.dag, &mut self.tree_nodes, fragments)
     }
 
     /// Discharges the recorded search tree iteratively up to [`store::NodeId::ROOT`],
@@ -404,7 +411,7 @@ impl ViprRecorder {
         &mut self,
         incumbent_values: Option<&[number::Rational]>,
         incumbent_active_value: Option<&number::Rational>,
-        fallback_root_claim: Option<&dag::ProvedClaim>,
+        fallback_root_claim: Option<&basis::ProvedClaim>,
     ) -> Result<Vec<u8>, ViprError> {
         let root_claim = self.collapse_tree_iteratively(store::NodeId::ROOT)?;
         let discharged = match root_claim {
@@ -436,8 +443,8 @@ impl ViprRecorder {
     fn collapse_tree_iteratively(
         &mut self,
         root: store::NodeId,
-    ) -> Result<Option<dag::ProvedClaim>, ViprError> {
-        let mut proved: BTreeMap<store::NodeId, Option<dag::ProvedClaim>> = BTreeMap::new();
+    ) -> Result<Option<basis::ProvedClaim>, ViprError> {
+        let mut proved: BTreeMap<store::NodeId, Option<basis::ProvedClaim>> = BTreeMap::new();
         let mut stack = vec![TreeFrame::Enter(root)];
 
         while let Some(frame) = stack.pop() {
@@ -502,593 +509,5 @@ impl ViprRecorder {
         }
 
         Ok(proved.remove(&root).flatten())
-    }
-}
-
-/// Shared immutable inputs for deriving an exact LP Farkas or dual-bound proof at one leaf.
-struct LeafDerivationInput<'a> {
-    problem: &'a problem::MipProblem,
-    active_level: level::Id,
-    basis: &'a dag::ProblemBasis,
-    cutoff: Option<&'a (dag::ProofStepId, BigRational)>,
-    cutoff_policy: CutoffUsage,
-}
-
-enum RawLeafResult<R> {
-    Absurd(R),
-    Bound { step: R, bound: BigRational },
-}
-
-/// Derives an exact assumption-free root [`dag::ProvedClaim`] without attaching a leaf claim
-/// to [`store::NodeId::ROOT`].
-pub(crate) fn derive_exact_root_claim_into_dag(
-    rec: &mut ViprRecorder,
-    problem: &problem::MipProblem,
-    active_level: level::Id,
-) -> Result<dag::ProvedClaim, ViprError> {
-    derive_claim_into_dag(
-        rec,
-        problem,
-        active_level,
-        store::NodeId::ROOT,
-        dag::StepScope::Global,
-        CutoffUsage::Disabled,
-    )
-}
-
-/// Derives an exact leaf [`dag::ProvedClaim`] for `node_id` directly inside `rec`.
-pub(crate) fn derive_exact_leaf_into_dag(
-    rec: &mut ViprRecorder,
-    problem: &problem::MipProblem,
-    active_level: level::Id,
-    node_id: store::NodeId,
-    cutoff_policy: CutoffUsage,
-) -> Result<dag::ProvedClaim, ViprError> {
-    let claim = derive_claim_into_dag(
-        rec,
-        problem,
-        active_level,
-        node_id,
-        dag::StepScope::Node(node_id),
-        cutoff_policy,
-    )?;
-    rec.record_leaf(node_id, claim.clone())?;
-
-    Ok(claim)
-}
-
-fn derive_claim_into_dag(
-    rec: &mut ViprRecorder,
-    problem: &problem::MipProblem,
-    active_level: level::Id,
-    node_id: store::NodeId,
-    scope: dag::StepScope,
-    cutoff_policy: CutoffUsage,
-) -> Result<dag::ProvedClaim, ViprError> {
-    let active_bounds = rec
-        .node_bounds(node_id)
-        .cloned()
-        .ok_or(ViprError::UnknownReference)?;
-    let basis = Arc::clone(rec.dag().basis());
-    let cutoff = rec.dag().active_cutoff();
-    let input = LeafDerivationInput {
-        problem,
-        active_level,
-        basis: &basis,
-        cutoff: cutoff.as_ref(),
-        cutoff_policy,
-    };
-    let mut sink = rec.dag_mut().scoped_sink(scope);
-    let raw = derive_exact_leaf_generic(&input, &active_bounds, &mut sink)?;
-    let claim = match raw {
-        RawLeafResult::Absurd(step) => dag::ProvedClaim::Absurd(step),
-        RawLeafResult::Bound { step, bound } => dag::ProvedClaim::Bound { step, bound },
-    };
-
-    Ok(claim)
-}
-
-/// Derives an exact leaf [`stitch::LocalClaim`] for `node_id` inside worker fragment `frag`.
-pub(crate) fn derive_exact_leaf_into_fragment(
-    frag: &mut stitch::WorkerProofFragment,
-    problem: &problem::MipProblem,
-    active_level: level::Id,
-    snap: &stitch::ViprEpochSnapshot,
-    active_bounds: &stitch::FragmentActiveBounds,
-    node_id: store::NodeId,
-    cutoff_policy: CutoffUsage,
-) -> Result<stitch::LocalClaim, ViprError> {
-    let input = LeafDerivationInput {
-        problem,
-        active_level,
-        basis: snap.basis(),
-        cutoff: snap.cutoff(),
-        cutoff_policy,
-    };
-    let mut sink = frag.sink(stitch::StepOwner::Node(node_id));
-    let raw = derive_exact_leaf_generic(&input, active_bounds, &mut sink)?;
-    let claim = match raw {
-        RawLeafResult::Absurd(step_ref) => stitch::LocalClaim::Absurd(step_ref),
-        RawLeafResult::Bound { step, bound } => stitch::LocalClaim::Bound { step, bound },
-    };
-    frag.record_leaf(node_id, claim.clone());
-
-    Ok(claim)
-}
-
-/// Derives a crossed-bound `Absurd` leaf inside worker fragment `frag` when node deltas crossed
-/// a variable domain before LP construction.
-pub(crate) fn derive_crossed_leaf_into_fragment(
-    frag: &mut stitch::WorkerProofFragment,
-    active_bounds: &stitch::FragmentActiveBounds,
-    node_id: store::NodeId,
-) -> Result<stitch::LocalClaim, ViprError> {
-    let mut sink = frag.sink(stitch::StepOwner::Node(node_id));
-    let step_ref = dag::derive_any_crossed_bound_with(active_bounds, &mut sink)?;
-    let claim = stitch::LocalClaim::Absurd(step_ref);
-    frag.record_leaf(node_id, claim.clone());
-
-    Ok(claim)
-}
-
-fn derive_exact_leaf_generic<S, B>(
-    input: &LeafDerivationInput<'_>,
-    active_bounds: &B,
-    sink: &mut S,
-) -> Result<RawLeafResult<S::Ref>, ViprError>
-where
-    S: dag::ProofSink,
-    B: dag::BoundTable<S::Ref>,
-{
-    let lvl = input
-        .problem
-        .objectives()
-        .level(input.active_level)
-        .ok_or(ViprError::InvalidLevel(input.active_level))?;
-    let obj = input
-        .problem
-        .objectives()
-        .objective(lvl.objective())
-        .ok_or(ViprError::InvalidLevel(input.active_level))?;
-
-    let mut builder = lp_solver::LpBuilder::new();
-    let mut vars = Vec::with_capacity(input.problem.columns().len());
-    for (col_id, col_def) in input.problem.columns().iter() {
-        let mut lo = match col_def.lower() {
-            column::Side::Finite(v) => domain::Endpoint::Finite(v),
-            column::Side::Free => domain::Endpoint::Free,
-        };
-        let mut hi = match col_def.upper() {
-            column::Side::Finite(v) => domain::Endpoint::Finite(v),
-            column::Side::Free => domain::Endpoint::Free,
-        };
-        if let Some((_, val)) = active_bounds.lower_bound(col_id.slot())
-            && let Some(v) = val.to_integer().to_i64()
-        {
-            lo = match lo {
-                domain::Endpoint::Free => domain::Endpoint::Finite(v),
-                domain::Endpoint::Finite(cur) => domain::Endpoint::Finite(cur.max(v)),
-            };
-        }
-        if let Some((_, val)) = active_bounds.upper_bound(col_id.slot())
-            && let Some(v) = val.to_integer().to_i64()
-        {
-            hi = match hi {
-                domain::Endpoint::Free => domain::Endpoint::Finite(v),
-                domain::Endpoint::Finite(cur) => domain::Endpoint::Finite(cur.min(v)),
-            };
-        }
-        match builder.add_var(lo, hi) {
-            Ok(v) => vars.push(v),
-            Err(err) => {
-                if let Ok(step) = dag::derive_crossed_bound_with(active_bounds, col_id.slot(), sink)
-                {
-                    return Ok(RawLeafResult::Absurd(step));
-                }
-                return Err(err.into());
-            }
-        }
-    }
-
-    let mut row_map = Vec::with_capacity(input.problem.rows().len());
-    for (row_id, row_def) in input.problem.rows().iter() {
-        let terms: Vec<(lp_solver::Var, i64)> = row_def
-            .terms()
-            .iter()
-            .filter(|&&(_, c)| c != 0)
-            .filter_map(|&(c, coeff)| vars.get(c.slot()).copied().map(|v| (v, coeff)))
-            .collect();
-        if terms.is_empty() {
-            if !row_def.domain_range().contains(0) {
-                let step = dag::derive_unreachable_row_with(
-                    input.basis,
-                    input.problem,
-                    active_bounds,
-                    row_id,
-                    sink,
-                )?;
-                return Ok(RawLeafResult::Absurd(step));
-            }
-            continue;
-        }
-        match builder.add_row(terms, row_def.domain_range()) {
-            Ok(r) => row_map.push((r, row_id)),
-            Err(lp_solver::LpError::UnreachableRow | lp_solver::LpError::CrossedRange) => {
-                let step = dag::derive_unreachable_row_with(
-                    input.basis,
-                    input.problem,
-                    active_bounds,
-                    row_id,
-                    sink,
-                )?;
-                return Ok(RawLeafResult::Absurd(step));
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-
-    let obj_terms: Vec<(lp_solver::Var, i64)> = obj
-        .terms()
-        .iter()
-        .filter(|&&(_, c)| c != 0)
-        .filter_map(|&(c, coeff)| vars.get(c.slot()).copied().map(|v| (v, coeff)))
-        .collect();
-    builder.set_objective(raw::RawSense::Minimize, obj_terms)?;
-
-    let opts = lp_solver::LpOptions::new()
-        .with_presolve(lp_solver::PresolveMode::Off)
-        .with_polish(lp_solver::PolishMode::Auto);
-    let mut lp = match builder.build_with_options(opts) {
-        Ok(lp) => lp,
-        Err(lp_solver::LpError::UnreachableRow | lp_solver::LpError::CrossedRange) => {
-            for &(_, row_id) in &row_map {
-                if let Ok(step) = dag::derive_unreachable_row_with(
-                    input.basis,
-                    input.problem,
-                    active_bounds,
-                    row_id,
-                    sink,
-                ) {
-                    return Ok(RawLeafResult::Absurd(step));
-                }
-            }
-            return Err(lp_solver::LpError::UnreachableRow.into());
-        }
-        Err(err) => return Err(err.into()),
-    };
-    let lp_out = lp.solve()?;
-
-    match lp_out.verdict() {
-        lp_solver::LpVerdict::Infeasible => {
-            let farkas = lp_out.farkas().ok_or(ViprError::NonContradictoryFarkas)?;
-            let mut mults = Vec::with_capacity(farkas.multipliers().len());
-            for (r, m) in farkas.multipliers() {
-                if let Some(&(_, pid)) = row_map.get(r.index()) {
-                    mults.push((pid, m.clone()));
-                }
-            }
-            let step =
-                dag::derive_farkas_with(input.basis, input.problem, active_bounds, &mults, sink)?;
-
-            Ok(RawLeafResult::Absurd(step))
-        }
-        lp_solver::LpVerdict::Optimal => {
-            let mut duals = Vec::new();
-            if let Some(d_iter) = lp_out.duals() {
-                for (r, d) in d_iter {
-                    if !d.is_zero()
-                        && let Some(&(_, pid)) = row_map.get(r.index())
-                    {
-                        duals.push((pid, d.clone()));
-                    }
-                }
-            }
-            let (bound_step, bound) = dag::derive_dual_bound_with(
-                input.basis,
-                input.problem,
-                active_bounds,
-                &duals,
-                sink,
-            )?;
-            if input.cutoff_policy == CutoffUsage::Allowed
-                && let Some(&(cutoff_step, ref cutoff_rhs)) = input.cutoff
-                && &bound > cutoff_rhs
-            {
-                let absurd_step = dag::derive_cutoff_absurd_with(
-                    bound_step,
-                    &bound,
-                    cutoff_step,
-                    cutoff_rhs,
-                    sink,
-                )?;
-                return Ok(RawLeafResult::Absurd(absurd_step));
-            }
-
-            Ok(RawLeafResult::Bound {
-                step: bound_step,
-                bound,
-            })
-        }
-        lp_solver::LpVerdict::Unbounded => Err(ViprError::NonCertifiableLeafLp("Unbounded")),
-        lp_solver::LpVerdict::InfeasibleOrUnbounded => {
-            Err(ViprError::NonCertifiableLeafLp("InfeasibleOrUnbounded"))
-        }
-        lp_solver::LpVerdict::PivotLimit => Err(ViprError::NonCertifiableLeafLp("PivotLimit")),
-        lp_solver::LpVerdict::WorkLimit => Err(ViprError::NonCertifiableLeafLp("WorkLimit")),
-        lp_solver::LpVerdict::Cancelled => Err(ViprError::NonCertifiableLeafLp("Cancelled")),
-        lp_solver::LpVerdict::Unsolved | _ => Err(ViprError::NonCertifiableLeafLp("Unsolved")),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use num_bigint::BigInt;
-    use num_rational::BigRational;
-
-    use milp_core::model::{builder, column, level, row};
-    use milp_core::{clock, exec, scale};
-    use milp_exact::number;
-    use milp_format::vipr as format_vipr;
-
-    use crate::config::{self, types};
-    use crate::node::store;
-    use crate::vipr;
-    use crate::vipr::{dag, emit};
-
-    #[test]
-    fn prerequisites_accept_multiworker_and_reject_presolve_cuts_clauses_and_non_identity_scale() {
-        let mut cfg = config::EngineConfig::certified();
-        assert!(vipr::verify_prerequisites(&cfg, &exec::Execution::Inline, None).is_ok());
-
-        let workers4 = exec::WorkerCount::new(4).unwrap();
-        let ded4 = exec::Execution::Dedicated(workers4);
-        assert!(vipr::verify_prerequisites(&cfg, &ded4, None).is_ok());
-
-        let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(
-            exec::WorkerCount::new(2).unwrap(),
-        ))
-        .unwrap();
-        let pool_exec = exec::Execution::Pool {
-            pool,
-            workers: workers4,
-        };
-        assert!(vipr::verify_prerequisites(&cfg, &pool_exec, None).is_ok());
-
-        cfg.presolve.enabled = types::FeatureSwitch::On;
-        assert!(matches!(
-            vipr::verify_prerequisites(&cfg, &exec::Execution::Inline, None),
-            Err(vipr::ViprError::PresolveEnabled)
-        ));
-
-        cfg.presolve.enabled = types::FeatureSwitch::Off;
-        cfg.cuts.policy.enabled = types::FeatureSwitch::On;
-        assert!(matches!(
-            vipr::verify_prerequisites(&cfg, &exec::Execution::Inline, None),
-            Err(vipr::ViprError::CutsEnabled)
-        ));
-
-        cfg.cuts.policy.enabled = types::FeatureSwitch::Off;
-        cfg.conflict.switches.clauses = types::FeatureSwitch::On;
-        assert!(matches!(
-            vipr::verify_prerequisites(&cfg, &exec::Execution::Inline, None),
-            Err(vipr::ViprError::ConflictClausesEnabled)
-        ));
-
-        cfg.conflict.switches.clauses = types::FeatureSwitch::Off;
-        let non_id = scale::Rescale::new(vec![number::Rational::from(2)], Vec::new());
-        assert!(matches!(
-            vipr::verify_prerequisites(&cfg, &ded4, Some(&non_id)),
-            Err(vipr::ViprError::NonIdentityScaling)
-        ));
-    }
-
-    #[test]
-    fn deep_chain_25000_emits_and_passes_vipr_checker_without_stack_overflow() {
-        // min x s.t. 2x >= 1, x in [0, 30000] integer.
-        // Construct a 25,000-deep linear derivation chain + branch unsplit and verify with Checker!
-        let mut b = builder::Builder::new();
-        let x = b
-            .add_column(column::Column::bounded(0, 30_000, column::Integrality::Integer).unwrap())
-            .unwrap();
-        let r0 = b
-            .add_row(row::Row::at_least(
-                vec![(x, 2)],
-                1,
-                row::Origin::Model(row::Tag::new(0)),
-            ))
-            .unwrap();
-        let obj = b.objective(vec![(x, 1)]).unwrap();
-        b.level(level::Level::new(
-            obj,
-            0,
-            Some(1),
-            level::Rule::Exact,
-            None,
-            level::Position::Last,
-        ))
-        .unwrap();
-        let problem = b.build();
-
-        let mut proof_dag = dag::ProofDag::from_problem(&problem, level::Id::new(0)).unwrap();
-        let active = dag::NodeActiveBounds::from_dag(&proof_dag);
-        let base_claim = proof_dag
-            .derive_dual_bound_leaf(
-                &problem,
-                &active,
-                &[(r0, number::Rational::new(1, 2).unwrap())],
-            )
-            .unwrap();
-        let mut cur = base_claim.step();
-        let half = BigRational::new(BigInt::from(1), BigInt::from(2));
-        let one = BigRational::from_integer(BigInt::from(1));
-
-        // 25,000 chained steps: each copies the previous bound via `lin (cur, 1)`.
-        for _ in 0..25_000_usize {
-            cur = proof_dag
-                .push(dag::ProofNodeKind::Linear {
-                    constraint: dag::ViprConstraintSpec::objective_at_least(one.clone()),
-                    terms: vec![(cur, one.clone())],
-                })
-                .unwrap();
-        }
-        let _ = half;
-        let final_claim = dag::ProvedClaim::Bound {
-            step: cur,
-            bound: one.clone(),
-        };
-        let witness = [(0_usize, one)];
-        let bytes =
-            emit::emit_vipr_bytes(&proof_dag, Some(&final_claim), Some(&witness), 1 << 28).unwrap();
-        let text = String::from_utf8(bytes).unwrap();
-        assert_eq!(
-            format_vipr::checker::Checker::new(&text).check(),
-            format_vipr::checker::Verdict::Accepted
-        );
-    }
-
-    #[test]
-    fn gridded_cutoff_discharge_verifies_under_infeasible_and_work_limit_stops() {
-        let mut b = builder::Builder::new();
-        let x = b.add_column(column::Column::binary().unwrap()).unwrap();
-        let _r0 = b
-            .add_row(row::Row::at_least(
-                vec![(x, 2)],
-                1,
-                row::Origin::Model(row::Tag::new(0)),
-            ))
-            .unwrap();
-        let obj = b.objective(vec![(x, 2)]).unwrap();
-        b.level(level::Level::new(
-            obj,
-            0,
-            Some(2),
-            level::Rule::Exact,
-            None,
-            level::Position::Last,
-        ))
-        .unwrap();
-        let problem = b.build();
-
-        let cfg = config::EngineConfig::certified();
-        let mut rec = vipr::ViprRecorder::new(
-            &problem,
-            level::Id::new(0),
-            &cfg,
-            &exec::Execution::Inline,
-            None,
-        )
-        .unwrap();
-
-        // Suppose incumbent x = 1 has objective 2, and gridded cutoff premise 2x <= 0 was assumed.
-        let inc_val = number::Rational::from(2);
-        let (cutoff_asm, _) = rec
-            .dag_mut()
-            .assume_gridded_cutoff(&inc_val)
-            .unwrap()
-            .unwrap();
-        let r0_step = dag::ProofStepId::new(2);
-        let absurd = rec
-            .dag_mut()
-            .push(dag::ProofNodeKind::Linear {
-                constraint: dag::ViprConstraintSpec::absurd(),
-                terms: vec![
-                    (r0_step, BigRational::from_integer(BigInt::from(1))),
-                    (cutoff_asm, BigRational::from_integer(BigInt::from(-1))),
-                ],
-            })
-            .unwrap();
-        rec.record_leaf(store::NodeId::ROOT, dag::ProvedClaim::Absurd(absurd))
-            .unwrap();
-
-        let bytes = rec
-            .finish_and_emit(Some(&[number::Rational::from(1)]), Some(&inc_val))
-            .unwrap();
-        let text = String::from_utf8(bytes).unwrap();
-        assert_eq!(
-            format_vipr::checker::Checker::new(&text).check(),
-            format_vipr::checker::Verdict::Accepted
-        );
-    }
-
-    #[test]
-    fn deep_binary_tree_21000_discharges_iteratively_without_stack_overflow() {
-        let mut b = builder::Builder::new();
-        let x = b
-            .add_column(column::Column::bounded(0, 30_000, column::Integrality::Integer).unwrap())
-            .unwrap();
-        let r0 = b
-            .add_row(row::Row::at_least(
-                vec![(x, 2)],
-                1,
-                row::Origin::Model(row::Tag::new(0)),
-            ))
-            .unwrap();
-        let obj = b.objective(vec![(x, 1)]).unwrap();
-        b.level(level::Level::new(
-            obj,
-            0,
-            Some(1),
-            level::Rule::Exact,
-            None,
-            level::Position::Last,
-        ))
-        .unwrap();
-        let problem = b.build();
-
-        let cfg = config::EngineConfig::certified();
-        let mut rec = vipr::ViprRecorder::new(
-            &problem,
-            level::Id::new(0),
-            &cfg,
-            &exec::Execution::Inline,
-            None,
-        )
-        .unwrap();
-
-        let mut cur = store::NodeId::ROOT;
-        let mut next_seq = 1_u64;
-        for depth in 0..21_000_i64 {
-            let down_id = store::NodeId::new(clock::WorkerId::MAIN, next_seq);
-            next_seq += 1;
-            let up_id = store::NodeId::new(clock::WorkerId::MAIN, next_seq);
-            next_seq += 1;
-            let split_at = depth.min(29_999);
-            rec.record_branch(cur, x, split_at, down_id, up_id).unwrap();
-
-            // Close down_id with a dual bound leaf >= 1; continue spine along up_id.
-            let active = rec.node_bounds(down_id).unwrap().clone();
-            let leaf = rec
-                .dag_mut()
-                .derive_dual_bound_leaf(
-                    &problem,
-                    &active,
-                    &[(r0, number::Rational::new(1, 2).unwrap())],
-                )
-                .unwrap();
-            rec.record_leaf(down_id, leaf).unwrap();
-            cur = up_id;
-        }
-        let active_tail = rec.node_bounds(cur).unwrap().clone();
-        let tail_leaf = rec
-            .dag_mut()
-            .derive_dual_bound_leaf(
-                &problem,
-                &active_tail,
-                &[(r0, number::Rational::new(1, 2).unwrap())],
-            )
-            .unwrap();
-        rec.record_leaf(cur, tail_leaf).unwrap();
-
-        let bytes = rec
-            .finish_and_emit(
-                Some(&[number::Rational::from(1)]),
-                Some(&number::Rational::from(1)),
-            )
-            .unwrap();
-        let text = String::from_utf8(bytes).unwrap();
-        assert_eq!(
-            format_vipr::checker::Checker::new(&text).check(),
-            format_vipr::checker::Verdict::Accepted
-        );
     }
 }

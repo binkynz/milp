@@ -71,29 +71,29 @@ const _: fn() = || {
     assert_send_sync::<node::state::IncumbentState>();
     assert_send_sync::<node::state::WorkerEpochOutput>();
     assert_send_sync::<node::state::SharedState>();
-    assert_send::<node::state::WorkerState>();
+    assert_send::<node::worker::WorkerState>();
     assert_send_sync::<node::store::NodeStore>();
     assert_send_sync::<node::store::NodeRecord>();
     assert_send_sync::<node::store::PausedTask>();
     assert_send_sync::<node::conflict::ConflictClauseStore>();
-    assert_send_sync::<node::conflict::DomainTrail>();
-    assert_send_sync::<node::conflict::ConflictAnalyzer>();
+    assert_send_sync::<node::trail::DomainTrail>();
+    assert_send_sync::<node::learn::ConflictAnalyzer>();
     assert_send_sync::<node::branch::BranchScheduler>();
-    assert_send_sync::<node::branch::PseudocostTable>();
+    assert_send_sync::<node::pseudocost::PseudocostTable>();
 
     assert_send_sync::<primal::rounding::Rounding>();
-    assert_send_sync::<primal::rounding::ShiftPropagate>();
+    assert_send_sync::<primal::shift::ShiftPropagate>();
     assert_send_sync::<primal::jump::FeasibilityJump>();
     assert_send_sync::<primal::jump::CutoffJump>();
     assert_send_sync::<primal::jump::Breakout>();
     assert_send_sync::<primal::dive::DivingDriver>();
-    assert_send_sync::<primal::dive::RootSprint>();
+    assert_send_sync::<primal::sprint::RootSprint>();
     assert_send_sync::<primal::pump::FeasibilityPump>();
     assert_send_sync::<primal::submip::SubMipRunner>();
     assert_send::<primal::submip::SubMipSession>();
 
     assert_send_sync::<schedule::PolicyState>();
-    assert_send_sync::<schedule::EpochPlan>();
+    assert_send_sync::<schedule::epoch::EpochPlan>();
     assert_send_sync::<schedule::RootHeurPlan>();
     assert_send_sync::<schedule::heuristics::HeuristicManager>();
     assert_send_sync::<schedule::heuristics::HeuristicDelta>();

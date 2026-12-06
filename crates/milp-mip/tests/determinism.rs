@@ -327,7 +327,7 @@ fn dedicated_four_workers_is_bit_exact_repeatable_across_five_runs() {
     let mut cfg = config::EngineConfig::default().with_execution(types::ExecutionMode::Dedicated(
         types::WorkerCount::new(4).unwrap(),
     ));
-    cfg.work.slice.epoch_slice = types::PositiveWork::new(64).unwrap();
+    cfg.control.work.slice.epoch_slice = types::PositiveWork::new(64).unwrap();
 
     let first = solve::solve(Arc::clone(&prob), &cfg).unwrap();
     let baseline = run_signature(&first);
@@ -347,7 +347,7 @@ fn dedicated_four_workers_is_bit_exact_repeatable_across_five_runs() {
 fn thread_pool_four_workers_is_bit_exact_repeatable_across_five_runs() {
     let prob = build_branching_knapsack(14);
     let mut cfg = config::EngineConfig::default();
-    cfg.work.slice.epoch_slice = types::PositiveWork::new(64).unwrap();
+    cfg.control.work.slice.epoch_slice = types::PositiveWork::new(64).unwrap();
 
     let workers = exec::WorkerCount::new(4).unwrap();
     let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(workers)).unwrap();
@@ -390,7 +390,7 @@ fn parity_one_worker_vs_four_workers_zero_wrong_across_problem_classes() {
     let mut cfg_w4 = config::EngineConfig::default().with_execution(
         types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap()),
     );
-    cfg_w4.work.slice.epoch_slice = types::PositiveWork::new(64).unwrap();
+    cfg_w4.control.work.slice.epoch_slice = types::PositiveWork::new(64).unwrap();
 
     // 1. Branching knapsack MILP.
     let knap = build_branching_knapsack(14);
@@ -422,9 +422,9 @@ fn parity_one_worker_vs_four_workers_zero_wrong_across_problem_classes() {
     // 4. Lazy-family MIP (disable presolve so lazy family cuts remain active across search).
     let lazy_prob = build_lazy_family_mip();
     let mut cfg_lazy_1 = cfg_w1;
-    cfg_lazy_1.presolve = config::PresolveConfig::off();
+    cfg_lazy_1.relaxation.presolve = config::PresolveConfig::off();
     let mut cfg_lazy_4 = cfg_w4;
-    cfg_lazy_4.presolve = config::PresolveConfig::off();
+    cfg_lazy_4.relaxation.presolve = config::PresolveConfig::off();
 
     let r1_lazy = solve::solve(Arc::clone(&lazy_prob), &cfg_lazy_1).unwrap();
     let r4_lazy = solve::solve(Arc::clone(&lazy_prob), &cfg_lazy_4).unwrap();
@@ -516,14 +516,14 @@ fn parity_tree_memory_limit_halts_cleanly_on_w1_and_w4() {
     let tiny_mem = types::TreeMemoryLimit::new(types::TreeMemoryLimit::MIN).unwrap();
 
     let mut cfg1 = config::EngineConfig::without_heuristics().with_tree_memory_limit(tiny_mem);
-    cfg1.presolve = config::PresolveConfig::off();
-    cfg1.cuts = config::CutConfig::off();
-    cfg1.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
+    cfg1.relaxation.presolve = config::PresolveConfig::off();
+    cfg1.relaxation.cuts = config::CutConfig::off();
+    cfg1.control.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
 
     let mut cfg4 = cfg1.with_execution(types::ExecutionMode::Dedicated(
         types::WorkerCount::new(4).unwrap(),
     ));
-    cfg4.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
+    cfg4.control.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
 
     let out1 = solve::solve(Arc::clone(&prob), &cfg1).unwrap();
     let out4 = solve::solve(Arc::clone(&prob), &cfg4).unwrap();
@@ -550,9 +550,9 @@ fn parity_tree_memory_limit_halts_cleanly_on_w1_and_w4() {
 fn strict_prefix_invariance_and_cancel_token_stop() {
     let prob = build_deep_branching_pigeonhole(16);
     let mut base = config::EngineConfig::without_heuristics();
-    base.presolve = config::PresolveConfig::off();
-    base.cuts = config::CutConfig::off();
-    base.work.slice.epoch_slice = types::PositiveWork::new(32).unwrap();
+    base.relaxation.presolve = config::PresolveConfig::off();
+    base.relaxation.cuts = config::CutConfig::off();
+    base.control.work.slice.epoch_slice = types::PositiveWork::new(32).unwrap();
 
     let limit_l = 4_096_u64;
     let cfg_l1 = base.with_work_limit(Some(limit_l));
@@ -576,7 +576,8 @@ fn strict_prefix_invariance_and_cancel_token_stop() {
 
     // Dedicated(4) with 4_096 vs 8_192 must also satisfy strict prefix invariance & repeatability.
     let mut par_cfg = base;
-    par_cfg.execution = types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap());
+    par_cfg.runtime.execution =
+        types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap());
     let par_l1_a = solve::solve_with(
         Arc::clone(&prob),
         &par_cfg.with_work_limit(Some(4_096)),
@@ -832,7 +833,7 @@ fn parallel_workers_4_vipr_verifies_and_is_byte_exact_deterministic() {
     let mut base_cfg = config::EngineConfig::certified().with_execution(
         types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap()),
     );
-    base_cfg.work.slice.epoch_slice = types::PositiveWork::new(64).unwrap();
+    base_cfg.control.work.slice.epoch_slice = types::PositiveWork::new(64).unwrap();
 
     // (a) Multi-node branching optimal MILP across Dedicated(4) repeated runs & Pool(2 threads, 4 workers).
     let opt_prob = build_deep_branching_pigeonhole(8);
@@ -1052,7 +1053,7 @@ fn certified_vipr_gap_closed_open_leaves_tight_range() {
     let mut cfg4 = config::EngineConfig::certified().with_execution(
         types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap()),
     );
-    cfg4.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
+    cfg4.control.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
     let cfg1 = config::EngineConfig::certified();
 
     // Gap-closed stop leaving open frontier nodes in non-gridded and gridded MIPs:
@@ -1129,11 +1130,11 @@ fn certified_vipr_strong_branch_prune_emits_infeas() {
     let workers4 = exec::WorkerCount::new(4).unwrap();
     let ded_exec = exec::Execution::Dedicated(workers4);
     let mut sb_cfg1 = config::EngineConfig::certified();
-    sb_cfg1.branch.lookahead.cap = types::LookaheadCap::new(4).unwrap();
+    sb_cfg1.search.branch.lookahead.cap = types::LookaheadCap::new(4).unwrap();
     let mut sb_cfg4 = sb_cfg1.with_execution(types::ExecutionMode::Dedicated(
         types::WorkerCount::new(4).unwrap(),
     ));
-    sb_cfg4.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
+    sb_cfg4.control.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
 
     // Strong-branching BranchChoice::Prune (both sides infeasible at root):
     // 2*x0 <= 1, 2*x0 >= 1, 2*x1 <= 1, 2*x1 >= 1, x0, x1 in {0, 1}.
@@ -1209,7 +1210,7 @@ fn certified_vipr_large_memory_limit_fallback_is_deterministic() {
     let mut cfg4 = config::EngineConfig::certified().with_execution(
         types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap()),
     );
-    cfg4.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
+    cfg4.control.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
 
     // Large-tree MemoryLimit (> 256 open leaves) triggers root fallback cleanly & deterministically.
     // Independent pairs `2*x_i + 2*y_i >= 1` (min sum(x_i + y_i), grid = None) increase LP lower
@@ -1253,8 +1254,8 @@ fn certified_vipr_large_memory_limit_fallback_is_deterministic() {
     let large_prob = Arc::new(wide_mb.build());
     let mut large_mem_cfg =
         cfg4.with_tree_memory_limit(types::TreeMemoryLimit::new(160 * 1024).unwrap());
-    large_mem_cfg.memory.soft_per_mille = types::PerMille::new(1_000).unwrap();
-    large_mem_cfg.memory.warm_retention = types::WarmBasisPolicy::Never;
+    large_mem_cfg.control.memory.soft_per_mille = types::PerMille::new(1_000).unwrap();
+    large_mem_cfg.control.memory.warm_retention = types::WarmBasisPolicy::Never;
     let large_mem_ded =
         solve::solve_with(Arc::clone(&large_prob), &large_mem_cfg, ded_exec, None).unwrap();
     let large_mem_pool =
@@ -1288,7 +1289,7 @@ fn certified_vipr_deep_parallel_tree_verifies_and_matches() {
     let mut cfg4 = config::EngineConfig::certified().with_execution(
         types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap()),
     );
-    cfg4.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
+    cfg4.control.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
 
     // Genuine multi-worker deep-tree certified solve with tight VIPR verification & parity.
     let deep_solve_prob = build_deep_branching_pigeonhole(12);
@@ -1331,8 +1332,8 @@ fn certified_vipr_pending_sb_and_paused_cutoff_pruning() {
     let mut cfg4 = config::EngineConfig::certified().with_execution(
         types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap()),
     );
-    cfg4.branch.lookahead.cap = types::LookaheadCap::new(4).unwrap();
-    cfg4.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
+    cfg4.search.branch.lookahead.cap = types::LookaheadCap::new(4).unwrap();
+    cfg4.control.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
 
     // 2*x0 + 2*x1 >= 1, 2*x0 + 2*x2 >= 1, x_i in {0, 1}.
     // Root branches on x0: down child (x0=0) has 2 fractional candidates (triggering pending_sb),
@@ -1416,20 +1417,20 @@ fn restarts_parallel_shallow_sb_and_relative_drop_lex_are_deterministic() {
         types::RestartScope::RestartRoot,
     ] {
         let mut restart_cfg = config::EngineConfig::default();
-        restart_cfg.restart.rule = types::RestartRule::Bounded {
+        restart_cfg.control.restart.rule = types::RestartRule::Bounded {
             max_restarts: 4,
             cooldown_nodes: 2,
             min_fixings: 1,
         };
-        restart_cfg.restart.scope = scope;
-        restart_cfg.work.slice.epoch_slice = types::PositiveWork::new(512).unwrap();
+        restart_cfg.control.restart.scope = scope;
+        restart_cfg.control.work.slice.epoch_slice = types::PositiveWork::new(512).unwrap();
         restart_cfg = restart_cfg.with_work_limit(Some(256_000));
 
         let inline_restart = solve::solve(Arc::clone(&prob), &restart_cfg).unwrap();
         let mut par_restart_cfg = restart_cfg.with_execution(types::ExecutionMode::Dedicated(
             types::WorkerCount::new(4).unwrap(),
         ));
-        par_restart_cfg.branch.lookahead.cap = types::LookaheadCap::new(4).unwrap();
+        par_restart_cfg.search.branch.lookahead.cap = types::LookaheadCap::new(4).unwrap();
         let par_a = solve::solve_with(
             Arc::clone(&prob),
             &par_restart_cfg,
@@ -1504,4 +1505,111 @@ fn restarts_parallel_shallow_sb_and_relative_drop_lex_are_deterministic() {
     if lex_out.status.stop_reason == solve::StopReason::WorkLimit {
         assert_ne!(lex_out.status.verdict, solve::LevelVerdict::Optimal);
     }
+}
+
+#[test]
+fn full_default_prefix_invariance_and_restart_root_incumbent() {
+    // 1. Default config (presolve + heuristics + cuts) must satisfy L vs 2*L prefix invariance
+    //    on both a pure-LP and a branching knapsack.
+    let mut lp_b = builder::Builder::new();
+    let x = lp_b
+        .column_domain(
+            domain::Bounds::new(0, 100).unwrap(),
+            column::Integrality::Continuous,
+        )
+        .unwrap();
+    let y = lp_b
+        .column_domain(
+            domain::Bounds::new(0, 100).unwrap(),
+            column::Integrality::Continuous,
+        )
+        .unwrap();
+    lp_b.row_domain(
+        vec![(x, 1), (y, 2)],
+        domain::Range::AtMost(80),
+        row::Origin::Model(row::Tag::new(0)),
+    )
+    .unwrap();
+    lp_b.row_domain(
+        vec![(x, 3), (y, 1)],
+        domain::Range::AtMost(90),
+        row::Origin::Model(row::Tag::new(1)),
+    )
+    .unwrap();
+    let lp_obj = lp_b.objective(vec![(x, -5), (y, -4)]).unwrap();
+    lp_b.level(level::Level::new(
+        lp_obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let lp_prob = Arc::new(lp_b.build());
+    let lp_l1 = solve::solve(
+        Arc::clone(&lp_prob),
+        &config::EngineConfig::default().with_work_limit(Some(4_096)),
+    )
+    .unwrap();
+    let lp_l2 = solve::solve(
+        Arc::clone(&lp_prob),
+        &config::EngineConfig::default().with_work_limit(Some(8_192)),
+    )
+    .unwrap();
+    if let (Some(Some(b1)), Some(Some(b2))) = (
+        lp_l1.levels.dual_bounds.first(),
+        lp_l2.levels.dual_bounds.first(),
+    ) {
+        assert!(b2 >= b1);
+    }
+
+    let mip_prob = build_branching_knapsack(18);
+    let mip_l1 = solve::solve(
+        Arc::clone(&mip_prob),
+        &config::EngineConfig::default().with_work_limit(Some(8_192)),
+    )
+    .unwrap();
+    let mip_l2 = solve::solve(
+        Arc::clone(&mip_prob),
+        &config::EngineConfig::default().with_work_limit(Some(16_384)),
+    )
+    .unwrap();
+    assert!(mip_l2.metrics.total_ticks().get() >= mip_l1.metrics.total_ticks().get());
+    if let (Some(Some(b1)), Some(Some(b2))) = (
+        mip_l1.levels.dual_bounds.first(),
+        mip_l2.levels.dual_bounds.first(),
+    ) {
+        assert!(b2 >= b1);
+    }
+
+    // 2. RestartRoot must retain the best incumbent snapshot after clearing root/open nodes.
+    let mut restart_cfg = config::EngineConfig::default();
+    restart_cfg.control.restart.rule = types::RestartRule::Bounded {
+        max_restarts: 2,
+        cooldown_nodes: 1,
+        min_fixings: 1,
+    };
+    restart_cfg.control.restart.scope = types::RestartScope::RestartRoot;
+    restart_cfg.control.work.slice.epoch_slice = types::PositiveWork::new(256).unwrap();
+    let out = solve::solve(build_branching_knapsack(14), &restart_cfg).unwrap();
+    assert_eq!(out.status.verdict, solve::LevelVerdict::Optimal);
+    assert!(out.witnesses.incumbent.is_some());
+}
+
+#[cfg(feature = "vipr")]
+#[test]
+fn certified_early_presolve_exit_emits_checker_accepted_vipr() {
+    let prob = build_branching_knapsack(12);
+    let cfg = config::EngineConfig::certified();
+    let cancel = clock::CancelToken::new();
+    cancel.cancel();
+    let out = solve::solve_with(prob, &cfg, exec::Execution::Inline, Some(&cancel)).unwrap();
+    assert_eq!(out.status.stop_reason, solve::StopReason::Cancelled);
+    let proof = out
+        .witnesses
+        .vipr_proof
+        .as_deref()
+        .expect("certified early exit must emit valid VIPR proof");
+    let _ = assert_vipr_accepted(proof);
 }

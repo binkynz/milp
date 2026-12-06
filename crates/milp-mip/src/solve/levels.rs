@@ -1,0 +1,641 @@
+//! Multi-level lexicographic scheduling, hold tightening, and component outcome aggregation.
+
+use std::sync::Arc;
+
+use milp_core::model::{column, level, problem};
+use milp_core::{check, clock, domain, exec, raw};
+use milp_exact::number;
+use milp_lp::solver as lp_solver;
+
+use crate::config;
+use crate::metrics;
+use crate::node::state;
+
+use crate::solve::{self, holds};
+
+pub(crate) fn solve_components_with_observer(
+    components: &[holds::ComponentInput],
+    cfg: &config::EngineConfig,
+    opts: &solve::SolveOptions,
+    mut observer: Option<&mut dyn solve::ProgressObserver>,
+) -> Result<solve::SolveOutcome, solve::LexError> {
+    let first_comp = components
+        .first()
+        .ok_or(solve::LexError::InvalidComponents)?;
+    let level_defs: Vec<(level::Id, level::Level)> = first_comp
+        .problem
+        .objectives()
+        .levels()
+        .map(|(id, lvl)| (id, *lvl))
+        .collect();
+    if level_defs.is_empty() {
+        return Err(solve::LexError::NoLevels);
+    }
+    for comp in components {
+        if comp.problem.objectives().levels().count() != level_defs.len() {
+            return Err(solve::LexError::InvalidComponents);
+        }
+    }
+
+    let base_execution = match &opts.runtime.execution {
+        Some(ex) => ex.clone(),
+        None => cfg
+            .runtime
+            .execution
+            .to_core_execution()
+            .map_err(solve::SolveError::from)?,
+    };
+    let solve_id = match &base_execution {
+        exec::Execution::Pool { pool, .. } => pool.next_solve_id(),
+        _ => exec::SolveId::new(1),
+    };
+
+    let mut hold_table = holds::HoldTable::new(level_defs.len(), components.len());
+    let mut handoffs = vec![holds::WarmStartHandoff::new(); components.len()];
+    let mut comp_incumbents: Vec<Option<state::IncumbentState>> = vec![None; components.len()];
+    if components.len() == 1
+        && let Some(ref init_inc) = opts.runtime.initial_incumbent
+        && let Some(slot) = comp_incumbents.first_mut()
+    {
+        *slot = Some(init_inc.clone());
+    }
+    let mut level_records = Vec::with_capacity(level_defs.len());
+    let mut dual_bounds = Vec::with_capacity(level_defs.len());
+    let mut agg_metrics = metrics::SearchMetrics::new(
+        cfg.control.work.family_weights(),
+        cfg.search.heur.pace.lp_floor.get(),
+    );
+    let mut level0_root_dual: Option<number::Rational> = None;
+
+    #[cfg(feature = "vipr")]
+    let mut last_vipr_proof: Option<Vec<u8>> = None;
+
+    let coordinator_drv = solve::EpochCoordinator::new();
+    let mut final_verdict = solve::LevelVerdict::Optimal;
+    let mut final_stop = solve::StopReason::Completed;
+    let mut final_ray: Option<solve::RayWitness> = None;
+    let mut any_unsettled = false;
+
+    for (lvl_idx, &(lvl_id, lvl_def)) in level_defs.iter().enumerate() {
+        let has_level_work_override = opts
+            .level_overrides
+            .get(&lvl_id)
+            .and_then(holds::LevelOptions::work_limit)
+            .is_some();
+        let mut level_cfg = opts
+            .level_overrides
+            .get(&lvl_id)
+            .map_or(*cfg, |ov| ov.apply_to(cfg));
+        if !has_level_work_override && let Some(global_limit) = cfg.control.work.work_limit {
+            let remaining = global_limit.saturating_sub(agg_metrics.total_raw());
+            if remaining == 0 {
+                final_stop = solve::StopReason::WorkLimit;
+                final_verdict = if comp_incumbents.iter().all(Option::is_some) {
+                    solve::LevelVerdict::Feasible
+                } else {
+                    solve::LevelVerdict::Unknown
+                };
+                break;
+            }
+            level_cfg.control.work.work_limit = Some(remaining);
+        }
+        let level_cfg_arc = Arc::new(level_cfg);
+        let combine = opts
+            .level_combinations
+            .get(&lvl_id)
+            .copied()
+            .unwrap_or(holds::Combination::Sum);
+
+        if let Some(obs) = observer.as_deref_mut() {
+            obs.on_event(&solve::ProgressEvent::LevelStarted { level: lvl_id });
+        }
+
+        let mut comp_results = Vec::with_capacity(components.len());
+        let mut readings = Vec::with_capacity(components.len());
+        let mut any_infeasible = false;
+        let mut any_unbounded = false;
+        let mut any_inf_or_unb = false;
+        let mut level_stop = solve::StopReason::Completed;
+        let mut all_optimal = true;
+        #[cfg(feature = "vipr")]
+        let mut level_vipr_proof: Option<Vec<u8>> = None;
+
+        for (c_idx, comp) in components.iter().enumerate() {
+            let held_limits = hold_table.active_holds_for_component(c_idx, lvl_idx);
+            let held_problem = match holds::apply_holds_to_problem(&comp.problem, &held_limits) {
+                Ok(p) => Arc::new(p),
+                Err(holds::HoldError::Infeasible) => {
+                    any_infeasible = true;
+                    break;
+                }
+                Err(err) => return Err(err.into()),
+            };
+
+            let (warm_basis, warm_cross) = handoffs
+                .get(c_idx)
+                .map_or((None, None), |h| h.for_level(&hold_table, lvl_id));
+
+            let mut spec = solve::LevelSpec::from_request(
+                &solve::SolveRequest::new(Arc::clone(&held_problem), lvl_id)
+                    .with_held(held_limits)
+                    .with_warm_start(warm_basis, warm_cross),
+                Arc::clone(&level_cfg_arc),
+                base_execution.clone(),
+                solve_id,
+            )
+            .with_hold_table(hold_table.clone());
+            if lvl_idx == 0 && components.len() == 1 {
+                spec = spec.with_initial_incumbent(opts.runtime.initial_incumbent.clone());
+            }
+            if let (Some(rm), Some(rs)) = (&comp.raw_model, &comp.rescale) {
+                spec.raw.raw_model = Some(Arc::clone(rm));
+                spec.raw.rescale = Some(Arc::clone(rs));
+            }
+
+            let prior_work = agg_metrics.total_raw();
+            let runtime_obs = if components.len() == 1 {
+                observer.as_deref_mut()
+            } else {
+                None
+            };
+            let mut res = coordinator_drv.solve_level(
+                spec,
+                solve::LevelRuntime::new(opts.runtime.cancel.as_ref())
+                    .with_prior_work(prior_work)
+                    .with_observer(runtime_obs),
+            )?;
+
+            if res.verdict == solve::LevelVerdict::Infeasible
+                && let Some(inc) = &res.witnesses.incumbent
+                && check::check_problem(
+                    &held_problem,
+                    &inc.candidate.values,
+                    check::CheckMode::Integral,
+                )
+                .is_ok()
+            {
+                res.verdict = solve::LevelVerdict::Feasible;
+            }
+            if matches!(
+                res.verdict,
+                solve::LevelVerdict::Unbounded | solve::LevelVerdict::InfeasibleOrUnbounded
+            ) {
+                if let Some(ref ray) = res.witnesses.ray
+                    && ray.check(&held_problem, lvl_id, &[], &[]).is_err()
+                {
+                    res.witnesses.ray = None;
+                }
+                if res.verdict == solve::LevelVerdict::InfeasibleOrUnbounded {
+                    let rem_budget = level_cfg
+                        .control
+                        .work
+                        .work_limit
+                        .map(|lim| lim.saturating_sub(res.metrics.total_raw()));
+                    let (is_feas_opt, twin_delta) = twin_check_lp_feasible(
+                        &held_problem,
+                        &level_cfg,
+                        rem_budget,
+                        opts.runtime.cancel.as_ref(),
+                    )?;
+                    let twin_raw = twin_delta.raw_units();
+                    let mut d = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
+                    d.record_phase(metrics::Phase::RootLp, twin_raw);
+                    d.work.node_lp_raw = twin_raw;
+                    d.work.clock_delta = Some(twin_delta);
+                    res.metrics.merge_delta(d);
+                    if let Some(is_feas) = is_feas_opt {
+                        if !is_feas {
+                            res.verdict = solve::LevelVerdict::Infeasible;
+                            res.witnesses.ray = None;
+                        } else if res.witnesses.ray.is_some() && res.witnesses.incumbent.is_some() {
+                            res.verdict = solve::LevelVerdict::Unbounded;
+                        }
+                    }
+                }
+            }
+
+            #[cfg(feature = "vipr")]
+            if let Some(bytes) = res.vipr_proof.take() {
+                if components.len() == 1 {
+                    level_vipr_proof = Some(bytes.clone());
+                }
+                last_vipr_proof = Some(bytes);
+            }
+
+            if let Some(ref inc) = res.witnesses.incumbent {
+                if let Some(dst) = comp_incumbents.get_mut(c_idx) {
+                    *dst = Some(inc.clone());
+                }
+            } else if let Some(prev_inc) = comp_incumbents.get(c_idx).and_then(|o| o.as_ref())
+                && check::check_problem(
+                    &held_problem,
+                    &prev_inc.candidate.values,
+                    check::CheckMode::Integral,
+                )
+                .is_ok()
+                && res.verdict != solve::LevelVerdict::Infeasible
+                && res.verdict == solve::LevelVerdict::Unknown
+            {
+                res.verdict = solve::LevelVerdict::Feasible;
+            }
+
+            if let Some(handoff) = handoffs.get_mut(c_idx) {
+                let b_val = hold_table.level_entry_validity(lvl_id);
+                handoff.capture(
+                    res.witnesses.warm_start.basis.clone(),
+                    b_val,
+                    res.witnesses.warm_start.crossover,
+                );
+            }
+
+            agg_metrics.merge_delta(metrics_to_delta(&res.metrics));
+
+            match res.verdict {
+                solve::LevelVerdict::Optimal => {}
+                solve::LevelVerdict::Feasible | solve::LevelVerdict::Unknown => {
+                    all_optimal = false;
+                }
+                solve::LevelVerdict::Infeasible => {
+                    all_optimal = false;
+                    any_infeasible = true;
+                }
+                solve::LevelVerdict::Unbounded => {
+                    all_optimal = false;
+                    any_unbounded = true;
+                    final_ray = res
+                        .witnesses
+                        .ray
+                        .clone()
+                        .map(|ray| solve::RayWitness { ray, level: lvl_id });
+                }
+                solve::LevelVerdict::InfeasibleOrUnbounded => {
+                    all_optimal = false;
+                    any_inf_or_unb = true;
+                    final_ray = res
+                        .witnesses
+                        .ray
+                        .clone()
+                        .map(|ray| solve::RayWitness { ray, level: lvl_id });
+                }
+            }
+            if res.stop_reason != solve::StopReason::Completed {
+                level_stop = res.stop_reason;
+            }
+
+            let val_opt = res
+                .witnesses
+                .incumbent
+                .as_ref()
+                .map(|i| i.candidate.active_value.clone())
+                .or_else(|| {
+                    comp_incumbents
+                        .get(c_idx)
+                        .and_then(|o| o.as_ref())
+                        .and_then(|i| i.candidate.level_values.get(lvl_id.slot()).cloned())
+                });
+            readings.push((val_opt, comp.participation));
+            comp_results.push(res);
+        }
+
+        if lvl_idx == 0 {
+            level0_root_dual = comp_results
+                .first()
+                .and_then(|r| r.metrics.root_dual_bound().cloned());
+        }
+        let level_dual = combine_dual_bounds(combine, &comp_results);
+        dual_bounds.push(level_dual.clone());
+        let level_obj_val = combine_incumbent_values(combine, &readings);
+
+        let is_last = lvl_idx + 1 == level_defs.len();
+        let can_advance_unsettled = !is_last
+            && !any_infeasible
+            && !any_unbounded
+            && !any_inf_or_unb
+            && has_level_work_override
+            && level_stop == solve::StopReason::WorkLimit;
+
+        let (level_verdict, hold_kind, advanced_unsettled) = if any_infeasible {
+            (
+                solve::LevelVerdict::Infeasible,
+                holds::HoldKind::None,
+                false,
+            )
+        } else if any_unbounded {
+            (solve::LevelVerdict::Unbounded, holds::HoldKind::None, false)
+        } else if any_inf_or_unb {
+            (
+                solve::LevelVerdict::InfeasibleOrUnbounded,
+                holds::HoldKind::None,
+                false,
+            )
+        } else if all_optimal {
+            let hk = if !is_last {
+                hold_table
+                    .install_hold(
+                        lvl_idx,
+                        lvl_def.rule(),
+                        holds::LevelStatus::Optimal,
+                        combine,
+                        &readings,
+                    )?
+                    .kind
+            } else {
+                holds::HoldKind::None
+            };
+            (solve::LevelVerdict::Optimal, hk, false)
+        } else if can_advance_unsettled {
+            let all_vals = readings.iter().all(|(v, _)| v.is_some());
+            if !matches!(lvl_def.rule(), level::Rule::Exact) && all_vals {
+                let rec = hold_table.install_hold(
+                    lvl_idx,
+                    lvl_def.rule(),
+                    holds::LevelStatus::Feasible,
+                    combine,
+                    &readings,
+                )?;
+                (solve::LevelVerdict::Feasible, rec.kind, true)
+            } else {
+                hold_table.mark_dropped(lvl_idx);
+                let v = if level_obj_val.is_some() {
+                    solve::LevelVerdict::Feasible
+                } else {
+                    solve::LevelVerdict::Unknown
+                };
+                (v, holds::HoldKind::Drop, true)
+            }
+        } else if level_obj_val.is_some() {
+            (solve::LevelVerdict::Feasible, holds::HoldKind::None, false)
+        } else {
+            (solve::LevelVerdict::Unknown, holds::HoldKind::None, false)
+        };
+
+        let level_metrics = comp_results
+            .first()
+            .map_or_else(metrics::SearchMetrics::default, |r| r.metrics.clone());
+        let level_rec = solve::LevelOutcomeRecord::new(
+            solve::LevelRecordStatus {
+                level: lvl_id,
+                verdict: level_verdict,
+                stop_reason: level_stop,
+                hold_kind,
+            },
+            solve::LevelRecordBounds {
+                objective_value: level_obj_val,
+                dual_bound: level_dual,
+            },
+            level_metrics,
+        );
+        #[cfg(feature = "vipr")]
+        let level_rec = level_rec.with_vipr_proof(level_vipr_proof);
+        level_records.push(level_rec);
+
+        if let Some(obs) = observer.as_deref_mut() {
+            obs.on_event(&solve::ProgressEvent::LevelFinished {
+                level: lvl_id,
+                verdict: level_verdict,
+                work_units: agg_metrics.total_raw(),
+            });
+        }
+
+        if any_infeasible {
+            final_verdict = solve::LevelVerdict::Infeasible;
+            final_stop = solve::StopReason::Completed;
+            break;
+        }
+        if any_unbounded {
+            final_verdict = solve::LevelVerdict::Unbounded;
+            final_stop = solve::StopReason::Completed;
+            break;
+        }
+        if any_inf_or_unb {
+            final_verdict = solve::LevelVerdict::InfeasibleOrUnbounded;
+            final_stop = solve::StopReason::Completed;
+            break;
+        }
+        if advanced_unsettled {
+            any_unsettled = true;
+            continue;
+        }
+        if level_stop != solve::StopReason::Completed || !all_optimal {
+            final_stop = level_stop;
+            final_verdict = if comp_incumbents.iter().all(Option::is_some) {
+                solve::LevelVerdict::Feasible
+            } else {
+                solve::LevelVerdict::Unknown
+            };
+            break;
+        }
+        if any_unsettled && is_last {
+            final_verdict = if comp_incumbents.iter().all(Option::is_some) {
+                solve::LevelVerdict::Feasible
+            } else {
+                solve::LevelVerdict::Unknown
+            };
+        }
+    }
+
+    let single_incumbent = if components.len() == 1 {
+        comp_incumbents.first().cloned().flatten()
+    } else {
+        None
+    };
+    let level_values = if let Some(ref inc) = single_incumbent {
+        inc.candidate.level_values.clone()
+    } else {
+        level_records
+            .iter()
+            .filter_map(|r| r.bounds.objective_value.clone())
+            .collect()
+    };
+
+    if let Some(root_dual) =
+        level0_root_dual.or_else(|| dual_bounds.first().and_then(|o| o.clone()))
+    {
+        agg_metrics.set_root_dual_bound(root_dual);
+    }
+    agg_metrics.update_bounds(
+        dual_bounds.first().and_then(|o| o.clone()),
+        level_values.first().cloned(),
+    );
+
+    Ok(solve::SolveOutcome {
+        status: solve::SolveStatus {
+            verdict: final_verdict,
+            stop_reason: final_stop,
+        },
+        levels: solve::OutcomeLevels {
+            level_values,
+            dual_bounds,
+            records: level_records,
+        },
+        witnesses: solve::OutcomeWitnesses {
+            incumbent: single_incumbent,
+            component_incumbents: comp_incumbents,
+            ray: final_ray,
+            #[cfg(feature = "vipr")]
+            vipr_proof: last_vipr_proof,
+        },
+        metrics: agg_metrics,
+    })
+}
+
+fn combine_dual_bounds(
+    combine: holds::Combination,
+    results: &[solve::LevelResult],
+) -> Option<number::Rational> {
+    if results.is_empty() {
+        return None;
+    }
+    match combine {
+        holds::Combination::Sum => {
+            let mut sum = number::Rational::zero();
+            for r in results {
+                let b = r.witnesses.dual_bound.as_ref()?;
+                sum = sum + b;
+            }
+            Some(sum)
+        }
+        holds::Combination::Max => results
+            .iter()
+            .filter_map(|r| r.witnesses.dual_bound.as_ref())
+            .max()
+            .cloned(),
+    }
+}
+
+fn combine_incumbent_values(
+    combine: holds::Combination,
+    readings: &[(Option<number::Rational>, holds::Participation)],
+) -> Option<number::Rational> {
+    match combine {
+        holds::Combination::Sum => {
+            let mut sum = number::Rational::zero();
+            for (v_opt, _) in readings {
+                let v = v_opt.as_ref()?;
+                sum = sum + v;
+            }
+            Some(sum)
+        }
+        holds::Combination::Max => {
+            let has_taking = readings
+                .iter()
+                .any(|(_, p)| *p == holds::Participation::Taking);
+            if has_taking {
+                let vals: Option<Vec<&number::Rational>> = readings
+                    .iter()
+                    .filter(|(_, p)| *p == holds::Participation::Taking)
+                    .map(|(v, _)| v.as_ref())
+                    .collect();
+                vals.and_then(|vs| vs.into_iter().max().cloned())
+            } else {
+                let vals: Option<Vec<&number::Rational>> =
+                    readings.iter().map(|(v, _)| v.as_ref()).collect();
+                vals.and_then(|vs| vs.into_iter().max().cloned())
+            }
+        }
+    }
+}
+
+fn metrics_to_delta(m: &metrics::SearchMetrics) -> metrics::MetricsDelta {
+    let mut d = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
+    for phase in metrics::Phase::ALL {
+        d.record_phase(phase, m.phase_raw(phase));
+    }
+    d.work.node_lp_raw = m.node_lp_raw();
+    d.work.heur_lp_raw = m.heur_lp_raw();
+    d.tree.processed = m.nodes_processed();
+    d.tree.pruned = m.nodes_pruned();
+    d.tree.branched = m.nodes_branched();
+    d.tree.events.strong_probes = m.strong_probes();
+    d.cuts.generated = m.cuts_generated();
+    d.cuts.applied = m.cuts_applied();
+    d.cuts.conflicts_learned = m.conflicts_learned();
+    d.tree.events.incumbents_found = m.incumbents_found();
+    d.work.clock_delta = Some(clock::ClockDelta::new(
+        clock::WorkerId::MAIN,
+        *m.global_clock().stats(),
+        m.total_raw(),
+    ));
+
+    d
+}
+
+fn twin_check_lp_feasible(
+    problem: &problem::MipProblem,
+    cfg: &config::EngineConfig,
+    remaining_budget: Option<u64>,
+    cancel: Option<&clock::CancelToken>,
+) -> Result<(Option<bool>, clock::ClockDelta), solve::LexError> {
+    let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, cfg.control.work.family_weights());
+    if remaining_budget == Some(0) {
+        return Ok((None, clk.take_delta()));
+    }
+    let mut builder = lp_solver::LpBuilder::new();
+    let mut vars = Vec::with_capacity(problem.columns().len());
+    for (_, col_def) in problem.columns().iter() {
+        let lo = match col_def.lower() {
+            column::Side::Finite(v) => domain::Endpoint::Finite(v),
+            column::Side::Free => domain::Endpoint::Free,
+        };
+        let hi = match col_def.upper() {
+            column::Side::Finite(v) => domain::Endpoint::Finite(v),
+            column::Side::Free => domain::Endpoint::Free,
+        };
+        vars.push(builder.add_var(lo, hi)?);
+    }
+    for (_, row_def) in problem.rows().iter() {
+        let terms: Vec<(lp_solver::Var, i64)> = row_def
+            .terms()
+            .iter()
+            .filter(|&&(_, c)| c != 0)
+            .filter_map(|&(c, coeff)| vars.get(c.slot()).copied().map(|v| (v, coeff)))
+            .collect();
+        let range = row_def.domain_range();
+        if terms.is_empty() {
+            if !range.contains(0) {
+                return Ok((Some(false), clk.take_delta()));
+            }
+            continue;
+        }
+        builder.add_row(terms, range)?;
+    }
+    builder.set_objective(raw::RawSense::Minimize, Vec::new())?;
+    let mut lp = match builder.build_with_options(cfg.relaxation.lp.to_lp_options()) {
+        Ok(lp) => lp,
+        Err(lp_solver::LpError::UnreachableRow | lp_solver::LpError::CrossedRange) => {
+            return Ok((Some(false), clk.take_delta()));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
+    let mut limit_frame = clk.push_frame(remaining_budget.unwrap_or(u64::MAX / 2));
+    let mut pivots_rem = cfg
+        .relaxation
+        .lp
+        .pivots
+        .max_node_pivots
+        .get()
+        .saturating_mul(2)
+        .max(1);
+    const TWIN_CHECK_CHUNK_PIVOTS: u32 = 256;
+    let out = loop {
+        let step_pivots = pivots_rem.clamp(1, TWIN_CHECK_CHUNK_PIVOTS);
+        let step_out = lp.solve_with_cancel(step_pivots, limit_frame.clock_mut(), cancel_atomic)?;
+        pivots_rem = pivots_rem.saturating_sub(step_pivots);
+        if step_out.verdict() != lp_solver::LpVerdict::PivotLimit
+            || pivots_rem == 0
+            || limit_frame.is_expired()
+            || clock::CancelToken::any_cancelled(cancel)
+        {
+            break step_out;
+        }
+    };
+    let _ = limit_frame.finish();
+    let verdict = match out.verdict() {
+        lp_solver::LpVerdict::Optimal => Some(true),
+        lp_solver::LpVerdict::Infeasible => Some(false),
+        _ => None,
+    };
+
+    Ok((verdict, clk.take_delta()))
+}

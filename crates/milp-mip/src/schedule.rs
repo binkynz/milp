@@ -3,7 +3,7 @@
 //! Coordinates root cutting-plane family activation ([`effective_cut_families`]),
 //! execution-parallelism gating ([`select_effective_execution`]), root primal portfolio planning
 //! ([`plan_root_heuristics`], [`plan_deferred_root_heuristics`]), per-epoch frontier/worker
-//! task selection ([`plan_epoch`]), tree cutting-plane triggers, sub-MIP selection, and barrier
+//! task selection ([`epoch::plan_epoch`]), tree cutting-plane triggers, sub-MIP selection, and barrier
 //! restart evaluation strictly from deterministic [`crate::metrics::SearchMetrics`] and
 //! [`crate::node::state::SharedState`].
 //!
@@ -12,10 +12,11 @@
 //! - Tobias Achterberg, Daniel Junglas, Roland Wunderling (2012). Deterministic parallelization
 //!   through atomic task computation. US Patent 8,601,486 B2.
 
+pub mod epoch;
 pub mod heuristics;
 pub mod restart;
-
-use num_traits::ToPrimitive as _;
+#[cfg(test)]
+mod tests;
 
 use milp_core::model::problem;
 use milp_core::space::node as space_node;
@@ -27,7 +28,7 @@ use milp_lp::basis;
 use crate::config;
 use crate::config::types;
 use crate::metrics;
-use crate::node::{branch, state, store};
+use crate::node::{branch, store};
 use crate::primal::{dive, submip};
 
 /// Maximum stall epochs considered when accelerating heuristic cooldowns (`12`).
@@ -47,8 +48,8 @@ pub(crate) const MAX_FAILED_COST_COOLDOWN_RAW: u64 = 16_000_000;
 
 /// Minimum raw work cap allocated to pre-LP lock fixing (`32_768`).
 pub(crate) const PRE_LP_LOCK_FIXING_FLOOR: u64 = 32_768;
-/// Maximum raw work cap allocated to pre-LP lock fixing (`6_291_456`).
-pub(crate) const PRE_LP_LOCK_FIXING_CAP: u64 = 6_291_456;
+/// Maximum raw work cap allocated to pre-LP lock fixing (`1_048_576`).
+pub(crate) const PRE_LP_LOCK_FIXING_CAP: u64 = 1_048_576;
 /// Minimum raw work cap allocated to partial lock-fixing child sub-MIP (`65_536`).
 pub(crate) const PRE_LP_SUBMIP_FLOOR: u64 = 65_536;
 /// Maximum raw work cap allocated to partial lock-fixing child sub-MIP (`524_288`).
@@ -66,12 +67,14 @@ pub(crate) const PRE_LP_EVAL_PIVOTS: u32 = 8_192;
 pub(crate) const ROOT_CUT_SEED_LP_CAP: u64 = 524_288;
 /// Minimum raw work cap allocated to root primal heuristics (`4_194_304`).
 pub(crate) const ROOT_HEUR_PHASE_MIN: u64 = 4_194_304;
-/// Maximum raw work cap allocated to root primal heuristics (`16_777_216`).
-pub(crate) const ROOT_HEUR_PHASE_MAX: u64 = 16_777_216;
+/// Maximum raw work cap allocated to root primal heuristics (`8_388_608`).
+pub(crate) const ROOT_HEUR_PHASE_MAX: u64 = 8_388_608;
 /// Maximum work cap granted to LP-free walk and root sprint/diving heuristics (`2_097_152`).
 pub(crate) const ROOT_WALK_WORK_CAP: u64 = 2_097_152;
-/// Maximum total root LP-free walk budget scaled from root LP work (`12_582_912`).
-pub(crate) const ROOT_WALK_PHASE_MAX: u64 = 12_582_912;
+/// Maximum total root LP-free walk budget scaled from root LP work (`4_194_304`).
+pub(crate) const ROOT_WALK_PHASE_MAX: u64 = 4_194_304;
+/// Maximum work cap granted to pre-LP feasibility walk before root LP (`2_097_152`).
+pub(crate) const PRE_LP_WALK_WORK_CAP: u64 = 2_097_152;
 /// Minimum lock-fixing work slice inside `LpFreeWalk` (`16_384`).
 pub(crate) const ROOT_WALK_FIXING_FLOOR: u64 = 16_384;
 /// Maximum lock-fixing work slice inside `LpFreeWalk` (`131_072`).
@@ -131,13 +134,13 @@ pub(crate) const LARGE_MIP_COL_MIN: usize = 1_000;
 /// Matrix nonzero count threshold classifying a MIP as large (`10_000`).
 pub(crate) const LARGE_MIP_NNZ_MIN: usize = 10_000;
 /// Tight relative optimality gap threshold (`1.0%`) throttling tree-stage heuristics.
-const TIGHT_GAP_THRESHOLD: f64 = 0.01;
+pub(crate) const TIGHT_GAP_THRESHOLD: f64 = 0.01;
 /// Fallback tree-diving frequency modulo once node count leaves `early` window (`8`).
-const EARLY_TREE_DIVE_MODULO: u64 = 8;
+pub(crate) const EARLY_TREE_DIVE_MODULO: u64 = 8;
 /// Epoch modulo selecting best-bound [`store::PopStrategy::Policy`] when seeking an incumbent (`32`).
-const NO_INC_POLICY_EPOCH_MODULO: u64 = 32;
+pub(crate) const NO_INC_POLICY_EPOCH_MODULO: u64 = 32;
 /// Work-block modulo phase selecting best-bound vs plunging without an incumbent (`6`).
-const NO_INC_POLICY_BLOCK_MODULO: u64 = 6;
+pub(crate) const NO_INC_POLICY_BLOCK_MODULO: u64 = 6;
 
 /// Stage scope for resolved cutting-plane separator families.
 #[non_exhaustive]
@@ -232,6 +235,26 @@ pub enum RootHeurRole {
     Sprint,
 }
 
+/// Whether sequential root heuristic execution halts immediately upon improving the incumbent.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RootHeurStopPolicy {
+    /// Halt sequential single-worker portfolio once an improving incumbent is found.
+    StopOnImprovement,
+    /// Dispatch all parallel worker slots in one epoch without sequential early-stop.
+    RunAllWorkers,
+}
+
+/// Whether executing a [`RootHeurPlan`] finishes the deferred root-heuristic stage.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeferredRootTransition {
+    /// Preserve [`DeferredRootStage::Pending`] so tree warmup may still trigger deferred passes.
+    KeepPending,
+    /// Advance to [`DeferredRootStage::Done`].
+    MarkDone,
+}
+
 /// Pure policy plan emitted by [`plan_root_heuristics`] and [`plan_deferred_root_heuristics`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -240,10 +263,10 @@ pub struct RootHeurPlan {
     pub roles: Vec<RootHeurRole>,
     /// Phase work budget ceiling granted to dive/pump/sprint stages (`ROOT_HEUR_PHASE_*`).
     pub phase_cap: u64,
-    /// Whether sequential single-worker dispatch stops immediately upon improving the incumbent.
-    pub stop_on_incumbent_improvement: bool,
-    /// Whether scheduling this plan finishes the deferred root stage.
-    pub marks_deferred_done: bool,
+    /// Early-stop behavior across sequential root roles.
+    pub stop_policy: RootHeurStopPolicy,
+    /// Transition applied to [`DeferredRootStage`] once dispatched.
+    pub deferred_stage: DeferredRootTransition,
 }
 
 /// Parameters required to run a chunked sub-MIP inside a worker task.
@@ -274,6 +297,17 @@ pub struct ProbeTaskContext {
     pub parent_obj: f64,
 }
 
+/// Whether post-LP [`RootHeurRole::LpFreeWalk`] should scan static global locks again.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LockScanPolicy {
+    /// Scan static column locks on active problem bounds.
+    #[default]
+    ScanStatic,
+    /// Skip static lock scan because pre-LP already scanned unchanged global bounds.
+    SkipStatic,
+}
+
 /// Shared root context passed to parallel [`EpochTask::RootHeuristic`] tasks.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
@@ -284,6 +318,10 @@ pub struct RootHeurContext {
     pub relaxed: Vec<f64>,
     /// Optional exact LP objective cutoff derived from incumbent.
     pub cutoff: Option<i64>,
+    /// Remaining root heuristic phase work budget allocated to this role.
+    pub phase_budget: Option<u64>,
+    /// Whether static lock fixing should be skipped when pre-LP already scanned global bounds.
+    pub lock_scan: LockScanPolicy,
 }
 
 /// Per-node scheduling flags paired with [`EpochTask::ProcessNode`].
@@ -380,7 +418,7 @@ pub enum EpochTask {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PolicyCursorState {
-    /// Round-robin candidate offset for [`pick_due_tree_heuristic`].
+    /// Round-robin candidate offset for [`epoch::pick_due_tree_heuristic`].
     pub next_heur_idx: usize,
     /// Whether deferred post-LP root pump/sprint still awaits node warmup.
     pub deferred_root: DeferredRootStage,
@@ -418,7 +456,7 @@ impl PolicyState {
     }
 }
 
-/// High-level policy switches computed once per epoch by [`plan_epoch`].
+/// High-level policy switches computed once per epoch by [`epoch::plan_epoch`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EpochDirectives {
@@ -430,72 +468,6 @@ pub struct EpochDirectives {
     pub allow_shallow_sb: ShallowSbDirective,
     /// Whether workers should synchronize global shared cuts before this epoch.
     pub cut_sync: CutSyncDirective,
-}
-
-/// Pure policy assignment planned for a single logical worker slot in [`EpochPlan`].
-#[non_exhaustive]
-#[derive(Clone, Debug)]
-pub enum SlotPlan {
-    /// Resume the worker's already-paused strong-branching parent node.
-    ResumePaused {
-        /// Worker owning the paused record.
-        worker: clock::WorkerId,
-        /// Scheduled heuristic (always `None` for resumed parents).
-        tree_cuts: TreeCutDirective,
-        /// Shallow strong-branching eligibility for this resumed node.
-        shallow_sb: ShallowSbDirective,
-    },
-    /// Continue an in-progress chunked sub-MIP session already paused on this worker slot.
-    ContinueSubMip {
-        /// Grain-scaled continuation chunk budget.
-        budget_raw: u64,
-        /// Optional objective cutoff.
-        cutoff: Option<i64>,
-    },
-    /// Start a newly scheduled large-neighborhood sub-MIP session on this slot.
-    StartSubMip {
-        /// Full sub-MIP task specification.
-        spec: SubMipTaskSpec,
-        /// Optional objective cutoff.
-        cutoff: Option<i64>,
-    },
-    /// Pop the next open node from [`store::NodeStore`] using the planned pop strategy.
-    PopFrontier {
-        /// Scheduled tree heuristic candidate if due, applied prior to popping node metadata if needed.
-        tree_heur: Option<heuristics::HeuristicId>,
-        /// Shallow strong-branching eligibility for this worker.
-        shallow_sb: ShallowSbDirective,
-    },
-    /// Leave this worker idle in this epoch.
-    Idle,
-}
-
-/// Complete data-only epoch schedule returned by [`plan_epoch`].
-#[non_exhaustive]
-#[derive(Clone, Debug)]
-pub struct EpochPlan {
-    /// Global epoch selection, diving, shallow strong branching, and cut-sync directives.
-    pub directives: EpochDirectives,
-    /// Ordered per-worker policy slots (`0..num_workers`).
-    pub slots: Vec<SlotPlan>,
-    /// Next round-robin tree-heuristic cursor after assigning this epoch's tree heuristics.
-    pub next_heur_idx: usize,
-    /// Number of sequential fallback tree-cut checks needed (`popped.depth <= cfg.cuts.schedule.node_max_depth`).
-    pub tree_cuts_enabled: bool,
-}
-
-/// Read-only runtime availability flags supplied by the coordinator to [`plan_epoch`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug)]
-pub struct EpochAvailability<'a> {
-    /// Logical worker pool size (`>= 1`).
-    pub num_workers: usize,
-    /// Number of currently paused intra-epoch strong-branching nodes across workers.
-    pub paused_count: usize,
-    /// Per-worker indicator of whether `worker` currently holds a paused SB parent node.
-    pub worker_has_paused_sb: &'a [bool],
-    /// Per-worker indicator of whether `worker` currently holds a paused sub-MIP session.
-    pub worker_has_paused_submip: &'a [bool],
 }
 
 /// Resolves the effective cutting-plane separator bitmask respecting explicit caller configuration.
@@ -586,52 +558,60 @@ pub fn plan_root_heuristics(
     num_workers: usize,
     pre_lp_incumbent: PreLpIncumbentStatus,
 ) -> Option<RootHeurPlan> {
-    if cfg.dive.sprint.enabled.is_off()
-        && cfg.dive.pump.mode == types::PumpMode::Off
-        && cfg.dive.lp_free.rapid.is_off()
-        && cfg.dive.pass.cadence.period == 0
-        && cfg.heur.submip.rins.enabled.is_off()
+    if cfg.search.dive.sprint.enabled.is_off()
+        && cfg.search.dive.pump.mode == types::PumpMode::Off
+        && cfg.search.dive.lp_free.rapid.is_off()
+        && cfg.search.dive.lp_free.lp_jump.is_off()
+        && (cfg.search.dive.pass.cadence.period.get() == 0
+            || cfg.search.dive.pass.budget.get() == 0)
+        && cfg.search.heur.submip.rins.enabled.is_off()
     {
         return None;
     }
 
     let root_lp_raw = metrics_state
         .phase_raw(metrics::Phase::RootLp)
-        .max(cfg.heur.pace.lp_floor);
+        .max(cfg.search.heur.pace.lp_floor.get());
     let phase_cap = root_lp_raw
-        .saturating_mul(8)
+        .saturating_mul(6)
         .clamp(ROOT_HEUR_PHASE_MIN, ROOT_HEUR_PHASE_MAX);
 
     if num_workers <= 1 {
         let had_pre = pre_lp_incumbent == PreLpIncumbentStatus::Present;
         let mut roles = vec![RootHeurRole::Rounding];
-        if had_pre && cfg.heur.submip.rins.enabled.is_on() {
+        if had_pre && cfg.search.heur.submip.rins.enabled.is_on() {
             roles.push(RootHeurRole::Rens);
         }
-        if !had_pre && cfg.dive.lp_free.rapid.is_on() {
+        if !had_pre
+            && (cfg.search.dive.lp_free.rapid.is_on() || cfg.search.dive.lp_free.lp_jump.is_on())
+        {
             roles.push(RootHeurRole::LpFreeWalk);
         }
-        if !had_pre && cfg.heur.submip.rins.enabled.is_on() {
+        if !had_pre && cfg.search.heur.submip.rins.enabled.is_on() {
             roles.push(RootHeurRole::Rens);
         }
-        if cfg.dive.pass.cadence.period > 0 {
+        if cfg.search.dive.pass.cadence.period.get() > 0 && cfg.search.dive.pass.budget.get() > 0 {
             roles.push(RootHeurRole::Dive(dive::DiveStrategy::Fractional));
             roles.push(RootHeurRole::Dive(dive::DiveStrategy::Coefficient));
             roles.push(RootHeurRole::Dive(dive::DiveStrategy::VectorLength));
         }
         if !had_pre {
-            if cfg.dive.pump.mode != types::PumpMode::Off {
+            if cfg.search.dive.pump.mode != types::PumpMode::Off {
                 roles.push(RootHeurRole::Pump);
             }
-            if cfg.dive.sprint.enabled.is_on() {
+            if cfg.search.dive.sprint.enabled.is_on() {
                 roles.push(RootHeurRole::Sprint);
             }
         }
         return Some(RootHeurPlan {
             roles,
             phase_cap,
-            stop_on_incumbent_improvement: true,
-            marks_deferred_done: !had_pre,
+            stop_policy: RootHeurStopPolicy::StopOnImprovement,
+            deferred_stage: if had_pre {
+                DeferredRootTransition::KeepPending
+            } else {
+                DeferredRootTransition::MarkDone
+            },
         });
     }
 
@@ -641,33 +621,41 @@ pub fn plan_root_heuristics(
         dive::DiveStrategy::VectorLength,
         dive::DiveStrategy::Guided,
     ];
+    let has_dive =
+        cfg.search.dive.pass.cadence.period.get() > 0 && cfg.search.dive.pass.budget.get() > 0;
+    let has_lp_free =
+        cfg.search.dive.lp_free.rapid.is_on() || cfg.search.dive.lp_free.lp_jump.is_on();
     let mut roles = Vec::with_capacity(num_workers);
     for w in 0..num_workers {
         let role = match w {
             0 => RootHeurRole::Rounding,
             1 => {
-                if cfg.dive.lp_free.rapid.is_on() {
+                if has_lp_free {
                     RootHeurRole::LpFreeWalk
-                } else if cfg.dive.pass.cadence.period > 0 {
+                } else if has_dive {
                     RootHeurRole::Dive(dive::DiveStrategy::Fractional)
                 } else {
                     RootHeurRole::Rounding
                 }
             }
             2 => {
-                if cfg.heur.submip.rins.enabled.is_on() {
+                if cfg.search.heur.submip.rins.enabled.is_on() {
                     RootHeurRole::Rens
-                } else if cfg.dive.pass.cadence.period > 0 {
+                } else if has_dive {
                     RootHeurRole::Dive(dive::DiveStrategy::Coefficient)
-                } else {
+                } else if has_lp_free {
                     RootHeurRole::LpFreeWalk
+                } else {
+                    RootHeurRole::Rounding
                 }
             }
             3 => {
-                if cfg.dive.pass.cadence.period > 0 {
+                if has_dive {
                     RootHeurRole::Dive(dive::DiveStrategy::Fractional)
-                } else {
+                } else if has_lp_free {
                     RootHeurRole::LpFreeWalk
+                } else {
+                    RootHeurRole::Rounding
                 }
             }
             idx => {
@@ -675,7 +663,11 @@ pub fn plan_root_heuristics(
                     .get((idx - 4) % strategies.len())
                     .copied()
                     .unwrap_or(dive::DiveStrategy::Fractional);
-                RootHeurRole::Dive(strat)
+                if has_dive {
+                    RootHeurRole::Dive(strat)
+                } else {
+                    RootHeurRole::Rounding
+                }
             }
         };
         roles.push(role);
@@ -684,8 +676,8 @@ pub fn plan_root_heuristics(
     Some(RootHeurPlan {
         roles,
         phase_cap,
-        stop_on_incumbent_improvement: false,
-        marks_deferred_done: false,
+        stop_policy: RootHeurStopPolicy::RunAllWorkers,
+        deferred_stage: DeferredRootTransition::KeepPending,
     })
 }
 
@@ -707,548 +699,25 @@ pub fn plan_deferred_root_heuristics(
 
     let mut roles = Vec::new();
     if !has_incumbent && has_root_state {
-        if cfg.dive.pump.mode != types::PumpMode::Off {
+        if cfg.search.dive.pump.mode != types::PumpMode::Off {
             roles.push(RootHeurRole::Pump);
         }
-        if cfg.dive.sprint.enabled.is_on() {
+        if cfg.search.dive.sprint.enabled.is_on() {
             roles.push(RootHeurRole::Sprint);
         }
     }
 
     let root_lp_raw = metrics_state
         .phase_raw(metrics::Phase::RootLp)
-        .max(cfg.heur.pace.lp_floor);
+        .max(cfg.search.heur.pace.lp_floor.get());
     let phase_cap = root_lp_raw
-        .saturating_mul(8)
+        .saturating_mul(6)
         .clamp(ROOT_HEUR_PHASE_MIN, ROOT_HEUR_PHASE_MAX);
 
     Some(RootHeurPlan {
         roles,
         phase_cap,
-        stop_on_incumbent_improvement: true,
-        marks_deferred_done: true,
+        stop_policy: RootHeurStopPolicy::StopOnImprovement,
+        deferred_stage: DeferredRootTransition::MarkDone,
     })
-}
-
-/// Pure-policy epoch planner inspecting `&PolicyState`, `&state::SharedState`,
-/// `&metrics::SearchMetrics`, and runtime availability without mutating solver state.
-#[must_use]
-pub fn plan_epoch(
-    policy: &PolicyState,
-    shared: &state::SharedState,
-    metrics_state: &metrics::SearchMetrics,
-    ctx: &state::LevelContext,
-    cfg: &config::EngineConfig,
-    root_primals: Option<&Vec<f64>>,
-    avail: EpochAvailability<'_>,
-) -> EpochPlan {
-    let dive_strategy = policy.dive_bandit.select(
-        root_primals.is_some(),
-        metrics_state.nodes_processed(),
-        shared.incumbent.is_some(),
-    );
-    let pop_strategy = select_pop_strategy(shared, metrics_state);
-    let allow_shallow_sb = if avail.num_workers > 1
-        && avail.paused_count == 0
-        && shared.tree.node_store.frontier_len() < avail.num_workers
-    {
-        ShallowSbDirective::Eligible
-    } else {
-        ShallowSbDirective::Disabled
-    };
-    let tree_cuts_enabled = cfg.cuts.policy.enabled.is_on()
-        && !cfg.certified.is_on()
-        && metrics_state.nodes_processed() >= cfg.cuts.schedule.node_min_processed;
-
-    let mut sb_assigned = false;
-    let mut heur_cursor = policy.heuristics.next_heur_idx;
-    let mut slots = Vec::with_capacity(avail.num_workers);
-    let mut remaining_frontier = shared.tree.node_store.frontier_len();
-    let cutoff = shared
-        .incumbent_objective()
-        .and_then(|inc| ctx.objective.cutoff_config.safe_lp_cutoff(inc));
-
-    for w in 0..avail.num_workers {
-        let wid = clock::WorkerId::new(u16::try_from(w).unwrap_or(0));
-        if avail.worker_has_paused_sb.get(w).copied().unwrap_or(false) {
-            let give_sb = allow_shallow_sb == ShallowSbDirective::Eligible && !sb_assigned;
-            if give_sb {
-                sb_assigned = true;
-            }
-            slots.push(SlotPlan::ResumePaused {
-                worker: wid,
-                tree_cuts: TreeCutDirective::Skip,
-                shallow_sb: if give_sb {
-                    ShallowSbDirective::Eligible
-                } else {
-                    ShallowSbDirective::Disabled
-                },
-            });
-            continue;
-        }
-
-        if avail
-            .worker_has_paused_submip
-            .get(w)
-            .copied()
-            .unwrap_or(false)
-        {
-            slots.push(SlotPlan::ContinueSubMip {
-                budget_raw: cfg.work.slice.grain.get().saturating_mul(4),
-                cutoff: None,
-            });
-            continue;
-        }
-
-        let scheduled_submip = if avail.num_workers == 1
-            && !cfg.certified.is_on()
-            && metrics_state.epochs() >= 1
-            && remaining_frontier > 0
-            && (shared.incumbent.is_some() || root_primals.is_some())
-        {
-            maybe_make_submip_task(policy, shared, metrics_state, ctx, cfg, root_primals)
-        } else {
-            None
-        };
-
-        if let Some(spec) = scheduled_submip {
-            slots.push(SlotPlan::StartSubMip { spec, cutoff });
-            continue;
-        }
-
-        if remaining_frontier > 0 {
-            remaining_frontier -= 1;
-            let tree_heur = pick_due_tree_heuristic(
-                &policy.heur_mgr,
-                shared,
-                metrics_state,
-                cfg,
-                &mut heur_cursor,
-            );
-            let give_sb = allow_shallow_sb == ShallowSbDirective::Eligible && !sb_assigned;
-            if give_sb {
-                sb_assigned = true;
-            }
-            slots.push(SlotPlan::PopFrontier {
-                tree_heur,
-                shallow_sb: if give_sb {
-                    ShallowSbDirective::Eligible
-                } else {
-                    ShallowSbDirective::Disabled
-                },
-            });
-        } else if !cfg.certified.is_on()
-            && (shared.incumbent.is_some() || root_primals.is_some())
-            && w > 0
-        {
-            if let Some(spec) =
-                maybe_make_submip_task(policy, shared, metrics_state, ctx, cfg, root_primals)
-            {
-                slots.push(SlotPlan::StartSubMip { spec, cutoff });
-            } else {
-                slots.push(SlotPlan::Idle);
-            }
-        } else {
-            slots.push(SlotPlan::Idle);
-        }
-    }
-
-    EpochPlan {
-        directives: EpochDirectives {
-            pop_strategy,
-            dive_strategy,
-            allow_shallow_sb,
-            cut_sync: CutSyncDirective::Sync,
-        },
-        slots,
-        next_heur_idx: heur_cursor,
-        tree_cuts_enabled,
-    }
-}
-
-/// Evaluates whether a tree node at `depth` should run in-tree cutting-plane separation.
-#[must_use]
-pub fn should_run_tree_cuts(
-    cfg: &config::EngineConfig,
-    metrics_state: &metrics::SearchMetrics,
-    depth: u32,
-) -> bool {
-    cfg.cuts.policy.enabled.is_on()
-        && !cfg.certified.is_on()
-        && depth <= cfg.cuts.schedule.node_max_depth
-        && metrics_state.nodes_processed() >= cfg.cuts.schedule.node_min_processed
-}
-
-/// Selects the frontier node selection rule (`BestBound`, `Plunge`, or `PlungeUp`) cleanly
-/// from incumbent state, processed epochs, and node-LP work blocks.
-#[must_use]
-pub fn select_pop_strategy(
-    shared: &state::SharedState,
-    metrics_state: &metrics::SearchMetrics,
-) -> store::PopStrategy {
-    if shared.incumbent.is_none() {
-        let epoch_idx = metrics_state.epochs();
-        let work_block = metrics_state.phase_raw(metrics::Phase::NodeLp) / NODE_PLUNGE_BLOCK_RAW;
-        let use_policy = epoch_idx.is_multiple_of(NO_INC_POLICY_EPOCH_MODULO)
-            || work_block % NO_INC_POLICY_BLOCK_MODULO == NO_INC_POLICY_BLOCK_MODULO - 1;
-        if use_policy {
-            store::PopStrategy::Policy
-        } else if work_block.is_multiple_of(2) {
-            store::PopStrategy::Plunge
-        } else {
-            store::PopStrategy::PlungeUp
-        }
-    } else if !metrics_state.epochs().is_multiple_of(2) {
-        store::PopStrategy::Plunge
-    } else {
-        store::PopStrategy::Policy
-    }
-}
-
-/// Returns `true` when both an incumbent and a dual bound exist and the relative optimality gap is
-/// below `TIGHT_GAP_THRESHOLD` (`1.0%`).
-#[must_use]
-pub fn has_tight_gap(shared: &state::SharedState, metrics_state: &metrics::SearchMetrics) -> bool {
-    let Some(inc) = shared.incumbent_objective() else {
-        return false;
-    };
-    let Some(lb) = shared
-        .tree
-        .node_store
-        .global_lower_bound()
-        .or_else(|| metrics_state.dual_bound().cloned())
-    else {
-        return false;
-    };
-    let gap = inc.clone() - lb;
-    let Some(gap_f) = gap.to_big_rational().to_f64() else {
-        return false;
-    };
-    let Some(inc_f) = inc.to_big_rational().to_f64() else {
-        return false;
-    };
-    let denom = inc_f.abs().max(1.0);
-
-    gap_f >= 0.0 && (gap_f / denom) < TIGHT_GAP_THRESHOLD
-}
-
-/// Picks the next due tree-stage primal heuristic in rotating canonical candidate order.
-pub fn pick_due_tree_heuristic(
-    heur_mgr: &heuristics::HeuristicManager,
-    shared: &state::SharedState,
-    metrics_state: &metrics::SearchMetrics,
-    cfg: &config::EngineConfig,
-    cursor: &mut usize,
-) -> Option<heuristics::HeuristicId> {
-    if cfg.certified.is_on() {
-        return None;
-    }
-    let tree_heur_raw = metrics_state.phase_raw(metrics::Phase::TreeHeuristics);
-    let lp_ref = metrics_state.node_lp_raw().max(cfg.heur.pace.lp_floor);
-    let has_inc = shared.incumbent.is_some();
-    let tight_gap = has_tight_gap(shared, metrics_state);
-    let max_heur = if tight_gap {
-        lp_ref / 16 + TREE_HEUR_TIGHT_GAP_FLOOR
-    } else if has_inc {
-        lp_ref / 8 + TREE_HEUR_INC_FLOOR
-    } else {
-        lp_ref / 2 + TREE_HEUR_NO_INC_FLOOR
-    };
-    if tree_heur_raw > max_heur {
-        return None;
-    }
-
-    let nodes = metrics_state.nodes_processed();
-    let candidates: &[heuristics::HeuristicId] = if has_inc {
-        &[
-            heuristics::HeuristicId::Rounding,
-            heuristics::HeuristicId::Diving,
-            heuristics::HeuristicId::CutoffJump,
-            heuristics::HeuristicId::Breakout,
-        ]
-    } else if nodes <= TREE_HEUR_EARLY_NODE_WINDOW {
-        if cfg.dive.pass.cadence.period > 0
-            && (nodes <= cfg.dive.pass.cadence.early
-                || nodes.is_multiple_of(EARLY_TREE_DIVE_MODULO))
-            && heur_mgr.is_due(
-                heuristics::HeuristicId::Diving,
-                metrics_state,
-                has_inc,
-                &cfg.heur,
-            )
-        {
-            return Some(heuristics::HeuristicId::Diving);
-        }
-        &[
-            heuristics::HeuristicId::Rounding,
-            heuristics::HeuristicId::FeasibilityJump,
-            heuristics::HeuristicId::Diving,
-            heuristics::HeuristicId::Breakout,
-            heuristics::HeuristicId::ShiftPropagate,
-        ]
-    } else {
-        &[
-            heuristics::HeuristicId::Rounding,
-            heuristics::HeuristicId::FeasibilityJump,
-            heuristics::HeuristicId::Diving,
-            heuristics::HeuristicId::Breakout,
-        ]
-    };
-
-    for offset in 0..candidates.len() {
-        let idx = (*cursor + offset) % candidates.len();
-        let Some(&hid) = candidates.get(idx) else {
-            continue;
-        };
-        if heur_mgr.is_due(hid, metrics_state, has_inc, &cfg.heur) {
-            *cursor = (idx + 1) % candidates.len();
-            return Some(hid);
-        }
-    }
-
-    None
-}
-
-/// Evaluates whether a background/periodic sub-MIP LNS pass (`Rins`, `Rens`, `LocalBranching`, or
-/// `Proximity`) is due and constructs its [`SubMipTaskSpec`].
-#[must_use]
-pub fn maybe_make_submip_task(
-    policy: &PolicyState,
-    shared: &state::SharedState,
-    metrics_state: &metrics::SearchMetrics,
-    ctx: &state::LevelContext,
-    cfg: &config::EngineConfig,
-    root_primals: Option<&Vec<f64>>,
-) -> Option<SubMipTaskSpec> {
-    let submip_raw = metrics_state.phase_raw(metrics::Phase::SubMip);
-    let lp_ref = metrics_state.node_lp_raw().max(cfg.heur.pace.lp_floor);
-    let has_inc = shared.incumbent.is_some();
-    let base_share = u64::from(cfg.heur.submip.budget.share_per_mille.get());
-    let share_pm = if has_tight_gap(shared, metrics_state) {
-        base_share.min(62)
-    } else if has_inc {
-        base_share.min(125)
-    } else {
-        base_share
-    };
-    let max_submip = lp_ref.saturating_mul(share_pm) / 1_000 + SUBMIP_BUDGET_FLOOR;
-    if submip_raw >= max_submip {
-        return None;
-    }
-
-    let kind = if has_inc
-        && cfg.heur.submip.rins.enabled.is_on()
-        && policy.heur_mgr.is_due(
-            heuristics::HeuristicId::Rins,
-            metrics_state,
-            has_inc,
-            &cfg.heur,
-        ) {
-        submip::SubMipKind::Rins
-    } else if !has_inc
-        && root_primals.is_some()
-        && policy
-            .heur_mgr
-            .ledger(heuristics::HeuristicId::Rens)
-            .calls()
-            < u64::from(cfg.heur.tree_rens.max_runs)
-        && policy.heur_mgr.is_due(
-            heuristics::HeuristicId::Rens,
-            metrics_state,
-            has_inc,
-            &cfg.heur,
-        )
-    {
-        submip::SubMipKind::Rens
-    } else if has_inc
-        && cfg.heur.submip.neighborhood.local_branching_enabled.is_on()
-        && policy.heur_mgr.is_due(
-            heuristics::HeuristicId::LocalBranching,
-            metrics_state,
-            has_inc,
-            &cfg.heur,
-        )
-    {
-        submip::SubMipKind::LocalBranching
-    } else if has_inc
-        && cfg.heur.submip.neighborhood.proximity_enabled.is_on()
-        && policy.heur_mgr.is_due(
-            heuristics::HeuristicId::Proximity,
-            metrics_state,
-            has_inc,
-            &cfg.heur,
-        )
-    {
-        submip::SubMipKind::Proximity
-    } else {
-        return None;
-    };
-
-    let inc_vals = shared.incumbent.as_ref().map(|inc| {
-        ctx.problems
-            .problem
-            .columns()
-            .iter()
-            .map(|(cid, _)| {
-                ctx.problems
-                    .postsolve
-                    .original(cid)
-                    .and_then(|orig_c| inc.candidate.values.get(orig_c.slot()))
-                    .and_then(number::Rational::as_i128)
-                    .map_or(0, |v| {
-                        i64::try_from(v.clamp(i128::from(i64::MIN), i128::from(i64::MAX)))
-                            .unwrap_or(0)
-                    })
-            })
-            .collect()
-    });
-    let hid = match kind {
-        submip::SubMipKind::Rins => heuristics::HeuristicId::Rins,
-        submip::SubMipKind::Rens | submip::SubMipKind::Fixing => heuristics::HeuristicId::Rens,
-        submip::SubMipKind::LocalBranching => heuristics::HeuristicId::LocalBranching,
-        submip::SubMipKind::Proximity => heuristics::HeuristicId::Proximity,
-    };
-    let budget_raw =
-        policy
-            .heur_mgr
-            .budget_cap(hid, metrics_state, cfg.work.slice.grain.get(), &cfg.heur);
-
-    Some(SubMipTaskSpec {
-        kind,
-        relaxed: root_primals.cloned(),
-        incumbent: inc_vals,
-        budget_raw,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use milp_core::exec;
-    use milp_core::model::{builder, column, level, problem, row};
-    use milp_cuts::cut;
-    use milp_lp::structure;
-    use milp_presolve::postsolve;
-
-    use crate::config;
-    use crate::config::types;
-    use crate::metrics;
-    use crate::node::state;
-    use crate::schedule;
-
-    fn tiny_problem() -> Arc<problem::MipProblem> {
-        let mut b = builder::Builder::new();
-        let x = b.add_column(column::Column::binary().unwrap()).unwrap();
-        b.add_row(row::Row::at_least(
-            vec![(x, 1)],
-            1,
-            row::Origin::Model(row::Tag::new(0)),
-        ))
-        .unwrap();
-        let o0 = b.objective(vec![(x, 1)]).unwrap();
-        b.level(level::Level::new(
-            o0,
-            0,
-            Some(1),
-            level::Rule::Exact,
-            None,
-            level::Position::Last,
-        ))
-        .unwrap();
-        Arc::new(b.build())
-    }
-
-    #[test]
-    fn cut_family_boost_honors_explicit_disable_and_fixed_mode() {
-        let prob = tiny_problem();
-
-        // Disabled cuts stay disabled on tiny models.
-        let off = config::CutConfig::off();
-        assert_eq!(
-            schedule::effective_cut_families(&off, &prob, schedule::CutScope::Root),
-            0
-        );
-
-        // Fixed family policy preserves exact caller mask.
-        let custom_mask = 1_u16 << cut::SeparatorSlot::Mir.index();
-        let fixed = config::CutConfig::with_families(custom_mask);
-        assert_eq!(
-            schedule::effective_cut_families(&fixed, &prob, schedule::CutScope::Root),
-            custom_mask
-        );
-
-        // Default Adaptive policy augments compact root models with StrongCg and Implied.
-        let default_cfg = config::CutConfig::default();
-        let boosted =
-            schedule::effective_cut_families(&default_cfg, &prob, schedule::CutScope::Root);
-        assert_ne!(boosted & (1_u16 << cut::SeparatorSlot::StrongCg.index()), 0);
-        assert_ne!(boosted & (1_u16 << cut::SeparatorSlot::Implied.index()), 0);
-        assert_eq!(
-            schedule::effective_cut_families(&default_cfg, &prob, schedule::CutScope::Node),
-            default_cfg.policy.family_bits
-        );
-    }
-
-    #[test]
-    fn parallel_threshold_honors_always_parallel_on_small_models() {
-        let prob = tiny_problem();
-
-        let exec_policy = exec::Execution::Dedicated(exec::WorkerCount::new(4).unwrap());
-        let default_work = config::WorkConfig::default();
-        assert_eq!(
-            schedule::select_effective_execution(&exec_policy, &default_work, &prob)
-                .workers()
-                .get(),
-            1
-        );
-
-        let forced = config::WorkConfig {
-            parallel_threshold: types::ParallelThreshold::AlwaysParallel,
-            ..config::WorkConfig::default()
-        };
-        assert_eq!(
-            schedule::select_effective_execution(&exec_policy, &forced, &prob)
-                .workers()
-                .get(),
-            4
-        );
-    }
-
-    #[test]
-    fn plan_epoch_produces_deterministic_slots_without_mutating_state() {
-        let prob = tiny_problem();
-        let (lvl, _) = prob.objectives().levels().next().expect("objective");
-
-        let ctx = state::LevelContext::new(
-            Arc::clone(&prob),
-            Arc::clone(&prob),
-            Arc::new(postsolve::Postsolve::identity()),
-            &structure::Structure::new(),
-            lvl,
-            Vec::new(),
-        );
-        let cfg = config::EngineConfig::default();
-        let shared = state::SharedState::new(prob.columns().len(), &cfg);
-        let metrics_state = metrics::SearchMetrics::default();
-        let policy = schedule::PolicyState::new();
-
-        let plan = schedule::plan_epoch(
-            &policy,
-            &shared,
-            &metrics_state,
-            &ctx,
-            &cfg,
-            None,
-            schedule::EpochAvailability {
-                num_workers: 2,
-                paused_count: 0,
-                worker_has_paused_sb: &[false, false],
-                worker_has_paused_submip: &[false, false],
-            },
-        );
-
-        assert_eq!(plan.slots.len(), 2);
-        assert!(matches!(plan.slots.first(), Some(schedule::SlotPlan::Idle)));
-    }
 }

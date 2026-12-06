@@ -432,28 +432,28 @@ impl LevelOptions {
     pub fn apply_to(&self, base: &config::EngineConfig) -> config::EngineConfig {
         let mut out = *base;
         if let Some(limit) = self.resources.work_limit {
-            out.work.work_limit = Some(limit);
+            out.control.work.work_limit = Some(limit);
         }
         if let Some(p) = self.resources.presolve {
-            out.presolve = p;
+            out.relaxation.presolve = p;
         }
         if let Some(c) = self.resources.cuts {
-            out.cuts = c;
+            out.relaxation.cuts = c;
         }
         if let Some(m) = self.resources.memory {
-            out.memory = m;
+            out.control.memory = m;
         }
         if let Some(b) = self.search.branch {
-            out.branch = b;
+            out.search.branch = b;
         }
         if let Some(d) = self.search.dive {
-            out.dive = d;
+            out.search.dive = d;
         }
         if let Some(h) = self.search.heur {
-            out.heur = h;
+            out.search.heur = h;
         }
         if let Some(r) = self.search.restart {
-            out.restart = r;
+            out.control.restart = r;
         }
 
         out

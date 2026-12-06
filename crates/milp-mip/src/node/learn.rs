@@ -1,0 +1,623 @@
+//! 1-UIP conflict clause analysis and Farkas cut extraction.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use num_bigint::BigInt;
+use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
+
+use milp_core::model::{column, level, problem, row};
+use milp_core::space::{node as space_node, validity};
+use milp_core::{clock, domain};
+use milp_exact::integer;
+use milp_lp::node::{self as lp_node, cuts as lp_cuts};
+use milp_lp::structure;
+
+use crate::node::{conflict, explain, trail};
+
+/// Validated conflict row extracted from an exact [`lp_node::NodeFarkas`] certificate.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LearnedConflictRow {
+    /// Sparse `(column, coefficient)` terms for `sum(terms) <= upper`.
+    pub terms: Vec<(column::Id, i64)>,
+    /// Exact integer upper bound.
+    pub upper: i64,
+    /// Exact validity scope (`Region::Global` required).
+    pub validity: validity::Validity,
+}
+
+impl LearnedConflictRow {
+    /// Creates a [`LearnedConflictRow`].
+    #[must_use]
+    pub fn new(terms: Vec<(column::Id, i64)>, upper: i64, validity: validity::Validity) -> Self {
+        Self {
+            terms,
+            upper,
+            validity,
+        }
+    }
+}
+
+/// Seed conflict handed to 1-UIP resolution.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConflictSeed {
+    /// Contradiction from an existing conflict clause falsified at current depth.
+    Clause(trail::ClauseId),
+    /// Contradiction on a problem row whose activity misses its range under current boxes.
+    Row(row::Id),
+    /// Direct negation of falsified integer premises `(col, side, val)` at current depth.
+    Premises(Vec<trail::Literal>),
+}
+
+/// Result of 1-UIP conflict analysis.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolutionOutcome {
+    /// Learned conflict clause id if inserted into [`conflict::ConflictClauseStore`].
+    pub learned_clause: Option<trail::ClauseId>,
+    /// Columns appearing in the learned clause (used to bump branching conflict scores).
+    pub learned_columns: Vec<column::Id>,
+    /// Derived LBD of the learned clause.
+    pub lbd: u16,
+    /// Deterministic resolution steps taken.
+    pub steps: usize,
+}
+
+impl ResolutionOutcome {
+    /// Creates a [`ResolutionOutcome`].
+    #[must_use]
+    pub fn new(
+        learned_clause: Option<trail::ClauseId>,
+        learned_columns: Vec<column::Id>,
+        lbd: u16,
+        steps: usize,
+    ) -> Self {
+        Self {
+            learned_clause,
+            learned_columns,
+            lbd,
+            steps,
+        }
+    }
+}
+
+/// Stateless exact conflict analysis helpers (Farkas extraction, 1-UIP resolution, and
+/// objective-cutoff propagation).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConflictAnalyzer;
+
+impl ConflictAnalyzer {
+    /// Creates a [`ConflictAnalyzer`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Extracts a globally valid integer conflict row from an exact [`lp_node::NodeFarkas`]
+    /// certificate, returning `None` if validity is local or scaling exceeds `i64`.
+    #[must_use]
+    pub fn analyze_farkas(
+        farkas: &lp_node::NodeFarkas,
+        problem: &problem::MipProblem,
+        level: level::Id,
+        lineage: &space_node::Lineage,
+        max_support: usize,
+    ) -> Option<(LearnedConflictRow, Vec<column::Id>)> {
+        let validity_scope = farkas.proof.validity();
+        if validity_scope.region() != validity::Region::Global
+            || !structure::is_valid_at(validity_scope, level, Some(lineage))
+        {
+            return None;
+        }
+
+        // Scale rational Farkas multipliers to exact BigInt integers and sum problem rows.
+        let mut common_den = BigInt::from(1_i64);
+        for (origin, mult) in &farkas.multipliers {
+            if mult.is_zero() || !matches!(origin, lp_cuts::NodeRowOrigin::Problem(_)) {
+                return None;
+            }
+            let r = mult.to_big_rational();
+            let d = r.denom();
+            if !(&common_den % d).is_zero() {
+                common_den = integer::lcm_bigint(&common_den, d);
+            }
+        }
+
+        let mut acc: BTreeMap<column::Id, BigInt> = BTreeMap::new();
+        let mut rhs = BigInt::from(0_i64);
+        for (origin, mult) in &farkas.multipliers {
+            let lp_cuts::NodeRowOrigin::Problem(row_id) = origin else {
+                return None;
+            };
+            let row_def = problem.rows().get(*row_id)?;
+            let r = mult.to_big_rational();
+            let int_mult = (&common_den / r.denom()) * r.numer();
+            if int_mult.is_zero() {
+                continue;
+            }
+            let (lo, hi) = row_def.bounds();
+            let row_rhs = if int_mult.is_positive() { lo? } else { hi? };
+            let neg_mult = -int_mult;
+            rhs += &neg_mult * BigInt::from(row_rhs);
+            for &(col, coeff) in row_def.terms() {
+                let delta = &neg_mult * BigInt::from(coeff);
+                let entry = acc.entry(col).or_insert_with(|| BigInt::from(0_i64));
+                *entry += delta;
+            }
+        }
+
+        acc.retain(|col, coeff| {
+            if coeff.is_zero() {
+                return false;
+            }
+            let is_cont = problem
+                .columns()
+                .get(*col)
+                .is_some_and(|c| c.integrality() == column::Integrality::Continuous);
+            if is_cont {
+                // Eliminate continuous variables using root bounds if finite; fail closed if free.
+                let Some(col_def) = problem.columns().get(*col) else {
+                    return true;
+                };
+                let bound = if coeff.is_positive() {
+                    col_def.lower().finite()
+                } else {
+                    col_def.upper().finite()
+                };
+                if let Some(b) = bound {
+                    rhs -= &*coeff * BigInt::from(b);
+                    return false;
+                }
+            }
+            true
+        });
+
+        if acc.is_empty() || acc.len() > max_support {
+            return None;
+        }
+
+        let mut g = BigInt::from(0_i64);
+        for coeff in acc.values() {
+            let abs = coeff.abs();
+            g = if g.is_zero() {
+                abs
+            } else {
+                integer::gcd_bigint(&g, &abs)
+            };
+        }
+        if g.is_zero() {
+            return None;
+        }
+
+        let all_int = acc.keys().all(|c| {
+            problem
+                .columns()
+                .get(*c)
+                .is_some_and(|d| d.integrality() == column::Integrality::Integer)
+        });
+        let final_rhs = if all_int {
+            explain::floor_div_bigint(&rhs, &g)
+        } else {
+            let g_all = integer::gcd_bigint(&g, &rhs.abs());
+            g = g_all.clone();
+            &rhs / &g_all
+        };
+
+        let upper = final_rhs.to_i64()?;
+        let mut terms = Vec::with_capacity(acc.len());
+        let mut cols = Vec::with_capacity(acc.len());
+        for (col, coeff) in acc {
+            let reduced = (&coeff / &g).to_i64()?;
+            if reduced != 0 && domain::Coefficient::admits(i128::from(reduced)) {
+                terms.push((col, reduced));
+                cols.push(col);
+            } else if reduced != 0 {
+                return None;
+            }
+        }
+        if terms.is_empty() {
+            return None;
+        }
+
+        Some((
+            LearnedConflictRow {
+                terms,
+                upper,
+                validity: validity_scope,
+            },
+            cols,
+        ))
+    }
+
+    /// Performs bounded 1-UIP resolution over `trail` at `depth > 0`, inserting the learned
+    /// conflict clause into `clauses` and returning learned columns for conflict bumping.
+    pub fn resolve_1uip(
+        problem: &problem::MipProblem,
+        trail: &trail::DomainTrail,
+        seed: ConflictSeed,
+        depth: u32,
+        level: level::Id,
+        clauses: &mut conflict::ConflictClauseStore,
+        live_clauses: &BTreeSet<trail::ClauseId>,
+    ) -> ResolutionOutcome {
+        if depth == 0 {
+            return ResolutionOutcome {
+                learned_clause: None,
+                learned_columns: Vec::new(),
+                lbd: 0,
+                steps: 0,
+            };
+        }
+
+        let entries = trail.entries();
+        let level_start = entries
+            .iter()
+            .position(|e| e.depth >= depth)
+            .unwrap_or(entries.len());
+
+        let mut premises: BTreeMap<(column::Id, domain::Side), i64> = BTreeMap::new();
+        let mut scope = problem.validity();
+
+        match seed {
+            ConflictSeed::Clause(cid) => {
+                let Some(clause) = clauses.get(cid) else {
+                    return ResolutionOutcome {
+                        learned_clause: None,
+                        learned_columns: Vec::new(),
+                        lbd: 0,
+                        steps: 0,
+                    };
+                };
+                scope = match scope.join(clause.validity) {
+                    Some(v) => v,
+                    None => return explain::empty_resolution(),
+                };
+                for &lit in &clause.literals {
+                    let Some(neg) = lit.negated() else {
+                        return explain::empty_resolution();
+                    };
+                    explain::insert_premise(&mut premises, neg);
+                }
+            }
+            ConflictSeed::Row(row_id) => {
+                let Some(row_def) = problem.rows().get(row_id) else {
+                    return explain::empty_resolution();
+                };
+                if !explain::explain_row_contradiction(row_def, trail, &mut premises) {
+                    return explain::empty_resolution();
+                }
+            }
+            ConflictSeed::Premises(lits) => {
+                for lit in lits {
+                    explain::insert_premise(&mut premises, lit);
+                }
+            }
+        }
+
+        if premises.is_empty() || premises.len() > conflict::DEFAULT_MAX_WIDTH.saturating_mul(4) {
+            return explain::empty_resolution();
+        }
+
+        let mut steps = 0_usize;
+        let mut cursor = entries.len();
+        let mut sim_boxes = trail.all_bounds().to_vec();
+        let mut sim_origins: Vec<trail::BoxOrigin> = (0..trail.num_columns())
+            .map(|slot| {
+                let col = column::Id::new(u32::try_from(slot).unwrap_or(u32::MAX));
+                trail.origin(col).unwrap_or(trail::BoxOrigin::EXACT)
+            })
+            .collect();
+
+        while explain::count_at_current_depth(&premises, entries, level_start) > 1
+            && cursor > level_start
+            && steps < conflict::MAX_RESOLUTION_STEPS
+        {
+            cursor = cursor.saturating_sub(1);
+            let Some(item) = entries.get(cursor).copied() else {
+                break;
+            };
+            if let Some(slot) = sim_boxes.get_mut(item.column.slot()) {
+                *slot = item.previous;
+            }
+            if let Some(slot) = sim_origins.get_mut(item.column.slot()) {
+                *slot = item.previous_origin;
+            }
+
+            let Some(&req_val) = premises.get(&(item.column, item.side)) else {
+                continue;
+            };
+            let met_before = match item.side {
+                domain::Side::Lower => {
+                    item.previous_origin.lower == trail::BoundOrigin::Exact
+                        && item.previous.lower() >= req_val
+                }
+                domain::Side::Upper => {
+                    item.previous_origin.upper == trail::BoundOrigin::Exact
+                        && item.previous.upper() <= req_val
+                }
+            };
+            let met_after = match item.side {
+                domain::Side::Lower => item.new_value >= req_val,
+                domain::Side::Upper => item.new_value <= req_val,
+            };
+            if met_before || !met_after {
+                continue;
+            }
+
+            // Cannot resolve past branching decisions or cutoff-only steps unless we have row/clause.
+            let mut antecedent_premises: BTreeMap<(column::Id, domain::Side), i64> =
+                BTreeMap::new();
+            let resolved = match item.reason {
+                trail::TrailReason::Propagation { row: r_id } => {
+                    if let Some(r_def) = problem.rows().get(r_id) {
+                        let integrality = if problem
+                            .columns()
+                            .get(item.column)
+                            .is_some_and(|c| c.integrality() == column::Integrality::Integer)
+                        {
+                            explain::TargetIntegrality::Integer
+                        } else {
+                            explain::TargetIntegrality::Continuous
+                        };
+                        explain::explain_row_implication(
+                            r_def,
+                            &sim_boxes,
+                            &sim_origins,
+                            explain::RowTarget {
+                                column: item.column,
+                                side: item.side,
+                                value: req_val,
+                                integrality,
+                            },
+                            &mut antecedent_premises,
+                        )
+                    } else {
+                        false
+                    }
+                }
+                trail::TrailReason::Clause { id: cid } => {
+                    if let Some(clause) = clauses.get(cid) {
+                        if let Some(joined) = scope.join(clause.validity) {
+                            let mut all_negated = true;
+                            for &lit in &clause.literals {
+                                if lit.column == item.column && lit.side == item.side {
+                                    continue;
+                                }
+                                if let Some(neg) = lit.negated() {
+                                    explain::insert_premise(&mut antecedent_premises, neg);
+                                } else {
+                                    all_negated = false;
+                                    break;
+                                }
+                            }
+                            if all_negated {
+                                scope = joined;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+
+            if !resolved {
+                continue;
+            }
+            if let Some(joined) = scope.join(item.validity) {
+                scope = joined;
+            } else {
+                return explain::empty_resolution();
+            }
+            if !scope.reach().holds_at(level) {
+                return explain::empty_resolution();
+            }
+
+            premises.remove(&(item.column, item.side));
+            for ((c, s), v) in antecedent_premises {
+                explain::insert_premise(&mut premises, trail::Literal::new(c, s, v));
+            }
+            steps = steps.saturating_add(1);
+            if premises.len() > conflict::DEFAULT_MAX_WIDTH.saturating_mul(4) {
+                return explain::empty_resolution();
+            }
+        }
+
+        // Clause minimization over earlier-level premises using direct trail clause antecedents.
+        if premises.len() > 1 && level_start > 0 {
+            let earlier_keys: Vec<(column::Id, domain::Side)> = premises
+                .keys()
+                .copied()
+                .filter(|&(c, s)| !explain::is_premise_at_current(c, s, entries, level_start))
+                .collect();
+            let mut min_checks = 0_usize;
+            for key in earlier_keys {
+                if min_checks >= conflict::MAX_MINIMIZE_STEPS {
+                    break;
+                }
+                min_checks = min_checks.saturating_add(1);
+                let Some(val) = premises.get(&key).copied() else {
+                    continue;
+                };
+                if explain::is_redundant_clause_premise(
+                    trail::Literal::new(key.0, key.1, val),
+                    entries,
+                    level_start,
+                    clauses,
+                    &premises,
+                    &mut scope,
+                    level,
+                ) {
+                    premises.remove(&key);
+                }
+            }
+        }
+
+        let mut clause_lits = Vec::with_capacity(premises.len());
+        let mut distinct_depths: BTreeSet<u32> = BTreeSet::new();
+        let mut learned_columns = Vec::with_capacity(premises.len());
+        for ((col, side), val) in premises {
+            let Some(neg) = trail::Literal::new(col, side, val).negated() else {
+                return explain::empty_resolution();
+            };
+            clause_lits.push(neg);
+            learned_columns.push(col);
+            let p_depth = explain::premise_depth(col, side, val, entries);
+            if p_depth > 0 {
+                distinct_depths.insert(p_depth);
+            }
+        }
+        learned_columns.sort();
+        learned_columns.dedup();
+
+        let lbd = u16::try_from(distinct_depths.len().max(1)).unwrap_or(u16::MAX);
+        let learned_clause = clauses.insert_with_lbd(clause_lits, lbd, scope, live_clauses);
+
+        ResolutionOutcome {
+            learned_clause,
+            learned_columns,
+            lbd,
+            steps,
+        }
+    }
+
+    /// Runs an exact `i128` single-sweep objective-cutoff tightening `c^T x <= cutoff_rhs`
+    /// over `trail`.
+    pub fn propagate_objective_cutoff(
+        problem: &problem::MipProblem,
+        active_level: level::Id,
+        cutoff_rhs: i128,
+        depth: u32,
+        trail: &mut trail::DomainTrail,
+        clock: &mut clock::WorkClock,
+    ) -> trail::TightenOutcome {
+        let Some(lvl) = problem.objectives().level(active_level) else {
+            return trail::TightenOutcome::Unchanged;
+        };
+        let Some(obj) = problem.objectives().objective(lvl.objective()) else {
+            return trail::TightenOutcome::Unchanged;
+        };
+        let Some(linear_cutoff) = cutoff_rhs.checked_sub(lvl.offset()) else {
+            return trail::TightenOutcome::Unchanged;
+        };
+        let terms = obj.terms();
+        clock.record(
+            clock::CounterFamily::Propagation,
+            u64::try_from(terms.len()).unwrap_or(u64::MAX),
+        );
+
+        let mut least = 0_i128;
+        for &(col, coeff) in terms {
+            if coeff == 0 {
+                continue;
+            }
+            let Some(b) = trail.bounds(col) else {
+                return trail::TightenOutcome::Unchanged;
+            };
+            let (bound_val, exact) = if coeff > 0 {
+                (b.lower(), trail.is_lower_exact(col))
+            } else {
+                (b.upper(), trail.is_upper_exact(col))
+            };
+            if !exact {
+                return trail::TightenOutcome::Unchanged;
+            }
+            let Some(c_val) = i128::from(coeff).checked_mul(i128::from(bound_val)) else {
+                return trail::TightenOutcome::Unchanged;
+            };
+            let Some(next) = least.checked_add(c_val) else {
+                return trail::TightenOutcome::Unchanged;
+            };
+            least = next;
+        }
+
+        if least > linear_cutoff {
+            return trail::TightenOutcome::Empty;
+        }
+
+        let scope = level::View::new(active_level, lvl.position()).at_cutoff();
+        let mut any_tightened = false;
+
+        for &(col, coeff) in terms {
+            if coeff == 0 {
+                continue;
+            }
+            let Some(col_def) = problem.columns().get(col) else {
+                continue;
+            };
+            let Some(b) = trail.bounds(col) else {
+                continue;
+            };
+            let min_term = if coeff > 0 {
+                i128::from(coeff).saturating_mul(i128::from(b.lower()))
+            } else {
+                i128::from(coeff).saturating_mul(i128::from(b.upper()))
+            };
+            let Some(room) = linear_cutoff.checked_sub(least.saturating_sub(min_term)) else {
+                continue;
+            };
+            let is_int = col_def.integrality() == column::Integrality::Integer;
+
+            if coeff > 0 {
+                let c128 = i128::from(coeff);
+                let new_ub = if is_int {
+                    room.div_euclid(c128)
+                } else {
+                    (room + c128 - 1).div_euclid(c128)
+                };
+                if let Ok(ub64) = i64::try_from(new_ub)
+                    && domain::Bounds::admits(i128::from(ub64))
+                {
+                    match trail.tighten(
+                        col,
+                        domain::Side::Upper,
+                        ub64,
+                        depth,
+                        trail::TrailReason::ObjectiveCutoff,
+                        scope,
+                    ) {
+                        trail::TightenOutcome::Empty => return trail::TightenOutcome::Empty,
+                        trail::TightenOutcome::Tightened => any_tightened = true,
+                        trail::TightenOutcome::Unchanged => {}
+                    }
+                }
+            } else {
+                let c128 = i128::from(coeff).abs();
+                let new_lb = if is_int {
+                    -room.div_euclid(c128)
+                } else {
+                    -(room + c128 - 1).div_euclid(c128)
+                };
+                if let Ok(lb64) = i64::try_from(new_lb)
+                    && domain::Bounds::admits(i128::from(lb64))
+                {
+                    match trail.tighten(
+                        col,
+                        domain::Side::Lower,
+                        lb64,
+                        depth,
+                        trail::TrailReason::ObjectiveCutoff,
+                        scope,
+                    ) {
+                        trail::TightenOutcome::Empty => return trail::TightenOutcome::Empty,
+                        trail::TightenOutcome::Tightened => any_tightened = true,
+                        trail::TightenOutcome::Unchanged => {}
+                    }
+                }
+            }
+        }
+
+        if any_tightened {
+            trail::TightenOutcome::Tightened
+        } else {
+            trail::TightenOutcome::Unchanged
+        }
+    }
+}

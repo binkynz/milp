@@ -1,0 +1,576 @@
+//! Worker-slot LP-free primal walk and iterative repair heuristic tasks.
+
+use std::sync::atomic::Ordering;
+
+use num_traits::ToPrimitive as _;
+
+use milp_core::clock;
+use milp_core::model::column;
+
+use crate::metrics;
+use crate::node::{spawn, state};
+use crate::primal::{self, jump, lock_fixing, shift};
+use crate::schedule::{self, heuristics};
+use crate::solve::{barrier, root_tasks, tree_heur};
+
+pub(crate) fn run_root_lp_free_walk_role(
+    slot: &mut barrier::WorkerSlot,
+    ctx: &root_tasks::RootHeuristicExec<'_>,
+) -> Option<state::IncumbentState> {
+    let input = ctx.input;
+    let cancel_atomic = input
+        .env
+        .runtime
+        .cancel
+        .as_ref()
+        .map(clock::CancelToken::as_atomic);
+    let lp_raw = input.snapshot.state.metrics.node_lp_raw();
+    let walk_start = slot.state.runtime.clock.spent_raw();
+    let walk_cap = root_tasks::cap_with_phase(
+        lp_raw
+            .saturating_mul(6)
+            .clamp(schedule::ROOT_WALK_WORK_CAP, schedule::ROOT_WALK_PHASE_MAX),
+        ctx.phase_budget,
+    );
+
+    let mut shift_produced = root_tasks::CandidateEmission::None;
+    let mut found = None;
+    let mut eval_s = 0_u64;
+    let mut spent_s = 0_u64;
+    if input.env.cfg.search.dive.lp_free.rapid.is_on() && walk_cap > 0 {
+        let sreq = shift::ShiftRequest::new(
+            &input.env.ctx.problems.problem,
+            &input.env.ctx.problems.structure,
+            input.env.ctx.objective.active_level,
+            ctx.bounds,
+            ctx.relaxed,
+            input.env.cfg.search.dive.lp_free.rapid_starts,
+        )
+        .with_cancel(cancel_atomic);
+        let shift_budget = input
+            .snapshot
+            .policy
+            .heur_mgr
+            .budget_cap(
+                heuristics::HeuristicId::ShiftPropagate,
+                &input.snapshot.state.metrics,
+                input.env.cfg.control.work.slice.grain.get(),
+                &input.env.cfg.search.heur,
+            )
+            .max(
+                input
+                    .env
+                    .cfg
+                    .control
+                    .work
+                    .slice
+                    .grain
+                    .get()
+                    .saturating_mul(32),
+            )
+            .min(walk_cap);
+        let mut frame_s = slot.state.runtime.clock.push_frame(shift_budget);
+        let shift_out = shift::ShiftPropagate::new().run(&sreq, &mut frame_s);
+        spent_s = frame_s.finish();
+        slot.state
+            .pending
+            .metrics
+            .record_phase(metrics::Phase::RootHeuristics, spent_s);
+
+        shift_produced = if matches!(shift_out, primal::LpFreeOutcome::Candidate(_)) {
+            root_tasks::CandidateEmission::Produced
+        } else {
+            root_tasks::CandidateEmission::None
+        };
+        if let primal::LpFreeOutcome::Candidate(cand) = shift_out {
+            let (inc, ev) = tree_heur::evaluate_heuristic_candidate(
+                &mut slot.state,
+                input,
+                metrics::Phase::RootHeuristics,
+                cand,
+                cancel_atomic,
+            );
+            found = inc;
+            eval_s = ev;
+        }
+        root_tasks::record_slot_heur_delta(
+            &mut slot.heur_delta,
+            heuristics::HeuristicId::ShiftPropagate,
+            spent_s.saturating_add(eval_s),
+            lp_raw,
+            root_tasks::heur_outcome(found.as_ref(), shift_produced),
+        );
+    }
+    let _ = (spent_s, eval_s, shift_produced);
+
+    if found.is_none() && input.env.cfg.search.dive.lp_free.lp_jump.is_on() {
+        found = run_root_walk_repair_sequence(slot, ctx, walk_start, walk_cap);
+    }
+
+    let walk_spent_tail = slot
+        .state
+        .runtime
+        .clock
+        .spent_raw()
+        .saturating_sub(walk_start);
+    if let Some(ref cur_inc) = found
+        && input.env.cfg.search.dive.lp_free.lp_jump.is_on()
+        && walk_spent_tail < walk_cap
+        && let Some(new_cutoff) = input
+            .env
+            .ctx
+            .objective
+            .cutoff_config
+            .safe_lp_cutoff(&cur_inc.candidate.active_value)
+        && !cancel_atomic.is_some_and(|c| c.load(Ordering::Acquire))
+    {
+        let seed_ints: Vec<i64> = ctx
+            .bounds
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let rv = cur_inc.candidate.values.get(i).map_or(0.0, |r| {
+                    let br = r.to_big_rational();
+                    br.numer().to_f64().unwrap_or(0.0) / br.denom().to_f64().unwrap_or(1.0)
+                });
+                spawn::round_clamped_i64(rv).clamp(b.lower(), b.upper())
+            })
+            .collect();
+        let cj_cfg = jump::JumpConfig {
+            idle_limit: schedule::TREE_JUMP_IDLE_LIMIT,
+            ..jump::JumpConfig::default()
+        };
+        let cj_req = jump::JumpRequest::new(
+            &input.env.ctx.problems.problem,
+            input.env.ctx.objective.active_level,
+            ctx.bounds,
+            &seed_ints,
+            cj_cfg,
+        )
+        .with_cutoff(i128::from(new_cutoff))
+        .with_cancel(cancel_atomic);
+        let cj_budget = input
+            .env
+            .cfg
+            .control
+            .work
+            .slice
+            .grain
+            .get()
+            .saturating_mul(64)
+            .min(schedule::TREE_JUMP_IDLE_LIMIT);
+        let mut frame_c = slot.state.runtime.clock.push_frame(cj_budget);
+        let cj_out =
+            jump::CutoffJump::new().run(&cj_req, &mut slot.state.runtime.rng, &mut frame_c);
+        let spent_c = frame_c.finish();
+        slot.state
+            .pending
+            .metrics
+            .record_phase(metrics::Phase::RootHeuristics, spent_c);
+        if let primal::LpFreeOutcome::Candidate(cand) = cj_out {
+            let (inc, _) = tree_heur::evaluate_heuristic_candidate(
+                &mut slot.state,
+                input,
+                metrics::Phase::RootHeuristics,
+                cand,
+                cancel_atomic,
+            );
+            if let Some(better) = inc {
+                found = Some(better);
+            }
+        }
+    }
+
+    found
+}
+
+fn run_root_walk_repair_sequence(
+    slot: &mut barrier::WorkerSlot,
+    ctx: &root_tasks::RootHeuristicExec<'_>,
+    walk_start: u64,
+    walk_cap: u64,
+) -> Option<state::IncumbentState> {
+    let input = ctx.input;
+    let cancel_atomic = input
+        .env
+        .runtime
+        .cancel
+        .as_ref()
+        .map(clock::CancelToken::as_atomic);
+    let lp_raw = input.snapshot.state.metrics.node_lp_raw();
+    let nnz: u64 = input
+        .env
+        .ctx
+        .problems
+        .problem
+        .rows()
+        .iter()
+        .map(|(_, row)| u64::try_from(row.terms().len()).unwrap_or(0))
+        .sum::<u64>()
+        .max(1);
+
+    let mut found = None;
+    let mut seed_override = None;
+    if ctx.lock_scan == schedule::LockScanPolicy::ScanStatic {
+        let rem_for_lock = walk_cap.saturating_sub(
+            slot.state
+                .runtime
+                .clock
+                .spent_raw()
+                .saturating_sub(walk_start),
+        );
+        let fix_budget = nnz
+            .saturating_mul(4)
+            .clamp(
+                schedule::ROOT_WALK_FIXING_FLOOR,
+                schedule::ROOT_WALK_FIXING_CAP,
+            )
+            .min(rem_for_lock);
+        if fix_budget > 0 {
+            let mut fix_frame = slot.state.runtime.clock.push_frame(fix_budget);
+            let fix_out = lock_fixing::lock_fixing_detailed(
+                &input.env.ctx.problems.problem,
+                &input.env.ctx.problems.structure,
+                input.env.ctx.objective.active_level,
+                ctx.bounds,
+                &mut fix_frame,
+                cancel_atomic,
+            );
+            let fix_spent = fix_frame.finish();
+            slot.state
+                .pending
+                .metrics
+                .record_phase(metrics::Phase::RootHeuristics, fix_spent);
+
+            match fix_out {
+                lock_fixing::LockFixingOutcome::Candidate(cand) => {
+                    let (inc, _) = tree_heur::evaluate_heuristic_candidate(
+                        &mut slot.state,
+                        input,
+                        metrics::Phase::RootHeuristics,
+                        cand,
+                        cancel_atomic,
+                    );
+                    found = inc;
+                }
+                lock_fixing::LockFixingOutcome::Partial { seed, .. } => {
+                    seed_override = Some(seed);
+                }
+            }
+            if found.is_some() {
+                return found;
+            }
+        }
+    }
+
+    let lp_seed: Vec<i64> = ctx
+        .bounds
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let rv = ctx.relaxed.get(i).copied().unwrap_or(0.0);
+            spawn::round_clamped_i64(rv).clamp(b.lower(), b.upper())
+        })
+        .collect();
+    let seed_ints = match seed_override {
+        Some(lock_seed) => {
+            let lp_sc =
+                primal::projected_violation_score(&input.env.ctx.problems.problem, &lp_seed);
+            let lk_sc =
+                primal::projected_violation_score(&input.env.ctx.problems.problem, &lock_seed);
+            if lk_sc < lp_sc { lock_seed } else { lp_seed }
+        }
+        None => lp_seed,
+    };
+
+    let jump_cfg = jump::JumpConfig {
+        idle_limit: nnz.saturating_mul(64).clamp(
+            schedule::ROOT_WALK_JUMP_IDLE_MIN,
+            schedule::ROOT_WALK_WORK_CAP,
+        ),
+        sample: 25,
+        ..jump::JumpConfig::default()
+    };
+    let freq = jump::JumpRequest::new(
+        &input.env.ctx.problems.problem,
+        input.env.ctx.objective.active_level,
+        ctx.bounds,
+        &seed_ints,
+        jump_cfg,
+    )
+    .with_cancel(cancel_atomic);
+    let rem_walk0 = walk_cap.saturating_sub(
+        slot.state
+            .runtime
+            .clock
+            .spent_raw()
+            .saturating_sub(walk_start),
+    );
+    let jump_budget = input
+        .snapshot
+        .policy
+        .heur_mgr
+        .budget_cap(
+            heuristics::HeuristicId::FeasibilityJump,
+            &input.snapshot.state.metrics,
+            input.env.cfg.control.work.slice.grain.get(),
+            &input.env.cfg.search.heur,
+        )
+        .max(
+            input
+                .env
+                .cfg
+                .control
+                .work
+                .slice
+                .grain
+                .get()
+                .saturating_mul(128),
+        )
+        .max(nnz.saturating_mul(16))
+        .min(schedule::ROOT_WALK_WORK_CAP)
+        .min(rem_walk0);
+    let mut frame_f = slot.state.runtime.clock.push_frame(jump_budget);
+    let jump_out =
+        jump::FeasibilityJump::new().run(&freq, &mut slot.state.runtime.rng, &mut frame_f);
+    let spent_f = frame_f.finish();
+    slot.state
+        .pending
+        .metrics
+        .record_phase(metrics::Phase::RootHeuristics, spent_f);
+
+    let jump_produced = if matches!(jump_out, primal::LpFreeOutcome::Candidate(_)) {
+        root_tasks::CandidateEmission::Produced
+    } else {
+        root_tasks::CandidateEmission::None
+    };
+    let mut eval_f = 0_u64;
+    if let primal::LpFreeOutcome::Candidate(cand) = jump_out {
+        let (inc, ev) = tree_heur::evaluate_heuristic_candidate(
+            &mut slot.state,
+            input,
+            metrics::Phase::RootHeuristics,
+            cand,
+            cancel_atomic,
+        );
+        found = inc;
+        eval_f = ev;
+    }
+    root_tasks::record_slot_heur_delta(
+        &mut slot.heur_delta,
+        heuristics::HeuristicId::FeasibilityJump,
+        spent_f.saturating_add(eval_f),
+        lp_raw,
+        root_tasks::heur_outcome(found.as_ref(), jump_produced),
+    );
+
+    let walk_spent = slot
+        .state
+        .runtime
+        .clock
+        .spent_raw()
+        .saturating_sub(walk_start);
+    let limit_hit_1 = ctx
+        .single_rem
+        .is_some_and(|cap| slot.state.runtime.clock.unflushed_raw() >= cap);
+    if found.is_none()
+        && input.snapshot.state.incumbent_values.is_none()
+        && walk_spent < walk_cap
+        && !limit_hit_1
+    {
+        let rem_walk = walk_cap.saturating_sub(walk_spent);
+        if rem_walk > 0 {
+            let deep_budget = nnz
+                .saturating_mul(64)
+                .clamp(schedule::SUBMIP_BUDGET_FLOOR, schedule::PUMP_WORK_CAP)
+                .min(rem_walk);
+            let zero_seed: Vec<i64> = ctx
+                .bounds
+                .iter()
+                .map(|b| 0_i64.clamp(b.lower(), b.upper()))
+                .collect();
+            let uw_cfg = jump::JumpConfig {
+                idle_limit: nnz
+                    .saturating_mul(512)
+                    .clamp(schedule::SHIFT_PROP_EXT_FLOOR, schedule::PUMP_WORK_CAP),
+                sample: 35,
+                row_mode: primal::JumpRowMode::UnwidenedAllColumns,
+                ..jump::JumpConfig::default()
+            };
+            let uw_req = jump::JumpRequest::new(
+                &input.env.ctx.problems.problem,
+                input.env.ctx.objective.active_level,
+                ctx.bounds,
+                &zero_seed,
+                uw_cfg,
+            )
+            .with_cancel(cancel_atomic);
+            let mut limit_frame = slot.state.runtime.clock.push_frame(
+                ctx.single_rem
+                    .map(|cap| cap.saturating_sub(walk_spent))
+                    .unwrap_or(u64::MAX / 2),
+            );
+            let mut frame_uw = limit_frame.push_frame(deep_budget);
+            let uw_out = jump::FeasibilityJump::new().run(
+                &uw_req,
+                &mut slot.state.runtime.rng,
+                &mut frame_uw,
+            );
+            let spent_uw = frame_uw.finish();
+            let _ = limit_frame.finish();
+            slot.state
+                .pending
+                .metrics
+                .record_phase(metrics::Phase::RootHeuristics, spent_uw);
+            if let primal::LpFreeOutcome::Candidate(cand) = uw_out {
+                let (inc, _) = tree_heur::evaluate_heuristic_candidate(
+                    &mut slot.state,
+                    input,
+                    metrics::Phase::RootHeuristics,
+                    cand,
+                    cancel_atomic,
+                );
+                found = inc;
+            }
+        }
+    }
+
+    let walk_spent2 = slot
+        .state
+        .runtime
+        .clock
+        .spent_raw()
+        .saturating_sub(walk_start);
+    let limit_hit_2 = ctx
+        .single_rem
+        .is_some_and(|cap| slot.state.runtime.clock.unflushed_raw() >= cap);
+    if found.is_none()
+        && input.snapshot.state.incumbent_values.is_none()
+        && walk_spent2 < walk_cap
+        && !limit_hit_2
+        && input
+            .env
+            .ctx
+            .problems
+            .problem
+            .columns()
+            .iter()
+            .any(|(_, c)| c.integrality() == column::Integrality::Continuous)
+    {
+        let rem_pure = walk_cap.saturating_sub(walk_spent2);
+        if rem_pure > 0 {
+            let pure_budget = nnz
+                .saturating_mul(64)
+                .clamp(schedule::PRE_LP_SUBMIP_FLOOR, schedule::ROOT_WALK_WORK_CAP)
+                .min(rem_pure);
+            let pure_cfg = jump::JumpConfig {
+                idle_limit: nnz.saturating_mul(128).clamp(
+                    schedule::SHIFT_PROP_WIDE_IDLE_MIN,
+                    schedule::SHIFT_PROP_WIDE_IDLE_MAX,
+                ),
+                sample: 35,
+                row_mode: primal::JumpRowMode::PureIntegerRows,
+                ..jump::JumpConfig::default()
+            };
+            let pure_req = jump::JumpRequest::new(
+                &input.env.ctx.problems.problem,
+                input.env.ctx.objective.active_level,
+                ctx.bounds,
+                &seed_ints,
+                pure_cfg,
+            )
+            .with_cancel(cancel_atomic);
+            let mut limit_frame = slot.state.runtime.clock.push_frame(
+                ctx.single_rem
+                    .map(|cap| cap.saturating_sub(walk_spent2))
+                    .unwrap_or(u64::MAX / 2),
+            );
+            let mut frame_p = limit_frame.push_frame(pure_budget);
+            let p_out = jump::FeasibilityJump::new().run(
+                &pure_req,
+                &mut slot.state.runtime.rng,
+                &mut frame_p,
+            );
+            let spent_p = frame_p.finish();
+            let _ = limit_frame.finish();
+            slot.state
+                .pending
+                .metrics
+                .record_phase(metrics::Phase::RootHeuristics, spent_p);
+            if let primal::LpFreeOutcome::Candidate(cand) = p_out {
+                let (inc, _) = tree_heur::evaluate_heuristic_candidate(
+                    &mut slot.state,
+                    input,
+                    metrics::Phase::RootHeuristics,
+                    cand,
+                    cancel_atomic,
+                );
+                found = inc;
+            }
+        }
+    }
+
+    let walk_spent3 = slot
+        .state
+        .runtime
+        .clock
+        .spent_raw()
+        .saturating_sub(walk_start);
+    if found.is_none()
+        && walk_spent3 < walk_cap
+        && input.env.cfg.search.heur.pace.breakout_enabled.is_on()
+    {
+        let rem_b = walk_cap.saturating_sub(walk_spent3);
+        let breq = jump::BreakoutRequest::new(
+            &input.env.ctx.problems.problem,
+            input.env.ctx.objective.active_level,
+            ctx.bounds,
+            &seed_ints,
+        )
+        .with_cancel(cancel_atomic);
+        let breakout_budget = input
+            .env
+            .cfg
+            .control
+            .work
+            .slice
+            .grain
+            .get()
+            .saturating_mul(32)
+            .min(schedule::TREE_HEUR_ROUND_CAP)
+            .min(rem_b);
+        let mut frame_b = slot.state.runtime.clock.push_frame(breakout_budget);
+        let bout = jump::Breakout::new().run(&breq, &mut slot.state.runtime.rng, &mut frame_b);
+        let spent_b = frame_b.finish();
+        slot.state
+            .pending
+            .metrics
+            .record_phase(metrics::Phase::RootHeuristics, spent_b);
+        let b_prod = if matches!(bout, primal::LpFreeOutcome::Candidate(_)) {
+            root_tasks::CandidateEmission::Produced
+        } else {
+            root_tasks::CandidateEmission::None
+        };
+        let mut eval_b = 0_u64;
+        if let primal::LpFreeOutcome::Candidate(cand) = bout {
+            let (inc, ev) = tree_heur::evaluate_heuristic_candidate(
+                &mut slot.state,
+                input,
+                metrics::Phase::RootHeuristics,
+                cand,
+                cancel_atomic,
+            );
+            found = inc;
+            eval_b = ev;
+        }
+        root_tasks::record_slot_heur_delta(
+            &mut slot.heur_delta,
+            heuristics::HeuristicId::Breakout,
+            spent_b.saturating_add(eval_b),
+            lp_raw,
+            root_tasks::heur_outcome(found.as_ref(), b_prod),
+        );
+    }
+
+    found
+}

@@ -13,7 +13,7 @@ use num_traits::Zero as _;
 use milp_format::vipr as format_vipr;
 
 use crate::vipr;
-use crate::vipr::dag;
+use crate::vipr::{basis, dag};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VisitMark {
@@ -24,8 +24,8 @@ enum VisitMark {
 
 #[derive(Clone, Copy)]
 enum DfsFrame {
-    Enter(dag::ProofStepId),
-    Exit(dag::ProofStepId),
+    Enter(basis::ProofStepId),
+    Exit(basis::ProofStepId),
 }
 
 /// Serializes the sub-DAG rooted at `claim` into VIPR 1.0 UTF-8 bytes under `proof_cap`.
@@ -34,7 +34,7 @@ enum DfsFrame {
 /// and exact `last_use` lifetime calculation.
 pub fn emit_vipr_bytes(
     proof_dag: &dag::ProofDag,
-    claim: Option<&dag::ProvedClaim>,
+    claim: Option<&basis::ProvedClaim>,
     witness: Option<&[(usize, BigRational)]>,
     proof_cap: u64,
 ) -> Result<Vec<u8>, vipr::ViprError> {
@@ -44,14 +44,14 @@ pub fn emit_vipr_bytes(
             lower: None,
             upper: witness.map(|pt| eval_objective(proof_dag.vipr_problem().objective(), pt)),
         },
-        Some(dag::ProvedClaim::Absurd(root)) => {
+        Some(basis::ProvedClaim::Absurd(root)) => {
             if witness.is_some() {
                 return Err(vipr::ViprError::InfeasibleWithWitness);
             }
             emit_subdag(proof_dag, *root, proof_cap, &mut derived)?;
             format_vipr::writer::Claim::Infeasible
         }
-        Some(dag::ProvedClaim::Bound { step, bound }) => {
+        Some(basis::ProvedClaim::Bound { step, bound }) => {
             emit_subdag(proof_dag, *step, proof_cap, &mut derived)?;
             let upper = witness.map(|pt| eval_objective(proof_dag.vipr_problem().objective(), pt));
             format_vipr::writer::Claim::Range {
@@ -84,7 +84,7 @@ pub fn emit_vipr_bytes(
 
 fn emit_subdag(
     proof_dag: &dag::ProofDag,
-    root: dag::ProofStepId,
+    root: basis::ProofStepId,
     proof_cap: u64,
     lines: &mut format_vipr::writer::Lines,
 ) -> Result<(), vipr::ViprError> {
@@ -95,7 +95,7 @@ fn emit_subdag(
 
     let mut marks = vec![VisitMark::Unvisited; total_nodes];
     let mut line_of: Vec<Option<u64>> = vec![None; total_nodes];
-    let mut postorder: Vec<dag::ProofStepId> = Vec::new();
+    let mut postorder: Vec<basis::ProofStepId> = Vec::new();
     let mut stack: Vec<DfsFrame> = vec![DfsFrame::Enter(root)];
 
     // Pass 1: Iterative post-order discovery via explicit Enter/Exit stack.
@@ -112,7 +112,7 @@ fn emit_subdag(
                     VisitMark::Unvisited => {}
                 }
                 let node = proof_dag.get(id).ok_or(vipr::ViprError::UnknownReference)?;
-                if let dag::ProofNodeKind::Axiom { line_index } = node.kind {
+                if let basis::ProofNodeKind::Axiom { line_index } = node.kind {
                     if let Some(m) = marks.get_mut(idx) {
                         *m = VisitMark::Visited;
                     }
@@ -180,15 +180,16 @@ fn emit_subdag(
     Ok(())
 }
 
-fn push_dependencies_reversed(kind: &dag::ProofNodeKind, stack: &mut Vec<DfsFrame>) {
+fn push_dependencies_reversed(kind: &basis::ProofNodeKind, stack: &mut Vec<DfsFrame>) {
     match kind {
-        dag::ProofNodeKind::Axiom { .. } | dag::ProofNodeKind::Assumption { .. } => {}
-        dag::ProofNodeKind::Linear { terms, .. } | dag::ProofNodeKind::Rounded { terms, .. } => {
+        basis::ProofNodeKind::Axiom { .. } | basis::ProofNodeKind::Assumption { .. } => {}
+        basis::ProofNodeKind::Linear { terms, .. }
+        | basis::ProofNodeKind::Rounded { terms, .. } => {
             for (dep, _) in terms.iter().rev() {
                 stack.push(DfsFrame::Enter(*dep));
             }
         }
-        dag::ProofNodeKind::Unsplit {
+        basis::ProofNodeKind::Unsplit {
             first_derived,
             first_asm,
             second_derived,
@@ -203,8 +204,8 @@ fn push_dependencies_reversed(kind: &dag::ProofNodeKind, stack: &mut Vec<DfsFram
     }
 }
 
-fn record_last_use(kind: &dag::ProofNodeKind, parent_line: i64, last_use: &mut [i64]) {
-    let mut touch = |dep: dag::ProofStepId| {
+fn record_last_use(kind: &basis::ProofNodeKind, parent_line: i64, last_use: &mut [i64]) {
+    let mut touch = |dep: basis::ProofStepId| {
         if let Some(slot) = last_use.get_mut(dep.index())
             && parent_line > *slot
         {
@@ -212,13 +213,14 @@ fn record_last_use(kind: &dag::ProofNodeKind, parent_line: i64, last_use: &mut [
         }
     };
     match kind {
-        dag::ProofNodeKind::Axiom { .. } | dag::ProofNodeKind::Assumption { .. } => {}
-        dag::ProofNodeKind::Linear { terms, .. } | dag::ProofNodeKind::Rounded { terms, .. } => {
+        basis::ProofNodeKind::Axiom { .. } | basis::ProofNodeKind::Assumption { .. } => {}
+        basis::ProofNodeKind::Linear { terms, .. }
+        | basis::ProofNodeKind::Rounded { terms, .. } => {
             for &(dep, _) in terms {
                 touch(dep);
             }
         }
-        dag::ProofNodeKind::Unsplit {
+        basis::ProofNodeKind::Unsplit {
             first_derived,
             first_asm,
             second_derived,
@@ -235,17 +237,17 @@ fn record_last_use(kind: &dag::ProofNodeKind, parent_line: i64, last_use: &mut [
 
 fn format_derivation(
     name: &str,
-    kind: &dag::ProofNodeKind,
+    kind: &basis::ProofNodeKind,
     line_of: &[Option<u64>],
     lifetime: i64,
 ) -> Result<format_vipr::writer::Derivation, vipr::ViprError> {
-    let resolve = |id: dag::ProofStepId| -> Result<u64, vipr::ViprError> {
+    let resolve = |id: basis::ProofStepId| -> Result<u64, vipr::ViprError> {
         line_of
             .get(id.index())
             .and_then(|o| *o)
             .ok_or(vipr::ViprError::UnknownReference)
     };
-    let make_constraint = |spec: &dag::ViprConstraintSpec| {
+    let make_constraint = |spec: &basis::ViprConstraintSpec| {
         format_vipr::writer::Constraint::new(
             name.to_owned(),
             spec.sense.to_writer(),
@@ -255,15 +257,15 @@ fn format_derivation(
     };
 
     match kind {
-        dag::ProofNodeKind::Axiom { .. } => Err(vipr::ViprError::UnknownReference),
-        dag::ProofNodeKind::Assumption { constraint } => {
+        basis::ProofNodeKind::Axiom { .. } => Err(vipr::ViprError::UnknownReference),
+        basis::ProofNodeKind::Assumption { constraint } => {
             Ok(format_vipr::writer::Derivation::with_lifetime(
                 make_constraint(constraint),
                 format_vipr::writer::Reason::Asm,
                 lifetime,
             ))
         }
-        dag::ProofNodeKind::Linear { constraint, terms } => {
+        basis::ProofNodeKind::Linear { constraint, terms } => {
             let mut resolved = Vec::with_capacity(terms.len());
             for (dep, mult) in terms {
                 resolved.push((resolve(*dep)?, mult.clone()));
@@ -274,7 +276,7 @@ fn format_derivation(
                 lifetime,
             ))
         }
-        dag::ProofNodeKind::Rounded { constraint, terms } => {
+        basis::ProofNodeKind::Rounded { constraint, terms } => {
             let mut resolved = Vec::with_capacity(terms.len());
             for (dep, mult) in terms {
                 resolved.push((resolve(*dep)?, mult.clone()));
@@ -285,7 +287,7 @@ fn format_derivation(
                 lifetime,
             ))
         }
-        dag::ProofNodeKind::Unsplit {
+        basis::ProofNodeKind::Unsplit {
             constraint,
             first_derived,
             first_asm,

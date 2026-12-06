@@ -2,7 +2,6 @@
 //! problems without indicator or lazy constraints.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use num_bigint::BigInt;
 use num_traits::{One as _, ToPrimitive as _, Zero as _};
@@ -10,7 +9,7 @@ use num_traits::{One as _, ToPrimitive as _, Zero as _};
 use milp_core::certificate;
 use milp_core::model::{column, level, problem};
 use milp_core::{clock, domain, invariant, raw};
-use milp_exact::number;
+use milp_exact::{integer, number};
 use milp_lp::basis;
 use milp_lp::solver as lp_solver;
 use milp_presolve::postsolve;
@@ -26,7 +25,7 @@ use crate::solve;
 /// families, and non-certified mode.
 #[must_use]
 pub fn is_pure_lp(problem: &problem::MipProblem, cfg: &config::EngineConfig) -> bool {
-    if cfg.pure_lp == types::FeatureSwitch::Off || cfg.certified.is_on() {
+    if cfg.relaxation.pure_lp == types::FeatureSwitch::Off || cfg.runtime.certified.is_on() {
         return false;
     }
     if problem.objectives().levels().count() != 1 {
@@ -59,7 +58,8 @@ pub fn solve_pure_lp(
         .objective(lvl.objective())
         .ok_or(solve::SolveError::InvalidLevel(active_level))?;
 
-    let mut work_clock = clock::WorkClock::new(clock::WorkerId::MAIN, cfg.work.family_weights());
+    let mut work_clock =
+        clock::WorkClock::new(clock::WorkerId::MAIN, cfg.control.work.family_weights());
     let mut builder = lp_solver::LpBuilder::new();
     let mut lp_vars = Vec::with_capacity(problem.columns().len());
 
@@ -100,7 +100,7 @@ pub fn solve_pure_lp(
         .collect();
     builder.set_objective(raw::RawSense::Minimize, obj_terms)?;
 
-    let mut lp_opts = cfg.lp.to_lp_options();
+    let mut lp_opts = cfg.relaxation.lp.to_lp_options();
     lp_opts.pivot_limit = None;
     let mut lp = builder.build_with_options(lp_opts)?;
 
@@ -114,12 +114,8 @@ pub fn solve_pure_lp(
     let cancel_atomic = req.cancel.map(clock::CancelToken::as_atomic);
     let offset_rat = number::Rational::from(lvl.offset());
     let lp_before = work_clock.spent_raw();
-    const PURE_LP_CHUNK_PIVOTS: u32 = 2_048;
-    let chunk_pivots = cfg.work.work_limit.map_or(PURE_LP_CHUNK_PIVOTS, |limit| {
-        u32::try_from((limit / 32).max(1))
-            .unwrap_or(PURE_LP_CHUNK_PIVOTS)
-            .min(PURE_LP_CHUNK_PIVOTS)
-    });
+    const PURE_LP_CHUNK_PIVOTS: u32 = 256;
+    let chunk_pivots = PURE_LP_CHUNK_PIVOTS;
 
     enum ClockHandle<'a> {
         Direct(&'a mut clock::WorkClock),
@@ -155,7 +151,7 @@ pub fn solve_pure_lp(
         }
     }
 
-    let mut clk_handle = match cfg.work.work_limit {
+    let mut clk_handle = match cfg.control.work.work_limit {
         Some(limit) => ClockHandle::Framed(work_clock.push_frame(limit)),
         None => ClockHandle::Direct(&mut work_clock),
     };
@@ -165,6 +161,7 @@ pub fn solve_pure_lp(
     let lp_outcome = loop {
         let hit_limit = clk_handle.is_expired()
             || cfg
+                .control
                 .work
                 .work_limit
                 .is_some_and(|limit| clk_handle.spent_raw() >= limit);
@@ -180,6 +177,7 @@ pub fn solve_pure_lp(
         last_bound = chunk_out.bound().map(|b| b.clone() + &offset_rat);
         let hit_after = clk_handle.is_expired()
             || cfg
+                .control
                 .work
                 .work_limit
                 .is_some_and(|limit| clk_handle.spent_raw() >= limit);
@@ -194,8 +192,10 @@ pub fn solve_pure_lp(
     clk_handle.finish();
 
     let lp_spent = work_clock.spent_raw().saturating_sub(lp_before);
-    let mut metrics_state =
-        metrics::SearchMetrics::new(cfg.work.family_weights(), cfg.heur.pace.lp_floor);
+    let mut metrics_state = metrics::SearchMetrics::new(
+        cfg.control.work.family_weights(),
+        cfg.search.heur.pace.lp_floor.get(),
+    );
     let mut delta = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
     delta.record_phase(metrics::Phase::RootLp, lp_spent);
     delta.work.node_lp_raw = lp_spent;
@@ -224,7 +224,7 @@ pub fn solve_pure_lp(
     match lp_outcome.verdict() {
         lp_solver::LpVerdict::Optimal => {
             let Some(primals) = lp_outcome.primals_slice() else {
-                if is_cancelled_atomic(cancel_atomic) {
+                if clock::CancelToken::flag_cancelled(cancel_atomic) {
                     delta.work.clock_delta = Some(work_clock.take_delta());
                     metrics_state.commit_barrier_epoch([delta], None, None);
                     return Ok(solve::LevelResult::new(
@@ -280,6 +280,7 @@ pub fn solve_pure_lp(
                     let stop_reason = if matches!(reason, candidate::RejectionReason::Cancelled) {
                         solve::StopReason::Cancelled
                     } else if cfg
+                        .control
                         .work
                         .work_limit
                         .is_some_and(|limit| work_clock.spent_raw() >= limit)
@@ -388,8 +389,10 @@ fn infeasible_result(
     cfg: &config::EngineConfig,
     mut work_clock: clock::WorkClock,
 ) -> solve::LevelResult {
-    let mut metrics_state =
-        metrics::SearchMetrics::new(cfg.work.family_weights(), cfg.heur.pace.lp_floor);
+    let mut metrics_state = metrics::SearchMetrics::new(
+        cfg.control.work.family_weights(),
+        cfg.search.heur.pace.lp_floor.get(),
+    );
     let mut delta = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
     delta.work.clock_delta = Some(work_clock.take_delta());
     metrics_state.commit_barrier_epoch([delta], None, None);
@@ -399,10 +402,6 @@ fn infeasible_result(
         solve::StopReason::Completed,
         metrics_state,
     )
-}
-
-fn is_cancelled_atomic(cancel: Option<&AtomicBool>) -> bool {
-    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
 fn integral_ray_from_lp(
@@ -420,7 +419,7 @@ fn integral_ray_from_lp(
             continue;
         }
         let den = big.denom().clone();
-        lcm = lcm_bigint(&lcm, &den);
+        lcm = integer::lcm_bigint(&lcm, &den);
         raw_entries.insert(col_id, big);
     }
     if raw_entries.is_empty() {
@@ -442,25 +441,4 @@ fn integral_ray_from_lp(
     } else {
         None
     }
-}
-
-fn lcm_bigint(a: &BigInt, b: &BigInt) -> BigInt {
-    if a.is_zero() || b.is_zero() {
-        return BigInt::zero();
-    }
-    let g = gcd_bigint(a.clone(), b.clone());
-    if g.is_zero() {
-        BigInt::one()
-    } else {
-        (a / g) * b
-    }
-}
-
-fn gcd_bigint(mut a: BigInt, mut b: BigInt) -> BigInt {
-    while !b.is_zero() {
-        let r = a % &b;
-        a = b;
-        b = r;
-    }
-    if a < BigInt::zero() { -a } else { a }
 }

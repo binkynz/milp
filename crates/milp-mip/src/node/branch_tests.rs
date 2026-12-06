@@ -1,0 +1,123 @@
+//! Unit tests for hybrid pseudocost branching and parallel probing.
+
+use std::sync::Arc;
+
+use milp_core::clock;
+use milp_core::model::{builder, column, level, row};
+use milp_core::space::node as space_node;
+use milp_lp::{basis, node as lp_node, solver};
+
+use crate::config;
+use crate::config::types;
+use crate::node::{branch, pseudocost, trail};
+
+#[test]
+fn pseudocost_hybrid_scoring_and_canonical_tie_break() {
+    let mut pc = pseudocost::PseudocostTable::new(3);
+    let c0 = column::Id::new(0);
+    let c1 = column::Id::new(1);
+
+    // Both unobserved: conflict bump on c1 breaks tie strictly in favor of c1.
+    pc.bump_conflict(c1, 2.0);
+    let s0 = pc.hybrid_score(
+        c0,
+        1.0,
+        1.0,
+        0.5,
+        0.5,
+        types::HybridBranchMode::UnobservedOnly,
+    );
+    let s1 = pc.hybrid_score(
+        c1,
+        1.0,
+        1.0,
+        0.5,
+        0.5,
+        types::HybridBranchMode::UnobservedOnly,
+    );
+    assert!(s1 > s0);
+
+    // Once both sides are observed, UnobservedOnly uses pure product score.
+    pc.observe(c1, pseudocost::BranchDirection::Down, 0.5, 2.0);
+    pc.observe(c1, pseudocost::BranchDirection::Up, 0.5, 2.0);
+    assert!(!pc.is_reliable(c1, 4));
+    let pure = pc.hybrid_score(
+        c1,
+        2.0,
+        2.0,
+        0.5,
+        0.5,
+        types::HybridBranchMode::UnobservedOnly,
+    );
+    assert!((pure - 4.0).abs() < 1e-12);
+}
+
+#[test]
+fn strong_branching_and_parallel_batch_selection_work_end_to_end() {
+    let mut b = builder::Builder::new();
+    let x = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let y = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let z = b.add_column(column::Column::binary().unwrap()).unwrap();
+    b.add_row(row::Row::at_most(
+        vec![(x, 1), (y, 1)],
+        1,
+        row::Origin::Model(row::Tag::new(0)),
+    ))
+    .unwrap();
+    b.add_row(row::Row::at_most(
+        vec![(y, 1), (z, 1)],
+        1,
+        row::Origin::Model(row::Tag::new(1)),
+    ))
+    .unwrap();
+    b.add_row(row::Row::at_most(
+        vec![(x, 1), (z, 1)],
+        1,
+        row::Origin::Model(row::Tag::new(2)),
+    ))
+    .unwrap();
+    let obj = b.objective(vec![(x, -1), (y, -1), (z, -1)]).unwrap();
+    b.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let problem = Arc::new(b.build());
+
+    let mut nlp = lp_node::NodeLp::new(Arc::clone(&problem), solver::LpOptions::default()).unwrap();
+    let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let out = nlp
+        .solve_with_cancel(lp_node::NodeSolveRequest::default(), &mut clk, None)
+        .unwrap();
+    let obj_approx = match out {
+        lp_node::NodeOutcome::Optimal {
+            objective_approx, ..
+        } => objective_approx,
+        other => panic!("expected root LP optimal, got {other:?}"),
+    };
+    let parent_basis = nlp.save_basis(basis::WeightRetention::Keep);
+    let trail = trail::DomainTrail::from_problem(&problem);
+    let sched = branch::BranchScheduler::new();
+    let cands = {
+        let iter = nlp.iterate().unwrap();
+        sched.collect_candidates(&problem, &iter, &trail)
+    };
+    assert!(!cands.is_empty());
+
+    let cfg = config::BranchConfig::default();
+    let mut pc = pseudocost::PseudocostTable::new(3);
+    let budget = sched.budget_for_depth(&cfg, 0, 0, 0, 16_384);
+    let ordered = sched.order_candidates(&cands, &pc, cfg.hybrid);
+    let batch = sched.prepare_probe_batch(&cfg, &ordered, &pc, 0, budget);
+    assert_eq!(batch.len(), cands.len());
+
+    let lineage = space_node::Lineage::default();
+    let req = branch::BranchRequest::new(&cfg, obj_approx, level::Id::new(0), &lineage, budget)
+        .with_parent_basis(Some(&parent_basis));
+    let choice = sched.select_branch(&mut nlp, &cands, &req, &mut pc, &mut clk);
+    assert!(choice.is_some());
+}

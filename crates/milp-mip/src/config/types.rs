@@ -265,6 +265,111 @@ impl PositiveWork {
     }
 }
 
+macro_rules! checked_bounded_int {
+    (
+        $(#[$meta:meta])*
+        pub struct $Name:ident($ty:ty), field = $field:literal, min = $min:expr, max = $max:expr;
+    ) => {
+        $(#[$meta])*
+        #[non_exhaustive]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+        pub struct $Name($ty);
+
+        impl $Name {
+            /// Minimum permitted value.
+            pub const MIN: $ty = $min;
+            /// Maximum permitted value.
+            pub const MAX: $ty = $max;
+
+            /// Constructs a checked value bounded to `MIN..=MAX`.
+            pub const fn new(value: $ty) -> Result<Self, ConfigError> {
+                if value < Self::MIN || value > Self::MAX {
+                    return Err(ConfigError::CountOutOfRange {
+                        field: $field,
+                        value: value as u64,
+                        min: Self::MIN as u64,
+                        max: Self::MAX as u64,
+                    });
+                }
+
+                Ok(Self(value))
+            }
+
+            /// Returns the validated inner value.
+            #[must_use]
+            pub const fn get(self) -> $ty {
+                self.0
+            }
+        }
+    };
+}
+
+checked_bounded_int! {
+    /// Checked non-negative deterministic work-unit quantity (`0..=u64::MAX / 2`).
+    pub struct WorkUnits(u64), field = "work_units", min = 0, max = u64::MAX / 2;
+}
+
+impl WorkUnits {
+    /// Zero deterministic work units (`0`).
+    pub const ZERO: Self = Self(0);
+}
+
+checked_bounded_int! {
+    /// Checked tree depth bound (`0..=1_000_000`).
+    pub struct DepthBound(u32), field = "depth_bound", min = 0, max = 1_000_000;
+}
+
+checked_bounded_int! {
+    /// Checked positive depth half-life (`1..=1_024`) for adaptive strong-branching scaling.
+    pub struct DepthHalfLife(u32), field = "depth_half_life", min = 1, max = 1_024;
+}
+
+checked_bounded_int! {
+    /// Checked round/run limit (`0..=1_000_000`).
+    pub struct RoundCap(u32), field = "round_cap", min = 0, max = 1_000_000;
+}
+
+impl RoundCap {
+    /// Zero rounds/runs (`0`).
+    pub const ZERO: Self = Self(0);
+}
+
+checked_bounded_int! {
+    /// Checked per-node base strong-branching probe count (`1..=10_000`).
+    pub struct ProbeCount(u32), field = "probe_count", min = 1, max = 10_000;
+}
+
+checked_bounded_int! {
+    /// Checked tree-node count or cadence threshold (`0..=1_000_000_000_000`).
+    pub struct NodeCount(u64), field = "node_count", min = 0, max = 1_000_000_000_000;
+}
+
+checked_bounded_int! {
+    /// Checked `u64` scaling factor over base work or grain budgets (`0..=1_000_000`).
+    pub struct WorkFactor(u64), field = "work_factor", min = 0, max = 1_000_000;
+}
+
+checked_bounded_int! {
+    /// Checked `u32` scaling multiplier over row or LP work limits (`0..=1_000_000`).
+    pub struct ScaleMultiple(u32), field = "scale_multiple", min = 0, max = 1_000_000;
+}
+
+checked_bounded_int! {
+    /// Checked non-negative queue/clause/pool/radius capacity (`0..=10_000_000`).
+    pub struct CapacityCount(u32), field = "capacity_count", min = 0, max = 10_000_000;
+}
+
+checked_bounded_int! {
+    /// Checked strictly positive row/table capacity (`1..=10_000_000`).
+    pub struct PositiveCapacity(u32), field = "positive_capacity", min = 1, max = 10_000_000;
+}
+
+checked_bounded_int! {
+    /// Checked exponential backoff bit-shift limit (`0..=30`).
+    pub struct ShiftCap(u32), field = "shift_cap", min = 0, max = 30;
+}
+
 /// Checked positive observation threshold (`1..=1_000`) for pseudocost reliability.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

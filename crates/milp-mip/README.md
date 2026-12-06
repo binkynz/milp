@@ -127,5 +127,5 @@ assert_eq!(
 ### Runnable Example
 
 ```sh
-cargo run -p milp-mip --all-features --example executive
+cargo run -p milp-mip --all-features --example solve_levels
 ```

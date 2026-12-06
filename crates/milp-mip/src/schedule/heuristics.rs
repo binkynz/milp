@@ -150,6 +150,36 @@ impl HeuristicId {
     }
 }
 
+/// Whether a global incumbent solution is currently available.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IncumbentPresence {
+    /// No feasible incumbent solution has been accepted yet.
+    Absent,
+    /// At least one verified incumbent solution is present.
+    Present,
+}
+
+/// Whether a root LP relaxation primal vector is available for guided heuristics.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RootPointStatus {
+    /// Root relaxation primal values are unavailable.
+    Absent,
+    /// Root relaxation primal values are available.
+    Available,
+}
+
+/// Bandit feedback outcome for one completed diving pass.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DiveOutcomeStatus {
+    /// The dive did not improve the global incumbent.
+    NoIncumbent,
+    /// The dive produced a verified strictly improving incumbent.
+    Improved,
+}
+
 /// Outcome of a single metered heuristic invocation.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -338,7 +368,7 @@ impl HeuristicLedger {
     }
 }
 
-/// Worker-local heuristic telemetry delta merged deterministically at epoch barriers.
+/// Worker-local heuristic statistics delta merged deterministically at epoch barriers.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeuristicDelta {
@@ -411,7 +441,7 @@ impl HeuristicManager {
         &self,
         id: HeuristicId,
         metrics_state: &metrics::SearchMetrics,
-        has_incumbent: bool,
+        incumbent: IncumbentPresence,
         cfg: &config::HeurConfig,
     ) -> u64 {
         let base = base_cooldown(id, cfg);
@@ -419,7 +449,7 @@ impl HeuristicManager {
         let shift = ledger
             .counts
             .consecutive_misses
-            .min(cfg.pace.backoff_cap_shift);
+            .min(cfg.pace.backoff_cap_shift.get());
         let mut cooldown = base.checked_shl(shift).unwrap_or(u64::MAX);
 
         // Stall boost: shrink cooldowns smoothly up to 4x as stall_epochs grows.
@@ -434,7 +464,10 @@ impl HeuristicManager {
         // LP-pressure shift: throttle LP-heavy heuristics when heuristic LP share rises,
         // while keeping LP-free heuristics agile.
         let pressure = metrics_state.lp_pressure_ppm();
-        if !id.is_lp_free() && has_incumbent && pressure > schedule::LP_PRESSURE_THROTTLE_PPM {
+        if !id.is_lp_free()
+            && incumbent == IncumbentPresence::Present
+            && pressure > schedule::LP_PRESSURE_THROTTLE_PPM
+        {
             let num = u128::from(cooldown)
                 .saturating_mul(u128::from(metrics::PPM_SCALE.saturating_add(pressure)));
             cooldown = u64::try_from(num / u128::from(metrics::PPM_SCALE)).unwrap_or(u64::MAX);
@@ -448,7 +481,7 @@ impl HeuristicManager {
         if ledger.counts.calls > 0
             && ledger.counts.successes == 0
             && ledger.work.failed_work_raw > 0
-            && (has_incumbent
+            && (incumbent == IncumbentPresence::Present
                 || id != HeuristicId::Diving
                 || metrics_state.nodes_processed() >= schedule::EARLY_DIVE_NODE_WINDOW)
         {
@@ -470,20 +503,21 @@ impl HeuristicManager {
         &self,
         id: HeuristicId,
         metrics_state: &metrics::SearchMetrics,
-        has_incumbent: bool,
+        incumbent: IncumbentPresence,
         cfg: &config::HeurConfig,
     ) -> bool {
         let base = base_cooldown(id, cfg);
         let ledger = self.ledger(id);
         let lp_raw = metrics_state.node_lp_raw();
 
-        if id == HeuristicId::Rins && (!has_incumbent || lp_raw < base / 4) {
+        if id == HeuristicId::Rins && (incumbent == IncumbentPresence::Absent || lp_raw < base / 4)
+        {
             return false;
         }
-        if id == HeuristicId::CutoffJump && !has_incumbent {
+        if id == HeuristicId::CutoffJump && incumbent == IncumbentPresence::Absent {
             return false;
         }
-        if id == HeuristicId::Rens && has_incumbent {
+        if id == HeuristicId::Rens && incumbent == IncumbentPresence::Present {
             return false;
         }
         if ledger.counts.calls == 0 {
@@ -492,7 +526,7 @@ impl HeuristicManager {
                 || metrics_state.stall_epochs() > 0;
         }
 
-        let cooldown = self.effective_cooldown(id, metrics_state, has_incumbent, cfg);
+        let cooldown = self.effective_cooldown(id, metrics_state, incumbent, cfg);
         lp_raw.saturating_sub(ledger.work.last_lp_raw) >= cooldown
     }
 
@@ -510,7 +544,7 @@ impl HeuristicManager {
         let rate_ppm = ledger.smoothed_rate_ppm();
         let lp_context = metrics_state
             .node_lp_raw()
-            .saturating_add(cfg.pace.lp_floor);
+            .saturating_add(cfg.pace.lp_floor.get());
         let share_num = u64::from(cfg.submip.budget.share_per_mille.get());
         let base = match id {
             HeuristicId::Rins
@@ -521,7 +555,7 @@ impl HeuristicManager {
                 u64::try_from(scaled)
                     .unwrap_or(u64::MAX)
                     .max(grain_raw)
-                    .min(grain_raw.saturating_mul(cfg.submip.budget.max_grains))
+                    .min(grain_raw.saturating_mul(cfg.submip.budget.max_grains.get()))
             }
             HeuristicId::RootSprint | HeuristicId::Diving => lp_context
                 .saturating_mul(2)
@@ -637,12 +671,13 @@ impl DiveBanditLedger {
     #[must_use]
     pub fn select(
         &self,
-        has_root_point: bool,
+        root_point: RootPointStatus,
         nodes_processed: u64,
-        has_incumbent: bool,
+        incumbent: IncumbentPresence,
     ) -> dive::DiveStrategy {
         let eligible = |s: dive::DiveStrategy| -> bool {
-            !(s == dive::DiveStrategy::Linesearch && (!has_root_point || nodes_processed == 0))
+            !(s == dive::DiveStrategy::Linesearch
+                && (root_point == RootPointStatus::Absent || nodes_processed == 0))
         };
 
         for s in dive::DiveStrategy::ALL {
@@ -674,11 +709,12 @@ impl DiveBanditLedger {
             } else {
                 0
             };
-            let bonus = if has_incumbent && s == dive::DiveStrategy::Guided {
-                GUIDED_INCUMBENT_BONUS
-            } else {
-                0
-            };
+            let bonus =
+                if incumbent == IncumbentPresence::Present && s == dive::DiveStrategy::Guided {
+                    GUIDED_INCUMBENT_BONUS
+                } else {
+                    0
+                };
             let score = rate
                 .saturating_add(explore)
                 .saturating_add(eff)
@@ -697,11 +733,16 @@ impl DiveBanditLedger {
     }
 
     /// Records the outcome and elapsed deterministic work for `strategy`.
-    pub fn record(&mut self, strategy: dive::DiveStrategy, elapsed_raw: u64, succeeded: bool) {
+    pub fn record(
+        &mut self,
+        strategy: dive::DiveStrategy,
+        elapsed_raw: u64,
+        outcome: DiveOutcomeStatus,
+    ) {
         if let Some(arm) = self.arms.get_mut(strategy.index()) {
             arm.calls = arm.calls.saturating_add(1);
             arm.total_work = arm.total_work.saturating_add(elapsed_raw);
-            if succeeded {
+            if outcome == DiveOutcomeStatus::Improved {
                 arm.found = arm.found.saturating_add(1);
             }
         }
@@ -716,14 +757,18 @@ impl DiveBanditLedger {
 
 const fn base_cooldown(id: HeuristicId, cfg: &config::HeurConfig) -> u64 {
     match id {
-        HeuristicId::Rounding | HeuristicId::Breakout => cfg.cooldowns.neighborhood.tail,
-        HeuristicId::ShiftPropagate | HeuristicId::RootSprint => cfg.cooldowns.root_tree.rapid,
-        HeuristicId::FeasibilityJump => cfg.cooldowns.root_tree.first_point,
-        HeuristicId::CutoffJump => cfg.cooldowns.root_tree.lp_jump,
-        HeuristicId::Diving | HeuristicId::FeasibilityPump => cfg.cooldowns.root_tree.dive,
-        HeuristicId::Rins => cfg.cooldowns.neighborhood.rins,
-        HeuristicId::Rens => cfg.cooldowns.neighborhood.tree_rens,
-        HeuristicId::LocalBranching | HeuristicId::Proximity => cfg.cooldowns.neighborhood.rins,
+        HeuristicId::Rounding | HeuristicId::Breakout => cfg.cooldowns.neighborhood.tail.get(),
+        HeuristicId::ShiftPropagate | HeuristicId::RootSprint => {
+            cfg.cooldowns.root_tree.rapid.get()
+        }
+        HeuristicId::FeasibilityJump => cfg.cooldowns.root_tree.first_point.get(),
+        HeuristicId::CutoffJump => cfg.cooldowns.root_tree.lp_jump.get(),
+        HeuristicId::Diving | HeuristicId::FeasibilityPump => cfg.cooldowns.root_tree.dive.get(),
+        HeuristicId::Rins => cfg.cooldowns.neighborhood.rins.get(),
+        HeuristicId::Rens => cfg.cooldowns.neighborhood.tree_rens.get(),
+        HeuristicId::LocalBranching | HeuristicId::Proximity => {
+            cfg.cooldowns.neighborhood.rins.get()
+        }
     }
 }
 
@@ -742,7 +787,7 @@ mod tests {
         let cfg = config::HeurConfig::default();
         let mut mgr = heuristics::HeuristicManager::new();
         let mut tel =
-            metrics::SearchMetrics::new(clock::FamilyWeights::default(), cfg.pace.lp_floor);
+            metrics::SearchMetrics::new(clock::FamilyWeights::default(), cfg.pace.lp_floor.get());
         let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
 
         // Metered execution records actual frame elapsed work rather than pre-run guesses.
@@ -770,7 +815,12 @@ mod tests {
         );
 
         // Stall shrinks cooldown; high LP pressure shifts away from LP-heavy toward LP-free.
-        let base_dive = mgr.effective_cooldown(heuristics::HeuristicId::Diving, &tel, true, &cfg);
+        let base_dive = mgr.effective_cooldown(
+            heuristics::HeuristicId::Diving,
+            &tel,
+            heuristics::IncumbentPresence::Present,
+            &cfg,
+        );
         let mut d_press = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
         d_press.record_node_lp(20_000);
         d_press.record_heur_lp(metrics::Phase::TreeHeuristics, 80_000);
@@ -780,16 +830,24 @@ mod tests {
             Some(number::Rational::from(10)),
         );
         // After improvement stall=0, high LP pressure increases Diving cooldown relative to base.
-        let pressured_dive =
-            mgr.effective_cooldown(heuristics::HeuristicId::Diving, &tel, true, &cfg);
+        let pressured_dive = mgr.effective_cooldown(
+            heuristics::HeuristicId::Diving,
+            &tel,
+            heuristics::IncumbentPresence::Present,
+            &cfg,
+        );
         assert!(pressured_dive > base_dive);
 
         // Two stall epochs without improvement shrink cooldown.
         tel.commit_barrier_epoch([], None, None);
         tel.commit_barrier_epoch([], None, None);
         assert_eq!(tel.stall_epochs(), 2);
-        let stalled_dive =
-            mgr.effective_cooldown(heuristics::HeuristicId::Diving, &tel, true, &cfg);
+        let stalled_dive = mgr.effective_cooldown(
+            heuristics::HeuristicId::Diving,
+            &tel,
+            heuristics::IncumbentPresence::Present,
+            &cfg,
+        );
         assert!(stalled_dive < pressured_dive);
 
         // Progress resets consecutive misses.
@@ -805,29 +863,76 @@ mod tests {
     fn dive_bandit_rotates_unseen_and_biases_winners() {
         let mut bandit = heuristics::DiveBanditLedger::new();
         assert_eq!(
-            bandit.select(false, 0, false),
+            bandit.select(
+                heuristics::RootPointStatus::Absent,
+                0,
+                heuristics::IncumbentPresence::Absent,
+            ),
             dive::DiveStrategy::Fractional
         );
-        bandit.record(dive::DiveStrategy::Fractional, 500, false);
+        bandit.record(
+            dive::DiveStrategy::Fractional,
+            500,
+            heuristics::DiveOutcomeStatus::NoIncumbent,
+        );
         assert_eq!(
-            bandit.select(false, 0, false),
+            bandit.select(
+                heuristics::RootPointStatus::Absent,
+                0,
+                heuristics::IncumbentPresence::Absent,
+            ),
             dive::DiveStrategy::Coefficient
         );
-        bandit.record(dive::DiveStrategy::Coefficient, 500, true);
+        bandit.record(
+            dive::DiveStrategy::Coefficient,
+            500,
+            heuristics::DiveOutcomeStatus::Improved,
+        );
         assert_eq!(
-            bandit.select(true, 1, false),
+            bandit.select(
+                heuristics::RootPointStatus::Available,
+                1,
+                heuristics::IncumbentPresence::Absent,
+            ),
             dive::DiveStrategy::VectorLength
         );
-        bandit.record(dive::DiveStrategy::VectorLength, 500, false);
+        bandit.record(
+            dive::DiveStrategy::VectorLength,
+            500,
+            heuristics::DiveOutcomeStatus::NoIncumbent,
+        );
         assert_eq!(
-            bandit.select(true, 1, false),
+            bandit.select(
+                heuristics::RootPointStatus::Available,
+                1,
+                heuristics::IncumbentPresence::Absent,
+            ),
             dive::DiveStrategy::Linesearch
         );
-        bandit.record(dive::DiveStrategy::Linesearch, 500, false);
-        assert_eq!(bandit.select(true, 1, false), dive::DiveStrategy::Guided);
-        bandit.record(dive::DiveStrategy::Guided, 500, false);
+        bandit.record(
+            dive::DiveStrategy::Linesearch,
+            500,
+            heuristics::DiveOutcomeStatus::NoIncumbent,
+        );
         assert_eq!(
-            bandit.select(true, 1, false),
+            bandit.select(
+                heuristics::RootPointStatus::Available,
+                1,
+                heuristics::IncumbentPresence::Absent,
+            ),
+            dive::DiveStrategy::Guided
+        );
+        bandit.record(
+            dive::DiveStrategy::Guided,
+            500,
+            heuristics::DiveOutcomeStatus::NoIncumbent,
+        );
+        assert_eq!(
+            bandit.select(
+                heuristics::RootPointStatus::Available,
+                1,
+                heuristics::IncumbentPresence::Absent,
+            ),
             dive::DiveStrategy::Coefficient
         );
     }

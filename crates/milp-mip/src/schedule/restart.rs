@@ -17,7 +17,7 @@ use milp_presolve::{outcome as presolve_outcome, postsolve, primal, scheduler as
 use crate::config;
 use crate::config::types;
 use crate::metrics;
-use crate::node::{branch, conflict, state};
+use crate::node::{conflict, pseudocost, reduced_costs, state};
 
 /// Deterministic barrier decision on whether to trigger a formulation restart.
 #[non_exhaustive]
@@ -57,14 +57,14 @@ pub fn evaluate_restart(
     restarts_done: u16,
     last_restart_nodes: u64,
 ) -> RestartDecision {
-    if cfg.certified.is_on() || shared.tree.node_store.is_empty() {
+    if cfg.runtime.certified.is_on() || shared.tree.node_store.is_empty() {
         return RestartDecision::None;
     }
     let types::RestartRule::Bounded {
         max_restarts,
         cooldown_nodes,
         min_fixings,
-    } = cfg.restart.rule
+    } = cfg.control.restart.rule
     else {
         return RestartDecision::None;
     };
@@ -93,7 +93,7 @@ pub fn evaluate_restart(
         return RestartDecision::None;
     }
 
-    RestartDecision::Apply(cfg.restart.scope)
+    RestartDecision::Apply(cfg.control.restart.scope)
 }
 
 /// Applies the requested [`types::RestartScope`] at an epoch barrier, lifting valid global fixings
@@ -105,7 +105,8 @@ pub fn execute_restart(
     shared: &mut state::SharedState,
     cancel: Option<&clock::CancelToken>,
 ) -> RestartOutcome {
-    let mut work_clock = clock::WorkClock::new(clock::WorkerId::MAIN, cfg.work.family_weights());
+    let mut work_clock =
+        clock::WorkClock::new(clock::WorkerId::MAIN, cfg.control.work.family_weights());
     let inc_bound = shared.incumbent_objective().cloned();
 
     match scope {
@@ -113,7 +114,7 @@ pub fn execute_restart(
             shared
                 .tree
                 .node_store
-                .apply_restart(scope, &cfg.memory, inc_bound.as_ref());
+                .apply_restart(scope, &cfg.control.memory, inc_bound.as_ref());
             shared.tree.pseudocosts.clear_restart_updates();
             RestartOutcome::Restarted {
                 new_ctx: Arc::new(ctx.clone()),
@@ -128,8 +129,8 @@ pub fn execute_restart(
             let tightened_orig_arc = Arc::new(tightened_orig);
 
             let (new_prob, new_postsolve, new_structure) =
-                if cfg.presolve.enabled.is_on() && !cfg.certified.is_on() {
-                    if let Ok(pset) = cfg.presolve.to_presolve_settings() {
+                if cfg.relaxation.presolve.enabled.is_on() && !cfg.runtime.certified.is_on() {
+                    if let Ok(pset) = cfg.relaxation.presolve.to_presolve_settings() {
                         let cancel_atom = cancel.map(clock::CancelToken::as_atomic);
                         let mut sched =
                             presolve_sched::PresolveScheduler::new(&mut work_clock, cancel_atom);
@@ -195,17 +196,17 @@ pub fn execute_restart(
             shared
                 .tree
                 .node_store
-                .apply_restart(scope, &cfg.memory, inc_bound.as_ref());
+                .apply_restart(scope, &cfg.control.memory, inc_bound.as_ref());
             shared.tree.global_fixings.clear();
             shared.cuts.cut_pool = pool::CutPool::new();
             shared.cuts.conflict_clauses = conflict::ConflictClauseStore::new(
-                usize::try_from(cfg.conflict.limits.max_clauses)
+                usize::try_from(cfg.search.conflict.limits.max_clauses.get())
                     .unwrap_or(conflict::DEFAULT_MAX_CLAUSES),
-                usize::try_from(cfg.conflict.limits.max_width)
+                usize::try_from(cfg.search.conflict.limits.max_width.get())
                     .unwrap_or(conflict::DEFAULT_MAX_WIDTH),
             );
             shared.tree.pseudocosts =
-                branch::PseudocostTable::new(new_ctx.problems.problem.columns().len());
+                pseudocost::PseudocostTable::new(new_ctx.problems.problem.columns().len());
 
             let presolve_raw = work_clock.spent_raw();
 
@@ -219,7 +220,7 @@ pub fn execute_restart(
 
 fn apply_lifted_fixings(
     ctx: &state::LevelContext,
-    fixings: &[state::GlobalFixing],
+    fixings: &[reduced_costs::GlobalFixing],
 ) -> Option<problem::MipProblem> {
     let orig = &ctx.problems.original_problem;
     let mut cols: Vec<column::Column> = orig.columns().iter().map(|(_, c)| *c).collect();
