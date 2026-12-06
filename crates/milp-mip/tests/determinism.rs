@@ -851,7 +851,18 @@ fn parallel_workers_4_vipr_verifies_and_is_byte_exact_deterministic() {
     let opt_bytes_0 = opt_ded_0.vipr_proof.as_deref().unwrap();
     let opt_bytes_1 = opt_ded_1.vipr_proof.as_deref().unwrap();
     let opt_bytes_pool = opt_pool.vipr_proof.as_deref().unwrap();
-    assert_vipr_accepted(opt_bytes_0);
+    let opt_text = assert_vipr_accepted(opt_bytes_0);
+    let opt_obj = opt_ded_0
+        .incumbent
+        .as_ref()
+        .unwrap()
+        .candidate
+        .active_value
+        .clone();
+    assert!(
+        opt_text.contains(&format!("RTP range {opt_obj} {opt_obj}")),
+        "expected tight optimal VIPR range {opt_obj} {opt_obj}, got:\n{opt_text}"
+    );
     assert_eq!(opt_bytes_0, opt_bytes_1, "Dedicated(4) VIPR bytes drifted");
     assert_eq!(
         opt_bytes_0, opt_bytes_pool,
@@ -918,13 +929,46 @@ fn parallel_workers_4_vipr_verifies_and_is_byte_exact_deterministic() {
     assert!(part_text.contains("{ uns "));
     assert_eq!(part_bytes_ded, part_bytes_pool);
 
-    // Also verify MemoryLimit and Cancelled outcomes discharge all assumptions cleanly.
+    // Also verify MemoryLimit and Cancelled outcomes discharge all assumptions cleanly across Dedicated and Pool.
     let mem_cfg = base_cfg
         .with_tree_memory_limit(types::TreeMemoryLimit::new(types::TreeMemoryLimit::MIN).unwrap());
     let mem_out =
         executive::solve_with(Arc::clone(&part_prob), &mem_cfg, ded_exec.clone(), None).unwrap();
+    let mem_pool = executive::solve_with(
+        Arc::clone(&part_prob),
+        &mem_cfg,
+        make_constrained_pool_4(),
+        None,
+    )
+    .unwrap();
     assert_eq!(mem_out.stop_reason, executive::StopReason::MemoryLimit);
-    assert_vipr_accepted(mem_out.vipr_proof.as_deref().unwrap());
+    assert_eq!(mem_pool.stop_reason, executive::StopReason::MemoryLimit);
+    let mem_bytes = mem_out.vipr_proof.as_deref().unwrap();
+    assert_vipr_accepted(mem_bytes);
+    assert_eq!(mem_bytes, mem_pool.vipr_proof.as_deref().unwrap());
+
+    let pre_cancel = clock::CancelToken::new();
+    pre_cancel.cancel();
+    let deep_prob = build_deep_branching_pigeonhole(18);
+    let cancel_ded = executive::solve_with(
+        Arc::clone(&deep_prob),
+        &base_cfg,
+        ded_exec.clone(),
+        Some(&pre_cancel),
+    )
+    .unwrap();
+    let cancel_pool = executive::solve_with(
+        Arc::clone(&deep_prob),
+        &base_cfg,
+        make_constrained_pool_4(),
+        Some(&pre_cancel),
+    )
+    .unwrap();
+    assert_eq!(cancel_ded.stop_reason, executive::StopReason::Cancelled);
+    assert_eq!(cancel_pool.stop_reason, executive::StopReason::Cancelled);
+    let cancel_bytes = cancel_ded.vipr_proof.as_deref().unwrap();
+    assert_vipr_accepted(cancel_bytes);
+    assert_eq!(cancel_bytes, cancel_pool.vipr_proof.as_deref().unwrap());
 
     let cancel = clock::CancelToken::new();
     let cancel_clone = cancel.clone();
@@ -932,7 +976,6 @@ fn parallel_workers_4_vipr_verifies_and_is_byte_exact_deterministic() {
         std::thread::sleep(std::time::Duration::from_millis(1));
         cancel_clone.cancel();
     });
-    let deep_prob = build_deep_branching_pigeonhole(18);
     let cancel_out =
         executive::solve_with(deep_prob, &base_cfg, ded_exec.clone(), Some(&cancel)).unwrap();
     let _ = cancel_thread.join();
@@ -963,10 +1006,365 @@ fn parallel_workers_4_vipr_verifies_and_is_byte_exact_deterministic() {
     );
     assert_eq!(lex_ded.level_values, lex_pool.level_values);
     assert!(lex_ded.telemetry.nodes_processed() > 3);
+    assert_eq!(lex_ded.levels.len(), 2);
+    assert_eq!(lex_pool.levels.len(), 2);
+    for (lvl_ded, lvl_pool) in lex_ded.levels.iter().zip(lex_pool.levels.iter()) {
+        let d_bytes = lvl_ded.vipr_proof.as_deref().unwrap();
+        let p_bytes = lvl_pool.vipr_proof.as_deref().unwrap();
+        assert_vipr_accepted(d_bytes);
+        assert_eq!(d_bytes, p_bytes);
+    }
     let lex_bytes_ded = lex_ded.vipr_proof.as_deref().unwrap();
     let lex_bytes_pool = lex_pool.vipr_proof.as_deref().unwrap();
     assert_vipr_accepted(lex_bytes_ded);
     assert_eq!(lex_bytes_ded, lex_bytes_pool);
+}
+
+#[cfg(feature = "vipr")]
+#[test]
+fn certified_vipr_gap_closed_open_leaves_tight_range() {
+    let workers4 = exec::WorkerCount::new(4).unwrap();
+    let ded_exec = exec::Execution::Dedicated(workers4);
+    let mut cfg4 = config::EngineConfig::certified().with_execution(
+        types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap()),
+    );
+    cfg4.work.epoch_slice = types::PositiveWork::new(16).unwrap();
+    let cfg1 = config::EngineConfig::certified();
+
+    // Gap-closed stop leaving open frontier nodes in non-gridded and gridded MIPs:
+    // min x0 + x1 + x2 + x3 s.t. 2*x0 + 2*x1 + 2*x2 + 2*x3 >= 3, x_i in {0, 1}.
+    for grid in [None, Some(1_i128)] {
+        let mut mb = builder::Builder::new();
+        let mut cols = Vec::with_capacity(4);
+        for _ in 0..4 {
+            cols.push(
+                mb.column_domain(
+                    domain::Bounds::new(0, 1).unwrap(),
+                    column::Integrality::Integer,
+                )
+                .unwrap(),
+            );
+        }
+        mb.row_domain(
+            cols.iter().map(|&c| (c, 2)).collect(),
+            domain::Range::AtLeast(3),
+            row::Origin::Model(row::Tag::new(0)),
+        )
+        .unwrap();
+        let obj = mb
+            .objective(cols.iter().map(|&c| (c, 1)).collect())
+            .unwrap();
+        mb.level(level::Level::new(
+            obj,
+            0,
+            grid,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let gap_prob = Arc::new(mb.build());
+
+        let out_w1 =
+            executive::solve_with(Arc::clone(&gap_prob), &cfg1, exec::Execution::Inline, None)
+                .unwrap();
+        let out_ded =
+            executive::solve_with(Arc::clone(&gap_prob), &cfg4, ded_exec.clone(), None).unwrap();
+        let out_pool = executive::solve_with(
+            Arc::clone(&gap_prob),
+            &cfg4,
+            make_constrained_pool_4(),
+            None,
+        )
+        .unwrap();
+
+        for (label, out) in [("w1", &out_w1), ("ded4", &out_ded), ("pool4", &out_pool)] {
+            assert_eq!(out.verdict, executive::LevelVerdict::Optimal, "{label}");
+            assert_eq!(
+                out.incumbent.as_ref().unwrap().candidate.active_value,
+                number::Rational::from(2),
+                "{label}"
+            );
+            let txt = assert_vipr_accepted(out.vipr_proof.as_deref().unwrap());
+            assert!(
+                txt.contains("RTP range 2 2"),
+                "{label} expected tight RTP range 2 2, got:\n{txt}"
+            );
+        }
+        assert_eq!(out_ded.vipr_proof, out_pool.vipr_proof);
+    }
+}
+
+#[cfg(feature = "vipr")]
+#[test]
+fn certified_vipr_strong_branch_prune_emits_infeas() {
+    let workers4 = exec::WorkerCount::new(4).unwrap();
+    let ded_exec = exec::Execution::Dedicated(workers4);
+    let mut sb_cfg1 = config::EngineConfig::certified();
+    sb_cfg1.branch.lookahead = types::LookaheadCap::new(4).unwrap();
+    let mut sb_cfg4 = sb_cfg1.with_execution(types::ExecutionMode::Dedicated(
+        types::WorkerCount::new(4).unwrap(),
+    ));
+    sb_cfg4.work.epoch_slice = types::PositiveWork::new(16).unwrap();
+
+    // Strong-branching BranchChoice::Prune (both sides infeasible at root):
+    // 2*x0 <= 1, 2*x0 >= 1, 2*x1 <= 1, 2*x1 >= 1, x0, x1 in {0, 1}.
+    let mut sb_inf_mb = builder::Builder::new();
+    let sx0 = sb_inf_mb
+        .column_domain(
+            domain::Bounds::new(0, 1).unwrap(),
+            column::Integrality::Integer,
+        )
+        .unwrap();
+    let sx1 = sb_inf_mb
+        .column_domain(
+            domain::Bounds::new(0, 1).unwrap(),
+            column::Integrality::Integer,
+        )
+        .unwrap();
+    for &(c, sense, rhs) in &[
+        (sx0, domain::Range::AtMost(1), 0_u32),
+        (sx0, domain::Range::AtLeast(1), 1),
+        (sx1, domain::Range::AtMost(1), 2),
+        (sx1, domain::Range::AtLeast(1), 3),
+    ] {
+        sb_inf_mb
+            .row_domain(vec![(c, 2)], sense, row::Origin::Model(row::Tag::new(rhs)))
+            .unwrap();
+    }
+    let sb_obj = sb_inf_mb.objective(vec![(sx0, 1), (sx1, 1)]).unwrap();
+    sb_inf_mb
+        .level(level::Level::new(
+            sb_obj,
+            0,
+            Some(1),
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+    let sb_inf_prob = Arc::new(sb_inf_mb.build());
+
+    let sb_w1 = executive::solve_with(
+        Arc::clone(&sb_inf_prob),
+        &sb_cfg1,
+        exec::Execution::Inline,
+        None,
+    )
+    .unwrap();
+    let sb_ded = executive::solve_with(Arc::clone(&sb_inf_prob), &sb_cfg4, ded_exec, None).unwrap();
+    let sb_pool =
+        executive::solve_with(sb_inf_prob, &sb_cfg4, make_constrained_pool_4(), None).unwrap();
+    for (label, out) in [("w1", &sb_w1), ("ded4", &sb_ded), ("pool4", &sb_pool)] {
+        assert_eq!(out.verdict, executive::LevelVerdict::Infeasible, "{label}");
+        assert_eq!(out.telemetry.nodes_processed(), 1, "{label}");
+        assert_eq!(out.telemetry.nodes_pruned(), 1, "{label}");
+        assert!(out.telemetry.strong_probes() >= 1, "{label}");
+        let txt = assert_vipr_accepted(out.vipr_proof.as_deref().unwrap());
+        assert!(
+            txt.contains("RTP infeas"),
+            "{label} expected RTP infeas, got:\n{txt}"
+        );
+    }
+    assert_eq!(sb_ded.vipr_proof, sb_pool.vipr_proof);
+}
+
+#[cfg(feature = "vipr")]
+#[test]
+fn certified_vipr_large_memory_limit_fallback_is_deterministic() {
+    let workers4 = exec::WorkerCount::new(4).unwrap();
+    let ded_exec = exec::Execution::Dedicated(workers4);
+    let mut cfg4 = config::EngineConfig::certified().with_execution(
+        types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap()),
+    );
+    cfg4.work.epoch_slice = types::PositiveWork::new(16).unwrap();
+
+    // Large-tree MemoryLimit (> 256 open leaves) triggers root fallback cleanly & deterministically.
+    // Independent pairs `2*x_i + 2*y_i >= 1` (min sum(x_i + y_i), grid = None) increase LP lower
+    // bound monotonically as pairs settle, causing best-bound expansion to exceed 256 open leaves.
+    let mut wide_mb = builder::Builder::new();
+    let mut obj_terms = Vec::with_capacity(32);
+    for r_idx in 0..16_u32 {
+        let xi = wide_mb
+            .column_domain(
+                domain::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let yi = wide_mb
+            .column_domain(
+                domain::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        wide_mb
+            .row_domain(
+                vec![(xi, 2), (yi, 2)],
+                domain::Range::AtLeast(1),
+                row::Origin::Model(row::Tag::new(r_idx)),
+            )
+            .unwrap();
+        obj_terms.push((xi, 1));
+        obj_terms.push((yi, 1));
+    }
+    let wide_obj = wide_mb.objective(obj_terms).unwrap();
+    wide_mb
+        .level(level::Level::new(
+            wide_obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+    let large_prob = Arc::new(wide_mb.build());
+    let mut large_mem_cfg =
+        cfg4.with_tree_memory_limit(types::TreeMemoryLimit::new(160 * 1024).unwrap());
+    large_mem_cfg.memory.soft_per_mille = types::PerMille::new(1_000).unwrap();
+    large_mem_cfg.memory.warm_retention = types::WarmBasisPolicy::Never;
+    let large_mem_ded =
+        executive::solve_with(Arc::clone(&large_prob), &large_mem_cfg, ded_exec, None).unwrap();
+    let large_mem_pool =
+        executive::solve_with(large_prob, &large_mem_cfg, make_constrained_pool_4(), None).unwrap();
+    assert_eq!(
+        large_mem_ded.stop_reason,
+        executive::StopReason::MemoryLimit
+    );
+    assert_eq!(
+        large_mem_pool.stop_reason,
+        executive::StopReason::MemoryLimit
+    );
+    assert!(
+        large_mem_ded.telemetry.nodes_branched() > 260,
+        "expected > 256 open leaves, got branched={}",
+        large_mem_ded.telemetry.nodes_branched()
+    );
+    let large_mem_bytes = large_mem_ded.vipr_proof.as_deref().unwrap();
+    assert_vipr_accepted(large_mem_bytes);
+    assert_eq!(
+        large_mem_bytes,
+        large_mem_pool.vipr_proof.as_deref().unwrap()
+    );
+}
+
+#[cfg(feature = "vipr")]
+#[test]
+fn certified_vipr_deep_parallel_tree_verifies_and_matches() {
+    let workers4 = exec::WorkerCount::new(4).unwrap();
+    let ded_exec = exec::Execution::Dedicated(workers4);
+    let mut cfg4 = config::EngineConfig::certified().with_execution(
+        types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap()),
+    );
+    cfg4.work.epoch_slice = types::PositiveWork::new(16).unwrap();
+
+    // Genuine multi-worker deep-tree certified solve with tight VIPR verification & parity.
+    let deep_solve_prob = build_deep_branching_pigeonhole(12);
+    let deep_ded =
+        executive::solve_with(Arc::clone(&deep_solve_prob), &cfg4, ded_exec, None).unwrap();
+    let deep_pool =
+        executive::solve_with(deep_solve_prob, &cfg4, make_constrained_pool_4(), None).unwrap();
+    assert_eq!(deep_ded.verdict, executive::LevelVerdict::Optimal);
+    assert_eq!(deep_pool.verdict, executive::LevelVerdict::Optimal);
+    assert!(
+        deep_ded.telemetry.nodes_processed() >= 20 && deep_ded.telemetry.nodes_branched() >= 10,
+        "expected deep parallel tree, got processed={} branched={}",
+        deep_ded.telemetry.nodes_processed(),
+        deep_ded.telemetry.nodes_branched()
+    );
+    let deep_obj = deep_ded
+        .incumbent
+        .as_ref()
+        .unwrap()
+        .candidate
+        .active_value
+        .clone();
+    let deep_bytes_ded = deep_ded.vipr_proof.as_deref().unwrap();
+    let deep_text = assert_vipr_accepted(deep_bytes_ded);
+    assert!(
+        deep_text.contains(&format!("RTP range {deep_obj} {deep_obj}")),
+        "expected tight deep-tree RTP range {deep_obj} {deep_obj}, got:\n{deep_text}"
+    );
+    assert_eq!(deep_bytes_ded, deep_pool.vipr_proof.as_deref().unwrap());
+}
+
+#[cfg(feature = "vipr")]
+#[test]
+fn certified_vipr_pending_sb_and_paused_cutoff_pruning() {
+    let workers4 = exec::WorkerCount::new(4).unwrap();
+    let ded_exec = exec::Execution::Dedicated(workers4);
+    let mut cfg4 = config::EngineConfig::certified().with_execution(
+        types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap()),
+    );
+    cfg4.branch.lookahead = types::LookaheadCap::new(4).unwrap();
+    cfg4.work.epoch_slice = types::PositiveWork::new(16).unwrap();
+
+    // 2*x0 + 2*x1 >= 1, 2*x0 + 2*x2 >= 1, x_i in {0, 1}.
+    // Root branches on x0: down child (x0=0) has 2 fractional candidates (triggering pending_sb),
+    // while up child (x0=1) is integer optimal with x1=x2=0.
+    for (c0, pos, expected_obj) in [
+        (3_i64, level::Position::Earlier, 3_i64),
+        (4_i64, level::Position::Last, 4_i64),
+    ] {
+        let mut mb = builder::Builder::new();
+        let x0 = mb
+            .column_domain(
+                domain::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let x1 = mb
+            .column_domain(
+                domain::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let x2 = mb
+            .column_domain(
+                domain::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        mb.row_domain(
+            vec![(x0, 2), (x1, 2)],
+            domain::Range::AtLeast(1),
+            row::Origin::Model(row::Tag::new(0)),
+        )
+        .unwrap();
+        mb.row_domain(
+            vec![(x0, 2), (x2, 2)],
+            domain::Range::AtLeast(1),
+            row::Origin::Model(row::Tag::new(1)),
+        )
+        .unwrap();
+        let obj = mb.objective(vec![(x0, c0), (x1, 3), (x2, 3)]).unwrap();
+        mb.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            pos,
+        ))
+        .unwrap();
+        let prob = Arc::new(mb.build());
+
+        let out_ded =
+            executive::solve_with(Arc::clone(&prob), &cfg4, ded_exec.clone(), None).unwrap();
+        let out_pool = executive::solve_with(prob, &cfg4, make_constrained_pool_4(), None).unwrap();
+        assert_eq!(out_ded.verdict, executive::LevelVerdict::Optimal);
+        assert_eq!(out_pool.verdict, executive::LevelVerdict::Optimal);
+        assert_eq!(
+            out_ded.incumbent.as_ref().unwrap().candidate.active_value,
+            number::Rational::from(expected_obj)
+        );
+        let txt = assert_vipr_accepted(out_ded.vipr_proof.as_deref().unwrap());
+        assert!(
+            txt.contains(&format!("RTP range {expected_obj} {expected_obj}")),
+            "expected tight RTP range {expected_obj} {expected_obj}, got:\n{txt}"
+        );
+        assert_eq!(out_ded.vipr_proof, out_pool.vipr_proof);
+    }
 }
 
 #[test]

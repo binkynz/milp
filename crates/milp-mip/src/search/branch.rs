@@ -923,8 +923,21 @@ impl BranchScheduler {
         parent_obj: f64,
         pseudocosts: &mut PseudocostTable,
     ) -> Option<BranchChoice> {
+        self.reduce_probe_results_with_witness(ordered, results, parent_obj, pseudocosts)
+            .0
+    }
+
+    /// Applies precomputed `(Down, Up)` strong-branching probe results and also returns the
+    /// witnessing [`BranchCandidate`] whenever [`BranchChoice::Prune`] is selected.
+    pub(crate) fn reduce_probe_results_with_witness(
+        &self,
+        ordered: &[(BranchCandidate, f64)],
+        results: &[ProbeBatchResult],
+        parent_obj: f64,
+        pseudocosts: &mut PseudocostTable,
+    ) -> (Option<BranchChoice>, Option<BranchCandidate>) {
         if ordered.is_empty() {
-            return None;
+            return (None, None);
         }
         let mut fixes: Vec<BoundFix> = Vec::new();
         let mut best: Option<(
@@ -958,7 +971,7 @@ impl BranchScheduler {
 
                 if d_closed && u_closed {
                     pseudocosts.record_closure(cand.column);
-                    return Some(BranchChoice::Prune);
+                    return (Some(BranchChoice::Prune), Some(*cand));
                 }
                 if d_closed {
                     pseudocosts.record_closure(cand.column);
@@ -1010,15 +1023,18 @@ impl BranchScheduler {
         }
 
         if !fixes.is_empty() {
-            return Some(BranchChoice::Fix(fixes));
+            return (Some(BranchChoice::Fix(fixes)), None);
         }
 
-        best.map(
-            |(candidate, _, down_bound, up_bound)| BranchChoice::Branch {
-                candidate,
-                down_bound,
-                up_bound,
-            },
+        (
+            best.map(
+                |(candidate, _, down_bound, up_bound)| BranchChoice::Branch {
+                    candidate,
+                    down_bound,
+                    up_bound,
+                },
+            ),
+            None,
         )
     }
 
@@ -1045,13 +1061,28 @@ impl BranchScheduler {
         pseudocosts: &mut PseudocostTable,
         clock: &mut clock::WorkClock,
     ) -> (Option<BranchChoice>, u64) {
+        let (choice, _, probes) =
+            self.select_branch_counted_with_witness(lp, candidates, req, pseudocosts, clock);
+
+        (choice, probes)
+    }
+
+    /// Runs sequential reliability + strong-branching selection, returning `(choice, pruned_cand, probes_done)`.
+    pub(crate) fn select_branch_counted_with_witness(
+        &self,
+        lp: &mut lp_node::NodeLp,
+        candidates: &[BranchCandidate],
+        req: &BranchRequest<'_>,
+        pseudocosts: &mut PseudocostTable,
+        clock: &mut clock::WorkClock,
+    ) -> (Option<BranchChoice>, Option<BranchCandidate>, u64) {
         let ordered = self.order_candidates(candidates, pseudocosts, req.cfg.hybrid);
         if ordered.is_empty() {
-            return (None, 0);
+            return (None, None, 0);
         }
         if ordered.len() == 1 || req.budget.lookahead == 0 || req.budget.max_probes == 0 {
             let Some((cand, _)) = ordered.first().copied() else {
-                return (None, 0);
+                return (None, None, 0);
             };
             return (
                 Some(BranchChoice::Branch {
@@ -1059,6 +1090,7 @@ impl BranchScheduler {
                     down_bound: None,
                     up_bound: None,
                 }),
+                None,
                 0,
             );
         }
@@ -1122,10 +1154,10 @@ impl BranchScheduler {
         }
         let _elapsed = frame.finish();
 
-        (
-            self.reduce_probe_results(&ordered, &results, req.parent_obj, pseudocosts),
-            u64::from(probes_done),
-        )
+        let (choice, witness) =
+            self.reduce_probe_results_with_witness(&ordered, &results, req.parent_obj, pseudocosts);
+
+        (choice, witness, u64::from(probes_done))
     }
 
     fn probe_side_with_reload(

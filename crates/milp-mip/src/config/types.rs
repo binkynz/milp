@@ -80,6 +80,7 @@ impl FeatureSwitch {
 }
 
 /// Checked per-mille fraction bounded to `0..=1_000`.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PerMille(u32);
@@ -119,6 +120,7 @@ impl fmt::Display for PerMille {
 }
 
 /// Checked parts-per-million fraction bounded to `0..=1_000_000`.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RatioPpm(u32);
@@ -154,6 +156,7 @@ impl Default for RatioPpm {
 }
 
 /// Checked logical worker count bounded to `1..=1024`.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct WorkerCount(u16);
@@ -189,6 +192,7 @@ impl Default for WorkerCount {
 }
 
 /// Checked deterministic tree memory limit in declared bytes (`>= 1_024` bytes).
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TreeMemoryLimit(u64);
@@ -229,6 +233,7 @@ impl Default for TreeMemoryLimit {
 }
 
 /// Checked deterministic work-unit slice/budget quantity (`>= 1`).
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PositiveWork(u64);
@@ -261,6 +266,7 @@ impl PositiveWork {
 }
 
 /// Checked positive observation threshold (`1..=1_000`) for pseudocost reliability.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ReliabilityThreshold(u32);
@@ -301,6 +307,7 @@ impl Default for ReliabilityThreshold {
 }
 
 /// Checked non-negative candidate count for branching lookahead (`0..=1_024`).
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LookaheadCap(u32);
@@ -341,6 +348,7 @@ impl Default for LookaheadCap {
 }
 
 /// Checked simplex pivot cap (`0..=10_000_000`).
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PivotCap(u32);
@@ -373,6 +381,7 @@ impl PivotCap {
 }
 
 /// Checked presolve round cap (`1..=1_024`).
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PresolveRounds(u32);
@@ -413,6 +422,7 @@ impl Default for PresolveRounds {
 }
 
 /// Checked presolve nonzero effort multiplier (`1..=1_024`).
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PresolveEffort(u32);

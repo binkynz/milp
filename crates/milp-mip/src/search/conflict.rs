@@ -47,6 +47,7 @@ pub const MAX_RESOLUTION_STEPS: usize = 256;
 pub const MAX_MINIMIZE_STEPS: usize = 64;
 
 /// Opaque identifier of a learned clause inside [`ConflictClauseStore`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClauseId(u32);
 

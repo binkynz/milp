@@ -6,6 +6,14 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ## [Unreleased]
 
+### Fixed
+
+- `fix(mip)`: tightened parallel VIPR 1.0 certification and coordinator barrier state across
+  `is_gap_closed` open leaves, strong-branching `BranchChoice::Prune` dual-side closures,
+  `pending_sb` / `paused_nodes` barrier cutoff pruning, full `StepScope` / ancestor-ownership
+  validation in `stitch_epoch_fragments`, and per-level `LevelOutcomeRecord::vipr_proof`
+  retention in `LexOrchestrator`.
+
 ### Added
 
 - `feat(mip)`: enabled parallel `workers = N` certified VIPR 1.0 subtree stitching in `milp-mip`

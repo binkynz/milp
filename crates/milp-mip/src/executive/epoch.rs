@@ -879,7 +879,6 @@ fn run_task_on_slot(
                             .map(|(i, b)| {
                                 let rv = cur_inc.candidate.values.get(i).map_or(0.0, |r| {
                                     let br = r.to_big_rational();
-                                    use num_traits::ToPrimitive as _;
                                     br.numer().to_f64().unwrap_or(0.0)
                                         / br.denom().to_f64().unwrap_or(1.0)
                                 });
@@ -1919,7 +1918,7 @@ fn process_node_in_epoch(
                         )
                         .with_parent_basis(Some(&parent_basis))
                         .with_cutoff_and_cancel(cutoff, cancel_atomic);
-                        let (mut choice, probes) = if cands.len() <= 1
+                        let (mut choice, pruned_cand, probes) = if cands.len() <= 1
                             || budget.lookahead == 0
                             || budget.max_probes == 0
                         {
@@ -1931,17 +1930,22 @@ fn process_node_in_epoch(
                                         up_bound: None,
                                     }
                                 }),
+                                None,
                                 0_u64,
                             )
                         } else {
-                            slot.state.branch_scheduler.select_branch_counted(
-                                &mut slot.state.node_lp,
-                                &cands,
-                                &branch_req,
-                                local_pseudocosts.to_mut(),
-                                &mut slot.state.clock,
-                            )
+                            slot.state
+                                .branch_scheduler
+                                .select_branch_counted_with_witness(
+                                    &mut slot.state.node_lp,
+                                    &cands,
+                                    &branch_req,
+                                    local_pseudocosts.to_mut(),
+                                    &mut slot.state.clock,
+                                )
                         };
+                        #[cfg(not(feature = "vipr"))]
+                        let _ = pruned_cand;
                         if shared.cfg.certified.is_on()
                             && let Some(branch::BranchChoice::Fix(ref fixes)) = choice
                             && fixes.len() > 1
@@ -1989,7 +1993,11 @@ fn process_node_in_epoch(
                                 snap,
                                 frag_bounds,
                                 node.id,
-                                (&spawned_nodes, &mut slot.state.node_allocator),
+                                SpawnViprTarget {
+                                    spawned: &spawned_nodes,
+                                    pruned_cand,
+                                    allocator: &mut slot.state.node_allocator,
+                                },
                             )?;
                         }
                     }
@@ -2744,17 +2752,26 @@ fn record_binary_branch_fragment(
 }
 
 #[cfg(feature = "vipr")]
+struct SpawnViprTarget<'a> {
+    spawned: &'a [node_store::NodeRecord],
+    pruned_cand: Option<branch::BranchCandidate>,
+    allocator: &'a mut node_store::WorkerNodeAllocator,
+}
+
+#[cfg(feature = "vipr")]
 fn record_spawn_fragment(
     frag: &mut stitch::WorkerProofFragment,
     ctx: &state::LevelContext,
     snap: &stitch::ViprEpochSnapshot,
     parent_bounds: &stitch::FragmentActiveBounds,
     parent_id: node_store::NodeId,
-    (spawned, allocator): (
-        &[node_store::NodeRecord],
-        &mut node_store::WorkerNodeAllocator,
-    ),
+    target: SpawnViprTarget<'_>,
 ) -> Result<(), executive::ExecutiveError> {
+    let SpawnViprTarget {
+        spawned,
+        pruned_cand,
+        allocator,
+    } = target;
     if spawned.len() == 2 {
         return record_binary_branch_fragment(frag, parent_id, spawned);
     }
@@ -2794,6 +2811,39 @@ fn record_spawn_fragment(
             snap,
             closed_bounds,
             closed_id,
+            vipr::CutoffUsage::Allowed,
+        )?;
+        return Ok(());
+    }
+    if spawned.is_empty()
+        && let Some(cand) = pruned_cand
+    {
+        let down_id = allocator.next_id();
+        let up_id = allocator.next_id();
+        let (down_bounds, up_bounds) = frag.record_branch_with_bounds(
+            parent_id,
+            cand.column,
+            cand.below,
+            down_id,
+            up_id,
+            parent_bounds,
+        )?;
+        let _ = vipr::derive_exact_leaf_into_fragment(
+            frag,
+            &ctx.problem,
+            ctx.active_level,
+            snap,
+            &down_bounds,
+            down_id,
+            vipr::CutoffUsage::Allowed,
+        )?;
+        let _ = vipr::derive_exact_leaf_into_fragment(
+            frag,
+            &ctx.problem,
+            ctx.active_level,
+            snap,
+            &up_bounds,
+            up_id,
             vipr::CutoffUsage::Allowed,
         )?;
         return Ok(());

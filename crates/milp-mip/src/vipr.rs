@@ -83,6 +83,9 @@ pub enum ViprError {
     /// Farkas multipliers did not yield a strictly positive contradiction margin.
     #[error("Farkas multipliers did not produce a positive contradiction margin")]
     NonContradictoryFarkas,
+    /// Leaf LP relaxation stopped with a verdict that cannot produce an exact dual or Farkas step.
+    #[error("leaf LP relaxation returned non-certifiable verdict: {0}")]
+    NonCertifiableLeafLp(&'static str),
     /// Claimed infeasibility alongside a feasible primal witness.
     #[error("cannot emit infeasible VIPR proof with a primal witness")]
     InfeasibleWithWitness,
@@ -134,6 +137,7 @@ pub fn verify_prerequisites(
 
 #[derive(Clone, Debug)]
 pub(crate) struct BranchRecord {
+    pub(crate) parent: Option<node_store::NodeId>,
     pub(crate) asm_step: Option<dag::ProofStepId>,
     pub(crate) children: Option<[(node_store::NodeId, domain::Side); 2]>,
     pub(crate) leaf_claim: Option<dag::ProvedClaim>,
@@ -173,6 +177,7 @@ impl ViprRecorder {
         tree_nodes.insert(
             node_store::NodeId::ROOT,
             BranchRecord {
+                parent: None,
                 asm_step: None,
                 children: None,
                 leaf_claim: None,
@@ -216,19 +221,33 @@ impl ViprRecorder {
         down_id: node_store::NodeId,
         up_id: node_store::NodeId,
     ) -> Result<(), ViprError> {
-        let parent_bounds = self
-            .tree_nodes
-            .get(&parent_id)
-            .ok_or(ViprError::UnknownReference)?
-            .active_bounds
-            .clone();
+        if down_id == up_id || down_id == parent_id || up_id == parent_id {
+            return Err(ViprError::UnknownReference);
+        }
+        if self.tree_nodes.contains_key(&down_id) || self.tree_nodes.contains_key(&up_id) {
+            return Err(ViprError::UnknownReference);
+        }
+        let parent_bounds = {
+            let parent_rec = self
+                .tree_nodes
+                .get(&parent_id)
+                .ok_or(ViprError::UnknownReference)?;
+            if parent_rec.children.is_some() || parent_rec.leaf_claim.is_some() {
+                return Err(ViprError::UnknownReference);
+            }
+            parent_rec.active_bounds.clone()
+        };
 
-        let down_asm = self.dag.assume_bound(col, domain::Side::Upper, below)?;
+        let down_asm = self
+            .dag
+            .assume_bound_for(col, domain::Side::Upper, below, down_id)?;
         let mut down_bounds = parent_bounds.clone();
         down_bounds.tighten(col.slot(), domain::Side::Upper, down_asm, below);
 
         let up_val = below.checked_add(1).ok_or(ViprError::CapacityOverflow)?;
-        let up_asm = self.dag.assume_bound(col, domain::Side::Lower, up_val)?;
+        let up_asm = self
+            .dag
+            .assume_bound_for(col, domain::Side::Lower, up_val, up_id)?;
         let mut up_bounds = parent_bounds;
         up_bounds.tighten(col.slot(), domain::Side::Lower, up_asm, up_val);
 
@@ -239,6 +258,7 @@ impl ViprRecorder {
         self.tree_nodes.insert(
             down_id,
             BranchRecord {
+                parent: Some(parent_id),
                 asm_step: Some(down_asm),
                 children: None,
                 leaf_claim: None,
@@ -248,6 +268,7 @@ impl ViprRecorder {
         self.tree_nodes.insert(
             up_id,
             BranchRecord {
+                parent: Some(parent_id),
                 asm_step: Some(up_asm),
                 children: None,
                 leaf_claim: None,
@@ -293,6 +314,9 @@ impl ViprRecorder {
             .tree_nodes
             .get_mut(&node_id)
             .ok_or(ViprError::UnknownReference)?;
+        if rec.children.is_some() || rec.leaf_claim.is_some() {
+            return Err(ViprError::UnknownReference);
+        }
         rec.leaf_claim = Some(claim);
 
         Ok(())
@@ -371,6 +395,15 @@ impl ViprRecorder {
         incumbent_values: Option<&[number::Rational]>,
         incumbent_active_value: Option<&number::Rational>,
     ) -> Result<Vec<u8>, ViprError> {
+        self.finish_and_emit_with_fallback(incumbent_values, incumbent_active_value, None)
+    }
+
+    pub(crate) fn finish_and_emit_with_fallback(
+        &mut self,
+        incumbent_values: Option<&[number::Rational]>,
+        incumbent_active_value: Option<&number::Rational>,
+        fallback_root_claim: Option<&dag::ProvedClaim>,
+    ) -> Result<Vec<u8>, ViprError> {
         let root_claim = self.collapse_tree_iteratively(node_store::NodeId::ROOT)?;
         let discharged = match root_claim {
             Some(claim) => {
@@ -378,7 +411,7 @@ impl ViprRecorder {
                 let inc_ref = incumbent_active_value.unwrap_or(&fallback_inc);
                 Some(self.dag.discharge_cutoff(claim, inc_ref)?)
             }
-            None => None,
+            None => fallback_root_claim.cloned(),
         };
 
         let witness: Option<Vec<(usize, BigRational)>> = incumbent_values.map(|vals| {
@@ -459,7 +492,7 @@ impl ViprRecorder {
                                 .ok_or(ViprError::UnknownReference)?;
                             Some(self.dag.unsplit_branches(&pb, asm_b, &pa, asm_a)?)
                         }
-                        _ => rec.leaf_claim.clone(),
+                        _ => None,
                     };
                     proved.insert(nid, combined);
                 }
@@ -484,12 +517,50 @@ enum RawLeafResult<R> {
     Bound { step: R, bound: BigRational },
 }
 
+/// Derives an exact assumption-free root [`dag::ProvedClaim`] without attaching a leaf claim
+/// to [`node_store::NodeId::ROOT`].
+pub(crate) fn derive_exact_root_claim_into_dag(
+    rec: &mut ViprRecorder,
+    problem: &problem::MipProblem,
+    active_level: level::Id,
+) -> Result<dag::ProvedClaim, executive::ExecutiveError> {
+    derive_claim_into_dag(
+        rec,
+        problem,
+        active_level,
+        node_store::NodeId::ROOT,
+        dag::StepScope::Global,
+        CutoffUsage::Disabled,
+    )
+}
+
 /// Derives an exact leaf [`dag::ProvedClaim`] for `node_id` directly inside `rec`.
 pub(crate) fn derive_exact_leaf_into_dag(
     rec: &mut ViprRecorder,
     problem: &problem::MipProblem,
     active_level: level::Id,
     node_id: node_store::NodeId,
+    cutoff_policy: CutoffUsage,
+) -> Result<dag::ProvedClaim, executive::ExecutiveError> {
+    let claim = derive_claim_into_dag(
+        rec,
+        problem,
+        active_level,
+        node_id,
+        dag::StepScope::Node(node_id),
+        cutoff_policy,
+    )?;
+    rec.record_leaf(node_id, claim.clone())?;
+
+    Ok(claim)
+}
+
+fn derive_claim_into_dag(
+    rec: &mut ViprRecorder,
+    problem: &problem::MipProblem,
+    active_level: level::Id,
+    node_id: node_store::NodeId,
+    scope: dag::StepScope,
     cutoff_policy: CutoffUsage,
 ) -> Result<dag::ProvedClaim, executive::ExecutiveError> {
     let active_bounds = rec
@@ -505,12 +576,12 @@ pub(crate) fn derive_exact_leaf_into_dag(
         cutoff: cutoff.as_ref(),
         cutoff_policy,
     };
-    let raw = derive_exact_leaf_generic(&input, &active_bounds, rec.dag_mut())?;
+    let mut sink = rec.dag_mut().scoped_sink(scope);
+    let raw = derive_exact_leaf_generic(&input, &active_bounds, &mut sink)?;
     let claim = match raw {
         RawLeafResult::Absurd(step) => dag::ProvedClaim::Absurd(step),
         RawLeafResult::Bound { step, bound } => dag::ProvedClaim::Bound { step, bound },
     };
-    rec.record_leaf(node_id, claim.clone())?;
 
     Ok(claim)
 }
@@ -736,8 +807,23 @@ where
                 bound,
             })
         }
-        _ => Err(executive::ExecutiveError::Vipr(
-            ViprError::NonContradictoryFarkas,
+        lp_solver::LpVerdict::Unbounded => Err(executive::ExecutiveError::Vipr(
+            ViprError::NonCertifiableLeafLp("Unbounded"),
+        )),
+        lp_solver::LpVerdict::InfeasibleOrUnbounded => Err(executive::ExecutiveError::Vipr(
+            ViprError::NonCertifiableLeafLp("InfeasibleOrUnbounded"),
+        )),
+        lp_solver::LpVerdict::PivotLimit => Err(executive::ExecutiveError::Vipr(
+            ViprError::NonCertifiableLeafLp("PivotLimit"),
+        )),
+        lp_solver::LpVerdict::WorkLimit => Err(executive::ExecutiveError::Vipr(
+            ViprError::NonCertifiableLeafLp("WorkLimit"),
+        )),
+        lp_solver::LpVerdict::Cancelled => Err(executive::ExecutiveError::Vipr(
+            ViprError::NonCertifiableLeafLp("Cancelled"),
+        )),
+        lp_solver::LpVerdict::Unsolved | _ => Err(executive::ExecutiveError::Vipr(
+            ViprError::NonCertifiableLeafLp("Unsolved"),
         )),
     }
 }

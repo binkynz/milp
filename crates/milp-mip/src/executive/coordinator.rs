@@ -4,7 +4,7 @@
 //! root heuristics through deterministic epoch barriers until optimality, infeasibility,
 //! unboundedness, or a clean [`executive::StopReason`] (`WorkLimit`, `MemoryLimit`, `Cancelled`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use num_bigint::BigInt;
@@ -226,6 +226,19 @@ impl EpochCoordinator {
             return Err(executive::ExecutiveError::InvalidLevel(spec.active_level));
         }
 
+        #[cfg(feature = "vipr")]
+        let mut vipr_recorder = if spec.cfg.certified.is_on() {
+            Some(vipr::ViprRecorder::new(
+                &spec.original_problem,
+                spec.active_level,
+                &spec.cfg,
+                &spec.execution,
+                spec.rescale.as_deref(),
+            )?)
+        } else {
+            None
+        };
+
         if let Some(cancel_tok) = runtime.cancel
             && cancel_tok.is_cancelled()
         {
@@ -233,11 +246,18 @@ impl EpochCoordinator {
                 spec.cfg.work.family_weights(),
                 spec.cfg.heur.lp_floor,
             );
-            return Ok(executive::LevelResult::new(
+            let res = executive::LevelResult::new(
                 executive::LevelVerdict::Unknown,
                 executive::StopReason::Cancelled,
                 tel,
-            ));
+            );
+            #[cfg(feature = "vipr")]
+            if let Some(ref mut rec) = vipr_recorder {
+                let mut res = res;
+                res.vipr_proof = Some(rec.finish_and_emit(None, None)?);
+                return Ok(res);
+            }
+            return Ok(res);
         }
 
         // Fast pure-LP dispatch when zero integers, single objective level, no indicators, no lazy families.
@@ -253,19 +273,6 @@ impl EpochCoordinator {
             req.initial_crossover = spec.initial_crossover;
             return pure_lp::solve_pure_lp(&req, &spec.cfg);
         }
-
-        #[cfg(feature = "vipr")]
-        let vipr_recorder = if spec.cfg.certified.is_on() {
-            Some(vipr::ViprRecorder::new(
-                &spec.original_problem,
-                spec.active_level,
-                &spec.cfg,
-                &spec.execution,
-                spec.rescale.as_deref(),
-            )?)
-        } else {
-            None
-        };
 
         let effective_execution = select_effective_execution(&spec);
 
@@ -566,12 +573,10 @@ impl EpochCoordinator {
                 if let Some(rec) = &mut st.vipr_recorder
                     && tightened_sb.is_some()
                 {
-                    let claim = vipr::derive_exact_leaf_into_dag(
+                    let claim = vipr::derive_exact_root_claim_into_dag(
                         rec,
                         &st.ctx.problem,
                         st.ctx.active_level,
-                        node_store::NodeId::ROOT,
-                        vipr::CutoffUsage::Disabled,
                     )?;
                     st.root_vipr_claim = Some(claim);
                 }
@@ -1471,7 +1476,13 @@ impl EpochCoordinator {
                 let results = run_epoch_dispatch(spec, st, &tasks, false, runtime.cancel)?;
                 if is_cancelled(runtime.cancel) {
                     if !results.is_empty() {
-                        commit_worker_results(spec, st, results, runtime.cancel)?;
+                        #[cfg(feature = "vipr")]
+                        let prev_inc = st.shared.incumbent_objective().cloned();
+                        let pruned_ids = commit_worker_results(spec, st, results, runtime.cancel)?;
+                        #[cfg(feature = "vipr")]
+                        close_vipr_pruned_leaves(st, prev_inc.as_ref(), pruned_ids)?;
+                        #[cfg(not(feature = "vipr"))]
+                        let _ = pruned_ids;
                     }
                     st.pending_sb = Some(pending);
                     return Ok(executive::StopReason::Cancelled);
@@ -1481,9 +1492,15 @@ impl EpochCoordinator {
                 for res in &results {
                     all_probes.extend(res.probe_results.iter().cloned());
                 }
-                commit_worker_results(spec, st, results, runtime.cancel)?;
+                #[cfg(feature = "vipr")]
+                let prev_inc = st.shared.incumbent_objective().cloned();
+                let sb_probe_pruned = commit_worker_results(spec, st, results, runtime.cancel)?;
+                #[cfg(feature = "vipr")]
+                close_vipr_pruned_leaves(st, prev_inc.as_ref(), sb_probe_pruned)?;
+                #[cfg(not(feature = "vipr"))]
+                let _ = sb_probe_pruned;
 
-                let choice = {
+                let (choice, pruned_cand) = {
                     let slot = st
                         .slots
                         .first()
@@ -1494,13 +1511,17 @@ impl EpochCoordinator {
                         })?
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    slot.state.branch_scheduler.reduce_probe_results(
-                        &pending.ordered,
-                        &all_probes,
-                        pending.parent_obj,
-                        &mut st.shared.pseudocosts,
-                    )
+                    slot.state
+                        .branch_scheduler
+                        .reduce_probe_results_with_witness(
+                            &pending.ordered,
+                            &all_probes,
+                            pending.parent_obj,
+                            &mut st.shared.pseudocosts,
+                        )
                 };
+                #[cfg(not(feature = "vipr"))]
+                let _ = pruned_cand;
                 // Move the paused StrongBranching task to active before committing children/completion
                 // so `published_global_lb` never advances over surviving child lower bounds.
                 let _ = st
@@ -1510,7 +1531,7 @@ impl EpochCoordinator {
                 st.paused_nodes.remove(&pending.worker);
 
                 let mut spawned = Vec::new();
-                {
+                let d = {
                     let mut slot = st
                         .slots
                         .first()
@@ -1551,16 +1572,25 @@ impl EpochCoordinator {
                             rec,
                             &st.ctx,
                             pending.node.id,
-                            &spawned,
-                            &mut slot.state.node_allocator,
+                            (&spawned, pruned_cand, &mut slot.state.node_allocator),
                         )?;
                     }
                     let mut d = slot.state.flush_epoch_output();
                     d.telemetry.nodes_processed = d.telemetry.nodes_processed.saturating_add(1);
                     d.spawned_nodes = spawned;
                     d.completed_nodes.push(pending.node.id);
-                    st.shared.commit_epoch_barrier(vec![d], &st.ctx, &spec.cfg);
-                }
+                    d
+                };
+                #[cfg(feature = "vipr")]
+                let prev_inc = st.shared.incumbent_objective().cloned();
+                let pruned_ids =
+                    st.shared
+                        .commit_epoch_barrier_collecting(vec![d], &st.ctx, &spec.cfg);
+                clear_pruned_pending_state(st, &pruned_ids);
+                #[cfg(feature = "vipr")]
+                close_vipr_pruned_leaves(st, prev_inc.as_ref(), pruned_ids)?;
+                #[cfg(not(feature = "vipr"))]
+                let _ = pruned_ids;
                 continue;
             }
 
@@ -1706,22 +1736,7 @@ impl EpochCoordinator {
             let prev_inc = st.shared.incumbent_objective().cloned();
             let pruned_ids = commit_worker_results(spec, st, results, runtime.cancel)?;
             #[cfg(feature = "vipr")]
-            if let Some(rec) = &mut st.vipr_recorder {
-                if let Some(new_inc) = st.shared.incumbent_objective()
-                    && Some(new_inc) != prev_inc.as_ref()
-                {
-                    let _ = rec.assume_gridded_cutoff(new_inc)?;
-                }
-                for pid in pruned_ids {
-                    let _ = vipr::derive_exact_leaf_into_dag(
-                        rec,
-                        &st.ctx.problem,
-                        st.ctx.active_level,
-                        pid,
-                        vipr::CutoffUsage::Allowed,
-                    )?;
-                }
-            }
+            close_vipr_pruned_leaves(st, prev_inc.as_ref(), pruned_ids)?;
             #[cfg(not(feature = "vipr"))]
             let _ = pruned_ids;
 
@@ -1889,6 +1904,7 @@ fn commit_worker_results(
     let pruned_ids = st
         .shared
         .commit_epoch_barrier_collecting(outputs, &st.ctx, &spec.cfg);
+    clear_pruned_pending_state(st, &pruned_ids);
 
     let new_inc = st.shared.incumbent_objective().cloned();
     let new_lb = st.shared.telemetry.dual_bound().cloned();
@@ -1925,8 +1941,11 @@ fn record_coordinator_spawn_vipr(
     rec: &mut vipr::ViprRecorder,
     ctx: &state::LevelContext,
     parent_id: node_store::NodeId,
-    spawned: &[node_store::NodeRecord],
-    allocator: &mut node_store::WorkerNodeAllocator,
+    (spawned, pruned_cand, allocator): (
+        &[node_store::NodeRecord],
+        Option<branch::BranchCandidate>,
+        &mut node_store::WorkerNodeAllocator,
+    ),
 ) -> Result<(), executive::ExecutiveError> {
     if spawned.len() == 2
         && let (Some(c0), Some(c1)) = (spawned.first(), spawned.get(1))
@@ -1968,6 +1987,28 @@ fn record_coordinator_spawn_vipr(
         )?;
         return Ok(());
     }
+    if spawned.is_empty()
+        && let Some(cand) = pruned_cand
+    {
+        let down_id = allocator.next_id();
+        let up_id = allocator.next_id();
+        rec.record_branch(parent_id, cand.column, cand.below, down_id, up_id)?;
+        let _ = vipr::derive_exact_leaf_into_dag(
+            rec,
+            &ctx.problem,
+            ctx.active_level,
+            down_id,
+            vipr::CutoffUsage::Allowed,
+        )?;
+        let _ = vipr::derive_exact_leaf_into_dag(
+            rec,
+            &ctx.problem,
+            ctx.active_level,
+            up_id,
+            vipr::CutoffUsage::Allowed,
+        )?;
+        return Ok(());
+    }
 
     let _ = vipr::derive_exact_leaf_into_dag(
         rec,
@@ -1976,6 +2017,48 @@ fn record_coordinator_spawn_vipr(
         parent_id,
         vipr::CutoffUsage::Allowed,
     )?;
+
+    Ok(())
+}
+
+fn clear_pruned_pending_state(st: &mut CoordinatorState, pruned_ids: &[node_store::NodeId]) {
+    if pruned_ids.is_empty() {
+        return;
+    }
+    let pruned_set: BTreeSet<node_store::NodeId> = pruned_ids.iter().copied().collect();
+    st.paused_nodes
+        .retain(|_, rec| !pruned_set.contains(&rec.id));
+    if st
+        .pending_sb
+        .as_ref()
+        .is_some_and(|sb| pruned_set.contains(&sb.node.id))
+    {
+        st.pending_sb = None;
+    }
+}
+
+#[cfg(feature = "vipr")]
+fn close_vipr_pruned_leaves(
+    st: &mut CoordinatorState,
+    prev_inc: Option<&number::Rational>,
+    pruned_ids: Vec<node_store::NodeId>,
+) -> Result<(), executive::ExecutiveError> {
+    if let Some(rec) = &mut st.vipr_recorder {
+        if let Some(new_inc) = st.shared.incumbent_objective()
+            && Some(new_inc) != prev_inc
+        {
+            let _ = rec.assume_gridded_cutoff(new_inc)?;
+        }
+        for pid in pruned_ids {
+            let _ = vipr::derive_exact_leaf_into_dag(
+                rec,
+                &st.ctx.problem,
+                st.ctx.active_level,
+                pid,
+                vipr::CutoffUsage::Allowed,
+            )?;
+        }
+    }
 
     Ok(())
 }
@@ -2157,13 +2240,51 @@ fn finalize_with_vipr(
     mut res: executive::LevelResult,
 ) -> Result<executive::LevelResult, executive::ExecutiveError> {
     if let Some(rec) = &mut st.vipr_recorder {
-        if res.stop_reason != executive::StopReason::Completed {
+        let inc_vals = res
+            .incumbent
+            .as_ref()
+            .map(|i| i.candidate.values.as_slice());
+        let inc_obj = res.incumbent.as_ref().map(|i| &i.candidate.active_value);
+
+        if !st.unbounded_relaxation {
             let open_leaves = rec.open_leaf_ids();
-            if !st.unbounded_relaxation
-                && res.stop_reason != executive::StopReason::Cancelled
+            if res.stop_reason == executive::StopReason::Completed {
+                if open_leaves.as_slice() == [node_store::NodeId::ROOT]
+                    && res.verdict != executive::LevelVerdict::Infeasible
+                    && let Some(ref root_claim) = st.root_vipr_claim
+                {
+                    rec.record_leaf(node_store::NodeId::ROOT, root_claim.clone())?;
+                } else {
+                    if let Some(obj) = inc_obj {
+                        let _ = rec.assume_gridded_cutoff(obj)?;
+                    }
+                    for nid in open_leaves {
+                        let _ = vipr::derive_exact_leaf_into_dag(
+                            rec,
+                            &st.ctx.problem,
+                            st.ctx.active_level,
+                            nid,
+                            vipr::CutoffUsage::Allowed,
+                        )?;
+                    }
+                }
+                if !rec.open_leaf_ids().is_empty() {
+                    return Err(executive::ExecutiveError::Invariant(invariant::Error::new(
+                        &"executive::vipr::open_leaves_on_completed",
+                    )));
+                }
+                let bytes = rec.finish_and_emit(inc_vals, inc_obj)?;
+                res.vipr_proof = Some(bytes);
+                return Ok(res);
+            }
+
+            if res.stop_reason != executive::StopReason::Cancelled
                 && !open_leaves.is_empty()
                 && open_leaves.len() <= 256
             {
+                if let Some(obj) = inc_obj {
+                    let _ = rec.assume_gridded_cutoff(obj)?;
+                }
                 for nid in open_leaves {
                     let _ = vipr::derive_exact_leaf_into_dag(
                         rec,
@@ -2173,17 +2294,13 @@ fn finalize_with_vipr(
                         vipr::CutoffUsage::Allowed,
                     )?;
                 }
-            } else if !rec.has_leaf_claim(node_store::NodeId::ROOT)
-                && let Some(ref root_claim) = st.root_vipr_claim
-            {
-                rec.record_leaf(node_store::NodeId::ROOT, root_claim.clone())?;
             }
+            let bytes =
+                rec.finish_and_emit_with_fallback(inc_vals, inc_obj, st.root_vipr_claim.as_ref())?;
+            res.vipr_proof = Some(bytes);
+            return Ok(res);
         }
-        let inc_vals = res
-            .incumbent
-            .as_ref()
-            .map(|i| i.candidate.values.as_slice());
-        let inc_obj = res.incumbent.as_ref().map(|i| &i.candidate.active_value);
+
         let bytes = rec.finish_and_emit(inc_vals, inc_obj)?;
         res.vipr_proof = Some(bytes);
     }

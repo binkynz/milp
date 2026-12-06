@@ -158,6 +158,11 @@ pub struct LevelOutcomeRecord {
     pub hold_kind: holds::HoldKind,
     /// Deterministic telemetry accumulated during this level.
     pub telemetry: telemetry::SearchTelemetry,
+    /// Serialized VIPR 1.0 certificate bytes for this level when single-component `certified` mode
+    /// and the `vipr` feature are active.
+    #[cfg(feature = "vipr")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "vipr")))]
+    pub vipr_proof: Option<Vec<u8>>,
 }
 
 impl LevelOutcomeRecord {
@@ -180,7 +185,18 @@ impl LevelOutcomeRecord {
             dual_bound,
             hold_kind,
             telemetry,
+            #[cfg(feature = "vipr")]
+            vipr_proof: None,
         }
+    }
+
+    /// Attaches a serialized per-level VIPR certificate to this record.
+    #[cfg(feature = "vipr")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "vipr")))]
+    #[must_use]
+    pub fn with_vipr_proof(mut self, proof: Option<Vec<u8>>) -> Self {
+        self.vipr_proof = proof;
+        self
     }
 }
 
@@ -236,6 +252,15 @@ impl SolveOutcome {
             #[cfg(feature = "vipr")]
             vipr_proof: None,
         }
+    }
+
+    /// Attaches a serialized per-level VIPR certificate to this record.
+    #[cfg(feature = "vipr")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "vipr")))]
+    #[must_use]
+    pub fn with_vipr_proof(mut self, proof: Option<Vec<u8>>) -> Self {
+        self.vipr_proof = proof;
+        self
     }
 }
 
@@ -339,6 +364,8 @@ impl LexOrchestrator {
             let mut any_inf_or_unb = false;
             let mut level_stop = executive::StopReason::Completed;
             let mut all_optimal = true;
+            #[cfg(feature = "vipr")]
+            let mut level_vipr_proof: Option<Vec<u8>> = None;
 
             for (c_idx, comp) in components.iter().enumerate() {
                 let held_limits = hold_table.active_holds_for_component(c_idx, lvl_idx);
@@ -412,6 +439,9 @@ impl LexOrchestrator {
 
                 #[cfg(feature = "vipr")]
                 if let Some(bytes) = res.vipr_proof.take() {
+                    if components.len() == 1 {
+                        level_vipr_proof = Some(bytes.clone());
+                    }
                     last_vipr_proof = Some(bytes);
                 }
 
@@ -572,7 +602,7 @@ impl LexOrchestrator {
             let level_tel = comp_results
                 .first()
                 .map_or_else(telemetry::SearchTelemetry::default, |r| r.telemetry.clone());
-            level_records.push(LevelOutcomeRecord::new(
+            let level_rec = LevelOutcomeRecord::new(
                 lvl_id,
                 level_verdict,
                 level_stop,
@@ -580,7 +610,10 @@ impl LexOrchestrator {
                 level_dual,
                 hold_kind,
                 level_tel,
-            ));
+            );
+            #[cfg(feature = "vipr")]
+            let level_rec = level_rec.with_vipr_proof(level_vipr_proof);
+            level_records.push(level_rec);
 
             if any_infeasible {
                 final_verdict = executive::LevelVerdict::Infeasible;

@@ -26,9 +26,22 @@ use milp_core::model::{column, level, problem, row};
 use milp_exact::number;
 use milp_format::vipr as format_vipr;
 
+use crate::search::node_store;
 use crate::vipr;
 
+/// Ownership scope of one step committed inside [`ProofDag`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepScope {
+    /// Unconditionally valid across the entire search tree.
+    Global,
+    /// Valid under an active gridded objective cutoff assumption (never `Global`).
+    Cutoff,
+    /// Scoped to a specific search-tree node and its descendants.
+    Node(node_store::NodeId),
+}
+
 /// Arena-allocated identifier of an immutable proof step inside [`ProofDag`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProofStepId(u32);
 
@@ -440,8 +453,41 @@ impl CutoffPremise {
 #[derive(Clone, Debug)]
 pub struct ProofDag {
     nodes: Vec<ProofNode>,
+    step_scopes: Vec<StepScope>,
     basis: Arc<ProblemBasis>,
     cutoff_premises: Vec<CutoffPremise>,
+}
+
+/// Scoped [`ProofSink`] adapter attaching an explicit [`StepScope`] to appended DAG steps.
+pub(crate) struct DagScopedSink<'a> {
+    dag: &'a mut ProofDag,
+    scope: StepScope,
+}
+
+impl ProofSink for DagScopedSink<'_> {
+    type Ref = ProofStepId;
+
+    fn global_ref(id: ProofStepId) -> Self::Ref {
+        id
+    }
+
+    fn push_linear(
+        &mut self,
+        constraint: ViprConstraintSpec,
+        terms: Vec<(Self::Ref, BigRational)>,
+    ) -> Result<Self::Ref, vipr::ViprError> {
+        self.dag
+            .push_with_scope(ProofNodeKind::Linear { constraint, terms }, self.scope)
+    }
+
+    fn push_rounded(
+        &mut self,
+        constraint: ViprConstraintSpec,
+        terms: Vec<(Self::Ref, BigRational)>,
+    ) -> Result<Self::Ref, vipr::ViprError> {
+        self.dag
+            .push_with_scope(ProofNodeKind::Rounded { constraint, terms }, self.scope)
+    }
 }
 
 impl ProofSink for ProofDag {
@@ -491,6 +537,7 @@ impl ProofDag {
         let mut constraints = Vec::new();
 
         let mut nodes = Vec::new();
+        let mut step_scopes = Vec::new();
         let mut col_lower_axioms = vec![None; num_cols];
         let mut col_upper_axioms = vec![None; num_cols];
 
@@ -515,9 +562,11 @@ impl ProofDag {
                 ));
                 let step = push_node_raw(
                     &mut nodes,
+                    &mut step_scopes,
                     ProofNodeKind::Axiom {
                         line_index: line_idx,
                     },
+                    StepScope::Global,
                 )?;
                 if let Some(dst) = col_lower_axioms.get_mut(slot) {
                     *dst = Some(ActiveBound::new(step, rat));
@@ -535,9 +584,11 @@ impl ProofDag {
                 ));
                 let step = push_node_raw(
                     &mut nodes,
+                    &mut step_scopes,
                     ProofNodeKind::Axiom {
                         line_index: line_idx,
                     },
+                    StepScope::Global,
                 )?;
                 if let Some(dst) = col_upper_axioms.get_mut(slot) {
                     *dst = Some(ActiveBound::new(step, rat));
@@ -572,9 +623,11 @@ impl ProofDag {
                     ));
                     let step = push_node_raw(
                         &mut nodes,
+                        &mut step_scopes,
                         ProofNodeKind::Axiom {
                             line_index: line_idx,
                         },
+                        StepScope::Global,
                     )?;
                     if let Some(dst) = row_eq_axioms.get_mut(r_slot) {
                         *dst = Some((step, rat));
@@ -592,9 +645,11 @@ impl ProofDag {
                     ));
                     let step_lo = push_node_raw(
                         &mut nodes,
+                        &mut step_scopes,
                         ProofNodeKind::Axiom {
                             line_index: line_lo,
                         },
+                        StepScope::Global,
                     )?;
                     if let Some(dst) = row_lower_axioms.get_mut(r_slot) {
                         *dst = Some((step_lo, rat_lo));
@@ -611,9 +666,11 @@ impl ProofDag {
                     ));
                     let step_hi = push_node_raw(
                         &mut nodes,
+                        &mut step_scopes,
                         ProofNodeKind::Axiom {
                             line_index: line_hi,
                         },
+                        StepScope::Global,
                     )?;
                     if let Some(dst) = row_upper_axioms.get_mut(r_slot) {
                         *dst = Some((step_hi, rat_hi));
@@ -631,9 +688,11 @@ impl ProofDag {
                     ));
                     let step = push_node_raw(
                         &mut nodes,
+                        &mut step_scopes,
                         ProofNodeKind::Axiom {
                             line_index: line_idx,
                         },
+                        StepScope::Global,
                     )?;
                     if let Some(dst) = row_lower_axioms.get_mut(r_slot) {
                         *dst = Some((step, rat));
@@ -651,9 +710,11 @@ impl ProofDag {
                     ));
                     let step = push_node_raw(
                         &mut nodes,
+                        &mut step_scopes,
                         ProofNodeKind::Axiom {
                             line_index: line_idx,
                         },
+                        StepScope::Global,
                     )?;
                     if let Some(dst) = row_upper_axioms.get_mut(r_slot) {
                         *dst = Some((step, rat));
@@ -704,6 +765,7 @@ impl ProofDag {
 
         Ok(Self {
             nodes,
+            step_scopes,
             basis,
             cutoff_premises: Vec::new(),
         })
@@ -770,9 +832,34 @@ impl ProofDag {
         self.nodes.get(id.index())
     }
 
+    /// Returns the ownership [`StepScope`] recorded for `id`, if present.
+    #[must_use]
+    pub(crate) fn step_scope(&self, id: ProofStepId) -> Option<StepScope> {
+        self.step_scopes.get(id.index()).copied()
+    }
+
+    /// Returns a [`DagScopedSink`] recording steps with `scope`.
+    pub(crate) fn scoped_sink(&mut self, scope: StepScope) -> DagScopedSink<'_> {
+        DagScopedSink { dag: self, scope }
+    }
+
     /// Appends a raw [`ProofNodeKind`] to the DAG and returns its immutable [`ProofStepId`].
     pub fn push(&mut self, kind: ProofNodeKind) -> Result<ProofStepId, vipr::ViprError> {
-        push_node_raw(&mut self.nodes, kind)
+        let scope = if matches!(kind, ProofNodeKind::Assumption { .. }) {
+            StepScope::Cutoff
+        } else {
+            StepScope::Global
+        };
+        self.push_with_scope(kind, scope)
+    }
+
+    /// Appends a [`ProofNodeKind`] with an explicit [`StepScope`].
+    pub(crate) fn push_with_scope(
+        &mut self,
+        kind: ProofNodeKind,
+        scope: StepScope,
+    ) -> Result<ProofStepId, vipr::ViprError> {
+        push_node_raw(&mut self.nodes, &mut self.step_scopes, kind, scope)
     }
 
     /// Introduces a local branching assumption `x_col <= val` or `x_col >= val`.
@@ -782,17 +869,41 @@ impl ProofDag {
         side: domain::Side,
         val: i64,
     ) -> Result<ProofStepId, vipr::ViprError> {
+        self.assume_bound_with_scope(col, side, val, StepScope::Cutoff)
+    }
+
+    /// Introduces a local branching assumption `x_col <= val` or `x_col >= val` owned by `owner`.
+    pub(crate) fn assume_bound_for(
+        &mut self,
+        col: column::Id,
+        side: domain::Side,
+        val: i64,
+        owner: node_store::NodeId,
+    ) -> Result<ProofStepId, vipr::ViprError> {
+        self.assume_bound_with_scope(col, side, val, StepScope::Node(owner))
+    }
+
+    fn assume_bound_with_scope(
+        &mut self,
+        col: column::Id,
+        side: domain::Side,
+        val: i64,
+        scope: StepScope,
+    ) -> Result<ProofStepId, vipr::ViprError> {
         let sense = match side {
             domain::Side::Lower => ViprSense::AtLeast,
             domain::Side::Upper => ViprSense::AtMost,
         };
-        self.push(ProofNodeKind::Assumption {
-            constraint: ViprConstraintSpec::new(
-                sense,
-                BigRational::from_integer(BigInt::from(val)),
-                Some(vec![(col.slot(), BigRational::one())]),
-            ),
-        })
+        self.push_with_scope(
+            ProofNodeKind::Assumption {
+                constraint: ViprConstraintSpec::new(
+                    sense,
+                    BigRational::from_integer(BigInt::from(val)),
+                    Some(vec![(col.slot(), BigRational::one())]),
+                ),
+            },
+            scope,
+        )
     }
 
     /// Returns or introduces the tightest `CutoffRef` assumption
@@ -830,16 +941,26 @@ impl ProofDag {
                     .collect::<Vec<_>>(),
             )
         };
-        let below_asm = self.push(ProofNodeKind::Assumption {
-            constraint: ViprConstraintSpec::new(ViprSense::AtMost, k_rhs.clone(), scaled_terms),
-        })?;
+        let below_asm = self.push_with_scope(
+            ProofNodeKind::Assumption {
+                constraint: ViprConstraintSpec::new(ViprSense::AtMost, k_rhs.clone(), scaled_terms),
+            },
+            StepScope::Cutoff,
+        )?;
         let cutoff_step = if grid == 1 {
             below_asm
         } else {
-            self.push(ProofNodeKind::Linear {
-                constraint: ViprConstraintSpec::new(ViprSense::AtMost, unscaled_rhs.clone(), None),
-                terms: vec![(below_asm, g_rat)],
-            })?
+            self.push_with_scope(
+                ProofNodeKind::Linear {
+                    constraint: ViprConstraintSpec::new(
+                        ViprSense::AtMost,
+                        unscaled_rhs.clone(),
+                        None,
+                    ),
+                    terms: vec![(below_asm, g_rat)],
+                },
+                StepScope::Cutoff,
+            )?
         };
         self.cutoff_premises.push(CutoffPremise::new(
             below_asm,
@@ -1320,11 +1441,14 @@ pub fn derive_cutoff_absurd_with<S: ProofSink>(
 
 fn push_node_raw(
     nodes: &mut Vec<ProofNode>,
+    step_scopes: &mut Vec<StepScope>,
     kind: ProofNodeKind,
+    scope: StepScope,
 ) -> Result<ProofStepId, vipr::ViprError> {
     let slot = u32::try_from(nodes.len()).map_err(|_| vipr::ViprError::CapacityOverflow)?;
     let id = ProofStepId::new(slot);
     nodes.push(ProofNode { id, kind });
+    step_scopes.push(scope);
 
     Ok(id)
 }
