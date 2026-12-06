@@ -87,3 +87,9 @@ assert!(matches!(
 ));
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+## Runnable Example
+
+```sh
+cargo run -p milp-cuts --example separate_cuts
+```

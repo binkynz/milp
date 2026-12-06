@@ -26,8 +26,18 @@ jobs:
         run: |
           set -euo pipefail
           test ! -d docs || { echo "docs/ directory is forbidden; document modules with //! rustdoc"; exit 1; }
+          test ! -d crates/milp-search || { echo "crates/milp-search must remain deleted"; exit 1; }
           ! git ls-files | grep -Eq '\.(mps|mps\.gz)$' || { echo "tracked .mps/.mps.gz fixtures are forbidden"; exit 1; }
           diff -u README.md crates/milp/README.md
+          bash -n scripts/tla.sh
+          shopt -s nullglob
+          tla_specs=(specs/*.tla)
+          test "${#tla_specs[@]}" -gt 0 || { echo "expected TLA+ specifications under specs/"; exit 1; }
+          for tla in "${tla_specs[@]}"; do
+            cfg="specs/$(basename "$tla" .tla).cfg"
+            test -f "$cfg" || { echo "missing TLC config $cfg for $tla"; exit 1; }
+          done
+          shopt -u nullglob
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo doc --workspace --no-deps --all-features
@@ -37,6 +47,7 @@ jobs:
       - run: cargo doc --workspace --no-deps --all-features --document-private-items
         env:
           RUSTDOCFLAGS: -D warnings
+      - run: cargo test --workspace --doc --all-features
       # Intra-doc links and doc examples behind features can break when a feature is off: build each
       # workspace crate's docs and run its doctests with no features, then with each feature alone.
       # The crates and features come from `cargo metadata`, so new crates or features are covered
@@ -86,6 +97,17 @@ jobs:
           ! cargo tree -p milp -e normal --locked | grep -Eq '\b(milp-format|flate2|serde|clap|milp-testkit|rayon|tokio)\b'
           ! cargo tree -p milp-cli -e normal --locked | grep -Eq '\b(milp-testkit|proptest)\b'
           ! cargo tree -p milp-cli -e normal --depth 1 --locked | grep -Eq '\bmilp-simplex\b'
+          ! cargo tree --workspace --locked | grep -Eq '\bmilp-search\b'
+          ! cargo tree \
+            -p milp-exact -p milp-core -p milp-simplex -p milp-format -p milp-lp \
+            -p milp-presolve -p milp-cuts -p milp-mip -p milp \
+            -e normal --locked | grep -Eq '\b(milp-testkit|milp-cli|milp-bench)\b'
+      - name: Published crate tarball hygiene
+        run: |
+          set -euo pipefail
+          for crate in milp-exact milp-core milp-simplex milp-format milp-lp milp-presolve milp-cuts milp-mip milp; do
+            ! cargo package --list --locked -p "$crate" | grep -Eq '\.(mps|mps\.gz)$'
+          done
       - name: Replay fuzz corpus seeds
         run: |
           set -euo pipefail
@@ -97,13 +119,22 @@ jobs:
       - name: Run curated examples
         run: |
           set -euo pipefail
-          for ex in lp milp lexicographic lazy certified mps; do
-            cargo run --profile ci -p milp --all-features --example "$ex" >/dev/null
-          done
+          cargo run --profile ci -p milp-exact --features bigint --example exact_linear >/dev/null
+          cargo run --profile ci -p milp-core --features bigint --example clock_and_scale >/dev/null
           for ex in quickstart branching certificate levels; do
             cargo run --profile ci -p milp-simplex --example "$ex" >/dev/null
           done
           cargo run --profile ci -p milp-format --example round_trip >/dev/null
+          cargo run --profile ci -p milp-format --features vipr --example vipr_verify >/dev/null
+          for ex in incremental_lp exact_completion; do
+            cargo run --profile ci -p milp-lp --example "$ex" >/dev/null
+          done
+          cargo run --profile ci -p milp-presolve --example presolve_roundtrip >/dev/null
+          cargo run --profile ci -p milp-cuts --example separate_cuts >/dev/null
+          cargo run --profile ci -p milp-mip --all-features --example executive >/dev/null
+          for ex in lp milp lexicographic lazy check warm_start certified mps; do
+            cargo run --profile ci -p milp --all-features --example "$ex" >/dev/null
+          done
 
   msrv:
     runs-on: ubuntu-latest
@@ -118,6 +149,17 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  tla:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - run: nix develop -c ./scripts/tla.sh
 
   nix:
     runs-on: ubuntu-latest

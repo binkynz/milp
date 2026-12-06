@@ -57,13 +57,21 @@
             cargoExtraArgs = "-p milp-cli --bin milp";
             doCheck = false;
           });
+
+          milpBench = craneLib.buildPackage (commonArgs // {
+            inherit cargoArtifacts;
+            pname = "milp-bench";
+            cargoExtraArgs = "-p milp-bench --bin milp-bench";
+            doCheck = false;
+          });
         in
-        f { inherit pkgs toolchain craneLib src commonArgs cargoArtifacts milpCli; });
+        f { inherit pkgs toolchain craneLib src commonArgs cargoArtifacts milpCli milpBench; });
     in
     {
-      packages = forAll ({ milpCli, ... }: {
+      packages = forAll ({ milpCli, milpBench, ... }: {
         default = milpCli;
         milp = milpCli;
+        milp-bench = milpBench;
       });
 
       checks = forAll ({ craneLib, src, commonArgs, cargoArtifacts, ... }: {
@@ -96,6 +104,35 @@
           inherit cargoArtifacts;
           CARGO_PROFILE = "ci";
           cargoNextestExtraArgs = "--profile ci --workspace --all-features";
+        });
+
+        nextest-defaults = craneLib.cargoNextest (commonArgs // {
+          inherit cargoArtifacts;
+          CARGO_PROFILE = "ci";
+          cargoNextestExtraArgs = "--profile ci -p milp-exact -p milp-core -p milp-simplex -p milp-format -p milp-lp -p milp-presolve -p milp-cuts -p milp-mip -p milp";
+        });
+
+        boundaries = craneLib.mkCargoDerivation (commonArgs // {
+          inherit cargoArtifacts;
+          pname = "milp-boundaries";
+          doInstallCargoArtifacts = false;
+          buildPhaseCargoCommand = ''
+            diff -u README.md crates/milp/README.md
+            test "$(cargo tree -p milp-exact -e normal --locked | wc -l)" -eq 1
+            ! cargo tree -p milp-core -e normal --locked | grep -Eq '\b(num-bigint|num-rational|milp-simplex|milp-format|milp-testkit)\b'
+            ! cargo tree -p milp-simplex -e normal --locked | grep -Eq '\b(num-bigint|num-rational|milp-format|milp-testkit)\b'
+            ! cargo tree -p milp-format -e normal --locked | grep -Eq '\b(milp-simplex|milp-lp|milp-presolve|milp-cuts|milp-mip|milp-testkit)\b'
+            ! cargo tree -p milp-presolve -e normal --depth 1 --locked | grep -Eq '\bmilp-simplex\b'
+            ! cargo tree -p milp-mip -e normal --depth 1 --locked | grep -Eq '\bmilp-simplex\b'
+            ! cargo tree -p milp -e normal --locked | grep -Eq '\b(milp-format|flate2|serde|clap|milp-testkit|rayon|tokio)\b'
+            ! cargo tree -p milp-cli -e normal --locked | grep -Eq '\b(milp-testkit|proptest)\b'
+            ! cargo tree -p milp-cli -e normal --depth 1 --locked | grep -Eq '\bmilp-simplex\b'
+            ! cargo tree --workspace --locked | grep -Eq '\bmilp-search\b'
+            ! cargo tree \
+              -p milp-exact -p milp-core -p milp-simplex -p milp-format -p milp-lp \
+              -p milp-presolve -p milp-cuts -p milp-mip -p milp \
+              -e normal --locked | grep -Eq '\b(milp-testkit|milp-cli|milp-bench)\b'
+          '';
         });
       });
 

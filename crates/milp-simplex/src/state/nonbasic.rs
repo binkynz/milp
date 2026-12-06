@@ -445,8 +445,7 @@ mod tests {
     use crate::index::Key as _;
     use crate::slot;
     use crate::sparse;
-    use crate::state::nonbasic::Nonbasic;
-    use crate::state::partition;
+    use crate::state::{nonbasic, partition};
 
     struct Rng(u64);
 
@@ -482,7 +481,7 @@ mod tests {
     }
 
     fn agrees_everywhere(
-        nonbasic: &Nonbasic,
+        nonbasic: &nonbasic::Nonbasic,
         by_row: &sparse::Lines<slot::Var, f64>,
         partition: &partition::Partition,
     ) -> bool {
@@ -502,8 +501,8 @@ mod tests {
         for (rows, structurals, width) in [(5, 50, 80), (40, 90, 60), (60, 70, 70)] {
             let by_row = matrix(&mut rng, rows, structurals, width);
             let mut partition = partition::Partition::slack(structurals, rows);
-            let mut nonbasic = Nonbasic::new(&by_row, structurals);
-            assert!(agrees_everywhere(&nonbasic, &by_row, &partition));
+            let mut nb = nonbasic::Nonbasic::new(&by_row, structurals);
+            assert!(agrees_everywhere(&nb, &by_row, &partition));
 
             for _ in 0..400 {
                 let position = slot::Position::from_slot(rng.below(rows));
@@ -514,18 +513,18 @@ mod tests {
                 let leaving = partition
                     .exchange(position, entering, partition::Status::Lower)
                     .unwrap();
-                nonbasic.exchange(entering, leaving).unwrap();
-                assert!(agrees_everywhere(&nonbasic, &by_row, &partition));
+                nb.exchange(entering, leaving).unwrap();
+                assert!(agrees_everywhere(&nb, &by_row, &partition));
             }
 
-            let mut refilled = Nonbasic::new(&by_row, structurals);
+            let mut refilled = nonbasic::Nonbasic::new(&by_row, structurals);
             refilled.refill(&partition).unwrap();
             assert!(agrees_everywhere(&refilled, &by_row, &partition));
-            assert_eq!(refilled, nonbasic);
-            let kept = (0..rows).any(|row| nonbasic.keeps(slot::Row::from_slot(row)));
+            assert_eq!(refilled, nb);
+            let kept = (0..rows).any(|row| nb.keeps(slot::Row::from_slot(row)));
             assert!(kept, "{rows} rows, none kept");
-            assert!(nonbasic.take_upkeep() > 0);
-            assert_eq!(nonbasic.take_upkeep(), 0);
+            assert!(nb.take_upkeep() > 0);
+            assert_eq!(nb.take_upkeep(), 0);
         }
     }
 
@@ -536,12 +535,12 @@ mod tests {
         let by_row = sparse::Lines::from_lines([(0..40)
             .map(|column| (slot::Var::from_slot(column), 1.0))
             .collect::<Vec<_>>()]);
-        let mut nonbasic = Nonbasic::new(&by_row, 40);
+        let mut nb = nonbasic::Nonbasic::new(&by_row, 40);
         let (column, logical) = (slot::Var::from_slot(0), slot::Var::from_slot(40));
 
-        assert!(nonbasic.keeps(slot::Row::from_slot(0)));
-        nonbasic.exchange(column, logical).unwrap();
-        assert!(nonbasic.exchange(column, logical).is_err());
+        assert!(nb.keeps(slot::Row::from_slot(0)));
+        nb.exchange(column, logical).unwrap();
+        assert!(nb.exchange(column, logical).is_err());
     }
 
     // Equality reads what the slots hold, not only which entries are held: a slot holding the wrong
@@ -551,22 +550,22 @@ mod tests {
         let by_row = sparse::Lines::from_lines([(0..40)
             .map(|column| (slot::Var::from_slot(column), f64::from(column) + 1.0))
             .collect::<Vec<_>>()]);
-        let nonbasic = Nonbasic::new(&by_row, 40);
+        let nb = nonbasic::Nonbasic::new(&by_row, 40);
 
-        let mut valued = nonbasic.clone();
+        let mut valued = nb.clone();
         *valued.value.first_mut().unwrap() = -1.0;
-        assert_ne!(valued, nonbasic);
+        assert_ne!(valued, nb);
 
-        let mut named = nonbasic.clone();
+        let mut named = nb.clone();
         named.var.swap(0, 1);
         named.value.swap(0, 1);
-        assert_ne!(named, nonbasic);
+        assert_ne!(named, nb);
 
-        let mut reordered = nonbasic.clone();
+        let mut reordered = nb.clone();
         reordered.var.swap(0, 1);
         reordered.value.swap(0, 1);
         reordered.holds.swap(0, 1);
         reordered.slot.swap(0, 1);
-        assert_eq!(reordered, nonbasic);
+        assert_eq!(reordered, nb);
     }
 }

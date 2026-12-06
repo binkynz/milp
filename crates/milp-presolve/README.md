@@ -40,7 +40,7 @@ let out = primal::Presolve::run(
 
 let reduced = match out {
     outcome::Outcome::Reduced(r) => r,
-    _ => unreachable!("expected reduced problem"),
+    other => return Err(format!("expected reduced problem, got {other:?}").into()),
 };
 
 // Map reduced solution x_red = (1, 0) back to the original coordinate space.
@@ -55,4 +55,10 @@ let rational: Vec<number::Rational> = orig_pt
 let obj_values = check::check_problem(&problem, &rational, check::CheckMode::Integral)?;
 assert_eq!(obj_values, vec![number::Rational::from(-5_i64)]);
 # Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+## Runnable Example
+
+```sh
+cargo run -p milp-presolve --example presolve_roundtrip
 ```

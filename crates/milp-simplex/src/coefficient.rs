@@ -12,32 +12,35 @@ pub type Error = domain::DomainError;
 
 #[cfg(test)]
 mod tests {
-    use crate::coefficient::{Coefficient, Error};
+    use crate::coefficient;
 
-    const LIMIT: i64 = Coefficient::LIMIT;
+    const LIMIT: i64 = coefficient::Coefficient::LIMIT;
 
     #[test]
     fn zero_is_not_a_coefficient() {
-        assert_eq!(Coefficient::try_from(0), Err(Error::ZeroCoefficient));
+        assert_eq!(
+            coefficient::Coefficient::try_from(0),
+            Err(coefficient::Error::ZeroCoefficient)
+        );
     }
 
     #[test]
     fn the_magnitude_limit_is_inclusive_on_both_sides() {
         assert_eq!(
-            Coefficient::try_from(LIMIT).map(Coefficient::get),
+            coefficient::Coefficient::try_from(LIMIT).map(coefficient::Coefficient::get),
             Ok(LIMIT)
         );
         assert_eq!(
-            Coefficient::try_from(-LIMIT).map(Coefficient::get),
+            coefficient::Coefficient::try_from(-LIMIT).map(coefficient::Coefficient::get),
             Ok(-LIMIT)
         );
         assert_eq!(
-            Coefficient::try_from(-LIMIT - 1),
-            Err(Error::CoefficientOutOfRange { value: -LIMIT - 1 })
+            coefficient::Coefficient::try_from(-LIMIT - 1),
+            Err(coefficient::Error::CoefficientOutOfRange { value: -LIMIT - 1 })
         );
         assert_eq!(
-            Coefficient::try_from(i64::MAX),
-            Err(Error::CoefficientOutOfRange { value: i64::MAX })
+            coefficient::Coefficient::try_from(i64::MAX),
+            Err(coefficient::Error::CoefficientOutOfRange { value: i64::MAX })
         );
     }
 }

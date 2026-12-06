@@ -1,25 +1,29 @@
 # Architecture
 
-This document gives a bird's-eye map of `milp`: how the workspace crates fit together, where the
-exact-vs-floating-point boundary lives, and which invariants hold everywhere. Detailed module
-designs and academic citations live directly in each module's `//!` documentation rather than a
-separate `docs/` tree.
+This document gives a bird's-eye map of `milp`: how the 12 workspace crates fit together, where
+the exact-vs-floating-point boundary lives, how deterministic parallel search and VIPR proof
+stitching are structured, and which invariants hold everywhere. Detailed module designs and
+academic citations live directly in each module's `//!` documentation rather than a separate
+`docs/` tree.
 
 ## Crate Dependency Graph
 
 ```text
-milp-exact (zero default deps; optional `bigint`)
-   └──▶ milp-core (default: zero `bigint`/`milp-simplex`; optional `bigint`: `model`, `raw`, `scale`, `check`, `space`, `certificate`)
-          ├──▶ milp-simplex (exact dual simplex LP engine over `milp-core` domain & index types)
-          ├──▶ milp-format (MPS reader/writer, `RawModel` conversion, solution codecs, optional VIPR 1.0)
-          └──▶ milp-lp / milp-presolve / milp-cuts
-                 └──▶ milp-mip (branch-and-cut, heuristics, lexicographic search, VIPR assembly)
-                        └──▶ milp (public facade; `mps`/`vipr`/`num-rational-interop` opt-in)
+Published crates (9):
+  milp-exact (default: zero deps; optional `bigint`)
+     ├──▶ milp-core (default: zero `bigint`/`milp-simplex`/`milp-format`; optional `bigint`)
+     │       ├──▶ milp-simplex (depends on `milp-exact`, `milp-core` default, `thiserror`)
+     │       ├──▶ milp-format (depends on `milp-exact/bigint`, `milp-core/bigint`, `flate2`; optional `vipr`)
+     │       └──▶ milp-lp (depends on `milp-exact/bigint`, `milp-core/bigint`, `milp-simplex`)
+     │              ├──▶ milp-presolve (zero direct `milp-simplex`)
+     │              ├──▶ milp-cuts (depends on `milp-lp`, `milp-simplex`; zero `milp-simplex` in public API)
+     │              └──▶ milp-mip (depends on `milp-lp`, `milp-presolve`, `milp-cuts`; optional `vipr`, `serde`; zero direct `milp-simplex`)
+     │                     └──▶ milp (public facade over `milp-exact`, `milp-core`, `milp-lp`, `milp-mip`; optional `mps`, `vipr`, `num-rational-interop`)
 
-Unpublished workspace crates (`publish = false`):
-  milp-testkit  exact LP/MILP/MPS checkers, brute-force oracle, generators, benchmark manifests
-  milp-bench    Netlib and MIPLIB 2017 benchmark runner and regression diff gate
-  milp-cli      `milp` binary (`solve`, `check`, `verify`, `bench`)
+Unpublished workspace crates (3, `publish = false`):
+  milp-testkit  ──▶ milp (all features), milp-lp, milp-cuts, milp-format/vipr, proptest, arbitrary
+  milp-bench    ──▶ milp (`mps`, `num-rational-interop`), milp-mip (`serde`), milp-lp, milp-format, milp-testkit, clap
+  milp-cli      ──▶ milp (`mps`, `vipr`, `num-rational-interop`), milp-format/vipr, clap (zero `milp-testkit`/`proptest`/`milp-simplex`)
 ```
 
 Published crates release together at a single workspace version (exact `=` internal pins) in
@@ -30,32 +34,40 @@ dependency order (`milp-lp` and `milp-mip` dev-depend on `milp-format`):
 ## Crate Codemap
 
 - **`milp-exact`**: Fixed-width wide integer arithmetic (`wide`), unbounded big integers (`vast`),
-  exact `Rational` and `Decimal` values, and Dixon $p$-adic exact linear system solving (`dixon`).
-  Default features have zero external dependencies; `bigint` bridges to `num-bigint`/`num-rational`.
+  exact `Rational` and `Decimal` values, and Dixon $p$-adic exact linear system solving (`dixon`,
+  `linear`). Default features have zero external dependencies; `bigint` bridges to
+  `num-bigint`/`num-rational`.
 - **`milp-core`**: Pure integer domain and index vocabulary (`index`, `domain`, `invariant`,
-  `row_origin`, `clock`, `exec`) under zero-`bigint` default features, plus feature-gated
-  (`bigint`) exact unscaled models (`raw`), rational row/column scaling (`scale`), canonical MILP
-  lowering (`model`), independent solution checking (`check`), search-node domain state (`space`),
-  and derivation certificates (`certificate`). Never depends on `milp-simplex` or `milp-format`.
+  `row_origin`), deterministic work clocks (`clock`), bounded thread-pool execution (`exec`) under
+  zero-`bigint` default features, plus feature-gated (`bigint`) exact unscaled models (`raw`),
+  rational row/column scaling (`scale`), canonical MILP lowering (`model`), independent solution
+  checking (`check`), search-node domain state (`space`), and derivation certificates
+  (`certificate`). Never depends on `milp-simplex` or `milp-format`.
 - **`milp-simplex`**: Bounded-variable dual simplex LP engine over [`milp_core::domain`] and
   [`milp_core::index`] types. Maintains a sparse LU basis factorization (`factor`), dual
   steepest-edge pricing (`dual`), trailed bound tightening (`trail`), equilibration scaling
-  (`scale`), and exact primal/dual/Farkas/ray verification (`exact`, `certificate`, `ray`). Never
-  depends on `num-bigint` or `milp-format`.
-- **`milp-format`**: Fixed-field and free-format `.mps` / `.mps.gz` parsing, writing, and
-  [`milp_core::raw::RawModel`] conversion (`mps`), exact `.sol`/`.json` codecs (`sol`), and
-  optional VIPR 1.0 certificate formatting and independent verification (`vipr`). Independent of
-  `milp-simplex`, `milp-lp`, `milp-presolve`, `milp-cuts`, and `milp-mip`.
+  (`scale`), cooperative cancellation, opaque crossover snapshots (`crossover`), and exact
+  primal/dual/Farkas/ray verification (`exact`, `certificate`, `ray`). Never depends on
+  `num-bigint` or `milp-format`.
+- **`milp-format`**: Fixed-field and free-format `.mps` / `.mps.gz` parsing, writing, deterministic
+  permutation, and [`milp_core::raw::RawModel`] conversion (`mps`), exact `.sol`/`.sol.gz`/`.json`
+  codecs (`sol`), and optional VIPR 1.0 certificate formatting and independent verification
+  (`vipr`). Independent of `milp-simplex`, `milp-lp`, `milp-presolve`, `milp-cuts`, and `milp-mip`.
 - **`milp-lp`**: Incremental node LP solver (`solver`), basis inspection (`basis`), continuous
   completion (`completion`), domain propagation (`propagation`), and structural analysis (`structure`)
   bridging [`milp_core::model`] to `milp-simplex`.
-- **`milp-presolve`**: Reversible exact MIP presolve reductions and solution/ray postsolve bridging
-  `milp-core` and `milp-lp`.
-- **`milp-cuts`**: Exact mixed-integer cutting-plane generators, separation pool, and adaptive
-  cut scheduling over `milp-core` and `milp-lp`.
-- **`milp-mip`**: Deterministic parallel branch-and-cut search kernel (`search`), primal
-  heuristics (`heur`), lexicographic multi-objective orchestration (`lex`), VIPR 1.0 certification
-  pipeline (`vipr`), and reproducible solver configuration and telemetry (`config`, `telemetry`).
+- **`milp-presolve`**: Reversible exact MIP presolve reductions, solution/ray postsolve uncrushing,
+  independent infeasibility replay (`replay`), and work-clocked scheduling (`scheduler`) bridging
+  `milp-core` and `milp-lp` with zero direct `milp-simplex` dependency.
+- **`milp-cuts`**: Nine exact mixed-integer cutting-plane generators (`Knapsack`, `Mir`, `Clique`,
+  `ZeroHalf`, `Flow`, `StrongCg`, `Gomory`, `Implied`, `Cglp`), eviction-safe derivation proofs
+  (`cut`), `Validity`-scoped persistent `CutPool` (`pool`), and adaptive cross-node `CutScheduler`
+  (`scheduler`) with zero `milp-simplex` types in its public API.
+- **`milp-mip`**: Deterministic epoch-synchronized branch-and-cut executive (`executive`), outer
+  lexicographic orchestrator (`lex`), parallel-ready search kernel (`search`), unified primal
+  heuristics (`heur`), continuous-completion candidate verification (`candidate`), per-phase work
+  telemetry (`telemetry`), validated solver configuration (`config`), and optional single-worker and
+  parallel iterative VIPR 1.0 proof assembly (`vipr`). Zero direct `milp-simplex` dependency.
 - **`milp`**: Caller-facing facade exposing `model`, `lp`, `exact`, `options`, `solve`, `lazy`,
   `certificate`, `check`, `exec`, and optional `mps`. Pure linear programs dispatch directly to
   `milp-lp` with no branch-and-bound overhead. Default features exclude `milp-format`, `flate2`,
@@ -64,10 +76,43 @@ dependency order (`milp-lp` and `milp-mip` dev-depend on `milp-format`):
   brute-force oracle (`oracle`), seeded random generators (`generator`), structure-aware fuzz
   harnesses (`fuzz`), and Netlib/MIPLIB manifest loaders, `emps` expander, and published-bound
   comparators (`manifest`).
-- **`milp-bench`** *(unpublished)*: Automated Netlib+Kennington LP and MIPLIB 2017 MILP benchmark
-  runner and regression diff gate.
+- **`milp-bench`** *(unpublished)*: Automated Netlib+Kennington LP (109 instances) and MIPLIB 2017
+  MILP (185 instances) benchmark fetcher, exact runner, and paired regression diff gate (`milp-bench`).
 - **`milp-cli`** *(unpublished)*: `clap`-based `milp` binary providing `solve`, `check`, and
-  `verify` commands without test dependencies (`milp-testkit`, `proptest`, or `milp-simplex`).
+  `verify` commands without test dependencies (`milp-testkit`, `proptest`, or direct `milp-simplex`).
+
+## Executive, Telemetry, Execution Pool, and Parallel VIPR Stitching
+
+- **Bounded Execution Pool (`milp_core::exec`)**: `Execution` selects `Inline`, `Dedicated`, or a
+  caller-owned `ThreadPool`. `ThreadPool::execute_epoch` partitions queued work across persistent
+  OS threads by `SolveId` in fair round-robin order while running `WorkerId::MAIN` inline with
+  same-solve work-helping. Every task runs inside `std::panic::catch_unwind`, isolating panics to
+  that solve's barrier while keeping pool threads healthy and draining all in-flight tasks before
+  returning.
+- **Work Clocks (`milp_core::clock`)**: Each worker owns a lock-free `WorkClock` counting
+  operations across 12 calibrated `CounterFamily` buckets. Algorithmic code inspects only
+  `ClockView::spent_raw()` (never root limits, remaining budgets, or wall-clock time). Nested
+  `ClockFrame` stacks clamp deadlines to `min(parent_deadline, now + own_cap)` and commit
+  `ClockDelta` reports into `GlobalClock` in canonical `WorkerId` order at epoch barriers.
+- **Epoch Coordination & Telemetry (`milp_mip::executive`, `milp_mip::telemetry`)**:
+  `EpochCoordinator` drives each lexicographic level from presolve, root LP, root cuts, and
+  parallel root heuristics through deterministic epoch barriers until optimality, infeasibility,
+  unboundedness, or a clean `StopReason`. Intra-epoch tasks (`NodeLp`, `StrongBranching`, `Cglp`,
+  `SubMip`) conserve the global dual lower bound across `NodeStore` frontier and paused tasks,
+  synchronize `CutPool`/`CutScheduler` deltas, perform fixed-coordinate restart re-presolve, and
+  enforce distributed `TreeMemoryLimit` halting. `SearchTelemetry` splits `node_lp_ticks` from
+  `heur_lp_ticks` across 11 `Phase` buckets and merges `TelemetryDelta` payloads in canonical
+  `WorkerId` order. `LexOrchestrator` chains `Exact`, `Relative`, and `Drop` holds over `Sum` and
+  `Max` components with `Validity`-filtered cuts/structures and `BasisSnapshot`/`CrossoverSnapshot`
+  handoff.
+- **Parallel VIPR 1.0 Subtree Stitching (`milp_mip::vipr`)**: Under `--features vipr`, both
+  single-worker and multi-worker (`workers = N`) solves record worker-local
+  `WorkerProofFragment`s referencing only problem axioms, prior-epoch `ViprEpochSnapshot` steps,
+  ancestor/cutoff assumptions, and earlier same-fragment steps. At each epoch barrier,
+  `ViprRecorder::stitch_fragments` validates acyclicity and `StepOwner` ancestor ownership and
+  remaps fragments in canonical `WorkerId` order into the immutable `ProofDag` independent of thread
+  arrival order or `CutPool` eviction, before iterative two-pass DFS line emission discharges
+  gridded `CutoffRef` assumptions.
 
 ## Core Invariants
 
@@ -116,13 +161,13 @@ Each layer enforces strict dependency hygiene checked in CI via `cargo tree`:
 - `milp-presolve` and `milp-mip` have zero direct `milp-simplex` normal dependencies.
 - `milp` default features never pull `milp-format`, `flate2`, `serde`, `clap`, `milp-testkit`,
   `rayon`, or `tokio`.
-- `milp-cli` never depends on `milp-testkit`, `proptest`, or `milp-simplex`.
+- `milp-cli` never depends on `milp-testkit`, `proptest`, or direct `milp-simplex`.
 
 ### 5. Documentation and Module Layout
 
 - **Zero `docs/` directory**: Every module starts with natural, informative `//!` documentation
   covering what the module does, its invariants and design trade-offs, and full academic citations
-  inline (`Author (Year). Title. Venue.`). All 6 published crates enable `#![warn(missing_docs)]`
+  inline (`Author (Year). Title. Venue.`). All 9 published crates enable `#![warn(missing_docs)]`
   and `#![cfg_attr(docsrs, feature(doc_cfg))]`.
 - **Pragmatic max-2-level modules**: Zero `mod.rs` files; submodules use Rust 2018+
   `src/<subsystem>/<module>.rs` (`foo.rs` + `foo/bar.rs`) as the strong default with a maximum
@@ -130,6 +175,21 @@ Each layer enforces strict dependency hygiene checked in CI via `cargo tree`:
   rather than artificially micro-splitting or introducing 3rd-level nesting.
 - **Preserved regression seeds**: `proptest-regressions/` directories are committed and kept intact
   so discovered counterexamples remain permanent regression checks.
+
+## Formal Verification (`specs/`)
+
+Five TLA+ specifications under `specs/` are model-checked with TLC via `./scripts/tla.sh`:
+
+- `specs/ClockStackPrefix.tla`: monotonic worker work clocks, nested `ClockFrame` stacks, and
+  strict prefix invariance across `L` vs `2*L` root work budgets.
+- `specs/PoolExecutionLifecycle.tla`: `SolveId`-partitioned `ThreadPool` dispatch, inline
+  `WorkerId::MAIN` work-helping, `CancelToken`, panic isolation, and full in-flight drain.
+- `specs/EpochCoordinator.tla`: global lower-bound conservation across frontier/paused tasks,
+  monotone incumbents, no lost open nodes, deterministic barrier commits, and `TreeMemoryLimit`.
+- `specs/LexHoldAndValidity.tla`: `Validity` lattice joins, `Exact`/`Relative`/`Drop` holds over
+  `Sum`/`Max` components, no stale cut leakage, and `BasisSnapshot`/`CrossoverSnapshot` handoff.
+- `specs/ViprTreeStitching.tla`: parallel worker-local proof fragment stitching, `CutPool`
+  eviction independence, gridded `CutoffRef` discharge, and iterative DFS topological line emission.
 
 ## Testing, Fuzzing, and Benchmarking
 
@@ -141,9 +201,9 @@ Each layer enforces strict dependency hygiene checked in CI via `cargo tree`:
   `milp_testkit::fuzz`. Committed binary regression seeds live in `fuzz/corpus/<target>/*.bin`
   and are replayed deterministically in CI by `crates/milp-testkit/tests/fuzz_corpus.rs`.
 - **Microbenchmarks & published suites**: `benches/` provides deterministic Criterion benchmarks
-  for exact math, simplex kernels, and cut separation. Macro benchmarks run through `milp bench`
+  for exact math, simplex kernels, and cut separation. Macro benchmarks run through `milp-bench`
   against SHA-256-pinned manifests in `bench/manifests/{netlib,miplib}.tsv` without tracking any
   `.mps` or `.mps.gz` fixtures in the repository.
-- **Packaging**: Each of the 6 published crate directories carries its own `README.md` (doctested
+- **Packaging**: Each of the 9 published crate directories carries its own `README.md` (doctested
   via `#[cfg(doctest)]`), `LICENSE-MIT`, and `LICENSE-APACHE`, and specifies an explicit `include`
   list in `Cargo.toml` so published `.crate` tarballs ship zero test fixtures.

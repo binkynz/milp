@@ -669,9 +669,7 @@ mod tests {
     use crate::index::Key as _;
     use crate::model::builder;
     use crate::model::builder::fixture::{bounds, terms};
-    use crate::row::Range;
-    use crate::slot;
-    use crate::{outcome, scale, solve};
+    use crate::{outcome, row, scale, slot, solve};
 
     // used ∈ [0, 1] and spend ∈ [0, 10^8] linked by spend − 10^8·used ≤ 0, with spend ≥ 3·10^7, at
     // cost 1 per used: the optimum is used = 0.3 with spend at its floor.
@@ -680,10 +678,13 @@ mod tests {
         let used = builder.column(bounds(0, 1)).unwrap();
         let spend = builder.column(bounds(0, 100_000_000)).unwrap();
         builder
-            .row(terms([(spend, 1), (used, -100_000_000)]), Range::AtMost(0))
+            .row(
+                terms([(spend, 1), (used, -100_000_000)]),
+                row::Range::AtMost(0),
+            )
             .unwrap();
         builder
-            .row(terms([(spend, 1)]), Range::AtLeast(30_000_000))
+            .row(terms([(spend, 1)]), row::Range::AtLeast(30_000_000))
             .unwrap();
         let (builder, _) = builder.objective(terms([(used, 1)])).unwrap();
 
@@ -716,7 +717,7 @@ mod tests {
         let first = builder.column(bounds(0, 1 << width)).unwrap();
         let second = builder.column(bounds(0, 1 << 40)).unwrap();
         builder
-            .row(terms([(first, 1), (second, 1)]), Range::AtMost(1))
+            .row(terms([(first, 1), (second, 1)]), row::Range::AtMost(1))
             .unwrap();
         let (builder, _) = builder.objective(terms([(first, 1)])).unwrap();
         let model = builder.build();
@@ -765,7 +766,9 @@ mod tests {
         ] {
             let mut builder = builder::Builder::new();
             let column = builder.column(bounds(0, upper)).unwrap();
-            builder.row(terms([(column, 1)]), Range::AtMost(1)).unwrap();
+            builder
+                .row(terms([(column, 1)]), row::Range::AtMost(1))
+                .unwrap();
             let (builder, _) = builder.objective(terms([(column, 1)])).unwrap();
             let scaling = scale::Scaling::new(&builder.build());
 
@@ -792,7 +795,7 @@ mod tests {
             let narrow = builder.column(bounds(0, 1)).unwrap();
             let free = builder.steered(bounds(0, 1 << width), steering).unwrap();
             builder
-                .row(terms([(narrow, 1), (free, 1)]), Range::AtLeast(0))
+                .row(terms([(narrow, 1), (free, 1)]), row::Range::AtLeast(0))
                 .unwrap();
             let (builder, _) = builder
                 .objective(terms([(narrow, -1), (free, 32768)]))
@@ -867,7 +870,7 @@ mod tests {
             panic!("{columns:?}");
         };
         builder
-            .row(terms([(first, 1), (fourth, -5)]), Range::AtMost(9))
+            .row(terms([(first, 1), (fourth, -5)]), row::Range::AtMost(9))
             .unwrap();
         let (builder, _) = builder.objective(terms([(second, 1)])).unwrap();
         let mut engine =
@@ -901,18 +904,18 @@ mod tests {
         same(&engine);
         for seed in 0..6 {
             engine
-                .append_row(row(seed), Range::AtMost(1 << 30))
+                .append_row(row(seed), row::Range::AtMost(1 << 30))
                 .unwrap();
             same(&engine);
         }
         engine
-            .append_row(terms([(last, 1)]), Range::AtLeast(-1))
+            .append_row(terms([(last, 1)]), row::Range::AtLeast(-1))
             .unwrap();
         same(&engine);
         for count in [1, 4] {
             engine
                 .append_rows(
-                    (0..count).map(|seed| (row(seed + 7), Range::AtMost(1 << 30))),
+                    (0..count).map(|seed| (row(seed + 7), row::Range::AtMost(1 << 30))),
                     crate::cut::Charge::Batch,
                 )
                 .unwrap();
@@ -929,11 +932,11 @@ mod tests {
         builder
             .row(
                 terms([(c0, 1 << 20), (c1, 1), (wide, 1 << 10)]),
-                Range::AtMost(1 << 28),
+                row::Range::AtMost(1 << 28),
             )
             .unwrap();
         builder
-            .row(terms([(c0, 1 << 20), (c1, 1)]), Range::AtLeast(0))
+            .row(terms([(c0, 1 << 20), (c1, 1)]), row::Range::AtLeast(0))
             .unwrap();
         let (builder, _) = builder
             .objective(terms([(c0, 1), (c1, 2), (wide, 3)]))
@@ -973,7 +976,7 @@ mod tests {
         );
         let before = engine.scaling().column_factor(slot::Var::from(c0));
         engine
-            .append_row(terms([(c0, 1), (c1, -1)]), Range::AtMost(1))
+            .append_row(terms([(c0, 1), (c1, -1)]), row::Range::AtMost(1))
             .unwrap();
         assert_eq!(engine.scaling().column_factor(slot::Var::from(c0)), before);
     }
@@ -990,10 +993,10 @@ mod tests {
         let x1 = builder.column(bounds(0, 8192)).unwrap();
         let x2 = builder.column(bounds(0, 8192)).unwrap();
         builder
-            .row(terms([(x0, 1), (x1, 1 << 30)]), Range::AtMost(0))
+            .row(terms([(x0, 1), (x1, 1 << 30)]), row::Range::AtMost(0))
             .unwrap();
         builder
-            .row(terms([(x0, 1), (x2, -(1 << 30))]), Range::AtLeast(100))
+            .row(terms([(x0, 1), (x2, -(1 << 30))]), row::Range::AtLeast(100))
             .unwrap();
         let (builder, _) = builder.objective(terms([(x0, -1)])).unwrap();
         let built = Arc::new(builder.build());
@@ -1037,17 +1040,17 @@ mod tests {
         let s1 = spread.column(bounds(0, 1 << 40)).unwrap();
         let s2 = spread.column(bounds(0, 1)).unwrap();
         spread
-            .row(terms([(s0, 1), (s1, 1 << 38)]), Range::AtMost(1 << 38))
+            .row(terms([(s0, 1), (s1, 1 << 38)]), row::Range::AtMost(1 << 38))
             .unwrap();
         spread
-            .row(terms([(s2, 1 << 38)]), Range::AtMost(1 << 38))
+            .row(terms([(s2, 1 << 38)]), row::Range::AtMost(1 << 38))
             .unwrap();
         let (spread, _) = spread
             .objective(terms([(s0, -1), (s1, -1), (s2, -1)]))
             .unwrap();
         let mut spread_engine = engine::Engine::new(Arc::new(spread.build()), eq_settings);
         spread_engine
-            .append_row(terms([(s0, 1)]), Range::AtMost(1))
+            .append_row(terms([(s0, 1)]), row::Range::AtMost(1))
             .unwrap();
         let opt = spread_engine
             .solve(solve::Request {
@@ -1072,9 +1075,9 @@ mod tests {
         let mut well = builder::Builder::new();
         let w0 = well.column(bounds(0, 16)).unwrap();
         let w1 = well.column(bounds(0, 16)).unwrap();
-        well.row(terms([(w0, 1), (w1, 8)]), Range::AtMost(16))
+        well.row(terms([(w0, 1), (w1, 8)]), row::Range::AtMost(16))
             .unwrap();
-        well.row(terms([(w0, 1), (w1, 1)]), Range::AtMost(16))
+        well.row(terms([(w0, 1), (w1, 1)]), row::Range::AtMost(16))
             .unwrap();
         let (well, _) = well.objective(terms([(w0, -1), (w1, -1)])).unwrap();
         let well_model = well.build();
@@ -1094,9 +1097,9 @@ mod tests {
             let mut mat = builder::Builder::new();
             let x0 = mat.column(bounds(0, 16)).unwrap();
             let x1 = mat.column(bounds(0, 16)).unwrap();
-            mat.row(terms([(x0, 1), (x1, coeff)]), Range::AtMost(coeff))
+            mat.row(terms([(x0, 1), (x1, coeff)]), row::Range::AtMost(coeff))
                 .unwrap();
-            mat.row(terms([(x0, 1), (x1, 1)]), Range::AtMost(16))
+            mat.row(terms([(x0, 1), (x1, 1)]), row::Range::AtMost(16))
                 .unwrap();
             let (mat, _) = mat.objective(terms([(x0, -1), (x1, -1)])).unwrap();
             let built = mat.build();

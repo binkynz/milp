@@ -6,11 +6,13 @@ use crate::dual::inverse;
 use crate::dual::recompute;
 use crate::engine::settings;
 use crate::factor::route;
+#[cfg(any(test, debug_assertions))]
+use crate::index;
 use crate::index::Key as _;
 #[cfg(any(test, debug_assertions))]
 use crate::scale;
 use crate::sparse::scattered;
-use crate::{hash, index, invariant, slot, state, tolerance};
+use crate::{hash, invariant, slot, state, tolerance};
 
 // Diagnostics of the pivots themselves: the work of the x_B and d updates, a digest of the path,
 // and how many pivots barely moved the dual objective. The objective that test compares with is

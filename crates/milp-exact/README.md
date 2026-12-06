@@ -2,10 +2,33 @@
 
 Internal workspace crate of `milp`; depend on `milp` directly.
 
-Provides zero-dependency checked 384-bit (`wide::Wide`) and 3,584-bit (`vast::Vast`)
-integer arithmetic, Jebelean exact division, and exact 384-bit rational values
-(`value::Value`). With the optional `bigint` feature enabled, also provides canonical
-inline-or-boxed rationals (`number::Rational`), exact decimal parsing (`decimal::Decimal`),
-exact rational/dyadic helpers (`rational`), p-adic Dixon linear system solving with Wang
-rational reconstruction (`dixon`), and the unified Dixon-plus-Markowitz sparse linear solver
+By default (`default = []`), `milp-exact` has **zero external dependencies** and provides checked
+384-bit (`wide::Wide`) and 3,584-bit (`vast::Vast`) integer arithmetic, Jebelean exact division
+(`integer::Division`, `integer::Divisor`, `integer::Fraction`), and exact 384-bit rational values
+(`value::Value`).
+
+Enabling the optional `bigint` feature adds canonical inline-or-boxed rationals
+(`number::Rational`), arbitrary-precision decimal parsing (`decimal::Decimal`), exact
+rational/dyadic helpers (`rational`), p-adic Dixon linear system solving with Wang rational
+reconstruction (`dixon`), and the unified Dixon-plus-Markowitz sparse exact linear solver
 (`linear`).
+
+## Example
+
+```rust
+use milp_exact::{value, wide};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let val = value::Value::fraction(wide::Wide::from_i128(14), 0, wide::Wide::from_i128(3))
+        .ok_or("invalid fraction")?;
+    assert_eq!(val.floor(), Some(4));
+    assert_eq!(val.ceil(), Some(5));
+    Ok(())
+}
+```
+
+Run the sparse rational Dixon + Markowitz solver example with `bigint` enabled:
+
+```sh
+cargo run -p milp-exact --features bigint --example exact_linear
+```

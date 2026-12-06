@@ -571,12 +571,11 @@ enum Maximum {
 
 #[cfg(test)]
 mod tests {
-    use super::Submatrix;
     use crate::index::Key as _;
     use crate::{invariant, slot};
 
     fn unlink_column(
-        matrix: &mut Submatrix,
+        matrix: &mut super::Submatrix,
         position: slot::Position,
         row: slot::Row,
     ) -> Result<u64, invariant::Error> {
@@ -591,8 +590,8 @@ mod tests {
         Ok((slot as u64).saturating_add(1))
     }
 
-    fn filled() -> Submatrix {
-        let mut matrix = Submatrix::new();
+    fn filled() -> super::Submatrix {
+        let mut matrix = super::Submatrix::new();
         matrix.reset(4);
         for (row, position, value) in [
             (0, 1, 2.0),

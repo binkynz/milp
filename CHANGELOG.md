@@ -10,6 +10,7 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 - `refactor(workspace)!`: deleted the transitional `milp-search` crate; decoupled `milp-core` from `milp-simplex` and switched `milp-core` to zero-`bigint` defaults (gating exact big-integer models, scaling, verification, search-node state, and certificates behind feature `bigint`); wired `milp-simplex` onto `milp-core` default `index` and `domain` types; wired `milp-format` onto `milp-core/bigint` with direct `RawModel` conversion in `milp_format::mps`; and retired legacy `milp_format::{entry, instance}` and transitional `milp_lp::mps`.
 - `refactor(milp)`: replaced `crates/milp` internal solver/LP duplicates (`engine/*`) with a thin public facade delegating directly to `milp-core`, `milp-lp`, `milp-mip`, and `milp-exact`, removing direct `milp-simplex`, `milp-search`, and default `milp-format`/`flate2` dependencies from `milp`.
+- `docs(workspace)`: synchronized all 9 published crate `README.md` files, root `README.md`, `ARCHITECTURE.md`, `AGENTS.md`, `scripts/ci.sh`, `.github/workflows/{ci,release}.yml`, and `flake.nix` with the 12-crate dependency graph, `ThreadPool` execution, parallel VIPR subtree stitching, TLA+ formal specifications, and curated examples across all 9 published crates.
 
 ### Fixed
 
@@ -22,6 +23,7 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
+- `feat(cli,bench,testkit)`: extracted Netlib and MIPLIB 2017 benchmark fetching, execution, and paired regression diff gating into the dedicated unpublished `milp-bench` crate (`fetch`, `run`, `diff`), slimmed `milp-cli` to `solve`, `check`, and `verify` without `milp-testkit` or `proptest` dependencies, and rewired `milp-testkit` and `benches/` onto the 12-crate workspace graph.
 - `feat(milp)`: added `milp::check` (`check_model`, `check_point`, `check_mps`), `milp::exec` (`Execution`, `ThreadPool`, `WorkerCount`), `Options::cancel` / `Options::seed` / `Model::solve_with_cancel`, parallel `CertifiedOptions::execution`, and `examples/check.rs` / `examples/warm_start.rs`.
 - `feat(mip)`: enabled parallel `workers = N` certified VIPR 1.0 subtree stitching in `milp-mip`
   (`vipr::stitch` with worker-local `WorkerProofFragment`s, `ViprEpochSnapshot`, `ProblemBasis`,

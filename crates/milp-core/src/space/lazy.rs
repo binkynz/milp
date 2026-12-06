@@ -282,8 +282,8 @@ pub enum Verdict {
 #[cfg(test)]
 mod tests {
     use crate::model::{column, row};
-    use crate::space::lazy::{self, LazyFamily as _};
-    use crate::space::point;
+    use crate::space::lazy::LazyFamily as _;
+    use crate::space::{lazy, point};
 
     struct Doubling {
         support: Vec<column::Id>,

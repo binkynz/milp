@@ -500,14 +500,12 @@ impl Queue {
 
 #[cfg(test)]
 mod tests {
-    use super::{Direction, Queue, Reach};
     use crate::index::Key as _;
-    use crate::invariant;
-    use crate::slot;
+    use crate::{invariant, slot};
 
     // A chain of rows, each reaching the next, and every row placed at its slot reversed but
     // those `unplaced` holds.
-    fn explored(reach: &mut Reach, rows: u32, starts: &[u32], unplaced: &[u32]) {
+    fn explored(reach: &mut super::Reach, rows: u32, starts: &[u32], unplaced: &[u32]) {
         reach.reset(rows);
         reach
             .explore(
@@ -535,19 +533,19 @@ mod tests {
         let starts: Vec<u32> = (0..rows)
             .filter(|slot| slot % 7 == 0 || slot % 11 == 3)
             .collect();
-        for direction in [Direction::Forward, Direction::Backward] {
+        for direction in [super::Direction::Forward, super::Direction::Backward] {
             let mut listed = Vec::new();
             // Three starts among many places sort, every start passes over the bitmap of 1,000
             // places, and sorts again among a million.
             for (count, places) in [(3, 40_000), (starts.len(), rows), (starts.len(), 1_000_000)] {
-                let mut reach = Reach::new();
+                let mut reach = super::Reach::new();
                 explored(&mut reach, rows, starts.get(..count).unwrap(), &[0, 21]);
                 reach.sort(direction, places).unwrap();
                 let got: Vec<u32> = reach.places().collect();
 
                 let mut expected = got.clone();
                 expected.sort_unstable();
-                if direction == Direction::Backward {
+                if direction == super::Direction::Backward {
                     expected.reverse();
                 }
                 assert_eq!(got, expected);
@@ -560,38 +558,38 @@ mod tests {
 
     #[test]
     fn a_place_beyond_the_factor_is_an_invariant_error() {
-        let mut reach = Reach::new();
+        let mut reach = super::Reach::new();
         explored(&mut reach, 1000, &(0..1000).collect::<Vec<_>>(), &[]);
-        assert!(reach.sort(Direction::Forward, 10).is_err());
+        assert!(reach.sort(super::Direction::Forward, 10).is_err());
     }
 
-    fn drain(queue: &mut Queue) -> Vec<u32> {
+    fn drain(queue: &mut super::Queue) -> Vec<u32> {
         std::iter::from_fn(|| queue.pop()).collect()
     }
 
     #[test]
     fn slots_come_out_in_the_queue_direction() {
-        let mut queue = Queue::new();
-        queue.open(200, Direction::Forward);
+        let mut queue = super::Queue::new();
+        queue.open(200, super::Direction::Forward);
         for slot in [130, 3, 64, 63, 199, 0] {
             queue.insert(slot).unwrap();
         }
         assert_eq!(drain(&mut queue), vec![0, 3, 63, 64, 130, 199]);
         assert_eq!(queue.close(), 4);
 
-        queue.open(200, Direction::Backward);
+        queue.open(200, super::Direction::Backward);
         for slot in [130, 3, 64, 63, 199, 0, 3] {
             queue.insert(slot).unwrap();
         }
         assert_eq!(drain(&mut queue), vec![199, 130, 64, 63, 3, 0]);
         queue.close();
-        assert_eq!(queue, Queue::new());
+        assert_eq!(queue, super::Queue::new());
     }
 
     #[test]
     fn a_slot_added_while_taking_is_taken_in_turn() {
-        let mut queue = Queue::new();
-        queue.open(300, Direction::Backward);
+        let mut queue = super::Queue::new();
+        queue.open(300, super::Direction::Backward);
         queue.insert(290).unwrap();
         assert_eq!(queue.pop(), Some(290));
         queue.insert(5).unwrap();
@@ -603,8 +601,8 @@ mod tests {
 
     #[test]
     fn a_slot_behind_the_last_taken_or_outside_is_an_invariant_error() {
-        let mut queue = Queue::new();
-        queue.open(100, Direction::Forward);
+        let mut queue = super::Queue::new();
+        queue.open(100, super::Direction::Forward);
         queue.insert(10).unwrap();
         assert_eq!(queue.pop(), Some(10));
         assert!(queue.insert(10).is_err());
@@ -615,26 +613,26 @@ mod tests {
 
     #[test]
     fn queue_windowed_close_clears_unpopped_words_across_reuses() {
-        let mut queue = Queue::new();
-        queue.open(512, Direction::Forward);
+        let mut queue = super::Queue::new();
+        queue.open(512, super::Direction::Forward);
         for slot in [65_u32, 130, 320, 450] {
             queue.insert(slot).unwrap();
         }
         assert_eq!(queue.pop(), Some(65));
         // Close with unpopped bits remaining across multiple high words.
         let words = queue.close();
-        assert_eq!(words, Queue::words(512));
+        assert_eq!(words, super::Queue::words(512));
 
         // Reopen in backward direction and ensure no stale bits remain.
-        queue.open(512, Direction::Backward);
+        queue.open(512, super::Direction::Backward);
         queue.insert(200).unwrap();
         queue.insert(10).unwrap();
         assert_eq!(drain(&mut queue), vec![200, 10]);
         queue.close();
 
         // Empty open/close must leave the queue clean and return word count.
-        queue.open(128, Direction::Forward);
+        queue.open(128, super::Direction::Forward);
         assert_eq!(queue.pop(), None);
-        assert_eq!(queue.close(), Queue::words(128));
+        assert_eq!(queue.close(), super::Queue::words(128));
     }
 }

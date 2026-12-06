@@ -69,10 +69,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let costs = [(x, 1), (y, 2)];
     let req = completion::CompletionRequest::single_level(&problem, &fixed, &costs);
     let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-    let res = completion::Completion::complete(&req, &mut clk, None);
-    assert_eq!(res.status, completion::CompletionStatus::Optimal);
-    assert_eq!(res.objective, Some(number::Rational::from(4)));
+    let single = completion::Completion::complete(&req, &mut clk, None);
+    assert_eq!(single.status, completion::CompletionStatus::Optimal);
+    assert_eq!(single.objective, Some(number::Rational::from(4)));
 
     Ok(())
 }
+```
+
+## Examples
+
+```sh
+cargo run -p milp-lp --example incremental_lp
+cargo run -p milp-lp --example exact_completion
 ```

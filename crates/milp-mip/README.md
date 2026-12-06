@@ -8,10 +8,10 @@ VIPR 1.0 proof emission built over `milp-core`, `milp-lp`, `milp-presolve`, and 
 ## Architecture
 
 - `executive`: Epoch-synchronized single-level branch-and-cut coordinator (`EpochCoordinator`),
-  pure-LP direct dispatch, inline fast-path, post-root parallel root heuristics, intra-epoch
-  chunking with global lower-bound conservation, shallow parallel strong branching, cutting-plane
-  barrier merging, distributed `TreeMemoryLimit` halting, and fixed-coordinate restart
-  re-presolve.
+  pure-LP direct dispatch, inline fast-path, caller-owned `milp_core::exec::ThreadPool` and
+  `Dedicated` parallel execution, post-root parallel heuristics, intra-epoch chunking with global
+  lower-bound conservation, shallow parallel strong branching, cutting-plane barrier merging,
+  distributed `TreeMemoryLimit` halting, and fixed-coordinate restart re-presolve.
 - `lex`: Outer lexicographic multi-level orchestrator (`LexOrchestrator`) managing `Exact`,
   `Relative`, and `Drop` holds across `Sum` and `Max` components, opaque basis/crossover
   warm-start handoff, `Validity` filtering, and exact twin infeasibility/unboundedness
@@ -123,4 +123,10 @@ assert_eq!(
     vec![number::Rational::from(3_i64), number::Rational::from(0_i64)]
 );
 # Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+### Runnable Example
+
+```sh
+cargo run -p milp-mip --all-features --example executive
 ```

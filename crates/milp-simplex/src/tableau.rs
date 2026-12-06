@@ -228,12 +228,11 @@ mod tests {
     use std::hash::{DefaultHasher, Hash, Hasher};
     use std::sync::Arc;
 
-    use crate::bound::Side;
+    use crate::bound;
     use crate::engine::{self, settings};
     use crate::index::Key as _;
     use crate::model::builder;
     use crate::model::builder::fixture::{bounds, terms};
-    use crate::row::Range;
     use crate::{basis, column, objective, outcome, row, slot, solve, tableau};
 
     const TOLERANCE: f64 = 1e-9;
@@ -255,16 +254,22 @@ mod tests {
         let [a, b, c, d]: [column::Id; 4] =
             std::array::from_fn(|_| builder.column(bounds(0, 10)).unwrap());
         builder
-            .row(terms([(a, 1000), (b, 3), (c, 2)]), Range::AtLeast(2500))
+            .row(
+                terms([(a, 1000), (b, 3), (c, 2)]),
+                row::Range::AtLeast(2500),
+            )
             .unwrap();
         builder
-            .row(terms([(a, 1), (b, 64), (d, 1)]), Range::AtMost(300))
+            .row(terms([(a, 1), (b, 64), (d, 1)]), row::Range::AtMost(300))
             .unwrap();
         builder
-            .row(terms([(b, 7), (c, 5), (d, -3)]), Range::AtLeast(10))
+            .row(terms([(b, 7), (c, 5), (d, -3)]), row::Range::AtLeast(10))
             .unwrap();
         builder
-            .row(terms([(a, 1), (b, 1), (c, 1), (d, 1)]), Range::AtMost(25))
+            .row(
+                terms([(a, 1), (b, 1), (c, 1), (d, 1)]),
+                row::Range::AtMost(25),
+            )
             .unwrap();
         let (mut builder, _) = builder
             .objective(terms([(a, 3), (b, 2), (c, 4), (d, 1)]))
@@ -437,18 +442,24 @@ mod tests {
         assert!(engine.tableau().is_none());
         optimal(&mut engine);
 
-        let _ = engine.tighten(column::Id::new(0), Side::Upper, 10).unwrap();
+        let _ = engine
+            .tighten(column::Id::new(0), bound::Side::Upper, 10)
+            .unwrap();
         assert!(engine.tableau().is_some());
-        let _ = engine.tighten(column::Id::new(2), Side::Upper, 5).unwrap();
+        let _ = engine
+            .tighten(column::Id::new(2), bound::Side::Upper, 5)
+            .unwrap();
         assert!(engine.tableau().is_none());
         optimal(&mut engine);
-        let _ = engine.restrict(row::Id::new(3), Side::Upper, 24).unwrap();
+        let _ = engine
+            .restrict(row::Id::new(3), bound::Side::Upper, 24)
+            .unwrap();
         assert!(engine.tableau().is_none());
         optimal(&mut engine);
         let _ = engine
             .relax(
                 crate::bound::Target::Column(column::Id::new(2)),
-                Side::Upper,
+                bound::Side::Upper,
                 10,
             )
             .unwrap();
@@ -467,7 +478,7 @@ mod tests {
         engine
             .append_row(
                 terms([(column::Id::new(1), 1), (column::Id::new(3), 1)]),
-                Range::AtMost(19),
+                row::Range::AtMost(19),
             )
             .unwrap();
         assert!(engine.tableau().is_none());
@@ -483,9 +494,13 @@ mod tests {
         let mark = engine.mark();
         let hold = engine.hold();
 
-        let _ = engine.tighten(column::Id::new(2), Side::Upper, 3).unwrap();
+        let _ = engine
+            .tighten(column::Id::new(2), bound::Side::Upper, 3)
+            .unwrap();
         optimal(&mut engine);
-        let _ = engine.tighten(column::Id::new(3), Side::Upper, 1).unwrap();
+        let _ = engine
+            .tighten(column::Id::new(3), bound::Side::Upper, 1)
+            .unwrap();
         let _ = engine.solve(request(1_000)).unwrap();
         engine.undo(mark).unwrap();
         assert!(engine.tableau().is_none());

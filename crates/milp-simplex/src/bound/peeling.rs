@@ -682,16 +682,13 @@ enum Tearing {
 
 #[cfg(test)]
 mod tests {
-    use crate::bound::effort::Effort;
-    use crate::bound::peeling::{Peeling, Torn};
-    use crate::column::Bounds;
-    use crate::exact::vast::Vast;
-    use crate::exact::wide::Wide;
+    use crate::bound::{effort, peeling};
+    use crate::exact::{vast, wide};
     use crate::model::builder::fixture::{between, bounds, terms};
     use crate::model::{self, builder};
-    use crate::{index, slot};
+    use crate::{column, index, slot};
 
-    const BOUND: i64 = Bounds::LIMIT;
+    const BOUND: i64 = column::Bounds::LIMIT;
 
     // n columns over n rows, every entry 34 to 35 bits from a fixed sequence: no singleton peels
     // off its system, and the kernel's minors grow about 35 bits a row.
@@ -726,10 +723,10 @@ mod tests {
         builder.build()
     }
 
-    fn reduced(size: u32) -> index::Vec<slot::Var, Wide> {
+    fn reduced(size: u32) -> index::Vec<slot::Var, wide::Wide> {
         let mut reduced = index::Vec::new();
         for column in 0..size {
-            reduced.push(Wide::from_i128(i128::from(column) + 1));
+            reduced.push(wide::Wide::from_i128(i128::from(column) + 1));
         }
         reduced
     }
@@ -741,23 +738,38 @@ mod tests {
         let equations: Vec<u32> = (0..size).collect();
         let barred = vec![false; size as usize];
 
-        let effort = &mut Effort::default();
-        let narrow =
-            Peeling::<Wide>::new(&model, &equations, &barred, (&reduced(size), effort)).unwrap();
+        let effort = &mut effort::Effort::default();
+        let narrow = peeling::Peeling::<wide::Wide>::new(
+            &model,
+            &equations,
+            &barred,
+            (&reduced(size), effort),
+        )
+        .unwrap();
         assert_eq!(narrow.solve((&mut { u64::MAX }, effort)), None);
 
-        let wide =
-            Peeling::<Vast>::new(&model, &equations, &barred, (&reduced(size), effort)).unwrap();
+        let wide = peeling::Peeling::<vast::Vast>::new(
+            &model,
+            &equations,
+            &barred,
+            (&reduced(size), effort),
+        )
+        .unwrap();
         let (deltas, torn) = wide.solve((&mut { u64::MAX }, effort)).unwrap();
-        assert_eq!(torn, Torn::Kept);
+        assert_eq!(torn, peeling::Torn::Kept);
         assert_eq!(deltas.len(), size as usize);
 
         let small = dense(2);
-        let narrow =
-            Peeling::<Wide>::new(&small, &[0, 1], &[false, false], (&reduced(2), effort)).unwrap();
+        let narrow = peeling::Peeling::<wide::Wide>::new(
+            &small,
+            &[0, 1],
+            &[false, false],
+            (&reduced(2), effort),
+        )
+        .unwrap();
         assert_eq!(
             narrow.solve((&mut { u64::MAX }, effort)).unwrap().1,
-            Torn::Kept
+            peeling::Torn::Kept
         );
     }
 }

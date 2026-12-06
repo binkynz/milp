@@ -248,14 +248,14 @@ struct Interval {
 
 #[cfg(test)]
 mod tests {
-    use crate::bound::vertex::{self, Fit, Scope};
+    use crate::bound::vertex;
     use crate::model::builder;
     use crate::model::builder::fixture::{between, bounds, terms};
     use crate::{scale, state};
 
     // x0 ∈ [0, 2^50] and x1 ∈ [0, 1] in one row x0 + x1 ∈ [lower, upper], checked on the slack
     // basis, where both columns rest at 0 and so does the row's activity.
-    fn checked(lower: i64, upper: i64) -> Fit {
+    fn checked(lower: i64, upper: i64) -> vertex::Fit {
         let mut builder = builder::Builder::new();
         let wide = builder.column(bounds(0, 1 << 50)).unwrap();
         let unit = builder.column(bounds(0, 1)).unwrap();
@@ -274,13 +274,13 @@ mod tests {
 
     #[test]
     fn a_vertex_within_every_box_fits() {
-        assert_eq!(checked(0, 1), Fit::Within);
+        assert_eq!(checked(0, 1), vertex::Fit::Within);
     }
 
     // The basic logical's own value is not consulted: the activity comes from the structurals.
     #[test]
     fn a_vertex_a_unit_outside_its_row_does_not_fit() {
-        assert_eq!(checked(1, 2), Fit::Outside);
+        assert_eq!(checked(1, 2), vertex::Fit::Outside);
     }
 
     #[test]
@@ -387,7 +387,7 @@ mod tests {
             if let Some(fit) = vertex::Vertex::near(interval, (lower, upper), exponent) {
                 assert_eq!(fit, far, "{lower} {upper} {exponent} {lw} {lf} {hw} {hf}");
                 near += 1;
-                within += usize::from(fit == Fit::Within);
+                within += usize::from(fit == vertex::Fit::Within);
             }
         }
         assert!(near > 10_000 && within > 1_000, "{near} {within}");
@@ -422,13 +422,28 @@ mod tests {
         let mut counters = crate::counter::Counters::default();
 
         let by_width = proof
-            .confirm(&model, &scaling, &state, &mut counters, Scope::ByWidth)
+            .confirm(
+                &model,
+                &scaling,
+                &state,
+                &mut counters,
+                vertex::Scope::ByWidth,
+            )
             .unwrap();
-        assert_eq!((by_width, counters.touched.recomputed), (Fit::Within, 0));
+        assert_eq!(
+            (by_width, counters.touched.recomputed),
+            (vertex::Fit::Within, 0)
+        );
         let always = proof
-            .confirm(&model, &scaling, &state, &mut counters, Scope::Always)
+            .confirm(
+                &model,
+                &scaling,
+                &state,
+                &mut counters,
+                vertex::Scope::Always,
+            )
             .unwrap();
-        assert_eq!(always, Fit::Outside);
+        assert_eq!(always, vertex::Fit::Outside);
         assert_eq!(counters.touched.recomputed, model.pass().count());
     }
 }

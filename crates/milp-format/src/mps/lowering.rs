@@ -223,8 +223,6 @@ pub(super) mod threshold {
     mod tests {
         use milp_exact::decimal;
 
-        use super::Threshold;
-
         #[test]
         fn fast_path_threshold_agrees_with_exact_rationals() {
             let cases = ["1e20", "0", "-1", "100.5", "1e40"];
@@ -248,7 +246,7 @@ pub(super) mod threshold {
             ];
             for inf_str in cases {
                 let inf: decimal::Decimal = inf_str.parse().unwrap();
-                let threshold = Threshold::new(&inf);
+                let threshold = super::Threshold::new(&inf);
                 let exact_inf = inf.rational();
                 for val_str in values {
                     let val: decimal::Decimal = val_str.parse().unwrap();
