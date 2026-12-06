@@ -38,7 +38,6 @@ pub(crate) mod implied;
 pub(crate) mod pass;
 pub(crate) mod protected;
 pub(crate) mod structure;
-pub(crate) mod trigger;
 pub(crate) mod view;
 pub(crate) mod working;
 
@@ -70,5 +69,4 @@ const _: fn() = || {
     assert_send_sync::<primal::Presolve>();
     assert_send_sync::<primal::NoHold>();
     assert_send_sync::<stage::ColumnStage>();
-    assert_send_sync::<replay::Replay>();
 };

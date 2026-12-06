@@ -9,6 +9,11 @@
 use std::cmp::Ordering;
 use std::fmt;
 
+#[cfg(feature = "bigint")]
+use num_bigint::BigInt;
+#[cfg(feature = "bigint")]
+use num_traits::{One as _, Signed as _, Zero as _};
+
 use crate::wide;
 
 /// Mersenne prime `2^61 - 1` used for division-free modular checks and contradiction screening.
@@ -90,6 +95,38 @@ pub fn gcd_i64(a: i64, b: i64) -> u64 {
 #[inline]
 pub fn gcd_i128(a: i128, b: i128) -> u128 {
     gcd_u128(a.unsigned_abs(), b.unsigned_abs())
+}
+
+/// Computes `gcd(|a|, |b|)` for arbitrary-precision signed integers.
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+#[must_use]
+pub fn gcd_bigint(a: &BigInt, b: &BigInt) -> BigInt {
+    let mut x = a.abs();
+    let mut y = b.abs();
+    while !y.is_zero() {
+        let r = &x % &y;
+        x = y;
+        y = r;
+    }
+
+    x
+}
+
+/// Computes `lcm(|a|, |b|)` for arbitrary-precision signed integers (`0` if either operand is `0`).
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+#[must_use]
+pub fn lcm_bigint(a: &BigInt, b: &BigInt) -> BigInt {
+    if a.is_zero() || b.is_zero() {
+        return BigInt::zero();
+    }
+    let g = gcd_bigint(a, b);
+    if g.is_zero() {
+        BigInt::one()
+    } else {
+        (a.abs() / g) * b.abs()
+    }
 }
 
 /// Computes the multiplicative inverse of an odd `u64` modulo `2^64` via five Newton steps.

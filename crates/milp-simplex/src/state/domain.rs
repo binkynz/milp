@@ -1,7 +1,7 @@
 //! Store exact integer and scaled variable boxes beside per-variable strict primal allowances and deactivate rows by widening their logical's box to the activity range so rows leave without renumbering.
 
 use crate::index::Key as _;
-use crate::model::builder::activity;
+use crate::model::activity;
 use crate::sparse::bitmap;
 use crate::state::partition;
 use crate::{column, index, invariant, model, row, scale, slot};

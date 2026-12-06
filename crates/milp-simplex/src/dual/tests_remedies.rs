@@ -1,0 +1,786 @@
+use crate::dual::tests as core;
+use crate::dual::{self, iteration, perturbation, pricing, pricing_weight as weight, retry};
+use crate::engine::settings;
+use crate::index::Key as _;
+use crate::model::{builder, fixture};
+use crate::state::partition;
+use crate::{bound, column, counter, outcome, row, scale, slot, solve, state, tolerance};
+
+fn started() -> perturbation::Perturbation {
+    ruled(settings::Raise::default())
+}
+
+fn ruled(rule: settings::Raise) -> perturbation::Perturbation {
+    let mut perturbation = perturbation::Perturbation::new(settings::Perturbation::On, rule);
+    perturbation.begin();
+    perturbation
+}
+
+// A solve raises its spread once and never again.
+#[test]
+fn the_default_rule_raises_once() {
+    let (mut state, scaling) = core::covering();
+    let spread = tolerance::Tolerances::default().perturbation;
+    let mut perturbation = started();
+
+    assert_eq!(
+        perturbation.stall(spread),
+        perturbation::Stall::Steps(spread.stall_pivots)
+    );
+    let first = perturbation.respond(&mut state, &scaling, spread).unwrap();
+    let second = perturbation.respond(&mut state, &scaling, spread).unwrap();
+
+    assert!(matches!(first, perturbation::Response::Raised(_)));
+    assert_eq!(second, perturbation::Response::Unchanged);
+    assert_eq!(perturbation.stall(spread), perturbation::Stall::Never);
+}
+
+// Under the steps rule the raise waits for as many degenerate pivots in a row as the objective
+// rule waits for pivots with no rise, and no pivot reads the working objective: only the raise's
+// own pass and the objective it rebases on are charged. The objective rule reads the working
+// objective on every pivot until it raises once, and stops reading it afterwards.
+#[test]
+fn the_steps_rule_raises_on_degenerate_pivots_without_reading_the_objective() {
+    let (mut state, scaling) = core::covering();
+    let tolerances = tolerance::Tolerances::default();
+    let limit = tolerances.perturbation.stall_pivots;
+    let mut tally = perturbation::Tally::default();
+    let mut counters = crate::counter::Counters::default();
+    let mut perturbation = started();
+    assert_eq!(
+        perturbation.stall(tolerances.perturbation),
+        perturbation::Stall::Steps(limit)
+    );
+    let mut progress = iteration::Progress::new();
+    progress.begin(None);
+    let mut watch = |counters: &mut crate::counter::Counters, step: f64| {
+        progress
+            .watch(
+                (&mut perturbation, &mut tally),
+                &mut state,
+                &scaling,
+                counters,
+                tolerances,
+                step,
+            )
+            .unwrap()
+    };
+
+    for _ in 0..limit {
+        assert_eq!(watch(&mut counters, 1.0), None);
+    }
+    for _ in 1..limit {
+        assert_eq!(watch(&mut counters, 0.0), None);
+    }
+    let waiting = counters;
+    assert_eq!(watch(&mut counters, 0.0), None);
+
+    assert_eq!(waiting.perturbation_raises, 0);
+    assert_eq!(waiting.touched.recomputed, 0);
+    assert_eq!(counters.perturbation_raises, 1);
+    assert_eq!(counters.touched.recomputed, 3 + 4);
+    assert_eq!(watch(&mut counters, 0.0), None);
+    assert_eq!(counters.perturbation_raises, 1);
+    assert_eq!(counters.touched.recomputed, 3 + 4);
+    assert_eq!(
+        perturbation.stall(tolerances.perturbation),
+        perturbation::Stall::Never
+    );
+}
+
+#[test]
+fn the_objective_rule_raises_once_the_working_objective_stalls() {
+    let (mut state, scaling) = core::covering();
+    let tolerances = tolerance::Tolerances::default();
+    let limit = tolerances.perturbation.stall_pivots;
+    let mut tally = perturbation::Tally::default();
+    let mut counters = crate::counter::Counters::default();
+    let mut objective = ruled(settings::Raise::Objective);
+    assert_eq!(
+        objective.stall(tolerances.perturbation),
+        perturbation::Stall::Objective(limit)
+    );
+    let mut progress = iteration::Progress::new();
+    progress.begin(None);
+    let mut watch = |counters: &mut crate::counter::Counters| {
+        progress
+            .watch(
+                (&mut objective, &mut tally),
+                &mut state,
+                &scaling,
+                counters,
+                tolerances,
+                1.0,
+            )
+            .unwrap()
+    };
+
+    // First watch establishes the initial best objective; the next `limit - 1` pivots fail to
+    // improve it without yet reaching `limit`.
+    assert_eq!(watch(&mut counters), None);
+    assert_eq!(counters.touched.recomputed, 4);
+    for _ in 1..limit {
+        assert_eq!(watch(&mut counters), None);
+    }
+    let waiting = counters;
+    assert_eq!(watch(&mut counters), None);
+
+    let per_pivot_reads = (u64::from(limit) + 1) * 4;
+    assert_eq!(waiting.perturbation_raises, 0);
+    assert_eq!(waiting.touched.recomputed, u64::from(limit) * 4);
+    assert_eq!(counters.perturbation_raises, 1);
+    assert_eq!(counters.touched.recomputed, per_pivot_reads + 3 + 4);
+
+    // Once raised, further pivots neither raise again nor read the working objective.
+    assert_eq!(watch(&mut counters), None);
+    assert_eq!(counters.perturbation_raises, 1);
+    assert_eq!(counters.touched.recomputed, per_pivot_reads + 3 + 4);
+    assert_eq!(
+        objective.stall(tolerances.perturbation),
+        perturbation::Stall::Never
+    );
+}
+
+// In a debug build a d_j left with the wrong sign at a change of spread is an invariant error,
+// not a pivot.
+#[cfg(debug_assertions)]
+#[test]
+fn a_change_of_spread_mid_solve_checks_the_reduced_costs() {
+    let (mut state, scaling) = core::covering();
+    core::reduced(&mut state, [1.0, 2.0, -1.0, 0.0]);
+    let tolerances = tolerance::Tolerances::default();
+    let mut tally = perturbation::Tally::default();
+    let mut counters = crate::counter::Counters::default();
+    let mut perturbation = started();
+    perturbation.defer();
+    let mut progress = iteration::Progress::new();
+    progress.begin(None);
+
+    let mut watched = Ok(None);
+    for _ in 0..tolerances.perturbation.deferred_stall_pivots {
+        watched = progress.watch(
+            (&mut perturbation, &mut tally),
+            &mut state,
+            &scaling,
+            &mut counters,
+            tolerances,
+            0.0,
+        );
+    }
+
+    assert_eq!(watched.unwrap_err().at, "price::ensure_feasible");
+}
+
+// x1 + x2 ≥ 2 and x1 + x2 ≥ 1 over unit boxes at costs 1 and 2, on the slack basis: both
+// logicals are below their lower bounds, by 2 and by 1, with exact weights 1.
+fn two_rows() -> (state::State, scale::Scaling) {
+    let mut builder = builder::Builder::new();
+    let columns: Vec<_> = (0..2)
+        .map(|_| builder.column(fixture::bounds(0, 1)).unwrap())
+        .collect();
+    for lower in [2, 1] {
+        builder
+            .row(
+                fixture::terms(columns.iter().map(|&column| (column, 1))),
+                row::Range::AtLeast(lower),
+            )
+            .unwrap();
+    }
+    let (builder, _) = builder
+        .objective(fixture::terms(
+            columns
+                .iter()
+                .zip(1..)
+                .map(|(&column, cost)| (column, cost)),
+        ))
+        .unwrap();
+    let model = builder.build();
+    let scaling = scale::Scaling::new(&model);
+    let state = state::State::slack(&model, &scaling);
+    (state, scaling)
+}
+
+// Steepest edge recalled from Devex weights weighs every position exactly at the top of the
+// next pivot, whatever the weights were, and leaves them exact.
+#[test]
+fn a_recall_from_devex_weighs_every_position_afresh() {
+    let (mut state, scaling) = two_rows();
+    let settings = settings::Settings {
+        dual: settings::DualRules {
+            devex: settings::Devex::Account,
+            ..settings::DualRules::default()
+        },
+        ..settings::Settings::default()
+    };
+    let mut dual = dual::Dual::new(&scaling, settings);
+    let mut counters = counter::Counters::default();
+    dual.begin(solve::Pivots::new(1_000), None);
+    dual.start(&mut state, &scaling, &mut counters, None)
+        .unwrap();
+
+    let weights = dual.basis.pricing_mut();
+    weights.switch(pricing::Mode::Devex);
+    weights
+        .restore((&[7.0, 9.0], weight::Provenance::Reference))
+        .unwrap();
+    weights.recall();
+    assert_eq!(dual.basis.pricing().mode(), pricing::Mode::Dse);
+    assert_ne!(
+        dual.basis.pivoting().renew().unwrap(),
+        iteration::Work::NONE
+    );
+    assert_eq!(dual.basis.pricing().weights().values(), &[1.0, 1.0]);
+    assert_eq!(
+        dual.basis.pricing().weights().provenance(),
+        weight::Provenance::Exact
+    );
+    assert_eq!(dual.take_diagnostics().devex_recalls, 1);
+    assert_eq!(
+        dual.basis.pivoting().renew().unwrap(),
+        iteration::Work::NONE
+    );
+}
+
+// Weights put back exact by a backtrack, or loaded, after a recall stand: the reweigh recalled for the weights
+// they replace is no longer due.
+#[test]
+fn exact_weights_put_back_after_a_recall_are_not_weighed_again() {
+    let (mut state, scaling) = two_rows();
+    let settings = settings::Settings {
+        dual: settings::DualRules {
+            devex: settings::Devex::Account,
+            ..settings::DualRules::default()
+        },
+        ..settings::Settings::default()
+    };
+    let mut dual = dual::Dual::new(&scaling, settings);
+    let mut counters = counter::Counters::default();
+    dual.begin(solve::Pivots::new(1_000), None);
+    dual.start(&mut state, &scaling, &mut counters, None)
+        .unwrap();
+
+    let weights = dual.basis.pricing_mut();
+    weights.switch(pricing::Mode::Devex);
+    weights.recall();
+    weights
+        .restore((&[7.0, 9.0], weight::Provenance::Exact))
+        .unwrap();
+    assert_eq!(
+        dual.basis.pivoting().renew().unwrap(),
+        iteration::Work::NONE
+    );
+    assert_eq!(dual.basis.pricing().weights().values(), &[7.0, 9.0]);
+
+    let weights = dual.basis.pricing_mut();
+    weights.recall();
+    let _ = weights.load(None);
+    assert_eq!(
+        dual.basis.pivoting().renew().unwrap(),
+        iteration::Work::NONE
+    );
+    assert_eq!(dual.basis.pricing().weights().values(), &[1.0, 1.0]);
+}
+
+// Nonbasics stranded on a single steering stand-in side with dual-feasible opposite reduced cost
+// retreat to their finite bound once when strict tolerances still fail exact vertex confirmation,
+// but caller-tightened bounds are not treated as steering sides and a second failure still stops.
+#[test]
+fn unconfirmed_retreats_steering_nonbasics_once_when_strict_check_fails() {
+    let mut builder = builder::Builder::new();
+    let steer = column::Steering {
+        lower: false,
+        upper: true,
+    };
+    let open = fixture::bounds(0, 1_i64 << 53);
+    let x0 = builder.steered(open, steer).unwrap();
+    let x1 = builder.steered(open, steer).unwrap();
+    let x2 = builder.column(fixture::bounds(0, 1)).unwrap();
+    builder
+        .row(fixture::terms([(x2, 3)]), row::Range::Equal(1))
+        .unwrap();
+    builder
+        .row(
+            fixture::terms([(x0, -1), (x1, 1), (x2, -1)]),
+            row::Range::Equal(0),
+        )
+        .unwrap();
+    let (builder, _) = builder
+        .objective(fixture::terms([(x0, -1), (x1, 1), (x2, 1)]))
+        .unwrap();
+    let model = builder.build();
+    let scaling = scale::Scaling::equilibrated(&model);
+    let mut state = state::State::slack(&model, &scaling);
+    let mut dual = dual::Dual::new(&scaling, settings::Settings::default());
+    let mut counters = counter::Counters::default();
+
+    dual.begin(solve::Pivots::new(1_000), None);
+    dual.start(&mut state, &scaling, &mut counters, None)
+        .unwrap();
+
+    // Place x0 at its steering upper bound with zero reduced cost (opposing basic x1).
+    let v0 = slot::Var::from_slot(0);
+    let v1 = slot::Var::from_slot(1);
+    let v2 = slot::Var::from_slot(2);
+    let mut dummy_col = crate::sparse::scattered::Scattered::new(2);
+    dummy_col
+        .add(
+            slot::Position::from_slot(0),
+            3.0,
+            crate::sparse::scattered::Mode::Sparse,
+        )
+        .unwrap();
+    state
+        .placement()
+        .pivot(
+            slot::Position::from_slot(0),
+            v2,
+            &dummy_col,
+            partition::Status::Lower,
+        )
+        .unwrap();
+    dummy_col.clear();
+    dummy_col
+        .add(
+            slot::Position::from_slot(1),
+            1.0,
+            crate::sparse::scattered::Mode::Sparse,
+        )
+        .unwrap();
+    state
+        .placement()
+        .pivot(
+            slot::Position::from_slot(1),
+            v1,
+            &dummy_col,
+            partition::Status::Lower,
+        )
+        .unwrap();
+    state
+        .placement()
+        .rest(v0, partition::Status::Upper)
+        .unwrap();
+    state.set_reduced(v0, 0.0).unwrap();
+    dual.basis
+        .refactor(&mut state, &scaling, &mut counters, None, None)
+        .unwrap();
+    state.lose_moved();
+    dual.basis.primal(&mut state, &scaling).unwrap();
+
+    let mut vertex = bound::vertex::Vertex::new();
+    assert_eq!(
+        vertex.check(&model, &scaling, &state).unwrap(),
+        bound::vertex::Fit::Outside
+    );
+
+    // First failure switches Loose -> Strict without retreating.
+    assert_eq!(
+        dual.unconfirmed(&model, &mut state, &scaling, &mut counters, None)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        state.partition().status(v0).unwrap(),
+        partition::Status::Upper
+    );
+
+    // Second failure retreats v0 off its steering upper bound to Lower and recomputes x_B.
+    assert_eq!(
+        dual.unconfirmed(&model, &mut state, &scaling, &mut counters, None)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        state.partition().status(v0).unwrap(),
+        partition::Status::Lower
+    );
+    let x1 = state.primal().value(v1).unwrap() * scaling.column_factor(v1);
+    assert!((x1 - (1.0 / 3.0)).abs() < 1e-12, "unexpected x1={x1}");
+    assert_eq!(
+        vertex.check(&model, &scaling, &state).unwrap(),
+        bound::vertex::Fit::Within
+    );
+
+    // Third failure stops with Numerical(Vertex).
+    assert_eq!(
+        dual.unconfirmed(&model, &mut state, &scaling, &mut counters, None)
+            .unwrap(),
+        Some(outcome::Cause::Numerical(outcome::Trouble::Vertex))
+    );
+
+    // If the bound was narrowed away from the built steering bound, it is not retreated.
+    let mut narrowed = state::State::slack(&model, &scaling);
+    narrowed
+        .placement()
+        .reshape(v0, fixture::bounds(0, (1_i64 << 53) - 1), &scaling)
+        .unwrap();
+    narrowed
+        .placement()
+        .rest(v0, partition::Status::Upper)
+        .unwrap();
+    narrowed.set_reduced(v0, 0.0).unwrap();
+    let mut dual2 = dual::Dual::new(&scaling, settings::Settings::default());
+    dual2.begin(solve::Pivots::new(1_000), None);
+    dual2
+        .start(&mut narrowed, &scaling, &mut counters, None)
+        .unwrap();
+    assert_eq!(
+        dual2
+            .unconfirmed(&model, &mut narrowed, &scaling, &mut counters, None)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        dual2
+            .unconfirmed(&model, &mut narrowed, &scaling, &mut counters, None)
+            .unwrap(),
+        Some(outcome::Cause::Numerical(outcome::Trouble::Vertex))
+    );
+}
+
+// Entering Strict vertex recovery under adaptive Devex recalls exact steepest-edge weights and
+// bars further adaptive switches to Devex, while Devex::Always and Devex::Off stay untouched.
+#[test]
+fn unconfirmed_recalls_steepest_edge_and_bars_adaptive_devex() {
+    let mut builder = builder::Builder::new();
+    let cols: Vec<_> = (0..2)
+        .map(|_| builder.column(fixture::bounds(0, 1)).unwrap())
+        .collect();
+    for lower in [2, 1] {
+        builder
+            .row(
+                fixture::terms(cols.iter().map(|&column| (column, 1))),
+                row::Range::AtLeast(lower),
+            )
+            .unwrap();
+    }
+    let (builder, _) = builder
+        .objective(fixture::terms(
+            cols.iter().zip(1..).map(|(&col, cost)| (col, cost)),
+        ))
+        .unwrap();
+    let model = builder.build();
+    let scaling = scale::Scaling::new(&model);
+    let mut state = state::State::slack(&model, &scaling);
+    let settings = settings::Settings {
+        dual: settings::DualRules {
+            devex: settings::Devex::Account,
+            ..settings::DualRules::default()
+        },
+        ..settings::Settings::default()
+    };
+    let mut dual = dual::Dual::new(&scaling, settings);
+    let mut counters = counter::Counters::default();
+    dual.begin(solve::Pivots::new(1_000), None);
+    dual.start(&mut state, &scaling, &mut counters, None)
+        .unwrap();
+
+    dual.basis.pricing_mut().switch(pricing::Mode::Devex);
+    dual.basis
+        .pricing_mut()
+        .restore((&[5.0, 7.0], weight::Provenance::Reference))
+        .unwrap();
+    assert_eq!(dual.basis.pricing().mode(), pricing::Mode::Devex);
+
+    assert_eq!(
+        dual.unconfirmed(&model, &mut state, &scaling, &mut counters, None)
+            .unwrap(),
+        None
+    );
+    assert_eq!(dual.basis.pricing().mode(), pricing::Mode::Dse);
+    assert_ne!(
+        dual.basis.pivoting().renew().unwrap(),
+        iteration::Work::NONE
+    );
+    assert_eq!(
+        dual.basis.pricing().weights().provenance(),
+        weight::Provenance::Exact
+    );
+    assert_eq!(dual.take_diagnostics().devex_recalls, 1);
+
+    // Further refactor boundaries stay barred from switching back to Devex.
+    for _ in 0..8 {
+        for _ in 0..50 {
+            dual.basis.pricing_mut().record_entering(100);
+            dual.basis
+                .pricing_mut()
+                .record_update_columns(2_000, 60, 0, 0);
+            dual.basis.pricing_mut().record_price(100, 10, 0);
+            dual.basis.pricing_mut().pivoted(20, 1.0e6);
+        }
+        dual.basis.pricing_mut().refactor_boundary();
+    }
+    assert_eq!(dual.basis.pricing().mode(), pricing::Mode::Dse);
+
+    // If the work account already switched back Devex -> DSE (leaving Reference provenance in DSE
+    // mode), entering strict recovery schedules exact reweighing without double-counting
+    // dse_switches.
+    let mut state2 = state::State::slack(&model, &scaling);
+    let mut dual2 = dual::Dual::new(&scaling, settings);
+    dual2.begin(solve::Pivots::new(1_000), None);
+    dual2
+        .start(&mut state2, &scaling, &mut counters, None)
+        .unwrap();
+    dual2.basis.pricing_mut().switch(pricing::Mode::Devex);
+    dual2
+        .basis
+        .pricing_mut()
+        .restore((&[5.0, 7.0], weight::Provenance::Reference))
+        .unwrap();
+    dual2.basis.pricing_mut().switch(pricing::Mode::Dse);
+    assert_eq!(dual2.basis.pricing().mode(), pricing::Mode::Dse);
+    assert_eq!(
+        dual2.basis.pricing().weights().provenance(),
+        weight::Provenance::Reference
+    );
+    let _ = dual2.take_diagnostics();
+
+    assert_eq!(
+        dual2
+            .unconfirmed(&model, &mut state2, &scaling, &mut counters, None)
+            .unwrap(),
+        None
+    );
+    assert_eq!(dual2.basis.pricing().mode(), pricing::Mode::Dse);
+    assert_eq!(
+        dual2.basis.pricing().weights().pending(),
+        weight::Pending::Reweigh
+    );
+    let recovery_diag = dual2.take_diagnostics();
+    assert_eq!(recovery_diag.dse_switches, 0);
+    assert_eq!(recovery_diag.devex_recalls, 0);
+    assert_ne!(
+        dual2.basis.pivoting().renew().unwrap(),
+        iteration::Work::NONE
+    );
+    assert_eq!(
+        dual2.basis.pricing().weights().provenance(),
+        weight::Provenance::Exact
+    );
+}
+
+// Severely underestimated DSE weights trigger leaving-row repick after refreshing w_r (capped at
+// DSE_MAX_REPICKS per pivot), whereas certificate retries never repick away from the retried row.
+#[test]
+fn severely_underestimated_dse_weight_repicks_leaving_row_up_to_cap() {
+    let mut builder = builder::Builder::new();
+    let cols: Vec<_> = (0..4)
+        .map(|_| builder.column(fixture::bounds(0, 10)).unwrap())
+        .collect();
+    // Four independent infeasible rows: violations 1, 2, 3, 4 on the slack basis.
+    for (idx, &col) in cols.iter().enumerate() {
+        let lower = i64::try_from(idx + 1).unwrap();
+        builder
+            .row(fixture::terms([(col, 1)]), row::Range::AtLeast(lower))
+            .unwrap();
+    }
+    let (builder, _) = builder
+        .objective(fixture::terms(cols.iter().map(|&col| (col, 1))))
+        .unwrap();
+    let model = builder.build();
+    let scaling = scale::Scaling::new(&model);
+    let mut state = state::State::slack(&model, &scaling);
+    let settings = settings::Settings {
+        dual: settings::DualRules {
+            devex: settings::Devex::Off,
+            chuzr: settings::Chuzr::Ranked,
+            ..settings::DualRules::default()
+        },
+        ..settings::Settings::default()
+    };
+    let mut dual = dual::Dual::new(&scaling, settings);
+    let mut counters = counter::Counters::default();
+    dual.begin(solve::Pivots::new(1_000), None);
+    dual.start(&mut state, &scaling, &mut counters, None)
+        .unwrap();
+
+    // Row 0 has tiny drifted weight 0.001 (score 1/0.001 = 1000) while row 3 has exact weight 1.0
+    // (score 16/1 = 16). Exact ||rho_0||^2 = 1.0 > 4 * 0.001, so refresh demotes row 0 and
+    // repicks row 3.
+    dual.basis
+        .pricing_mut()
+        .restore((&[0.001, 1.0, 1.0, 1.0], weight::Provenance::Exact))
+        .unwrap();
+    let allowance = crate::state::domain::Allowance::Loose(
+        crate::tolerance::Tolerances::default().feasibility.primal,
+    );
+    let initial = dual
+        .basis
+        .leaving(&state, allowance, |_| false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial.position, slot::Position::from_slot(0));
+
+    let _ = dual
+        .iteration()
+        .run(
+            &mut state,
+            &scaling,
+            &mut counters,
+            initial,
+            crate::dual::recovery::Attempt::First,
+            None,
+        )
+        .unwrap();
+    // Row 0 was refreshed to exact weight 1.0 and stayed unpivoted (still logical); row 3 pivoted.
+    assert_eq!(
+        dual.basis
+            .pricing()
+            .weights()
+            .get(slot::Position::from_slot(0))
+            .unwrap(),
+        1.0
+    );
+    assert_eq!(
+        state
+            .partition()
+            .basic_at(slot::Position::from_slot(0))
+            .unwrap(),
+        slot::Var::from_slot(4)
+    );
+    assert_eq!(
+        state
+            .partition()
+            .basic_at(slot::Position::from_slot(3))
+            .unwrap(),
+        slot::Var::from_slot(3)
+    );
+
+    // When 3 remaining rows are all severely underestimated, repicks stop at DSE_MAX_REPICKS = 2.
+    let mut state2 = state::State::slack(&model, &scaling);
+    let mut dual2 = dual::Dual::new(&scaling, settings);
+    dual2.begin(solve::Pivots::new(1_000), None);
+    dual2
+        .start(&mut state2, &scaling, &mut counters, None)
+        .unwrap();
+    // Scores: row 0 (1/0.0001 = 10000), row 1 (4/0.001 = 4000), row 2 (9/0.01 = 900), row 3 (16/1 = 16).
+    // Initial: row 0 -> repick 1: row 1 -> repick 2: row 2 (stops at cap = 2, pivots row 2!).
+    dual2
+        .basis
+        .pricing_mut()
+        .restore((&[0.0001, 0.001, 0.01, 1.0], weight::Provenance::Exact))
+        .unwrap();
+    let initial2 = dual2
+        .basis
+        .leaving(&state2, allowance, |_| false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial2.position, slot::Position::from_slot(0));
+    let _ = dual2
+        .iteration()
+        .run(
+            &mut state2,
+            &scaling,
+            &mut counters,
+            initial2,
+            crate::dual::recovery::Attempt::First,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        state2
+            .partition()
+            .basic_at(slot::Position::from_slot(2))
+            .unwrap(),
+        slot::Var::from_slot(2)
+    );
+    // Row 3 was not reached due to DSE_MAX_REPICKS = 2 cap.
+    assert_eq!(
+        state2
+            .partition()
+            .basic_at(slot::Position::from_slot(3))
+            .unwrap(),
+        slot::Var::from_slot(7)
+    );
+
+    // Certificate retries (Attempt::Retry) never repick away from the retried row.
+    let mut state3 = state::State::slack(&model, &scaling);
+    let mut dual3 = dual::Dual::new(&scaling, settings);
+    dual3.begin(solve::Pivots::new(1_000), None);
+    dual3
+        .start(&mut state3, &scaling, &mut counters, None)
+        .unwrap();
+    dual3
+        .basis
+        .pricing_mut()
+        .restore((&[0.001, 1.0, 1.0, 1.0], weight::Provenance::Exact))
+        .unwrap();
+    let initial3 = dual3
+        .basis
+        .leaving(&state3, allowance, |_| false)
+        .unwrap()
+        .unwrap();
+    let _ = dual3
+        .iteration()
+        .run(
+            &mut state3,
+            &scaling,
+            &mut counters,
+            initial3,
+            crate::dual::recovery::Attempt::Retry,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        state3
+            .partition()
+            .basic_at(slot::Position::from_slot(0))
+            .unwrap(),
+        slot::Var::from_slot(0)
+    );
+}
+
+// A resume copies the retry state with the rest of what a hold keeps, and an engine resumes as
+// the held one only with the same retry state.
+#[test]
+fn a_resume_carries_the_retry_state() {
+    let (_, scaling) = core::covering();
+    let settings = settings::Settings::default();
+    let mut held = dual::Dual::new(&scaling, settings);
+    held.session.retry = retry::Retry::default().pivoted(40).round(17);
+
+    let mut resumed = dual::Dual::new(&scaling, settings);
+    assert!(!resumed.resumes_as(&held));
+    resumed.resume(&held);
+    assert!(resumed.resumes_as(&held));
+    assert!(resumed.retrying());
+
+    resumed.session.retry = retry::Retry::default().pivoted(40).round(16);
+    assert!(!resumed.resumes_as(&held));
+}
+
+// A retry's round leaves the stall watch's best objective scaled with the costs: the first pivot
+// at the lower exponent that gains on the rescaled best has not stalled, and the next, which
+// gains nothing, has. Leaving scales y and d back by the same power of two.
+#[test]
+fn a_round_rescales_the_best_objective_with_the_costs() {
+    let (mut state, scaling) = core::covering();
+    let settings = settings::Settings::default();
+    let mut dual = dual::Dual::new(&scaling, settings);
+    let mut counters = crate::counter::Counters::default();
+    dual.begin(crate::solve::Pivots::new(1_000), None);
+    dual.start(&mut state, &scaling, &mut counters, None)
+        .unwrap();
+    dual.step.progress.rebase(-3.0);
+
+    let exponent = state.costs().exponent();
+    dual.retry(
+        &mut state,
+        &scaling,
+        &mut counters,
+        exponent - 2,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(state.costs().exponent(), exponent - 2);
+    assert!(!dual.step.progress.stalled(-11.5, 1));
+    assert!(dual.step.progress.stalled(-11.5, 1));
+
+    // Leaving goes back to the activated exponent and scales y and d exactly.
+    let before: state::price::Price = state.price().clone();
+    dual.leave(&mut state, &mut counters, None);
+    assert_eq!(state.costs().exponent(), state.costs().activated());
+    for (now, was) in state.price().y().values().iter().zip(before.y().values()) {
+        assert_eq!(*now, *was * 0.25);
+    }
+}

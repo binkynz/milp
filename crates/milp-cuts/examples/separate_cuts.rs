@@ -135,13 +135,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         cut::SeparatorSlot::Mir,
         cut::SeparatorSlot::Gomory,
     ] {
-        let telem = cut_scheduler.telemetry(slot);
+        let stats = cut_scheduler.family_stats(slot);
         println!(
             "  slot {:?}: generated={}, applied={}, state={:?}",
             slot,
-            telem.cuts_generated(),
-            telem.cuts_applied(),
-            telem.state(),
+            stats.cuts_generated(),
+            stats.cuts_applied(),
+            stats.state(),
         );
     }
 

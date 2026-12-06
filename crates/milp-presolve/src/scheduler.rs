@@ -13,7 +13,7 @@
 //! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020).
 //!   Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use milp_core::clock;
 
@@ -141,7 +141,7 @@ impl<'a> PresolveScheduler<'a> {
     /// Returns `true` if cooperative cancellation has been requested.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+        clock::CancelToken::flag_cancelled(self.cancel)
     }
 
     /// Polls cooperative cancellation, active [`clock::ClockFrame`] expiration, and optional
@@ -185,7 +185,7 @@ impl<'a> PresolveScheduler<'a> {
     }
 
     pub(crate) fn flag_cancelled(cancel: Option<&AtomicBool>) -> bool {
-        cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+        clock::CancelToken::flag_cancelled(cancel)
     }
 
     pub(crate) fn record_work(&mut self, count: u64) -> ScheduleStatus {

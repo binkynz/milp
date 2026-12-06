@@ -130,7 +130,6 @@ pub mod trail;
 pub(crate) mod dual;
 pub(crate) mod factor;
 pub(crate) mod hash;
-pub(crate) mod identity;
 pub(crate) mod scale;
 pub(crate) mod slot;
 pub(crate) mod sparse;

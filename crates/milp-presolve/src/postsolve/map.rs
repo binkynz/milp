@@ -140,6 +140,14 @@ impl Map {
     }
 }
 
+/// Single column entry within a parallel-merged [`Run`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RunMember {
+    pub(crate) column: column::Id,
+    pub(crate) upper: i64,
+    pub(crate) tie: Option<(u32, i64)>,
+}
+
 /// One run of parallel columns merged into a single representative column `head`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Run {
@@ -151,25 +159,19 @@ pub(crate) struct Run {
 }
 
 impl Run {
-    pub(crate) fn new(
-        head: column::Id,
-        mut listed: Vec<(column::Id, i64, Option<(u32, i64)>)>,
-    ) -> Self {
-        listed.sort_by_key(|&(col, _, tie)| (tie.map(|(coordinate, _)| coordinate), col));
+    pub(crate) fn new(head: column::Id, mut listed: Vec<RunMember>) -> Self {
+        listed.sort_by_key(|m| (m.tie.map(|(coordinate, _)| coordinate), m.column));
         let mut coordinates: Vec<u32> = listed
             .iter()
-            .filter_map(|(_, _, tie)| tie.map(|(coordinate, _)| coordinate))
+            .filter_map(|m| m.tie.map(|(coordinate, _)| coordinate))
             .collect();
         coordinates.dedup();
         let mut coordinates = coordinates.into_iter();
 
         Self {
             head,
-            members: listed
-                .iter()
-                .map(|(col, upper, _)| (*col, *upper))
-                .collect(),
-            ties: listed.iter().map(|(_, _, tie)| *tie).collect(),
+            members: listed.iter().map(|m| (m.column, m.upper)).collect(),
+            ties: listed.iter().map(|m| m.tie).collect(),
             low: coordinates.next(),
             rest: coordinates.collect(),
         }

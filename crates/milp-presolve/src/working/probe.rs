@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+//! Bounded propagation engine and scratch buffers for binary variable probing.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::AtomicBool;
 
 use milp_core::domain;
@@ -25,6 +28,10 @@ pub(crate) enum BranchOutcome {
 pub(crate) struct ProbeScratch {
     boxes: Vec<domain::Bounds>,
     opens: Vec<working_row::Open>,
+    changed_mark: Vec<u8>,
+    changed_list: Vec<u32>,
+    dirty_mark: Vec<u8>,
+    dirty_heap: BinaryHeap<Reverse<u32>>,
 }
 
 impl ProbeScratch {
@@ -35,6 +42,57 @@ impl ProbeScratch {
         Self {
             boxes: base_boxes.to_vec(),
             opens: base_opens.to_vec(),
+            changed_mark: vec![0; base_boxes.len()],
+            changed_list: Vec::new(),
+            dirty_mark: Vec::new(),
+            dirty_heap: BinaryHeap::new(),
+        }
+    }
+
+    fn mark_changed(&mut self, slot: u32) {
+        let Ok(idx) = usize::try_from(slot) else {
+            return;
+        };
+        if let Some(flag) = self.changed_mark.get_mut(idx)
+            && *flag == 0
+        {
+            *flag = 1;
+            self.changed_list.push(slot);
+        }
+    }
+
+    fn push_dirty_row(&mut self, row_slot: u32) {
+        let Ok(idx) = usize::try_from(row_slot) else {
+            return;
+        };
+        if idx >= self.dirty_mark.len() {
+            self.dirty_mark.resize(idx.saturating_add(1), 0);
+        }
+        if let Some(flag) = self.dirty_mark.get_mut(idx)
+            && *flag == 0
+        {
+            *flag = 1;
+            self.dirty_heap.push(Reverse(row_slot));
+        }
+    }
+
+    fn pop_dirty_row(&mut self) -> Option<u32> {
+        let Reverse(row_slot) = self.dirty_heap.pop()?;
+        if let Ok(idx) = usize::try_from(row_slot)
+            && let Some(flag) = self.dirty_mark.get_mut(idx)
+        {
+            *flag = 0;
+        }
+        Some(row_slot)
+    }
+
+    fn reset_dirty(&mut self) {
+        while let Some(Reverse(r)) = self.dirty_heap.pop() {
+            if let Ok(idx) = usize::try_from(r)
+                && let Some(flag) = self.dirty_mark.get_mut(idx)
+            {
+                *flag = 0;
+            }
         }
     }
 
@@ -52,6 +110,9 @@ impl ProbeScratch {
         }
         if let (Some(dst), Some(&src)) = (self.opens.get_mut(idx), base_opens.get(idx)) {
             *dst = src;
+        }
+        if let Some(flag) = self.changed_mark.get_mut(idx) {
+            *flag = 0;
         }
     }
 }
@@ -123,8 +184,8 @@ impl<'a> ProbeEngine<'a> {
             return BranchOutcome::Infeasible { witness_row: None };
         };
 
-        let mut changed_set = BTreeSet::new();
-        let mut dirty_rows = BTreeSet::new();
+        scratch.changed_list.clear();
+        scratch.dirty_heap.clear();
         if let Some(b) = scratch.boxes.get_mut(target_idx) {
             *b = fixed_bounds;
         }
@@ -132,16 +193,16 @@ impl<'a> ProbeEngine<'a> {
             o.close(domain::Side::Lower);
             o.close(domain::Side::Upper);
         }
-        changed_set.insert(target);
+        scratch.mark_changed(target);
         if let Some(inc) = self.by_column.get(target_idx) {
             for &(row_slot, _) in inc {
-                dirty_rows.insert(row_slot);
+                scratch.push_dirty_row(row_slot);
             }
         }
 
         let mut steps = 0_u64;
         let mut early_outcome: Option<BranchOutcome> = None;
-        while let Some(row_slot) = dirty_rows.pop_first() {
+        while let Some(row_slot) = scratch.pop_dirty_row() {
             if scheduler::PresolveScheduler::flag_cancelled(cancel)
                 || !scheduler.record_work(1).is_running()
             {
@@ -273,13 +334,16 @@ impl<'a> ProbeEngine<'a> {
                         *b = new_bounds;
                     }
                     if let Some(o) = scratch.opens.get_mut(col_idx) {
-                        *o = working_row::Open::new(lo_open, hi_open);
+                        *o = working_row::Open::new(
+                            working_row::SideFreedom::from_open(lo_open),
+                            working_row::SideFreedom::from_open(hi_open),
+                        );
                     }
-                    changed_set.insert(col_slot);
+                    scratch.mark_changed(col_slot);
                     if let Some(inc) = self.by_column.get(col_idx) {
                         for &(r, _) in inc {
                             if r != row_slot {
-                                dirty_rows.insert(r);
+                                scratch.push_dirty_row(r);
                             }
                         }
                     }
@@ -293,7 +357,9 @@ impl<'a> ProbeEngine<'a> {
         let outcome = match early_outcome {
             Some(early) => early,
             None => {
-                let changes = changed_set
+                scratch.changed_list.sort_unstable();
+                let changes = scratch
+                    .changed_list
                     .iter()
                     .copied()
                     .filter_map(|slot| {
@@ -314,9 +380,13 @@ impl<'a> ProbeEngine<'a> {
             }
         };
 
-        for slot in changed_set {
-            scratch.sync_column(slot, self.base_boxes, self.base_opens);
+        scratch.reset_dirty();
+        for i in 0..scratch.changed_list.len() {
+            if let Some(&slot) = scratch.changed_list.get(i) {
+                scratch.sync_column(slot, self.base_boxes, self.base_opens);
+            }
         }
+        scratch.changed_list.clear();
 
         outcome
     }
@@ -380,7 +450,10 @@ pub(crate) fn common_branch_tightenings(
                 next_hi_open = false;
             }
         }
-        let next_open = working_row::Open::new(next_lo_open, next_hi_open);
+        let next_open = working_row::Open::new(
+            working_row::SideFreedom::from_open(next_lo_open),
+            working_row::SideFreedom::from_open(next_hi_open),
+        );
         if let Ok(tightened) = domain::Bounds::new(next_lo, next_hi)
             && (tightened != orig_b || next_open != orig_o)
         {

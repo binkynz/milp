@@ -210,9 +210,9 @@ impl PoolCounts {
     }
 }
 
-/// Request inputs for [`CutPool::select_and_commit`].
+/// Immutable problem, LP point, and validity scope inputs for [`SelectionRequest`].
 #[non_exhaustive]
-pub struct SelectionRequest<'a> {
+pub struct SelectionTarget<'a> {
     /// Immutable MIP problem definition.
     pub problem: &'a problem::MipProblem,
     /// Active exact/steering column bound sides.
@@ -223,16 +223,41 @@ pub struct SelectionRequest<'a> {
     pub lineage: Option<&'a space_node::Lineage>,
     /// Current LP relaxation primal point in problem column order.
     pub point: &'a [f64],
+}
+
+/// Optional scheduler overrides governing cut selection efficacy, cap, and parallelism.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SelectionOverrides {
+    /// Optional scheduler density override for minimum efficacy.
+    pub min_efficacy: Option<f64>,
+    /// Optional scheduler density override for round selection cap.
+    pub round_cap: Option<usize>,
+    /// Scheduler multiplicative scaling on parallelism threshold.
+    pub max_cosine_scale: f64,
+}
+
+impl Default for SelectionOverrides {
+    fn default() -> Self {
+        Self {
+            min_efficacy: None,
+            round_cap: None,
+            max_cosine_scale: 1.0,
+        }
+    }
+}
+
+/// Request inputs for [`CutPool::select_and_commit`].
+#[non_exhaustive]
+pub struct SelectionRequest<'a> {
+    /// Immutable problem and LP relaxation point target.
+    pub target: SelectionTarget<'a>,
     /// Candidate cuts generated during separation.
     pub candidates: Vec<cut::Cut>,
     /// Cut selection and purging configuration.
     pub config: settings::CutSettings,
-    /// Optional scheduler density override for minimum efficacy.
-    pub min_efficacy_override: Option<f64>,
-    /// Optional scheduler density override for round selection cap.
-    pub round_cap_override: Option<usize>,
-    /// Scheduler multiplicative scaling on parallelism threshold.
-    pub max_cosine_scale: f64,
+    /// Dynamic scheduler threshold and parallelism overrides.
+    pub overrides: SelectionOverrides,
     /// Current cutting-plane round index.
     pub round_index: u64,
 }
@@ -249,16 +274,16 @@ impl<'a> SelectionRequest<'a> {
         candidates: Vec<cut::Cut>,
     ) -> Self {
         Self {
-            problem,
-            bound_sides,
-            level,
-            lineage,
-            point,
+            target: SelectionTarget {
+                problem,
+                bound_sides,
+                level,
+                lineage,
+                point,
+            },
             candidates,
             config: settings::CutSettings::standard(),
-            min_efficacy_override: None,
-            round_cap_override: None,
-            max_cosine_scale: 1.0,
+            overrides: SelectionOverrides::default(),
             round_index: 0,
         }
     }
@@ -294,12 +319,18 @@ pub struct PoolSelection {
     pub filtered_parallel: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalEntryStatus {
+    Active,
+    Refused,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LocalEntry {
     cut: cut::Cut,
     divisor: i64,
     regions: Vec<(space_node::NodeId, cut::CutProof)>,
-    refused: bool,
+    status: LocalEntryStatus,
 }
 
 /// Subtree-local cut store keyed by [`row_origin::LocalRef`].
@@ -343,7 +374,7 @@ impl LocalCutStore {
     ) -> Vec<(row_origin::LocalRef, validity::Validity, &cut::Cut)> {
         (0_u32..)
             .zip(&self.entries)
-            .filter(|(_, entry)| !entry.refused)
+            .filter(|(_, entry)| entry.status == LocalEntryStatus::Active)
             .filter_map(|(slot, entry)| {
                 let best_validity = entry
                     .regions
@@ -381,7 +412,7 @@ impl LocalCutStore {
         let existing = self.by_direction.get(&key).map_or(&[][..], Vec::as_slice);
         for &lref in existing {
             if let Some(entry) = self.entries.get_mut(lref.slot()) {
-                if entry.refused {
+                if entry.status == LocalEntryStatus::Refused {
                     continue;
                 }
                 let lhs = i128::from(cut.upper()).checked_mul(i128::from(entry.divisor));
@@ -403,7 +434,7 @@ impl LocalCutStore {
             cut,
             divisor,
             regions: vec![(node_id, proof)],
-            refused: false,
+            status: LocalEntryStatus::Active,
         });
         self.by_direction.entry(key).or_default().push(lref);
 
@@ -412,7 +443,7 @@ impl LocalCutStore {
 
     fn mark_refused(&mut self, lref: row_origin::LocalRef) {
         if let Some(entry) = self.entries.get_mut(lref.slot()) {
-            entry.refused = true;
+            entry.status = LocalEntryStatus::Refused;
         }
     }
 }
@@ -445,28 +476,27 @@ impl CutPool {
         let valid_candidates: Vec<cut::Cut> = req
             .candidates
             .into_iter()
-            .filter(|c| purge::is_scope_valid(c.validity(), req.level, req.lineage))
+            .filter(|c| purge::is_scope_valid(c.validity(), req.target.level, req.target.lineage))
             .collect();
         let min_eff = req
-            .min_efficacy_override
+            .overrides
+            .min_efficacy
             .unwrap_or_else(|| req.config.selection.min_efficacy.approximate());
         let (reoffered_rows, scanned) = purge::scan_reoffered(
             self,
-            req.level,
-            req.lineage,
-            req.point,
+            req.target.level,
+            req.target.lineage,
+            req.target.point,
             min_eff,
             req.config.purge,
         );
 
         let sel_ctx = selection::SelectionContext {
-            problem: req.problem,
-            bound_sides: req.bound_sides,
-            point: req.point,
+            problem: req.target.problem,
+            bound_sides: req.target.bound_sides,
+            point: req.target.point,
             config: req.config.selection,
-            min_efficacy_override: req.min_efficacy_override,
-            round_cap_override: req.round_cap_override,
-            max_cosine_scale: req.max_cosine_scale,
+            overrides: req.overrides,
         };
         let out =
             selection::select_candidates(self, valid_candidates, reoffered_rows, scanned, &sel_ctx);
@@ -483,7 +513,7 @@ impl CutPool {
 
         let mut selected = Vec::with_capacity(out.fresh.len().saturating_add(out.reoffered.len()));
         for cut in out.fresh {
-            if let Some(rref) = self.commit_cut(cut.clone(), req.lineage, req.round_index) {
+            if let Some(rref) = self.commit_cut(cut.clone(), req.target.lineage, req.round_index) {
                 selected.push((rref, cut));
             }
         }

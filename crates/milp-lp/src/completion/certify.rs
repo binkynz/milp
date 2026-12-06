@@ -19,10 +19,10 @@ pub(crate) fn reconstruct_exact_completion(
         &[simplex_basis::Status],
         &[usize],
     ),
-    priced: bool,
+    pricing: reduce::CompletionPricing,
     limit: linear::Limit,
     cancel: Option<&AtomicBool>,
-) -> Option<(Vec<number::Rational>, bool, u64)> {
+) -> Option<(Vec<number::Rational>, reduce::DualCertification, u64)> {
     let mut fixed: Vec<Option<i64>> = Vec::with_capacity(reduced.continuous.len());
     let mut col_to_basic = vec![u32::MAX; reduced.continuous.len()];
     let mut basic_cols = Vec::new();
@@ -35,15 +35,15 @@ pub(crate) fn reconstruct_exact_completion(
                 None
             }
             simplex_basis::Status::Lower => {
-                if col.free_lower {
-                    col.free_upper.then_some(0)
+                if col.free_lower.is_free() {
+                    col.free_upper.is_free().then_some(0)
                 } else {
                     Some(col.lower)
                 }
             }
             simplex_basis::Status::Upper => {
-                if col.free_upper {
-                    col.free_lower.then_some(0)
+                if col.free_upper.is_free() {
+                    col.free_lower.is_free().then_some(0)
                 } else {
                     Some(col.upper)
                 }
@@ -68,7 +68,7 @@ pub(crate) fn reconstruct_exact_completion(
             .into_iter()
             .map(|v| number::Rational::from(v.unwrap_or(0)))
             .collect();
-        return Some((vals, true, 0));
+        return Some((vals, reduce::DualCertification::Verified, 0));
     }
 
     let mut primal_eqs: Vec<(BTreeMap<usize, BigRational>, BigRational)> =
@@ -117,46 +117,53 @@ pub(crate) fn reconstruct_exact_completion(
         }
     }
 
-    let mut duals_ok = !priced;
-    if priced {
-        let mut by_basic: BTreeMap<usize, BTreeMap<usize, BigRational>> = BTreeMap::new();
-        for (nb_idx, &(sim_r, _)) in nonbasic_lines.iter().enumerate() {
-            let line_idx = *sim_lines.get(sim_r)?;
-            let line = reduced.lines.get(line_idx)?;
-            for &(c_idx, coeff) in &line.terms {
-                let b_slot = *col_to_basic.get(c_idx)?;
-                if b_slot != u32::MAX {
-                    by_basic
-                        .entry(usize::try_from(b_slot).ok()?)
-                        .or_default()
-                        .insert(nb_idx, BigRational::from_integer(BigInt::from(coeff)));
+    let mut duals = match pricing {
+        reduce::CompletionPricing::FeasibilityOnly => reduce::DualCertification::Verified,
+        reduce::CompletionPricing::Priced => {
+            let mut by_basic: BTreeMap<usize, BTreeMap<usize, BigRational>> = BTreeMap::new();
+            for (nb_idx, &(sim_r, _)) in nonbasic_lines.iter().enumerate() {
+                let line_idx = *sim_lines.get(sim_r)?;
+                let line = reduced.lines.get(line_idx)?;
+                for &(c_idx, coeff) in &line.terms {
+                    let b_slot = *col_to_basic.get(c_idx)?;
+                    if b_slot != u32::MAX {
+                        by_basic
+                            .entry(usize::try_from(b_slot).ok()?)
+                            .or_default()
+                            .insert(nb_idx, BigRational::from_integer(BigInt::from(coeff)));
+                    }
                 }
             }
+            let dual_eqs: Vec<(BTreeMap<usize, BigRational>, BigRational)> = (0..k)
+                .map(|b_idx| {
+                    let c_idx = *basic_cols.get(b_idx)?;
+                    let cost = *reduced.cont_costs.get(c_idx)?;
+                    let terms = by_basic.remove(&b_idx).unwrap_or_default();
+                    Some((terms, BigRational::from_integer(BigInt::from(cost))))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let dual_limit = match limit {
+                linear::Limit::Unlimited => linear::Limit::Unlimited,
+                linear::Limit::Steps(cap) => linear::Limit::Steps(cap.saturating_sub(ops)),
+                other => other,
+            };
+            let mut status = reduce::DualCertification::Unverified;
+            if let Some(dual_res) = linear::solve_rational(dual_eqs, dual_limit, cancel) {
+                ops = ops.saturating_add(dual_res.markowitz_ops);
+                if verify_dual_signs(
+                    reduced,
+                    (col_statuses, &nonbasic_lines, sim_lines),
+                    &dual_res.solution,
+                ) {
+                    status = reduce::DualCertification::Verified;
+                }
+            }
+            status
         }
-        let dual_eqs: Vec<(BTreeMap<usize, BigRational>, BigRational)> = (0..k)
-            .map(|b_idx| {
-                let c_idx = *basic_cols.get(b_idx)?;
-                let cost = *reduced.cont_costs.get(c_idx)?;
-                let terms = by_basic.remove(&b_idx).unwrap_or_default();
-                Some((terms, BigRational::from_integer(BigInt::from(cost))))
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let dual_limit = match limit {
-            linear::Limit::Unlimited => linear::Limit::Unlimited,
-            linear::Limit::Steps(cap) => linear::Limit::Steps(cap.saturating_sub(ops)),
-            other => other,
-        };
-        if let Some(dual_res) = linear::solve_rational(dual_eqs, dual_limit, cancel) {
-            ops = ops.saturating_add(dual_res.markowitz_ops);
-            duals_ok = verify_dual_signs(
-                reduced,
-                (col_statuses, &nonbasic_lines, sim_lines),
-                &dual_res.solution,
-            );
-        }
-    }
+    };
+    let _ = &mut duals;
 
-    Some((cont_vals, duals_ok, ops))
+    Some((cont_vals, duals, ops))
 }
 
 fn verify_dual_signs(
@@ -208,13 +215,13 @@ fn verify_dual_signs(
     }
 
     for ((col, &status), rc) in reduced.continuous.iter().zip(col_statuses).zip(&rcs) {
-        if !col.free_lower && !col.free_upper && col.lower == col.upper {
+        if !col.free_lower.is_free() && !col.free_upper.is_free() && col.lower == col.upper {
             continue;
         }
         let ok = match status {
             simplex_basis::Status::Basic => rc.is_zero(),
-            simplex_basis::Status::Lower if col.free_lower => rc.is_zero(),
-            simplex_basis::Status::Upper if col.free_upper => rc.is_zero(),
+            simplex_basis::Status::Lower if col.free_lower.is_free() => rc.is_zero(),
+            simplex_basis::Status::Upper if col.free_upper.is_free() => rc.is_zero(),
             simplex_basis::Status::Lower => !rc.is_negative(),
             simplex_basis::Status::Upper => !rc.is_positive(),
         };
@@ -234,10 +241,10 @@ pub(crate) fn verify_continuous_feasibility(
         return false;
     }
     for (col, val) in reduced.continuous.iter().zip(cont_vals) {
-        if !col.free_lower && *val < number::Rational::from(col.lower) {
+        if !col.free_lower.is_free() && *val < number::Rational::from(col.lower) {
             return false;
         }
-        if !col.free_upper && *val > number::Rational::from(col.upper) {
+        if !col.free_upper.is_free() && *val > number::Rational::from(col.upper) {
             return false;
         }
     }
@@ -270,12 +277,12 @@ fn clipped_line_interval(
     for &(c_idx, coeff) in &line.terms {
         let col = cols.get(c_idx)?;
         let c = BigInt::from(coeff);
-        let lo_contrib = if col.free_lower {
+        let lo_contrib = if col.free_lower.is_free() {
             None
         } else {
             Some(&c * BigInt::from(col.lower))
         };
-        let hi_contrib = if col.free_upper {
+        let hi_contrib = if col.free_upper.is_free() {
             None
         } else {
             Some(&c * BigInt::from(col.upper))

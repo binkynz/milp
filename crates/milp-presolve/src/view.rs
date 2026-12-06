@@ -1,3 +1,5 @@
+//! Read-only primal view over live presolve rows and column bounds.
+
 use milp_core::domain;
 
 use crate::working;

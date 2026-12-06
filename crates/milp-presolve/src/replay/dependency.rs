@@ -1,3 +1,5 @@
+//! Backwards dependency-chain extraction for presolve infeasibility proofs.
+
 use std::collections::BTreeSet;
 
 use milp_core::model::problem;
@@ -8,33 +10,29 @@ use crate::replay;
 
 /// Extracts a minimal backwards dependency chain of [`record::Record`] steps explaining a
 /// [`outcome::Contradiction`].
-pub(crate) struct Chain;
+pub(crate) fn extract(
+    problem: &problem::MipProblem,
+    records: &[record::Record],
+    contradiction: &outcome::Contradiction,
+) -> Vec<record::Record> {
+    let mut needed_cols: BTreeSet<u32> = BTreeSet::new();
+    let mut needed_rows: BTreeSet<u32> = BTreeSet::new();
+    seed_contradiction(problem, contradiction, &mut needed_cols, &mut needed_rows);
 
-impl Chain {
-    pub(crate) fn extract(
-        problem: &problem::MipProblem,
-        records: &[record::Record],
-        contradiction: &outcome::Contradiction,
-    ) -> Vec<record::Record> {
-        let mut needed_cols: BTreeSet<u32> = BTreeSet::new();
-        let mut needed_rows: BTreeSet<u32> = BTreeSet::new();
-        seed_contradiction(problem, contradiction, &mut needed_cols, &mut needed_rows);
-
-        let mut kept_rev: Vec<record::Record> = Vec::with_capacity(records.len());
-        for &rec in records.iter().rev() {
-            if !record_touches(rec, &needed_cols, &needed_rows) {
-                continue;
-            }
-            record_deps(problem, rec, &mut needed_cols, &mut needed_rows);
-            kept_rev.push(rec);
+    let mut kept_rev: Vec<record::Record> = Vec::with_capacity(records.len());
+    for &rec in records.iter().rev() {
+        if !record_touches(rec, &needed_cols, &needed_rows) {
+            continue;
         }
-        kept_rev.reverse();
+        record_deps(problem, rec, &mut needed_cols, &mut needed_rows);
+        kept_rev.push(rec);
+    }
+    kept_rev.reverse();
 
-        if replay::Replay::check(problem, &kept_rev, contradiction) {
-            kept_rev
-        } else {
-            records.to_vec()
-        }
+    if replay::check(problem, &kept_rev, contradiction) {
+        kept_rev
+    } else {
+        records.to_vec()
     }
 }
 

@@ -9,6 +9,11 @@
 
 mod acceptance;
 pub(crate) mod basis;
+mod basis_fallback;
+pub(crate) mod basis_pivoting;
+mod basis_verification;
+#[cfg(test)]
+pub(crate) mod fault;
 pub(crate) mod inverse;
 pub(crate) mod iteration;
 mod perturbation;
@@ -18,7 +23,9 @@ pub(crate) mod pricing_account;
 mod pricing_candidate;
 mod pricing_devex;
 mod pricing_ranking;
+mod pricing_regime;
 mod pricing_selection;
+mod pricing_tally;
 pub(crate) mod pricing_weight;
 mod ratio;
 mod ratio_breakpoint;
@@ -580,3 +587,7 @@ pub(crate) enum Optimum {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_cycle;
+#[cfg(test)]
+mod tests_remedies;

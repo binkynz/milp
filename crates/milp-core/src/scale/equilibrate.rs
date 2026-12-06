@@ -8,7 +8,7 @@ use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 
-use milp_exact::number;
+use milp_exact::{integer, number};
 
 use crate::scale::exact;
 use crate::{domain, raw, scale};
@@ -18,9 +18,10 @@ const CONST_SPLIT_MAG: i64 = 1_i64 << 28;
 pub(super) fn matrix_exceeds_coeff_limit(matrix: &exact::MatrixScalingState) -> bool {
     let coeff_big = BigInt::from(domain::COEFFICIENT_LIMIT);
     matrix
-        .row_terms
+        .rows
         .iter()
-        .chain(&matrix.obj_terms)
+        .map(|row| &row.terms)
+        .chain(matrix.objs.iter().map(|obj| &obj.terms))
         .flat_map(|terms| terms.iter())
         .any(|(_, v)| v.abs() > coeff_big)
 }
@@ -30,18 +31,23 @@ pub(super) fn run_coupled_column_scaling(
     matrix: &mut exact::MatrixScalingState,
     abort: Option<&AtomicBool>,
 ) -> Result<(), scale::ScaleError> {
-    let num_cols = cols.scales.len();
+    let num_cols = cols.entries.len();
     let coeff_big = BigInt::from(domain::COEFFICIENT_LIMIT);
     let bound_big = BigInt::from(domain::BOUND_LIMIT);
 
     // Pass 1: column GCD reduction on continuous columns exceeding COEFFICIENT_LIMIT.
     let mut col_gcds = vec![BigInt::zero(); num_cols];
     let mut col_max = vec![BigInt::zero(); num_cols];
-    for terms in matrix.row_terms.iter().chain(&matrix.obj_terms) {
+    for terms in matrix
+        .rows
+        .iter()
+        .map(|row| &row.terms)
+        .chain(matrix.objs.iter().map(|obj| &obj.terms))
+    {
         for (c, val) in terms {
             let abs_v = val.abs();
             if let Some(g) = col_gcds.get_mut(*c) {
-                *g = exact::gcd_big(g, &abs_v);
+                *g = integer::gcd_bigint(g, &abs_v);
             }
             if let Some(m) = col_max.get_mut(*c)
                 && abs_v > *m
@@ -53,7 +59,10 @@ pub(super) fn run_coupled_column_scaling(
 
     let mut col_divs = vec![BigInt::one(); num_cols];
     for (c, (g, max_abs)) in col_gcds.iter().zip(&col_max).enumerate() {
-        let is_cont = cols.kinds.get(c).is_some_and(|k| k.is_continuous());
+        let is_cont = cols
+            .entries
+            .get(c)
+            .is_some_and(|entry| entry.kind.is_continuous());
         if !is_cont || *max_abs <= coeff_big || *g <= BigInt::one() {
             continue;
         }
@@ -87,7 +96,12 @@ pub(super) fn run_coupled_column_scaling(
             apply_col_scale(cols, c, &div);
         }
     }
-    for terms in matrix.row_terms.iter_mut().chain(&mut matrix.obj_terms) {
+    for terms in matrix
+        .rows
+        .iter_mut()
+        .map(|row| &mut row.terms)
+        .chain(matrix.objs.iter_mut().map(|obj| &mut obj.terms))
+    {
         for (c, val) in terms {
             if let Some(d) = col_divs.get(*c)
                 && *d > BigInt::one()
@@ -98,15 +112,25 @@ pub(super) fn run_coupled_column_scaling(
     }
 
     // Pass 2: exact row and objective GCD reduction.
-    exact::reduce_rows_and_objectives(matrix, true);
+    exact::reduce_rows_and_objectives(matrix, exact::GcdPolicy::Always);
 
     // Pass 3: coupled (row-multiply, col-divide) relaxation over [10, 2, 5].
     for _ in 0..32 {
         exact::check_abort(abort)?;
         let mut offending_cols = BTreeSet::new();
-        for terms in matrix.row_terms.iter().chain(&matrix.obj_terms) {
+        for terms in matrix
+            .rows
+            .iter()
+            .map(|row| &row.terms)
+            .chain(matrix.objs.iter().map(|obj| &obj.terms))
+        {
             for (c, val) in terms {
-                if val.abs() > coeff_big && cols.kinds.get(*c).is_some_and(|k| k.is_continuous()) {
+                if val.abs() > coeff_big
+                    && cols
+                        .entries
+                        .get(*c)
+                        .is_some_and(|entry| entry.kind.is_continuous())
+                {
                     offending_cols.insert(*c);
                 }
             }
@@ -143,7 +167,7 @@ pub(super) fn run_coupled_column_scaling(
         if !progress {
             break;
         }
-        exact::reduce_rows_and_objectives(matrix, true);
+        exact::reduce_rows_and_objectives(matrix, exact::GcdPolicy::Always);
     }
 
     Ok(())
@@ -154,16 +178,12 @@ pub(super) fn finalize_spec(
     cols: exact::ColumnScalingState,
     matrix: exact::MatrixScalingState,
 ) -> Result<scale::ScaledSpec, scale::ScaleError> {
-    let mut columns = Vec::with_capacity(cols.names.len());
-    for idx in 0..cols.names.len() {
-        let name = cols.names.get(idx).cloned().unwrap_or_default();
-        let kind = cols
-            .kinds
-            .get(idx)
-            .copied()
-            .unwrap_or(raw::RawVarKind::Continuous);
-        let lo_big = cols.lower.get(idx).and_then(Option::as_ref);
-        let hi_big = cols.upper.get(idx).and_then(Option::as_ref);
+    let mut columns = Vec::with_capacity(cols.entries.len());
+    for (idx, col) in cols.entries.iter().enumerate() {
+        let name = col.name.clone();
+        let kind = col.kind;
+        let lo_big = col.lower.as_ref();
+        let hi_big = col.upper.as_ref();
         let lower_side = match lo_big {
             None => domain::Endpoint::Free,
             Some(v) => {
@@ -201,11 +221,11 @@ pub(super) fn finalize_spec(
         });
     }
 
-    let mut scaled_row_terms: Vec<Vec<(usize, i64)>> = Vec::with_capacity(matrix.row_terms.len());
-    for (r_idx, terms) in matrix.row_terms.iter().enumerate() {
+    let mut scaled_row_terms: Vec<Vec<(usize, i64)>> = Vec::with_capacity(matrix.rows.len());
+    for (r_idx, row) in matrix.rows.iter().enumerate() {
         let row_name = model.rows.get(r_idx).map_or("", |r| r.name.as_str());
-        let mut converted = Vec::with_capacity(terms.len());
-        for (c, v) in terms {
+        let mut converted = Vec::with_capacity(row.terms.len());
+        for (c, v) in &row.terms {
             if v.is_zero() {
                 continue;
             }
@@ -221,13 +241,13 @@ pub(super) fn finalize_spec(
         scaled_row_terms.push(converted);
     }
 
-    let mut objectives = Vec::with_capacity(matrix.obj_terms.len());
-    for (o_idx, terms) in matrix.obj_terms.iter().enumerate() {
+    let mut objectives = Vec::with_capacity(matrix.objs.len());
+    for (o_idx, obj) in matrix.objs.iter().enumerate() {
         let raw_obj = model.objectives.get(o_idx);
         let obj_name = raw_obj.map_or_else(String::new, |o| o.name.clone());
         let sense = raw_obj.map_or(raw::RawSense::Minimize, |o| o.sense);
-        let mut converted = Vec::with_capacity(terms.len());
-        for (c, v) in terms {
+        let mut converted = Vec::with_capacity(obj.terms.len());
+        for (c, v) in &obj.terms {
             if v.is_zero() {
                 continue;
             }
@@ -249,11 +269,9 @@ pub(super) fn finalize_spec(
 
     let mut const_col: Option<usize> = None;
     let mut rows = Vec::with_capacity(scaled_row_terms.len());
-    for (r_idx, (mut terms, shape)) in scaled_row_terms
-        .into_iter()
-        .zip(matrix.row_shapes)
-        .enumerate()
+    for (r_idx, (mut terms, row_entry)) in scaled_row_terms.into_iter().zip(matrix.rows).enumerate()
     {
+        let shape = row_entry.shape;
         let row_name = model
             .rows
             .get(r_idx)
@@ -286,17 +304,16 @@ pub(super) fn finalize_spec(
     }
 
     let column_scales = cols
-        .scales
+        .entries
         .into_iter()
-        .map(|s| number::Rational::from_big(BigRational::from_integer(s)))
+        .map(|entry| number::Rational::from_big(BigRational::from_integer(entry.scale)))
         .collect();
     let obj_rescales = matrix
-        .obj_mul
+        .objs
         .into_iter()
-        .zip(matrix.obj_div)
         .zip(&model.objectives)
-        .map(|((mul, div), raw_obj)| {
-            let sigma = number::Rational::from_big(BigRational::new(mul, div));
+        .map(|(obj, raw_obj)| {
+            let sigma = number::Rational::from_big(BigRational::new(obj.mul, obj.div));
             let constant = number::Rational::from_decimal(&raw_obj.constant);
             scale::ObjectiveRescale::new(raw_obj.sense, sigma, constant)
         })
@@ -322,24 +339,28 @@ fn round_div_big(side: &BigInt, divisor: i64) -> BigInt {
 }
 
 fn col_max_bound(cols: &exact::ColumnScalingState, c: usize) -> BigInt {
-    cols.lower
-        .get(c)
-        .and_then(Option::as_ref)
+    let Some(entry) = cols.entries.get(c) else {
+        return BigInt::zero();
+    };
+    entry
+        .lower
+        .as_ref()
         .map(BigInt::abs)
         .into_iter()
-        .chain(cols.upper.get(c).and_then(Option::as_ref).map(BigInt::abs))
+        .chain(entry.upper.as_ref().map(BigInt::abs))
         .max()
         .unwrap_or_else(BigInt::zero)
 }
 
 fn apply_col_scale(cols: &mut exact::ColumnScalingState, c: usize, factor: &BigInt) {
-    if let Some(col_scale) = cols.scales.get_mut(c) {
-        *col_scale *= factor;
-    }
-    if let Some(Some(lo)) = cols.lower.get_mut(c) {
+    let Some(entry) = cols.entries.get_mut(c) else {
+        return;
+    };
+    entry.scale *= factor;
+    if let Some(lo) = &mut entry.lower {
         *lo *= factor;
     }
-    if let Some(Some(hi)) = cols.upper.get_mut(c) {
+    if let Some(hi) = &mut entry.upper {
         *hi *= factor;
     }
 }
@@ -352,8 +373,9 @@ fn max_col_entry(matrix: &exact::MatrixScalingState, c: usize) -> BigInt {
         .flatten()
         .filter_map(|&r| {
             matrix
-                .row_terms
+                .rows
                 .get(r)?
+                .terms
                 .iter()
                 .find(|(col, _)| *col == c)
                 .map(|(_, v)| v.abs())
@@ -365,8 +387,9 @@ fn max_col_entry(matrix: &exact::MatrixScalingState, c: usize) -> BigInt {
         .flatten()
         .filter_map(|&o| {
             matrix
-                .obj_terms
+                .objs
                 .get(o)?
+                .terms
                 .iter()
                 .find(|(col, _)| *col == c)
                 .map(|(_, v)| v.abs())
@@ -384,16 +407,16 @@ fn plan_coupled_step(
 ) -> Option<(Vec<(usize, BigInt)>, Vec<(usize, BigInt)>)> {
     let mut row_plan = Vec::new();
     for &r in matrix.col_rows.get(c)? {
-        let terms = matrix.row_terms.get(r)?;
-        let Some((_, v_c)) = terms.iter().find(|(col, _)| *col == c) else {
+        let row = matrix.rows.get(r)?;
+        let Some((_, v_c)) = row.terms.iter().find(|(col, _)| *col == c) else {
             continue;
         };
-        let g = exact::gcd_big(d, &v_c.abs());
+        let g = integer::gcd_bigint(d, &v_c.abs());
         if g == *d {
             continue;
         }
         let r_mul = d / &g;
-        let coeff_ok = terms.iter().all(|(col, v)| {
+        let coeff_ok = row.terms.iter().all(|(col, v)| {
             if *col == c {
                 (v.abs() * &r_mul) / d <= *coeff_big
             } else {
@@ -403,7 +426,7 @@ fn plan_coupled_step(
         if !coeff_ok {
             return None;
         }
-        let side_ok = match matrix.row_shapes.get(r)? {
+        let side_ok = match &row.shape {
             exact::RowShape::Equal(v)
             | exact::RowShape::AtLeast(v)
             | exact::RowShape::AtMost(v) => (v.abs() * &r_mul) <= *bound_big,
@@ -419,16 +442,16 @@ fn plan_coupled_step(
 
     let mut obj_plan = Vec::new();
     for &o in matrix.col_objs.get(c)? {
-        let terms = matrix.obj_terms.get(o)?;
-        let Some((_, v_c)) = terms.iter().find(|(col, _)| *col == c) else {
+        let obj = matrix.objs.get(o)?;
+        let Some((_, v_c)) = obj.terms.iter().find(|(col, _)| *col == c) else {
             continue;
         };
-        let g = exact::gcd_big(d, &v_c.abs());
+        let g = integer::gcd_bigint(d, &v_c.abs());
         if g == *d {
             continue;
         }
         let o_mul = d / &g;
-        let coeff_ok = terms.iter().all(|(col, v)| {
+        let coeff_ok = obj.terms.iter().all(|(col, v)| {
             if *col == c {
                 (v.abs() * &o_mul) / d <= *coeff_big
             } else {
@@ -453,13 +476,11 @@ fn apply_coupled_step(
     obj_plan: &[(usize, BigInt)],
 ) {
     for (r, r_mul) in row_plan {
-        if let Some(terms) = matrix.row_terms.get_mut(*r) {
-            for (_, v) in terms {
+        if let Some(row) = matrix.rows.get_mut(*r) {
+            for (_, v) in &mut row.terms {
                 *v *= r_mul;
             }
-        }
-        if let Some(shape) = matrix.row_shapes.get_mut(*r) {
-            match shape {
+            match &mut row.shape {
                 exact::RowShape::Equal(v)
                 | exact::RowShape::AtLeast(v)
                 | exact::RowShape::AtMost(v) => *v *= r_mul,
@@ -471,19 +492,17 @@ fn apply_coupled_step(
         }
     }
     for (o, o_mul) in obj_plan {
-        if let Some(terms) = matrix.obj_terms.get_mut(*o) {
-            for (_, v) in terms {
+        if let Some(obj) = matrix.objs.get_mut(*o) {
+            for (_, v) in &mut obj.terms {
                 *v *= o_mul;
             }
-        }
-        if let Some(mul) = matrix.obj_mul.get_mut(*o) {
-            *mul *= o_mul;
+            obj.mul *= o_mul;
         }
     }
     if let Some(rows_of_c) = matrix.col_rows.get(c) {
         for &r in rows_of_c {
-            if let Some(terms) = matrix.row_terms.get_mut(r)
-                && let Some((_, v)) = terms.iter_mut().find(|(col, _)| *col == c)
+            if let Some(row) = matrix.rows.get_mut(r)
+                && let Some((_, v)) = row.terms.iter_mut().find(|(col, _)| *col == c)
             {
                 *v /= d;
             }
@@ -491,8 +510,8 @@ fn apply_coupled_step(
     }
     if let Some(objs_of_c) = matrix.col_objs.get(c) {
         for &o in objs_of_c {
-            if let Some(terms) = matrix.obj_terms.get_mut(o)
-                && let Some((_, v)) = terms.iter_mut().find(|(col, _)| *col == c)
+            if let Some(obj) = matrix.objs.get_mut(o)
+                && let Some((_, v)) = obj.terms.iter_mut().find(|(col, _)| *col == c)
             {
                 *v /= d;
             }

@@ -31,8 +31,8 @@ pub(crate) struct PendingRow {
 #[derive(Clone, Copy)]
 pub(crate) struct ColMeta {
     pub(crate) id: simplex_column::Id,
-    pub(crate) initially_free_lower: bool,
-    pub(crate) initially_free_upper: bool,
+    pub(crate) initially_free_lower: verify::SideFreedom,
+    pub(crate) initially_free_upper: verify::SideFreedom,
 }
 
 /// Immutable solver identity, options, and optional raw coordinate rescaling map.
@@ -340,8 +340,8 @@ impl solver::LpSolver {
                     id: meta.id,
                     lower: active.lower(),
                     upper: active.upper(),
-                    free_lower: user.0.is_free(),
-                    free_upper: user.1.is_free(),
+                    free_lower: verify::SideFreedom::from_free(user.0.is_free()),
+                    free_upper: verify::SideFreedom::from_free(user.1.is_free()),
                 })
             })
             .collect()
@@ -404,8 +404,8 @@ pub(crate) fn build_engine_from_state(
         .map_err(|_| solver::LpError::Overflow)?;
         col_meta.push(ColMeta {
             id,
-            initially_free_lower: steering.lower,
-            initially_free_upper: steering.upper,
+            initially_free_lower: verify::SideFreedom::from_free(steering.lower),
+            initially_free_upper: verify::SideFreedom::from_free(steering.upper),
         });
     }
 

@@ -171,7 +171,7 @@ impl<'e> NodeIterate<'e> {
     #[must_use]
     pub fn cut_status(&self, row_ref: row_origin::RowRef) -> Option<basis::VarBasisStatus> {
         let rec = self.cuts.get(row_ref)?;
-        if rec.deactivated {
+        if rec.activity == cuts::CutActivity::Deactivated {
             return None;
         }
 
@@ -192,7 +192,7 @@ impl<'e> NodeIterate<'e> {
     #[must_use]
     pub fn cut_activity(&self, row_ref: row_origin::RowRef) -> Option<f64> {
         let rec = self.cuts.get(row_ref)?;
-        if rec.deactivated {
+        if rec.activity == cuts::CutActivity::Deactivated {
             return None;
         }
 
@@ -343,7 +343,7 @@ impl<'e> NodeTableau<'e> {
     #[must_use]
     pub fn cut_status(&self, row_ref: row_origin::RowRef) -> Option<basis::VarBasisStatus> {
         let rec = self.cuts.get(row_ref)?;
-        if rec.deactivated {
+        if rec.activity == cuts::CutActivity::Deactivated {
             return None;
         }
 
@@ -364,7 +364,7 @@ impl<'e> NodeTableau<'e> {
     #[must_use]
     pub fn cut_dual(&self, row_ref: row_origin::RowRef) -> Option<f64> {
         let rec = self.cuts.get(row_ref)?;
-        if rec.deactivated {
+        if rec.activity == cuts::CutActivity::Deactivated {
             return None;
         }
 

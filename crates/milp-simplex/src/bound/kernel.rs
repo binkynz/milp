@@ -1,553 +1,231 @@
 //! Fraction-free Gaussian elimination with Sylvester back-substitution and Hadamard's determinant bound, beside our own prime-modulus contradiction screen.
 //!
-//! In checked integers (384 bits, then 3,584 for the correction's wide pass), the right-hand sides over their common denominator, the smallest nonzero entry as pivot, eliminating only rows below the pivot and recovering unknowns by exact integer back-substitution; a dependent row with a nonzero right-hand side, an overflow or a system past 2^23 entry updates gives no solution. Hadamard's bound and the prime-residue rank screen (`kernel/screen.rs`) refuse infeasible wide-pass kernels before elimination.
+//! In checked integers (384 bits, then 3,584 for the correction's wide pass), the right-hand sides over their common denominator, the smallest nonzero entry as pivot, eliminating only rows below the pivot and recovering unknowns by exact integer back-substitution; a dependent row with a nonzero right-hand side, an overflow or a system past 2^23 entry updates gives no solution. Hadamard's bound and the prime-residue rank screen (see [`crate::bound::kernel_screen`]) refuse infeasible wide-pass kernels before elimination.
 //!
 //! # References
 //!
 //! - Erwin H. Bareiss (1968). Sylvester's identity and multistep integer-preserving Gaussian elimination. Mathematics of Computation 22(103):565-578.
 //! - Jacques Hadamard (1893). Résolution d'une question relative aux déterminants. Bulletin des Sciences Mathématiques 17:240-246.
 
-mod screen {
-    //! Hadamard determinant bound and prime-modulus contradiction screening for exact kernels.
-    //!
-    //! # References
-    //!
-    //! - Jacques Hadamard (1893). Résolution d'une question relative aux déterminants. Bulletin des Sciences Mathématiques 17:240-246.
-
-    use crate::bound::effort;
-    use crate::exact::integer;
-
-    // An upper bound on a product of squared norms, mantissa · 2^exponent, each factor rounded up to
-    // its leading 64 bits, so the bound is decided in integers alone.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) struct Hadamard {
-        mantissa: u64,
-        exponent: u32,
-    }
-
-    impl Hadamard {
-        pub(super) const ONE: Hadamard = Hadamard {
-            mantissa: 1,
-            exponent: 0,
-        };
-
-        // Whether every entry the fraction-free elimination of the integer matrix `[A | b]` forms
-        // stays inside the type: each is a minor, of magnitude at most 2^H with H the smaller of the
-        // rows' and the columns' norm products in bits, so a step's products and their difference
-        // stay below 2^(2H+1), and with the sign 2H + 2 bits, kept below the width with one to
-        // spare. A norm of zero adds nothing; a side whose squares leave the type admits nothing.
-        #[cfg(test)]
-        pub(super) fn admits<I: integer::Integer>(matrix: &[I], width: usize) -> bool {
-            let Some((row_count, words, nz_bits)) = nz_bitmap(matrix, width) else {
-                return false;
-            };
-            Hadamard::admits_indexed(matrix, &nz_bits, (row_count, width, words))
-        }
-
-        pub(super) fn admits_indexed<I: integer::Integer>(
-            matrix: &[I],
-            nz_bits: &[u64],
-            (row_count, width, words): (usize, usize, usize),
-        ) -> bool {
-            if width == 0 {
-                return false;
-            }
-            let mut row_sums: Vec<Option<I>> = vec![Some(I::ZERO); row_count];
-            let mut col_sums: Vec<Option<I>> = vec![Some(I::ZERO); width];
-            let mut rows_ok = true;
-            let mut cols_ok = true;
-            for (r, (line, bits)) in matrix.chunks(width).zip(nz_bits.chunks(words)).enumerate() {
-                for (word_idx, &word) in bits.iter().enumerate() {
-                    let mut mask = word;
-                    while mask != 0 {
-                        let bit = mask.trailing_zeros() as usize;
-                        mask &= mask - 1;
-                        let col = word_idx * 64 + bit;
-                        let Some(entry) = line.get(col) else {
-                            return false;
-                        };
-                        let Some(sq) = entry.checked_mul(entry) else {
-                            return false;
-                        };
-                        if rows_ok && let Some(slot) = row_sums.get_mut(r) {
-                            *slot = slot.and_then(|sum| sum.checked_add(&sq));
-                            if slot.is_none() {
-                                rows_ok = false;
-                            }
-                        }
-                        if cols_ok && let Some(slot) = col_sums.get_mut(col) {
-                            *slot = slot.and_then(|sum| sum.checked_add(&sq));
-                            if slot.is_none() {
-                                cols_ok = false;
-                            }
-                        }
-                        if !rows_ok && !cols_ok {
-                            return false;
-                        }
-                    }
-                }
-            }
-            let rows = if rows_ok {
-                row_sums.iter().try_fold(Hadamard::ONE, |product, sum| {
-                    product.times(Hadamard::from_sum(&(*sum)?)?)
-                })
-            } else {
-                None
-            };
-            let columns = if cols_ok {
-                col_sums.iter().try_fold(Hadamard::ONE, |product, sum| {
-                    product.times(Hadamard::from_sum(&(*sum)?)?)
-                })
-            } else {
-                None
-            };
-
-            let limit = I::BITS.saturating_sub(3);
-            [rows, columns]
-                .into_iter()
-                .flatten()
-                .any(|product| product.bits() <= limit)
-        }
-
-        #[cfg(test)]
-        pub(super) fn square<'a, I: integer::Integer + 'a>(
-            entries: impl Iterator<Item = &'a I>,
-        ) -> Option<Hadamard> {
-            let mut sum = I::ZERO;
-            for entry in entries {
-                sum = sum.checked_add(&entry.checked_mul(entry)?)?;
-            }
-            Hadamard::from_sum(&sum)
-        }
-
-        fn from_sum<I: integer::Integer>(sum: &I) -> Option<Hadamard> {
-            if *sum == I::ZERO {
-                return Some(Hadamard::ONE);
-            }
-            let exponent = sum.bit_length().saturating_sub(64);
-            let leading = u64::try_from(sum.floor_shr(exponent).to_i128()?).ok()?;
-            let rounded = u128::from(leading) + u128::from(sum.trailing_zeros() < exponent);
-            Hadamard::normalized(rounded, exponent)
-        }
-
-        pub(super) fn times(self, other: Hadamard) -> Option<Hadamard> {
-            Hadamard::normalized(
-                u128::from(self.mantissa) * u128::from(other.mantissa),
-                self.exponent.checked_add(other.exponent)?,
-            )
-        }
-
-        // value · 2^exponent with value brought to 64 bits, rounded up.
-        fn normalized(value: u128, exponent: u32) -> Option<Hadamard> {
-            let excess = (128 - value.leading_zeros()).saturating_sub(64);
-            let kept = value >> excess;
-            let dropped = value & ((1_u128 << excess) - 1);
-            let rounded = kept + u128::from(dropped != 0);
-            let exponent = exponent.checked_add(excess)?;
-            match u64::try_from(rounded) {
-                Ok(mantissa) => Some(Hadamard { mantissa, exponent }),
-                // 2^64 itself.
-                Err(_) => Some(Hadamard {
-                    mantissa: 1 << 63,
-                    exponent: exponent.checked_add(1)?,
-                }),
-            }
-        }
-
-        // The least k with the bound at most 2^k.
-        pub(super) fn bits(self) -> u32 {
-            let mantissa = 64 - self.mantissa.saturating_sub(1).leading_zeros();
-            self.exponent.saturating_add(mantissa)
-        }
-    }
-
-    // The rank of an integer matrix modulo the prime 2^61 − 1, by Gaussian elimination in u64.
-    #[derive(Clone, Copy, Debug)]
-    pub(super) struct Residue;
-
-    impl Residue {
-        pub(super) const PRIME: u64 = integer::MERSENNE_61;
-
-        // Whether `[A | b]`, rows of `width` entries with b last, has rank `width` modulo the prime:
-        // then it has rank `width` over the rationals too, more than A's `width − 1` columns can
-        // have, so A δ = b has no solution. False says nothing. `effort` gains each residue taken as
-        // an integer operation and each entry an elimination step updated as a scanned one.
-        #[cfg(test)]
-        pub(super) fn contradicts<I: integer::Integer>(
-            matrix: &[I],
-            width: usize,
-            effort: &mut effort::Effort,
-        ) -> bool {
-            let Some((row_count, words, nz_bits)) = nz_bitmap(matrix, width) else {
-                return false;
-            };
-            Residue::contradicts_indexed(matrix, &nz_bits, (row_count, width, words), effort)
-        }
-
-        pub(super) fn contradicts_indexed<I: integer::Integer>(
-            matrix: &[I],
-            nz_bits: &[u64],
-            (row_count, width, words): (usize, usize, usize),
-            effort: &mut effort::Effort,
-        ) -> bool {
-            if width == 0 || row_count < width {
-                return false;
-            }
-            effort.integer::<I>(effort::Effort::count(matrix.len()));
-            let mut rows: Vec<Vec<u64>> = vec![vec![0_u64; width]; row_count];
-            for ((line, bits), out) in matrix
-                .chunks(width)
-                .zip(nz_bits.chunks(words))
-                .zip(&mut rows)
-            {
-                for (word_idx, &word) in bits.iter().enumerate() {
-                    let mut mask = word;
-                    while mask != 0 {
-                        let bit = mask.trailing_zeros() as usize;
-                        mask &= mask - 1;
-                        let col = word_idx * 64 + bit;
-                        if let (Some(entry), Some(slot)) = (line.get(col), out.get_mut(col)) {
-                            *slot = entry.residue(Residue::PRIME);
-                        }
-                    }
-                }
-            }
-
-            let mut rank = 0;
-            let mut lead_nz: Vec<(usize, u64)> = Vec::with_capacity(width);
-            for column in 0..width {
-                let Some(found) = (rank..rows.len()).find(|&row| {
-                    rows.get(row)
-                        .and_then(|line| line.get(column))
-                        .is_some_and(|&entry| entry != 0)
-                }) else {
-                    return false;
-                };
-                rows.swap(rank, found);
-                lead_nz.clear();
-                let Some(lead) = rows.get(rank) else {
-                    return false;
-                };
-                let piv_val = lead.get(column).copied().unwrap_or(0);
-                for (col, &val) in lead.iter().enumerate().skip(column) {
-                    if val != 0 {
-                        lead_nz.push((col, val));
-                    }
-                }
-                let inverse = Residue::power(piv_val, Residue::PRIME - 2);
-                for line in rows.iter_mut().skip(rank + 1) {
-                    let factor = Residue::product(line.get(column).copied().unwrap_or(0), inverse);
-                    if factor == 0 {
-                        continue;
-                    }
-                    effort.scanned(effort::Effort::count(width));
-                    for &(col, above) in &lead_nz {
-                        if let Some(entry) = line.get_mut(col) {
-                            let less = Residue::product(factor, above);
-                            *entry = Residue::sub_mod(*entry, less);
-                        }
-                    }
-                }
-                rank += 1;
-            }
-            true
-        }
-
-        #[inline]
-        fn sub_mod(a: u64, b: u64) -> u64 {
-            if a >= b {
-                a - b
-            } else {
-                Residue::PRIME - (b - a)
-            }
-        }
-
-        #[inline]
-        fn product(a: u64, b: u64) -> u64 {
-            integer::mul_mod_mersenne(a, b)
-        }
-
-        fn power(base: u64, exponent: u64) -> u64 {
-            let mut result = 1;
-            let mut square = base;
-            let mut rest = exponent;
-            while rest > 0 {
-                if rest & 1 == 1 {
-                    result = Residue::product(result, square);
-                }
-                square = Residue::product(square, square);
-                rest >>= 1;
-            }
-            result
-        }
-    }
-
-    #[cfg(test)]
-    fn nz_bitmap<I: integer::Integer>(
-        matrix: &[I],
-        width: usize,
-    ) -> Option<(usize, usize, Vec<u64>)> {
-        if width == 0 {
-            return None;
-        }
-        let row_count = matrix.len() / width;
-        let words = width.div_ceil(64);
-        let mut nz_bits = vec![0_u64; row_count * words];
-        for (line, bits) in matrix.chunks(width).zip(nz_bits.chunks_mut(words)) {
-            for (col, entry) in line.iter().enumerate() {
-                if *entry != I::ZERO
-                    && let Some(slot) = bits.get_mut(col / 64)
-                {
-                    *slot |= 1_u64 << (col % 64);
-                }
-            }
-        }
-        Some((row_count, words, nz_bits))
-    }
-}
-
-use crate::bound::effort;
+use crate::bound::{effort, kernel_screen as screen};
 use crate::exact::integer;
 
 // The dense part of the correction's system that no singleton peels off, solved exactly. The
 // right-hand sides are brought to integers over their common denominator, and every entry after
 // a step is a minor of that integer matrix, so each division by the last pivot is exact.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Kernel;
+// rows^2 x width beyond this is refused: the elimination is dense, and a kernel this large
+// has minors far past what either width holds anyway.
+pub(crate) const LARGEST: u64 = 1 << 23;
 
-impl Kernel {
-    // rows² × width beyond this is refused: the elimination is dense, and a kernel this large
-    // has minors far past what either width holds anyway.
-    pub(crate) const LARGEST: u64 = 1 << 23;
+// δ with Σ_c a_rc δ_c = rhs_r for every row, zero off the pivot columns; none where a row
+// contradicts the others, an entry leaves the integer's range, or the system is too large.
+// `allowance` is the entry updates the caller still lets its kernels spend: a system past it
+// is refused too, and one that is eliminated takes its rows² × width from it, solved or not.
+// On the correction-only type a system whose entries Hadamard's bound does not keep inside
+// the range is refused before the elimination, its rows² × width taken all the same.
+// `effort` gains what the kernel did as it goes, so every exit keeps it: each right-hand side
+// brought to the common denominator and each solved value as a fraction operation, each entry
+// of the matrix built, read by the checks or copied with its pivot row as an integer
+// operation, the residues' steps as scanned entries, and each entry an elimination step
+// updated as the kernel's own.
+pub(crate) fn solve<I: integer::Integer>(
+    rows: &[(Vec<(u32, i64)>, integer::Fraction<I>)],
+    columns: u32,
+    (allowance, effort): (&mut u64, &mut effort::Effort),
+) -> Option<Vec<integer::Fraction<I>>> {
+    let columns = usize::try_from(columns).ok()?;
+    let width = columns.checked_add(1)?;
+    let count = u64::try_from(rows.len()).ok()?;
+    let work = count
+        .checked_mul(count)?
+        .checked_mul(u64::try_from(width).ok()?)?;
+    if work > LARGEST {
+        effort.refuse(effort::Refusal::Size);
+        return None;
+    }
+    if work > *allowance {
+        effort.refuse(effort::Refusal::Allowance);
+        return None;
+    }
+    *allowance -= work;
 
-    // δ with Σ_c a_rc δ_c = rhs_r for every row, zero off the pivot columns; none where a row
-    // contradicts the others, an entry leaves the integer's range, or the system is too large.
-    // `allowance` is the entry updates the caller still lets its kernels spend: a system past it
-    // is refused too, and one that is eliminated takes its rows² × width from it, solved or not.
-    // On the correction-only type a system whose entries Hadamard's bound does not keep inside
-    // the range is refused before the elimination, its rows² × width taken all the same.
-    // `effort` gains what the kernel did as it goes, so every exit keeps it: each right-hand side
-    // brought to the common denominator and each solved value as a fraction operation, each entry
-    // of the matrix built, read by the checks or copied with its pivot row as an integer
-    // operation, the residues' steps as scanned entries, and each entry an elimination step
-    // updated as the kernel's own.
-    pub(crate) fn solve<I: integer::Integer>(
-        rows: &[(Vec<(u32, i64)>, integer::Fraction<I>)],
-        columns: u32,
-        (allowance, effort): (&mut u64, &mut effort::Effort),
-    ) -> Option<Vec<integer::Fraction<I>>> {
-        let columns = usize::try_from(columns).ok()?;
-        let width = columns.checked_add(1)?;
-        let count = u64::try_from(rows.len()).ok()?;
-        let work = count
-            .checked_mul(count)?
-            .checked_mul(u64::try_from(width).ok()?)?;
-        if work > Kernel::LARGEST {
-            effort.refuse(effort::Refusal::Size);
+    // The right-hand sides over their least common denominator, so only that column grows
+    // with it and the coefficients' minors stay those of the system.
+    let mut common = I::ONE;
+    for (_, rhs) in rows {
+        effort.fraction::<I>(1);
+        let shared = common.gcd(&rhs.denominator())?;
+        common = common.checked_mul(&integer::Division::exact(&rhs.denominator(), &shared)?)?;
+    }
+    let words = width.div_ceil(64);
+    let mut matrix = vec![I::ZERO; rows.len().checked_mul(width)?];
+    let mut nz_bits = vec![0_u64; rows.len().checked_mul(words)?];
+    let entries = effort::Effort::count(matrix.len());
+    effort.integer::<I>(entries);
+    for ((terms, rhs), (line, bits)) in rows
+        .iter()
+        .zip(matrix.chunks_mut(width).zip(nz_bits.chunks_mut(words)))
+    {
+        for &(column, value) in terms {
+            if value == 0 {
+                continue;
+            }
+            let col = usize::try_from(column).ok()?;
+            *line.get_mut(col)? = I::from_i128(i128::from(value));
+            *bits.get_mut(col / 64)? |= 1_u64 << (col % 64);
+        }
+        let rhs_val = rhs
+            .numerator()
+            .checked_mul(&integer::Division::exact(&common, &rhs.denominator())?)?;
+        *line.last_mut()? = rhs_val;
+        if rhs_val != I::ZERO {
+            *bits.get_mut(columns / 64)? |= 1_u64 << (columns % 64);
+        }
+    }
+    if I::CORRECTION_ONLY {
+        // Hadamard's bound squares every entry, by row and by column.
+        effort.integer::<I>(entries.saturating_mul(2));
+        if !screen::Hadamard::admits_indexed(&matrix, &nz_bits, (rows.len(), width, words)) {
+            effort.refuse(effort::Refusal::Hadamard);
             return None;
         }
-        if work > *allowance {
-            effort.refuse(effort::Refusal::Allowance);
+        if screen::Residue::contradicts_indexed(
+            &matrix,
+            &nz_bits,
+            (rows.len(), width, words),
+            effort,
+        ) {
+            effort.refuse(effort::Refusal::Contradiction);
             return None;
         }
-        *allowance -= work;
+    }
 
-        // The right-hand sides over their least common denominator, so only that column grows
-        // with it and the coefficients' minors stay those of the system.
-        let mut common = I::ONE;
-        for (_, rhs) in rows {
-            effort.fraction::<I>(1);
-            let shared = common.gcd(&rhs.denominator())?;
-            common = common.checked_mul(&integer::Division::exact(&rhs.denominator(), &shared)?)?;
-        }
-        let words = width.div_ceil(64);
-        let mut matrix = vec![I::ZERO; rows.len().checked_mul(width)?];
-        let mut nz_bits = vec![0_u64; rows.len().checked_mul(words)?];
-        let entries = effort::Effort::count(matrix.len());
-        effort.integer::<I>(entries);
-        for ((terms, rhs), (line, bits)) in rows
-            .iter()
-            .zip(matrix.chunks_mut(width).zip(nz_bits.chunks_mut(words)))
-        {
-            for &(column, value) in terms {
-                if value == 0 {
-                    continue;
+    let mut previous = I::ONE;
+    let mut pivots = Vec::new();
+    let mut used = vec![false; columns];
+    let mut dead = vec![false; rows.len()];
+    let mut pivot_row = vec![I::ZERO; width];
+    let mut piv_bits = vec![0_u64; words];
+    for step in 0..rows.len() {
+        // The pivot row's copy and the search for its pivot.
+        effort.integer::<I>(effort::Effort::count(width));
+        let step_bits = nz_bits.chunks(words).nth(step)?;
+        piv_bits.copy_from_slice(step_bits);
+        let step_line = matrix.chunks(width).nth(step)?;
+        let mut chosen: Option<usize> = None;
+        for (word_idx, &word) in piv_bits.iter().enumerate() {
+            let mut mask = word;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let col = word_idx * 64 + bit;
+                let val = *step_line.get(col)?;
+                *pivot_row.get_mut(col)? = val;
+                if col < columns
+                    && !*used.get(col)?
+                    && val != I::ZERO
+                    && chosen.is_none_or(|best| {
+                        let best_val = pivot_row.get(best).copied().unwrap_or(I::ZERO);
+                        val.cmp_magnitude(&best_val) == std::cmp::Ordering::Less
+                    })
+                {
+                    chosen = Some(col);
                 }
-                let col = usize::try_from(column).ok()?;
-                *line.get_mut(col)? = I::from_i128(i128::from(value));
-                *bits.get_mut(col / 64)? |= 1_u64 << (col % 64);
-            }
-            let rhs_val = rhs
-                .numerator()
-                .checked_mul(&integer::Division::exact(&common, &rhs.denominator())?)?;
-            *line.last_mut()? = rhs_val;
-            if rhs_val != I::ZERO {
-                *bits.get_mut(columns / 64)? |= 1_u64 << (columns % 64);
             }
         }
-        if I::CORRECTION_ONLY {
-            // Hadamard's bound squares every entry, by row and by column.
-            effort.integer::<I>(entries.saturating_mul(2));
-            if !screen::Hadamard::admits_indexed(&matrix, &nz_bits, (rows.len(), width, words)) {
-                effort.refuse(effort::Refusal::Hadamard);
-                return None;
-            }
-            if screen::Residue::contradicts_indexed(
-                &matrix,
-                &nz_bits,
-                (rows.len(), width, words),
-                effort,
-            ) {
+        let Some(column) = chosen else {
+            // The row is a combination of the rows before it: consistent only with nothing left.
+            if *step_line.last()? != I::ZERO {
                 effort.refuse(effort::Refusal::Contradiction);
                 return None;
             }
-        }
+            *dead.get_mut(step)? = true;
+            continue;
+        };
 
-        let mut previous = I::ONE;
-        let mut pivots = Vec::new();
-        let mut used = vec![false; columns];
-        let mut dead = vec![false; rows.len()];
-        let mut pivot_row = vec![I::ZERO; width];
-        let mut piv_bits = vec![0_u64; words];
-        for step in 0..rows.len() {
-            // The pivot row's copy and the search for its pivot.
-            effort.integer::<I>(effort::Effort::count(width));
-            let step_bits = nz_bits.chunks(words).nth(step)?;
-            piv_bits.copy_from_slice(step_bits);
-            let step_line = matrix.chunks(width).nth(step)?;
-            let mut chosen: Option<usize> = None;
-            for (word_idx, &word) in piv_bits.iter().enumerate() {
-                let mut mask = word;
-                while mask != 0 {
-                    let bit = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let col = word_idx * 64 + bit;
-                    let val = *step_line.get(col)?;
-                    *pivot_row.get_mut(col)? = val;
-                    if col < columns
-                        && !*used.get(col)?
-                        && val != I::ZERO
-                        && chosen.is_none_or(|best| {
-                            let best_val = pivot_row.get(best).copied().unwrap_or(I::ZERO);
-                            val.cmp_magnitude(&best_val) == std::cmp::Ordering::Less
-                        })
-                    {
-                        chosen = Some(col);
-                    }
-                }
-            }
-            let Some(column) = chosen else {
-                // The row is a combination of the rows before it: consistent only with nothing left.
-                if *step_line.last()? != I::ZERO {
-                    effort.refuse(effort::Refusal::Contradiction);
-                    return None;
-                }
-                *dead.get_mut(step)? = true;
+        let pivot = *pivot_row.get(column)?;
+        let skip_prev = previous == I::ONE;
+        let skip_same = (I::CORRECTION_ONLY || pivot == I::ONE) && pivot == previous;
+        let divisor = integer::Divisor::new(&previous)?;
+        let col_word = column / 64;
+        let col_mask = 1_u64 << (column % 64);
+        for ((line, line_bits), &gone) in matrix
+            .chunks_mut(width)
+            .zip(nz_bits.chunks_mut(words))
+            .zip(dead.iter())
+            .skip(step + 1)
+        {
+            if gone {
                 continue;
+            }
+            let has_factor = (*line_bits.get(col_word)? & col_mask) != 0;
+            let factor = if has_factor {
+                *line.get(column)?
+            } else {
+                I::ZERO
             };
-
-            let pivot = *pivot_row.get(column)?;
-            let skip_prev = previous == I::ONE;
-            let skip_same = (I::CORRECTION_ONLY || pivot == I::ONE) && pivot == previous;
-            let divisor = integer::Divisor::new(&previous)?;
-            let col_word = column / 64;
-            let col_mask = 1_u64 << (column % 64);
-            for ((line, line_bits), &gone) in matrix
-                .chunks_mut(width)
-                .zip(nz_bits.chunks_mut(words))
-                .zip(dead.iter())
-                .skip(step + 1)
-            {
-                if gone {
-                    continue;
-                }
-                let has_factor = (*line_bits.get(col_word)? & col_mask) != 0;
-                let factor = if has_factor {
-                    *line.get(column)?
-                } else {
-                    I::ZERO
-                };
-                if factor == I::ZERO && pivot == previous {
-                    continue;
-                }
-                effort.kernel::<I>(effort::Effort::count(width));
-                if factor == I::ZERO {
-                    for (word_idx, word) in line_bits.iter_mut().enumerate() {
-                        let mut mask = *word;
-                        if mask == 0 {
-                            continue;
-                        }
-                        let mut updated_word = mask;
-                        while mask != 0 {
-                            let bit = mask.trailing_zeros() as usize;
-                            mask &= mask - 1;
-                            let col = word_idx * 64 + bit;
-                            let entry = line.get_mut(col)?;
-                            if *entry == I::ZERO {
-                                updated_word &= !(1_u64 << bit);
-                                continue;
-                            }
-                            if I::CORRECTION_ONLY && *entry == previous {
-                                *entry = pivot;
-                                continue;
-                            }
-                            let product = pivot.checked_mul(entry)?;
-                            let next = if skip_prev {
-                                product
-                            } else {
-                                divisor.exact_bareiss(&product)?
-                            };
-                            *entry = next;
-                            if next == I::ZERO {
-                                updated_word &= !(1_u64 << bit);
-                            }
-                        }
-                        *word = updated_word;
-                    }
-                    continue;
-                }
-                for (word_idx, (word, &p_word)) in line_bits.iter_mut().zip(&piv_bits).enumerate() {
-                    let mut mask = if skip_same { p_word } else { *word | p_word };
+            if factor == I::ZERO && pivot == previous {
+                continue;
+            }
+            effort.kernel::<I>(effort::Effort::count(width));
+            if factor == I::ZERO {
+                for (word_idx, word) in line_bits.iter_mut().enumerate() {
+                    let mut mask = *word;
                     if mask == 0 {
                         continue;
                     }
-                    let mut updated_word = *word;
+                    let mut updated_word = mask;
                     while mask != 0 {
                         let bit = mask.trailing_zeros() as usize;
                         mask &= mask - 1;
-                        let bit_flag = 1_u64 << bit;
                         let col = word_idx * 64 + bit;
                         let entry = line.get_mut(col)?;
-                        let has_above = (p_word & bit_flag) != 0;
-                        if !has_above {
-                            if *entry == I::ZERO {
-                                updated_word &= !bit_flag;
-                                continue;
-                            }
-                            if I::CORRECTION_ONLY && *entry == previous {
-                                *entry = pivot;
-                                continue;
-                            }
-                            let product = pivot.checked_mul(entry)?;
-                            let next = if skip_prev {
-                                product
-                            } else {
-                                divisor.exact_bareiss(&product)?
-                            };
-                            *entry = next;
-                            if next == I::ZERO {
-                                updated_word &= !bit_flag;
-                            }
+                        if *entry == I::ZERO {
+                            updated_word &= !(1_u64 << bit);
                             continue;
                         }
-                        let above = pivot_row.get(col)?;
-                        let product = if *entry == I::ZERO {
-                            factor.checked_mul(above)?.checked_neg()?
+                        if I::CORRECTION_ONLY && *entry == previous {
+                            *entry = pivot;
+                            continue;
+                        }
+                        let product = pivot.checked_mul(entry)?;
+                        let next = if skip_prev {
+                            product
                         } else {
-                            pivot
-                                .checked_mul(entry)?
-                                .checked_sub(&factor.checked_mul(above)?)?
+                            divisor.exact_bareiss(&product)?
                         };
+                        *entry = next;
+                        if next == I::ZERO {
+                            updated_word &= !(1_u64 << bit);
+                        }
+                    }
+                    *word = updated_word;
+                }
+                continue;
+            }
+            for (word_idx, (word, &p_word)) in line_bits.iter_mut().zip(&piv_bits).enumerate() {
+                let mut mask = if skip_same { p_word } else { *word | p_word };
+                if mask == 0 {
+                    continue;
+                }
+                let mut updated_word = *word;
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let bit_flag = 1_u64 << bit;
+                    let col = word_idx * 64 + bit;
+                    let entry = line.get_mut(col)?;
+                    let has_above = (p_word & bit_flag) != 0;
+                    if !has_above {
+                        if *entry == I::ZERO {
+                            updated_word &= !bit_flag;
+                            continue;
+                        }
+                        if I::CORRECTION_ONLY && *entry == previous {
+                            *entry = pivot;
+                            continue;
+                        }
+                        let product = pivot.checked_mul(entry)?;
                         let next = if skip_prev {
                             product
                         } else {
@@ -556,64 +234,82 @@ impl Kernel {
                         *entry = next;
                         if next == I::ZERO {
                             updated_word &= !bit_flag;
-                        } else {
-                            updated_word |= bit_flag;
                         }
-                    }
-                    *word = updated_word;
-                }
-            }
-            for (word_idx, &word) in piv_bits.iter().enumerate() {
-                let mut mask = word;
-                while mask != 0 {
-                    let bit = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let col = word_idx * 64 + bit;
-                    *pivot_row.get_mut(col)? = I::ZERO;
-                }
-            }
-            previous = pivot;
-            *used.get_mut(column)? = true;
-            pivots.push((step, column, pivot));
-        }
-
-        // Forward Bareiss leaves an upper-triangular system on the pivot columns with final
-        // determinant `previous`; back-substitution recovers `x_i = previous · common · δ_{col_i}`
-        // exactly by Sylvester's identity without updating already-pivoted rows across non-pivot
-        // columns.
-        let denominator = previous.checked_mul(&common)?;
-        let mut scaled_x = vec![I::ZERO; pivots.len()];
-        for idx in (0..pivots.len()).rev() {
-            let &(step, _, piv) = pivots.get(idx)?;
-            let line = matrix.chunks(width).nth(step)?;
-            let rhs = *line.last()?;
-            let x_val = if idx + 1 == pivots.len() {
-                rhs
-            } else {
-                let mut acc = previous.checked_mul(&rhs)?;
-                for (&(_, col_j, _), &x_j) in
-                    pivots.get(idx + 1..)?.iter().zip(scaled_x.get(idx + 1..)?)
-                {
-                    if x_j == I::ZERO {
                         continue;
                     }
-                    let coeff = *line.get(col_j)?;
-                    if coeff == I::ZERO {
-                        continue;
+                    let above = pivot_row.get(col)?;
+                    let product = if *entry == I::ZERO {
+                        factor.checked_mul(above)?.checked_neg()?
+                    } else {
+                        pivot
+                            .checked_mul(entry)?
+                            .checked_sub(&factor.checked_mul(above)?)?
+                    };
+                    let next = if skip_prev {
+                        product
+                    } else {
+                        divisor.exact_bareiss(&product)?
+                    };
+                    *entry = next;
+                    if next == I::ZERO {
+                        updated_word &= !bit_flag;
+                    } else {
+                        updated_word |= bit_flag;
                     }
-                    acc = acc.checked_sub(&coeff.checked_mul(&x_j)?)?;
                 }
-                integer::Division::exact(&acc, &piv)?
-            };
-            *scaled_x.get_mut(idx)? = x_val;
+                *word = updated_word;
+            }
         }
-        let mut solution = vec![integer::Fraction::ZERO; columns];
-        for (&(_, column, _), x_val) in pivots.iter().zip(scaled_x) {
-            effort.fraction::<I>(1);
-            *solution.get_mut(column)? = integer::Fraction::new(x_val, denominator)?;
+        for (word_idx, &word) in piv_bits.iter().enumerate() {
+            let mut mask = word;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let col = word_idx * 64 + bit;
+                *pivot_row.get_mut(col)? = I::ZERO;
+            }
         }
-        Some(solution)
+        previous = pivot;
+        *used.get_mut(column)? = true;
+        pivots.push((step, column, pivot));
     }
+
+    // Forward Bareiss leaves an upper-triangular system on the pivot columns with final
+    // determinant `previous`; back-substitution recovers `x_i = previous · common · δ_{col_i}`
+    // exactly by Sylvester's identity without updating already-pivoted rows across non-pivot
+    // columns.
+    let denominator = previous.checked_mul(&common)?;
+    let mut scaled_x = vec![I::ZERO; pivots.len()];
+    for idx in (0..pivots.len()).rev() {
+        let &(step, _, piv) = pivots.get(idx)?;
+        let line = matrix.chunks(width).nth(step)?;
+        let rhs = *line.last()?;
+        let x_val = if idx + 1 == pivots.len() {
+            rhs
+        } else {
+            let mut acc = previous.checked_mul(&rhs)?;
+            for (&(_, col_j, _), &x_j) in
+                pivots.get(idx + 1..)?.iter().zip(scaled_x.get(idx + 1..)?)
+            {
+                if x_j == I::ZERO {
+                    continue;
+                }
+                let coeff = *line.get(col_j)?;
+                if coeff == I::ZERO {
+                    continue;
+                }
+                acc = acc.checked_sub(&coeff.checked_mul(&x_j)?)?;
+            }
+            integer::Division::exact(&acc, &piv)?
+        };
+        *scaled_x.get_mut(idx)? = x_val;
+    }
+    let mut solution = vec![integer::Fraction::ZERO; columns];
+    for (&(_, column, _), x_val) in pivots.iter().zip(scaled_x) {
+        effort.fraction::<I>(1);
+        *solution.get_mut(column)? = integer::Fraction::new(x_val, denominator)?;
+    }
+    Some(solution)
 }
 
 #[cfg(test)]
@@ -623,8 +319,7 @@ mod tests {
     use milp_exact::integer::Integer as _;
     use milp_exact::{integer, vast, wide};
 
-    use super::screen;
-    use crate::bound::{effort, kernel};
+    use crate::bound::{effort, kernel, kernel_screen as screen};
     use crate::counter;
 
     type Fraction = integer::Fraction<wide::Wide>;
@@ -830,16 +525,13 @@ mod tests {
     #[test]
     fn a_square_system_is_solved_and_a_contradiction_refused() {
         let one = |value: i128| Fraction::integer(wide::Wide::from_i128(value));
-        let solved = kernel::Kernel::solve(
+        let solved = kernel::solve(
             &[
                 (vec![(0, 2), (1, 1)], one(3)),
                 (vec![(0, 1), (1, 3)], one(4)),
             ],
             2,
-            (
-                &mut { kernel::Kernel::LARGEST },
-                &mut effort::Effort::default(),
-            ),
+            (&mut { kernel::LARGEST }, &mut effort::Effort::default()),
         )
         .unwrap();
         assert_eq!(solved, vec![one(1), one(1)]);
@@ -849,13 +541,10 @@ mod tests {
             (vec![(0, 2), (1, 2)], one(3)),
         ];
         assert_eq!(
-            kernel::Kernel::solve(
+            kernel::solve(
                 &contradiction,
                 2,
-                (
-                    &mut { kernel::Kernel::LARGEST },
-                    &mut effort::Effort::default()
-                )
+                (&mut { kernel::LARGEST }, &mut effort::Effort::default())
             ),
             None
         );
@@ -873,11 +562,7 @@ mod tests {
         ];
         let mut eff = effort::Effort::default();
         assert_eq!(
-            kernel::Kernel::solve(
-                &contradiction,
-                2,
-                (&mut { kernel::Kernel::LARGEST }, &mut eff)
-            ),
+            kernel::solve(&contradiction, 2, (&mut { kernel::LARGEST }, &mut eff)),
             None
         );
         // Two right-hand sides to the common denominator; six entries built and two pivot rows
@@ -888,7 +573,7 @@ mod tests {
 
         let mut untouched = effort::Effort::default();
         assert_eq!(
-            kernel::Kernel::solve(&contradiction, 2, (&mut 11, &mut untouched)),
+            kernel::solve(&contradiction, 2, (&mut 11, &mut untouched)),
             None
         );
         assert_eq!(untouched.operations(), 0);
@@ -909,14 +594,14 @@ mod tests {
         // Two rows over two columns and the right-hand side: 2 × 2 × 3 entry updates.
         let mut allowance = 11;
         assert_eq!(
-            kernel::Kernel::solve(&system, 2, (&mut allowance, &mut effort::Effort::default())),
+            kernel::solve(&system, 2, (&mut allowance, &mut effort::Effort::default())),
             None
         );
         assert_eq!(allowance, 11);
 
         let mut allowance = 20;
         assert_eq!(
-            kernel::Kernel::solve(&system, 2, (&mut allowance, &mut effort::Effort::default())),
+            kernel::solve(&system, 2, (&mut allowance, &mut effort::Effort::default())),
             Some(vec![one(1), one(1)])
         );
         assert_eq!(allowance, 8);
@@ -924,24 +609,18 @@ mod tests {
 
     #[test]
     fn a_dense_kernel_past_384_bits_is_solved_only_by_the_correction_only_type() {
-        let narrow = kernel::Kernel::solve(
+        let narrow = kernel::solve(
             &dense::<wide::Wide>(10),
             10,
-            (
-                &mut { kernel::Kernel::LARGEST },
-                &mut effort::Effort::default(),
-            ),
+            (&mut { kernel::LARGEST }, &mut effort::Effort::default()),
         );
         assert_eq!(narrow, None);
 
         let system = dense::<vast::Vast>(10);
-        let solution = kernel::Kernel::solve(
+        let solution = kernel::solve(
             &system,
             10,
-            (
-                &mut { kernel::Kernel::LARGEST },
-                &mut effort::Effort::default(),
-            ),
+            (&mut { kernel::LARGEST }, &mut effort::Effort::default()),
         )
         .unwrap();
         for (terms, rhs) in &system {
@@ -964,13 +643,10 @@ mod tests {
     #[test]
     fn a_kernel_hadamard_puts_past_3584_bits_is_refused_before_its_work_but_charged() {
         let system = dense::<vast::Vast>(56);
-        let mut allowance = kernel::Kernel::LARGEST;
+        let mut allowance = kernel::LARGEST;
         let mut eff = effort::Effort::default();
-        assert_eq!(
-            kernel::Kernel::solve(&system, 56, (&mut allowance, &mut eff)),
-            None
-        );
-        assert_eq!(allowance, kernel::Kernel::LARGEST - 56 * 56 * 57);
+        assert_eq!(kernel::solve(&system, 56, (&mut allowance, &mut eff)), None);
+        assert_eq!(allowance, kernel::LARGEST - 56 * 56 * 57);
         assert_eq!(eff.refusal(), Some(effort::Refusal::Hadamard));
     }
 
@@ -981,7 +657,7 @@ mod tests {
         let system = dense::<wide::Wide>(205);
         let mut eff = effort::Effort::default();
         assert_eq!(
-            kernel::Kernel::solve(&system, 205, (&mut { u64::MAX }, &mut eff)),
+            kernel::solve(&system, 205, (&mut { u64::MAX }, &mut eff)),
             None
         );
         assert_eq!(eff.operations(), 0);
@@ -1095,7 +771,7 @@ mod tests {
                 })
                 .collect();
 
-            match kernel::Kernel::solve(&system, columns, (&mut { kernel::Kernel::LARGEST }, &mut effort::Effort::default())) {
+            match kernel::solve(&system, columns, (&mut { kernel::LARGEST }, &mut effort::Effort::default())) {
                 Some(solution) => {
                     prop_assert_eq!(solution.len(), width);
                     for (row, (_, rhs)) in dense.iter().zip(&system) {
@@ -1169,13 +845,10 @@ mod tests {
             ),
         ];
 
-        let sol = kernel::Kernel::solve(
+        let sol = kernel::solve(
             &system,
             10,
-            (
-                &mut { kernel::Kernel::LARGEST },
-                &mut effort::Effort::default(),
-            ),
+            (&mut { kernel::LARGEST }, &mut effort::Effort::default()),
         )
         .expect("consistent wide rank-deficient system must solve");
         assert_eq!(sol.len(), 10);
@@ -1192,13 +865,10 @@ mod tests {
         let mut inconsistent = system;
         inconsistent.get_mut(3).unwrap().1 = frac(14, 3);
         assert!(
-            kernel::Kernel::solve(
+            kernel::solve(
                 &inconsistent,
                 10,
-                (
-                    &mut { kernel::Kernel::LARGEST },
-                    &mut effort::Effort::default()
-                )
+                (&mut { kernel::LARGEST }, &mut effort::Effort::default())
             )
             .is_none()
         );

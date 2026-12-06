@@ -19,16 +19,37 @@ use crate::{cut, exact, separate, settings};
 const STRICT_TOL: f64 = 1e-9;
 
 #[derive(Clone, Copy)]
-struct ImpliedCandidate {
+enum BinaryValue {
+    Zero,
+    One,
+}
+
+#[derive(Clone, Copy)]
+struct BinaryTrigger {
+    binary: model_col::Id,
+    when: BinaryValue,
+}
+
+#[derive(Clone, Copy)]
+struct BoundTarget {
     col: model_col::Id,
     side: domain::Side,
-    binary: model_col::Id,
-    when_one: bool,
     implied_val: i64,
     global_end: i64,
+}
+
+#[derive(Clone, Copy)]
+struct CandidateMeta {
     support_row: Option<model_row::Id>,
     validity: validity::Validity,
     score: f64,
+}
+
+#[derive(Clone, Copy)]
+struct ImpliedCandidate {
+    trigger: BinaryTrigger,
+    target: BoundTarget,
+    meta: CandidateMeta,
 }
 
 /// Separates violated implied-bound, probing, and variable-upper-bound inequalities from
@@ -97,14 +118,19 @@ pub fn separate(env: &separate::SeparationEnv<'_>) -> separate::SeparationResult
         let Some(joined) = env.scope.validity.join(rec.validity) else {
             continue;
         };
-        for (when_one, imp_opt) in [(true, rec.when_one), (false, rec.when_zero)] {
+        for (when, imp_opt) in [
+            (BinaryValue::One, rec.when_one),
+            (BinaryValue::Zero, rec.when_zero),
+        ] {
             let Some(imp) = imp_opt else {
                 continue;
             };
             collect_implication_candidate(
                 env,
-                rec.antecedent,
-                when_one,
+                BinaryTrigger {
+                    binary: rec.antecedent,
+                    when,
+                },
                 imp,
                 rec.support_row,
                 joined,
@@ -162,12 +188,18 @@ pub fn separate(env: &separate::SeparationEnv<'_>) -> separate::SeparationResult
                 }
             }
             graph::ProbingBranchOutcome::Tightened => {
-                let when_one = probe.fixed_value == 1;
+                let when = if probe.fixed_value == 1 {
+                    BinaryValue::One
+                } else {
+                    BinaryValue::Zero
+                };
                 for &imp in &probe.implied {
                     collect_implication_candidate(
                         env,
-                        probe.binary,
-                        when_one,
+                        BinaryTrigger {
+                            binary: probe.binary,
+                            when,
+                        },
                         imp,
                         None,
                         joined,
@@ -184,13 +216,15 @@ pub fn separate(env: &separate::SeparationEnv<'_>) -> separate::SeparationResult
     for ((_, side), mut candidates) in by_side {
         candidates.sort_by(|l, r| match side {
             domain::Side::Upper => l
+                .meta
                 .score
-                .total_cmp(&r.score)
-                .then_with(|| l.binary.cmp(&r.binary)),
+                .total_cmp(&r.meta.score)
+                .then_with(|| l.trigger.binary.cmp(&r.trigger.binary)),
             domain::Side::Lower => r
+                .meta
                 .score
-                .total_cmp(&l.score)
-                .then_with(|| l.binary.cmp(&r.binary)),
+                .total_cmp(&l.meta.score)
+                .then_with(|| l.trigger.binary.cmp(&r.trigger.binary)),
         });
         if per_side == settings::ImpliedPerSide::Tightest {
             candidates.truncate(1);
@@ -220,14 +254,13 @@ pub fn separate(env: &separate::SeparationEnv<'_>) -> separate::SeparationResult
 
 fn collect_implication_candidate(
     env: &separate::SeparationEnv<'_>,
-    binary: model_col::Id,
-    when_one: bool,
+    trigger: BinaryTrigger,
     imp: graph::BoundImplication,
     support_row: Option<model_row::Id>,
     scope: validity::Validity,
     by_side: &mut BTreeMap<(model_col::Id, domain::Side), Vec<ImpliedCandidate>>,
 ) {
-    if imp.column == binary {
+    if imp.column == trigger.binary {
         return;
     }
     let Some(col_sides) = env.relaxation.col_sides.get(imp.column.slot()) else {
@@ -246,7 +279,7 @@ fn collect_implication_candidate(
     let y_val = env
         .relaxation
         .point
-        .get(binary.slot())
+        .get(trigger.binary.slot())
         .copied()
         .unwrap_or(0.0);
     let x_val = env
@@ -255,7 +288,10 @@ fn collect_implication_candidate(
         .get(imp.column.slot())
         .copied()
         .unwrap_or(0.0);
-    let false_by = if when_one { 1.0 - y_val } else { y_val };
+    let false_by = match trigger.when {
+        BinaryValue::One => 1.0 - y_val,
+        BinaryValue::Zero => y_val,
+    };
     let beta = imp.value as f64;
     let score = beta + (end as f64 - beta) * false_by;
     let broken = match imp.side {
@@ -267,15 +303,18 @@ fn collect_implication_candidate(
             .entry((imp.column, imp.side))
             .or_default()
             .push(ImpliedCandidate {
-                col: imp.column,
-                side: imp.side,
-                binary,
-                when_one,
-                implied_val: imp.value,
-                global_end: end,
-                support_row,
-                validity: scope,
-                score,
+                trigger,
+                target: BoundTarget {
+                    col: imp.column,
+                    side: imp.side,
+                    implied_val: imp.value,
+                    global_end: end,
+                },
+                meta: CandidateMeta {
+                    support_row,
+                    validity: scope,
+                    score,
+                },
             });
     }
 }
@@ -284,34 +323,41 @@ fn build_implication_cut(
     env: &separate::SeparationEnv<'_>,
     cand: ImpliedCandidate,
 ) -> Option<cut::Cut> {
-    let end = i128::from(cand.global_end);
-    let imp = i128::from(cand.implied_val);
-    let (terms, upper) = match (cand.side, cand.when_one) {
-        (domain::Side::Upper, true) => {
+    let end = i128::from(cand.target.global_end);
+    let imp = i128::from(cand.target.implied_val);
+    let (terms, upper) = match (cand.target.side, cand.trigger.when) {
+        (domain::Side::Upper, BinaryValue::One) => {
             let delta = end.checked_sub(imp)?;
-            ([(cand.col, 1_i128), (cand.binary, delta)], end)
+            (
+                [(cand.target.col, 1_i128), (cand.trigger.binary, delta)],
+                end,
+            )
         }
-        (domain::Side::Upper, false) => {
-            let delta = imp.checked_sub(end)?;
-            ([(cand.col, 1_i128), (cand.binary, delta)], imp)
-        }
-        (domain::Side::Lower, true) => {
+        (domain::Side::Upper, BinaryValue::Zero) => {
             let delta = imp.checked_sub(end)?;
             (
-                [(cand.col, -1_i128), (cand.binary, delta)],
+                [(cand.target.col, 1_i128), (cand.trigger.binary, delta)],
+                imp,
+            )
+        }
+        (domain::Side::Lower, BinaryValue::One) => {
+            let delta = imp.checked_sub(end)?;
+            (
+                [(cand.target.col, -1_i128), (cand.trigger.binary, delta)],
                 end.checked_neg()?,
             )
         }
-        (domain::Side::Lower, false) => {
+        (domain::Side::Lower, BinaryValue::Zero) => {
             let delta = end.checked_sub(imp)?;
             (
-                [(cand.col, -1_i128), (cand.binary, delta)],
+                [(cand.target.col, -1_i128), (cand.trigger.binary, delta)],
                 imp.checked_neg()?,
             )
         }
     };
     let deriv = exact::Derivation::new(terms, upper)?;
     let rows = cand
+        .meta
         .support_row
         .and_then(|row| {
             let row_def = env.model.problem.rows().get(row)?;
@@ -319,9 +365,9 @@ fn build_implication_cut(
             let coeff = row_def
                 .terms()
                 .iter()
-                .find(|&&(c, _)| c == cand.col)
+                .find(|&&(c, _)| c == cand.target.col)
                 .map(|&(_, a)| a)?;
-            let same_sense = match cand.side {
+            let same_sense = match cand.target.side {
                 domain::Side::Upper => coeff > 0,
                 domain::Side::Lower => coeff < 0,
             };
@@ -337,11 +383,11 @@ fn build_implication_cut(
         })
         .unwrap_or_default();
     let cols = vec![(
-        cut::ColumnPremise::new(cand.col, cand.side, cand.global_end),
+        cut::ColumnPremise::new(cand.target.col, cand.target.side, cand.target.global_end),
         1_i128,
     )];
     let proof = cut::CutProof::combined(
-        cand.validity,
+        cand.meta.validity,
         cut::CombinedProof::new(rows, cols, 1, cut::RoundMode::Exact),
     );
 

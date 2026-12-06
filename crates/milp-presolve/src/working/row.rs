@@ -1,3 +1,5 @@
+//! Mutable working constraint rows, side openness state, and exact variable locks.
+
 use milp_core::domain;
 use milp_core::model::{column, row};
 
@@ -31,7 +33,9 @@ impl Locks {
         self.up
     }
 
-    pub(crate) fn add_term(&mut self, coeff: i64, has_lower: bool, has_upper: bool) {
+    pub(crate) fn add_term(&mut self, coeff: i64, lower_bound: SideBound, upper_bound: SideBound) {
+        let has_lower = lower_bound == SideBound::Present;
+        let has_upper = upper_bound == SideBound::Present;
         if coeff > 0 {
             if has_lower {
                 self.down = self.down.saturating_add(1);
@@ -50,41 +54,76 @@ impl Locks {
     }
 }
 
+/// Presence of a finite lower or upper constraint side when tallying column locks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SideBound {
+    Absent,
+    Present,
+}
+
+impl SideBound {
+    pub(crate) const fn from_present(is_present: bool) -> Self {
+        if is_present {
+            Self::Present
+        } else {
+            Self::Absent
+        }
+    }
+}
+
+/// Bound openness of a single variable side inside presolve working state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SideFreedom {
+    #[default]
+    Bounded,
+    Free,
+}
+
+impl SideFreedom {
+    pub(crate) const fn from_open(is_open: bool) -> Self {
+        if is_open { Self::Free } else { Self::Bounded }
+    }
+
+    pub(crate) const fn is_free(self) -> bool {
+        matches!(self, Self::Free)
+    }
+}
+
 /// Tracks whether a column's original domain endpoints are free (`+/- infinity`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Open {
-    lower: bool,
-    upper: bool,
+    lower: SideFreedom,
+    upper: SideFreedom,
 }
 
 impl Open {
-    pub(crate) const fn new(lower: bool, upper: bool) -> Self {
+    pub(crate) const fn new(lower: SideFreedom, upper: SideFreedom) -> Self {
         Self { lower, upper }
     }
 
     pub(crate) fn from_column(col: &column::Column) -> Self {
         Self {
-            lower: col.lower().is_free(),
-            upper: col.upper().is_free(),
+            lower: SideFreedom::from_open(col.lower().is_free()),
+            upper: SideFreedom::from_open(col.upper().is_free()),
         }
     }
 
     pub(crate) const fn is_lower_open(self) -> bool {
-        self.lower
+        self.lower.is_free()
     }
 
     pub(crate) const fn is_upper_open(self) -> bool {
-        self.upper
+        self.upper.is_free()
     }
 
     pub(crate) const fn both_bounded(self) -> bool {
-        !self.lower && !self.upper
+        !self.lower.is_free() && !self.upper.is_free()
     }
 
     pub(crate) fn close(&mut self, side: domain::Side) {
         match side {
-            domain::Side::Lower => self.lower = false,
-            domain::Side::Upper => self.upper = false,
+            domain::Side::Lower => self.lower = SideFreedom::Bounded,
+            domain::Side::Upper => self.upper = SideFreedom::Bounded,
         }
     }
 }

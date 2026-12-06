@@ -28,6 +28,27 @@ pub(crate) struct Matrix {
     pub(crate) substitutions: Vec<map::Substitution>,
 }
 
+/// Whether a column was upgraded to integer by defining-equality implied-integrality analysis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImpliedStatus {
+    Original,
+    Implied,
+}
+
+/// Whether a column began with at least one unbounded side subject to free-side steering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SteeringStatus {
+    Bounded,
+    Steered,
+}
+
+/// Canonical parallel column merge group tracked inside [`MergeLog`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MergeRun {
+    pub(crate) head: u32,
+    pub(crate) members: Vec<map::RunMember>,
+}
+
 /// Column domain state, integrality, cost flags, and constraint locks.
 #[derive(Clone, Debug)]
 pub(crate) struct Columns {
@@ -36,7 +57,7 @@ pub(crate) struct Columns {
     pub(crate) kinds: Vec<column::Integrality>,
     pub(crate) costs: Vec<objective::Cost>,
     pub(crate) substituted: Vec<Option<usize>>,
-    pub(crate) implied_integral: Vec<bool>,
+    pub(crate) implied_integral: Vec<ImpliedStatus>,
     pub(crate) locks: Vec<row::Locks>,
 }
 
@@ -46,21 +67,39 @@ pub(crate) struct Guards {
     pub(crate) protected: protected::Protected,
     pub(crate) objective_levels: Vec<Vec<usize>>,
     pub(crate) level_offsets: Vec<i128>,
-    pub(crate) steered: Vec<bool>,
+    pub(crate) steered: Vec<SteeringStatus>,
 }
 
-/// Deterministic reduction journal, parallel merge runs, work counter, and contradiction state.
+/// Recorded postsolve log entries, accumulated deterministic work, and any contradiction.
 #[derive(Clone, Debug)]
-pub(crate) struct Journal {
+pub(crate) struct RecordLog {
     pub(crate) records: Vec<record::Record>,
-    pub(crate) runs: Vec<(u32, Vec<(column::Id, i64, Option<(u32, i64)>)>)>,
+    pub(crate) work: u64,
+    pub(crate) contradiction: Option<outcome::Contradiction>,
+}
+
+/// Parallel column/row merge tracking and column fixing attributions.
+#[derive(Clone, Debug)]
+pub(crate) struct MergeLog {
+    pub(crate) runs: Vec<MergeRun>,
     pub(crate) merged_into: Vec<Option<(u32, i64)>>,
     pub(crate) joined_rows: Vec<Option<u32>>,
     pub(crate) fixed_reasons: Vec<Option<record::Fixing>>,
+}
+
+/// Pending dirty rows and rewritten row queue for fixpoint cleanups.
+#[derive(Clone, Debug)]
+pub(crate) struct DirtyQueue {
     pub(crate) rewritten: Vec<u32>,
     pub(crate) dirty_rows: BTreeSet<u32>,
-    pub(crate) work: u64,
-    pub(crate) contradiction: Option<outcome::Contradiction>,
+}
+
+/// Deterministic reduction journal decomposed into log, merge attributions, and dirty queue.
+#[derive(Clone, Debug)]
+pub(crate) struct Journal {
+    pub(crate) log: RecordLog,
+    pub(crate) merges: MergeLog,
+    pub(crate) dirty: DirtyQueue,
 }
 
 /// Mutable exact integer presolve state decomposed into four orthogonal sub-structs.
@@ -88,7 +127,11 @@ impl Working {
         for (_, listed) in problem.columns().iter() {
             boxes.push(listed.domain_bounds());
             let open = row::Open::from_column(listed);
-            steered.push(open.is_lower_open() || open.is_upper_open());
+            steered.push(if open.is_lower_open() || open.is_upper_open() {
+                SteeringStatus::Steered
+            } else {
+                SteeringStatus::Bounded
+            });
             opens.push(open);
             kinds.push(listed.integrality());
         }
@@ -146,7 +189,7 @@ impl Working {
                 kinds,
                 costs,
                 substituted: vec![None; num_cols],
-                implied_integral: vec![false; num_cols],
+                implied_integral: vec![ImpliedStatus::Original; num_cols],
                 locks: vec![row::Locks::default(); num_cols],
             },
             guards: Guards {
@@ -156,15 +199,21 @@ impl Working {
                 steered,
             },
             journal: Journal {
-                records: Vec::new(),
-                runs: Vec::new(),
-                merged_into: vec![None; num_cols],
-                joined_rows: vec![None; num_rows],
-                fixed_reasons: vec![None; num_cols],
-                rewritten: Vec::new(),
-                dirty_rows,
-                work: 0,
-                contradiction: None,
+                log: RecordLog {
+                    records: Vec::new(),
+                    work: 0,
+                    contradiction: None,
+                },
+                merges: MergeLog {
+                    runs: Vec::new(),
+                    merged_into: vec![None; num_cols],
+                    joined_rows: vec![None; num_rows],
+                    fixed_reasons: vec![None; num_cols],
+                },
+                dirty: DirtyQueue {
+                    rewritten: Vec::new(),
+                    dirty_rows,
+                },
             },
         };
         working.recompute_locks();
@@ -173,7 +222,7 @@ impl Working {
     }
 
     pub(crate) fn charge(&mut self, work: u64) {
-        self.journal.work = self.journal.work.saturating_add(work);
+        self.journal.log.work = self.journal.log.work.saturating_add(work);
     }
 
     pub(crate) fn is_substituted(&self, col_slot: u32) -> bool {
@@ -186,12 +235,12 @@ impl Working {
     pub(crate) fn is_merged(&self, col_slot: u32) -> bool {
         usize::try_from(col_slot)
             .ok()
-            .and_then(|idx| self.journal.merged_into.get(idx))
+            .and_then(|idx| self.journal.merges.merged_into.get(idx))
             .is_some_and(Option::is_some)
     }
 
     pub(crate) fn is_merged_head(&self, col_slot: u32) -> bool {
-        self.journal.runs.iter().any(|&(h, _)| h == col_slot)
+        self.journal.merges.runs.iter().any(|r| r.head == col_slot)
     }
 
     pub(crate) fn is_eliminated(&self, col_slot: u32) -> bool {
@@ -230,8 +279,8 @@ impl Working {
             if listed.liveness() != row::Liveness::Live {
                 continue;
             }
-            let has_lo = listed.lower().is_some();
-            let has_hi = listed.upper().is_some();
+            let has_lo = row::SideBound::from_present(listed.lower().is_some());
+            let has_hi = row::SideBound::from_present(listed.upper().is_some());
             for &(col_slot, coeff) in listed.terms() {
                 if let Ok(idx) = usize::try_from(col_slot)
                     && let Some(lock) = self.columns.locks.get_mut(idx)
@@ -244,8 +293,8 @@ impl Working {
     }
 
     pub(crate) fn record_contradiction(&mut self, contradiction: outcome::Contradiction) {
-        if self.journal.contradiction.is_none() {
-            self.journal.contradiction = Some(contradiction);
+        if self.journal.log.contradiction.is_none() {
+            self.journal.log.contradiction = Some(contradiction);
         }
     }
 
@@ -254,7 +303,7 @@ impl Working {
             && let Some(inc) = self.matrix.by_column.get(idx)
         {
             for &(row_slot, _) in inc {
-                self.journal.dirty_rows.insert(row_slot);
+                self.journal.dirty.dirty_rows.insert(row_slot);
             }
         }
     }

@@ -1,3 +1,5 @@
+//! Working objective coefficients, level offsets, and substitution cost patches.
+
 use std::collections::BTreeMap;
 
 use milp_core::domain;

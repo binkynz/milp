@@ -82,8 +82,8 @@ impl Ray {
         }
 
         // A view's reading, which counts nothing, as its comment says.
-        let mut allowance = kernel::Kernel::LARGEST;
-        let solved = kernel::Kernel::solve(
+        let mut allowance = kernel::LARGEST;
+        let solved = kernel::solve(
             &equations,
             u32::try_from(basic.len()).ok()?,
             (&mut allowance, &mut effort::Effort::default()),

@@ -9,6 +9,21 @@ use crate::model::{
 use crate::space::{lazy, validity};
 use crate::{domain, raw, scale};
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+struct Formulation {
+    columns: column::Columns,
+    rows: row::Rows,
+    indicators: indicator::Indicators,
+    objectives: objective::Objectives,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+struct Metadata {
+    tie: tie::Order,
+    priorities: priority::Order,
+    annotations: annotation::Annotations,
+}
+
 /// Immutable mixed-integer linear program shared by all solver layers.
 ///
 /// Holds columns, linear rows, indicator records, objectives/levels, tie-breaking order, branching
@@ -16,13 +31,8 @@ use crate::{domain, raw, scale};
 /// families.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MipProblem {
-    columns: column::Columns,
-    rows: row::Rows,
-    indicators: indicator::Indicators,
-    objectives: objective::Objectives,
-    tie: tie::Order,
-    priorities: priority::Order,
-    annotations: annotation::Annotations,
+    formulation: Formulation,
+    metadata: Metadata,
     keys: key::Keys,
     families: lazy::Families,
 }
@@ -39,13 +49,17 @@ impl MipProblem {
         annotations: annotation::Annotations,
     ) -> MipProblem {
         MipProblem {
-            columns,
-            rows,
-            indicators,
-            objectives,
-            tie,
-            priorities,
-            annotations,
+            formulation: Formulation {
+                columns,
+                rows,
+                indicators,
+                objectives,
+            },
+            metadata: Metadata {
+                tie,
+                priorities,
+                annotations,
+            },
             keys: key::Keys::default(),
             families: lazy::Families::default(),
         }
@@ -131,7 +145,7 @@ impl MipProblem {
     /// Attaches opaque caller [`key::Keys`] to the problem, returning [`Error::Keys`] unless they
     /// are empty or have one entry per column and per row.
     pub fn keyed(self, keys: key::Keys) -> Result<MipProblem, Error> {
-        if !keys.fits(self.columns.len(), self.rows.len()) {
+        if !keys.fits(self.formulation.columns.len(), self.formulation.rows.len()) {
             return Err(Error::Keys);
         }
 
@@ -142,7 +156,7 @@ impl MipProblem {
     /// disjoint support and owned sets, returning [`Error::Families`] otherwise.
     #[must_use = "returns the updated problem or a family-validation error"]
     pub fn with_families(self, families: lazy::Families) -> Result<MipProblem, Error> {
-        let held = |id: &column::Id| self.columns.get(*id).is_some();
+        let held = |id: &column::Id| self.formulation.columns.get(*id).is_some();
         let named = families.iter().all(|family| {
             family.support().iter().all(held)
                 && family.owned().iter().all(held)
@@ -167,7 +181,8 @@ impl MipProblem {
     /// all integer.
     pub fn family_integral(&self, id: lazy::Id) -> bool {
         let integer = |col: &column::Id| {
-            self.columns
+            self.formulation
+                .columns
                 .get(*col)
                 .is_some_and(|col| col.integrality() == column::Integrality::Integer)
         };
@@ -189,37 +204,37 @@ impl MipProblem {
 
     /// Returns the problem's column table.
     pub fn columns(&self) -> &column::Columns {
-        &self.columns
+        &self.formulation.columns
     }
 
     /// Returns the problem's row table.
     pub fn rows(&self) -> &row::Rows {
-        &self.rows
+        &self.formulation.rows
     }
 
     /// Returns the problem's indicator records.
     pub fn indicators(&self) -> &indicator::Indicators {
-        &self.indicators
+        &self.formulation.indicators
     }
 
     /// Returns the problem's objectives and lexicographic levels.
     pub fn objectives(&self) -> &objective::Objectives {
-        &self.objectives
+        &self.formulation.objectives
     }
 
     /// Returns the problem's tie-breaking order.
     pub fn tie(&self) -> &tie::Order {
-        &self.tie
+        &self.metadata.tie
     }
 
     /// Returns the problem's branching priority order.
     pub fn priorities(&self) -> &priority::Order {
-        &self.priorities
+        &self.metadata.priorities
     }
 
     /// Returns the problem's steering annotations.
     pub fn annotations(&self) -> &annotation::Annotations {
-        &self.annotations
+        &self.metadata.annotations
     }
 
     /// Returns the problem's opaque caller keys.
@@ -229,7 +244,7 @@ impl MipProblem {
 
     /// Returns `true` iff every column has finite lower and upper bounds.
     pub fn boxed(&self) -> bool {
-        self.columns.free() == 0
+        self.formulation.columns.free() == 0
     }
 
     /// Computes steering box bounds for each column (finite bounds preserved; free sides given
@@ -237,7 +252,8 @@ impl MipProblem {
     pub fn steering_bounds(&self) -> Vec<Result<domain::Bounds, domain::DomainError>> {
         let steering = Steering::of(self);
 
-        self.columns
+        self.formulation
+            .columns
             .iter()
             .map(|(id, listed)| steering.bounds(id, listed))
             .collect()
@@ -460,9 +476,11 @@ fn maybe_add_level_row(
 mod tests {
     use std::sync::Arc;
 
-    use crate::domain;
+    use milp_exact::{decimal, number};
+
     use crate::model::{builder, column, key, level, problem, row};
     use crate::space::{lazy, point};
+    use crate::{check, domain, raw, scale};
 
     // Three columns on [0, 4] and the rows given, each `x_i + x_j <= 5` by its pair of column slots,
     // minimising the first column.
@@ -615,345 +633,328 @@ mod tests {
         }
     }
 
-    mod steering_tests {
-        use crate::domain;
-        use crate::model::{builder, column, level, problem, row};
-
-        // A free column and one on [0, 4], with the rows given over them and the free column's cost.
-        fn free(rows: &[(i64, i64, domain::Range)]) -> problem::MipProblem {
-            let mut built = builder::Builder::new();
-            let free = column::Column::sided(
-                column::Side::Free,
-                column::Side::Free,
-                column::Integrality::Continuous,
+    // A free column and one on [0, 4], with the rows given over them and the free column's cost.
+    fn free(rows: &[(i64, i64, domain::Range)]) -> problem::MipProblem {
+        let mut built = builder::Builder::new();
+        let free = column::Column::sided(
+            column::Side::Free,
+            column::Side::Free,
+            column::Integrality::Continuous,
+        )
+        .unwrap();
+        let x = built.sided(free).unwrap();
+        let y = built
+            .column(
+                domain::Bounds::new(0, 4).unwrap(),
+                column::Integrality::Integer,
             )
             .unwrap();
-            let x = built.sided(free).unwrap();
-            let y = built
-                .column(
-                    domain::Bounds::new(0, 4).unwrap(),
-                    column::Integrality::Integer,
-                )
-                .unwrap();
-            for (slot, (on_x, on_y, range)) in rows.iter().enumerate() {
-                built
-                    .row(
-                        [(x, *on_x), (y, *on_y)]
-                            .into_iter()
-                            .filter(|(_, value)| *value != 0)
-                            .collect(),
-                        *range,
-                        row::Origin::Model(row::Tag::new(slot as u32)),
-                    )
-                    .unwrap();
-            }
-            let objective = built.objective(vec![(x, 1)]).unwrap();
-            built
-                .level(level::Level::new(
-                    objective,
-                    0,
-                    Some(1),
-                    level::Rule::Exact,
-                    None,
-                    level::Position::Last,
-                ))
-                .unwrap();
-
-            built.build()
-        }
-
-        #[test]
-        fn a_problem_with_a_free_side_is_not_boxed() {
-            let problem = free(&[(1, 1, domain::Range::AtMost(5))]);
-
-            assert!(!problem.boxed());
-            assert_eq!(problem.columns().free(), 2);
-        }
-
-        #[test]
-        fn a_free_side_steers_at_the_largest_power_of_two_its_rows_leave() {
-            let limit = domain::Bounds::LIMIT;
-            // The finite term takes 2^32 of the limit, so the free column's box is 2^52.
-            let wide = free(&[(1, 1 << 30, domain::Range::AtMost(5))]);
-            let steering = problem::Steering::of(&wide);
-            let (x, listed) = wide.columns().iter().next().unwrap();
-
-            assert_eq!(
-                steering.bounds(x, listed),
-                domain::Bounds::new(-(limit >> 1), limit >> 1)
-            );
-
-            // A coefficient of a million leaves 2^53 / 10^6, whose power of two is 2^33.
-            let narrow = free(&[(1_000_000, 0, domain::Range::AtMost(5))]);
-            let steering = problem::Steering::of(&narrow);
-            let (x, listed) = narrow.columns().iter().next().unwrap();
-            assert_eq!(
-                steering.bounds(x, listed),
-                domain::Bounds::new(-(1 << 33), 1 << 33)
-            );
-        }
-
-        #[test]
-        fn a_finite_column_keeps_its_box_beside_a_free_one() {
-            let problem = free(&[(1, 1, domain::Range::AtMost(5))]);
-            let steering = problem::Steering::of(&problem);
-            let (y, listed) = problem.columns().iter().nth(1).unwrap();
-
-            assert_eq!(steering.bounds(y, listed), Ok(listed.bounds()));
-        }
-
-        // A column with the sides given in one row at 2^40 every box meets, which leaves 2^13 per unit
-        // less the column's finite side.
-        fn half(
-            lower: column::Side,
-            upper: column::Side,
-        ) -> (problem::MipProblem, problem::Steering) {
-            let mut built = builder::Builder::new();
-            let column =
-                column::Column::sided(lower, upper, column::Integrality::Continuous).unwrap();
-            let x = built.sided(column).unwrap();
+        for (slot, (on_x, on_y, range)) in rows.iter().enumerate() {
             built
                 .row(
-                    vec![(x, 1 << 40)],
-                    domain::Range::AtLeast(-domain::Bounds::LIMIT),
-                    row::Origin::Model(row::Tag::new(0)),
+                    [(x, *on_x), (y, *on_y)]
+                        .into_iter()
+                        .filter(|(_, value)| *value != 0)
+                        .collect(),
+                    *range,
+                    row::Origin::Model(row::Tag::new(slot as u32)),
                 )
                 .unwrap();
-            let objective = built.objective(vec![(x, 1)]).unwrap();
-            built
-                .level(level::Level::new(
-                    objective,
-                    0,
-                    Some(1),
-                    level::Rule::Exact,
-                    None,
-                    level::Position::Last,
-                ))
-                .unwrap();
-            let problem = built.build();
-            let steering = problem::Steering::of(&problem);
-
-            (problem, steering)
         }
+        let objective = built.objective(vec![(x, 1)]).unwrap();
+        built
+            .level(level::Level::new(
+                objective,
+                0,
+                Some(1),
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
 
-        #[test]
-        fn a_free_side_beside_a_finite_side_past_its_limit_keeps_a_width_its_way() {
-            // A finite side of 8,000 leaves 192, so the limit is 128, and the box runs 128 past that side.
-            let (problem, steering) = half(column::Side::Free, column::Side::Finite(-8000));
-            let (x, listed) = problem.columns().iter().next().unwrap();
-            assert_eq!(
-                steering.bounds(x, listed),
-                domain::Bounds::new(-8128, -8000)
-            );
-
-            let (problem, steering) = half(column::Side::Finite(8000), column::Side::Free);
-            let (x, listed) = problem.columns().iter().next().unwrap();
-            assert_eq!(steering.bounds(x, listed), domain::Bounds::new(8000, 8128));
-
-            // A finite side of 3 leaves 8,189, so the limit is 4,096, inside which the side lies.
-            let (problem, steering) = half(column::Side::Free, column::Side::Finite(3));
-            let (x, listed) = problem.columns().iter().next().unwrap();
-            assert_eq!(steering.bounds(x, listed), domain::Bounds::new(-4096, 3));
-        }
+        built.build()
     }
 
-    mod from_scaled_spec_tests {
-        use milp_exact::{decimal, number};
+    #[test]
+    fn a_problem_with_a_free_side_is_not_boxed() {
+        let problem = free(&[(1, 1, domain::Range::AtMost(5))]);
 
-        use crate::model::{column, level, problem, row};
-        use crate::{check, domain, raw, scale};
+        assert!(!problem.boxed());
+        assert_eq!(problem.columns().free(), 2);
+    }
 
-        fn dec(s: &str) -> decimal::Decimal {
-            s.parse().unwrap()
-        }
+    #[test]
+    fn a_free_side_steers_at_the_largest_power_of_two_its_rows_leave() {
+        let limit = domain::Bounds::LIMIT;
+        // The finite term takes 2^32 of the limit, so the free column's box is 2^52.
+        let wide = free(&[(1, 1 << 30, domain::Range::AtMost(5))]);
+        let steering = problem::Steering::of(&wide);
+        let (x, listed) = wide.columns().iter().next().unwrap();
 
-        #[test]
-        fn from_scaled_spec_converts_fractional_maximize_and_mixed_integrality() {
-            let cols = vec![
-                raw::RawColumn::new(
-                    "x",
-                    raw::RawVarKind::Continuous,
-                    raw::RawBounds::new(Some(dec("0.25")), Some(dec("2.5"))),
-                ),
-                raw::RawColumn::new("y", raw::RawVarKind::Integer, raw::RawBounds::binary()),
-            ];
-            let rows = vec![raw::RawRow::at_most(
-                "r0",
-                vec![(0, dec("0.5")), (1, dec("1.5"))],
-                dec("2.25"),
-            )];
-            let objs = vec![raw::RawObjective::new(
-                "obj",
-                raw::RawSense::Maximize,
-                vec![(0, dec("3.5")), (1, dec("7"))],
-                dec("1.25"),
-            )];
-            let raw_model = raw::RawModel::new("frac_max", cols, rows, objs).unwrap();
-            let spec = scale::ExactScaler::exact().scale(&raw_model, None).unwrap();
+        assert_eq!(
+            steering.bounds(x, listed),
+            domain::Bounds::new(-(limit >> 1), limit >> 1)
+        );
 
-            let problem = problem::MipProblem::from_scaled_spec(&spec).unwrap();
-            assert!(problem.boxed());
-            assert_eq!(problem.columns().len(), spec.columns.len());
-            assert_eq!(problem.rows().len(), spec.rows.len());
+        // A coefficient of a million leaves 2^53 / 10^6, whose power of two is 2^33.
+        let narrow = free(&[(1_000_000, 0, domain::Range::AtMost(5))]);
+        let steering = problem::Steering::of(&narrow);
+        let (x, listed) = narrow.columns().iter().next().unwrap();
+        assert_eq!(
+            steering.bounds(x, listed),
+            domain::Bounds::new(-(1 << 33), 1 << 33)
+        );
+    }
 
-            for ((_, prob_col), spec_col) in problem.columns().iter().zip(&spec.columns) {
-                let expected_kind = match spec_col.kind {
-                    raw::RawVarKind::Integer => column::Integrality::Integer,
-                    raw::RawVarKind::Continuous => column::Integrality::Continuous,
-                };
-                assert_eq!(prob_col.integrality(), expected_kind);
-                assert_eq!(prob_col.domain_bounds(), spec_col.bounds);
-            }
-            for ((idx, prob_row), spec_row) in problem.rows().iter().zip(&spec.rows) {
-                assert_eq!(prob_row.domain_range(), spec_row.range);
-                assert_eq!(
-                    prob_row.origin(),
-                    row::Origin::Model(row::Tag::new(idx.get()))
-                );
-            }
+    #[test]
+    fn a_finite_column_keeps_its_box_beside_a_free_one() {
+        let problem = free(&[(1, 1, domain::Range::AtMost(5))]);
+        let steering = problem::Steering::of(&problem);
+        let (y, listed) = problem.columns().iter().nth(1).unwrap();
 
-            assert_eq!(problem.objectives().objectives().len(), 1);
-            let (_, lvl) = problem.objectives().levels().next().unwrap();
-            assert_eq!(lvl.offset(), 0);
-            assert_eq!(lvl.grid(), None);
-            assert_eq!(lvl.rule(), level::Rule::Exact);
-            assert_eq!(lvl.row(), None);
-            assert_eq!(lvl.position(), level::Position::Last);
+        assert_eq!(steering.bounds(y, listed), Ok(listed.bounds()));
+    }
 
-            let orig_pt = vec![
-                number::Rational::new(3, 2).unwrap(),
-                number::Rational::one(),
-            ];
-            let scaled_pt = spec.rescale.scale_primal(&orig_pt).unwrap();
-            let raw_vals =
-                check::check_raw(&raw_model, &orig_pt, check::CheckMode::Integral).unwrap();
-            let prob_vals =
-                check::check_problem(&problem, &scaled_pt, check::CheckMode::Integral).unwrap();
-            assert_eq!(
-                spec.rescale
-                    .unscale_objective(0, prob_vals.first().unwrap())
-                    .unwrap(),
-                *raw_vals.first().unwrap()
-            );
-        }
-
-        #[test]
-        fn from_scaled_spec_preserves_free_sides_and_steering_metadata() {
-            let cols = vec![
-                raw::RawColumn::new("x1", raw::RawVarKind::Continuous, raw::RawBounds::free()),
-                raw::RawColumn::new(
-                    "x2",
-                    raw::RawVarKind::Continuous,
-                    raw::RawBounds::new(Some(dec("0")), Some(dec("300000000"))),
-                ),
-            ];
-            let rows = vec![raw::RawRow::at_least(
-                "big_rhs",
-                vec![(0, dec("100000000")), (1, dec("10000000"))],
-                dec("20000000010000000"),
-            )];
-            let raw_model = raw::RawModel::new(
-                "big",
-                cols,
-                rows,
-                vec![raw::RawObjective::minimize("obj", vec![(0, dec("1"))])],
+    // A column with the sides given in one row at 2^40 every box meets, which leaves 2^13 per unit
+    // less the column's finite side.
+    fn half(lower: column::Side, upper: column::Side) -> (problem::MipProblem, problem::Steering) {
+        let mut built = builder::Builder::new();
+        let column = column::Column::sided(lower, upper, column::Integrality::Continuous).unwrap();
+        let x = built.sided(column).unwrap();
+        built
+            .row(
+                vec![(x, 1 << 40)],
+                domain::Range::AtLeast(-domain::Bounds::LIMIT),
+                row::Origin::Model(row::Tag::new(0)),
             )
             .unwrap();
-            let spec = scale::ExactScaler::exact().scale(&raw_model, None).unwrap();
+        let objective = built.objective(vec![(x, 1)]).unwrap();
+        built
+            .level(level::Level::new(
+                objective,
+                0,
+                Some(1),
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+        let problem = built.build();
+        let steering = problem::Steering::of(&problem);
 
-            let problem = problem::MipProblem::from_scaled_spec(&spec).unwrap();
-            let expected_free: usize = spec
-                .columns
-                .iter()
-                .map(|c| usize::from(c.lower_side.is_free()) + usize::from(c.upper_side.is_free()))
-                .sum();
-            assert!(!problem.boxed());
-            assert_eq!(problem.columns().free(), expected_free);
+        (problem, steering)
+    }
 
-            for ((_, prob_col), spec_col) in problem.columns().iter().zip(&spec.columns) {
-                assert_eq!(prob_col.lower().is_free(), spec_col.lower_side.is_free());
-                assert_eq!(prob_col.upper().is_free(), spec_col.upper_side.is_free());
-            }
+    #[test]
+    fn a_free_side_beside_a_finite_side_past_its_limit_keeps_a_width_its_way() {
+        // A finite side of 8,000 leaves 192, so the limit is 128, and the box runs 128 past that side.
+        let (problem, steering) = half(column::Side::Free, column::Side::Finite(-8000));
+        let (x, listed) = problem.columns().iter().next().unwrap();
+        assert_eq!(
+            steering.bounds(x, listed),
+            domain::Bounds::new(-8128, -8000)
+        );
 
-            assert!(problem.steering_bounds().iter().all(Result::is_ok));
-        }
+        let (problem, steering) = half(column::Side::Finite(8000), column::Side::Free);
+        let (x, listed) = problem.columns().iter().next().unwrap();
+        assert_eq!(steering.bounds(x, listed), domain::Bounds::new(8000, 8128));
 
-        #[test]
-        fn from_scaled_spec_derives_integer_grid_and_lexicographic_level_rows() {
-            let cols = vec![
-                raw::RawColumn::new("x", raw::RawVarKind::Integer, raw::RawBounds::binary()),
-                raw::RawColumn::new(
-                    "y",
-                    raw::RawVarKind::Integer,
-                    raw::RawBounds::new(Some(dec("0")), Some(dec("5"))),
-                ),
-            ];
-            let rows = vec![raw::RawRow::at_least(
-                "r0",
-                vec![(0, dec("1")), (1, dec("1"))],
-                dec("1"),
-            )];
-            let objs = vec![
-                raw::RawObjective::minimize("p0", vec![(0, dec("4")), (1, dec("6"))]),
-                raw::RawObjective::minimize("p1", vec![(0, dec("1")), (1, dec("-3"))]),
-            ];
-            let raw_model = raw::RawModel::new("lex", cols, rows, objs).unwrap();
-            let spec = scale::ExactScaler::exact().scale(&raw_model, None).unwrap();
+        // A finite side of 3 leaves 8,189, so the limit is 4,096, inside which the side lies.
+        let (problem, steering) = half(column::Side::Free, column::Side::Finite(3));
+        let (x, listed) = problem.columns().iter().next().unwrap();
+        assert_eq!(steering.bounds(x, listed), domain::Bounds::new(-4096, 3));
+    }
 
-            let problem = problem::MipProblem::from_scaled_spec(&spec).unwrap();
-            assert_eq!(problem.objectives().objectives().len(), 2);
-            let levels: Vec<_> = problem.objectives().levels().collect();
-            assert_eq!(levels.len(), 2);
+    fn dec(s: &str) -> decimal::Decimal {
+        s.parse().unwrap()
+    }
 
-            let (l0_id, l0) = *levels.first().unwrap();
-            let (_, l1) = *levels.get(1).unwrap();
-            assert_eq!(l0.position(), level::Position::Earlier);
-            assert_eq!(l0.grid(), Some(2));
-            assert_eq!(l0.offset(), 0);
-            assert_eq!(l0.rule(), level::Rule::Exact);
-            let hold_row_id = l0.row().expect("earlier finite level should have hold row");
-            let hold_row = problem.rows().get(hold_row_id).unwrap();
-            assert_eq!(hold_row.origin(), row::Origin::Level(l0_id));
-            assert_eq!(hold_row.domain_range(), domain::Range::AtMost(34));
-
-            assert_eq!(l1.position(), level::Position::Last);
-            assert_eq!(l1.grid(), Some(1));
-            assert_eq!(l1.row(), None);
-        }
-
-        #[test]
-        fn from_scaled_spec_handles_empty_objectives_and_rejects_invalid_specs() {
-            let cols = vec![raw::RawColumn::new(
+    #[test]
+    fn from_scaled_spec_converts_fractional_maximize_and_mixed_integrality() {
+        let cols = vec![
+            raw::RawColumn::new(
                 "x",
-                raw::RawVarKind::Integer,
-                raw::RawBounds::binary(),
-            )];
-            let rows = vec![raw::RawRow::at_most("r", vec![(0, dec("1"))], dec("1"))];
-            let raw_model = raw::RawModel::new("feas", cols, rows, Vec::new()).unwrap();
-            let spec = scale::ExactScaler::exact().scale(&raw_model, None).unwrap();
+                raw::RawVarKind::Continuous,
+                raw::RawBounds::new(Some(dec("0.25")), Some(dec("2.5"))),
+            ),
+            raw::RawColumn::new("y", raw::RawVarKind::Integer, raw::RawBounds::binary()),
+        ];
+        let rows = vec![raw::RawRow::at_most(
+            "r0",
+            vec![(0, dec("0.5")), (1, dec("1.5"))],
+            dec("2.25"),
+        )];
+        let objs = vec![raw::RawObjective::new(
+            "obj",
+            raw::RawSense::Maximize,
+            vec![(0, dec("3.5")), (1, dec("7"))],
+            dec("1.25"),
+        )];
+        let raw_model = raw::RawModel::new("frac_max", cols, rows, objs).unwrap();
+        let spec = scale::ExactScaler::exact().scale(&raw_model, None).unwrap();
 
-            let problem = problem::MipProblem::from_scaled_spec(&spec).unwrap();
-            assert!(problem.objectives().objectives().is_empty());
-            assert_eq!(problem.objectives().levels().count(), 0);
+        let problem = problem::MipProblem::from_scaled_spec(&spec).unwrap();
+        assert!(problem.boxed());
+        assert_eq!(problem.columns().len(), spec.columns.len());
+        assert_eq!(problem.rows().len(), spec.rows.len());
 
-            let mut bad_col = spec.clone();
-            bad_col
-                .rows
-                .first_mut()
-                .unwrap()
-                .terms
-                .push((99, domain::Coefficient::new(1).unwrap()));
+        for ((_, prob_col), spec_col) in problem.columns().iter().zip(&spec.columns) {
+            let expected_kind = match spec_col.kind {
+                raw::RawVarKind::Integer => column::Integrality::Integer,
+                raw::RawVarKind::Continuous => column::Integrality::Continuous,
+            };
+            assert_eq!(prob_col.integrality(), expected_kind);
+            assert_eq!(prob_col.domain_bounds(), spec_col.bounds);
+        }
+        for ((idx, prob_row), spec_row) in problem.rows().iter().zip(&spec.rows) {
+            assert_eq!(prob_row.domain_range(), spec_row.range);
             assert_eq!(
-                problem::MipProblem::from_scaled_spec(&bad_col),
-                Err(problem::Error::Engine)
-            );
-
-            let mut unreachable = spec;
-            unreachable.rows.first_mut().unwrap().range = domain::Range::AtLeast(5);
-            assert_eq!(
-                problem::MipProblem::from_scaled_spec(&unreachable),
-                Err(problem::Error::Unreachable)
+                prob_row.origin(),
+                row::Origin::Model(row::Tag::new(idx.get()))
             );
         }
+
+        assert_eq!(problem.objectives().objectives().len(), 1);
+        let (_, lvl) = problem.objectives().levels().next().unwrap();
+        assert_eq!(lvl.offset(), 0);
+        assert_eq!(lvl.grid(), None);
+        assert_eq!(lvl.rule(), level::Rule::Exact);
+        assert_eq!(lvl.row(), None);
+        assert_eq!(lvl.position(), level::Position::Last);
+
+        let orig_pt = vec![
+            number::Rational::new(3, 2).unwrap(),
+            number::Rational::one(),
+        ];
+        let scaled_pt = spec.rescale.scale_primal(&orig_pt).unwrap();
+        let raw_vals = check::check_raw(&raw_model, &orig_pt, check::CheckMode::Integral).unwrap();
+        let prob_vals =
+            check::check_problem(&problem, &scaled_pt, check::CheckMode::Integral).unwrap();
+        assert_eq!(
+            spec.rescale
+                .unscale_objective(0, prob_vals.first().unwrap())
+                .unwrap(),
+            *raw_vals.first().unwrap()
+        );
+    }
+
+    #[test]
+    fn from_scaled_spec_preserves_free_sides_and_steering_metadata() {
+        let cols = vec![
+            raw::RawColumn::new("x1", raw::RawVarKind::Continuous, raw::RawBounds::free()),
+            raw::RawColumn::new(
+                "x2",
+                raw::RawVarKind::Continuous,
+                raw::RawBounds::new(Some(dec("0")), Some(dec("300000000"))),
+            ),
+        ];
+        let rows = vec![raw::RawRow::at_least(
+            "big_rhs",
+            vec![(0, dec("100000000")), (1, dec("10000000"))],
+            dec("20000000010000000"),
+        )];
+        let raw_model = raw::RawModel::new(
+            "big",
+            cols,
+            rows,
+            vec![raw::RawObjective::minimize("obj", vec![(0, dec("1"))])],
+        )
+        .unwrap();
+        let spec = scale::ExactScaler::exact().scale(&raw_model, None).unwrap();
+
+        let problem = problem::MipProblem::from_scaled_spec(&spec).unwrap();
+        let expected_free: usize = spec
+            .columns
+            .iter()
+            .map(|c| usize::from(c.lower_side.is_free()) + usize::from(c.upper_side.is_free()))
+            .sum();
+        assert!(!problem.boxed());
+        assert_eq!(problem.columns().free(), expected_free);
+
+        for ((_, prob_col), spec_col) in problem.columns().iter().zip(&spec.columns) {
+            assert_eq!(prob_col.lower().is_free(), spec_col.lower_side.is_free());
+            assert_eq!(prob_col.upper().is_free(), spec_col.upper_side.is_free());
+        }
+
+        assert!(problem.steering_bounds().iter().all(Result::is_ok));
+    }
+
+    #[test]
+    fn from_scaled_spec_derives_integer_grid_and_lexicographic_level_rows() {
+        let cols = vec![
+            raw::RawColumn::new("x", raw::RawVarKind::Integer, raw::RawBounds::binary()),
+            raw::RawColumn::new(
+                "y",
+                raw::RawVarKind::Integer,
+                raw::RawBounds::new(Some(dec("0")), Some(dec("5"))),
+            ),
+        ];
+        let rows = vec![raw::RawRow::at_least(
+            "r0",
+            vec![(0, dec("1")), (1, dec("1"))],
+            dec("1"),
+        )];
+        let objs = vec![
+            raw::RawObjective::minimize("p0", vec![(0, dec("4")), (1, dec("6"))]),
+            raw::RawObjective::minimize("p1", vec![(0, dec("1")), (1, dec("-3"))]),
+        ];
+        let raw_model = raw::RawModel::new("lex", cols, rows, objs).unwrap();
+        let spec = scale::ExactScaler::exact().scale(&raw_model, None).unwrap();
+
+        let problem = problem::MipProblem::from_scaled_spec(&spec).unwrap();
+        assert_eq!(problem.objectives().objectives().len(), 2);
+        let levels: Vec<_> = problem.objectives().levels().collect();
+        assert_eq!(levels.len(), 2);
+
+        let (l0_id, l0) = *levels.first().unwrap();
+        let (_, l1) = *levels.get(1).unwrap();
+        assert_eq!(l0.position(), level::Position::Earlier);
+        assert_eq!(l0.grid(), Some(2));
+        assert_eq!(l0.offset(), 0);
+        assert_eq!(l0.rule(), level::Rule::Exact);
+        let hold_row_id = l0.row().expect("earlier finite level should have hold row");
+        let hold_row = problem.rows().get(hold_row_id).unwrap();
+        assert_eq!(hold_row.origin(), row::Origin::Level(l0_id));
+        assert_eq!(hold_row.domain_range(), domain::Range::AtMost(34));
+
+        assert_eq!(l1.position(), level::Position::Last);
+        assert_eq!(l1.grid(), Some(1));
+        assert_eq!(l1.row(), None);
+    }
+
+    #[test]
+    fn from_scaled_spec_handles_empty_objectives_and_rejects_invalid_specs() {
+        let cols = vec![raw::RawColumn::new(
+            "x",
+            raw::RawVarKind::Integer,
+            raw::RawBounds::binary(),
+        )];
+        let rows = vec![raw::RawRow::at_most("r", vec![(0, dec("1"))], dec("1"))];
+        let raw_model = raw::RawModel::new("feas", cols, rows, Vec::new()).unwrap();
+        let spec = scale::ExactScaler::exact().scale(&raw_model, None).unwrap();
+
+        let problem = problem::MipProblem::from_scaled_spec(&spec).unwrap();
+        assert!(problem.objectives().objectives().is_empty());
+        assert_eq!(problem.objectives().levels().count(), 0);
+
+        let mut bad_col = spec.clone();
+        bad_col
+            .rows
+            .first_mut()
+            .unwrap()
+            .terms
+            .push((99, domain::Coefficient::new(1).unwrap()));
+        assert_eq!(
+            problem::MipProblem::from_scaled_spec(&bad_col),
+            Err(problem::Error::Engine)
+        );
+
+        let mut unreachable = spec;
+        unreachable.rows.first_mut().unwrap().range = domain::Range::AtLeast(5);
+        assert_eq!(
+            problem::MipProblem::from_scaled_spec(&unreachable),
+            Err(problem::Error::Unreachable)
+        );
     }
 }

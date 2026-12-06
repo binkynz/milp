@@ -1,6 +1,6 @@
 //! Basis LU factorisation with Forrest-Tomlin updates.
 //!
-//! Logical pivot order instead of permuting storage; typed rebuild reasons; single-use spike handoff (`factor/scratch.rs`); skips output tidying on `Purpose::Edge` solves; a product-form test oracle.
+//! Logical pivot order instead of permuting storage; typed rebuild reasons; single-use spike handoff; skips output tidying on `Purpose::Edge` solves; a product-form test oracle.
 //!
 //! # References
 //!
@@ -15,9 +15,9 @@ mod lower;
 pub(crate) mod policy;
 pub(crate) mod reach;
 pub(crate) mod route;
-mod scratch;
 mod submatrix;
 mod upper;
+mod upper_table;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -87,7 +87,7 @@ impl Factor {
             },
             workspace: Workspace {
                 elimination: elimination::Elimination::new(rows, structurals),
-                scratch: scratch::Scratch::new(rows),
+                scratch: Scratch::new(rows),
                 queue: reach::Queue::new(),
             },
             schedule: Schedule {
@@ -104,7 +104,7 @@ impl Factor {
     pub(crate) fn grow(&mut self, rows: u32) {
         self.workspace.elimination =
             elimination::Elimination::new(rows, self.workspace.elimination.structurals());
-        self.workspace.scratch = scratch::Scratch::new(rows);
+        self.workspace.scratch = Scratch::new(rows);
         self.schedule.density.resize(rows);
     }
 
@@ -589,8 +589,74 @@ struct Factors {
 #[derive(Clone, Debug, PartialEq)]
 struct Workspace {
     elimination: elimination::Elimination,
-    scratch: scratch::Scratch,
+    scratch: Scratch,
     queue: reach::Queue,
+}
+
+// Reusable FTRAN/BTRAN work vectors and single-use spike handoff.
+#[derive(Clone, Debug, PartialEq)]
+struct Scratch {
+    rows: scattered::Scattered<slot::Row>,
+    positions: scattered::Scattered<slot::Position>,
+    spike: Vec<(slot::Row, f64)>,
+    held: Held,
+}
+
+impl Scratch {
+    fn new(rows: u32) -> Scratch {
+        Scratch {
+            rows: scattered::Scattered::new(rows),
+            positions: scattered::Scattered::new(rows),
+            spike: Vec::new(),
+            held: Held::Nothing,
+        }
+    }
+
+    fn rows(&mut self) -> &mut scattered::Scattered<slot::Row> {
+        &mut self.rows
+    }
+
+    fn positions(&mut self) -> &mut scattered::Scattered<slot::Position> {
+        &mut self.positions
+    }
+
+    // Only the latest FTRAN's spike may be used, and only once.
+    fn keep_spike(&mut self) -> Result<(), invariant::Error> {
+        self.rows.tidy();
+        self.rows.copy_entries_into(&mut self.spike)?;
+        self.held = Held::Spike;
+        Ok(())
+    }
+
+    fn discard_spike(&mut self) {
+        self.held = Held::Nothing;
+    }
+
+    fn take_spike(
+        &mut self,
+    ) -> Result<
+        (
+            &[(slot::Row, f64)],
+            &mut scattered::Scattered<slot::Position>,
+        ),
+        invariant::Error,
+    > {
+        if self.held != Held::Spike {
+            return Err(invariant::Error {
+                at: "scratch::take_spike without a kept spike",
+            });
+        }
+
+        self.held = Held::Nothing;
+        Ok((&self.spike, &mut self.positions))
+    }
+}
+
+// Whether the scratch holds a spike the next update may take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    Spike,
+    Nothing,
 }
 
 // Refactorisation policy, hypersparse routing density, and row extent.

@@ -234,16 +234,8 @@ fn detects_infeasibility_and_passes_replay_and_minimal_chain()
     let outcome::Outcome::Infeasible(inf) = out else {
         return Err("expected Infeasible outcome".into());
     };
-    assert!(replay::Replay::check(
-        &mip,
-        inf.records(),
-        &inf.contradiction()
-    ));
-    assert!(replay::Replay::check(
-        &mip,
-        inf.chain(),
-        &inf.contradiction()
-    ));
+    assert!(replay::check(&mip, inf.records(), &inf.contradiction()));
+    assert!(replay::check(&mip, inf.chain(), &inf.contradiction()));
     assert!(inf.chain().len() <= inf.records().len());
 
     // Probing two-branch contradiction: `x0 => x1 = 1`, `~x0 => x1 = 1`, `x1 + x2 >= 2`, `x1 + x2 <= 0`.
@@ -277,16 +269,8 @@ fn detects_infeasibility_and_passes_replay_and_minimal_chain()
     let outcome::Outcome::Infeasible(inf2) = out2 else {
         return Err("expected second problem Infeasible".into());
     };
-    assert!(replay::Replay::check(
-        &mip2,
-        inf2.records(),
-        &inf2.contradiction()
-    ));
-    assert!(replay::Replay::check(
-        &mip2,
-        inf2.chain(),
-        &inf2.contradiction()
-    ));
+    assert!(replay::check(&mip2, inf2.records(), &inf2.contradiction()));
+    assert!(replay::check(&mip2, inf2.chain(), &inf2.contradiction()));
 
     Ok(())
 }
@@ -481,8 +465,8 @@ proptest! {
         ) {
             outcome::Outcome::Infeasible(inf) => {
                 prop_assert!(orig_opt.is_none());
-                prop_assert!(replay::Replay::check(&mip, inf.records(), &inf.contradiction()));
-                prop_assert!(replay::Replay::check(&mip, inf.chain(), &inf.contradiction()));
+                prop_assert!(replay::check(&mip, inf.records(), &inf.contradiction()));
+                prop_assert!(replay::check(&mip, inf.chain(), &inf.contradiction()));
             }
             outcome::Outcome::Unchanged(_) => {}
             outcome::Outcome::Reduced(reduced) => {

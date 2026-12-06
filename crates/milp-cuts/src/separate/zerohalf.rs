@@ -17,11 +17,32 @@ const MAX_SETS: usize = 64;
 const MIN_EFFICACY: f64 = 1e-4;
 const MIN_ELIM_BUDGET: u64 = 4_096;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RhsParity {
+    Even,
+    Odd,
+}
+
+impl RhsParity {
+    fn from_rem(rem: i128) -> Self {
+        if rem == 1 { Self::Odd } else { Self::Even }
+    }
+
+    fn toggle(&mut self, other: Self) {
+        if other == Self::Odd {
+            *self = match *self {
+                Self::Even => Self::Odd,
+                Self::Odd => Self::Even,
+            };
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ParityRow {
     cols: BTreeSet<usize>,
     bases: BTreeSet<usize>,
-    rhs_odd: bool,
+    rhs_parity: RhsParity,
     slack: f64,
 }
 
@@ -179,7 +200,7 @@ pub fn separate(
         parity_rows.push(ParityRow {
             cols,
             bases: bases_set,
-            rhs_odd: rhs.rem_euclid(2) == 1,
+            rhs_parity: RhsParity::from_rem(rhs.rem_euclid(2)),
             slack: slack + excluded_dist,
         });
     }
@@ -191,7 +212,7 @@ pub fn separate(
 
     // Collect singletons already having empty odd-column set and odd RHS.
     for row in &active_rows {
-        if row.cols.is_empty() && row.rhs_odd && row.slack < 1.0 - 1e-6 {
+        if row.cols.is_empty() && row.rhs_parity == RhsParity::Odd && row.slack < 1.0 - 1e-6 {
             let set: Vec<usize> = row.bases.iter().copied().collect();
             if seen_sets.insert(set.clone()) {
                 candidate_sets.push(set);
@@ -231,9 +252,9 @@ pub fn separate(
             }
             xor_sets(&mut row.cols, &pivot.cols);
             xor_sets(&mut row.bases, &pivot.bases);
-            row.rhs_odd ^= pivot.rhs_odd;
+            row.rhs_parity.toggle(pivot.rhs_parity);
             row.slack = new_slack;
-            if row.cols.is_empty() && row.rhs_odd {
+            if row.cols.is_empty() && row.rhs_parity == RhsParity::Odd {
                 let set: Vec<usize> = row.bases.iter().copied().collect();
                 if seen_sets.insert(set.clone()) {
                     candidate_sets.push(set);

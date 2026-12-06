@@ -27,8 +27,72 @@ use crate::outcome;
 use crate::protected;
 use crate::record;
 use crate::scheduler;
+use crate::view;
 use crate::working;
 use crate::working::{objective, rewrite, row as working_row, strengthen};
+
+/// Whether live constraint rows remain in the working matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiveRowPresence {
+    None,
+    Present,
+}
+
+/// Whether unfixed binary variables remain in the working matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BinaryPresence {
+    None,
+    Present,
+}
+
+/// Whether live equality constraints remain in the working matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EqualityPresence {
+    None,
+    Present,
+}
+
+/// Structural presence flags telling presolve passes whether non-trivial work exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScanTrigger {
+    pub(crate) live_rows: LiveRowPresence,
+    pub(crate) binaries: BinaryPresence,
+    pub(crate) equalities: EqualityPresence,
+}
+
+impl ScanTrigger {
+    pub(crate) fn scan(primal: &view::Primal<'_>) -> Self {
+        let mut live_rows = LiveRowPresence::None;
+        let mut binaries = BinaryPresence::None;
+        let mut equalities = EqualityPresence::None;
+        for listed in primal.rows() {
+            if listed.liveness() != working_row::Liveness::Live {
+                continue;
+            }
+            live_rows = LiveRowPresence::Present;
+            if listed.lower().is_some() && listed.lower() == listed.upper() {
+                equalities = EqualityPresence::Present;
+            }
+            if live_rows == LiveRowPresence::Present && equalities == EqualityPresence::Present {
+                break;
+            }
+        }
+        for (idx, &b) in primal.boxes().iter().enumerate() {
+            if primal.opens().get(idx).is_some_and(|o| o.both_bounded())
+                && b.lower().checked_add(1) == Some(b.upper())
+            {
+                binaries = BinaryPresence::Present;
+                break;
+            }
+        }
+
+        Self {
+            live_rows,
+            binaries,
+            equalities,
+        }
+    }
+}
 
 /// Cleans fixed columns out of live rows, solves singleton rows, and removes empty rows.
 pub(crate) struct Clean;
@@ -146,6 +210,7 @@ impl Clean {
                                 {
                                     return Err(working
                                         .journal
+                                        .log
                                         .contradiction
                                         .unwrap_or(outcome::Contradiction::Row(row_id)));
                                 }
@@ -354,6 +419,7 @@ impl Activity {
                         rewrite::BoundUpdate::Infeasible => {
                             return Err(working
                                 .journal
+                                .log
                                 .contradiction
                                 .unwrap_or(outcome::Contradiction::Row(row_id)));
                         }
@@ -409,7 +475,7 @@ impl Empty {
                 .steered
                 .get(col_idx)
                 .copied()
-                .unwrap_or(false)
+                .is_some_and(|s| s == working::SteeringStatus::Steered)
                 && (open.is_lower_open() || open.is_upper_open())
             {
                 // Avoid guessing unbounded direction if primary objective cost drives an open side.
@@ -534,7 +600,7 @@ impl Gcd {
                         .unwrap_or(1);
                     if divisor > 1 {
                         working.rewrite_row(row_id, scaled, new_lo, new_hi);
-                        working.journal.records.push(record::Record::RowScaled {
+                        working.journal.log.records.push(record::Record::RowScaled {
                             row: row_id,
                             divisor,
                         });

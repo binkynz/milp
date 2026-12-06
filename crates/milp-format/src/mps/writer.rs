@@ -5,18 +5,22 @@ use milp_exact::decimal;
 
 use crate::mps;
 
+pub(in crate::mps) fn text(mps: &mps::Mps) -> Result<String, mps::Error> {
+    Formatter::new(mps).text()
+}
+
 // The text of an MPS file, in the form the reader reads back to the same Mps.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Writer<'m> {
+struct Formatter<'m> {
     mps: &'m mps::Mps,
 }
 
-impl<'m> Writer<'m> {
+impl<'m> Formatter<'m> {
     // A three-field column line with this second field is a marker line.
     const MARKER: &'static str = "'MARKER'";
 
-    pub(super) fn new(mps: &'m mps::Mps) -> Writer<'m> {
-        Writer { mps }
+    fn new(mps: &'m mps::Mps) -> Formatter<'m> {
+        Formatter { mps }
     }
 
     pub(super) fn text(&self) -> Result<String, mps::Error> {
@@ -90,14 +94,14 @@ impl<'m> Writer<'m> {
                     column: column.name.clone(),
                     reason: "it has no entries and the file has no row to declare it on",
                 })?;
-                lines.push(Writer::entry(
+                lines.push(Formatter::entry(
                     &column.name,
                     &row.name,
                     &decimal::Decimal::integer(0),
                 ));
             }
             for entry in &column.entries {
-                lines.push(Writer::entry(
+                lines.push(Formatter::entry(
                     &column.name,
                     self.row(entry.row)?,
                     &entry.value,
@@ -114,7 +118,7 @@ impl<'m> Writer<'m> {
     fn entry(column: &str, row: &str, value: &decimal::Decimal) -> String {
         // A zero pair in front keeps an entry on a row named like the marker off the marker form;
         // the reader drops the zero.
-        if row == Writer::MARKER {
+        if row == Formatter::MARKER {
             format!("    {column:<8}  {row:<8}  0   {row:<8}  {value}")
         } else {
             format!("    {column:<8}  {row:<8}  {value}")

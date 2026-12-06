@@ -249,7 +249,7 @@ struct Interval {
 #[cfg(test)]
 mod tests {
     use crate::bound::vertex;
-    use crate::model::builder::{self, fixture};
+    use crate::model::{builder, fixture};
     use crate::{scale, state};
 
     // x0 ∈ [0, 2^50] and x1 ∈ [0, 1] in one row x0 + x1 ∈ [lower, upper], checked on the slack

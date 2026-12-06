@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 use crate::counter;
 use crate::dual::workspace;
 use crate::index::Key as _;
-use crate::{basis, column, engine, identity, invariant, row, scale, slot, solution};
+use crate::{basis, column, engine, invariant, row, scale, slot, solution};
 
 /// Read-only view of the optimal basis, factor inverse rows, and priced tableau rows.
 ///
@@ -18,7 +18,7 @@ use crate::{basis, column, engine, identity, invariant, row, scale, slot, soluti
 #[derive(Debug)]
 pub struct Tableau<'e> {
     engine: &'e mut engine::Engine,
-    identity: identity::Identity,
+    identity: slot::Identity,
     workspace: workspace::Workspace,
 }
 
@@ -38,12 +38,12 @@ pub enum Basic {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Position<'e> {
     slot: u32,
-    engine: identity::Identity,
+    engine: slot::Identity,
     borrow: PhantomData<&'e ()>,
 }
 
 impl<'e> Tableau<'e> {
-    pub(crate) fn new(identity: identity::Identity, engine: &'e mut engine::Engine) -> Tableau<'e> {
+    pub(crate) fn new(identity: slot::Identity, engine: &'e mut engine::Engine) -> Tableau<'e> {
         let workspace = workspace::Workspace::new(engine.scaling());
 
         Tableau {
@@ -205,7 +205,7 @@ impl<'e> Tableau<'e> {
 }
 
 impl<'e> Position<'e> {
-    pub(crate) fn new(slot: u32, engine: identity::Identity) -> Position<'e> {
+    pub(crate) fn new(slot: u32, engine: slot::Identity) -> Position<'e> {
         Position {
             slot,
             engine,
@@ -218,7 +218,7 @@ impl<'e> Position<'e> {
         self.slot
     }
 
-    pub(crate) fn engine(self) -> identity::Identity {
+    pub(crate) fn engine(self) -> slot::Identity {
         self.engine
     }
 }
@@ -231,7 +231,7 @@ mod tests {
     use crate::bound;
     use crate::engine::{self, settings};
     use crate::index::Key as _;
-    use crate::model::builder::{self, fixture};
+    use crate::model::{builder, fixture};
     use crate::{basis, column, objective, outcome, row, slot, solve, tableau};
 
     const TOLERANCE: f64 = 1e-9;

@@ -167,13 +167,18 @@ impl solver::LpSolver {
         let total_pivots_before = self.pivots();
         let mut pivots_remaining = max_pivots;
 
+        enum UnsolvedCause {
+            Other,
+            CertificateTrouble,
+        }
+
         enum SolveStep {
             Infeasible(solver::FarkasProof),
             Optimal(verify::BasisCheck),
             Unsolved {
                 verdict: solver::LpVerdict,
                 scaled_bound: Option<number::Rational>,
-                cert_trouble: bool,
+                cause: UnsolvedCause,
             },
             Cutoff,
         }
@@ -234,13 +239,18 @@ impl solver::LpSolver {
                         simplex_outcome::Cause::Budget => solver::LpVerdict::PivotLimit,
                         simplex_outcome::Cause::Numerical(_) | _ => solver::LpVerdict::Unsolved,
                     };
-                    let cert_trouble = u.cause
-                        == simplex_outcome::Cause::Numerical(simplex_outcome::Trouble::Certificate);
+                    let cause = if u.cause
+                        == simplex_outcome::Cause::Numerical(simplex_outcome::Trouble::Certificate)
+                    {
+                        UnsolvedCause::CertificateTrouble
+                    } else {
+                        UnsolvedCause::Other
+                    };
                     let scaled_bound = u.bound.map(|b| number::Rational::from_value(b.value()));
                     SolveStep::Unsolved {
                         verdict,
                         scaled_bound,
-                        cert_trouble,
+                        cause,
                     }
                 }
                 Ok(simplex_outcome::Outcome::Cutoff(_)) => SolveStep::Cutoff,
@@ -252,7 +262,7 @@ impl solver::LpSolver {
                 && matches!(
                     step,
                     SolveStep::Unsolved {
-                        cert_trouble: true,
+                        cause: UnsolvedCause::CertificateTrouble,
                         ..
                     }
                 )
@@ -292,7 +302,10 @@ impl solver::LpSolver {
                 .ok_or(solver::LpError::Overflow)?;
             let mut outcome = match step {
                 SolveStep::Infeasible(farkas) => solver::LpOutcome {
-                    farkas: Some(farkas),
+                    proof: solver::FeasibilityProof {
+                        farkas: Some(farkas),
+                        ray: None,
+                    },
                     ..solver::LpOutcome::simple(solver::LpVerdict::Infeasible, 0)
                 },
                 SolveStep::Optimal(mut check) => {
@@ -326,7 +339,7 @@ impl solver::LpSolver {
                             clock,
                             cancel,
                         );
-                        if polished.cancelled {
+                        if polished.cancel_state == polish::PolishCancel::Cancelled {
                             let mut cancelled =
                                 solver::LpOutcome::simple(solver::LpVerdict::Cancelled, 0);
                             cancelled.pivots = self.pivots().saturating_sub(total_pivots_before);
@@ -335,16 +348,12 @@ impl solver::LpSolver {
                         check = polished.check;
                     }
                     match check {
-                        verify::BasisCheck::Optimal(opt) => {
-                            self.build_optimal(*opt, need_duals == verify::NeedDuals::Yes)?
-                        }
+                        verify::BasisCheck::Optimal(opt) => self.build_optimal(*opt, need_duals)?,
                         verify::BasisCheck::UnboundedRay { ray, primals } => {
                             self.build_ray(&active_cols, &row_views, ray, primals, clock, cancel)?
                         }
                         verify::BasisCheck::InvalidBasis => {
-                            let verdict = if cancel
-                                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
-                            {
+                            let verdict = if clock::CancelToken::flag_cancelled(cancel) {
                                 solver::LpVerdict::Cancelled
                             } else {
                                 solver::LpVerdict::Unsolved
@@ -363,8 +372,14 @@ impl solver::LpSolver {
                         .map(|sb| self.unscale_or_orient(sb))
                         .transpose()?;
                     solver::LpOutcome {
-                        bound,
-                        scaled_bound,
+                        exact: solver::ExactOutcome {
+                            bound,
+                            ..solver::ExactOutcome::default()
+                        },
+                        scaled: solver::ScaledOutcome {
+                            bound: scaled_bound,
+                            ..solver::ScaledOutcome::default()
+                        },
                         ..solver::LpOutcome::simple(verdict, 0)
                     }
                 }
@@ -399,14 +414,14 @@ impl solver::LpSolver {
     fn build_optimal(
         &self,
         opt: verify::VerifiedOptimal,
-        include_duals: bool,
+        need_duals: verify::NeedDuals,
     ) -> Result<solver::LpOutcome, solver::LpError> {
         let objective = self.unscale_or_orient(&opt.objective_min)?;
         let primals = match &self.config.rescale {
             Some(rescale) => rescale.unscale_primal(&opt.primals)?,
             None => opt.primals.clone(),
         };
-        let (duals, reduced_costs) = if include_duals {
+        let (duals, reduced_costs) = if need_duals == verify::NeedDuals::Yes {
             (
                 Some(
                     opt.duals_min
@@ -427,16 +442,19 @@ impl solver::LpSolver {
 
         Ok(solver::LpOutcome {
             verdict: solver::LpVerdict::Optimal,
-            objective: Some(objective.clone()),
-            bound: Some(objective),
-            primals: Some(primals),
-            duals,
-            reduced_costs,
-            scaled_objective: Some(opt.objective_min.clone()),
-            scaled_bound: Some(opt.objective_min),
-            scaled_primals: Some(opt.primals),
-            farkas: None,
-            ray: None,
+            exact: solver::ExactOutcome {
+                objective: Some(objective.clone()),
+                bound: Some(objective),
+                primals: Some(primals),
+                duals,
+                reduced_costs,
+            },
+            scaled: solver::ScaledOutcome {
+                objective: Some(opt.objective_min.clone()),
+                bound: Some(opt.objective_min),
+                primals: Some(opt.primals),
+            },
+            proof: solver::FeasibilityProof::default(),
             pivots: 0,
         })
     }
@@ -454,15 +472,19 @@ impl solver::LpSolver {
             polish::build_engine_settings(&self.config.options, self.engine.rows.len());
         outcome::resolve_ray_outcome(
             outcome::RayOutcomeInput {
-                active_cols,
-                row_views,
+                model: outcome::ActiveModel {
+                    active_cols,
+                    row_views,
+                    col_count: self.engine.cols.len(),
+                    costs_min: Some(&self.objective.costs_min),
+                },
                 eng_settings,
-                rescale: self.config.rescale.as_ref(),
-                col_count: self.engine.cols.len(),
-                costs_min: Some(&self.objective.costs_min),
-                ray,
-                primals,
-                pivots: 0,
+                candidate: outcome::RayCandidate {
+                    rescale: self.config.rescale.as_ref(),
+                    ray,
+                    primals,
+                    pivots: 0,
+                },
             },
             clock,
             cancel,

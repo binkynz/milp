@@ -1,7 +1,7 @@
 //! Continuous completion simplex solve orchestration and strict-tolerance fallback.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use milp_core::clock;
 use milp_exact::number;
@@ -15,9 +15,15 @@ use milp_simplex::{
 use crate::completion::{certify, reduce};
 use crate::{completion, solver};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetryPolicy {
+    Done,
+    RetryStrict,
+}
+
 struct AttemptResult {
     result: completion::CompletionResult,
-    retry: bool,
+    retry: RetryPolicy,
 }
 
 pub(crate) fn run_completion(
@@ -25,7 +31,7 @@ pub(crate) fn run_completion(
     clock: &mut clock::WorkClock,
     cancel: Option<&AtomicBool>,
 ) -> completion::CompletionResult {
-    if is_cancelled(cancel) {
+    if clock::CancelToken::flag_cancelled(cancel) {
         return completion::CompletionResult::empty(completion::CompletionStatus::Aborted, 0, 0);
     }
 
@@ -33,19 +39,31 @@ pub(crate) fn run_completion(
         Ok(r) => r,
         Err(status) => return completion::CompletionResult::empty(status, 0, 0),
     };
-    let priced = reduced.cont_costs.iter().any(|&c| c != 0);
+    let pricing = if reduced.cont_costs.iter().any(|&c| c != 0) {
+        reduce::CompletionPricing::Priced
+    } else {
+        reduce::CompletionPricing::FeasibilityOnly
+    };
 
     if reduced.continuous.is_empty() {
         return reduce::finish_zero_continuous(req, &reduced);
     }
 
-    if !priced {
+    if pricing == reduce::CompletionPricing::FeasibilityOnly {
         let zero_cand: Vec<number::Rational> = reduced
             .continuous
             .iter()
             .map(|c| {
-                let lo = if c.free_lower { None } else { Some(c.lower) };
-                let hi = if c.free_upper { None } else { Some(c.upper) };
+                let lo = if c.free_lower.is_free() {
+                    None
+                } else {
+                    Some(c.lower)
+                };
+                let hi = if c.free_upper.is_free() {
+                    None
+                } else {
+                    Some(c.upper)
+                };
                 let val = match (lo, hi) {
                     (Some(l), Some(u)) => 0_i64.clamp(l, u),
                     (Some(l), None) => 0_i64.max(l),
@@ -56,7 +74,13 @@ pub(crate) fn run_completion(
             })
             .collect();
         if certify::verify_continuous_feasibility(&reduced, &zero_cand) {
-            return reduce::finish_with_solution(req, &reduced, zero_cand, true, (0, 0));
+            return reduce::finish_with_solution(
+                req,
+                &reduced,
+                zero_cand,
+                reduce::OptimalityProof::DualVerified,
+                (0, 0),
+            );
         }
     }
 
@@ -95,11 +119,14 @@ pub(crate) fn run_completion(
         primary,
         (&sim_cols, &sim_rows, &sim_lines),
         &reduced,
-        (req, priced, cap),
+        (req, pricing, cap),
         clock,
         cancel,
     );
-    if first.retry && !is_cancelled(cancel) && !clock.is_frame_expired() {
+    if first.retry == RetryPolicy::RetryStrict
+        && !clock::CancelToken::flag_cancelled(cancel)
+        && !clock.is_frame_expired()
+    {
         let mut strict = primary;
         strict.perturbation = simplex_settings::Perturbation::Off;
         strict.tolerances.feasibility = simplex_tolerance::Feasibility {
@@ -111,7 +138,7 @@ pub(crate) fn run_completion(
             strict,
             (&sim_cols, &sim_rows, &sim_lines),
             &reduced,
-            (req, priced, cap),
+            (req, pricing, cap),
             clock,
             cancel,
         );
@@ -142,7 +169,11 @@ fn run_simplex_attempt(
     settings: simplex_settings::Settings,
     (sim_cols, sim_rows, sim_lines): (&[simplex_column::Id], &[simplex_row::Id], &[usize]),
     reduced: &reduce::ReducedProblem,
-    (req, priced, cap): (&completion::CompletionRequest<'_>, bool, u32),
+    (req, pricing, cap): (
+        &completion::CompletionRequest<'_>,
+        reduce::CompletionPricing,
+        u32,
+    ),
     clock: &mut clock::WorkClock,
     cancel: Option<&AtomicBool>,
 ) -> AttemptResult {
@@ -151,7 +182,7 @@ fn run_simplex_attempt(
     let mut pivots_rem = cap;
 
     let stop = loop {
-        if is_cancelled(cancel) {
+        if clock::CancelToken::flag_cancelled(cancel) {
             break SimplexStop::Cancelled;
         }
         if clock.is_frame_expired() || pivots_rem == 0 {
@@ -228,7 +259,7 @@ fn run_simplex_attempt(
                 pivots,
                 0,
             ),
-            retry: false,
+            retry: RetryPolicy::Done,
         },
         SimplexStop::Cancelled => AttemptResult {
             result: completion::CompletionResult::empty(
@@ -236,7 +267,7 @@ fn run_simplex_attempt(
                 pivots,
                 0,
             ),
-            retry: false,
+            retry: RetryPolicy::Done,
         },
         SimplexStop::Retry => AttemptResult {
             result: completion::CompletionResult::empty(
@@ -244,7 +275,7 @@ fn run_simplex_attempt(
                 pivots,
                 0,
             ),
-            retry: true,
+            retry: RetryPolicy::RetryStrict,
         },
         SimplexStop::Other => AttemptResult {
             result: completion::CompletionResult::empty(
@@ -252,27 +283,31 @@ fn run_simplex_attempt(
                 pivots,
                 0,
             ),
-            retry: false,
+            retry: RetryPolicy::Done,
         },
         SimplexStop::Optimal {
             col_statuses,
             row_statuses,
         } => {
-            let Some((cont_vals, duals_ok, ops)) = certify::reconstruct_exact_completion(
+            let Some((cont_vals, duals, ops)) = certify::reconstruct_exact_completion(
                 reduced,
                 (&col_statuses, &row_statuses, sim_lines),
-                priced,
+                pricing,
                 req.markowitz_limit,
                 cancel,
             ) else {
-                let status = if is_cancelled(cancel) {
+                let status = if clock::CancelToken::flag_cancelled(cancel) {
                     completion::CompletionStatus::Aborted
                 } else {
                     completion::CompletionStatus::Undecided
                 };
                 return AttemptResult {
                     result: completion::CompletionResult::empty(status, pivots, 0),
-                    retry: !is_cancelled(cancel),
+                    retry: if clock::CancelToken::flag_cancelled(cancel) {
+                        RetryPolicy::Done
+                    } else {
+                        RetryPolicy::RetryStrict
+                    },
                 };
             };
 
@@ -283,24 +318,21 @@ fn run_simplex_attempt(
                         pivots,
                         ops,
                     ),
-                    retry: true,
+                    retry: RetryPolicy::RetryStrict,
                 };
             }
 
+            let proof = if pricing == reduce::CompletionPricing::FeasibilityOnly
+                || duals == reduce::DualCertification::Verified
+            {
+                reduce::OptimalityProof::DualVerified
+            } else {
+                reduce::OptimalityProof::FeasibleOnly
+            };
             AttemptResult {
-                result: reduce::finish_with_solution(
-                    req,
-                    reduced,
-                    cont_vals,
-                    !priced || duals_ok,
-                    (pivots, ops),
-                ),
-                retry: false,
+                result: reduce::finish_with_solution(req, reduced, cont_vals, proof, (pivots, ops)),
+                retry: RetryPolicy::Done,
             }
         }
     }
-}
-
-fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
-    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }

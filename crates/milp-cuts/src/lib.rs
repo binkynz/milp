@@ -62,6 +62,7 @@ pub mod exact;
 pub mod pool;
 pub mod round;
 pub mod scheduler;
+mod scheduler_state;
 pub mod separate;
 pub mod settings;
 

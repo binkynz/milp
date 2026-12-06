@@ -1,5 +1,5 @@
 use crate::index::Key as _;
-use crate::model::builder::{self, fixture};
+use crate::model::{builder, fixture};
 use crate::slot;
 use crate::sparse::scattered;
 use crate::state::{cost, domain, partition, primal};

@@ -8,6 +8,8 @@
 pub mod checker;
 pub mod writer;
 
+use std::fmt::Write as _;
+
 use sha2::{Digest as _, Sha256};
 
 /// Computes the raw 32-byte SHA-256 digest of serialized certificate `bytes`.
@@ -19,7 +21,6 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
 pub fn hex_digest(digest: &[u8; 32]) -> String {
     let mut out = String::with_capacity(64);
     for byte in digest {
-        use std::fmt::Write as _;
         let _ = write!(&mut out, "{byte:02x}");
     }
     out

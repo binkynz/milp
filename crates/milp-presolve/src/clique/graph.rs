@@ -1,3 +1,5 @@
+//! Binary variable implication graph and strongly connected component equivalence analysis.
+
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 
@@ -11,6 +13,14 @@ use crate::working::{row as working_row, strengthen};
 
 const DEFAULT_EDGE_LIMIT: usize = 250_000;
 const CLIQUE_PAIRWISE_LIMIT: usize = 32;
+const MAX_BUCKET_EDGES: usize = 64;
+
+/// Controls whether binary cliques are expanded into pairwise implications when building the graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CliquePopulation {
+    ExpandPairwise,
+    RowsAndVubsOnly,
+}
 
 /// Source justifying an edge or implied bound inside [`ImplicationGraph`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -28,11 +38,19 @@ pub(crate) struct ImpliedBound {
     pub(crate) witness: Witness,
 }
 
+/// Directed binary equivalence or complement substitution discovered by SCC condensation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BinaryEquivalence {
+    pub(crate) column: u32,
+    pub(crate) representative: u32,
+    pub(crate) polarity: clique::Polarity,
+}
+
 /// Output of iterative Tarjan SCC condensation over binary literals.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SccAnalysis {
     pub(crate) forced: Vec<(u32, clique::Polarity)>,
-    pub(crate) equivalences: Vec<(u32, u32, clique::Polarity)>,
+    pub(crate) equivalences: Vec<BinaryEquivalence>,
     pub(crate) conflict_col: Option<u32>,
 }
 
@@ -48,10 +66,16 @@ enum StackMark {
     On,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SubstitutionRole {
+    KeptAnchor,
+    Substitutable,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SccMember {
     lit: clique::Literal,
-    substitutable: bool,
+    role: SubstitutionRole,
 }
 
 /// Directed implication graph over packed binary literals alongside VUB implied bounds.
@@ -102,7 +126,8 @@ impl ImplicationGraph {
         }
         if let Some(idx) = from.index()
             && let Some(bucket) = self.edges.get_mut(idx)
-            && (bucket.len() > 32 || !bucket.iter().any(|&(dest, _)| dest == to))
+            && bucket.len() < MAX_BUCKET_EDGES
+            && !bucket.iter().any(|&(dest, _)| dest == to)
         {
             bucket.push((to, witness));
             self.edge_count = self.edge_count.saturating_add(1);
@@ -111,7 +136,8 @@ impl ImplicationGraph {
         if self.edge_count < self.edge_limit
             && let Some(idx_c) = to.negated().index()
             && let Some(bucket_c) = self.edges.get_mut(idx_c)
-            && (bucket_c.len() > 32 || !bucket_c.iter().any(|&(dest, _)| dest == from.negated()))
+            && bucket_c.len() < MAX_BUCKET_EDGES
+            && !bucket_c.iter().any(|&(dest, _)| dest == from.negated())
         {
             bucket_c.push((from.negated(), witness));
             self.edge_count = self.edge_count.saturating_add(1);
@@ -145,22 +171,50 @@ impl ImplicationGraph {
         scheduler: Option<&mut scheduler::PresolveScheduler<'_>>,
         cancel: Option<&AtomicBool>,
     ) -> bool {
+        self.populate_from_mode(
+            rows,
+            cliques,
+            columns,
+            CliquePopulation::ExpandPairwise,
+            scheduler,
+            cancel,
+        )
+    }
+
+    pub(crate) fn populate_from_mode<'a>(
+        &mut self,
+        rows: impl Iterator<Item = clique::RowSlice<'a>>,
+        cliques: &clique::CliqueTable,
+        columns: working_row::ColumnView<'_>,
+        mode: CliquePopulation,
+        scheduler: Option<&mut scheduler::PresolveScheduler<'_>>,
+        cancel: Option<&AtomicBool>,
+    ) -> bool {
         let mut sched_opt = scheduler;
-        for clique in cliques.cliques() {
-            if scheduler::PresolveScheduler::flag_cancelled(cancel) {
-                return false;
-            }
-            if let Some(sched) = sched_opt.as_deref_mut()
-                && !sched.record_work(1).is_running()
-            {
-                return false;
-            }
-            if clique.literals.len() > CLIQUE_PAIRWISE_LIMIT {
-                continue;
-            }
-            for (i, &l_i) in clique.literals.iter().enumerate() {
-                for &l_j in clique.literals.iter().skip(i.saturating_add(1)) {
-                    self.add_implication(l_i, l_j.negated(), Witness::Row(clique.row));
+        if mode == CliquePopulation::ExpandPairwise {
+            for clique in cliques.cliques() {
+                if scheduler::PresolveScheduler::flag_cancelled(cancel) {
+                    return false;
+                }
+                let k = u64::try_from(clique.literals.len()).unwrap_or(0);
+                let pair_work = if clique.literals.len() > CLIQUE_PAIRWISE_LIMIT {
+                    1
+                } else {
+                    k.saturating_mul(k.saturating_sub(1)) / 2
+                }
+                .max(1);
+                if let Some(sched) = sched_opt.as_deref_mut()
+                    && !sched.record_work(pair_work).is_running()
+                {
+                    return false;
+                }
+                if clique.literals.len() > CLIQUE_PAIRWISE_LIMIT {
+                    continue;
+                }
+                for (i, &l_i) in clique.literals.iter().enumerate() {
+                    for &l_j in clique.literals.iter().skip(i.saturating_add(1)) {
+                        self.add_implication(l_i, l_j.negated(), Witness::Row(clique.row));
+                    }
                 }
             }
         }
@@ -173,7 +227,7 @@ impl ImplicationGraph {
             {
                 return false;
             }
-            if slice.aside {
+            if slice.placement == clique::RowPlacement::Aside {
                 continue;
             }
             if slice.terms.len() == 2 {
@@ -320,7 +374,11 @@ impl ImplicationGraph {
                     let lit = clique::Literal::from_raw(raw_u32);
                     Some(SccMember {
                         lit,
-                        substitutable: can_substitute(lit.column()),
+                        role: if can_substitute(lit.column()) {
+                            SubstitutionRole::Substitutable
+                        } else {
+                            SubstitutionRole::KeptAnchor
+                        },
                     })
                 })
                 .collect();
@@ -339,16 +397,18 @@ impl ImplicationGraph {
                 analysis.conflict_col = Some(col);
                 return Some(analysis);
             }
-            // Pick canonical survivor (smallest substitutable-false or smallest column id).
+            // Pick canonical survivor (smallest KeptAnchor or smallest column id).
             let Some(rep) = members
                 .iter()
-                .min_by_key(|m| (m.substitutable, m.lit.column()))
+                .min_by_key(|m| (m.role, m.lit.column()))
                 .copied()
             else {
                 continue;
             };
             for member in members {
-                if !member.substitutable || member.lit.column() == rep.lit.column() {
+                if member.role != SubstitutionRole::Substitutable
+                    || member.lit.column() == rep.lit.column()
+                {
                     continue;
                 }
                 let relation_pol = if member.lit.polarity() == rep.lit.polarity() {
@@ -356,9 +416,11 @@ impl ImplicationGraph {
                 } else {
                     clique::Polarity::Negated
                 };
-                analysis
-                    .equivalences
-                    .push((member.lit.column(), rep.lit.column(), relation_pol));
+                analysis.equivalences.push(BinaryEquivalence {
+                    column: member.lit.column(),
+                    representative: rep.lit.column(),
+                    polarity: relation_pol,
+                });
             }
         }
         // Check bounded transitive self-contradiction `lit ->* ~lit` (means `~lit` is forced).
@@ -409,8 +471,8 @@ impl ImplicationGraph {
             }
         }
         analysis.forced = forced_map.into_iter().collect();
-        analysis.equivalences.sort_unstable_by_key(|&(c, _, _)| c);
-        analysis.equivalences.dedup_by_key(|(c, _, _)| *c);
+        analysis.equivalences.sort_unstable_by_key(|e| e.column);
+        analysis.equivalences.dedup_by_key(|e| e.column);
 
         Some(analysis)
     }

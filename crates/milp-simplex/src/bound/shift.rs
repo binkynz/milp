@@ -427,7 +427,7 @@ impl Projection {
         let deltas = if free.is_empty() {
             Vec::new()
         } else {
-            let mut allowance = kernel::Kernel::LARGEST;
+            let mut allowance = kernel::LARGEST;
             let (deltas, _) =
                 peeling::Peeling::<vast::Vast>::new(model, free, barred, (reduced, &mut *effort))?
                     .solve((&mut allowance, &mut *effort))?;
@@ -464,7 +464,7 @@ mod tests {
 
     use crate::bound::{correction, effort, shift};
     use crate::engine::{self, settings};
-    use crate::model::builder::{self, fixture};
+    use crate::model::{builder, fixture};
     use crate::{column, exact, index, model, slot, state};
 
     type Fraction = integer::Fraction<vast::Vast>;

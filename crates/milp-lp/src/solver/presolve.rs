@@ -79,8 +79,8 @@ pub(crate) fn try_solve_presolved(
             id: col.id,
             lower: col.bounds.lower(),
             upper: col.bounds.upper(),
-            free_lower: col.steering.lower,
-            free_upper: col.steering.upper,
+            free_lower: verify::SideFreedom::from_free(col.steering.lower),
+            free_upper: verify::SideFreedom::from_free(col.steering.upper),
         });
         red_costs.push(col.cost.map_or(0, simplex_coeff::Coefficient::get));
     }
@@ -191,7 +191,7 @@ pub(crate) fn try_solve_presolved(
                     cancel,
                 );
                 pivots = pivots.saturating_add(polished.pivots);
-                if polished.cancelled {
+                if polished.cancel_state == polish::PolishCancel::Cancelled {
                     return Ok(PresolvedRun::Done(Box::new(solver::LpOutcome::simple(
                         solver::LpVerdict::Cancelled,
                         pivots,
@@ -200,7 +200,7 @@ pub(crate) fn try_solve_presolved(
                 check = polished.check;
             }
             let verify::BasisCheck::Optimal(red_opt) = check else {
-                if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+                if clock::CancelToken::flag_cancelled(cancel) {
                     return Ok(PresolvedRun::Done(Box::new(solver::LpOutcome::simple(
                         solver::LpVerdict::Cancelled,
                         pivots,
@@ -209,7 +209,7 @@ pub(crate) fn try_solve_presolved(
                 return Ok(PresolvedRun::Fallback(pivots));
             };
             let (red_primal_nums, red_obj_num, common_den) = match red_opt.scaled_parts {
-                Some(parts) => parts,
+                Some(parts) => (parts.primal_nums, parts.objective_min_num, parts.common_den),
                 None => verify::rational_to_scaled_parts(&red_opt.primals, &red_opt.objective_min),
             };
             let Some((scaled_obj, scaled_primals)) = postsolve_and_verify(
@@ -246,16 +246,19 @@ fn unscale_optimal_outcome(
 
     Ok(solver::LpOutcome {
         verdict: solver::LpVerdict::Optimal,
-        objective: Some(objective.clone()),
-        bound: Some(objective),
-        primals: Some(primals),
-        duals: None,
-        reduced_costs: None,
-        scaled_objective: Some(scaled_obj.clone()),
-        scaled_bound: Some(scaled_obj),
-        scaled_primals: Some(scaled_primals),
-        farkas: None,
-        ray: None,
+        exact: solver::ExactOutcome {
+            objective: Some(objective.clone()),
+            bound: Some(objective),
+            primals: Some(primals),
+            duals: None,
+            reduced_costs: None,
+        },
+        scaled: solver::ScaledOutcome {
+            objective: Some(scaled_obj.clone()),
+            bound: Some(scaled_obj),
+            primals: Some(scaled_primals),
+        },
+        proof: solver::FeasibilityProof::default(),
         pivots,
     })
 }
@@ -374,10 +377,10 @@ fn postsolve_and_verify(
     }
 
     for (col, val) in orig.cols.iter().zip(&primals) {
-        if !col.free_lower && *val < scaled_i64(col.lower, &common_den) {
+        if !col.free_lower.is_free() && *val < scaled_i64(col.lower, &common_den) {
             return None;
         }
-        if !col.free_upper && *val > scaled_i64(col.upper, &common_den) {
+        if !col.free_upper.is_free() && *val > scaled_i64(col.upper, &common_den) {
             return None;
         }
     }

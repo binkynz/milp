@@ -2210,7 +2210,7 @@ mod tests {
 
     use proptest::prelude::*;
 
-    use crate::model::builder::{self, fixture};
+    use crate::model::{builder, fixture};
     use crate::{column, engine, exact, outcome, presolve, row, solve};
 
     #[test]

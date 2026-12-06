@@ -1,3 +1,5 @@
+//! Exact GCD-normalized row forms, ratio comparison, and parallel row merging logic.
+
 use std::cmp::Ordering;
 
 use milp_core::domain;

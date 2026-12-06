@@ -1,3 +1,5 @@
+//! Independent exact verification helpers for probed presolve reductions during replay.
+
 use std::cmp::Reverse;
 
 use milp_core::model::{column, row};
@@ -24,7 +26,11 @@ pub(crate) fn live_row_slices<'a>(
             terms: r.terms(),
             lower: r.lower(),
             upper: r.upper(),
-            aside: r.guard() == working_row::Guard::Protected,
+            placement: if r.guard() == working_row::Guard::Protected {
+                clique::RowPlacement::Aside
+            } else {
+                clique::RowPlacement::Active
+            },
         })
 }
 
@@ -97,7 +103,10 @@ pub(crate) fn verify_probed_tightened(
         *slot = next_bounds;
     }
     if let Some(slot) = opens.get_mut(col_id.slot()) {
-        *slot = working_row::Open::new(next_o_lo, next_o_hi);
+        *slot = working_row::Open::new(
+            working_row::SideFreedom::from_open(next_o_lo),
+            working_row::SideFreedom::from_open(next_o_hi),
+        );
     }
 
     true
@@ -236,9 +245,10 @@ pub(crate) fn verify_probed_substituted(
         record::Relation::Complemented => clique::Polarity::Negated,
     };
 
-    scc.equivalences.iter().any(|&(c, rep, pol)| {
-        (c == col_id.get() && rep == target_id.get() && pol == expected_pol)
-            || (c == target_id.get() && rep == col_id.get() && pol == expected_pol)
+    scc.equivalences.iter().any(|equiv| {
+        equiv.polarity == expected_pol
+            && ((equiv.column == col_id.get() && equiv.representative == target_id.get())
+                || (equiv.column == target_id.get() && equiv.representative == col_id.get()))
     })
 }
 

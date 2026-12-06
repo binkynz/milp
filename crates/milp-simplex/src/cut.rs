@@ -3,7 +3,7 @@
 //! Validate every row in a cut batch before mutating state and optionally charge batched appends as individual rows, so callers get atomic refusal and stable counter-based paths.
 
 use crate::index::Key as _;
-use crate::model::builder::{self, activity};
+use crate::model::{activity, builder};
 use crate::{column, cut, invariant, model, row, slot, term};
 
 /// Controls how [`crate::engine::Engine::append_rows`] charges deterministic work counters and

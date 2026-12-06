@@ -1,3 +1,5 @@
+//! Equality pivot selection and exact row/objective variable substitution helpers.
+
 use milp_core::domain;
 use milp_core::model::column;
 

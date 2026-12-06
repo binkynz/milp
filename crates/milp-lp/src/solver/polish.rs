@@ -31,10 +31,16 @@ pub(crate) struct PolishContext<'a> {
     pub(crate) need_duals: verify::NeedDuals,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PolishCancel {
+    Finished,
+    Cancelled,
+}
+
 pub(crate) struct PolishResult {
     pub(crate) check: verify::BasisCheck,
     pub(crate) pivots: u64,
-    pub(crate) cancelled: bool,
+    pub(crate) cancel_state: PolishCancel,
 }
 
 pub(crate) fn build_engine_settings(
@@ -206,7 +212,7 @@ fn run_polish_pass(
         return PolishResult {
             check: verify::BasisCheck::InvalidBasis,
             pivots: 0,
-            cancelled: false,
+            cancel_state: PolishCancel::Finished,
         };
     }
     let before = polish_eng.counters();
@@ -229,16 +235,30 @@ fn run_polish_pass(
                 ctx.need_duals,
                 cancel,
             );
-            let was_cancelled =
-                matches!(check, verify::BasisCheck::InvalidBasis) && is_cancelled(cancel);
-            (check, was_cancelled)
+            let was_cancelled = matches!(check, verify::BasisCheck::InvalidBasis)
+                && clock::CancelToken::flag_cancelled(cancel);
+            (
+                check,
+                if was_cancelled {
+                    PolishCancel::Cancelled
+                } else {
+                    PolishCancel::Finished
+                },
+            )
         }
         Ok(simplex_outcome::Outcome::Unsolved(u))
             if u.cause == simplex_outcome::Cause::Cancelled =>
         {
-            (verify::BasisCheck::InvalidBasis, true)
+            (verify::BasisCheck::InvalidBasis, PolishCancel::Cancelled)
         }
-        _ => (verify::BasisCheck::InvalidBasis, is_cancelled(cancel)),
+        _ => (
+            verify::BasisCheck::InvalidBasis,
+            if clock::CancelToken::flag_cancelled(cancel) {
+                PolishCancel::Cancelled
+            } else {
+                PolishCancel::Finished
+            },
+        ),
     };
     let after = polish_eng.counters();
     record_counters(clock, before, after);
@@ -247,7 +267,7 @@ fn run_polish_pass(
     PolishResult {
         check,
         pivots,
-        cancelled,
+        cancel_state: cancelled,
     }
 }
 
@@ -291,20 +311,22 @@ pub(crate) fn polish_basis(
 
     let mut total_pivots = 0_u64;
     for pass in passes {
-        if is_cancelled(cancel) {
+        if clock::CancelToken::flag_cancelled(cancel) {
             return PolishResult {
                 check: verify::BasisCheck::InvalidBasis,
                 pivots: total_pivots,
-                cancelled: true,
+                cancel_state: PolishCancel::Cancelled,
             };
         }
         let res = run_polish_pass(ctx, &snap, pass, clock, cancel);
         total_pivots = total_pivots.saturating_add(res.pivots);
-        if res.cancelled || !matches!(res.check, verify::BasisCheck::InvalidBasis) {
+        if res.cancel_state == PolishCancel::Cancelled
+            || !matches!(res.check, verify::BasisCheck::InvalidBasis)
+        {
             return PolishResult {
                 check: res.check,
                 pivots: total_pivots,
-                cancelled: res.cancelled,
+                cancel_state: res.cancel_state,
             };
         }
     }
@@ -312,7 +334,7 @@ pub(crate) fn polish_basis(
     PolishResult {
         check: verify::BasisCheck::InvalidBasis,
         pivots: total_pivots,
-        cancelled: false,
+        cancel_state: PolishCancel::Finished,
     }
 }
 
@@ -337,7 +359,7 @@ pub(crate) fn check_zero_objective_feasibility(
 ) -> ZeroObjResult {
     let fail_or_cancel = |pivots: u64| -> ZeroObjResult {
         ZeroObjResult {
-            check: if is_cancelled(cancel) {
+            check: if clock::CancelToken::flag_cancelled(cancel) {
                 ZeroObjCheck::Cancelled
             } else {
                 ZeroObjCheck::Unknown
@@ -345,7 +367,7 @@ pub(crate) fn check_zero_objective_feasibility(
             pivots,
         }
     };
-    if is_cancelled(cancel) {
+    if clock::CancelToken::flag_cancelled(cancel) {
         return fail_or_cancel(0);
     }
     let mut sb = simplex_builder::Builder::new();
@@ -355,8 +377,8 @@ pub(crate) fn check_zero_objective_feasibility(
             return fail_or_cancel(0);
         };
         let steering = simplex_column::Steering {
-            lower: col.free_lower,
-            upper: col.free_upper,
+            lower: col.free_lower.is_free(),
+            upper: col.free_upper.is_free(),
         };
         let res = if steering.lower || steering.upper {
             sb.steered(boxed, steering)
@@ -427,7 +449,7 @@ pub(crate) fn check_zero_objective_feasibility(
                         .map(number::Rational::from_big)
                         .collect(),
                 ),
-                None if is_cancelled(cancel) => ZeroObjCheck::Cancelled,
+                None if clock::CancelToken::flag_cancelled(cancel) => ZeroObjCheck::Cancelled,
                 None => ZeroObjCheck::Unknown,
             }
         }
@@ -439,7 +461,7 @@ pub(crate) fn check_zero_objective_feasibility(
         {
             ZeroObjCheck::Cancelled
         }
-        _ if is_cancelled(cancel) => ZeroObjCheck::Cancelled,
+        _ if clock::CancelToken::flag_cancelled(cancel) => ZeroObjCheck::Cancelled,
         _ => ZeroObjCheck::Unknown,
     };
     let after = eng.counters();
@@ -449,10 +471,6 @@ pub(crate) fn check_zero_objective_feasibility(
         check,
         pivots: after.pivots,
     }
-}
-
-fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
-    cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 pub(crate) fn farkas_from_simplex(farkas: &simplex_cert::Farkas) -> solver::FarkasProof {

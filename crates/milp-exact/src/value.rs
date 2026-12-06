@@ -351,6 +351,11 @@ impl fmt::Debug for Value {
 #[cfg(test)]
 mod tests {
     use std::cmp::Ordering;
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+
+    use num_bigint::{BigInt, BigUint, Sign};
+    use num_rational::BigRational;
+    use num_traits::{Signed as _, ToPrimitive as _};
 
     use crate::integer::Integer as _;
     use crate::{value as value_mod, vast, wide};
@@ -397,9 +402,7 @@ mod tests {
         assert_eq!(value(1, 0).ceil_scaled(200), None);
     }
 
-    fn rational(value: &value_mod::Value) -> num_rational::BigRational {
-        use num_bigint::{BigInt, BigUint, Sign};
-
+    fn rational(value: &value_mod::Value) -> BigRational {
         let limbs = |limbs: [u64; 6]| {
             let bytes: Vec<u8> = limbs.iter().flat_map(|limb| limb.to_le_bytes()).collect();
             BigUint::from_bytes_le(&bytes)
@@ -409,7 +412,7 @@ mod tests {
             Ordering::Equal => Sign::NoSign,
             Ordering::Greater => Sign::Plus,
         };
-        num_rational::BigRational::new(
+        BigRational::new(
             BigInt::from_biguint(sign, limbs(value.magnitude())),
             (BigInt::from(1) << value.exponent())
                 * BigInt::from_biguint(Sign::Plus, limbs(value.denominator())),
@@ -418,8 +421,6 @@ mod tests {
 
     #[test]
     fn a_dyadic_value_prints_and_hashes_as_before_the_denominator() {
-        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
-
         let dyadic = value(-12, 2);
         assert_eq!(
             format!("{dyadic:?}"),
@@ -482,9 +483,6 @@ mod tests {
             cutoff in -1_000_000_i64..1_000_000,
             shift in 0_u32..8,
         ) {
-            use num_rational::BigRational;
-            use num_traits::ToPrimitive as _;
-
             let make = |numerator: i64, exponent: u32, denominator: i64| {
                 value_mod::Value::fraction(
                     wide::Wide::from_i128(i128::from(numerator)),
@@ -580,10 +578,6 @@ mod tests {
             denominator in proptest::collection::vec(1_i64..i64::MAX, 0..12),
             exponent in 0_u16..600,
         ) {
-            use num_bigint::BigInt;
-            use num_rational::BigRational;
-            use num_traits::Signed as _;
-
             let (top, bottom) = (vast_product(&numerator), vast_product(&denominator));
             let exact = BigRational::new(big_of(top), big_of(bottom) << exponent);
             let Some(floored) = value_mod::Value::floored(top, exponent, bottom) else {

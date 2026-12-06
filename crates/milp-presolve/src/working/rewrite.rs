@@ -1,3 +1,5 @@
+//! Checked working-state rewrite transactions for bounds, rows, and substitutions.
+
 use milp_core::domain;
 use milp_core::model::{column, row};
 
@@ -89,18 +91,22 @@ impl working::Working {
             *slot = next_bounds;
         }
         if let Some(slot) = self.columns.opens.get_mut(idx) {
-            *slot = working_row::Open::new(lo_open, hi_open);
+            *slot = working_row::Open::new(
+                working_row::SideFreedom::from_open(lo_open),
+                working_row::SideFreedom::from_open(hi_open),
+            );
         }
         if let Some(entry) = record_entry {
-            self.journal.records.push(entry);
+            self.journal.log.records.push(entry);
         }
         if next_bounds.is_fixed()
             && self
                 .journal
+                .merges
                 .fixed_reasons
                 .get(idx)
                 .is_some_and(Option::is_none)
-            && let Some(reason_slot) = self.journal.fixed_reasons.get_mut(idx)
+            && let Some(reason_slot) = self.journal.merges.fixed_reasons.get_mut(idx)
         {
             *reason_slot = Some(record::Fixing::Forced);
         }
@@ -140,6 +146,7 @@ impl working::Working {
             && open.both_bounded()
             && self
                 .journal
+                .merges
                 .fixed_reasons
                 .get(idx)
                 .is_some_and(Option::is_some);
@@ -150,12 +157,15 @@ impl working::Working {
             *slot = fixed;
         }
         if let Some(slot) = self.columns.opens.get_mut(idx) {
-            *slot = working_row::Open::new(false, false);
+            *slot = working_row::Open::new(
+                working_row::SideFreedom::Bounded,
+                working_row::SideFreedom::Bounded,
+            );
         }
-        if let Some(slot) = self.journal.fixed_reasons.get_mut(idx) {
+        if let Some(slot) = self.journal.merges.fixed_reasons.get_mut(idx) {
             *slot = Some(fixing);
         }
-        self.journal.records.push(record::Record::Fixed {
+        self.journal.log.records.push(record::Record::Fixed {
             column: column::Id::new(col_slot),
             value,
             fixing,
@@ -186,7 +196,7 @@ impl working::Working {
         if let Some(listed) = self.matrix.rows.get_mut(row_id.slot()) {
             listed.remove();
         }
-        self.journal.records.push(record_entry);
+        self.journal.log.records.push(record_entry);
         self.charge(1);
 
         true
@@ -221,8 +231,8 @@ impl working::Working {
             }
         };
         listed.set_sides(next.0, next.1);
-        self.journal.records.push(record_entry);
-        self.journal.dirty_rows.insert(row_id.get());
+        self.journal.log.records.push(record_entry);
+        self.journal.dirty.dirty_rows.insert(row_id.get());
 
         true
     }
@@ -279,7 +289,7 @@ impl working::Working {
         if let Some(listed) = self.matrix.rows.get_mut(row_id.slot()) {
             listed.rewrite_sides(terms, lower, upper);
         }
-        self.journal.dirty_rows.insert(row_id.get());
+        self.journal.dirty.dirty_rows.insert(row_id.get());
     }
 
     pub(crate) fn upgrade_implied_integer(&mut self, col_id: column::Id, row_id: row::Id) -> bool {
@@ -291,12 +301,15 @@ impl working::Working {
         }
         *kind = column::Integrality::Integer;
         if let Some(flag) = self.columns.implied_integral.get_mut(col_id.slot()) {
-            *flag = true;
+            *flag = super::ImpliedStatus::Implied;
         }
-        self.journal.records.push(record::Record::ImpliedInteger {
-            column: col_id,
-            row: row_id,
-        });
+        self.journal
+            .log
+            .records
+            .push(record::Record::ImpliedInteger {
+                column: col_id,
+                row: row_id,
+            });
         self.mark_column_dirty(col_id.get());
 
         true
@@ -413,7 +426,7 @@ impl working::Working {
 
         for (other_id, rewritten) in row_updates {
             self.rewrite_row(other_id, rewritten.terms, rewritten.lower, rewritten.upper);
-            self.journal.rewritten.push(other_id.get());
+            self.journal.dirty.rewritten.push(other_id.get());
         }
         let mut obj_write = 0_u64;
         for (obj_idx, patch) in obj_updates {
@@ -440,7 +453,7 @@ impl working::Working {
         if let Some(row_id) = defining_row {
             self.remove_row(row_id, journal_record);
         } else {
-            self.journal.records.push(journal_record);
+            self.journal.log.records.push(journal_record);
         }
         let sub_terms: Vec<(column::Id, i64)> = formula
             .terms

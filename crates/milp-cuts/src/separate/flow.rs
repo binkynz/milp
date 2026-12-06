@@ -228,7 +228,12 @@ fn extract_flow_row(
             rhs = rhs.checked_sub(coeff.checked_mul(i128::from(lo))?)?;
             continue;
         }
-        if let Some(vub) = usable_vub(env, col, *sides, coeff > 0, &shared) {
+        let sign = if coeff > 0 {
+            TermSign::Positive
+        } else {
+            TermSign::Negative
+        };
+        if let Some(vub) = usable_vub(env, col, *sides, sign, &shared) {
             if separate::is_binary_column(env.model.problem, env.relaxation.col_sides, vub.binary) {
                 validity = separate::join_validity(validity, vub.validity, env.scope.lineage)?;
                 let cap_override = sides.exact_upper().map(i128::from);
@@ -291,13 +296,23 @@ fn extract_flow_row(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum TermSign {
+    Negative,
+    Positive,
+}
+
 fn count_vub_binaries(
     env: &separate::SeparationEnv<'_>,
     base: &separate::BaseInequality,
-) -> BTreeMap<(model_col::Id, bool), usize> {
-    let mut counts: BTreeMap<(model_col::Id, bool), usize> = BTreeMap::new();
+) -> BTreeMap<(model_col::Id, TermSign), usize> {
+    let mut counts: BTreeMap<(model_col::Id, TermSign), usize> = BTreeMap::new();
     for (col, coeff) in base.derivation.terms() {
-        let positive = coeff > 0;
+        let sign = if coeff > 0 {
+            TermSign::Positive
+        } else {
+            TermSign::Negative
+        };
         if let Some(vub) = env
             .model
             .structure
@@ -305,11 +320,11 @@ fn count_vub_binaries(
             .of(col, env.scope.level, env.scope.lineage)
             && structure::is_valid_at(vub.validity, env.scope.level, env.scope.lineage)
         {
-            let entry = counts.entry((vub.binary, positive)).or_insert(0);
+            let entry = counts.entry((vub.binary, sign)).or_insert(0);
             *entry = entry.saturating_add(1);
         }
         if separate::is_binary_column(env.model.problem, env.relaxation.col_sides, col) {
-            let entry = counts.entry((col, positive)).or_insert(0);
+            let entry = counts.entry((col, sign)).or_insert(0);
             *entry = entry.saturating_add(1);
         }
     }
@@ -321,8 +336,8 @@ fn usable_vub(
     env: &separate::SeparationEnv<'_>,
     col: model_col::Id,
     sides: milp_lp::node::view::BoundSides,
-    positive: bool,
-    shared: &BTreeMap<(model_col::Id, bool), usize>,
+    sign: TermSign,
+    shared: &BTreeMap<(model_col::Id, TermSign), usize>,
 ) -> Option<tables::VubEntry> {
     let vub = env
         .model
@@ -337,7 +352,7 @@ fn usable_vub(
         return None;
     }
     if separate::is_binary_column(env.model.problem, env.relaxation.col_sides, col) {
-        let shared_same = shared.get(&(vub.binary, positive)).copied().unwrap_or(0) >= 2;
+        let shared_same = shared.get(&(vub.binary, sign)).copied().unwrap_or(0) >= 2;
         if vub.binary == col || !shared_same {
             return None;
         }

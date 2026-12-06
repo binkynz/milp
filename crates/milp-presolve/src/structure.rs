@@ -1,8 +1,6 @@
 //! Direct extraction of [`milp_lp::structure::Structure`] tables and graphs tagged with
 //! [`milp_core::space::validity::Validity`].
 
-pub(crate) mod classify;
-
 use std::collections::BTreeSet;
 
 use milp_core::domain;
@@ -55,7 +53,13 @@ pub(crate) fn extract(
         .map(|ind| ind.row().get())
         .collect();
 
-    let owned_rows: Vec<(row::Id, Vec<(u32, i64)>, Option<i128>, Option<i128>, bool)> = problem
+    let owned_rows: Vec<(
+        row::Id,
+        Vec<(u32, i64)>,
+        Option<i128>,
+        Option<i128>,
+        clique::RowPlacement,
+    )> = problem
         .rows()
         .iter()
         .map(|(r_id, listed)| {
@@ -63,10 +67,21 @@ pub(crate) fn extract(
                 listed.terms().iter().map(|&(c, a)| (c.get(), a)).collect();
             terms.sort_unstable_by_key(|&(c, _)| c);
             let (lo, hi) = listed.domain_range().bounds();
-            let aside = !matches!(listed.origin(), row::Origin::Model(_))
-                || indicator_rows.contains(&r_id.get());
+            let placement = if !matches!(listed.origin(), row::Origin::Model(_))
+                || indicator_rows.contains(&r_id.get())
+            {
+                clique::RowPlacement::Aside
+            } else {
+                clique::RowPlacement::Active
+            };
 
-            (r_id, terms, lo.map(i128::from), hi.map(i128::from), aside)
+            (
+                r_id,
+                terms,
+                lo.map(i128::from),
+                hi.map(i128::from),
+                placement,
+            )
         })
         .collect();
 
@@ -74,19 +89,26 @@ pub(crate) fn extract(
     let slices = || {
         owned_rows
             .iter()
-            .map(|(id, terms, lo, hi, aside)| clique::RowSlice {
+            .map(|(id, terms, lo, hi, placement)| clique::RowSlice {
                 id: *id,
                 terms,
                 lower: *lo,
                 upper: *hi,
-                aside: *aside,
+                placement: *placement,
             })
     };
     let cancel = scheduler.cancel_token();
     let clique_table =
         clique::CliqueTable::extract(slices(), col_view, 32_768, Some(scheduler), cancel)?;
     let mut impl_graph = clique_graph::ImplicationGraph::new(boxes.len());
-    if !impl_graph.populate_from(slices(), &clique_table, col_view, Some(scheduler), cancel) {
+    if !impl_graph.populate_from_mode(
+        slices(),
+        &clique_table,
+        col_view,
+        clique_graph::CliquePopulation::RowsAndVubsOnly,
+        Some(scheduler),
+        cancel,
+    ) {
         return None;
     }
 
@@ -165,8 +187,8 @@ pub(crate) fn extract(
     }
 
     // Extract VUB records `variable <= factor * binary + offset` from 2-var rows.
-    for &(_, ref terms, lo_opt, hi_opt, aside) in &owned_rows {
-        if aside {
+    for &(_, ref terms, lo_opt, hi_opt, placement) in &owned_rows {
+        if placement == clique::RowPlacement::Aside {
             continue;
         }
         if !scheduler.step_detection(1).is_continue() {
@@ -226,15 +248,15 @@ pub(crate) fn extract(
         }
     }
 
-    if !classify::classify_problem_rows(problem, &mut out.row_classes, scheduler) {
+    if !classify_problem_rows(problem, &mut out.row_classes, scheduler) {
         return None;
     }
 
     // Export constraint locks per column.
     let mut locks = vec![working_row::Locks::default(); boxes.len()];
     for &(_, ref terms, lo_opt, hi_opt, _) in &owned_rows {
-        let has_lo = lo_opt.is_some();
-        let has_hi = hi_opt.is_some();
+        let has_lo = working_row::SideBound::from_present(lo_opt.is_some());
+        let has_hi = working_row::SideBound::from_present(hi_opt.is_some());
         for &(col_slot, coeff) in terms {
             if let Ok(idx) = usize::try_from(col_slot)
                 && let Some(entry) = locks.get_mut(idx)
@@ -268,20 +290,22 @@ pub(crate) fn extract(
         let implied: Vec<graph::BoundImplication> = obs
             .implied
             .iter()
-            .filter_map(|&(orig_c, side, val)| {
-                let Some(postsolve::Fate::Kept(red_c)) = postsolve.status(column::Id::new(orig_c))
+            .filter_map(|imp| {
+                let Some(postsolve::Fate::Kept(red_c)) =
+                    postsolve.status(column::Id::new(imp.column))
                 else {
                     return None;
                 };
-                Some(graph::BoundImplication::new(red_c, side, val))
+                Some(graph::BoundImplication::new(red_c, imp.side, imp.value))
             })
             .collect();
-        let outcome = if obs.infeasible {
+        let is_infeasible = obs.verdict == pass_probe::ProbeBranchVerdict::Infeasible;
+        let outcome = if is_infeasible {
             graph::ProbingBranchOutcome::InfeasibleBranch
         } else {
             graph::ProbingBranchOutcome::Tightened
         };
-        if obs.infeasible || !implied.is_empty() {
+        if is_infeasible || !implied.is_empty() {
             out.probing.insert(graph::ProbingDeduction::new(
                 red_bin, obs.value, outcome, implied, validity,
             ));
@@ -329,4 +353,134 @@ fn collect_consequences(
     }
 
     out
+}
+
+fn classify_problem_rows(
+    problem: &problem::MipProblem,
+    out: &mut tables::RowClasses,
+    scheduler: &mut scheduler::PresolveScheduler<'_>,
+) -> bool {
+    let boxes: Vec<domain::Bounds> = problem
+        .columns()
+        .iter()
+        .map(|(_, c)| c.domain_bounds())
+        .collect();
+    let opens: Vec<working_row::Open> = problem
+        .columns()
+        .iter()
+        .map(|(_, c)| working_row::Open::from_column(c))
+        .collect();
+    let kinds: Vec<column::Integrality> = problem
+        .columns()
+        .iter()
+        .map(|(_, c)| c.integrality())
+        .collect();
+    let validity = problem.validity();
+
+    for (row_id, listed) in problem.rows().iter() {
+        if !scheduler.step_detection(1).is_continue() {
+            return false;
+        }
+        let terms: Vec<(u32, i64)> = listed.terms().iter().map(|&(c, a)| (c.get(), a)).collect();
+        let mut length = 0_usize;
+        let mut binaries = 0_usize;
+        let mut integers = 0_usize;
+        let mut all_unit = true;
+        for &(col_slot, coeff) in &terms {
+            if coeff == 0 {
+                continue;
+            }
+            let Ok(idx) = usize::try_from(col_slot) else {
+                continue;
+            };
+            let (Some(&b), Some(&o), Some(&k)) = (boxes.get(idx), opens.get(idx), kinds.get(idx))
+            else {
+                continue;
+            };
+            if o.both_bounded() && b.is_fixed() {
+                continue;
+            }
+            length = length.saturating_add(1);
+            if coeff.unsigned_abs() != 1 {
+                all_unit = false;
+            }
+            if k == column::Integrality::Integer {
+                integers = integers.saturating_add(1);
+                if o.both_bounded() && b.lower() == 0 && b.upper() == 1 {
+                    binaries = binaries.saturating_add(1);
+                }
+            }
+        }
+
+        let span = working_row::Span::over(&terms, &boxes, &opens);
+        let (lo_opt, hi_opt) = listed.domain_range().bounds();
+        for (side, bound_opt) in [(domain::Side::Lower, lo_opt), (domain::Side::Upper, hi_opt)] {
+            let Some(rhs) = bound_opt else {
+                continue;
+            };
+            let rhs_128 = i128::from(rhs);
+            let (standing, unbounded_act) = match span {
+                None => (tables::RowStanding::Unrepresentable, false),
+                Some(s) => {
+                    let (open_lo, open_hi) = s.open();
+                    match side {
+                        domain::Side::Lower => {
+                            if open_hi == 0 && s.most() < rhs_128 {
+                                (tables::RowStanding::Infeasible, false)
+                            } else if open_lo == 0 && s.least() >= rhs_128 {
+                                (tables::RowStanding::Redundant, false)
+                            } else if length <= 1 {
+                                (tables::RowStanding::Bound, open_hi > 0)
+                            } else {
+                                (tables::RowStanding::Candidate, open_hi > 0)
+                            }
+                        }
+                        domain::Side::Upper => {
+                            if open_lo == 0 && s.least() > rhs_128 {
+                                (tables::RowStanding::Infeasible, false)
+                            } else if open_hi == 0 && s.most() <= rhs_128 {
+                                (tables::RowStanding::Redundant, false)
+                            } else if length <= 1 {
+                                (tables::RowStanding::Bound, open_lo > 0)
+                            } else {
+                                (tables::RowStanding::Candidate, open_lo > 0)
+                            }
+                        }
+                    }
+                }
+            };
+            let mut props = Vec::new();
+            if length > 0 && binaries == length {
+                props.push(tables::RowProperty::Binary);
+                if all_unit {
+                    props.push(tables::RowProperty::UnitBinary);
+                }
+                if length >= 2 {
+                    props.push(tables::RowProperty::Knapsack);
+                }
+            } else if binaries > 0 && binaries < length {
+                props.push(tables::RowProperty::MixedBinary);
+                if length == 2 {
+                    props.push(tables::RowProperty::VariableBound);
+                }
+            } else if integers == length && length >= 2 {
+                props.push(tables::RowProperty::IntegerKnapsack);
+            } else {
+                props.push(tables::RowProperty::General);
+            }
+            if unbounded_act {
+                props.push(tables::RowProperty::Unbounded);
+            }
+            out.insert(tables::RowClassRecord::new(
+                row_id,
+                side,
+                standing,
+                props,
+                (length, binaries, integers),
+                validity,
+            ));
+        }
+    }
+
+    true
 }

@@ -36,12 +36,14 @@ pub(crate) fn select_candidates(
     ctx: &SelectionContext<'_>,
 ) -> SelectionOutput {
     let min_efficacy = ctx
-        .min_efficacy_override
+        .overrides
+        .min_efficacy
         .unwrap_or_else(|| ctx.config.min_efficacy.approximate());
     let round_cap = ctx
-        .round_cap_override
+        .overrides
+        .round_cap
         .unwrap_or_else(|| ctx.config.round_cap.as_usize());
-    let max_cosine_scale = ctx.max_cosine_scale;
+    let max_cosine_scale = ctx.overrides.max_cosine_scale;
 
     let cand_count = candidates.len();
     let mut ranked: Vec<(usize, f64, cut::Cut)> = Vec::new();
@@ -120,9 +122,7 @@ pub(crate) struct SelectionContext<'a> {
     pub(crate) bound_sides: &'a [lp_view::BoundSides],
     pub(crate) point: &'a [f64],
     pub(crate) config: settings::SelectionConfig,
-    pub(crate) min_efficacy_override: Option<f64>,
-    pub(crate) round_cap_override: Option<usize>,
-    pub(crate) max_cosine_scale: f64,
+    pub(crate) overrides: pool::SelectionOverrides,
 }
 
 fn score_cut(cut: &cut::Cut, efficacy: f64, ctx: &SelectionContext<'_>) -> f64 {

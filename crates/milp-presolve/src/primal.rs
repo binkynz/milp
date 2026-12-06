@@ -28,7 +28,6 @@ use crate::replay;
 use crate::scheduler;
 use crate::settings;
 use crate::structure;
-use crate::trigger;
 use crate::view;
 use crate::working;
 use crate::working::row as working_row;
@@ -100,7 +99,7 @@ impl Presolve {
         let caps = match settings.mode {
             settings::PresolveMode::Off => {
                 let mut counts = outcome::Counts::new();
-                counts.entries = scheduler.elapsed_raw();
+                counts.work.entries = scheduler.elapsed_raw();
                 return outcome::Outcome::Unchanged(counts);
             }
             settings::PresolveMode::On(caps) => caps,
@@ -125,11 +124,11 @@ impl Presolve {
             if !scheduler.poll().is_continue() {
                 return stopped_outcome(problem, &working, rounds_done, scheduler);
             }
-            if round > 0 && working.journal.work >= entry_cap {
+            if round > 0 && working.journal.log.work >= entry_cap {
                 break;
             }
             rounds_done = rounds_done.saturating_add(1);
-            let records_before = working.journal.records.len();
+            let records_before = working.journal.log.records.len();
 
             // 1. Clean + Activity propagation fixpoint (capped iterations per round).
             if let Err(c) = Self::run_fixpoint(&mut working, scheduler) {
@@ -156,21 +155,23 @@ impl Presolve {
                 Ok(true) => {}
             }
 
-            let trigger_state = trigger::Trigger::scan(&view::Primal::new(&working));
-            if !trigger_state.has_live_rows {
+            let trigger_state = pass::ScanTrigger::scan(&view::Primal::new(&working));
+            if trigger_state.live_rows == pass::LiveRowPresence::None {
                 // Only empty/clean column pass may still run, check remaining.
             }
 
             // 3. Coefficient tightening & parallel rows.
-            if settings.strengthen == settings::StrengthenMode::On && trigger_state.has_binaries {
-                match coefficient::Coefficient::run(&mut working, scheduler, cancel) {
+            if settings.strengthen == settings::StrengthenMode::On
+                && trigger_state.binaries == pass::BinaryPresence::Present
+            {
+                match coefficient::run(&mut working, scheduler, cancel) {
                     Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
                     Ok(false) => return stopped_outcome(problem, &working, rounds_done, scheduler),
                     Ok(true) => {}
                 }
             }
-            if trigger_state.has_live_rows {
-                match parallel_row::ParallelRow::run(&mut working, scheduler, cancel) {
+            if trigger_state.live_rows == pass::LiveRowPresence::Present {
+                match parallel_row::run(&mut working, scheduler, cancel) {
                     Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
                     Ok(false) => return stopped_outcome(problem, &working, rounds_done, scheduler),
                     Ok(true) => {}
@@ -178,35 +179,46 @@ impl Presolve {
             }
 
             // 4. Clique extraction, subsumption, clique tightening, and probing + SCC.
-            if settings.strengthen == settings::StrengthenMode::On && trigger_state.has_binaries {
+            if settings.strengthen == settings::StrengthenMode::On
+                && trigger_state.binaries == pass::BinaryPresence::Present
+            {
                 let col_view = working.column_view();
-                let live_slices: Vec<(u32, Vec<(u32, i64)>, Option<i128>, Option<i128>, bool)> =
-                    working
-                        .matrix
-                        .rows
-                        .iter()
-                        .enumerate()
-                        .filter(|&(_, listed)| listed.liveness() == working_row::Liveness::Live)
-                        .map(|(r_i, listed)| {
-                            let r_slot = u32::try_from(r_i).unwrap_or(0);
-                            (
-                                r_slot,
-                                listed.terms().to_vec(),
-                                listed.lower(),
-                                listed.upper(),
-                                listed.guard() == working_row::Guard::Protected,
-                            )
-                        })
-                        .collect();
+                let live_slices: Vec<(
+                    u32,
+                    Vec<(u32, i64)>,
+                    Option<i128>,
+                    Option<i128>,
+                    clique::RowPlacement,
+                )> = working
+                    .matrix
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, listed)| listed.liveness() == working_row::Liveness::Live)
+                    .map(|(r_i, listed)| {
+                        let r_slot = u32::try_from(r_i).unwrap_or(0);
+                        (
+                            r_slot,
+                            listed.terms().to_vec(),
+                            listed.lower(),
+                            listed.upper(),
+                            if listed.guard() == working_row::Guard::Protected {
+                                clique::RowPlacement::Aside
+                            } else {
+                                clique::RowPlacement::Active
+                            },
+                        )
+                    })
+                    .collect();
                 let iter_slices = || {
                     live_slices
                         .iter()
-                        .map(|(r, terms, lo, hi, aside)| clique::RowSlice {
+                        .map(|(r, terms, lo, hi, placement)| clique::RowSlice {
                             id: row::Id::new(*r),
                             terms,
                             lower: *lo,
                             upper: *hi,
-                            aside: *aside,
+                            placement: *placement,
                         })
                 };
                 let Some(clique_table) = clique::CliqueTable::extract(
@@ -268,14 +280,14 @@ impl Presolve {
             }
 
             // 5. Substitutions + column-stage reductions + final clean pass.
-            if trigger_state.has_equalities {
-                match substitute::Substitute::run(&mut working, scheduler, cancel) {
+            if trigger_state.equalities == pass::EqualityPresence::Present {
+                match substitute::run(&mut working, scheduler, cancel) {
                     Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
                     Ok(false) => return stopped_outcome(problem, &working, rounds_done, scheduler),
                     Ok(true) => {}
                 }
             }
-            match parallel::Parallel::run(
+            match parallel::run(
                 &mut working,
                 problem,
                 settings::ColumnStageMode::On(settings::ColumnReach::DEFAULT),
@@ -287,7 +299,7 @@ impl Presolve {
                 Ok(false) => return stopped_outcome(problem, &working, rounds_done, scheduler),
                 Ok(true) => {}
             }
-            match dominated::Dominated::run(
+            match dominated::run(
                 &mut working,
                 settings::ColumnStageMode::On(settings::ColumnReach::DEFAULT),
                 acceptance,
@@ -302,7 +314,7 @@ impl Presolve {
                 acceptor::Acceptance::Every => settings::DualFixMode::On,
                 acceptor::Acceptance::Refusing => settings::DualFixMode::Off,
             };
-            match dual_fix::DualFix::run(&mut working, dual_mode, acceptance, scheduler, cancel) {
+            match dual_fix::run(&mut working, dual_mode, acceptance, scheduler, cancel) {
                 Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
                 Ok(false) => return stopped_outcome(problem, &working, rounds_done, scheduler),
                 Ok(true) => {}
@@ -314,14 +326,19 @@ impl Presolve {
                 return stopped_outcome(problem, &working, rounds_done, scheduler);
             }
 
-            let new_records = working.journal.records.len().saturating_sub(records_before);
+            let new_records = working
+                .journal
+                .log
+                .records
+                .len()
+                .saturating_sub(records_before);
             if new_records == 0 {
                 break;
             }
         }
 
         // Emit reduced problem + Postsolve + Structure.
-        let (reduced, postsolve) = emit::Emit::run(&working, problem);
+        let (reduced, postsolve) = emit::run(&working, problem);
         let Some(populated) = structure::extract(
             &reduced,
             &probe_report.observations,
@@ -332,9 +349,10 @@ impl Presolve {
             return stopped_outcome(problem, &working, rounds_done, scheduler);
         };
         let mut counts = tally_counts(problem, &working, rounds_done);
-        counts.rows = u64::try_from(problem.rows().len().saturating_sub(reduced.rows().len()))
-            .unwrap_or(u64::MAX);
-        counts.columns = u64::try_from(
+        counts.totals.rows =
+            u64::try_from(problem.rows().len().saturating_sub(reduced.rows().len()))
+                .unwrap_or(u64::MAX);
+        counts.totals.columns = u64::try_from(
             problem
                 .columns()
                 .len()
@@ -343,9 +361,10 @@ impl Presolve {
         .unwrap_or(u64::MAX);
         let orig_nnz: usize = problem.rows().iter().map(|(_, r)| r.terms().len()).sum();
         let red_nnz: usize = reduced.rows().iter().map(|(_, r)| r.terms().len()).sum();
-        counts.nonzeros = u64::try_from(orig_nnz.saturating_sub(red_nnz)).unwrap_or(u64::MAX);
+        counts.totals.nonzeros =
+            u64::try_from(orig_nnz.saturating_sub(red_nnz)).unwrap_or(u64::MAX);
 
-        if working.journal.records.is_empty()
+        if working.journal.log.records.is_empty()
             && working.matrix.substitutions.is_empty()
             && populated.cliques.records().is_empty()
             && populated.implications.records().is_empty()
@@ -366,10 +385,10 @@ impl Presolve {
     ) -> Result<(), outcome::Contradiction> {
         let cancel = scheduler.cancel_token();
         for _ in 0..8 {
-            if working.journal.dirty_rows.is_empty() {
+            if working.journal.dirty.dirty_rows.is_empty() {
                 break;
             }
-            let dirty = std::mem::take(&mut working.journal.dirty_rows);
+            let dirty = std::mem::take(&mut working.journal.dirty.dirty_rows);
             if !pass::Clean::run(working, &dirty, scheduler, cancel)? {
                 break;
             }
@@ -393,7 +412,7 @@ fn stopped_outcome(
         .cause()
         .unwrap_or(scheduler::StopCause::WorkLimit);
     let mut counts = tally_counts(problem, working, rounds);
-    counts.entries = counts.entries.max(scheduler.elapsed_raw());
+    counts.work.entries = counts.work.entries.max(scheduler.elapsed_raw());
 
     outcome::Outcome::Stopped(outcome::Stopped::new(cause, counts))
 }
@@ -404,8 +423,8 @@ fn infeasible_outcome(
     contradiction: outcome::Contradiction,
     rounds: u32,
 ) -> outcome::Outcome {
-    let records = working.journal.records.clone();
-    let chain = replay::Replay::chain(problem, &records, &contradiction);
+    let records = working.journal.log.records.clone();
+    let chain = replay::chain(problem, &records, &contradiction);
     let counts = tally_counts(problem, working, rounds);
 
     outcome::Outcome::Infeasible(outcome::Infeasible::new(
@@ -422,58 +441,60 @@ pub(crate) fn tally_counts(
     rounds: u32,
 ) -> outcome::Counts {
     let mut counts = outcome::Counts::new();
-    counts.rounds = rounds;
-    counts.entries = working.journal.work;
-    for rec in &working.journal.records {
+    counts.work.rounds = rounds;
+    counts.work.entries = working.journal.log.work;
+    for rec in &working.journal.log.records {
         match rec {
             record::Record::Tightened { .. } | record::Record::CliqueTightened { .. } => {
-                counts.tightened = counts.tightened.saturating_add(1);
+                counts.columns.tightened = counts.columns.tightened.saturating_add(1);
             }
             record::Record::ProbedTightened { .. } => {
-                counts.tightened = counts.tightened.saturating_add(1);
-                counts.probed_tightened = counts.probed_tightened.saturating_add(1);
+                counts.columns.tightened = counts.columns.tightened.saturating_add(1);
+                counts.structure.probed_tightened =
+                    counts.structure.probed_tightened.saturating_add(1);
             }
             record::Record::RowScaled { .. } => {
-                counts.scaled = counts.scaled.saturating_add(1);
+                counts.structure.scaled = counts.structure.scaled.saturating_add(1);
             }
             record::Record::CoefficientTightened { .. }
             | record::Record::CliqueCoefficientTightened { .. }
             | record::Record::ProbedCoefficientTightened { .. } => {
-                counts.coefficients = counts.coefficients.saturating_add(1);
+                counts.structure.coefficients = counts.structure.coefficients.saturating_add(1);
             }
             record::Record::RowMerged { .. } => {
-                counts.parallel_rows = counts.parallel_rows.saturating_add(1);
+                counts.structure.parallel_rows = counts.structure.parallel_rows.saturating_add(1);
             }
             record::Record::ImpliedInteger { .. } => {
-                counts.implied_integers = counts.implied_integers.saturating_add(1);
+                counts.columns.implied_integers = counts.columns.implied_integers.saturating_add(1);
             }
             record::Record::Substituted { .. } | record::Record::BoundSubstituted { .. } => {
-                counts.substituted = counts.substituted.saturating_add(1);
+                counts.columns.substituted = counts.columns.substituted.saturating_add(1);
             }
             record::Record::ProbedSubstituted { .. } => {
-                counts.equivalences = counts.equivalences.saturating_add(1);
-                counts.substituted = counts.substituted.saturating_add(1);
+                counts.structure.equivalences = counts.structure.equivalences.saturating_add(1);
+                counts.columns.substituted = counts.columns.substituted.saturating_add(1);
             }
             record::Record::CliqueSubsumedRemoved { .. } => {
-                counts.clique_removed = counts.clique_removed.saturating_add(1);
+                counts.structure.clique_removed = counts.structure.clique_removed.saturating_add(1);
             }
             record::Record::SideDropped { .. } | record::Record::CliqueSideDropped { .. } => {
-                counts.sides_dropped = counts.sides_dropped.saturating_add(1);
+                counts.structure.sides_dropped = counts.structure.sides_dropped.saturating_add(1);
             }
             record::Record::Merged { .. } => {
-                counts.merged = counts.merged.saturating_add(1);
+                counts.columns.merged = counts.columns.merged.saturating_add(1);
             }
             record::Record::Fixed { fixing, .. } => {
-                counts.fixed = counts.fixed.saturating_add(1);
+                counts.columns.fixed = counts.columns.fixed.saturating_add(1);
                 match fixing {
                     record::Fixing::Probed => {
-                        counts.probed_fixed = counts.probed_fixed.saturating_add(1);
+                        counts.structure.probed_fixed =
+                            counts.structure.probed_fixed.saturating_add(1);
                     }
                     record::Fixing::Dominated => {
-                        counts.dominated = counts.dominated.saturating_add(1);
+                        counts.columns.dominated = counts.columns.dominated.saturating_add(1);
                     }
                     record::Fixing::Dual => {
-                        counts.dual_fixed = counts.dual_fixed.saturating_add(1);
+                        counts.columns.dual_fixed = counts.columns.dual_fixed.saturating_add(1);
                     }
                     record::Fixing::Forced | record::Fixing::Chosen => {}
                 }

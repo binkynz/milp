@@ -516,7 +516,7 @@ fn lehmer_step(a: &mut BigUint, b: &mut BigUint) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use num_bigint::BigInt;
+    use num_bigint::{BigInt, BigUint, Sign};
     use num_rational::BigRational;
     use num_traits::{One as _, Signed as _, Zero as _};
     use proptest::prelude::*;
@@ -675,7 +675,6 @@ mod tests {
             neg_a in any::<bool>(),
             neg_b in any::<bool>(),
         ) {
-            use num_bigint::{BigUint, Sign};
             let words_to_uint = |ws: &[u64]| -> BigUint {
                 let mut u32s = Vec::with_capacity(ws.len() * 2);
                 for &w in ws {

@@ -1,6 +1,21 @@
-//! Internal dense slot keys (`Var`, `Row`, `Position`, `Eta`) indexing `index::Vec` tables.
+//! Internal dense slot and opaque identity keys (`Var`, `Row`, `Position`, `Eta`, `Identity`).
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{column, index, row};
+
+static NEXT_IDENTITY: AtomicU64 = AtomicU64::new(1);
+
+/// Opaque identity token tagging engine marks, holds, and snapshots so tokens from one engine
+/// instance are never accepted by another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Identity(u64);
+
+impl Identity {
+    pub(crate) fn fresh() -> Identity {
+        Identity(NEXT_IDENTITY.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Var(u32);

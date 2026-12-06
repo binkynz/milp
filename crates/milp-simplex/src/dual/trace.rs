@@ -1,6 +1,8 @@
 //! Test degenerate pivots against an objective anchored once and advanced by each pivot's gain, measure weight error at hash-picked positions so sampling is unbiased, and hold carried iterates in debug builds to a from-scratch audit.
 
 use crate::counter;
+#[cfg(test)]
+use crate::dual::fault;
 use crate::dual::inverse;
 #[cfg(any(test, debug_assertions))]
 use crate::dual::recompute;
@@ -223,7 +225,7 @@ impl Audit {
         tolerances: &tolerance::Tolerances,
     ) -> Result<(), invariant::Error> {
         #[cfg(test)]
-        if inverse.corruption() == inverse::fault::Corruption::Injected {
+        if inverse.corruption() == fault::Corruption::Injected {
             return Ok(());
         }
 
@@ -391,7 +393,7 @@ mod tests {
     use crate::dual::{inverse, recompute, trace};
     use crate::engine::{self, settings};
     use crate::index::Key as _;
-    use crate::model::builder::{self, fixture};
+    use crate::model::{builder, fixture};
     use crate::sparse::scattered;
     use crate::{bound, outcome, row, slot, solve, tolerance};
 

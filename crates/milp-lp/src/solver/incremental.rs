@@ -229,12 +229,12 @@ impl solver::LpSolver {
             solver::Side::Lower => {
                 value > active.lower()
                     && value <= active.upper()
-                    && !(meta.initially_free_upper && value == active.upper())
+                    && !(meta.initially_free_upper.is_free() && value == active.upper())
             }
             solver::Side::Upper => {
                 value < active.upper()
                     && value >= active.lower()
-                    && !(meta.initially_free_lower && value == active.lower())
+                    && !(meta.initially_free_lower.is_free() && value == active.lower())
             }
         };
 

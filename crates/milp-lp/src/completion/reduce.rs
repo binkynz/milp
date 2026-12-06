@@ -10,11 +10,45 @@ use milp_simplex::{column as simplex_column, row as simplex_row, term as simplex
 
 use crate::{completion, solver};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompletionPricing {
+    FeasibilityOnly,
+    Priced,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DualCertification {
+    Unverified,
+    Verified,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OptimalityProof {
+    DualVerified,
+    FeasibleOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SideFreedom {
+    Bounded,
+    Free,
+}
+
+impl SideFreedom {
+    pub(crate) const fn from_free(is_free: bool) -> Self {
+        if is_free { Self::Free } else { Self::Bounded }
+    }
+
+    pub(crate) const fn is_free(self) -> bool {
+        matches!(self, Self::Free)
+    }
+}
+
 pub(crate) struct ContinuousCol {
     pub(crate) lower: i64,
     pub(crate) upper: i64,
-    pub(crate) free_lower: bool,
-    pub(crate) free_upper: bool,
+    pub(crate) free_lower: SideFreedom,
+    pub(crate) free_upper: SideFreedom,
 }
 
 pub(crate) struct ReducedLine {
@@ -86,8 +120,8 @@ pub(crate) fn reduce_problem(
                 continuous.push(ContinuousCol {
                     lower: boxed.lower(),
                     upper: boxed.upper(),
-                    free_lower: col.lower().is_free(),
-                    free_upper: col.upper().is_free(),
+                    free_lower: SideFreedom::from_free(col.lower().is_free()),
+                    free_upper: SideFreedom::from_free(col.upper().is_free()),
                 });
             }
         }
@@ -254,7 +288,7 @@ pub(crate) fn finish_with_solution(
     req: &completion::CompletionRequest<'_>,
     reduced: &ReducedProblem,
     cont_vals: Vec<number::Rational>,
-    certified_optimal: bool,
+    proof: OptimalityProof,
     (pivots, markowitz_ops): (u64, u64),
 ) -> completion::CompletionResult {
     let mut obj = number::Rational::from(reduced.fixed_obj);
@@ -263,25 +297,21 @@ pub(crate) fn finish_with_solution(
             obj = obj + x * number::Rational::from(c);
         }
     }
-    if certified_optimal
-        && let Some(ref cutoff) = req.cutoff
+    if let Some(ref cutoff) = req.cutoff
         && obj > *cutoff
     {
-        return completion::CompletionResult::empty(
-            completion::CompletionStatus::Cutoff,
-            pivots,
-            markowitz_ops,
-        );
-    }
-    if !certified_optimal
-        && let Some(ref cutoff) = req.cutoff
-        && obj > *cutoff
-    {
-        return completion::CompletionResult::empty(
-            completion::CompletionStatus::Undecided,
-            pivots,
-            markowitz_ops,
-        );
+        return match proof {
+            OptimalityProof::DualVerified => completion::CompletionResult::empty(
+                completion::CompletionStatus::Cutoff,
+                pivots,
+                markowitz_ops,
+            ),
+            OptimalityProof::FeasibleOnly => completion::CompletionResult::empty(
+                completion::CompletionStatus::Undecided,
+                pivots,
+                markowitz_ops,
+            ),
+        };
     }
 
     let mut full = Vec::with_capacity(reduced.fixed_values.len());
@@ -308,10 +338,9 @@ pub(crate) fn finish_with_solution(
         }
     }
 
-    let status = if certified_optimal {
-        completion::CompletionStatus::Optimal
-    } else {
-        completion::CompletionStatus::Feasible
+    let status = match proof {
+        OptimalityProof::DualVerified => completion::CompletionStatus::Optimal,
+        OptimalityProof::FeasibleOnly => completion::CompletionStatus::Feasible,
     };
 
     completion::CompletionResult {
@@ -344,12 +373,12 @@ pub(crate) fn build_completion_model(
             }
             Err(_) => return Err(completion::CompletionStatus::Undecided),
         };
-        let id = if col.free_lower || col.free_upper {
+        let id = if col.free_lower.is_free() || col.free_upper.is_free() {
             sb.steered(
                 boxed,
                 simplex_column::Steering {
-                    lower: col.free_lower,
-                    upper: col.free_upper,
+                    lower: col.free_lower.is_free(),
+                    upper: col.free_upper.is_free(),
                 },
             )
             .map_err(|_| completion::CompletionStatus::Undecided)?

@@ -1,3 +1,5 @@
+//! Deterministic binary variable probing pass for fixings, implications, and equivalences.
+
 use std::cmp::Reverse;
 use std::sync::atomic::AtomicBool;
 
@@ -16,13 +18,28 @@ const MAX_PROBE_COLUMNS: usize = 512;
 const PROBE_BRANCH_STEP_CAP: u64 = 512;
 const MAX_PROBE_WORK: u64 = 128_000;
 
+/// Outcome of probing a single binary branch value in [`ProbeObservation`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeBranchVerdict {
+    Feasible,
+    Infeasible,
+}
+
+/// Single bound tightening implied by fixing a binary probe branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProbeImplication {
+    pub(crate) column: u32,
+    pub(crate) side: domain::Side,
+    pub(crate) value: i64,
+}
+
 /// One learned branch deduction collected during probing for [`milp_lp::structure::Structure`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ProbeObservation {
     pub(crate) column: u32,
     pub(crate) value: i64,
-    pub(crate) infeasible: bool,
-    pub(crate) implied: Vec<(u32, domain::Side, i64)>,
+    pub(crate) verdict: ProbeBranchVerdict,
+    pub(crate) implied: Vec<ProbeImplication>,
 }
 
 /// Output summary from one probing sweep: learned implications and structured deductions.
@@ -144,13 +161,13 @@ impl Probe {
                     report.observations.push(ProbeObservation {
                         column: col_slot,
                         value: lo_val,
-                        infeasible: true,
+                        verdict: ProbeBranchVerdict::Infeasible,
                         implied: Vec::new(),
                     });
                     if working.fix_column(col_slot, hi_val, record::Fixing::Probed, witness_row)
                         == rewrite::BoundUpdate::Infeasible
                     {
-                        return Err(working.journal.contradiction.unwrap_or(
+                        return Err(working.journal.log.contradiction.unwrap_or(
                             outcome::Contradiction::Column {
                                 column: column::Id::new(col_slot),
                                 row: witness_row.unwrap_or_else(|| row::Id::new(0)),
@@ -164,13 +181,13 @@ impl Probe {
                     report.observations.push(ProbeObservation {
                         column: col_slot,
                         value: hi_val,
-                        infeasible: true,
+                        verdict: ProbeBranchVerdict::Infeasible,
                         implied: Vec::new(),
                     });
                     if working.fix_column(col_slot, lo_val, record::Fixing::Probed, witness_row)
                         == rewrite::BoundUpdate::Infeasible
                     {
-                        return Err(working.journal.contradiction.unwrap_or(
+                        return Err(working.journal.log.contradiction.unwrap_or(
                             outcome::Contradiction::Column {
                                 column: column::Id::new(col_slot),
                                 row: witness_row.unwrap_or_else(|| row::Id::new(0)),
@@ -231,7 +248,7 @@ impl Probe {
                                 None,
                             ) == rewrite::BoundUpdate::Infeasible
                             {
-                                return Err(working.journal.contradiction.unwrap_or(
+                                return Err(working.journal.log.contradiction.unwrap_or(
                                     outcome::Contradiction::Column {
                                         column: column::Id::new(other_slot),
                                         row: row::Id::new(0),
@@ -262,7 +279,7 @@ impl Probe {
                                 None,
                             ) == rewrite::BoundUpdate::Infeasible
                             {
-                                return Err(working.journal.contradiction.unwrap_or(
+                                return Err(working.journal.log.contradiction.unwrap_or(
                                     outcome::Contradiction::Column {
                                         column: column::Id::new(other_slot),
                                         row: row::Id::new(0),
@@ -336,7 +353,11 @@ impl Probe {
                         witness: graph::Witness::Probing,
                     },
                 );
-                implied_list.push((col_slot, domain::Side::Lower, new_b.lower()));
+                implied_list.push(ProbeImplication {
+                    column: col_slot,
+                    side: domain::Side::Lower,
+                    value: new_b.lower(),
+                });
             }
             if !new_o.is_upper_open() && (old_o.is_upper_open() || new_b.upper() < old_b.upper()) {
                 implications.add_implied_bound(
@@ -348,14 +369,18 @@ impl Probe {
                         witness: graph::Witness::Probing,
                     },
                 );
-                implied_list.push((col_slot, domain::Side::Upper, new_b.upper()));
+                implied_list.push(ProbeImplication {
+                    column: col_slot,
+                    side: domain::Side::Upper,
+                    value: new_b.upper(),
+                });
             }
         }
         if !implied_list.is_empty() {
             report.observations.push(ProbeObservation {
                 column: probe_slot,
                 value: branch_val,
-                infeasible: false,
+                verdict: ProbeBranchVerdict::Feasible,
                 implied: implied_list,
             });
         }

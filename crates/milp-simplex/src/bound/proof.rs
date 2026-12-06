@@ -1,103 +1,9 @@
 //! Evaluate exact proofs lazily and bind each to a trail mark and row version, so a proof is never read for boxes it does not hold for.
-
-mod optimum {
-    //! Defer exact optimum-bound evaluation until a view asks for it, reusing scratch buffers across evaluations so unrequested optima pay nothing.
-
-    use std::sync::{Mutex, OnceLock, PoisonError};
-
-    use crate::bound::{effort, evaluation};
-    use crate::{counter, invariant, model, scale, state};
-
-    // The exact bound of the optimum the last solve ended on. It is evaluated on the first request,
-    // from the iterate the optimum ended on, which a view's borrow keeps unchanged, since the search
-    // needs it only to prune or close a node and the evaluation costs a pass over every nonzero in
-    // wide arithmetic. An overflow or a steering side it finds, and the work of any correction it
-    // ran, are counted from then on.
-    #[derive(Debug)]
-    pub(super) struct Optimum {
-        // None while no optimum stands; empty until the first request for its bound.
-        settled: Option<OnceLock<Result<super::Evaluated, invariant::Error>>>,
-        // The buffers of the last evaluation, kept for the next.
-        spare: Mutex<Option<super::Evaluated>>,
-    }
-
-    impl Optimum {
-        pub(super) fn new() -> Optimum {
-            Optimum {
-                settled: None,
-                spare: Mutex::new(None),
-            }
-        }
-
-        // No optimum stands any more: an overflow its evaluation found and its correction's work
-        // move into the counters, and its buffers wait for the next evaluation.
-        pub(super) fn forget(
-            &mut self,
-            counters: &mut counter::Counters,
-            tallied: &mut counter::Diagnostics,
-        ) {
-            let Some(settled) = self.settled.take() else {
-                return;
-            };
-
-            if let Some(Ok(evaluated)) = settled.into_inner() {
-                if let Some(reading) = evaluated.reading() {
-                    counters.read(reading);
-                    counters.corrected(evaluated.effort());
-                    tallied.read(reading);
-                }
-                *self.spare.get_mut().unwrap_or_else(PoisonError::into_inner) = Some(evaluated);
-            }
-        }
-
-        pub(super) fn settle(
-            &mut self,
-            counters: &mut counter::Counters,
-            tallied: &mut counter::Diagnostics,
-        ) {
-            self.forget(counters, tallied);
-            self.settled = Some(OnceLock::new());
-        }
-
-        pub(super) fn get(
-            &self,
-            model: &model::Model,
-            scaling: &scale::Scaling,
-            state: &state::State,
-        ) -> Result<Option<&super::Evaluated>, invariant::Error> {
-            let Some(settled) = &self.settled else {
-                return Ok(None);
-            };
-
-            let evaluated = settled.get_or_init(|| {
-                let spare = self
-                    .spare
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take();
-                let mut evaluated =
-                    spare.unwrap_or_else(|| super::Evaluated::new(model.rows(), model.columns()));
-                evaluated.evaluate(model, scaling, state)?;
-                Ok(evaluated)
-            });
-            evaluated.as_ref().map(Some).map_err(|error| *error)
-        }
-
-        // What an evaluation of the standing optimum found, and what its correction did, which
-        // `forget` has yet to count.
-        pub(super) fn uncounted(&self) -> Option<(evaluation::Reading, effort::Effort)> {
-            match self.settled.as_ref().and_then(OnceLock::get) {
-                Some(Ok(evaluated)) => evaluated
-                    .reading()
-                    .map(|reading| (reading, evaluated.effort())),
-                _ => None,
-            }
-        }
-    }
-}
+//!
+//! Defer exact optimum-bound evaluation until a view asks for it, reusing scratch buffers across evaluations so unrequested optima pay nothing.
 
 use std::cmp::Ordering;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::bound::{self, correction, effort, evaluation, listing, multiplier, vertex};
 use crate::index::Key as _;
@@ -115,10 +21,89 @@ pub(crate) struct Proof {
     leaving_scratch: Mutex<Option<Evaluated>>,
     // What the scratch's last bound was proved against; None once the rows it used changed.
     current: Option<certificate::Binding>,
-    optimum: optimum::Optimum,
+    optimum: Optimum,
     vertex: vertex::Vertex,
     // What the bounds counted so far measured beyond the counters: the corrections tried.
     tallied: counter::Diagnostics,
+}
+
+// The exact bound of the optimum the last solve ended on. It is evaluated on the first request,
+// from the iterate the optimum ended on, which a view's borrow keeps unchanged, since the search
+// needs it only to prune or close a node and the evaluation costs a pass over every nonzero in
+// wide arithmetic. An overflow or a steering side it finds, and the work of any correction it
+// ran, are counted from then on.
+#[derive(Debug)]
+struct Optimum {
+    // None while no optimum stands; empty until the first request for its bound.
+    settled: Option<OnceLock<Result<Evaluated, invariant::Error>>>,
+    // The buffers of the last evaluation, kept for the next.
+    spare: Mutex<Option<Evaluated>>,
+}
+
+impl Optimum {
+    fn new() -> Optimum {
+        Optimum {
+            settled: None,
+            spare: Mutex::new(None),
+        }
+    }
+
+    // No optimum stands any more: an overflow its evaluation found and its correction's work
+    // move into the counters, and its buffers wait for the next evaluation.
+    fn forget(&mut self, counters: &mut counter::Counters, tallied: &mut counter::Diagnostics) {
+        let Some(settled) = self.settled.take() else {
+            return;
+        };
+
+        if let Some(Ok(evaluated)) = settled.into_inner() {
+            if let Some(reading) = evaluated.reading() {
+                counters.read(reading);
+                counters.corrected(evaluated.effort());
+                tallied.read(reading);
+            }
+            *self.spare.get_mut().unwrap_or_else(PoisonError::into_inner) = Some(evaluated);
+        }
+    }
+
+    fn settle(&mut self, counters: &mut counter::Counters, tallied: &mut counter::Diagnostics) {
+        self.forget(counters, tallied);
+        self.settled = Some(OnceLock::new());
+    }
+
+    fn get(
+        &self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+    ) -> Result<Option<&Evaluated>, invariant::Error> {
+        let Some(settled) = &self.settled else {
+            return Ok(None);
+        };
+
+        let evaluated = settled.get_or_init(|| {
+            let spare = self
+                .spare
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            let mut evaluated =
+                spare.unwrap_or_else(|| Evaluated::new(model.rows(), model.columns()));
+            evaluated.evaluate(model, scaling, state)?;
+            Ok(evaluated)
+        });
+        evaluated.as_ref().map(Some).map_err(|error| *error)
+    }
+
+    // What an evaluation of the standing optimum found, and what its correction did, which
+    // `forget` has yet to count.
+    fn uncounted(&self) -> Option<(evaluation::Reading, effort::Effort)> {
+        match self.settled.as_ref().and_then(OnceLock::get) {
+            Some(Ok(evaluated)) => evaluated
+                .reading()
+                .map(|reading| (reading, evaluated.effort())),
+            _ => None,
+        }
+    }
 }
 
 // Rounded multipliers with their exact evaluation, and the bound or certificate it gave.
@@ -147,7 +132,7 @@ impl Proof {
             scratch: None,
             leaving_scratch: Mutex::new(None),
             current: None,
-            optimum: optimum::Optimum::new(),
+            optimum: Optimum::new(),
             vertex: vertex::Vertex::new(),
             tallied: counter::Diagnostics::default(),
         }

@@ -358,9 +358,9 @@ impl CutRound {
         )
         .with_config(request.settings)
         .with_round_index(scheduler.epoch_stats().rounds_completed);
-        sel_req.min_efficacy_override = Some(min_eff);
-        sel_req.round_cap_override = Some(scaled_cap);
-        sel_req.max_cosine_scale = density.max_cosine_scale();
+        sel_req.overrides.min_efficacy = Some(min_eff);
+        sel_req.overrides.round_cap = Some(scaled_cap);
+        sel_req.overrides.max_cosine_scale = density.max_cosine_scale();
 
         let pool_selection = pool.select_and_commit(sel_req);
         let mut applied_refs = Vec::with_capacity(pool_selection.selected.len());

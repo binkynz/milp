@@ -1,254 +1,238 @@
-mod product {
-    use crate::factor::{self, route};
-    use crate::index::Key as _;
-    use crate::slot;
-    use crate::sparse::scattered;
-
-    pub(super) struct ProductForm {
-        base: factor::Factor,
-        etas: Vec<(usize, f64, Vec<(usize, f64)>)>,
-        rows: u32,
-    }
-
-    impl ProductForm {
-        pub(super) fn new(base: factor::Factor, rows: u32) -> ProductForm {
-            ProductForm {
-                base,
-                etas: Vec::new(),
-                rows,
-            }
-        }
-
-        pub(super) fn ftran(&mut self, rhs: &scattered::Scattered<slot::Row>) -> Vec<f64> {
-            let mut result = scattered::Scattered::new(self.rows);
-            self.base
-                .ftran(rhs, &mut result, route::Purpose::Primal)
-                .unwrap();
-
-            let mut x = vec![0.0; self.rows as usize];
-            for (position, value) in result.entries() {
-                *x.get_mut(position.slot()).unwrap() = value;
-            }
-
-            for (leaving, pivot, column) in &self.etas {
-                let solved = *x.get(*leaving).unwrap() / pivot;
-                *x.get_mut(*leaving).unwrap() = solved;
-                for &(position, value) in column {
-                    *x.get_mut(position).unwrap() -= value * solved;
-                }
-            }
-            x
-        }
-
-        pub(super) fn btran(&mut self, rhs: &[f64]) -> Vec<f64> {
-            let mut x = rhs.to_vec();
-
-            for (leaving, pivot, column) in self.etas.iter().rev() {
-                let sum: f64 = column
-                    .iter()
-                    .map(|&(position, value)| value * x.get(position).unwrap())
-                    .sum();
-                let entry = x.get_mut(*leaving).unwrap();
-                *entry = (*entry - sum) / pivot;
-            }
-
-            let mut scattered = scattered::Scattered::new(self.rows);
-            for (slot, &value) in (0_u32..).zip(&x) {
-                if value != 0.0 {
-                    scattered
-                        .add(
-                            slot::Position::from_slot(slot),
-                            value,
-                            scattered::Mode::Sparse,
-                        )
-                        .unwrap();
-                }
-            }
-
-            let mut result = scattered::Scattered::new(self.rows);
-            self.base
-                .btran(&scattered, &mut result, route::Purpose::Dual)
-                .unwrap();
-
-            let mut y = vec![0.0; self.rows as usize];
-            for (row, value) in result.entries() {
-                *y.get_mut(row.slot()).unwrap() = value;
-            }
-            y
-        }
-
-        pub(super) fn push(&mut self, leaving: slot::Position, alpha: &[f64]) {
-            let leaving = leaving.slot();
-            let pivot = *alpha.get(leaving).unwrap();
-            let column = alpha
-                .iter()
-                .enumerate()
-                .filter(|&(position, &value)| position != leaving && value != 0.0)
-                .map(|(position, &value)| (position, value))
-                .collect();
-
-            self.etas.push((leaving, pivot, column));
-        }
-    }
-}
-mod refactor {
-    use crate::engine::settings;
-    use crate::factor::{self, policy, route, tests};
-    use crate::index::Key as _;
-    use crate::slot;
-    use crate::sparse::scattered;
-    use crate::tolerance;
-
-    // Updates whose solves each see the factor `growth` entries larger than the update before, four
-    // solves an update, after a factorisation that cost `cost`. Returns the update that asked for a
-    // rebuild and why.
-    fn first_rebuild(
-        trigger: settings::Trigger,
-        cost: u64,
-        growth: usize,
-    ) -> Option<(u32, policy::Reason)> {
-        let mut policy = policy::Policy::new(trigger, 100);
-        policy.restart(1_000, cost);
-        for update in 1..=1_000_u32 {
-            for _ in 0..4 {
-                policy.solved(1_000 + growth * (update as usize - 1));
-            }
-            if let Some(reason) = policy.updated(1.0, 1.0, 0) {
-                return Some((update, reason));
-            }
-        }
-        None
-    }
-
-    // The update after which (weighted cost + solves) / updates first rises, by brute force in
-    // floats.
-    fn lowest(cost: u64, growth: usize) -> u32 {
-        let average = |updates: u32| {
-            let solves: f64 = (1..=updates)
-                .map(|update| 4.0 * (growth * (update as usize - 1)) as f64)
-                .sum();
-            ((cost * tolerance::AMORTISED_COST) as f64 + solves) / f64::from(updates)
-        };
-        (2..)
-            .find(|&updates| average(updates) >= average(updates - 1))
-            .unwrap()
-    }
-
-    // Each solve with an update costs its growth in entries; the trigger rebuilds once the work per
-    // update stops falling, never before the update floor and never past the limit.
-    #[test]
-    fn the_amortised_trigger_rebuilds_where_the_work_per_update_is_lowest() {
-        for (cost, growth) in [(2_000, 10), (10_000, 10), (5_000, 40), (50, 1), (1, 50)] {
-            let expected = lowest(cost, growth).max(tolerance::UPDATE_LIMIT_MIN);
-            assert_eq!(
-                first_rebuild(settings::Trigger::Amortised, cost, growth),
-                Some((expected, policy::Reason::Amortised)),
-                "cost {cost}, growth {growth}"
-            );
-            assert_eq!(
-                first_rebuild(settings::Trigger::UpdateLimit, cost, growth),
-                Some((tolerance::UPDATE_LIMIT, policy::Reason::UpdateLimit))
-            );
-        }
-        // A factor that does not grow costs its solves nothing more, so only the limit rebuilds it.
-        assert_eq!(
-            first_rebuild(settings::Trigger::Amortised, 1_000, 0),
-            Some((tolerance::UPDATE_LIMIT, policy::Reason::UpdateLimit))
-        );
-        // A dear factorisation is amortised over more updates than the scaled limit allows.
-        assert_eq!(
-            first_rebuild(settings::Trigger::Amortised, 10_000_000_000, 1),
-            Some((tolerance::UPDATE_LIMIT, policy::Reason::UpdateLimit))
-        );
-    }
-
-    #[test]
-    fn only_the_amortised_trigger_raises_the_limit_with_the_rows() {
-        for rows in [1, 100, 399, 400, 1_000, 4_000, 1_000_000] {
-            assert_eq!(
-                settings::Trigger::UpdateLimit.limit(rows),
-                tolerance::UPDATE_LIMIT
-            );
-            let scaled = (rows / tolerance::UPDATE_LIMIT_ROWS)
-                .clamp(tolerance::UPDATE_LIMIT, tolerance::UPDATE_LIMIT_MAX);
-            assert_eq!(settings::Trigger::Amortised.limit(rows), scaled, "{rows}");
-        }
-        assert_eq!(settings::Trigger::Amortised.limit(6_000), 250);
-
-        let mut policy = policy::Policy::new(settings::Trigger::Amortised, 100);
-        assert_eq!(policy.limit(), tolerance::UPDATE_LIMIT);
-        policy.begin(7_200);
-        assert_eq!(policy.limit(), 300);
-        policy.halve();
-        assert_eq!(policy.limit(), 150);
-        policy.begin(7_200);
-        assert_eq!(policy.limit(), 300);
-    }
-
-    // A dense block, so that an update grows the factor and the amortised account moves.
-    fn dense() -> tests::Problem {
-        tests::small(
-            &[(0, 1), (0, 1), (0, 1), (0, 1)],
-            &[
-                &[(0, 4), (1, 1), (2, 1), (3, 1)],
-                &[(0, 1), (1, 4), (2, 1), (3, 1)],
-                &[(0, 1), (1, 1), (2, 4), (3, 1)],
-                &[(0, 1), (1, 1), (2, 1), (3, 4)],
-            ],
-        )
-    }
-
-    // The account counts the pivots' own solves only: a tableau read or a sample leaves the policy
-    // as it was, a debug check's solves are put back, and a path solve moves it.
-    #[test]
-    fn only_the_paths_solves_move_the_amortised_account() {
-        let problem = dense();
-        let mut basic = problem.slack();
-        let mut factor = factor::Factor::new(
-            problem.rows,
-            problem.structurals,
-            settings::Hypersparsity::On,
-            settings::Trigger::Amortised,
-        );
-        factor.factorise(&mut basic, &problem.matrix).unwrap();
-        for column in 0..2 {
-            let mut alpha = scattered::Scattered::new(problem.rows);
-            factor
-                .ftran(
-                    &problem.column(problem.var(column)),
-                    &mut alpha,
-                    route::Purpose::Entering,
-                )
-                .unwrap();
-            factor.update(slot::Position::from_slot(column)).unwrap();
-        }
-
-        let mut unit = scattered::Scattered::new(problem.rows);
-        unit.add(slot::Position::from_slot(0), 1.0, scattered::Mode::Sparse)
-            .unwrap();
-        let mut rho = scattered::Scattered::new(problem.rows);
-        let before = factor.schedule.policy;
-        for purpose in [route::Purpose::Tableau, route::Purpose::Sample] {
-            factor.btran(&unit, &mut rho, purpose).unwrap();
-            assert_eq!(factor.schedule.policy, before, "{purpose:?}");
-        }
-        let observed = factor.observed();
-        factor.btran(&unit, &mut rho, route::Purpose::Unit).unwrap();
-        assert_ne!(factor.schedule.policy, before);
-        factor.restore(observed);
-        assert_eq!(factor.schedule.policy, before);
-    }
-}
-
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::engine::settings;
 use crate::factor::{self, policy, route};
 use crate::index::Key as _;
-use crate::model::builder::fixture::generator::catalogue;
-use crate::model::builder::{self, fixture};
+use crate::model::{builder, fixture, generator};
 use crate::sparse::{self, scattered};
 use crate::{column, index, model, row, slot, tolerance};
+
+struct ProductForm {
+    base: factor::Factor,
+    etas: Vec<(usize, f64, Vec<(usize, f64)>)>,
+    rows: u32,
+}
+
+impl ProductForm {
+    fn new(base: factor::Factor, rows: u32) -> ProductForm {
+        ProductForm {
+            base,
+            etas: Vec::new(),
+            rows,
+        }
+    }
+
+    fn ftran(&mut self, rhs: &scattered::Scattered<slot::Row>) -> Vec<f64> {
+        let mut result = scattered::Scattered::new(self.rows);
+        self.base
+            .ftran(rhs, &mut result, route::Purpose::Primal)
+            .unwrap();
+
+        let mut x = vec![0.0; self.rows as usize];
+        for (position, value) in result.entries() {
+            *x.get_mut(position.slot()).unwrap() = value;
+        }
+
+        for (leaving, pivot, column) in &self.etas {
+            let solved = *x.get(*leaving).unwrap() / pivot;
+            *x.get_mut(*leaving).unwrap() = solved;
+            for &(position, value) in column {
+                *x.get_mut(position).unwrap() -= value * solved;
+            }
+        }
+        x
+    }
+
+    fn btran(&mut self, rhs: &[f64]) -> Vec<f64> {
+        let mut x = rhs.to_vec();
+
+        for (leaving, pivot, column) in self.etas.iter().rev() {
+            let sum: f64 = column
+                .iter()
+                .map(|&(position, value)| value * x.get(position).unwrap())
+                .sum();
+            let entry = x.get_mut(*leaving).unwrap();
+            *entry = (*entry - sum) / pivot;
+        }
+
+        let mut scattered = scattered::Scattered::new(self.rows);
+        for (slot, &value) in (0_u32..).zip(&x) {
+            if value != 0.0 {
+                scattered
+                    .add(
+                        slot::Position::from_slot(slot),
+                        value,
+                        scattered::Mode::Sparse,
+                    )
+                    .unwrap();
+            }
+        }
+
+        let mut result = scattered::Scattered::new(self.rows);
+        self.base
+            .btran(&scattered, &mut result, route::Purpose::Dual)
+            .unwrap();
+
+        let mut y = vec![0.0; self.rows as usize];
+        for (row, value) in result.entries() {
+            *y.get_mut(row.slot()).unwrap() = value;
+        }
+        y
+    }
+
+    fn push(&mut self, leaving: slot::Position, alpha: &[f64]) {
+        let leaving = leaving.slot();
+        let pivot = *alpha.get(leaving).unwrap();
+        let column = alpha
+            .iter()
+            .enumerate()
+            .filter(|&(position, &value)| position != leaving && value != 0.0)
+            .map(|(position, &value)| (position, value))
+            .collect();
+
+        self.etas.push((leaving, pivot, column));
+    }
+}
+
+// Updates whose solves each see the factor `growth` entries larger than the update before, four
+// solves an update, after a factorisation that cost `cost`. Returns the update that asked for a
+// rebuild and why.
+fn first_rebuild(
+    trigger: settings::Trigger,
+    cost: u64,
+    growth: usize,
+) -> Option<(u32, policy::Reason)> {
+    let mut policy = policy::Policy::new(trigger, 100);
+    policy.restart(1_000, cost);
+    for update in 1..=1_000_u32 {
+        for _ in 0..4 {
+            policy.solved(1_000 + growth * (update as usize - 1));
+        }
+        if let Some(reason) = policy.updated(1.0, 1.0, 0) {
+            return Some((update, reason));
+        }
+    }
+    None
+}
+
+// The update after which (weighted cost + solves) / updates first rises, by brute force in
+// floats.
+fn lowest(cost: u64, growth: usize) -> u32 {
+    let average = |updates: u32| {
+        let solves: f64 = (1..=updates)
+            .map(|update| 4.0 * (growth * (update as usize - 1)) as f64)
+            .sum();
+        ((cost * tolerance::AMORTISED_COST) as f64 + solves) / f64::from(updates)
+    };
+    (2..)
+        .find(|&updates| average(updates) >= average(updates - 1))
+        .unwrap()
+}
+
+// Each solve with an update costs its growth in entries; the trigger rebuilds once the work per
+// update stops falling, never before the update floor and never past the limit.
+#[test]
+fn the_amortised_trigger_rebuilds_where_the_work_per_update_is_lowest() {
+    for (cost, growth) in [(2_000, 10), (10_000, 10), (5_000, 40), (50, 1), (1, 50)] {
+        let expected = lowest(cost, growth).max(tolerance::UPDATE_LIMIT_MIN);
+        assert_eq!(
+            first_rebuild(settings::Trigger::Amortised, cost, growth),
+            Some((expected, policy::Reason::Amortised)),
+            "cost {cost}, growth {growth}"
+        );
+        assert_eq!(
+            first_rebuild(settings::Trigger::UpdateLimit, cost, growth),
+            Some((tolerance::UPDATE_LIMIT, policy::Reason::UpdateLimit))
+        );
+    }
+    // A factor that does not grow costs its solves nothing more, so only the limit rebuilds it.
+    assert_eq!(
+        first_rebuild(settings::Trigger::Amortised, 1_000, 0),
+        Some((tolerance::UPDATE_LIMIT, policy::Reason::UpdateLimit))
+    );
+    // A dear factorisation is amortised over more updates than the scaled limit allows.
+    assert_eq!(
+        first_rebuild(settings::Trigger::Amortised, 10_000_000_000, 1),
+        Some((tolerance::UPDATE_LIMIT, policy::Reason::UpdateLimit))
+    );
+}
+
+#[test]
+fn only_the_amortised_trigger_raises_the_limit_with_the_rows() {
+    for rows in [1, 100, 399, 400, 1_000, 4_000, 1_000_000] {
+        assert_eq!(
+            settings::Trigger::UpdateLimit.limit(rows),
+            tolerance::UPDATE_LIMIT
+        );
+        let scaled = (rows / tolerance::UPDATE_LIMIT_ROWS)
+            .clamp(tolerance::UPDATE_LIMIT, tolerance::UPDATE_LIMIT_MAX);
+        assert_eq!(settings::Trigger::Amortised.limit(rows), scaled, "{rows}");
+    }
+    assert_eq!(settings::Trigger::Amortised.limit(6_000), 250);
+
+    let mut policy = policy::Policy::new(settings::Trigger::Amortised, 100);
+    assert_eq!(policy.limit(), tolerance::UPDATE_LIMIT);
+    policy.begin(7_200);
+    assert_eq!(policy.limit(), 300);
+    policy.halve();
+    assert_eq!(policy.limit(), 150);
+    policy.begin(7_200);
+    assert_eq!(policy.limit(), 300);
+}
+
+// A dense block, so that an update grows the factor and the amortised account moves.
+fn dense() -> Problem {
+    small(
+        &[(0, 1), (0, 1), (0, 1), (0, 1)],
+        &[
+            &[(0, 4), (1, 1), (2, 1), (3, 1)],
+            &[(0, 1), (1, 4), (2, 1), (3, 1)],
+            &[(0, 1), (1, 1), (2, 4), (3, 1)],
+            &[(0, 1), (1, 1), (2, 1), (3, 4)],
+        ],
+    )
+}
+
+// The account counts the pivots' own solves only: a tableau read or a sample leaves the policy
+// as it was, a debug check's solves are put back, and a path solve moves it.
+#[test]
+fn only_the_paths_solves_move_the_amortised_account() {
+    let problem = dense();
+    let mut basic = problem.slack();
+    let mut factor = factor::Factor::new(
+        problem.rows,
+        problem.structurals,
+        settings::Hypersparsity::On,
+        settings::Trigger::Amortised,
+    );
+    factor.factorise(&mut basic, &problem.matrix).unwrap();
+    for column in 0..2 {
+        let mut alpha = scattered::Scattered::new(problem.rows);
+        factor
+            .ftran(
+                &problem.column(problem.var(column)),
+                &mut alpha,
+                route::Purpose::Entering,
+            )
+            .unwrap();
+        factor.update(slot::Position::from_slot(column)).unwrap();
+    }
+
+    let mut unit = scattered::Scattered::new(problem.rows);
+    unit.add(slot::Position::from_slot(0), 1.0, scattered::Mode::Sparse)
+        .unwrap();
+    let mut rho = scattered::Scattered::new(problem.rows);
+    let before = factor.schedule.policy;
+    for purpose in [route::Purpose::Tableau, route::Purpose::Sample] {
+        factor.btran(&unit, &mut rho, purpose).unwrap();
+        assert_eq!(factor.schedule.policy, before, "{purpose:?}");
+    }
+    let observed = factor.observed();
+    factor.btran(&unit, &mut rho, route::Purpose::Unit).unwrap();
+    assert_ne!(factor.schedule.policy, before);
+    factor.restore(observed);
+    assert_eq!(factor.schedule.policy, before);
+}
 
 const FT_AGREEMENT: f64 = 1e-10;
 
@@ -322,7 +306,7 @@ impl Problem {
     }
 
     fn generated() -> Vec<Problem> {
-        catalogue::Catalogue::committed()
+        generator::committed()
             .iter()
             .map(|instance| {
                 let model = fixture::model(instance);
@@ -626,7 +610,7 @@ fn generator_instances_are_available() {
     let generated = Problem::generated();
 
     assert!(generated.len() >= 10);
-    assert_eq!(generated.len(), catalogue::Catalogue::committed().len());
+    assert_eq!(generated.len(), generator::committed().len());
 }
 
 #[test]
@@ -643,7 +627,7 @@ fn forrest_tomlin_agrees_with_product_form() {
         let mut base = problem.factor();
         let mut copy = basic.clone();
         base.factorise(&mut copy, &problem.matrix).unwrap();
-        let mut oracle = product::ProductForm::new(base, problem.rows);
+        let mut oracle = ProductForm::new(base, problem.rows);
 
         let mut updates = 0;
         let mut refactors = 0;
@@ -694,7 +678,7 @@ fn forrest_tomlin_agrees_with_product_form() {
                 );
                 let mut base = problem.factor();
                 base.factorise(&mut basic.clone(), &problem.matrix).unwrap();
-                oracle = product::ProductForm::new(base, problem.rows);
+                oracle = ProductForm::new(base, problem.rows);
             } else {
                 oracle.push(leaving, &reference);
             }
@@ -1257,7 +1241,7 @@ fn discard_keeps_an_earlier_kept_spike() {
     let mut basic = problem.slack();
     let mut factor = problem.factor();
     factor.factorise(&mut basic, &problem.matrix).unwrap();
-    let mut oracle = product::ProductForm::new(factor.clone(), problem.rows);
+    let mut oracle = ProductForm::new(factor.clone(), problem.rows);
 
     let entering = problem.var(0);
     let column = problem.column(entering);

@@ -440,16 +440,24 @@ pub enum GomoryScope {
     Node,
 }
 
-/// Numerical steering thresholds for Gomory mixed-integer tableau separation.
+/// Fractionality and candidate screening limits for Gomory mixed-integer cuts.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct GomoryConfig {
+pub struct GomoryFractions {
     /// Minimum distance from integrality required for a basic integer variable.
     pub away: ratio::Ratio,
     /// Minimum fractional remainder distance required for a complemented RHS.
     pub away_rhs: ratio::Ratio,
     /// Maximum basic candidates attempted per tableau pass.
     pub candidates: Count,
+    /// Box validity scope read by the Gomory separator.
+    pub scope: GomoryScope,
+}
+
+/// Rationalization and dynamic-range limits on Gomory basis-inverse multipliers.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GomoryMultipliers {
     /// Minimum scaled row-multiplier share retained relative to the largest entry.
     pub min_weight: ratio::Ratio,
     /// Maximum ratio permitted between largest and smallest retained scaled multipliers.
@@ -458,14 +466,30 @@ pub struct GomoryConfig {
     pub multiplier_bits: Bits,
     /// Maximum bound magnitude exponent (`2^bound_limit`) permitted when complementing.
     pub bound_limit: Bits,
+}
+
+/// Coefficient dynamism, support, and efficacy acceptance limits for emitted Gomory cuts.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GomoryCutLimits {
     /// Maximum dynamism (`max |a_j| / min |a_j|`) permitted on a derived cut.
     pub max_range: Factor,
     /// Maximum non-zero support permitted on a derived Gomory cut.
     pub max_support: Count,
     /// Minimum Euclidean efficacy required to keep a derived Gomory cut.
     pub min_efficacy: ratio::Ratio,
-    /// Box validity scope read by the Gomory separator.
-    pub scope: GomoryScope,
+}
+
+/// Numerical steering thresholds for Gomory mixed-integer tableau separation.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GomoryConfig {
+    /// Fractionality, candidate cap, and validity scope rules.
+    pub fractions: GomoryFractions,
+    /// Multiplier rationalization weights and complementing bound limits.
+    pub multipliers: GomoryMultipliers,
+    /// Cut dynamism, support, and minimum efficacy filters.
+    pub limits: GomoryCutLimits,
 }
 
 impl Default for GomoryConfig {
@@ -473,17 +497,23 @@ impl Default for GomoryConfig {
         let mk_ratio = |num, den| ratio::Ratio::new(num, den).unwrap_or(ratio::Ratio::ZERO);
 
         Self {
-            away: mk_ratio(1, 100),
-            away_rhs: mk_ratio(1, 100),
-            candidates: Count::new(100),
-            min_weight: mk_ratio(1, 10_000),
-            weight_range: Factor::new(10_000),
-            multiplier_bits: Bits::new(20),
-            bound_limit: Bits::new(30),
-            max_range: Factor::new(1_000_000),
-            max_support: Count::new(1_000),
-            min_efficacy: mk_ratio(1, 1_000_000),
-            scope: GomoryScope::Level,
+            fractions: GomoryFractions {
+                away: mk_ratio(1, 100),
+                away_rhs: mk_ratio(1, 100),
+                candidates: Count::new(100),
+                scope: GomoryScope::Level,
+            },
+            multipliers: GomoryMultipliers {
+                min_weight: mk_ratio(1, 10_000),
+                weight_range: Factor::new(10_000),
+                multiplier_bits: Bits::new(20),
+                bound_limit: Bits::new(30),
+            },
+            limits: GomoryCutLimits {
+                max_range: Factor::new(1_000_000),
+                max_support: Count::new(1_000),
+                min_efficacy: mk_ratio(1, 1_000_000),
+            },
         }
     }
 }

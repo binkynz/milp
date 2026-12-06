@@ -226,7 +226,7 @@ mod tests {
 
     use crate::bound::{evaluation, multiplier};
     use crate::index::Key as _;
-    use crate::model::builder::{self, fixture};
+    use crate::model::{builder, fixture};
     use crate::{coefficient, column, exact, index, model, scale, slot, state, tolerance};
 
     type Fraction = integer::Fraction<vast::Vast>;

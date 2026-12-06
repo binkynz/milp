@@ -667,8 +667,8 @@ mod tests {
 
     use crate::engine::{self, settings};
     use crate::index::Key as _;
-    use crate::model::builder::{self, fixture};
-    use crate::{outcome, row, scale, slot, solve};
+    use crate::model::{builder, fixture};
+    use crate::{basis, outcome, row, scale, slot, solve};
 
     // used ∈ [0, 1] and spend ∈ [0, 10^8] linked by spend − 10^8·used ≤ 0, with spend ≥ 3·10^7, at
     // cost 1 per used: the optimum is used = 0.3 with spend at its floor.
@@ -999,8 +999,6 @@ mod tests {
 
     #[test]
     fn equilibrated_upgrades_width_and_handles_rebuild_and_extreme_spread() {
-        use crate::{basis, outcome, solve};
-
         // Narrow boxes whose matrix drives a column exponent > STRICT_COLUMN_LIMIT must upgrade
         // `Width::Narrow` to `Width::Scaled` (or `Wide` when steered) so `Vertex::check` runs, and
         // extreme row-exponent spreads must never overflow exact bound evaluation.

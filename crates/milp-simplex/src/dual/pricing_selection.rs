@@ -1,119 +1,12 @@
 //! CHUZR by scan or heap under one deterministic order and choose between them by measured work with exponential backoff, so the method chosen never changes the row picked.
 
-pub(super) mod regime {
-    //! CHUZR linear-scan vs. candidate-heap crossover controller.
-    //!
-    //! Uses [`crate::crossover::Crossover`] over exact comparison and heap work units without
-    //! changing the row picked.
-
-    use crate::crossover;
-    use crate::engine::settings;
-
-    const CHUZR_SPEC: crossover::Spec = crossover::Spec {
-        probe_steps: 8,
-        hold_steps: 128,
-        max_hold_steps: 16_384,
-        ewma_shift: 2,
-        margin_num: 80,
-        margin_den: 100,
-    };
-
-    /// CHUZR selection arm selected by [`crossover::Crossover`].
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-    pub(super) enum ChuzrArm {
-        LinearScan,
-        CandidateHeap,
-    }
-
-    impl crossover::Arm for ChuzrArm {
-        const ALL: &'static [Self] = &[ChuzrArm::LinearScan, ChuzrArm::CandidateHeap];
-
-        fn slot(self) -> usize {
-            match self {
-                ChuzrArm::LinearScan => 0,
-                ChuzrArm::CandidateHeap => 1,
-            }
-        }
-    }
-
-    /// Whether switching away from the heap requires rekeying on next heap use.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) enum Transition {
-        Kept,
-        LeftHeap,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) struct Regime {
-        chuzr: settings::Chuzr,
-        crossover: crossover::Crossover<ChuzrArm>,
-    }
-
-    /// Snapshot of the CHUZR linear-scan vs. candidate-heap crossover controller.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct Snapshot {
-        crossover: crossover::Crossover<ChuzrArm>,
-    }
-
-    impl Regime {
-        pub(super) fn new(chuzr: settings::Chuzr) -> Regime {
-            let initial = match chuzr {
-                settings::Chuzr::Ranked => ChuzrArm::CandidateHeap,
-                settings::Chuzr::Gauged => ChuzrArm::LinearScan,
-            };
-            Regime {
-                chuzr,
-                crossover: crossover::Crossover::new(CHUZR_SPEC, initial),
-            }
-        }
-
-        pub(super) fn is_ranked(&self) -> bool {
-            match self.chuzr {
-                settings::Chuzr::Ranked => true,
-                settings::Chuzr::Gauged => self.crossover.active() == ChuzrArm::CandidateHeap,
-            }
-        }
-
-        pub(super) fn snapshot(&self) -> Snapshot {
-            Snapshot {
-                crossover: self.crossover,
-            }
-        }
-
-        pub(super) fn restore(&mut self, snapshot: &Snapshot) {
-            if self.chuzr != settings::Chuzr::Gauged {
-                return;
-            }
-            self.crossover = snapshot.crossover;
-        }
-
-        pub(super) fn observe(&mut self, executed: ChuzrArm, listed: u64, work: u64) -> Transition {
-            if self.chuzr == settings::Chuzr::Ranked {
-                return Transition::Kept;
-            }
-            let was_heap = self.crossover.active() == ChuzrArm::CandidateHeap;
-            let next = self
-                .crossover
-                .observe_arm(executed, crossover::Observation { work, steps: 1 });
-            if next == ChuzrArm::CandidateHeap && !was_heap && listed <= 1024 {
-                self.crossover.defer_probe();
-                return Transition::Kept;
-            }
-            if was_heap && next == ChuzrArm::LinearScan {
-                Transition::LeftHeap
-            } else {
-                Transition::Kept
-            }
-        }
-    }
-}
-
 use std::cmp::Ordering;
 
 use crate::counter;
 use crate::dual::pivot;
 use crate::dual::{
-    pricing_candidate as candidate, pricing_ranking as ranking, pricing_weight as weight,
+    pricing_candidate as candidate, pricing_ranking as ranking, pricing_regime as regime,
+    pricing_weight as weight,
 };
 use crate::engine::settings;
 use crate::index::Key as _;
@@ -872,7 +765,7 @@ impl Tally {
 
 #[cfg(test)]
 mod tests {
-    use crate::dual::{pivot, pricing_selection as selection};
+    use crate::dual::{pivot, pricing_regime, pricing_selection as selection};
     use crate::index::Key as _;
     use crate::slot;
 
@@ -952,14 +845,14 @@ mod tests {
     }
     #[test]
     fn chuzr_crossover_defers_small_lists_and_switches_on_measured_work() {
-        let mut gauged = selection::regime::Regime::new(crate::engine::settings::Chuzr::Gauged);
+        let mut gauged = pricing_regime::Regime::new(crate::engine::settings::Chuzr::Gauged);
         assert!(!gauged.is_ranked());
 
         // Small `listed <= 1024` defers probing `CandidateHeap` even past hold expiry.
         for _ in 0..140 {
             assert_eq!(
-                gauged.observe(selection::regime::ChuzrArm::LinearScan, 512, 512),
-                selection::regime::Transition::Kept
+                gauged.observe(pricing_regime::ChuzrArm::LinearScan, 512, 512),
+                pricing_regime::Transition::Kept
             );
             assert!(!gauged.is_ranked());
         }
@@ -967,9 +860,9 @@ mod tests {
         // Large `listed > 1024` with expensive scan lets `Probe(CandidateHeap)` run and win.
         for _ in 0..270 {
             let arm = if gauged.is_ranked() {
-                selection::regime::ChuzrArm::CandidateHeap
+                pricing_regime::ChuzrArm::CandidateHeap
             } else {
-                selection::regime::ChuzrArm::LinearScan
+                pricing_regime::ChuzrArm::LinearScan
             };
             let work = if gauged.is_ranked() { 100 } else { 4_000 };
             let _ = gauged.observe(arm, 4_000, work);
@@ -981,12 +874,12 @@ mod tests {
         let mut left_heap = false;
         for _ in 0..300 {
             let arm = if gauged.is_ranked() {
-                selection::regime::ChuzrArm::CandidateHeap
+                pricing_regime::ChuzrArm::CandidateHeap
             } else {
-                selection::regime::ChuzrArm::LinearScan
+                pricing_regime::ChuzrArm::LinearScan
             };
             let work = if gauged.is_ranked() { 5_000 } else { 50 };
-            if gauged.observe(arm, 4_000, work) == selection::regime::Transition::LeftHeap {
+            if gauged.observe(arm, 4_000, work) == pricing_regime::Transition::LeftHeap {
                 left_heap = true;
                 break;
             }
@@ -994,11 +887,11 @@ mod tests {
         assert!(left_heap);
 
         // `Chuzr::Ranked` stays unconditionally ranked.
-        let mut ranked = selection::regime::Regime::new(crate::engine::settings::Chuzr::Ranked);
+        let mut ranked = pricing_regime::Regime::new(crate::engine::settings::Chuzr::Ranked);
         assert!(ranked.is_ranked());
         assert_eq!(
-            ranked.observe(selection::regime::ChuzrArm::CandidateHeap, 10, 10_000),
-            selection::regime::Transition::Kept
+            ranked.observe(pricing_regime::ChuzrArm::CandidateHeap, 10, 10_000),
+            pricing_regime::Transition::Kept
         );
         assert!(ranked.is_ranked());
     }

@@ -57,13 +57,13 @@ impl Outcome {
     /// Returns total matrix entries read and written across all passes.
     #[must_use]
     pub fn entries(&self) -> u64 {
-        self.counts().entries
+        self.counts().work.entries
     }
 
     /// Returns total columns and column pairs compared by the column passes.
     #[must_use]
     pub fn scans(&self) -> u64 {
-        self.counts().scans
+        self.counts().work.scans
     }
 }
 
@@ -271,50 +271,68 @@ pub enum Contradiction {
     },
 }
 
-/// Deterministic work and reduction counters recorded by presolve or the column stage.
+/// Problem-size totals recorded on [`Counts`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Counts {
+pub struct Totals {
     /// Rows removed from the reduced problem.
     pub rows: u64,
     /// Columns removed from the reduced problem.
     pub columns: u64,
     /// Matrix nonzeros removed from the reduced problem.
     pub nonzeros: u64,
-    /// Columns fixed to a single value (including kept singleton columns).
-    pub fixed: u64,
-    /// Bound-tightening steps applied.
-    pub tightened: u64,
-    /// Proposed transactions dropped when re-checked against updated state.
-    pub dropped: u64,
+}
+
+/// Deterministic work and pass-effort counters recorded on [`Counts`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct WorkCounts {
     /// Presolve or dual-fixing rounds completed.
     pub rounds: u32,
     /// Total matrix entries read and written across all passes.
     pub entries: u64,
-    /// Columns merged into parallel partner columns.
-    pub merged: u64,
-    /// Columns fixed at a bound by column dominance.
-    pub dominated: u64,
-    /// Columns fixed at a bound by lock-based dual fixing.
-    pub dual_fixed: u64,
+    /// Proposed transactions dropped when re-checked against updated state.
+    pub dropped: u64,
     /// Columns and pairs compared by column passes.
     pub scans: u64,
     /// Entries read by the column stage's initial screening pass (included in `entries`).
     pub screened: u64,
     /// Entries copied, sorted, and hashed by the column screen (unpriced diagnostic counter).
     pub hashed: u64,
+}
+
+/// Variable-fixing, tightening, and column-elimination counters recorded on [`Counts`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ColumnReductions {
+    /// Columns fixed to a single value (including kept singleton columns).
+    pub fixed: u64,
+    /// Bound-tightening steps applied.
+    pub tightened: u64,
+    /// Columns merged into parallel partner columns.
+    pub merged: u64,
+    /// Columns fixed at a bound by column dominance.
+    pub dominated: u64,
+    /// Columns fixed at a bound by lock-based dual fixing.
+    pub dual_fixed: u64,
     /// Free column sides given a finite bound by row activity.
     pub adopted: u64,
+    /// Continuous columns upgraded to implied-integer from defining equalities.
+    pub implied_integers: u64,
+    /// Implied-free unit-pivot columns eliminated via equality substitution.
+    pub substituted: u64,
+}
+
+/// Row, coefficient, clique, and probing reduction counters recorded on [`Counts`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct StructureReductions {
     /// Rows scaled by the GCD of their live integer coefficients.
     pub scaled: u64,
     /// Binary variable coefficients tightened in one-sided rows.
     pub coefficients: u64,
     /// Parallel rows merged into surviving rows.
     pub parallel_rows: u64,
-    /// Continuous columns upgraded to implied-integer from defining equalities.
-    pub implied_integers: u64,
-    /// Implied-free unit-pivot columns eliminated via equality substitution.
-    pub substituted: u64,
     /// Binary columns fixed by exact probing refutation of the opposite value.
     pub probed_fixed: u64,
     /// Column bounds tightened because both branches of a binary probe imply the bound.
@@ -327,36 +345,58 @@ pub struct Counts {
     pub sides_dropped: u64,
 }
 
+/// Deterministic work and reduction counters recorded by presolve or the column stage.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Counts {
+    /// Reduced problem size totals (`rows`, `columns`, `nonzeros`).
+    pub totals: Totals,
+    /// Deterministic effort and screening work counters.
+    pub work: WorkCounts,
+    /// Column-level fixings, tightenings, and eliminations.
+    pub columns: ColumnReductions,
+    /// Row, coefficient, clique, and probing structural reductions.
+    pub structure: StructureReductions,
+}
+
 impl Counts {
     /// Creates zeroed [`Counts`].
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            rows: 0,
-            columns: 0,
-            nonzeros: 0,
-            fixed: 0,
-            tightened: 0,
-            dropped: 0,
-            rounds: 0,
-            entries: 0,
-            merged: 0,
-            dominated: 0,
-            dual_fixed: 0,
-            scans: 0,
-            screened: 0,
-            hashed: 0,
-            adopted: 0,
-            scaled: 0,
-            coefficients: 0,
-            parallel_rows: 0,
-            implied_integers: 0,
-            substituted: 0,
-            probed_fixed: 0,
-            probed_tightened: 0,
-            equivalences: 0,
-            clique_removed: 0,
-            sides_dropped: 0,
+            totals: Totals {
+                rows: 0,
+                columns: 0,
+                nonzeros: 0,
+            },
+            work: WorkCounts {
+                rounds: 0,
+                entries: 0,
+                dropped: 0,
+                scans: 0,
+                screened: 0,
+                hashed: 0,
+            },
+            columns: ColumnReductions {
+                fixed: 0,
+                tightened: 0,
+                merged: 0,
+                dominated: 0,
+                dual_fixed: 0,
+                adopted: 0,
+                implied_integers: 0,
+                substituted: 0,
+            },
+            structure: StructureReductions {
+                scaled: 0,
+                coefficients: 0,
+                parallel_rows: 0,
+                probed_fixed: 0,
+                probed_tightened: 0,
+                equivalences: 0,
+                clique_removed: 0,
+                sides_dropped: 0,
+            },
         }
     }
 }

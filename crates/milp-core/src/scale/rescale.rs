@@ -4,7 +4,7 @@
 use num_bigint::BigInt;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 
-use milp_exact::number;
+use milp_exact::{integer, number};
 
 use crate::scale::exact as scale_exact;
 use crate::{domain, raw, scale};
@@ -211,7 +211,7 @@ impl Rescale {
             g = if g.is_zero() {
                 num.abs()
             } else {
-                scale_exact::gcd_big(&g, &num)
+                integer::gcd_bigint(&g, &num)
             };
             scaled_nums.push(num);
         }

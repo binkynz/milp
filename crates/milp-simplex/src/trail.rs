@@ -2,7 +2,7 @@
 //!
 //! Record bound and objective changes on a trail with never-reused stamps, so a popped sibling's mark goes stale instead of aliasing.
 
-use crate::{column, identity, invariant, objective, slot};
+use crate::{column, invariant, objective, slot};
 
 /// Errors returned when unwinding or referencing an engine's undo trail.
 #[non_exhaustive]
@@ -32,16 +32,16 @@ pub enum Error {
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Mark {
-    engine: identity::Identity,
+    engine: slot::Identity,
     top: Option<Top>,
 }
 
 impl Mark {
-    fn new(engine: identity::Identity, top: Option<Top>) -> Mark {
+    fn new(engine: slot::Identity, top: Option<Top>) -> Mark {
         Mark { engine, top }
     }
 
-    fn engine(self) -> identity::Identity {
+    fn engine(self) -> slot::Identity {
         self.engine
     }
 
@@ -57,7 +57,7 @@ impl Mark {
 // is popped, even if the trail later regrows past its length.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Trail {
-    engine: identity::Identity,
+    engine: slot::Identity,
     entries: Vec<Stamped>,
     next: Stamp,
 }
@@ -75,7 +75,7 @@ pub(crate) enum Entry {
 }
 
 impl Trail {
-    pub(crate) fn new(engine: identity::Identity) -> Trail {
+    pub(crate) fn new(engine: slot::Identity) -> Trail {
         Trail {
             engine,
             entries: Vec::new(),
@@ -119,7 +119,7 @@ impl Trail {
         Ok(())
     }
 
-    pub(crate) fn engine(&self) -> identity::Identity {
+    pub(crate) fn engine(&self) -> slot::Identity {
         self.engine
     }
 
@@ -216,8 +216,7 @@ impl Top {
 #[cfg(test)]
 mod tests {
     use crate::index::Key as _;
-    use crate::slot;
-    use crate::{column, identity, invariant, trail};
+    use crate::{column, invariant, slot, trail};
 
     fn entry(slot: u32) -> trail::Entry {
         trail::Entry::Box {
@@ -240,7 +239,7 @@ mod tests {
 
     #[test]
     fn undoing_to_the_same_ancestor_twice_succeeds_and_returns_the_newest_entry_first() {
-        let mut trail = trail::Trail::new(identity::Identity::fresh());
+        let mut trail = trail::Trail::new(slot::Identity::fresh());
         let root = trail.mark();
         trail.push(entry(1));
         let ancestor = trail.mark();
@@ -262,7 +261,7 @@ mod tests {
 
     #[test]
     fn an_entry_that_fails_to_undo_stays_on_the_trail_with_everything_below_it() {
-        let mut trail = trail::Trail::new(identity::Identity::fresh());
+        let mut trail = trail::Trail::new(slot::Identity::fresh());
         let root = trail.mark();
         trail.push(entry(1));
         trail.push(entry(2));
@@ -282,7 +281,7 @@ mod tests {
 
     #[test]
     fn a_sibling_mark_goes_stale_once_its_branch_is_popped_and_the_trail_regrows_to_its_length() {
-        let mut trail = trail::Trail::new(identity::Identity::fresh());
+        let mut trail = trail::Trail::new(slot::Identity::fresh());
         let root = trail.mark();
         trail.push(entry(1));
         let sibling = trail.mark();
@@ -300,7 +299,7 @@ mod tests {
 
     #[test]
     fn a_mark_beyond_the_trail_is_stale() {
-        let mut trail = trail::Trail::new(identity::Identity::fresh());
+        let mut trail = trail::Trail::new(slot::Identity::fresh());
         let root = trail.mark();
         trail.push(entry(1));
         let deeper = trail.mark();
@@ -315,8 +314,8 @@ mod tests {
 
     #[test]
     fn a_mark_from_another_trail_is_foreign_even_at_the_same_point() {
-        let mine = trail::Trail::new(identity::Identity::fresh());
-        let mut theirs = trail::Trail::new(identity::Identity::fresh());
+        let mine = trail::Trail::new(slot::Identity::fresh());
+        let mut theirs = trail::Trail::new(slot::Identity::fresh());
 
         assert!(matches!(
             unwind(&mut theirs, mine.mark()),

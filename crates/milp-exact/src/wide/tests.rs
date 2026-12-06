@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 
 use proptest::prelude::*;
 
+use crate::integer::Integer as _;
 use crate::wide;
 
 const SAMPLES: [i128; 9] = [
@@ -198,8 +199,6 @@ fn approximation_is_close() {
 
 #[test]
 fn the_low_bits_and_their_sign_extension_take_the_residue() {
-    use crate::integer::Integer as _;
-
     let value = wide::Wide::from_i128(-0x1234_5678_9abc_def0_1234);
     assert_eq!(value.low(384), value);
     assert_eq!(value.sign_extended(384), value);

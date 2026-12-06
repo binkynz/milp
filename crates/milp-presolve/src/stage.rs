@@ -65,7 +65,7 @@ impl ColumnStage {
         let cancel = scheduler.cancel_token();
 
         let step = (|| -> Result<bool, outcome::Contradiction> {
-            if !parallel::Parallel::run(
+            if !parallel::run(
                 &mut working,
                 problem,
                 settings.mode,
@@ -75,16 +75,10 @@ impl ColumnStage {
             )? {
                 return Ok(false);
             }
-            if !dominated::Dominated::run(
-                &mut working,
-                settings.mode,
-                acceptance,
-                scheduler,
-                cancel,
-            )? {
+            if !dominated::run(&mut working, settings.mode, acceptance, scheduler, cancel)? {
                 return Ok(false);
             }
-            if !dual_fix::DualFix::run(
+            if !dual_fix::run(
                 &mut working,
                 settings.dual_fix,
                 acceptance,
@@ -93,7 +87,7 @@ impl ColumnStage {
             )? {
                 return Ok(false);
             }
-            let dirty = working.journal.dirty_rows.clone();
+            let dirty = working.journal.dirty.dirty_rows.clone();
             if !dirty.is_empty() && !pass::Clean::run(&mut working, &dirty, scheduler, cancel)? {
                 return Ok(false);
             }
@@ -103,10 +97,10 @@ impl ColumnStage {
 
         match step {
             Err(contradiction) => {
-                let records = working.journal.records.clone();
-                let chain = replay::Replay::chain(problem, &records, &contradiction);
+                let records = working.journal.log.records.clone();
+                let chain = replay::chain(problem, &records, &contradiction);
                 let mut counts = primal::tally_counts(problem, &working, 1);
-                counts.entries = counts.entries.max(scheduler.elapsed_raw());
+                counts.work.entries = counts.work.entries.max(scheduler.elapsed_raw());
                 outcome::Outcome::Infeasible(outcome::Infeasible::new(
                     records,
                     chain,
@@ -120,15 +114,16 @@ impl ColumnStage {
                     .cause()
                     .unwrap_or(scheduler::StopCause::WorkLimit);
                 let mut counts = primal::tally_counts(problem, &working, 1);
-                counts.entries = counts.entries.max(scheduler.elapsed_raw());
+                counts.work.entries = counts.work.entries.max(scheduler.elapsed_raw());
                 outcome::Outcome::Stopped(outcome::Stopped::new(cause, counts))
             }
             Ok(true) => {
-                if working.journal.records.is_empty() && working.matrix.substitutions.is_empty() {
+                if working.journal.log.records.is_empty() && working.matrix.substitutions.is_empty()
+                {
                     let counts = primal::tally_counts(problem, &working, 1);
                     return outcome::Outcome::Unchanged(counts);
                 }
-                let (reduced, postsolve) = emit::Emit::run(&working, problem);
+                let (reduced, postsolve) = emit::run(&working, problem);
                 let Some(populated) =
                     structure::extract(&reduced, &[], &postsolve, settings.structure, scheduler)
                 else {
@@ -137,14 +132,14 @@ impl ColumnStage {
                         .cause()
                         .unwrap_or(scheduler::StopCause::WorkLimit);
                     let mut counts = primal::tally_counts(problem, &working, 1);
-                    counts.entries = counts.entries.max(scheduler.elapsed_raw());
+                    counts.work.entries = counts.work.entries.max(scheduler.elapsed_raw());
                     return outcome::Outcome::Stopped(outcome::Stopped::new(cause, counts));
                 };
                 let mut counts = primal::tally_counts(problem, &working, 1);
-                counts.rows =
+                counts.totals.rows =
                     u64::try_from(problem.rows().len().saturating_sub(reduced.rows().len()))
                         .unwrap_or(u64::MAX);
-                counts.columns = u64::try_from(
+                counts.totals.columns = u64::try_from(
                     problem
                         .columns()
                         .len()
@@ -153,17 +148,18 @@ impl ColumnStage {
                 .unwrap_or(u64::MAX);
                 let orig_nnz: usize = problem.rows().iter().map(|(_, r)| r.terms().len()).sum();
                 let red_nnz: usize = reduced.rows().iter().map(|(_, r)| r.terms().len()).sum();
-                counts.nonzeros =
+                counts.totals.nonzeros =
                     u64::try_from(orig_nnz.saturating_sub(red_nnz)).unwrap_or(u64::MAX);
-                if counts.rows == 0
-                    && counts.columns == 0
-                    && counts.tightened == 0
+                if counts.totals.rows == 0
+                    && counts.totals.columns == 0
+                    && counts.columns.tightened == 0
                     && working
                         .journal
+                        .log
                         .records
                         .iter()
                         .all(|r| matches!(r, record::Record::Fixed { .. }))
-                    && counts.fixed == 0
+                    && counts.columns.fixed == 0
                 {
                     return outcome::Outcome::Unchanged(counts);
                 }

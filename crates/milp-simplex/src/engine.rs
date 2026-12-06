@@ -19,8 +19,7 @@ use crate::bound::proof;
 use crate::cut;
 use crate::hot;
 use crate::{
-    basis, certificate, counter, crossover, dual, identity, invariant, model, row, scale, state,
-    trail,
+    basis, certificate, counter, crossover, dual, invariant, model, row, scale, slot, state, trail,
 };
 
 /// Bounded-variable dual simplex LP engine holding active boxes, basis, factorization, undo trail,
@@ -192,7 +191,7 @@ impl Engine {
         settings: settings::Settings,
     ) -> Engine {
         let model = problem.model();
-        let identity = identity::Identity::fresh();
+        let identity = slot::Identity::fresh();
 
         Engine {
             proofs: Proofs {
@@ -337,3 +336,19 @@ impl Problem {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_asked_batch;
+#[cfg(test)]
+mod tests_carried;
+#[cfg(test)]
+mod tests_cut;
+#[cfg(test)]
+mod tests_faults;
+#[cfg(test)]
+mod tests_kept;
+#[cfg(test)]
+mod tests_rebuilt;
+#[cfg(test)]
+mod tests_warm;
+#[cfg(test)]
+mod tests_whole_weights;

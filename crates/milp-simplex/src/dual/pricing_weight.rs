@@ -8,200 +8,12 @@
 //! - Paula M. J. Harris (1973). Pivot selection methods of the Devex LP code. Mathematical Programming 5(1):1-28.
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 
-mod tally {
-    //! Clamp every pricing weight to one finite range (resetting non-finite weights to 1) and tally weight accuracy and Devex events for diagnostics, because no numerical update may poison row selection and every weight event must remain observable.
-
-    use crate::counter;
-    use crate::dual::pricing;
-    use crate::tolerance;
-
-    // The one range every weight write writes its weights in, from the floor to 2^1000. A finite
-    // value outside it is moved to its nearer end; a non-finite one becomes 1, the slack basis's
-    // weight, which leaves its row neither the most attractive nor hidden. A NaN must not reach the
-    // floor, as a bare max would take it there and make its row the most attractive of all.
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    pub(super) struct Clamp {
-        floor: f64,
-    }
-
-    impl Clamp {
-        pub(super) fn new(floor: f64) -> Clamp {
-            let floor = if floor.is_finite() && floor > 0.0 {
-                floor.min(tolerance::WEIGHT_CEILING)
-            } else {
-                tolerance::DSE_WEIGHT_FLOOR
-            };
-
-            Clamp { floor }
-        }
-
-        pub(super) fn floor(self) -> f64 {
-            self.floor
-        }
-
-        pub(super) fn weight(self, value: f64, tally: &mut Tally) -> f64 {
-            if !value.is_finite() {
-                tally.reset_non_finite();
-                return 1.0_f64.max(self.floor).min(tolerance::WEIGHT_CEILING);
-            }
-            if value < self.floor {
-                tally.clamped();
-                return self.floor;
-            }
-            if value > tolerance::WEIGHT_CEILING {
-                tally.clamped();
-                return tolerance::WEIGHT_CEILING;
-            }
-            value
-        }
-    }
-
-    // What the weights measured about themselves since they were last taken: the values the update
-    // computed and where they hit the floor, the leaving row's weight error and its direction, what
-    // the clamp did, and what the Devex weights read, how often they were used, restarted and
-    // switched to and from.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub(super) struct Tally {
-        updated: u64,
-        floor_binds: u64,
-        nan: u64,
-        infinite: u64,
-        above_ceiling: u64,
-        refresh: u64,
-        clamped: u64,
-        non_finite_reset: u64,
-        leaving_low: u64,
-        leaving_high: u64,
-        devex: u64,
-        devex_pivots: u64,
-        framework_starts: u64,
-        devex_switches: u64,
-        dse_switches: u64,
-        recalls: u64,
-        leaving_error: counter::Histogram,
-    }
-
-    impl Tally {
-        // One weight the update computed, before the floor or any bound.
-        pub(super) fn updated(&mut self, weight: f64, floor: f64) {
-            self.updated = self.updated.saturating_add(1);
-            if weight.is_nan() {
-                self.nan = self.nan.saturating_add(1);
-            } else if weight.is_infinite() {
-                self.infinite = self.infinite.saturating_add(1);
-            } else if weight < floor {
-                self.floor_binds = self.floor_binds.saturating_add(1);
-            } else if weight > tolerance::WEIGHT_CEILING {
-                self.above_ceiling = self.above_ceiling.saturating_add(1);
-            }
-        }
-
-        // The carried weight against the exact one, from a sum over `entries` entries.
-        pub(super) fn refreshed(
-            &mut self,
-            carried: f64,
-            exact: f64,
-            entries: usize,
-            estimate: Estimate,
-        ) {
-            self.refresh = self
-                .refresh
-                .saturating_add(u64::try_from(entries).unwrap_or(u64::MAX));
-            self.leaving_error.record((carried - exact).abs() / exact);
-            match estimate {
-                Estimate::Low => self.leaving_low = self.leaving_low.saturating_add(1),
-                Estimate::Close => {}
-                Estimate::High => self.leaving_high = self.leaving_high.saturating_add(1),
-            }
-        }
-
-        // Entries of the priced row a framework check read.
-        pub(super) fn referenced(&mut self, entries: u64) {
-            self.devex = self.devex.saturating_add(entries);
-        }
-
-        // A framework started afresh, writing `entries` weights and members.
-        pub(super) fn restarted(&mut self, entries: u64) {
-            self.devex = self.devex.saturating_add(entries);
-            self.framework_starts = self.framework_starts.saturating_add(1);
-        }
-
-        pub(super) fn devex_pivot(&mut self) {
-            self.devex_pivots = self.devex_pivots.saturating_add(1);
-        }
-
-        pub(super) fn switched(&mut self, mode: pricing::Mode) {
-            match mode {
-                pricing::Mode::Devex => self.devex_switches = self.devex_switches.saturating_add(1),
-                pricing::Mode::Dse => self.dse_switches = self.dse_switches.saturating_add(1),
-            }
-        }
-
-        pub(super) fn recalled(&mut self) {
-            self.recalls = self.recalls.saturating_add(1);
-        }
-
-        pub(super) fn drain_into(&mut self, diagnostics: &mut counter::Diagnostics) {
-            let tally = std::mem::take(self);
-            let add = |total: &mut u64, part: u64| *total = total.saturating_add(part);
-            add(&mut diagnostics.dse_update, tally.updated);
-            add(&mut diagnostics.floor_binds, tally.floor_binds);
-            add(&mut diagnostics.nan_weights, tally.nan);
-            add(&mut diagnostics.infinite_weights, tally.infinite);
-            add(&mut diagnostics.above_ceiling, tally.above_ceiling);
-            add(&mut diagnostics.refresh, tally.refresh);
-            add(&mut diagnostics.clamped, tally.clamped);
-            add(&mut diagnostics.non_finite_reset, tally.non_finite_reset);
-            add(&mut diagnostics.leaving_low, tally.leaving_low);
-            add(&mut diagnostics.leaving_high, tally.leaving_high);
-            add(&mut diagnostics.devex, tally.devex);
-            add(&mut diagnostics.devex_pivots, tally.devex_pivots);
-            add(&mut diagnostics.framework_starts, tally.framework_starts);
-            add(&mut diagnostics.devex_switches, tally.devex_switches);
-            add(&mut diagnostics.dse_switches, tally.dse_switches);
-            add(&mut diagnostics.devex_recalls, tally.recalls);
-            diagnostics.leaving_error.absorb(&tally.leaving_error);
-        }
-
-        // A finite weight the clamp moved to the floor or the ceiling.
-        fn clamped(&mut self) {
-            self.clamped = self.clamped.saturating_add(1);
-        }
-
-        // A non-finite weight the clamp wrote as 1.
-        fn reset_non_finite(&mut self) {
-            self.non_finite_reset = self.non_finite_reset.saturating_add(1);
-        }
-    }
-
-    // How a leaving row's carried weight compared with the exact ‖ρ_r‖² its BTRAN gave.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) enum Estimate {
-        // At most `weight_low` (by default half) times the exact weight: the row looked better than
-        // it is.
-        Low,
-        Close,
-        // At least `weight_high` (by default seventeen) times the exact weight: the row was hidden.
-        High,
-    }
-
-    impl Estimate {
-        pub(super) fn of(carried: f64, exact: f64, tolerances: tolerance::Pricing) -> Estimate {
-            if carried <= tolerances.weight_low * exact {
-                Estimate::Low
-            } else if carried >= tolerances.weight_high * exact {
-                Estimate::High
-            } else {
-                Estimate::Close
-            }
-        }
-    }
-}
-
 use std::ops::Range;
 
 use crate::counter;
-use crate::dual::{inverse, iteration, pricing, pricing_devex as devex, workspace};
+use crate::dual::{
+    inverse, iteration, pricing, pricing_devex as devex, pricing_tally as tally, workspace,
+};
 use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::state::partition;
@@ -715,348 +527,337 @@ enum Keys {
 
 #[cfg(test)]
 mod tests {
-    mod update {
-        use crate::counter;
-        use crate::dual::{pricing, pricing_weight as weight};
-        use crate::index::Key as _;
-        use crate::slot;
-        use crate::sparse::scattered;
-        use crate::tolerance;
+    use crate::counter;
+    use crate::dual::{pricing, pricing_tally as tally, pricing_weight as weight};
+    use crate::index::Key as _;
+    use crate::sparse::scattered;
+    use crate::{basis, slot, tolerance};
 
-        fn column(entries: &[(u32, f64)]) -> scattered::Scattered<slot::Position> {
-            let mut column = scattered::Scattered::new(4);
-            for &(slot, value) in entries {
-                column
-                    .add(
-                        slot::Position::from_slot(slot),
-                        value,
-                        scattered::Mode::Sparse,
-                    )
-                    .unwrap();
-            }
+    fn column(entries: &[(u32, f64)]) -> scattered::Scattered<slot::Position> {
+        let mut column = scattered::Scattered::new(4);
+        for &(slot, value) in entries {
             column
-        }
-
-        // A Devex pivot raises each weight in α_q's pattern to κ_i²w_r where that is larger, gives the
-        // entering variable max(w_r/α_rq², 1), reads no τ, and leaves reference weights behind.
-        #[test]
-        fn a_devex_pivot_takes_the_larger_weight_and_never_reads_tau() {
-            let tolerances = tolerance::Tolerances::default().pricing;
-            let mut weights = weight::Weights::new((4, 0), pricing::Mode::Devex);
-            let pivot = slot::Position::from_slot(0);
-            let alpha = column(&[(0, 0.5), (1, 4.0), (2, 0.25), (3, 1e300)]);
-            let stale = column(&[(1, f64::NAN), (2, f64::NAN)]);
-
-            weights
-                .update(weight::Update::new(pivot, 0.5), &alpha, &stale, tolerances)
-                .unwrap();
-
-            // w_r = 1 and α_rq = 0.5: κ = 8, 0.5 and 2e300, the last of which overflows and is written
-            // as the clamp writes a non-finite weight.
-            assert_eq!(weights.values(), &[4.0, 64.0, 1.0, 1.0]);
-            assert_eq!(weights.provenance(), weight::Provenance::Reference);
-            assert_eq!(weights.edge_weight(0), None);
-        }
-
-        #[test]
-        fn under_steepest_edge_the_mode_leaves_the_update_as_it_was() {
-            let tolerances = tolerance::Tolerances::default().pricing;
-            let mut weights = weight::Weights::new((4, 0), pricing::Mode::Dse);
-            let pivot = slot::Position::from_slot(0);
-            let alpha = column(&[(0, 0.5), (1, 4.0)]);
-            let tau = column(&[(0, 1.0), (1, 2.0)]);
-
-            weights
-                .update(weight::Update::new(pivot, 0.5), &alpha, &tau, tolerances)
-                .unwrap();
-
-            // 1 − 2·8·2 + 64·1 = 33, and 1/0.25 = 4.
-            assert_eq!(weights.values(), &[4.0, 33.0, 1.0, 1.0]);
-            assert_eq!(weights.provenance(), weight::Provenance::Exact);
-        }
-
-        // Weights saved at a clean factorisation come back with where they came from: Devex weights
-        // restored over exact ones are no norms, and exact ones restored over Devex weights are.
-        #[test]
-        fn restored_weights_keep_the_provenance_they_were_saved_with() {
-            let tolerances = tolerance::Tolerances::default().pricing;
-            let mut weights = weight::Weights::new((4, 0), pricing::Mode::Devex);
-            let exact = (weights.values().to_vec(), weights.provenance());
-            weights
-                .update(
-                    weight::Update::new(slot::Position::from_slot(0), 0.5),
-                    &column(&[(0, 0.5), (1, 4.0)]),
-                    &column(&[]),
-                    tolerances,
+                .add(
+                    slot::Position::from_slot(slot),
+                    value,
+                    scattered::Mode::Sparse,
                 )
                 .unwrap();
-            let devex = (weights.values().to_vec(), weights.provenance());
+        }
+        column
+    }
 
-            weights.restore((&exact.0, exact.1)).unwrap();
-            assert_eq!(weights.edge_weight(1), Some(1.0));
-            weights.restore((&devex.0, devex.1)).unwrap();
-            assert_eq!(weights.edge_weight(1), None);
+    // A Devex pivot raises each weight in α_q's pattern to κ_i²w_r where that is larger, gives the
+    // entering variable max(w_r/α_rq², 1), reads no τ, and leaves reference weights behind.
+    #[test]
+    fn a_devex_pivot_takes_the_larger_weight_and_never_reads_tau() {
+        let tolerances = tolerance::Tolerances::default().pricing;
+        let mut weights = weight::Weights::new((4, 0), pricing::Mode::Devex);
+        let pivot = slot::Position::from_slot(0);
+        let alpha = column(&[(0, 0.5), (1, 4.0), (2, 0.25), (3, 1e300)]);
+        let stale = column(&[(1, f64::NAN), (2, f64::NAN)]);
+
+        weights
+            .update(weight::Update::new(pivot, 0.5), &alpha, &stale, tolerances)
+            .unwrap();
+
+        // w_r = 1 and α_rq = 0.5: κ = 8, 0.5 and 2e300, the last of which overflows and is written
+        // as the clamp writes a non-finite weight.
+        assert_eq!(weights.values(), &[4.0, 64.0, 1.0, 1.0]);
+        assert_eq!(weights.provenance(), weight::Provenance::Reference);
+        assert_eq!(weights.edge_weight(0), None);
+    }
+
+    #[test]
+    fn under_steepest_edge_the_mode_leaves_the_update_as_it_was() {
+        let tolerances = tolerance::Tolerances::default().pricing;
+        let mut weights = weight::Weights::new((4, 0), pricing::Mode::Dse);
+        let pivot = slot::Position::from_slot(0);
+        let alpha = column(&[(0, 0.5), (1, 4.0)]);
+        let tau = column(&[(0, 1.0), (1, 2.0)]);
+
+        weights
+            .update(weight::Update::new(pivot, 0.5), &alpha, &tau, tolerances)
+            .unwrap();
+
+        // 1 − 2·8·2 + 64·1 = 33, and 1/0.25 = 4.
+        assert_eq!(weights.values(), &[4.0, 33.0, 1.0, 1.0]);
+        assert_eq!(weights.provenance(), weight::Provenance::Exact);
+    }
+
+    // Weights saved at a clean factorisation come back with where they came from: Devex weights
+    // restored over exact ones are no norms, and exact ones restored over Devex weights are.
+    #[test]
+    fn restored_weights_keep_the_provenance_they_were_saved_with() {
+        let tolerances = tolerance::Tolerances::default().pricing;
+        let mut weights = weight::Weights::new((4, 0), pricing::Mode::Devex);
+        let exact = (weights.values().to_vec(), weights.provenance());
+        weights
+            .update(
+                weight::Update::new(slot::Position::from_slot(0), 0.5),
+                &column(&[(0, 0.5), (1, 4.0)]),
+                &column(&[]),
+                tolerances,
+            )
+            .unwrap();
+        let devex = (weights.values().to_vec(), weights.provenance());
+
+        weights.restore((&exact.0, exact.1)).unwrap();
+        assert_eq!(weights.edge_weight(1), Some(1.0));
+        weights.restore((&devex.0, devex.1)).unwrap();
+        assert_eq!(weights.edge_weight(1), None);
+    }
+
+    fn diagnostics(weights: &mut weight::Weights) -> counter::Diagnostics {
+        let mut diagnostics = counter::Diagnostics::default();
+        weights.drain_into(&mut diagnostics);
+        diagnostics
+    }
+
+    // Dividing before squaring and factoring κ_i avoids spurious overflow and underflow when alpha,
+    // pivot, row weight and tau carry extreme magnitudes that cancel or balance.
+    #[test]
+    fn carried_update_divides_before_squaring_and_avoids_spurious_overflow_or_underflow() {
+        let tolerances = tolerance::Tolerances::default().pricing;
+        let pivot = slot::Position::from_slot(0);
+
+        // Matching extreme scales: κ_i = 1 regardless of whether |alpha| = |pivot| is 1e200, 1e-200 or
+        // f64::MAX.
+        for scale in [1e200, 1e-200, f64::MAX] {
+            let mut weights = weight::Weights::new((4, 0), pricing::Mode::Dse);
+            let alpha = column(&[(0, scale), (1, scale)]);
+            let tau = column(&[(0, 0.0), (1, 0.0)]);
+            weights
+                .update(weight::Update::new(pivot, scale), &alpha, &tau, tolerances)
+                .unwrap();
+            assert_eq!(weights.values().get(1).copied(), Some(2.0));
+            assert!(weights.values().iter().all(|w| w.is_finite() && *w > 0.0));
         }
 
-        fn diagnostics(weights: &mut weight::Weights) -> counter::Diagnostics {
-            let mut diagnostics = counter::Diagnostics::default();
-            weights.drain_into(&mut diagnostics);
-            diagnostics
-        }
+        // κ_i = 1e200 with w_r = 1e-200: κ_i² would overflow to +Inf, whereas κ_i * (κ_i * w_r) =
+        // 1e200 * 1.0 = 1e200 stays exact and finite. At the leaving position, (w_r / pivot) / pivot
+        // with w_r = 1e-200 and pivot = 1e-200 gives 1e200 instead of dividing by underflowed 0.0.
+        let mut weights = weight::Weights::new((4, 0), pricing::Mode::Dse);
+        weights
+            .restore((&[1e-200, 1.0, 1.0, 1.0], weight::Provenance::Exact))
+            .unwrap();
+        let alpha = column(&[(0, 1e-200), (1, 1.0), (2, 1e-200)]);
+        let tau = column(&[(0, 0.0), (1, 0.0), (2, 0.0)]);
+        weights
+            .update(weight::Update::new(pivot, 1e-200), &alpha, &tau, tolerances)
+            .unwrap();
+        assert_eq!(weights.values().first().copied(), Some(1e200));
+        assert_eq!(weights.values().get(1).copied(), Some(1e200));
+        assert_eq!(weights.values().get(2).copied(), Some(1.0));
 
-        // Dividing before squaring and factoring κ_i avoids spurious overflow and underflow when alpha,
-        // pivot, row weight and tau carry extreme magnitudes that cancel or balance.
-        #[test]
-        fn carried_update_divides_before_squaring_and_avoids_spurious_overflow_or_underflow() {
-            let tolerances = tolerance::Tolerances::default().pricing;
-            let pivot = slot::Position::from_slot(0);
+        // Leaving position with w_r = f64::MAX and pivot = 1e155: pivot² overflows to +Inf, whereas
+        // (w_r / pivot) / pivot stays finite and accurate instead of collapsing to the floor.
+        let mut weights = weight::Weights::new((4, 0), pricing::Mode::Dse);
+        weights
+            .restore((&[f64::MAX, 1.0, 1.0, 1.0], weight::Provenance::Exact))
+            .unwrap();
+        let alpha = column(&[(0, 1e155)]);
+        let tau = column(&[(0, 0.0)]);
+        weights
+            .update(weight::Update::new(pivot, 1e155), &alpha, &tau, tolerances)
+            .unwrap();
+        let expected = (f64::MAX / 1e155) / 1e155;
+        assert_eq!(weights.values().first().copied(), Some(expected));
+        assert!(expected > tolerances.dse_weight_floor);
 
-            // Matching extreme scales: κ_i = 1 regardless of whether |alpha| = |pivot| is 1e200, 1e-200 or
-            // f64::MAX.
-            for scale in [1e200, 1e-200, f64::MAX] {
-                let mut weights = weight::Weights::new((4, 0), pricing::Mode::Dse);
-                let alpha = column(&[(0, scale), (1, scale)]);
-                let tau = column(&[(0, 0.0), (1, 0.0)]);
-                weights
-                    .update(weight::Update::new(pivot, scale), &alpha, &tau, tolerances)
-                    .unwrap();
-                assert_eq!(weights.values().get(1).copied(), Some(2.0));
-                assert!(weights.values().iter().all(|w| w.is_finite() && *w > 0.0));
+        // Near-cancelling huge terms: κ = 1e200, w_r = 1.0, τ = 0.5e200. The naive form computes
+        // -Inf + Inf = NaN (which `.max(floor)` turned into 1e-4); the factored form cancels κ*w_r - 2τ
+        // to 0.0 before multiplying by κ, keeping w_i = 1.0 exact.
+        let mut weights = weight::Weights::new((4, 0), pricing::Mode::Dse);
+        let alpha = column(&[(0, 1.0), (1, 1e200)]);
+        let tau = column(&[(0, 0.0), (1, 0.5e200)]);
+        weights
+            .update(weight::Update::new(pivot, 1.0), &alpha, &tau, tolerances)
+            .unwrap();
+        assert_eq!(weights.values().get(1).copied(), Some(1.0));
+    }
+
+    // Overflowing ratios, non-finite intermediates and near-zero pivots never leave a NaN, an infinity
+    // or a bogus floor weight: non-finite values reset to 1, finite values above the ceiling clamp to
+    // WEIGHT_CEILING and finite values below the floor clamp to the floor.
+    #[test]
+    fn carried_update_clamps_overflow_and_resets_non_finite_without_hitting_floor() {
+        let tolerances = tolerance::Tolerances::default().pricing;
+        let floor = tolerances.dse_weight_floor;
+        let pivot = slot::Position::from_slot(0);
+
+        // Position 1: huge product (1e200 * 2e200 = +Inf) -> non-finite reset to 1.0.
+        // Position 2: finite above ceiling (2 * 1e152² = 2e304 > 2^1000) -> clamped to WEIGHT_CEILING.
+        // Position 3: NaN from +Inf - +Inf (w_r = 2.0, alpha = f64::MAX, tau = f64::MAX) -> reset to 1.0, NOT floor.
+        let mut weights = weight::Weights::new((4, 0), pricing::Mode::Dse);
+        weights
+            .restore((&[2.0, 1.0, 1.0, 1.0], weight::Provenance::Exact))
+            .unwrap();
+        let alpha = column(&[(0, 1.0), (1, 1e200), (2, 1e152), (3, f64::MAX)]);
+        let tau = column(&[(0, 0.0), (1, 0.0), (2, 0.0), (3, f64::MAX)]);
+        weights
+            .update(weight::Update::new(pivot, 1.0), &alpha, &tau, tolerances)
+            .unwrap();
+        assert_eq!(
+            weights.values(),
+            &[2.0, 1.0, tolerance::WEIGHT_CEILING, 1.0]
+        );
+        let diag = diagnostics(&mut weights);
+        assert_eq!(
+            (
+                diag.nan_weights,
+                diag.infinite_weights,
+                diag.above_ceiling,
+                diag.non_finite_reset,
+                diag.clamped,
+            ),
+            (1, 1, 1, 2, 1)
+        );
+
+        // Near-zero pivot (f64::MIN_POSITIVE and 1e-200) and degenerate zero pivot: every weight stays
+        // finite and in [floor, WEIGHT_CEILING].
+        for tiny in [1e-200, f64::MIN_POSITIVE, 0.0] {
+            let mut weights = weight::Weights::new((4, 0), pricing::Mode::Dse);
+            let alpha = column(&[(0, tiny), (1, 1e200), (2, -1e200), (3, f64::MAX)]);
+            let tau = column(&[(0, 0.0), (1, 1e200), (2, -1e200), (3, f64::MAX)]);
+            weights
+                .update(weight::Update::new(pivot, tiny), &alpha, &tau, tolerances)
+                .unwrap();
+            for &w in weights.values() {
+                assert!(
+                    w.is_finite() && (floor..=tolerance::WEIGHT_CEILING).contains(&w),
+                    "tiny pivot {tiny:e} left out-of-range weight {w}"
+                );
             }
-
-            // κ_i = 1e200 with w_r = 1e-200: κ_i² would overflow to +Inf, whereas κ_i * (κ_i * w_r) =
-            // 1e200 * 1.0 = 1e200 stays exact and finite. At the leaving position, (w_r / pivot) / pivot
-            // with w_r = 1e-200 and pivot = 1e-200 gives 1e200 instead of dividing by underflowed 0.0.
-            let mut weights = weight::Weights::new((4, 0), pricing::Mode::Dse);
-            weights
-                .restore((&[1e-200, 1.0, 1.0, 1.0], weight::Provenance::Exact))
-                .unwrap();
-            let alpha = column(&[(0, 1e-200), (1, 1.0), (2, 1e-200)]);
-            let tau = column(&[(0, 0.0), (1, 0.0), (2, 0.0)]);
-            weights
-                .update(weight::Update::new(pivot, 1e-200), &alpha, &tau, tolerances)
-                .unwrap();
-            assert_eq!(weights.values().first().copied(), Some(1e200));
-            assert_eq!(weights.values().get(1).copied(), Some(1e200));
-            assert_eq!(weights.values().get(2).copied(), Some(1.0));
-
-            // Leaving position with w_r = f64::MAX and pivot = 1e155: pivot² overflows to +Inf, whereas
-            // (w_r / pivot) / pivot stays finite and accurate instead of collapsing to the floor.
-            let mut weights = weight::Weights::new((4, 0), pricing::Mode::Dse);
-            weights
-                .restore((&[f64::MAX, 1.0, 1.0, 1.0], weight::Provenance::Exact))
-                .unwrap();
-            let alpha = column(&[(0, 1e155)]);
-            let tau = column(&[(0, 0.0)]);
-            weights
-                .update(weight::Update::new(pivot, 1e155), &alpha, &tau, tolerances)
-                .unwrap();
-            let expected = (f64::MAX / 1e155) / 1e155;
-            assert_eq!(weights.values().first().copied(), Some(expected));
-            assert!(expected > tolerances.dse_weight_floor);
-
-            // Near-cancelling huge terms: κ = 1e200, w_r = 1.0, τ = 0.5e200. The naive form computes
-            // -Inf + Inf = NaN (which `.max(floor)` turned into 1e-4); the factored form cancels κ*w_r - 2τ
-            // to 0.0 before multiplying by κ, keeping w_i = 1.0 exact.
-            let mut weights = weight::Weights::new((4, 0), pricing::Mode::Dse);
-            let alpha = column(&[(0, 1.0), (1, 1e200)]);
-            let tau = column(&[(0, 0.0), (1, 0.5e200)]);
-            weights
-                .update(weight::Update::new(pivot, 1.0), &alpha, &tau, tolerances)
-                .unwrap();
-            assert_eq!(weights.values().get(1).copied(), Some(1.0));
         }
 
-        // Overflowing ratios, non-finite intermediates and near-zero pivots never leave a NaN, an infinity
-        // or a bogus floor weight: non-finite values reset to 1, finite values above the ceiling clamp to
-        // WEIGHT_CEILING and finite values below the floor clamp to the floor.
-        #[test]
-        fn carried_update_clamps_overflow_and_resets_non_finite_without_hitting_floor() {
-            let tolerances = tolerance::Tolerances::default().pricing;
-            let floor = tolerances.dse_weight_floor;
-            let pivot = slot::Position::from_slot(0);
+        // Large positive tau driving the finite update negative clamps to the floor, not 1.0.
+        let mut weights = weight::Weights::new((4, 0), pricing::Mode::Dse);
+        let alpha = column(&[(0, 1.0), (1, 1.0)]);
+        let tau = column(&[(0, 0.0), (1, 100.0)]);
+        weights
+            .update(weight::Update::new(pivot, 1.0), &alpha, &tau, tolerances)
+            .unwrap();
+        assert_eq!(weights.values().get(1).copied(), Some(floor));
+        let diag = diagnostics(&mut weights);
+        assert_eq!(
+            (diag.floor_binds, diag.clamped, diag.non_finite_reset),
+            (1, 1, 0)
+        );
+    }
 
-            // Position 1: huge product (1e200 * 2e200 = +Inf) -> non-finite reset to 1.0.
-            // Position 2: finite above ceiling (2 * 1e152² = 2e304 > 2^1000) -> clamped to WEIGHT_CEILING.
-            // Position 3: NaN from +Inf - +Inf (w_r = 2.0, alpha = f64::MAX, tau = f64::MAX) -> reset to 1.0, NOT floor.
-            let mut weights = weight::Weights::new((4, 0), pricing::Mode::Dse);
-            weights
-                .restore((&[2.0, 1.0, 1.0, 1.0], weight::Provenance::Exact))
-                .unwrap();
-            let alpha = column(&[(0, 1.0), (1, 1e200), (2, 1e152), (3, f64::MAX)]);
-            let tau = column(&[(0, 0.0), (1, 0.0), (2, 0.0), (3, f64::MAX)]);
-            weights
-                .update(weight::Update::new(pivot, 1.0), &alpha, &tau, tolerances)
-                .unwrap();
-            assert_eq!(
-                weights.values(),
-                &[2.0, 1.0, tolerance::WEIGHT_CEILING, 1.0]
-            );
-            let diag = diagnostics(&mut weights);
-            assert_eq!(
-                (
-                    diag.nan_weights,
-                    diag.infinite_weights,
-                    diag.above_ceiling,
-                    diag.non_finite_reset,
-                    diag.clamped,
-                ),
-                (1, 1, 1, 2, 1)
-            );
+    // Devex updates divide before squaring as well and never leave a non-finite weight.
+    #[test]
+    fn devex_update_divides_before_squaring_and_stays_finite_on_extremes() {
+        let tolerances = tolerance::Tolerances::default().pricing;
+        let floor = tolerances.dse_weight_floor;
+        let pivot = slot::Position::from_slot(0);
 
-            // Near-zero pivot (f64::MIN_POSITIVE and 1e-200) and degenerate zero pivot: every weight stays
-            // finite and in [floor, WEIGHT_CEILING].
-            for tiny in [1e-200, f64::MIN_POSITIVE, 0.0] {
-                let mut weights = weight::Weights::new((4, 0), pricing::Mode::Dse);
-                let alpha = column(&[(0, tiny), (1, 1e200), (2, -1e200), (3, f64::MAX)]);
-                let tau = column(&[(0, 0.0), (1, 1e200), (2, -1e200), (3, f64::MAX)]);
-                weights
-                    .update(weight::Update::new(pivot, tiny), &alpha, &tau, tolerances)
-                    .unwrap();
-                for &w in weights.values() {
-                    assert!(
-                        w.is_finite() && (floor..=tolerance::WEIGHT_CEILING).contains(&w),
-                        "tiny pivot {tiny:e} left out-of-range weight {w}"
-                    );
-                }
-            }
+        let mut weights = weight::Weights::new((4, 0), pricing::Mode::Devex);
+        weights
+            .restore((&[1e-200, 1.0, 1.0, 1.0], weight::Provenance::Reference))
+            .unwrap();
+        let alpha = column(&[(0, 1e-200), (1, 1.0)]);
+        let empty = column(&[]);
+        weights
+            .update(
+                weight::Update::new(pivot, 1e-200),
+                &alpha,
+                &empty,
+                tolerances,
+            )
+            .unwrap();
+        assert_eq!(weights.values().first().copied(), Some(1e200));
+        assert_eq!(weights.values().get(1).copied(), Some(1e200));
 
-            // Large positive tau driving the finite update negative clamps to the floor, not 1.0.
-            let mut weights = weight::Weights::new((4, 0), pricing::Mode::Dse);
-            let alpha = column(&[(0, 1.0), (1, 1.0)]);
-            let tau = column(&[(0, 0.0), (1, 100.0)]);
-            weights
-                .update(weight::Update::new(pivot, 1.0), &alpha, &tau, tolerances)
-                .unwrap();
-            assert_eq!(weights.values().get(1).copied(), Some(floor));
-            let diag = diagnostics(&mut weights);
-            assert_eq!(
-                (diag.floor_binds, diag.clamped, diag.non_finite_reset),
-                (1, 1, 0)
-            );
-        }
-
-        // Devex updates divide before squaring as well and never leave a non-finite weight.
-        #[test]
-        fn devex_update_divides_before_squaring_and_stays_finite_on_extremes() {
-            let tolerances = tolerance::Tolerances::default().pricing;
-            let floor = tolerances.dse_weight_floor;
-            let pivot = slot::Position::from_slot(0);
-
+        for tiny in [f64::MIN_POSITIVE, 0.0] {
             let mut weights = weight::Weights::new((4, 0), pricing::Mode::Devex);
+            let alpha = column(&[(0, tiny), (1, 1e200), (2, f64::MAX), (3, 0.0)]);
             weights
-                .restore((&[1e-200, 1.0, 1.0, 1.0], weight::Provenance::Reference))
+                .update(weight::Update::new(pivot, tiny), &alpha, &empty, tolerances)
                 .unwrap();
-            let alpha = column(&[(0, 1e-200), (1, 1.0)]);
-            let empty = column(&[]);
-            weights
-                .update(
-                    weight::Update::new(pivot, 1e-200),
-                    &alpha,
-                    &empty,
-                    tolerances,
-                )
-                .unwrap();
-            assert_eq!(weights.values().first().copied(), Some(1e200));
-            assert_eq!(weights.values().get(1).copied(), Some(1e200));
-
-            for tiny in [f64::MIN_POSITIVE, 0.0] {
-                let mut weights = weight::Weights::new((4, 0), pricing::Mode::Devex);
-                let alpha = column(&[(0, tiny), (1, 1e200), (2, f64::MAX), (3, 0.0)]);
-                weights
-                    .update(weight::Update::new(pivot, tiny), &alpha, &empty, tolerances)
-                    .unwrap();
-                for &w in weights.values() {
-                    assert!(
-                        w.is_finite() && (floor..=tolerance::WEIGHT_CEILING).contains(&w),
-                        "devex tiny pivot {tiny:e} left out-of-range weight {w}"
-                    );
-                }
+            for &w in weights.values() {
+                assert!(
+                    w.is_finite() && (floor..=tolerance::WEIGHT_CEILING).contains(&w),
+                    "devex tiny pivot {tiny:e} left out-of-range weight {w}"
+                );
             }
         }
+    }
 
-        // Exhaustive deterministic sweep over extreme magnitudes for both DSE and Devex updates: every
-        // resulting weight is finite and within [floor, WEIGHT_CEILING].
-        #[test]
-        fn carried_and_devex_updates_always_produce_finite_in_range_weights() {
-            let tolerances = tolerance::Tolerances::default().pricing;
-            let floor = tolerances.dse_weight_floor;
-            let pivot = slot::Position::from_slot(0);
-            let extremes = [
-                0.0,
-                -0.0,
-                f64::from_bits(1),
-                1e-308,
-                f64::MIN_POSITIVE,
-                1e-200,
-                1e-155,
-                1e-4,
-                1.0,
-                1e152,
-                1e155,
-                1e200,
-                f64::MAX,
-            ];
-            let pivots = [
-                0.0,
-                -0.0,
-                f64::from_bits(1),
-                1e-308,
-                f64::MIN_POSITIVE,
-                -f64::MIN_POSITIVE,
-                1e-200,
-                -1e-200,
-                1e-155,
-                1e-4,
-                1.0,
-                1e152,
-                1e155,
-                1e200,
-                f64::MAX,
-                -f64::MAX,
-            ];
+    // Exhaustive deterministic sweep over extreme magnitudes for both DSE and Devex updates: every
+    // resulting weight is finite and within [floor, WEIGHT_CEILING].
+    #[test]
+    fn carried_and_devex_updates_always_produce_finite_in_range_weights() {
+        let tolerances = tolerance::Tolerances::default().pricing;
+        let floor = tolerances.dse_weight_floor;
+        let pivot = slot::Position::from_slot(0);
+        let extremes = [
+            0.0,
+            -0.0,
+            f64::from_bits(1),
+            1e-308,
+            f64::MIN_POSITIVE,
+            1e-200,
+            1e-155,
+            1e-4,
+            1.0,
+            1e152,
+            1e155,
+            1e200,
+            f64::MAX,
+        ];
+        let pivots = [
+            0.0,
+            -0.0,
+            f64::from_bits(1),
+            1e-308,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            1e-200,
+            -1e-200,
+            1e-155,
+            1e-4,
+            1.0,
+            1e152,
+            1e155,
+            1e200,
+            f64::MAX,
+            -f64::MAX,
+        ];
 
-            for mode in [pricing::Mode::Dse, pricing::Mode::Devex] {
-                for &row in &extremes {
-                    for &piv in &pivots {
-                        for &a in &[
-                            -0.0,
-                            f64::from_bits(1),
-                            1e-308,
-                            1e-200,
-                            1.0,
-                            1e152,
-                            1e200,
-                            f64::MAX,
-                            -1e200,
-                        ] {
-                            for &t in &[0.0, 1e-200, 0.5e200, 1e200, f64::MAX, -f64::MAX] {
-                                let mut weights = weight::Weights::new((4, 0), mode);
-                                weights
-                                    .restore((
-                                        &[row, 1.0, f64::MAX, floor],
-                                        weight::Provenance::Exact,
-                                    ))
-                                    .unwrap();
-                                let alpha = column(&[(0, piv), (1, a), (2, a), (3, -a)]);
-                                let tau = column(&[(0, t), (1, t), (2, -t), (3, t)]);
-                                weights
-                                    .update(
-                                        weight::Update::new(pivot, piv),
-                                        &alpha,
-                                        &tau,
-                                        tolerances,
-                                    )
-                                    .unwrap();
-                                for &w in weights.values() {
-                                    assert!(
-                                        w.is_finite()
-                                            && w > 0.0
-                                            && !w.is_sign_negative()
-                                            && (floor..=tolerance::WEIGHT_CEILING).contains(&w),
-                                        "mode={mode:?} row={row:e} piv={piv:e} a={a:e} t={t:e} -> {w}"
-                                    );
-                                }
+        for mode in [pricing::Mode::Dse, pricing::Mode::Devex] {
+            for &row in &extremes {
+                for &piv in &pivots {
+                    for &a in &[
+                        -0.0,
+                        f64::from_bits(1),
+                        1e-308,
+                        1e-200,
+                        1.0,
+                        1e152,
+                        1e200,
+                        f64::MAX,
+                        -1e200,
+                    ] {
+                        for &t in &[0.0, 1e-200, 0.5e200, 1e200, f64::MAX, -f64::MAX] {
+                            let mut weights = weight::Weights::new((4, 0), mode);
+                            weights
+                                .restore((&[row, 1.0, f64::MAX, floor], weight::Provenance::Exact))
+                                .unwrap();
+                            let alpha = column(&[(0, piv), (1, a), (2, a), (3, -a)]);
+                            let tau = column(&[(0, t), (1, t), (2, -t), (3, t)]);
+                            weights
+                                .update(weight::Update::new(pivot, piv), &alpha, &tau, tolerances)
+                                .unwrap();
+                            for &w in weights.values() {
+                                assert!(
+                                    w.is_finite()
+                                        && w > 0.0
+                                        && !w.is_sign_negative()
+                                        && (floor..=tolerance::WEIGHT_CEILING).contains(&w),
+                                    "mode={mode:?} row={row:e} piv={piv:e} a={a:e} t={t:e} -> {w}"
+                                );
                             }
                         }
                     }
@@ -1064,12 +865,6 @@ mod tests {
             }
         }
     }
-
-    use crate::counter;
-    use crate::dual::{pricing, pricing_weight as weight};
-    use crate::index::Key as _;
-    use crate::sparse::scattered;
-    use crate::{basis, slot, tolerance};
 
     // The default pricing tolerances with another weight floor.
     fn floored(floor: f64) -> tolerance::Pricing {
@@ -1081,8 +876,8 @@ mod tests {
 
     #[test]
     fn the_clamp_sends_non_finite_values_to_one_and_finite_ones_to_its_range() {
-        let clamp = weight::tally::Clamp::new(1e-4);
-        let mut tally = weight::tally::Tally::default();
+        let clamp = tally::Clamp::new(1e-4);
+        let mut tally = tally::Tally::default();
 
         assert_eq!(clamp.weight(f64::NAN, &mut tally), 1.0);
         assert_eq!(clamp.weight(f64::NEG_INFINITY, &mut tally), 1.0);
@@ -1098,7 +893,7 @@ mod tests {
         assert_eq!((diagnostics.non_finite_reset, diagnostics.clamped), (2, 2));
 
         for bad in [0.0, -0.0, -1.0, f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
-            let sanitized = weight::tally::Clamp::new(bad);
+            let sanitized = tally::Clamp::new(bad);
             assert_eq!(sanitized.floor(), tolerance::DSE_WEIGHT_FLOOR);
             assert_eq!(
                 sanitized.weight(0.0, &mut tally),
@@ -1106,7 +901,7 @@ mod tests {
             );
             assert_eq!(sanitized.weight(f64::NAN, &mut tally), 1.0);
         }
-        let capped = weight::tally::Clamp::new(f64::MAX);
+        let capped = tally::Clamp::new(f64::MAX);
         assert_eq!(capped.floor(), tolerance::WEIGHT_CEILING);
         assert_eq!(capped.weight(0.0, &mut tally), tolerance::WEIGHT_CEILING);
         assert_eq!(
@@ -1118,20 +913,20 @@ mod tests {
     #[test]
     fn an_estimate_names_the_direction_of_a_large_error() {
         assert_eq!(
-            weight::tally::Estimate::of(0.5, 1.0, floored(1e-4)),
-            weight::tally::Estimate::Low
+            tally::Estimate::of(0.5, 1.0, floored(1e-4)),
+            tally::Estimate::Low
         );
         assert_eq!(
-            weight::tally::Estimate::of(0.51, 1.0, floored(1e-4)),
-            weight::tally::Estimate::Close
+            tally::Estimate::of(0.51, 1.0, floored(1e-4)),
+            tally::Estimate::Close
         );
         assert_eq!(
-            weight::tally::Estimate::of(16.9, 1.0, floored(1e-4)),
-            weight::tally::Estimate::Close
+            tally::Estimate::of(16.9, 1.0, floored(1e-4)),
+            tally::Estimate::Close
         );
         assert_eq!(
-            weight::tally::Estimate::of(17.0, 1.0, floored(1e-4)),
-            weight::tally::Estimate::High
+            tally::Estimate::of(17.0, 1.0, floored(1e-4)),
+            tally::Estimate::High
         );
     }
 

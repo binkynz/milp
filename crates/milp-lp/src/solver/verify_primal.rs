@@ -36,28 +36,36 @@ fn verify_primals_i128(
     x_b_nums: &[i128],
     x_den: i128,
 ) -> Option<Option<verify::PrimalCheck>> {
-    for ((col, &b_slot), &nb_val) in ctx.cols.iter().zip(ctx.col_to_basic).zip(nonbasic_vals) {
+    for ((col, &b_slot), &nb_val) in ctx
+        .problem
+        .cols
+        .iter()
+        .zip(ctx.basis.col_to_basic)
+        .zip(nonbasic_vals)
+    {
         if b_slot == u32::MAX {
-            if (!col.free_lower && nb_val < col.lower) || (!col.free_upper && nb_val > col.upper) {
+            if (!col.free_lower.is_free() && nb_val < col.lower)
+                || (!col.free_upper.is_free() && nb_val > col.upper)
+            {
                 return Some(None);
             }
             continue;
         }
         let x_num = *x_b_nums.get(usize::try_from(b_slot).ok()?)?;
-        if !col.free_lower && x_num < i128::from(col.lower).checked_mul(x_den)? {
+        if !col.free_lower.is_free() && x_num < i128::from(col.lower).checked_mul(x_den)? {
             return Some(None);
         }
-        if !col.free_upper && x_num > i128::from(col.upper).checked_mul(x_den)? {
+        if !col.free_upper.is_free() && x_num > i128::from(col.upper).checked_mul(x_den)? {
             return Some(None);
         }
     }
 
-    for row in ctx.rows {
+    for row in ctx.problem.rows {
         let mut basic_acc = 0_i128;
         let mut nonbasic_acc = 0_i128;
         for &(c_slot, coeff) in row.terms {
             let c_idx = usize::try_from(c_slot).ok()?;
-            let &b_slot = ctx.col_to_basic.get(c_idx)?;
+            let &b_slot = ctx.basis.col_to_basic.get(c_idx)?;
             if b_slot == u32::MAX {
                 let &nb_val = nonbasic_vals.get(c_idx)?;
                 if nb_val != 0 {
@@ -89,9 +97,10 @@ fn verify_primals_i128(
     let mut obj_basic = 0_i128;
     let mut obj_nonbasic = 0_i128;
     for ((&c, &b_slot), &nb_val) in ctx
+        .problem
         .costs_min
         .iter()
-        .zip(ctx.col_to_basic)
+        .zip(ctx.basis.col_to_basic)
         .zip(nonbasic_vals)
     {
         if c == 0 {
@@ -110,13 +119,14 @@ fn verify_primals_i128(
         }
     }
     let obj_num = ctx
+        .problem
         .offset_min
         .checked_add(obj_nonbasic)?
         .checked_mul(x_den)?
         .checked_add(obj_basic)?;
     if ctx.need_duals == verify::NeedDuals::ScaledOnly {
-        let mut primal_nums = Vec::with_capacity(ctx.cols.len());
-        for (&b_slot, &nb_val) in ctx.col_to_basic.iter().zip(nonbasic_vals) {
+        let mut primal_nums = Vec::with_capacity(ctx.problem.cols.len());
+        for (&b_slot, &nb_val) in ctx.basis.col_to_basic.iter().zip(nonbasic_vals) {
             if b_slot == u32::MAX {
                 primal_nums.push(BigInt::from(i128::from(nb_val).checked_mul(x_den)?));
             } else {
@@ -134,8 +144,8 @@ fn verify_primals_i128(
 
     let objective_min = verify::rational_from_i128_pair(obj_num, x_den);
 
-    let mut primals = Vec::with_capacity(ctx.cols.len());
-    for (&b_slot, &nb_val) in ctx.col_to_basic.iter().zip(nonbasic_vals) {
+    let mut primals = Vec::with_capacity(ctx.problem.cols.len());
+    for (&b_slot, &nb_val) in ctx.basis.col_to_basic.iter().zip(nonbasic_vals) {
         if b_slot == u32::MAX {
             primals.push(number::Rational::from(i128::from(nb_val)));
         } else {
@@ -156,27 +166,35 @@ fn verify_primals_big(
     x_b_nums: &[BigInt],
     x_den: &BigInt,
 ) -> Option<verify::PrimalCheck> {
-    for ((col, &b_slot), &nb_val) in ctx.cols.iter().zip(ctx.col_to_basic).zip(nonbasic_vals) {
+    for ((col, &b_slot), &nb_val) in ctx
+        .problem
+        .cols
+        .iter()
+        .zip(ctx.basis.col_to_basic)
+        .zip(nonbasic_vals)
+    {
         if b_slot == u32::MAX {
-            if (!col.free_lower && nb_val < col.lower) || (!col.free_upper && nb_val > col.upper) {
+            if (!col.free_lower.is_free() && nb_val < col.lower)
+                || (!col.free_upper.is_free() && nb_val > col.upper)
+            {
                 return None;
             }
             continue;
         }
         let x_num = x_b_nums.get(usize::try_from(b_slot).ok()?)?;
-        if (!col.free_lower && *x_num < x_den * col.lower)
-            || (!col.free_upper && *x_num > x_den * col.upper)
+        if (!col.free_lower.is_free() && *x_num < x_den * col.lower)
+            || (!col.free_upper.is_free() && *x_num > x_den * col.upper)
         {
             return None;
         }
     }
 
-    for row in ctx.rows {
+    for row in ctx.problem.rows {
         let mut basic_acc = BigInt::zero();
         let mut nb_total = BigInt::zero();
         for &(c_slot, coeff) in row.terms {
             let c_idx = usize::try_from(c_slot).ok()?;
-            let &b_slot = ctx.col_to_basic.get(c_idx)?;
+            let &b_slot = ctx.basis.col_to_basic.get(c_idx)?;
             if b_slot == u32::MAX {
                 let &nb_val = nonbasic_vals.get(c_idx)?;
                 if nb_val != 0 {
@@ -203,11 +221,12 @@ fn verify_primals_big(
         }
     }
 
-    let mut obj_num = BigInt::from(ctx.offset_min) * x_den;
+    let mut obj_num = BigInt::from(ctx.problem.offset_min) * x_den;
     for ((&c, &b_slot), &nb_val) in ctx
+        .problem
         .costs_min
         .iter()
-        .zip(ctx.col_to_basic)
+        .zip(ctx.basis.col_to_basic)
         .zip(nonbasic_vals)
     {
         if c == 0 {
@@ -225,8 +244,8 @@ fn verify_primals_big(
         }
     }
     if ctx.need_duals == verify::NeedDuals::ScaledOnly {
-        let mut primal_nums = Vec::with_capacity(ctx.cols.len());
-        for (&b_slot, &nb_val) in ctx.col_to_basic.iter().zip(nonbasic_vals) {
+        let mut primal_nums = Vec::with_capacity(ctx.problem.cols.len());
+        for (&b_slot, &nb_val) in ctx.basis.col_to_basic.iter().zip(nonbasic_vals) {
             if b_slot == u32::MAX {
                 if nb_val == 0 {
                     primal_nums.push(BigInt::zero());
@@ -248,8 +267,8 @@ fn verify_primals_big(
 
     let objective_min = verify::rational_from_big_pair(&obj_num, x_den);
 
-    let mut primals = Vec::with_capacity(ctx.cols.len());
-    for (&b_slot, &nb_val) in ctx.col_to_basic.iter().zip(nonbasic_vals) {
+    let mut primals = Vec::with_capacity(ctx.problem.cols.len());
+    for (&b_slot, &nb_val) in ctx.basis.col_to_basic.iter().zip(nonbasic_vals) {
         if b_slot == u32::MAX {
             primals.push(number::Rational::from(i128::from(nb_val)));
         } else {

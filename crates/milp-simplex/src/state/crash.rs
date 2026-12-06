@@ -322,7 +322,7 @@ mod tests {
         column,
         dual::pricing_weight as weight,
         engine::{self, settings},
-        model::{builder, builder::fixture},
+        model::{builder, fixture},
         outcome, row, scale, slot, solve, state,
     };
 
@@ -540,9 +540,9 @@ mod tests {
             .dual_mut()
             .basis_mut()
             .inverse_mut()
-            .inject(crate::dual::inverse::fault::Fault {
-                check: crate::dual::inverse::fault::Check::Residual,
-                ..crate::dual::inverse::fault::Fault::default()
+            .inject(crate::dual::fault::Fault {
+                check: crate::dual::fault::Check::Residual,
+                ..crate::dual::fault::Fault::default()
             });
 
         let mut baseline = engine::Engine::new(

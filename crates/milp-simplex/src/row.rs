@@ -4,7 +4,7 @@ use std::fmt;
 
 use milp_core::domain;
 
-use crate::{column, identity, invariant};
+use crate::{column, invariant, slot};
 
 /// Identifier of a linear constraint row in a [`crate::model::Model`].
 ///
@@ -121,12 +121,12 @@ impl Renumbering {
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Version {
-    engine: identity::Identity,
+    engine: slot::Identity,
     count: u64,
 }
 
 impl Version {
-    pub(crate) fn new(engine: identity::Identity) -> Version {
+    pub(crate) fn new(engine: slot::Identity) -> Version {
         Version { engine, count: 0 }
     }
 

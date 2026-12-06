@@ -426,6 +426,16 @@ impl CancelToken {
     pub fn as_atomic(&self) -> &AtomicBool {
         &self.0
     }
+
+    /// Returns `true` if `cancel` is present and has cancellation signaled.
+    pub fn any_cancelled(cancel: Option<&CancelToken>) -> bool {
+        cancel.is_some_and(CancelToken::is_cancelled)
+    }
+
+    /// Returns `true` if the raw atomic cancellation `flag` is present and set.
+    pub fn flag_cancelled(flag: Option<&AtomicBool>) -> bool {
+        flag.is_some_and(|atomic| atomic.load(Ordering::Acquire))
+    }
 }
 
 /// Reason a solve or barrier check halted.

@@ -6,6 +6,7 @@
 //! metadata.
 
 pub mod cglp;
+mod cglp_solve;
 pub mod clique;
 pub mod flow;
 pub mod gomory;

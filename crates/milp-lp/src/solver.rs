@@ -195,21 +195,36 @@ pub struct Ray {
     pub(crate) entries: Vec<(Var, number::Rational)>,
 }
 
-/// Complete exact result returned by [`LpSolver`] solve entrypoints.
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LpOutcome {
-    pub(crate) verdict: LpVerdict,
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExactOutcome {
     pub(crate) objective: Option<number::Rational>,
     pub(crate) bound: Option<number::Rational>,
     pub(crate) primals: Option<Vec<number::Rational>>,
     pub(crate) duals: Option<Vec<number::Rational>>,
     pub(crate) reduced_costs: Option<Vec<number::Rational>>,
-    pub(crate) scaled_objective: Option<number::Rational>,
-    pub(crate) scaled_bound: Option<number::Rational>,
-    pub(crate) scaled_primals: Option<Vec<number::Rational>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScaledOutcome {
+    pub(crate) objective: Option<number::Rational>,
+    pub(crate) bound: Option<number::Rational>,
+    pub(crate) primals: Option<Vec<number::Rational>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FeasibilityProof {
     pub(crate) farkas: Option<FarkasProof>,
     pub(crate) ray: Option<Ray>,
+}
+
+/// Complete exact result returned by [`LpSolver`] solve entrypoints.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LpOutcome {
+    pub(crate) verdict: LpVerdict,
+    pub(crate) exact: ExactOutcome,
+    pub(crate) scaled: ScaledOutcome,
+    pub(crate) proof: FeasibilityProof,
     pub(crate) pivots: u64,
 }
 

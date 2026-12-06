@@ -762,10 +762,15 @@ fn cut_scheduler_persists_across_nodes_and_merges_workers_deterministically() {
     assert_eq!(epoch.total_generated, 5);
     assert_eq!(epoch.total_applied, 3);
     assert_eq!(
-        sched.telemetry(cut::SeparatorSlot::Knapsack).cuts_applied(),
+        sched
+            .family_stats(cut::SeparatorSlot::Knapsack)
+            .cuts_applied(),
         2
     );
-    assert_eq!(sched.telemetry(cut::SeparatorSlot::Mir).cuts_applied(), 1);
+    assert_eq!(
+        sched.family_stats(cut::SeparatorSlot::Mir).cuts_applied(),
+        1
+    );
 
     // Parallel worker delta merge must be completely invariant to snapshot slice order.
     let mut w0 = scheduler::CutScheduler::new(10);
@@ -803,7 +808,7 @@ fn cut_scheduler_persists_across_nodes_and_merges_workers_deterministically() {
     let forward = sched.clone().with_merged_workers(&[snap0, snap1]);
     let reversed = sched.clone().with_merged_workers(&[snap1, snap0]);
     assert_eq!(forward.epoch_stats(), reversed.epoch_stats());
-    assert_eq!(forward.all_telemetry(), reversed.all_telemetry());
+    assert_eq!(forward.all_family_stats(), reversed.all_family_stats());
 }
 
 #[test]

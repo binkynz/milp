@@ -163,16 +163,9 @@ impl solver::LpOutcome {
     pub(crate) fn simple(verdict: solver::LpVerdict, pivots: u64) -> Self {
         Self {
             verdict,
-            objective: None,
-            bound: None,
-            primals: None,
-            duals: None,
-            reduced_costs: None,
-            scaled_objective: None,
-            scaled_bound: None,
-            scaled_primals: None,
-            farkas: None,
-            ray: None,
+            exact: solver::ExactOutcome::default(),
+            scaled: solver::ScaledOutcome::default(),
+            proof: solver::FeasibilityProof::default(),
             pivots,
         }
     }
@@ -186,30 +179,30 @@ impl solver::LpOutcome {
     /// Returns the exact unscaled objective value in original sense, if verified.
     #[must_use]
     pub const fn objective(&self) -> Option<&number::Rational> {
-        self.objective.as_ref()
+        self.exact.objective.as_ref()
     }
 
     /// Returns the exact unscaled dual bound in original sense, if verified.
     #[must_use]
     pub const fn bound(&self) -> Option<&number::Rational> {
-        self.bound.as_ref()
+        self.exact.bound.as_ref()
     }
 
     /// Returns the exact unscaled primal value of `var`, if available.
     #[must_use]
     pub fn primal(&self, var: solver::Var) -> Option<&number::Rational> {
-        self.primals.as_ref()?.get(var.index())
+        self.exact.primals.as_ref()?.get(var.index())
     }
 
     /// Returns the dense slice of exact unscaled primal values, if available.
     #[must_use]
     pub fn primals_slice(&self) -> Option<&[number::Rational]> {
-        self.primals.as_deref()
+        self.exact.primals.as_deref()
     }
 
     /// Iterates over `(solver::Var, &number::Rational)` exact unscaled primal values in variable order.
     pub fn primals(&self) -> Option<impl Iterator<Item = (solver::Var, &number::Rational)> + '_> {
-        self.primals.as_ref().map(|vals| {
+        self.exact.primals.as_ref().map(|vals| {
             vals.iter().enumerate().filter_map(|(slot, val)| {
                 u32::try_from(slot)
                     .ok()
@@ -221,12 +214,12 @@ impl solver::LpOutcome {
     /// Returns the exact dual multiplier of `row`, if available.
     #[must_use]
     pub fn dual(&self, row: solver::Row) -> Option<&number::Rational> {
-        self.duals.as_ref()?.get(row.index())
+        self.exact.duals.as_ref()?.get(row.index())
     }
 
     /// Iterates over `(solver::Row, &number::Rational)` exact dual multipliers in row order.
     pub fn duals(&self) -> Option<impl Iterator<Item = (solver::Row, &number::Rational)> + '_> {
-        self.duals.as_ref().map(|vals| {
+        self.exact.duals.as_ref().map(|vals| {
             vals.iter().enumerate().filter_map(|(slot, val)| {
                 u32::try_from(slot)
                     .ok()
@@ -238,14 +231,14 @@ impl solver::LpOutcome {
     /// Returns the exact reduced cost of `var`, if available.
     #[must_use]
     pub fn reduced_cost(&self, var: solver::Var) -> Option<&number::Rational> {
-        self.reduced_costs.as_ref()?.get(var.index())
+        self.exact.reduced_costs.as_ref()?.get(var.index())
     }
 
     /// Iterates over `(solver::Var, &number::Rational)` exact reduced costs in variable order.
     pub fn reduced_costs(
         &self,
     ) -> Option<impl Iterator<Item = (solver::Var, &number::Rational)> + '_> {
-        self.reduced_costs.as_ref().map(|vals| {
+        self.exact.reduced_costs.as_ref().map(|vals| {
             vals.iter().enumerate().filter_map(|(slot, val)| {
                 u32::try_from(slot)
                     .ok()
@@ -257,33 +250,33 @@ impl solver::LpOutcome {
     /// Returns the exact minimized objective value in scaled coordinates, if verified.
     #[must_use]
     pub const fn scaled_objective(&self) -> Option<&number::Rational> {
-        self.scaled_objective.as_ref()
+        self.scaled.objective.as_ref()
     }
 
     /// Returns the exact minimized dual bound in scaled coordinates, if verified.
     #[must_use]
     pub const fn scaled_bound(&self) -> Option<&number::Rational> {
-        self.scaled_bound.as_ref()
+        self.scaled.bound.as_ref()
     }
 
     /// Returns the exact primal vector in scaled coordinates (including any auxiliary columns), if
     /// available.
     #[must_use]
     pub fn scaled_primals(&self) -> Option<&[number::Rational]> {
-        self.scaled_primals.as_deref()
+        self.scaled.primals.as_deref()
     }
 
     /// Returns the exact [`solver::FarkasProof`] when [`solver::LpOutcome::verdict`] is
     /// [`solver::LpVerdict::Infeasible`].
     #[must_use]
     pub const fn farkas(&self) -> Option<&solver::FarkasProof> {
-        self.farkas.as_ref()
+        self.proof.farkas.as_ref()
     }
 
     /// Returns the exact recession [`solver::Ray`] when unbounded or infeasible-or-unbounded.
     #[must_use]
     pub const fn ray(&self) -> Option<&solver::Ray> {
-        self.ray.as_ref()
+        self.proof.ray.as_ref()
     }
 
     /// Returns total dual simplex pivots performed during this solve call.
@@ -293,16 +286,24 @@ impl solver::LpOutcome {
     }
 }
 
-pub(crate) struct RayOutcomeInput<'a> {
+pub(crate) struct ActiveModel<'a> {
     pub(crate) active_cols: &'a [verify::ActiveCol],
     pub(crate) row_views: &'a [verify::RowView<'a>],
-    pub(crate) eng_settings: simplex_settings::Settings,
-    pub(crate) rescale: Option<&'a scale::Rescale>,
     pub(crate) col_count: usize,
     pub(crate) costs_min: Option<&'a [i64]>,
+}
+
+pub(crate) struct RayCandidate<'a> {
+    pub(crate) rescale: Option<&'a scale::Rescale>,
     pub(crate) ray: Vec<(u32, i128)>,
     pub(crate) primals: Option<Vec<number::Rational>>,
     pub(crate) pivots: u64,
+}
+
+pub(crate) struct RayOutcomeInput<'a> {
+    pub(crate) model: ActiveModel<'a>,
+    pub(crate) eng_settings: simplex_settings::Settings,
+    pub(crate) candidate: RayCandidate<'a>,
 }
 
 pub(crate) fn resolve_ray_outcome(
@@ -311,15 +312,21 @@ pub(crate) fn resolve_ray_outcome(
     cancel: Option<&AtomicBool>,
 ) -> Result<solver::LpOutcome, solver::LpError> {
     let RayOutcomeInput {
-        active_cols,
-        row_views,
+        model:
+            ActiveModel {
+                active_cols,
+                row_views,
+                col_count,
+                costs_min,
+            },
         eng_settings,
-        rescale,
-        col_count,
-        costs_min,
-        ray,
-        primals,
-        pivots,
+        candidate:
+            RayCandidate {
+                rescale,
+                ray,
+                primals,
+                pivots,
+            },
     } = input;
     let (resolved_primals, total_pivots) = match primals {
         Some(p) => (Some(p), pivots),
@@ -342,7 +349,10 @@ pub(crate) fn resolve_ray_outcome(
                 polish::ZeroObjCheck::Feasible(p) => (Some(p), total),
                 polish::ZeroObjCheck::Infeasible(farkas) => {
                     return Ok(solver::LpOutcome {
-                        farkas: Some(farkas),
+                        proof: solver::FeasibilityProof {
+                            farkas: Some(farkas),
+                            ray: None,
+                        },
                         ..solver::LpOutcome::simple(solver::LpVerdict::Infeasible, total)
                     });
                 }
@@ -414,18 +424,24 @@ pub(crate) fn resolve_ray_outcome(
 
     Ok(solver::LpOutcome {
         verdict,
-        objective,
-        bound: None,
-        primals: unscaled_primals,
-        duals: None,
-        reduced_costs: None,
-        scaled_objective,
-        scaled_bound: None,
-        scaled_primals: resolved_primals,
-        farkas: None,
-        ray: Some(solver::Ray {
-            entries: ray_entries,
-        }),
+        exact: solver::ExactOutcome {
+            objective,
+            bound: None,
+            primals: unscaled_primals,
+            duals: None,
+            reduced_costs: None,
+        },
+        scaled: solver::ScaledOutcome {
+            objective: scaled_objective,
+            bound: None,
+            primals: resolved_primals,
+        },
+        proof: solver::FeasibilityProof {
+            farkas: None,
+            ray: Some(solver::Ray {
+                entries: ray_entries,
+            }),
+        },
         pivots: total_pivots,
     })
 }

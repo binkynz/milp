@@ -29,7 +29,7 @@ use milp_core::{clock, domain, invariant as core_invariant, row_origin};
 use milp_exact::number;
 use milp_simplex::{
     bound as simplex_bound, certificate as simplex_cert, column as simplex_column,
-    trail as simplex_trail,
+    hot as simplex_hot, trail as simplex_trail,
 };
 
 use crate::{basis, solver};
@@ -40,6 +40,32 @@ use crate::{basis, solver};
 pub struct NodeMark {
     engine_mark: simplex_trail::Mark,
     generation: u32,
+}
+
+/// Opaque single-slot hot-start hold preserving basis, LU factorization, and steepest-edge
+/// weights on [`NodeLp`] for zero-refactorization strong branching.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeHold {
+    simplex_hold: simplex_hot::Hold,
+    generation: u32,
+}
+
+impl NodeHold {
+    pub(crate) const fn new(simplex_hold: simplex_hot::Hold, generation: u32) -> Self {
+        Self {
+            simplex_hold,
+            generation,
+        }
+    }
+
+    pub(crate) const fn as_simplex(&self) -> &simplex_hot::Hold {
+        &self.simplex_hold
+    }
+
+    pub(crate) const fn generation(&self) -> u32 {
+        self.generation
+    }
 }
 
 /// Result of attempting to append a cutting plane to [`NodeLp`].
@@ -523,7 +549,9 @@ impl NodeLp {
     /// `None` if unknown.
     #[must_use]
     pub fn is_cut_deactivated(&self, row_ref: row_origin::RowRef) -> Option<bool> {
-        self.cuts.get(row_ref).map(|rec| rec.deactivated)
+        self.cuts
+            .get(row_ref)
+            .map(|rec| rec.activity == cuts::CutActivity::Deactivated)
     }
 
     /// Returns the validity scope stored for appended cut `row_ref`, if registered.

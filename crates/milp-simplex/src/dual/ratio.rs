@@ -687,7 +687,7 @@ mod tests {
     use crate::dual::recovery;
     use crate::dual::{ratio, ratio_breakpoint as breakpoint};
     use crate::index::Key as _;
-    use crate::model::builder::{self, fixture};
+    use crate::model::{builder, fixture};
     use crate::{scale, slot, tolerance};
 
     // Any scaling serves: it only says whether a candidate's box is wide, which both walks ask alike.

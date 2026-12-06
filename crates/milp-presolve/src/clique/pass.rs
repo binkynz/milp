@@ -1,3 +1,5 @@
+//! Clique-driven dominance, subsumption, and probing presolve pass.
+
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
@@ -72,7 +74,7 @@ impl CliquePass {
                 terms: listed.terms(),
                 lower: listed.lower(),
                 upper: listed.upper(),
-                aside: false,
+                placement: clique::RowPlacement::Active,
             };
             let Some(lits) = clique::pure_at_most_one_literals(slice, working.column_view()) else {
                 continue;
@@ -156,6 +158,7 @@ impl CliquePass {
             .collect();
         ordered_rows.sort_unstable();
         let mut clique_work = 0_u64;
+        let mut workspace = bounds::RowCliqueWorkspace::new(cliques.cliques().len());
 
         for (_, _, row_idx) in ordered_rows {
             if clique_work >= MAX_CLIQUE_TIGHTEN_WORK {
@@ -181,11 +184,20 @@ impl CliquePass {
             let lower = listed.lower();
             let upper = listed.upper();
             let entries = listed.entries();
+            let cache = bounds::RowCliqueCache::new_with_workspace(
+                cliques,
+                &terms,
+                working.column_view(),
+                &mut workspace,
+            );
             let row_clique_cost = entries.saturating_mul(4).max(1);
             clique_work = clique_work.saturating_add(row_clique_cost);
             working.charge(entries);
             if !scheduler.record_work(row_clique_cost).is_running() {
                 return Ok(false);
+            }
+            if !cache.has_candidates() {
+                continue;
             }
             let row_id = row::Id::new(row_slot);
             let rows_ref = &working.matrix.rows;
@@ -196,11 +208,12 @@ impl CliquePass {
                         .and_then(|idx| rows_ref.get(idx))
                         .is_some_and(|r| r.liveness() == working_row::Liveness::Live)
             };
-            let (least, most, lo_wit, hi_wit) = bounds::row_clique_bounds_filtered(
+            let (least, most, lo_wit, hi_wit) = cache.evaluate(
                 cliques,
                 &terms,
                 working.column_view(),
                 bounds::EvalColumnMode::All,
+                bounds::NeedBound::Both,
                 &allow_clique,
             );
             if let (Some(lo), Some(hi_act)) = (lower, most)
@@ -271,6 +284,12 @@ impl CliquePass {
             };
             let cur_lower = cur_row.lower();
             let cur_upper = cur_row.upper();
+            let rest_need = match (cur_lower.is_some(), cur_upper.is_some()) {
+                (true, true) => bounds::NeedBound::Both,
+                (true, false) => bounds::NeedBound::MostOnly,
+                (false, true) => bounds::NeedBound::LeastOnly,
+                (false, false) => continue,
+            };
             let term_cost = u64::try_from(terms.len()).unwrap_or(1).max(1);
             if terms.len() <= 64 && clique_work < MAX_CLIQUE_TIGHTEN_WORK {
                 for &(col_slot, coeff) in &terms {
@@ -307,14 +326,14 @@ impl CliquePass {
                                 .and_then(|idx| rows_ref.get(idx))
                                 .is_some_and(|r| r.liveness() == working_row::Liveness::Live)
                     };
-                    let (rest_least, rest_most, r_lo_wit, r_hi_wit) =
-                        bounds::row_clique_bounds_filtered(
-                            cliques,
-                            &terms,
-                            working.column_view(),
-                            bounds::EvalColumnMode::Excluding(col_slot),
-                            &allow_c,
-                        );
+                    let (rest_least, rest_most, r_lo_wit, r_hi_wit) = cache.evaluate(
+                        cliques,
+                        &terms,
+                        working.column_view(),
+                        bounds::EvalColumnMode::Excluding(col_slot),
+                        rest_need,
+                        &allow_c,
+                    );
                     let ded = implied::Implied::from_rest(
                         (rest_least, rest_most),
                         (cur_lower, cur_upper),
@@ -343,6 +362,7 @@ impl CliquePass {
                             crate::working::rewrite::BoundUpdate::Infeasible => {
                                 return Err(working
                                     .journal
+                                    .log
                                     .contradiction
                                     .unwrap_or(outcome::Contradiction::Row(row_id)));
                             }
@@ -351,8 +371,15 @@ impl CliquePass {
                     }
                 }
                 if clique_work < MAX_CLIQUE_TIGHTEN_WORK {
-                    Self::tighten_row_coefficients(working, cliques, row_id, scheduler, cancel);
-                    clique_work = clique_work.saturating_add(term_cost);
+                    Self::tighten_row_coefficients(
+                        working,
+                        cliques,
+                        &cache,
+                        row_id,
+                        &mut clique_work,
+                        scheduler,
+                        cancel,
+                    );
                 }
             }
         }
@@ -363,12 +390,16 @@ impl CliquePass {
     fn tighten_row_coefficients(
         working: &mut working::Working,
         cliques: &clique::CliqueTable,
+        cache: &bounds::RowCliqueCache,
         row_id: row::Id,
+        clique_work: &mut u64,
         scheduler: &mut scheduler::PresolveScheduler<'_>,
         cancel: Option<&AtomicBool>,
     ) {
         loop {
-            if scheduler::PresolveScheduler::flag_cancelled(cancel) {
+            if *clique_work >= MAX_CLIQUE_TIGHTEN_WORK
+                || scheduler::PresolveScheduler::flag_cancelled(cancel)
+            {
                 return;
             }
             let Some(cur) = working.matrix.rows.get(row_id.slot()) else {
@@ -380,9 +411,11 @@ impl CliquePass {
                 return;
             }
             let (cur_lo, cur_hi) = (cur.lower(), cur.upper());
-            if !matches!((cur_lo, cur_hi), (None, Some(_)) | (Some(_), None)) {
-                return;
-            }
+            let coeff_need = match (cur_lo, cur_hi) {
+                (None, Some(_)) => bounds::NeedBound::MostOnly,
+                (Some(_), None) => bounds::NeedBound::LeastOnly,
+                _ => return,
+            };
             let terms = cur.terms().to_vec();
             let mut applied = false;
             let row_w = u64::try_from(terms.len()).unwrap_or(1).max(1);
@@ -390,6 +423,10 @@ impl CliquePass {
                 if a.unsigned_abs() <= 1 {
                     continue;
                 }
+                if *clique_work >= MAX_CLIQUE_TIGHTEN_WORK {
+                    return;
+                }
+                *clique_work = clique_work.saturating_add(row_w);
                 if !scheduler.record_work(row_w).is_running() {
                     return;
                 }
@@ -410,7 +447,7 @@ impl CliquePass {
                             .and_then(|idx| rows_ref.get(idx))
                             .is_some_and(|r| r.liveness() == working_row::Liveness::Live)
                 };
-                let (c_least, c_most, lo_wit, hi_wit) = bounds::row_clique_bounds_filtered(
+                let (c_least, c_most, lo_wit, hi_wit) = cache.evaluate(
                     cliques,
                     &terms,
                     working.column_view(),
@@ -418,6 +455,7 @@ impl CliquePass {
                         column: col_slot,
                         value: slack_val,
                     },
+                    coeff_need,
                     &allow_c,
                 );
                 let (m_slack, delta, wit) = match (cur_lo, cur_hi) {
@@ -468,6 +506,7 @@ impl CliquePass {
                 }
                 working
                     .journal
+                    .log
                     .records
                     .push(record::Record::CliqueCoefficientTightened {
                         row: row_id,
@@ -475,7 +514,7 @@ impl CliquePass {
                         delta,
                         witness: wit.single_row(),
                     });
-                working.journal.dirty_rows.insert(row_id.get());
+                working.journal.dirty.dirty_rows.insert(row_id.get());
                 scheduler.record_yield(scheduler::ReductionYield::Bound, 1);
                 applied = true;
                 break;
@@ -576,7 +615,7 @@ impl CliquePass {
                             witness_row,
                         ) == crate::working::rewrite::BoundUpdate::Infeasible
                         {
-                            return Err(working.journal.contradiction.unwrap_or(
+                            return Err(working.journal.log.contradiction.unwrap_or(
                                 outcome::Contradiction::Column {
                                     column: column::Id::new(conflict_col),
                                     row: witness_row.unwrap_or_else(|| row::Id::new(0)),
@@ -593,7 +632,7 @@ impl CliquePass {
                             witness_row,
                         ) == crate::working::rewrite::BoundUpdate::Infeasible
                         {
-                            return Err(working.journal.contradiction.unwrap_or(
+                            return Err(working.journal.log.contradiction.unwrap_or(
                                 outcome::Contradiction::Column {
                                     column: column::Id::new(conflict_col),
                                     row: witness_row.unwrap_or_else(|| row::Id::new(0)),
@@ -629,7 +668,7 @@ impl CliquePass {
                     scheduler.record_yield(scheduler::ReductionYield::Fix, 1);
                 }
                 crate::working::rewrite::BoundUpdate::Infeasible => {
-                    return Err(working.journal.contradiction.unwrap_or(
+                    return Err(working.journal.log.contradiction.unwrap_or(
                         outcome::Contradiction::Column {
                             column: column::Id::new(col_u32),
                             row: row::Id::new(0),
@@ -640,7 +679,8 @@ impl CliquePass {
             }
         }
 
-        for (col_u32, rep_u32, pol) in analysis.equivalences {
+        for equiv in analysis.equivalences {
+            let (col_u32, rep_u32, pol) = (equiv.column, equiv.representative, equiv.polarity);
             if scheduler::PresolveScheduler::flag_cancelled(cancel)
                 || !scheduler.record_work(1).is_running()
             {

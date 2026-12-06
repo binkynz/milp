@@ -445,7 +445,7 @@ mod tests {
     use crate::dual::ratio_breakpoint as breakpoint;
     use crate::dual::{ratio, recovery};
     use crate::index::Key as _;
-    use crate::model::builder::{self, fixture};
+    use crate::model::{builder, fixture};
     use crate::sparse::scattered;
     use crate::state::partition;
     use crate::{scale, slot, state, tolerance};

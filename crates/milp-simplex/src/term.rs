@@ -106,7 +106,7 @@ pub enum Error {
 
 #[cfg(test)]
 mod tests {
-    use crate::model::builder::{self, fixture};
+    use crate::model::{builder, fixture};
     use crate::{coefficient, term};
 
     #[test]

@@ -58,8 +58,8 @@ pub(crate) fn lower_scaled_spec(
             id,
             lower: col.bounds.lower(),
             upper: col.bounds.upper(),
-            free_lower: steering.lower,
-            free_upper: steering.upper,
+            free_lower: verify::SideFreedom::from_free(steering.lower),
+            free_upper: verify::SideFreedom::from_free(steering.upper),
         });
     }
 
@@ -89,9 +89,9 @@ pub(crate) fn lower_scaled_spec(
                 .checked_add(at_lo.max(at_hi))
                 .ok_or(solver::LpError::Overflow)?;
             let (to_lo, to_hi) = if val < 0 {
-                (col_info.free_upper, col_info.free_lower)
+                (col_info.free_upper.is_free(), col_info.free_lower.is_free())
             } else {
-                (col_info.free_lower, col_info.free_upper)
+                (col_info.free_lower.is_free(), col_info.free_upper.is_free())
             };
             st_lo |= to_lo;
             st_hi |= to_hi;
@@ -250,7 +250,10 @@ pub(crate) fn solve_scaled_impl(
 
     match stop {
         DirectStop::Infeasible(farkas) => Ok(solver::LpOutcome {
-            farkas: Some(farkas),
+            proof: solver::FeasibilityProof {
+                farkas: Some(farkas),
+                ray: None,
+            },
             ..solver::LpOutcome::simple(solver::LpVerdict::Infeasible, pivots)
         }),
         DirectStop::Optimal(mut check) => {
@@ -280,7 +283,7 @@ pub(crate) fn solve_scaled_impl(
                     cancel,
                 );
                 pivots = pivots.saturating_add(polished.pivots);
-                if polished.cancelled {
+                if polished.cancel_state == polish::PolishCancel::Cancelled {
                     return Ok(solver::LpOutcome::simple(
                         solver::LpVerdict::Cancelled,
                         pivots,
@@ -290,7 +293,7 @@ pub(crate) fn solve_scaled_impl(
             }
             match check {
                 verify::BasisCheck::Optimal(opt) => {
-                    outcome_from_optimal(spec, *opt, need_duals == verify::NeedDuals::Yes, pivots)
+                    outcome_from_optimal(spec, *opt, need_duals, pivots)
                 }
                 verify::BasisCheck::UnboundedRay { ray, primals } => outcome_from_ray(
                     RayEvalContext {
@@ -306,9 +309,7 @@ pub(crate) fn solve_scaled_impl(
                     cancel,
                 ),
                 verify::BasisCheck::InvalidBasis => {
-                    let verdict = if cancel
-                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
-                    {
+                    let verdict = if clock::CancelToken::flag_cancelled(cancel) {
                         solver::LpVerdict::Cancelled
                     } else {
                         solver::LpVerdict::Unsolved
@@ -326,8 +327,14 @@ pub(crate) fn solve_scaled_impl(
                 .map(|sb| unscale_obj(spec, sb))
                 .transpose()?;
             Ok(solver::LpOutcome {
-                bound,
-                scaled_bound,
+                exact: solver::ExactOutcome {
+                    bound,
+                    ..solver::ExactOutcome::default()
+                },
+                scaled: solver::ScaledOutcome {
+                    bound: scaled_bound,
+                    ..solver::ScaledOutcome::default()
+                },
                 ..solver::LpOutcome::simple(verdict, pivots)
             })
         }
@@ -352,12 +359,12 @@ fn unscale_obj(
 fn outcome_from_optimal(
     spec: &scale::ScaledSpec,
     opt: verify::VerifiedOptimal,
-    include_duals: bool,
+    need_duals: verify::NeedDuals,
     pivots: u64,
 ) -> Result<solver::LpOutcome, solver::LpError> {
     let objective = unscale_obj(spec, &opt.objective_min)?;
     let primals = spec.rescale.unscale_primal(&opt.primals)?;
-    let (duals, reduced_costs) = if include_duals {
+    let (duals, reduced_costs) = if need_duals == verify::NeedDuals::Yes {
         (Some(opt.duals_min), Some(opt.reduced_costs_min))
     } else {
         (None, None)
@@ -365,16 +372,19 @@ fn outcome_from_optimal(
 
     Ok(solver::LpOutcome {
         verdict: solver::LpVerdict::Optimal,
-        objective: Some(objective.clone()),
-        bound: Some(objective),
-        primals: Some(primals),
-        duals,
-        reduced_costs,
-        scaled_objective: Some(opt.objective_min.clone()),
-        scaled_bound: Some(opt.objective_min),
-        scaled_primals: Some(opt.primals),
-        farkas: None,
-        ray: None,
+        exact: solver::ExactOutcome {
+            objective: Some(objective.clone()),
+            bound: Some(objective),
+            primals: Some(primals),
+            duals,
+            reduced_costs,
+        },
+        scaled: solver::ScaledOutcome {
+            objective: Some(opt.objective_min.clone()),
+            bound: Some(opt.objective_min),
+            primals: Some(opt.primals),
+        },
+        proof: solver::FeasibilityProof::default(),
         pivots,
     })
 }
@@ -396,15 +406,19 @@ fn outcome_from_ray(
 ) -> Result<solver::LpOutcome, solver::LpError> {
     outcome::resolve_ray_outcome(
         outcome::RayOutcomeInput {
-            active_cols: &ctx.lowered.cols,
-            row_views: ctx.row_views,
+            model: outcome::ActiveModel {
+                active_cols: &ctx.lowered.cols,
+                row_views: ctx.row_views,
+                col_count: ctx.spec.columns.len(),
+                costs_min: Some(&ctx.lowered.costs_min),
+            },
             eng_settings: ctx.eng_settings,
-            rescale: Some(&ctx.spec.rescale),
-            col_count: ctx.spec.columns.len(),
-            costs_min: Some(&ctx.lowered.costs_min),
-            ray,
-            primals,
-            pivots,
+            candidate: outcome::RayCandidate {
+                rescale: Some(&ctx.spec.rescale),
+                ray,
+                primals,
+                pivots,
+            },
         },
         clock,
         cancel,

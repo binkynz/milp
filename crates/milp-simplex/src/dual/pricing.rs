@@ -16,8 +16,8 @@ use std::ops::Range;
 
 use crate::counter;
 use crate::dual::{
-    inverse, iteration, pivot, pricing_account as account, pricing_selection as selection,
-    pricing_weight as weight, workspace,
+    inverse, iteration, pivot, pricing_account as account, pricing_regime,
+    pricing_selection as selection, pricing_weight as weight, workspace,
 };
 use crate::engine::settings;
 use crate::sparse::scattered;
@@ -28,7 +28,7 @@ use crate::{basis, invariant, slot, state, tolerance};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CrossoverSnapshot {
     account: account::Snapshot,
-    chuzr: selection::regime::Snapshot,
+    chuzr: pricing_regime::Snapshot,
 }
 
 // CHUZR: the dual steepest-edge or Devex weights per basis position, the choice among the rows

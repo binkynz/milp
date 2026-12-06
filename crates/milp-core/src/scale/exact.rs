@@ -9,19 +9,30 @@ use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 
-use milp_exact::{decimal, number};
+use milp_exact::{decimal, integer, number};
 
 use crate::{domain, raw, scale};
 
 const SNAPPED_DROP_ORDER: i64 = -10;
 
 #[derive(Clone)]
+pub(super) struct ColumnScalingEntry {
+    pub(super) scale: BigInt,
+    pub(super) lower: Option<BigInt>,
+    pub(super) upper: Option<BigInt>,
+    pub(super) kind: raw::RawVarKind,
+    pub(super) name: String,
+}
+
+#[derive(Clone)]
 pub(super) struct ColumnScalingState {
-    pub(super) scales: Vec<BigInt>,
-    pub(super) lower: Vec<Option<BigInt>>,
-    pub(super) upper: Vec<Option<BigInt>>,
-    pub(super) kinds: Vec<raw::RawVarKind>,
-    pub(super) names: Vec<String>,
+    pub(super) entries: Vec<ColumnScalingEntry>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GcdPolicy {
+    OnOverflow,
+    Always,
 }
 
 #[derive(Clone)]
@@ -32,14 +43,22 @@ pub(super) enum RowShape {
     Between { lower: BigInt, upper: BigInt },
 }
 
+pub(super) struct RowScalingEntry {
+    pub(super) terms: Vec<(usize, BigInt)>,
+    pub(super) shape: RowShape,
+    pub(super) gcd: GcdPolicy,
+}
+
+pub(super) struct ObjectiveScalingEntry {
+    pub(super) terms: Vec<(usize, BigInt)>,
+    pub(super) mul: BigInt,
+    pub(super) div: BigInt,
+    pub(super) gcd: GcdPolicy,
+}
+
 pub(super) struct MatrixScalingState {
-    pub(super) row_terms: Vec<Vec<(usize, BigInt)>>,
-    pub(super) row_shapes: Vec<RowShape>,
-    pub(super) row_force_gcd: Vec<bool>,
-    pub(super) obj_terms: Vec<Vec<(usize, BigInt)>>,
-    pub(super) obj_mul: Vec<BigInt>,
-    pub(super) obj_div: Vec<BigInt>,
-    pub(super) obj_force_gcd: Vec<bool>,
+    pub(super) rows: Vec<RowScalingEntry>,
+    pub(super) objs: Vec<ObjectiveScalingEntry>,
     pub(super) col_rows: Vec<Vec<usize>>,
     pub(super) col_objs: Vec<Vec<usize>>,
 }
@@ -52,23 +71,11 @@ pub(super) fn check_abort(abort: Option<&AtomicBool>) -> Result<(), scale::Scale
     Ok(())
 }
 
-pub(super) fn gcd_big(a: &BigInt, b: &BigInt) -> BigInt {
-    let mut x = a.abs();
-    let mut y = b.abs();
-    while !y.is_zero() {
-        let rem = x % &y;
-        x = y;
-        y = rem;
-    }
-
-    x
-}
-
 pub(super) fn lcm_big(a: &BigInt, b: &BigInt) -> BigInt {
     if a.is_zero() || b.is_zero() {
         return BigInt::zero();
     }
-    let g = gcd_big(a, b);
+    let g = integer::gcd_bigint(a, b);
     (a / &g).abs() * b.abs()
 }
 
@@ -84,11 +91,7 @@ pub(super) fn scale_columns(
     abort: Option<&AtomicBool>,
 ) -> Result<ColumnScalingState, scale::ScaleError> {
     let num_cols = model.columns.len();
-    let mut scales = Vec::with_capacity(num_cols);
-    let mut lower = Vec::with_capacity(num_cols);
-    let mut upper = Vec::with_capacity(num_cols);
-    let mut kinds = Vec::with_capacity(num_cols);
-    let mut names = Vec::with_capacity(num_cols);
+    let mut entries = Vec::with_capacity(num_cols);
 
     for (idx, col) in model.columns.iter().enumerate() {
         if idx & 0xFF == 0 {
@@ -136,20 +139,16 @@ pub(super) fn scale_columns(
             });
         }
 
-        scales.push(col_scale);
-        lower.push(scaled_lo);
-        upper.push(scaled_hi);
-        kinds.push(col.kind);
-        names.push(col.name.clone());
+        entries.push(ColumnScalingEntry {
+            scale: col_scale,
+            lower: scaled_lo,
+            upper: scaled_hi,
+            kind: col.kind,
+            name: col.name.clone(),
+        });
     }
 
-    Ok(ColumnScalingState {
-        scales,
-        lower,
-        upper,
-        kinds,
-        names,
-    })
+    Ok(ColumnScalingState { entries })
 }
 
 pub(super) fn build_integer_matrix(
@@ -161,9 +160,7 @@ pub(super) fn build_integer_matrix(
     let num_rows = model.rows.len();
     let num_objs = model.objectives.len();
 
-    let mut row_terms = Vec::with_capacity(num_rows);
-    let mut row_shapes = Vec::with_capacity(num_rows);
-    let mut row_force_gcd = Vec::with_capacity(num_rows);
+    let mut rows = Vec::with_capacity(num_rows);
     let mut col_rows = vec![Vec::new(); num_cols];
 
     for (r_idx, row) in model.rows.iter().enumerate() {
@@ -176,10 +173,10 @@ pub(super) fn build_integer_matrix(
             if dec.is_zero() {
                 continue;
             }
-            let Some(col_scale) = cols.scales.get(*c) else {
+            let Some(col_entry) = cols.entries.get(*c) else {
                 continue;
             };
-            let rat = number::Rational::from_decimal(dec).into_big_rational() / col_scale;
+            let rat = number::Rational::from_decimal(dec).into_big_rational() / &col_entry.scale;
             if !rat.denom().is_one() {
                 lcm = lcm_big(&lcm, rat.denom());
             }
@@ -199,7 +196,11 @@ pub(super) fn build_integer_matrix(
             }
         }
 
-        let force_gcd = !lcm.is_one();
+        let gcd = if lcm.is_one() {
+            GcdPolicy::OnOverflow
+        } else {
+            GcdPolicy::Always
+        };
         let lcm_rat = BigRational::from_integer(lcm);
         let mut int_terms = Vec::with_capacity(rat_terms.len());
         for (c, rat) in rat_terms {
@@ -231,15 +232,14 @@ pub(super) fn build_integer_matrix(
             }
         };
 
-        row_terms.push(int_terms);
-        row_shapes.push(shape);
-        row_force_gcd.push(force_gcd);
+        rows.push(RowScalingEntry {
+            terms: int_terms,
+            shape,
+            gcd,
+        });
     }
 
-    let mut obj_terms = Vec::with_capacity(num_objs);
-    let mut obj_mul = Vec::with_capacity(num_objs);
-    let mut obj_div = Vec::with_capacity(num_objs);
-    let mut obj_force_gcd = Vec::with_capacity(num_objs);
+    let mut objs = Vec::with_capacity(num_objs);
     let mut col_objs = vec![Vec::new(); num_cols];
 
     for (o_idx, obj) in model.objectives.iter().enumerate() {
@@ -250,10 +250,11 @@ pub(super) fn build_integer_matrix(
             if dec.is_zero() {
                 continue;
             }
-            let Some(col_scale) = cols.scales.get(*c) else {
+            let Some(col_entry) = cols.entries.get(*c) else {
                 continue;
             };
-            let mut rat = number::Rational::from_decimal(dec).into_big_rational() / col_scale;
+            let mut rat =
+                number::Rational::from_decimal(dec).into_big_rational() / &col_entry.scale;
             if obj.sense == raw::RawSense::Maximize {
                 rat = -rat;
             }
@@ -263,7 +264,11 @@ pub(super) fn build_integer_matrix(
             rat_terms.push((*c, rat));
         }
 
-        let force_gcd = !lcm.is_one();
+        let gcd = if lcm.is_one() {
+            GcdPolicy::OnOverflow
+        } else {
+            GcdPolicy::Always
+        };
         let lcm_rat = BigRational::from_integer(lcm.clone());
         let mut int_terms = Vec::with_capacity(rat_terms.len());
         for (c, rat) in rat_terms {
@@ -276,68 +281,61 @@ pub(super) fn build_integer_matrix(
             }
         }
 
-        obj_terms.push(int_terms);
-        obj_mul.push(lcm);
-        obj_div.push(BigInt::one());
-        obj_force_gcd.push(force_gcd);
+        objs.push(ObjectiveScalingEntry {
+            terms: int_terms,
+            mul: lcm,
+            div: BigInt::one(),
+            gcd,
+        });
     }
 
     Ok(MatrixScalingState {
-        row_terms,
-        row_shapes,
-        row_force_gcd,
-        obj_terms,
-        obj_mul,
-        obj_div,
-        obj_force_gcd,
+        rows,
+        objs,
         col_rows,
         col_objs,
     })
 }
 
-pub(super) fn reduce_rows_and_objectives(matrix: &mut MatrixScalingState, reduce_all: bool) {
+pub(super) fn reduce_rows_and_objectives(matrix: &mut MatrixScalingState, policy: GcdPolicy) {
     let coeff_big = BigInt::from(domain::COEFFICIENT_LIMIT);
     let one = BigInt::one();
+    let reduce_all = policy == GcdPolicy::Always;
 
-    for ((terms, shape), force) in matrix
-        .row_terms
-        .iter_mut()
-        .zip(&mut matrix.row_shapes)
-        .zip(&matrix.row_force_gcd)
-    {
+    for row in &mut matrix.rows {
         let mut g = BigInt::zero();
         let mut max_abs = BigInt::zero();
-        for (_, v) in terms.iter() {
+        for (_, v) in row.terms.iter() {
             let av = v.abs();
             if av > max_abs {
                 max_abs = av.clone();
             }
             if g != one {
-                g = gcd_big(&g, &av);
+                g = integer::gcd_bigint(&g, &av);
             }
         }
-        if !reduce_all && !*force && max_abs <= coeff_big {
+        if !reduce_all && row.gcd == GcdPolicy::OnOverflow && max_abs <= coeff_big {
             continue;
         }
         if g <= one {
             continue;
         }
-        match shape {
+        match &row.shape {
             RowShape::Equal(v) | RowShape::AtLeast(v) | RowShape::AtMost(v) => {
-                g = gcd_big(&g, v);
+                g = integer::gcd_bigint(&g, v);
             }
             RowShape::Between { lower, upper } => {
-                g = gcd_big(&g, lower);
-                g = gcd_big(&g, upper);
+                g = integer::gcd_bigint(&g, lower);
+                g = integer::gcd_bigint(&g, upper);
             }
         }
         if g <= one {
             continue;
         }
-        for (_, v) in terms.iter_mut() {
+        for (_, v) in row.terms.iter_mut() {
             *v /= &g;
         }
-        match shape {
+        match &mut row.shape {
             RowShape::Equal(v) | RowShape::AtLeast(v) | RowShape::AtMost(v) => *v /= &g,
             RowShape::Between { lower, upper } => {
                 *lower /= &g;
@@ -346,34 +344,28 @@ pub(super) fn reduce_rows_and_objectives(matrix: &mut MatrixScalingState, reduce
         }
     }
 
-    for (((terms, div), _mul), force) in matrix
-        .obj_terms
-        .iter_mut()
-        .zip(&mut matrix.obj_div)
-        .zip(&matrix.obj_mul)
-        .zip(&matrix.obj_force_gcd)
-    {
+    for obj in &mut matrix.objs {
         let mut g = BigInt::zero();
         let mut max_abs = BigInt::zero();
-        for (_, v) in terms.iter() {
+        for (_, v) in obj.terms.iter() {
             let av = v.abs();
             if av > max_abs {
                 max_abs = av.clone();
             }
             if g != one {
-                g = gcd_big(&g, &av);
+                g = integer::gcd_bigint(&g, &av);
             }
         }
-        if !reduce_all && !*force && max_abs <= coeff_big {
+        if !reduce_all && obj.gcd == GcdPolicy::OnOverflow && max_abs <= coeff_big {
             continue;
         }
         if g <= one {
             continue;
         }
-        for (_, v) in terms.iter_mut() {
+        for (_, v) in obj.terms.iter_mut() {
             *v /= &g;
         }
-        *div *= &g;
+        obj.div *= &g;
     }
 }
 

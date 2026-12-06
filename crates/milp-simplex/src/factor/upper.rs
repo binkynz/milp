@@ -7,535 +7,10 @@
 //! - Leena M. Suhl, Uwe H. Suhl (1993). A fast LU update for linear programming. Annals of Operations Research 43(1):33-47.
 //! - J. J. H. Forrest, J. A. Tomlin (1972). Updated triangular factors of the basis to maintain sparsity in the product form simplex method. Mathematical Programming 2(1):263-278.
 
-mod sweep {
-    //! Sparse-output full-order sweeps for row-wise U FTRAN and BTRAN.
-    //!
-    //! # References
-    //!
-    //! - Leena M. Suhl, Uwe H. Suhl (1993). A fast LU update for linear programming. Annals of Operations Research 43(1):33-47.
-
-    use crate::index::Key as _;
-    use crate::sparse::scattered;
-    use crate::{invariant, slot, tolerance};
-
-    impl super::Upper {
-        pub(super) fn ftran_sweep_sparse(
-            &mut self,
-            y: &mut scattered::Scattered<slot::Row>,
-            x: &mut scattered::Scattered<slot::Position>,
-        ) -> Result<u64, invariant::Error> {
-            let missing = invariant::Error { at: "upper::ftran" };
-            let mut touched: u64 = 0;
-            self.order.ensure_dense();
-            let y_values = y.values_mut();
-            let (x_values, x_index) = x.listed_parts_mut();
-            for &pivot in self.order.dense_slice().iter().rev() {
-                let Some(y_slot) = y_values.get_mut(pivot.row.slot()) else {
-                    return Err(missing);
-                };
-                let value = *y_slot;
-                if value.to_bits() == 0 {
-                    touched += 1;
-                    continue;
-                }
-                *y_slot = 0.0;
-                if value.abs() < tolerance::ZERO {
-                    touched += 1;
-                    continue;
-                }
-                let solved = value / pivot.diagonal;
-                if solved.abs() >= tolerance::ZERO || solved.is_nan() {
-                    *x_values.get_mut(pivot.position.slot()).ok_or(missing)? = solved;
-                    x_index.push(pivot.position);
-                }
-                let neg_solved = -solved;
-                let Some((rows, values)) = self.entries.column(pivot.position) else {
-                    return Err(missing);
-                };
-                touched += 1 + rows.len() as u64;
-                for (&above, &entry) in rows.iter().zip(values) {
-                    if let Some(dst) = y_values.get_mut(above.slot()) {
-                        *dst += entry * neg_solved;
-                    }
-                }
-            }
-            Ok(touched)
-        }
-
-        pub(super) fn btran_sweep_sparse(
-            &mut self,
-            w: &mut scattered::Scattered<slot::Position>,
-            z: &mut scattered::Scattered<slot::Row>,
-        ) -> Result<u64, invariant::Error> {
-            let missing = invariant::Error { at: "upper::btran" };
-            let mut touched: u64 = 0;
-            self.order.ensure_dense();
-            let w_values = w.values_mut();
-            let (z_values, z_member, z_index) = z.sparse_parts_mut();
-            for &pivot in self.order.dense_slice() {
-                let w_slot = w_values.get_mut(pivot.position.slot()).ok_or(missing)?;
-                let value = *w_slot;
-                if value.to_bits() == 0 {
-                    touched += 1;
-                    continue;
-                }
-                *w_slot = 0.0;
-                if value.abs() < tolerance::ZERO {
-                    touched += 1;
-                    continue;
-                }
-                let solved = value / pivot.diagonal;
-                let row_slot = pivot.row.slot();
-                z_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX));
-                z_index.push(pivot.row);
-                *z_values.get_mut(row_slot).ok_or(missing)? = solved;
-                let neg_solved = -solved;
-                let (positions, values) = self.entries.row(pivot.row).ok_or(missing)?;
-                touched += 1 + positions.len() as u64;
-                for (&after, &entry) in positions.iter().zip(values) {
-                    if let Some(dst) = w_values.get_mut(after.slot()) {
-                        *dst += entry * neg_solved;
-                    }
-                }
-            }
-            Ok(touched)
-        }
-    }
-}
-mod table {
-    //! Row-wise U storage tables for pivots, entries, and elimination order.
-    //!
-    //! # References
-    //!
-    //! - Leena M. Suhl, Uwe H. Suhl (1993). A fast LU update for linear programming. Annals of Operations Research 43(1):33-47.
-    //! - J. J. H. Forrest, J. A. Tomlin (1972). Updated triangular factors of the basis to maintain sparsity in the product form simplex method. Mathematical Programming 2(1):263-278.
-
-    use crate::factor::arena;
-    use crate::index::Key as _;
-    use crate::{index, invariant, slot};
-
-    // U's off-diagonal entries, by row and by position, and how many there are.
-    #[derive(Debug, PartialEq)]
-    pub(super) struct Entries {
-        rows: arena::Paired<slot::Row, slot::Position, f64>,
-        columns: arena::Paired<slot::Position, slot::Row, f64>,
-        nonzeros: usize,
-    }
-
-    impl Entries {
-        pub(super) fn new() -> Entries {
-            Entries {
-                rows: arena::Paired::new(),
-                columns: arena::Paired::new(),
-                nonzeros: 0,
-            }
-        }
-
-        pub(super) fn reset(&mut self, size: u32) {
-            self.rows.reset(size);
-            self.columns.reset(size);
-            self.nonzeros = 0;
-        }
-
-        pub(super) fn nonzeros(&self) -> usize {
-            self.nonzeros
-        }
-
-        #[inline]
-        pub(super) fn row(&self, row: slot::Row) -> Option<(&[slot::Position], &[f64])> {
-            self.rows.line(row)
-        }
-
-        #[inline]
-        pub(super) fn row_keys(&self, row: slot::Row) -> Option<&[slot::Position]> {
-            self.rows.keys(row)
-        }
-
-        #[inline]
-        pub(super) fn column(&self, position: slot::Position) -> Option<(&[slot::Row], &[f64])> {
-            self.columns.line(position)
-        }
-
-        #[inline]
-        pub(super) fn column_keys(&self, position: slot::Position) -> Option<&[slot::Row]> {
-            self.columns.keys(position)
-        }
-
-        pub(super) fn pack_columns(
-            &mut self,
-            order: impl Iterator<Item = slot::Position>,
-        ) -> Result<(), invariant::Error> {
-            self.columns
-                .compact_ordered(order, (slot::Row::from_slot(0), 0.0), 2)
-        }
-
-        pub(super) fn pack_rows(
-            &mut self,
-            order: impl Iterator<Item = slot::Row>,
-        ) -> Result<(), invariant::Error> {
-            self.rows
-                .compact_ordered(order, (slot::Position::from_slot(0), 0.0), 2)
-        }
-
-        pub(super) fn push(
-            &mut self,
-            row: slot::Row,
-            position: slot::Position,
-            value: f64,
-        ) -> Result<(), invariant::Error> {
-            let missing = invariant::Error {
-                at: "entries::push",
-            };
-            let row_slot = self.rows.length(row).ok_or(missing)?;
-            let col_slot = self.columns.length(position).ok_or(missing)?;
-            self.rows.push_twin(row, position, value, col_slot)?;
-            self.columns.push_twin(position, row, value, row_slot)?;
-            self.nonzeros += 1;
-            Ok(())
-        }
-
-        // Twin-indexed O(1) removal per entry.
-        pub(super) fn remove_column(
-            &mut self,
-            position: slot::Position,
-        ) -> Result<u64, invariant::Error> {
-            let missing = invariant::Error {
-                at: "entries::remove_column",
-            };
-
-            let len = self.columns.length(position).ok_or(missing)? as usize;
-            for slot in 0..len {
-                let (row, twin_in_row) = self.columns.key_twin_at(position, slot).ok_or(missing)?;
-                if let Some((moved_pos, moved_twin)) = self.rows.swap_remove_at(row, twin_in_row)? {
-                    self.columns
-                        .set_twin_at(moved_pos, moved_twin, twin_in_row)?;
-                }
-            }
-            self.nonzeros = self.nonzeros.checked_sub(len).ok_or(missing)?;
-            self.columns.clear(position)?;
-            Ok(u64::try_from(len).unwrap_or(u64::MAX))
-        }
-
-        pub(super) fn remove_row(&mut self, row: slot::Row) -> Result<u64, invariant::Error> {
-            let missing = invariant::Error {
-                at: "entries::remove_row",
-            };
-
-            let len = self.rows.length(row).ok_or(missing)? as usize;
-            for slot in 0..len {
-                let (position, twin_in_col) = self.rows.key_twin_at(row, slot).ok_or(missing)?;
-                if let Some((moved_row, moved_twin)) =
-                    self.columns.swap_remove_at(position, twin_in_col)?
-                {
-                    self.rows.set_twin_at(moved_row, moved_twin, twin_in_col)?;
-                }
-            }
-            self.nonzeros = self.nonzeros.checked_sub(len).ok_or(missing)?;
-            self.rows.clear(row)?;
-            Ok(u64::try_from(len).unwrap_or(u64::MAX))
-        }
-    }
-
-    // Field by field, so that copying into an existing value reuses its buffers.
-    impl Clone for Entries {
-        fn clone(&self) -> Entries {
-            Entries {
-                rows: self.rows.clone(),
-                columns: self.columns.clone(),
-                nonzeros: self.nonzeros,
-            }
-        }
-
-        fn clone_from(&mut self, source: &Entries) {
-            self.rows.clone_from(&source.rows);
-            self.columns.clone_from(&source.columns);
-            self.nonzeros = source.nonzeros;
-        }
-    }
-
-    // Each row's basis position and rank, and each position's row and rank in the elimination order.
-    #[derive(Debug, PartialEq, Eq)]
-    pub(super) struct Pivots {
-        by_row: index::Vec<slot::Row, (slot::Position, u32)>,
-        by_position: index::Vec<slot::Position, (slot::Row, u32)>,
-    }
-
-    impl Pivots {
-        pub(super) fn new() -> Pivots {
-            Pivots {
-                by_row: index::Vec::new(),
-                by_position: index::Vec::new(),
-            }
-        }
-
-        pub(super) fn reset(&mut self, size: u32) {
-            self.by_row.fill(size, (slot::Position::from_slot(0), 0));
-            self.by_position.fill(size, (slot::Row::from_slot(0), 0));
-        }
-
-        pub(super) fn set(
-            &mut self,
-            row: slot::Row,
-            position: slot::Position,
-            rank: u32,
-        ) -> Result<(), invariant::Error> {
-            let missing = invariant::Error { at: "pivots::set" };
-
-            *self.by_row.get_mut(row).ok_or(missing)? = (position, rank);
-            *self.by_position.get_mut(position).ok_or(missing)? = (row, rank);
-            Ok(())
-        }
-
-        pub(super) fn set_rank(
-            &mut self,
-            row: slot::Row,
-            position: slot::Position,
-            rank: u32,
-        ) -> Result<(), invariant::Error> {
-            let missing = invariant::Error {
-                at: "pivots::set_rank",
-            };
-            self.by_row.get_mut(row).ok_or(missing)?.1 = rank;
-            self.by_position.get_mut(position).ok_or(missing)?.1 = rank;
-            Ok(())
-        }
-
-        #[inline]
-        pub(super) fn by_row_slice(&self) -> &[(slot::Position, u32)] {
-            self.by_row.values()
-        }
-
-        pub(super) fn row(&self, position: slot::Position) -> Option<slot::Row> {
-            self.by_position.get(position).map(|&(row, _)| row)
-        }
-
-        #[inline]
-        pub(super) fn by_position_slice(&self) -> &[(slot::Row, u32)] {
-            self.by_position.values()
-        }
-    }
-
-    // Field by field, so that copying into an existing value reuses its buffers.
-    impl Clone for Pivots {
-        fn clone(&self) -> Pivots {
-            Pivots {
-                by_row: self.by_row.clone(),
-                by_position: self.by_position.clone(),
-            }
-        }
-
-        fn clone_from(&mut self, source: &Pivots) {
-            self.by_row.clone_from(&source.by_row);
-            self.by_position.clone_from(&source.by_position);
-        }
-    }
-
-    // One active pivot packed in rank order so solves read row, position, and diagonal together.
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    pub(super) struct RankPivot {
-        pub(super) row: slot::Row,
-        pub(super) position: slot::Position,
-        pub(super) diagonal: f64,
-    }
-
-    impl RankPivot {
-        #[inline]
-        fn hole() -> RankPivot {
-            RankPivot {
-                row: slot::Row::from_slot(u32::MAX),
-                position: slot::Position::from_slot(u32::MAX),
-                diagonal: 0.0,
-            }
-        }
-
-        #[inline]
-        fn is_hole(self) -> bool {
-            self.row == slot::Row::from_slot(u32::MAX)
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum DenseCache {
-        Clean,
-        Dirty,
-    }
-
-    // The order U's rows pivot in. A row that moves to the end leaves a hole at its old rank, so
-    // ranks only grow and stay comparable within one factorisation.
-    #[derive(Debug)]
-    pub(super) struct Order {
-        sequence: Vec<RankPivot>,
-        dense: Vec<RankPivot>,
-        rank: index::Vec<slot::Row, u32>,
-        active: usize,
-        dense_cache: DenseCache,
-    }
-
-    impl Order {
-        pub(super) fn new() -> Order {
-            Order {
-                sequence: Vec::new(),
-                dense: Vec::new(),
-                rank: index::Vec::new(),
-                active: 0,
-                dense_cache: DenseCache::Clean,
-            }
-        }
-
-        pub(super) fn reset(&mut self, size: u32) {
-            self.sequence.clear();
-            self.dense.clear();
-            self.rank.fill(size, 0);
-            self.active = 0;
-            self.dense_cache = DenseCache::Clean;
-        }
-
-        #[inline]
-        pub(super) fn active(&self) -> usize {
-            self.active
-        }
-
-        pub(super) fn ensure_dense(&mut self) {
-            if self.sequence.len() != self.active && self.dense_cache == DenseCache::Dirty {
-                self.dense.clear();
-                self.dense.reserve(self.active);
-                self.dense
-                    .extend(self.sequence.iter().copied().filter(|p| !p.is_hole()));
-                self.dense_cache = DenseCache::Clean;
-            }
-        }
-
-        #[inline]
-        pub(super) fn dense_slice(&self) -> &[RankPivot] {
-            if self.sequence.len() == self.active {
-                &self.sequence
-            } else {
-                &self.dense
-            }
-        }
-
-        #[cfg(test)]
-        pub(super) fn pivots(&self) -> impl DoubleEndedIterator<Item = RankPivot> + '_ {
-            self.sequence
-                .iter()
-                .copied()
-                .filter(|pivot| !pivot.is_hole())
-        }
-
-        // Every rank given out since the reset, holes included.
-        pub(super) fn ranks(&self) -> u32 {
-            u32::try_from(self.sequence.len()).unwrap_or(u32::MAX)
-        }
-
-        #[inline]
-        pub(super) fn at(&self, rank: u32) -> Option<RankPivot> {
-            let pivot = *self.sequence.get(rank as usize)?;
-
-            (!pivot.is_hole()).then_some(pivot)
-        }
-
-        #[inline]
-        pub(super) fn rank(&self, row: slot::Row) -> Option<u32> {
-            self.rank.get(row).copied()
-        }
-
-        #[inline]
-        pub(super) fn rank_slice(&self) -> &[u32] {
-            self.rank.values()
-        }
-
-        pub(super) fn append(
-            &mut self,
-            row: slot::Row,
-            position: slot::Position,
-            diagonal: f64,
-        ) -> Result<u32, invariant::Error> {
-            let missing = invariant::Error {
-                at: "order::append",
-            };
-            let rank = u32::try_from(self.sequence.len()).map_err(|_| missing)?;
-
-            *self.rank.get_mut(row).ok_or(missing)? = rank;
-            self.sequence.push(RankPivot {
-                row,
-                position,
-                diagonal,
-            });
-            self.active += 1;
-            Ok(rank)
-        }
-
-        pub(super) fn move_to_end(
-            &mut self,
-            row: slot::Row,
-            position: slot::Position,
-            diagonal: f64,
-        ) -> Result<u32, invariant::Error> {
-            let missing = invariant::Error {
-                at: "order::move_to_end",
-            };
-            let rank = self.rank(row).ok_or(missing)? as usize;
-
-            *self.sequence.get_mut(rank).ok_or(missing)? = RankPivot::hole();
-            self.active = self.active.saturating_sub(1);
-            self.dense_cache = DenseCache::Dirty;
-            self.append(row, position, diagonal)
-        }
-
-        #[cfg(test)]
-        pub(super) fn set_diagonal(
-            &mut self,
-            row: slot::Row,
-            diagonal: f64,
-        ) -> Result<(), invariant::Error> {
-            let missing = invariant::Error {
-                at: "order::set_diagonal",
-            };
-            let rank = self.rank(row).ok_or(missing)? as usize;
-            let pivot = self.sequence.get_mut(rank).ok_or(missing)?;
-            if pivot.is_hole() {
-                return Err(missing);
-            }
-            pivot.diagonal = diagonal;
-            self.dense_cache = DenseCache::Dirty;
-            Ok(())
-        }
-    }
-
-    impl PartialEq for Order {
-        fn eq(&self, other: &Order) -> bool {
-            self.sequence == other.sequence
-                && self.rank == other.rank
-                && self.active == other.active
-        }
-    }
-
-    // Field by field, so that copying into an existing value reuses its buffers.
-    impl Clone for Order {
-        fn clone(&self) -> Order {
-            Order {
-                sequence: self.sequence.clone(),
-                dense: self.dense.clone(),
-                rank: self.rank.clone(),
-                active: self.active,
-                dense_cache: self.dense_cache,
-            }
-        }
-
-        fn clone_from(&mut self, source: &Order) {
-            self.sequence.clone_from(&source.sequence);
-            self.dense.clone_from(&source.dense);
-            self.rank.clone_from(&source.rank);
-            self.active = source.active;
-            self.dense_cache = source.dense_cache;
-        }
-    }
-}
-
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use crate::factor::{eta, reach, route};
+use crate::factor::{eta, reach, route, upper_table as table};
 use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::{invariant, slot, tolerance};
@@ -1135,5 +610,89 @@ impl Clone for Upper {
         self.reach.clone_from(&source.reach);
         self.columns_packed = source.columns_packed;
         self.rows_packed = source.rows_packed;
+    }
+}
+
+impl Upper {
+    pub(super) fn ftran_sweep_sparse(
+        &mut self,
+        y: &mut scattered::Scattered<slot::Row>,
+        x: &mut scattered::Scattered<slot::Position>,
+    ) -> Result<u64, invariant::Error> {
+        let missing = invariant::Error { at: "upper::ftran" };
+        let mut touched: u64 = 0;
+        self.order.ensure_dense();
+        let y_values = y.values_mut();
+        let (x_values, x_index) = x.listed_parts_mut();
+        for &pivot in self.order.dense_slice().iter().rev() {
+            let Some(y_slot) = y_values.get_mut(pivot.row.slot()) else {
+                return Err(missing);
+            };
+            let value = *y_slot;
+            if value.to_bits() == 0 {
+                touched += 1;
+                continue;
+            }
+            *y_slot = 0.0;
+            if value.abs() < tolerance::ZERO {
+                touched += 1;
+                continue;
+            }
+            let solved = value / pivot.diagonal;
+            if solved.abs() >= tolerance::ZERO || solved.is_nan() {
+                *x_values.get_mut(pivot.position.slot()).ok_or(missing)? = solved;
+                x_index.push(pivot.position);
+            }
+            let neg_solved = -solved;
+            let Some((rows, values)) = self.entries.column(pivot.position) else {
+                return Err(missing);
+            };
+            touched += 1 + rows.len() as u64;
+            for (&above, &entry) in rows.iter().zip(values) {
+                if let Some(dst) = y_values.get_mut(above.slot()) {
+                    *dst += entry * neg_solved;
+                }
+            }
+        }
+        Ok(touched)
+    }
+
+    pub(super) fn btran_sweep_sparse(
+        &mut self,
+        w: &mut scattered::Scattered<slot::Position>,
+        z: &mut scattered::Scattered<slot::Row>,
+    ) -> Result<u64, invariant::Error> {
+        let missing = invariant::Error { at: "upper::btran" };
+        let mut touched: u64 = 0;
+        self.order.ensure_dense();
+        let w_values = w.values_mut();
+        let (z_values, z_member, z_index) = z.sparse_parts_mut();
+        for &pivot in self.order.dense_slice() {
+            let w_slot = w_values.get_mut(pivot.position.slot()).ok_or(missing)?;
+            let value = *w_slot;
+            if value.to_bits() == 0 {
+                touched += 1;
+                continue;
+            }
+            *w_slot = 0.0;
+            if value.abs() < tolerance::ZERO {
+                touched += 1;
+                continue;
+            }
+            let solved = value / pivot.diagonal;
+            let row_slot = pivot.row.slot();
+            z_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX));
+            z_index.push(pivot.row);
+            *z_values.get_mut(row_slot).ok_or(missing)? = solved;
+            let neg_solved = -solved;
+            let (positions, values) = self.entries.row(pivot.row).ok_or(missing)?;
+            touched += 1 + positions.len() as u64;
+            for (&after, &entry) in positions.iter().zip(values) {
+                if let Some(dst) = w_values.get_mut(after.slot()) {
+                    *dst += entry * neg_solved;
+                }
+            }
+        }
+        Ok(touched)
     }
 }

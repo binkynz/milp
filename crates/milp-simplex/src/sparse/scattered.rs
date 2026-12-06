@@ -7,412 +7,8 @@
 //! - J. A. J. Hall, K. I. M. McKinnon (2005). Hyper-sparsity in the revised simplex method and how to exploit it. Computational Optimization and Applications 32(3):259-283.
 //! - I. S. Duff, A. M. Erisman, J. K. Reid (1986). Direct Methods for Sparse Matrices. Oxford University Press (Clarendon Press), Oxford.
 
-mod tidy {
-    //! Sparse-bitmap and 8-wide dense tidying for scattered vectors.
-    //!
-    //! # References
-    //!
-    //! - J. A. J. Hall, K. I. M. McKinnon (2005). Hyper-sparsity in the revised simplex method and how to exploit it. Computational Optimization and Applications 32(3):259-283.
-
-    use crate::sparse::bitmap;
-    use crate::tolerance;
-
-    impl<I: crate::index::Key + Ord> super::Scattered<I> {
-        // Puts the pattern in slot order and drops entries that cancelled. A tracked pattern is
-        // ordered by a pass over its members' words when it holds enough entries a word, else by a
-        // sort; an untracked one is rebuilt by a scan of the values, which finds the same keys in the
-        // same order: outside the pattern every value is zero. All three keep a NaN, which compares
-        // false, so that the checks downstream see it.
-        pub(crate) fn tidy(&mut self) {
-            if self.tracking == super::Index::Exact {
-                let words =
-                    bitmap::Bitmap::words_for(u32::try_from(self.value.len()).unwrap_or(u32::MAX));
-                let value = &mut self.value;
-                if words
-                    <= self
-                        .index
-                        .len()
-                        .saturating_mul(super::Scattered::<I>::WORDS_PER_ENTRY)
-                {
-                    let index = &mut self.index;
-                    index.clear();
-                    let mut base = 0_u32;
-                    for (values, word) in value
-                        .chunks_mut(bitmap::Bitmap::BITS as usize)
-                        .zip(self.member.words_mut())
-                    {
-                        let orig = *word;
-                        if orig != 0 {
-                            let mut rest = orig;
-                            let mut kept = orig;
-                            while rest != 0 {
-                                let bit = rest.trailing_zeros();
-                                rest &= rest - 1;
-                                match values.get_mut(bit as usize) {
-                                    Some(entry) if entry.abs() < tolerance::ZERO => {
-                                        *entry = 0.0;
-                                        kept &= !(1 << bit);
-                                    }
-                                    Some(_) => index.push(I::from_slot(base.saturating_add(bit))),
-                                    None => kept &= !(1 << bit),
-                                }
-                            }
-                            if kept != orig {
-                                *word = kept;
-                            }
-                        }
-                        base = base.saturating_add(bitmap::Bitmap::BITS);
-                    }
-                } else {
-                    self.index.sort_unstable();
-                    let member = &mut self.member;
-                    self.index.retain(|key| match value.get_mut(key.slot()) {
-                        Some(entry) if entry.abs() < tolerance::ZERO => {
-                            *entry = 0.0;
-                            member.remove(super::Scattered::<I>::bit(*key));
-                            false
-                        }
-                        Some(_) => true,
-                        None => false,
-                    });
-                }
-            } else {
-                self.index.clear();
-
-                let mut base = 0_u32;
-                for (values, word) in self
-                    .value
-                    .chunks_mut(bitmap::Bitmap::BITS as usize)
-                    .zip(self.member.words_mut())
-                {
-                    let mut kept = 0_u64;
-                    let mut sub_base = 0_u32;
-                    let (chunks, rem) = values.as_chunks_mut::<8>();
-                    let zero_bits = tolerance::ZERO.to_bits();
-                    for sub in chunks {
-                        kept |= u64::from(super::Scattered::<I>::tidy_chunk8(sub, zero_bits))
-                            << sub_base;
-                        sub_base += 8;
-                    }
-                    if !rem.is_empty() {
-                        kept |=
-                            u64::from(super::Scattered::<I>::tidy_subchunk_mask(rem, zero_bits))
-                                << sub_base;
-                    }
-                    if *word != kept {
-                        *word = kept;
-                    }
-                    while kept != 0 {
-                        self.index
-                            .push(I::from_slot(base.saturating_add(kept.trailing_zeros())));
-                        kept &= kept - 1;
-                    }
-                    base = base.saturating_add(bitmap::Bitmap::BITS);
-                }
-                self.member_used = !self.index.is_empty();
-                self.dense_count = 0;
-                self.tracking = super::Index::Exact;
-            }
-            self.pattern = super::Pattern::Tidy;
-        }
-
-        // Sorts an `Index::Listed` vector whose keys are already unique and above tolerance (with all
-        // other slots zero), switching to a linear chunk scan when dense enough to beat `O(k log k)`.
-        pub(crate) fn sort_listed(&mut self) {
-            if self.index.len().saturating_mul(4) >= self.value.len() {
-                self.rebuild_listed_from_tidy_dense();
-                return;
-            }
-            self.index.sort_unstable();
-            self.dense_count = 0;
-            self.tracking = super::Index::Listed;
-            self.pattern = super::Pattern::Tidy;
-        }
-
-        // Rebuilds a sorted `Index::Listed` key list from a dense vector whose entries are already
-        // zeroed below tolerance (so every nonzero bit pattern is kept), without populating `member`.
-        pub(crate) fn rebuild_listed_from_tidy_dense(&mut self) {
-            if self.member_used {
-                self.member.clear();
-                self.member_used = false;
-            }
-            self.index.clear();
-            let mut base = 0_u32;
-            let (chunks, rem) = self.value.as_chunks::<8>();
-            for sub in chunks {
-                let mut mask = 0_u8;
-                for (offset, &value) in (0_u32..).zip(sub) {
-                    mask |= u8::from(value.to_bits() != 0) << offset;
-                }
-                if mask == 0xFF {
-                    self.index.extend_from_slice(&[
-                        I::from_slot(base),
-                        I::from_slot(base.saturating_add(1)),
-                        I::from_slot(base.saturating_add(2)),
-                        I::from_slot(base.saturating_add(3)),
-                        I::from_slot(base.saturating_add(4)),
-                        I::from_slot(base.saturating_add(5)),
-                        I::from_slot(base.saturating_add(6)),
-                        I::from_slot(base.saturating_add(7)),
-                    ]);
-                } else {
-                    while mask != 0 {
-                        self.index
-                            .push(I::from_slot(base.saturating_add(mask.trailing_zeros())));
-                        mask &= mask - 1;
-                    }
-                }
-                base = base.saturating_add(8);
-            }
-            for (offset, &value) in (0_u32..).zip(rem) {
-                if value.to_bits() != 0 {
-                    self.index.push(I::from_slot(base.saturating_add(offset)));
-                }
-            }
-            self.dense_count = 0;
-            self.tracking = super::Index::Listed;
-            self.pattern = super::Pattern::Tidy;
-        }
-
-        // Tidies a dense-written vector in place and records every kept key in ascending slot order
-        // (`Index::Listed`) without populating `member`, for solve outputs that are only read.
-        pub(crate) fn tidy_listed_from_dense(&mut self) {
-            if self.tracking == super::Index::Exact {
-                self.tidy();
-                return;
-            }
-            if self.member_used {
-                self.member.clear();
-                self.member_used = false;
-            }
-            let zero_bits = tolerance::ZERO.to_bits();
-            self.index.clear();
-            if self.value.len() <= 32_768 {
-                self.index.reserve(self.value.len() / 2);
-            }
-            let mut base = 0_u32;
-            let (chunks, rem) = self.value.as_chunks_mut::<8>();
-            for sub in chunks {
-                let mut kept = super::Scattered::<I>::tidy_chunk8(sub, zero_bits);
-                if kept == 0xFF {
-                    self.index.extend_from_slice(&[
-                        I::from_slot(base),
-                        I::from_slot(base.saturating_add(1)),
-                        I::from_slot(base.saturating_add(2)),
-                        I::from_slot(base.saturating_add(3)),
-                        I::from_slot(base.saturating_add(4)),
-                        I::from_slot(base.saturating_add(5)),
-                        I::from_slot(base.saturating_add(6)),
-                        I::from_slot(base.saturating_add(7)),
-                    ]);
-                } else {
-                    while kept != 0 {
-                        self.index
-                            .push(I::from_slot(base.saturating_add(kept.trailing_zeros())));
-                        kept &= kept - 1;
-                    }
-                }
-                base = base.saturating_add(8);
-            }
-            if !rem.is_empty() {
-                let mut kept = super::Scattered::<I>::tidy_subchunk_mask(rem, zero_bits);
-                while kept != 0 {
-                    self.index
-                        .push(I::from_slot(base.saturating_add(kept.trailing_zeros())));
-                    kept &= kept - 1;
-                }
-            }
-            self.dense_count = 0;
-            self.tracking = super::Index::Listed;
-            self.pattern = super::Pattern::Tidy;
-        }
-
-        // Drops sub-tolerance entries from a dense-written vector without populating `member`. While
-        // the kept count stays below 3/4 of the vector length, records the sorted sparse index
-        // (`Index::Listed`) so downstream scans touch only nonzeros; once denser, switches to a
-        // branchless count-only loop (`Index::Lost`) to avoid writing a huge index vector.
-        pub(crate) fn tidy_dense(&mut self) {
-            if self.tracking == super::Index::Exact {
-                self.tidy();
-                return;
-            }
-            if self.member_used {
-                self.member.clear();
-                self.member_used = false;
-            }
-            let zero_bits = tolerance::ZERO.to_bits();
-            let index_limit = self.value.len().saturating_mul(3) / 4;
-            self.index.clear();
-            let mut count = 0_usize;
-            let mut indexing = !super::Scattered::<I>::sample_dense(&self.value, zero_bits);
-            let mut base = 0_u32;
-            let (chunks, rem) = self.value.as_chunks_mut::<8>();
-            if indexing {
-                let mut iter = chunks.iter_mut();
-                for sub in iter.by_ref() {
-                    let kept = super::Scattered::<I>::tidy_chunk8(sub, zero_bits);
-                    if kept != 0 {
-                        count += kept.count_ones() as usize;
-                        if !super::Scattered::<I>::push_mask(
-                            &mut self.index,
-                            base,
-                            kept,
-                            count,
-                            index_limit,
-                        ) {
-                            indexing = false;
-                            break;
-                        }
-                    }
-                    base = base.saturating_add(8);
-                }
-                if !indexing {
-                    for sub in iter {
-                        count += super::Scattered::<I>::tidy_chunk8(sub, zero_bits).count_ones()
-                            as usize;
-                    }
-                }
-            } else {
-                for sub in chunks {
-                    count +=
-                        super::Scattered::<I>::tidy_chunk8(sub, zero_bits).count_ones() as usize;
-                }
-            }
-            if !rem.is_empty() {
-                let kept = super::Scattered::<I>::tidy_subchunk_mask(rem, zero_bits);
-                if kept != 0 {
-                    count += kept.count_ones() as usize;
-                    if indexing {
-                        indexing = super::Scattered::<I>::push_mask(
-                            &mut self.index,
-                            base,
-                            kept,
-                            count,
-                            index_limit,
-                        );
-                    }
-                }
-            }
-            if indexing {
-                self.dense_count = 0;
-                self.tracking = super::Index::Listed;
-            } else {
-                self.dense_count = count;
-                self.tracking = super::Index::Lost;
-            }
-            self.pattern = super::Pattern::Tidy;
-        }
-
-        // Whether a large dense vector samples at least `min_hits` out of 512 above tolerance.
-        #[inline]
-        pub(crate) fn samples_at_least(&self, zero_bits: u64, min_hits: usize) -> bool {
-            super::Scattered::<I>::sample_dense_min(&self.value, zero_bits, min_hits)
-        }
-
-        // Prepares an untidy dense vector for a dense-only fused tidy-and-scan pass.
-        pub(crate) fn begin_dense_only_tidy(&mut self) -> &mut [f64] {
-            if self.member_used {
-                self.member.clear();
-                self.member_used = false;
-            }
-            self.index.clear();
-            &mut self.value
-        }
-
-        // Completes a dense-only tidy pass whose nonzero entries are already in `self.value`.
-        pub(crate) fn finish_dense_only_tidy(&mut self, count: usize) {
-            self.dense_count = count;
-            self.tracking = super::Index::Lost;
-            self.pattern = super::Pattern::Tidy;
-        }
-
-        #[inline]
-        fn push_mask(
-            index: &mut Vec<I>,
-            base: u32,
-            mut kept: u8,
-            count: usize,
-            limit: usize,
-        ) -> bool {
-            if count >= limit {
-                index.clear();
-                return false;
-            }
-            if kept == 0xFF {
-                index.extend_from_slice(&[
-                    I::from_slot(base),
-                    I::from_slot(base.saturating_add(1)),
-                    I::from_slot(base.saturating_add(2)),
-                    I::from_slot(base.saturating_add(3)),
-                    I::from_slot(base.saturating_add(4)),
-                    I::from_slot(base.saturating_add(5)),
-                    I::from_slot(base.saturating_add(6)),
-                    I::from_slot(base.saturating_add(7)),
-                ]);
-                return true;
-            }
-            while kept != 0 {
-                index.push(I::from_slot(base.saturating_add(kept.trailing_zeros())));
-                kept &= kept - 1;
-            }
-            true
-        }
-
-        // Estimates whether at least 3/4 of a large vector is above tolerance so `tidy_dense` can skip
-        // building and discarding a large sparse index.
-        #[inline]
-        fn sample_dense(values: &[f64], zero_bits: u64) -> bool {
-            Self::sample_dense_min(values, zero_bits, 384)
-        }
-
-        fn sample_dense_min(values: &[f64], zero_bits: u64, min_hits: usize) -> bool {
-            if values.len() < 4096 {
-                return false;
-            }
-            let step = values.len() / 512;
-            let mut hits = 0_usize;
-            let mut at = 0_usize;
-            while let Some(&v) = values.get(at) {
-                hits += usize::from((v.to_bits() & 0x7fff_ffff_ffff_ffff) >= zero_bits);
-                at = at.saturating_add(step);
-            }
-            hits >= min_hits
-        }
-
-        #[inline]
-        pub(crate) fn tidy_chunk8(sub: &mut [f64; 8], zero_bits: u64) -> u8 {
-            super::Scattered::<I>::tidy_subchunk_mask(sub, zero_bits)
-        }
-
-        #[inline]
-        pub(crate) fn tidy_subchunk_mask(sub: &mut [f64], zero_bits: u64) -> u8 {
-            let any = sub.iter().fold(0_u64, |acc, v| acc | v.to_bits());
-            if any == 0 {
-                return 0;
-            }
-            let mut kept = 0_u8;
-            let mut clear = 0_u8;
-            for (offset, &value) in sub.iter().enumerate() {
-                let bits = value.to_bits();
-                let keep = u8::from((bits & 0x7fff_ffff_ffff_ffff) >= zero_bits);
-                let nonzero = u8::from(bits != 0);
-                kept |= keep << offset;
-                clear |= (nonzero ^ keep) << offset;
-            }
-            while clear != 0 {
-                let offset = clear.trailing_zeros() as usize;
-                clear &= clear - 1;
-                if let Some(entry) = sub.get_mut(offset) {
-                    *entry = 0.0;
-                }
-            }
-            kept
-        }
-    }
-}
-
 use crate::sparse::bitmap;
-use crate::{invariant, tolerance};
+use crate::{index, invariant, tolerance};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Scattered<I> {
@@ -825,6 +421,371 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
 
     fn bit(key: I) -> u32 {
         u32::try_from(key.slot()).unwrap_or(u32::MAX)
+    }
+}
+
+impl<I: index::Key + Ord> Scattered<I> {
+    // Puts the pattern in slot order and drops entries that cancelled. A tracked pattern is
+    // ordered by a pass over its members' words when it holds enough entries a word, else by a
+    // sort; an untracked one is rebuilt by a scan of the values, which finds the same keys in the
+    // same order: outside the pattern every value is zero. All three keep a NaN, which compares
+    // false, so that the checks downstream see it.
+    pub(crate) fn tidy(&mut self) {
+        if self.tracking == Index::Exact {
+            let words =
+                bitmap::Bitmap::words_for(u32::try_from(self.value.len()).unwrap_or(u32::MAX));
+            let value = &mut self.value;
+            if words <= self.index.len().saturating_mul(Self::WORDS_PER_ENTRY) {
+                let index = &mut self.index;
+                index.clear();
+                let mut base = 0_u32;
+                for (values, word) in value
+                    .chunks_mut(bitmap::Bitmap::BITS as usize)
+                    .zip(self.member.words_mut())
+                {
+                    let orig = *word;
+                    if orig != 0 {
+                        let mut rest = orig;
+                        let mut kept = orig;
+                        while rest != 0 {
+                            let bit = rest.trailing_zeros();
+                            rest &= rest - 1;
+                            match values.get_mut(bit as usize) {
+                                Some(entry) if entry.abs() < tolerance::ZERO => {
+                                    *entry = 0.0;
+                                    kept &= !(1 << bit);
+                                }
+                                Some(_) => index.push(I::from_slot(base.saturating_add(bit))),
+                                None => kept &= !(1 << bit),
+                            }
+                        }
+                        if kept != orig {
+                            *word = kept;
+                        }
+                    }
+                    base = base.saturating_add(bitmap::Bitmap::BITS);
+                }
+            } else {
+                self.index.sort_unstable();
+                let member = &mut self.member;
+                self.index.retain(|key| match value.get_mut(key.slot()) {
+                    Some(entry) if entry.abs() < tolerance::ZERO => {
+                        *entry = 0.0;
+                        member.remove(Self::bit(*key));
+                        false
+                    }
+                    Some(_) => true,
+                    None => false,
+                });
+            }
+        } else {
+            self.index.clear();
+
+            let mut base = 0_u32;
+            for (values, word) in self
+                .value
+                .chunks_mut(bitmap::Bitmap::BITS as usize)
+                .zip(self.member.words_mut())
+            {
+                let mut kept = 0_u64;
+                let mut sub_base = 0_u32;
+                let (chunks, rem) = values.as_chunks_mut::<8>();
+                let zero_bits = tolerance::ZERO.to_bits();
+                for sub in chunks {
+                    kept |= u64::from(Self::tidy_chunk8(sub, zero_bits)) << sub_base;
+                    sub_base += 8;
+                }
+                if !rem.is_empty() {
+                    kept |= u64::from(Self::tidy_subchunk_mask(rem, zero_bits)) << sub_base;
+                }
+                if *word != kept {
+                    *word = kept;
+                }
+                while kept != 0 {
+                    self.index
+                        .push(I::from_slot(base.saturating_add(kept.trailing_zeros())));
+                    kept &= kept - 1;
+                }
+                base = base.saturating_add(bitmap::Bitmap::BITS);
+            }
+            self.member_used = !self.index.is_empty();
+            self.dense_count = 0;
+            self.tracking = Index::Exact;
+        }
+        self.pattern = Pattern::Tidy;
+    }
+
+    // Sorts an `Index::Listed` vector whose keys are already unique and above tolerance (with all
+    // other slots zero), switching to a linear chunk scan when dense enough to beat `O(k log k)`.
+    pub(crate) fn sort_listed(&mut self) {
+        if self.index.len().saturating_mul(4) >= self.value.len() {
+            self.rebuild_listed_from_tidy_dense();
+            return;
+        }
+        self.index.sort_unstable();
+        self.dense_count = 0;
+        self.tracking = Index::Listed;
+        self.pattern = Pattern::Tidy;
+    }
+
+    // Rebuilds a sorted `Index::Listed` key list from a dense vector whose entries are already
+    // zeroed below tolerance (so every nonzero bit pattern is kept), without populating `member`.
+    pub(crate) fn rebuild_listed_from_tidy_dense(&mut self) {
+        if self.member_used {
+            self.member.clear();
+            self.member_used = false;
+        }
+        self.index.clear();
+        let mut base = 0_u32;
+        let (chunks, rem) = self.value.as_chunks::<8>();
+        for sub in chunks {
+            let mut mask = 0_u8;
+            for (offset, &value) in (0_u32..).zip(sub) {
+                mask |= u8::from(value.to_bits() != 0) << offset;
+            }
+            if mask == 0xFF {
+                self.index.extend_from_slice(&[
+                    I::from_slot(base),
+                    I::from_slot(base.saturating_add(1)),
+                    I::from_slot(base.saturating_add(2)),
+                    I::from_slot(base.saturating_add(3)),
+                    I::from_slot(base.saturating_add(4)),
+                    I::from_slot(base.saturating_add(5)),
+                    I::from_slot(base.saturating_add(6)),
+                    I::from_slot(base.saturating_add(7)),
+                ]);
+            } else {
+                while mask != 0 {
+                    self.index
+                        .push(I::from_slot(base.saturating_add(mask.trailing_zeros())));
+                    mask &= mask - 1;
+                }
+            }
+            base = base.saturating_add(8);
+        }
+        for (offset, &value) in (0_u32..).zip(rem) {
+            if value.to_bits() != 0 {
+                self.index.push(I::from_slot(base.saturating_add(offset)));
+            }
+        }
+        self.dense_count = 0;
+        self.tracking = Index::Listed;
+        self.pattern = Pattern::Tidy;
+    }
+
+    // Tidies a dense-written vector in place and records every kept key in ascending slot order
+    // (`Index::Listed`) without populating `member`, for solve outputs that are only read.
+    pub(crate) fn tidy_listed_from_dense(&mut self) {
+        if self.tracking == Index::Exact {
+            self.tidy();
+            return;
+        }
+        if self.member_used {
+            self.member.clear();
+            self.member_used = false;
+        }
+        let zero_bits = tolerance::ZERO.to_bits();
+        self.index.clear();
+        if self.value.len() <= 32_768 {
+            self.index.reserve(self.value.len() / 2);
+        }
+        let mut base = 0_u32;
+        let (chunks, rem) = self.value.as_chunks_mut::<8>();
+        for sub in chunks {
+            let mut kept = Self::tidy_chunk8(sub, zero_bits);
+            if kept == 0xFF {
+                self.index.extend_from_slice(&[
+                    I::from_slot(base),
+                    I::from_slot(base.saturating_add(1)),
+                    I::from_slot(base.saturating_add(2)),
+                    I::from_slot(base.saturating_add(3)),
+                    I::from_slot(base.saturating_add(4)),
+                    I::from_slot(base.saturating_add(5)),
+                    I::from_slot(base.saturating_add(6)),
+                    I::from_slot(base.saturating_add(7)),
+                ]);
+            } else {
+                while kept != 0 {
+                    self.index
+                        .push(I::from_slot(base.saturating_add(kept.trailing_zeros())));
+                    kept &= kept - 1;
+                }
+            }
+            base = base.saturating_add(8);
+        }
+        if !rem.is_empty() {
+            let mut kept = Self::tidy_subchunk_mask(rem, zero_bits);
+            while kept != 0 {
+                self.index
+                    .push(I::from_slot(base.saturating_add(kept.trailing_zeros())));
+                kept &= kept - 1;
+            }
+        }
+        self.dense_count = 0;
+        self.tracking = Index::Listed;
+        self.pattern = Pattern::Tidy;
+    }
+
+    // Drops sub-tolerance entries from a dense-written vector without populating `member`. While
+    // the kept count stays below 3/4 of the vector length, records the sorted sparse index
+    // (`Index::Listed`) so downstream scans touch only nonzeros; once denser, switches to a
+    // branchless count-only loop (`Index::Lost`) to avoid writing a huge index vector.
+    pub(crate) fn tidy_dense(&mut self) {
+        if self.tracking == Index::Exact {
+            self.tidy();
+            return;
+        }
+        if self.member_used {
+            self.member.clear();
+            self.member_used = false;
+        }
+        let zero_bits = tolerance::ZERO.to_bits();
+        let index_limit = self.value.len().saturating_mul(3) / 4;
+        self.index.clear();
+        let mut count = 0_usize;
+        let mut indexing = !Self::sample_dense(&self.value, zero_bits);
+        let mut base = 0_u32;
+        let (chunks, rem) = self.value.as_chunks_mut::<8>();
+        if indexing {
+            let mut iter = chunks.iter_mut();
+            for sub in iter.by_ref() {
+                let kept = Self::tidy_chunk8(sub, zero_bits);
+                if kept != 0 {
+                    count += kept.count_ones() as usize;
+                    if !Self::push_mask(&mut self.index, base, kept, count, index_limit) {
+                        indexing = false;
+                        break;
+                    }
+                }
+                base = base.saturating_add(8);
+            }
+            if !indexing {
+                for sub in iter {
+                    count += Self::tidy_chunk8(sub, zero_bits).count_ones() as usize;
+                }
+            }
+        } else {
+            for sub in chunks {
+                count += Self::tidy_chunk8(sub, zero_bits).count_ones() as usize;
+            }
+        }
+        if !rem.is_empty() {
+            let kept = Self::tidy_subchunk_mask(rem, zero_bits);
+            if kept != 0 {
+                count += kept.count_ones() as usize;
+                if indexing {
+                    indexing = Self::push_mask(&mut self.index, base, kept, count, index_limit);
+                }
+            }
+        }
+        if indexing {
+            self.dense_count = 0;
+            self.tracking = Index::Listed;
+        } else {
+            self.dense_count = count;
+            self.tracking = Index::Lost;
+        }
+        self.pattern = Pattern::Tidy;
+    }
+
+    // Whether a large dense vector samples at least `min_hits` out of 512 above tolerance.
+    #[inline]
+    pub(crate) fn samples_at_least(&self, zero_bits: u64, min_hits: usize) -> bool {
+        Self::sample_dense_min(&self.value, zero_bits, min_hits)
+    }
+
+    // Prepares an untidy dense vector for a dense-only fused tidy-and-scan pass.
+    pub(crate) fn begin_dense_only_tidy(&mut self) -> &mut [f64] {
+        if self.member_used {
+            self.member.clear();
+            self.member_used = false;
+        }
+        self.index.clear();
+        &mut self.value
+    }
+
+    // Completes a dense-only tidy pass whose nonzero entries are already in `self.value`.
+    pub(crate) fn finish_dense_only_tidy(&mut self, count: usize) {
+        self.dense_count = count;
+        self.tracking = Index::Lost;
+        self.pattern = Pattern::Tidy;
+    }
+
+    #[inline]
+    fn push_mask(index: &mut Vec<I>, base: u32, mut kept: u8, count: usize, limit: usize) -> bool {
+        if count >= limit {
+            index.clear();
+            return false;
+        }
+        if kept == 0xFF {
+            index.extend_from_slice(&[
+                I::from_slot(base),
+                I::from_slot(base.saturating_add(1)),
+                I::from_slot(base.saturating_add(2)),
+                I::from_slot(base.saturating_add(3)),
+                I::from_slot(base.saturating_add(4)),
+                I::from_slot(base.saturating_add(5)),
+                I::from_slot(base.saturating_add(6)),
+                I::from_slot(base.saturating_add(7)),
+            ]);
+            return true;
+        }
+        while kept != 0 {
+            index.push(I::from_slot(base.saturating_add(kept.trailing_zeros())));
+            kept &= kept - 1;
+        }
+        true
+    }
+
+    // Estimates whether at least 3/4 of a large vector is above tolerance so `tidy_dense` can skip
+    // building and discarding a large sparse index.
+    #[inline]
+    fn sample_dense(values: &[f64], zero_bits: u64) -> bool {
+        Self::sample_dense_min(values, zero_bits, 384)
+    }
+
+    fn sample_dense_min(values: &[f64], zero_bits: u64, min_hits: usize) -> bool {
+        if values.len() < 4096 {
+            return false;
+        }
+        let step = values.len() / 512;
+        let mut hits = 0_usize;
+        let mut at = 0_usize;
+        while let Some(&v) = values.get(at) {
+            hits += usize::from((v.to_bits() & 0x7fff_ffff_ffff_ffff) >= zero_bits);
+            at = at.saturating_add(step);
+        }
+        hits >= min_hits
+    }
+
+    #[inline]
+    pub(crate) fn tidy_chunk8(sub: &mut [f64; 8], zero_bits: u64) -> u8 {
+        Self::tidy_subchunk_mask(sub, zero_bits)
+    }
+
+    #[inline]
+    pub(crate) fn tidy_subchunk_mask(sub: &mut [f64], zero_bits: u64) -> u8 {
+        let any = sub.iter().fold(0_u64, |acc, v| acc | v.to_bits());
+        if any == 0 {
+            return 0;
+        }
+        let mut kept = 0_u8;
+        let mut clear = 0_u8;
+        for (offset, &value) in sub.iter().enumerate() {
+            let bits = value.to_bits();
+            let keep = u8::from((bits & 0x7fff_ffff_ffff_ffff) >= zero_bits);
+            let nonzero = u8::from(bits != 0);
+            kept |= keep << offset;
+            clear |= (nonzero ^ keep) << offset;
+        }
+        while clear != 0 {
+            let offset = clear.trailing_zeros() as usize;
+            clear &= clear - 1;
+            if let Some(entry) = sub.get_mut(offset) {
+                *entry = 0.0;
+            }
+        }
+        kept
     }
 }
 

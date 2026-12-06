@@ -75,6 +75,12 @@ impl ActiveCut {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CutActivity {
+    Active,
+    Deactivated,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CutRecord {
     pub(crate) row_ref: row_origin::RowRef,
@@ -82,7 +88,7 @@ pub(crate) struct CutRecord {
     pub(crate) terms: Arc<[(model_col::Id, i64)]>,
     pub(crate) upper: i64,
     pub(crate) validity: validity::Validity,
-    pub(crate) deactivated: bool,
+    pub(crate) activity: CutActivity,
 }
 
 /// Versioned table mapping [`row_origin::RowRef`] cut identifiers to active or deactivated engine
@@ -118,7 +124,7 @@ impl CutTable {
             terms,
             upper,
             validity,
-            deactivated: false,
+            activity: CutActivity::Active,
         };
         self.by_ref.insert(row_ref, record);
         self.by_engine.insert(id, row_ref);
@@ -129,7 +135,7 @@ impl CutTable {
     pub(crate) fn active_cuts(&self) -> Vec<ActiveCut> {
         self.by_ref
             .values()
-            .filter(|rec| !rec.deactivated)
+            .filter(|rec| rec.activity == CutActivity::Active)
             .map(|rec| ActiveCut {
                 row_ref: rec.row_ref,
                 terms: rec.terms.to_vec(),
@@ -141,7 +147,7 @@ impl CutTable {
 
     pub(crate) fn active_cut(&self, row_ref: row_origin::RowRef) -> Option<ActiveCut> {
         let rec = self.by_ref.get(&row_ref)?;
-        if rec.deactivated {
+        if rec.activity == CutActivity::Deactivated {
             return None;
         }
 
@@ -162,9 +168,9 @@ impl CutTable {
         self.by_ref.get(row_ref)
     }
 
-    pub(crate) fn set_deactivated(&mut self, row_ref: row_origin::RowRef, deactivated: bool) {
+    pub(crate) fn set_activity(&mut self, row_ref: row_origin::RowRef, activity: CutActivity) {
         if let Some(rec) = self.by_ref.get_mut(&row_ref) {
-            rec.deactivated = deactivated;
+            rec.activity = activity;
         }
     }
 
@@ -188,7 +194,7 @@ impl CutTable {
         self.by_ref
             .values()
             .filter(|rec| {
-                !rec.deactivated
+                rec.activity == CutActivity::Active
                     && rec.validity.reach().holds_at(level)
                     && lineage.map_or_else(
                         || rec.validity.region() == validity::Region::Global,
@@ -201,7 +207,7 @@ impl CutTable {
     pub(crate) fn validities_iter(&self) -> impl Iterator<Item = validity::Validity> + '_ {
         self.by_ref
             .values()
-            .filter(|rec| !rec.deactivated)
+            .filter(|rec| rec.activity == CutActivity::Active)
             .map(|rec| rec.validity)
     }
 

@@ -16,6 +16,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 
+use milp_core::domain;
 use milp_core::model::row;
 
 use crate::scheduler;
@@ -124,13 +125,27 @@ pub(crate) enum CliqueKind {
     ExactlyOne,
 }
 
+/// Whether a clique covers every live variable of its witness row or only a subset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CliqueCoverage {
+    Subset,
+    FullRow,
+}
+
+/// Whether a row participates directly in clique/VUB extraction or is aside (protected/indicator).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowPlacement {
+    Active,
+    Aside,
+}
+
 /// Extracted binary/unit-span packing or partitioning clique tied to its witness row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Clique {
     pub(crate) row: row::Id,
     pub(crate) kind: CliqueKind,
     pub(crate) literals: Vec<Literal>,
-    pub(crate) full_row: bool,
+    pub(crate) coverage: CliqueCoverage,
 }
 
 /// Borrowed view of one row for clique and implication extraction.
@@ -140,7 +155,7 @@ pub(crate) struct RowSlice<'a> {
     pub(crate) terms: &'a [(u32, i64)],
     pub(crate) lower: Option<i128>,
     pub(crate) upper: Option<i128>,
-    pub(crate) aside: bool,
+    pub(crate) placement: RowPlacement,
 }
 
 /// Single-row or multi-clique witness justification attached to clique bound records.
@@ -184,6 +199,7 @@ pub(crate) struct CliqueTable {
     by_literal: Vec<Vec<usize>>,
     by_row: BTreeMap<u32, Vec<usize>>,
     truncation: Truncation,
+    exact_count: usize,
 }
 
 impl CliqueTable {
@@ -201,6 +217,7 @@ impl CliqueTable {
             by_literal: vec![Vec::new(); num_lits],
             by_row: BTreeMap::new(),
             truncation: Truncation::Complete,
+            exact_count: 0,
         };
         let mut sched_opt = scheduler;
 
@@ -213,7 +230,7 @@ impl CliqueTable {
             {
                 return None;
             }
-            if slice.aside || slice.terms.len() < 2 {
+            if slice.placement == RowPlacement::Aside || slice.terms.len() < 2 {
                 continue;
             }
             if table.cliques.len() >= cap {
@@ -233,6 +250,9 @@ impl CliqueTable {
                     {
                         bucket.push(c_idx);
                     }
+                }
+                if c.kind == CliqueKind::ExactlyOne {
+                    table.exact_count = table.exact_count.saturating_add(1);
                 }
                 table.by_row.entry(c.row.get()).or_default().push(c_idx);
                 table.cliques.push(c);
@@ -263,6 +283,10 @@ impl CliqueTable {
 
     pub(crate) fn get(&self, idx: usize) -> Option<&Clique> {
         self.cliques.get(idx)
+    }
+
+    pub(crate) const fn has_exact_cliques(&self) -> bool {
+        self.exact_count > 0
     }
 }
 
@@ -380,17 +404,17 @@ fn extract_row_cliques(slice: RowSlice<'_>, columns: working_row::ColumnView<'_>
             row: slice.id,
             kind,
             literals: lits,
-            full_row: true,
+            coverage: CliqueCoverage::FullRow,
         });
         return out;
     }
     if let Some(upper) = slice.upper {
-        extract_side_knapsack(slice, upper, true, columns, &mut out);
+        extract_side_knapsack(slice, upper, domain::Side::Upper, columns, &mut out);
     }
     if let Some(lower) = slice.lower
         && slice.lower != slice.upper
     {
-        extract_side_knapsack(slice, lower, false, columns, &mut out);
+        extract_side_knapsack(slice, lower, domain::Side::Lower, columns, &mut out);
     }
 
     out
@@ -469,18 +493,19 @@ fn is_exact_partition_row(
 fn extract_side_knapsack(
     slice: RowSlice<'_>,
     raw_side: i128,
-    sense_upper: bool,
+    sense: domain::Side,
     columns: working_row::ColumnView<'_>,
     out: &mut Vec<Clique>,
 ) {
     let mut signed_terms: Vec<(u32, i128)> = Vec::new();
-    let mut rhs = if sense_upper {
-        raw_side
-    } else {
-        let Some(neg) = raw_side.checked_neg() else {
-            return;
-        };
-        neg
+    let mut rhs = match sense {
+        domain::Side::Upper => raw_side,
+        domain::Side::Lower => {
+            let Some(neg) = raw_side.checked_neg() else {
+                return;
+            };
+            neg
+        }
     };
     let mut rest_min = 0_i128;
     let mut bin_weights: Vec<(Literal, u128)> = Vec::new();
@@ -488,13 +513,14 @@ fn extract_side_knapsack(
         if raw_a == 0 {
             continue;
         }
-        let a = if sense_upper {
-            i128::from(raw_a)
-        } else {
-            let Some(neg) = i128::from(raw_a).checked_neg() else {
-                return;
-            };
-            neg
+        let a = match sense {
+            domain::Side::Upper => i128::from(raw_a),
+            domain::Side::Lower => {
+                let Some(neg) = i128::from(raw_a).checked_neg() else {
+                    return;
+                };
+                neg
+            }
         };
         let Ok(idx) = usize::try_from(slot) else {
             return;
@@ -577,7 +603,7 @@ fn extract_side_knapsack(
                 row: slice.id,
                 kind: CliqueKind::AtMostOne,
                 literals: lits,
-                full_row: false,
+                coverage: CliqueCoverage::Subset,
             });
         }
         return;
@@ -608,7 +634,7 @@ fn extract_side_knapsack(
         row: slice.id,
         kind: CliqueKind::AtMostOne,
         literals: primary,
-        full_row: false,
+        coverage: CliqueCoverage::Subset,
     });
     let mut m = cutoff;
     let mut stars = 0_usize;
@@ -640,7 +666,7 @@ fn extract_side_knapsack(
             row: slice.id,
             kind: CliqueKind::AtMostOne,
             literals: star,
-            full_row: false,
+            coverage: CliqueCoverage::Subset,
         });
         stars = stars.saturating_add(1);
     }

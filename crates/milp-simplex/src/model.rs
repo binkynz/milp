@@ -4,11 +4,19 @@
 
 pub mod builder;
 
+pub(crate) mod activity;
+#[cfg(test)]
+pub(crate) mod fixture;
+#[cfg(test)]
+pub(crate) mod generator;
+#[cfg(test)]
+mod tests;
+
 use std::{fmt, sync};
 
 use crate::cut;
 use crate::index::Key as _;
-use crate::{bound, column, counter, identity, index, objective, row, slot, sparse};
+use crate::{bound, column, counter, index, objective, row, slot, sparse};
 
 /// Whether a model admits additional lexicographic objectives or is locked to one LP objective.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -318,8 +326,8 @@ impl Entries {
 // never sees later rows. Equality and the printed form read the identities, never the address.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Lineage {
-    build: identity::Identity,
-    cuts: sync::Arc<Vec<identity::Identity>>,
+    build: slot::Identity,
+    pub(super) cuts: sync::Arc<Vec<slot::Identity>>,
 }
 
 // How one model's lineage stands to an earlier one's.
@@ -346,55 +354,14 @@ impl Lineage {
         }
     }
 
-    fn fresh() -> Lineage {
+    pub(super) fn fresh() -> Lineage {
         Lineage {
-            build: identity::Identity::fresh(),
+            build: slot::Identity::fresh(),
             cuts: sync::Arc::new(Vec::new()),
         }
     }
 
-    fn extend(&mut self) {
-        sync::Arc::make_mut(&mut self.cuts).push(identity::Identity::fresh());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync;
-
-    use crate::{identity, model};
-
-    #[test]
-    fn a_lineage_held_before_an_append_keeps_its_rows_and_the_model_extends_it() {
-        let mut current = model::Lineage::fresh();
-        current.extend();
-        let held = current.clone();
-        current.extend();
-
-        assert_eq!(held.cuts.len(), 1);
-        assert_eq!(current.cuts.len(), 2);
-        assert_eq!(current.relation(&held), model::Relation::Extends);
-        assert_eq!(held.relation(&current), model::Relation::Precedes);
-        assert_eq!(held.relation(&held.clone()), model::Relation::Extends);
-    }
-
-    #[test]
-    fn equality_and_the_printed_form_read_the_identities_not_the_buffer() {
-        let build = identity::Identity::fresh();
-        let cuts = vec![identity::Identity::fresh(), identity::Identity::fresh()];
-        let shared = model::Lineage {
-            build,
-            cuts: sync::Arc::new(cuts.clone()),
-        };
-        let apart = model::Lineage {
-            build,
-            cuts: sync::Arc::new(cuts.clone()),
-        };
-
-        assert_eq!(shared, apart);
-        assert_eq!(
-            format!("{shared:?}"),
-            format!("Lineage {{ build: {build:?}, cuts: {cuts:?} }}")
-        );
+    pub(super) fn extend(&mut self) {
+        sync::Arc::make_mut(&mut self.cuts).push(slot::Identity::fresh());
     }
 }

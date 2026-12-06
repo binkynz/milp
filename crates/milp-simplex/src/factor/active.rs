@@ -7,135 +7,124 @@
 //! - I. S. Duff, A. M. Erisman, J. K. Reid (1986). Direct Methods for Sparse Matrices. Oxford University Press (Clarendon Press), Oxford.
 //! - Uwe H. Suhl, Leena M. Suhl (1990). Computing sparse LU factorizations for large-scale linear programming bases. ORSA Journal on Computing 2(4):325-335.
 
-pub(crate) mod buckets {
-    //! Doubly-linked count buckets for Markowitz pivot search.
-    //!
-    //! # References
-    //!
-    //! - I. S. Duff, A. M. Erisman, J. K. Reid (1986). Direct Methods for Sparse Matrices. Oxford University Press (Clarendon Press), Oxford.
-    //! - Uwe H. Suhl, Leena M. Suhl (1990). Computing sparse LU factorizations for large-scale linear programming bases. ORSA Journal on Computing 2(4):325-335.
-
-    use crate::{index, invariant};
-
-    const NONE: u32 = u32::MAX;
-
-    // Doubly-linked buckets grouping keys by their current active entry count.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub(crate) struct Buckets<I> {
-        head: Vec<u32>,
-        next: index::Vec<I, u32>,
-        previous: index::Vec<I, u32>,
-        count: index::Vec<I, u32>,
-        smallest: u32,
-        largest: u32,
-    }
-
-    impl<I: index::Key> Buckets<I> {
-        #[inline]
-        pub(crate) fn first(&self, count: u32) -> Option<I> {
-            let slot = *self.head.get(count as usize)?;
-            (slot != NONE).then(|| I::from_slot(slot))
-        }
-
-        #[inline]
-        pub(crate) fn next(&self, member: I) -> Option<I> {
-            let slot = *self.next.get(member)?;
-            (slot != NONE).then(|| I::from_slot(slot))
-        }
-
-        #[inline]
-        pub(crate) fn smallest(&self) -> u32 {
-            self.smallest
-        }
-
-        #[inline]
-        pub(crate) fn largest(&self) -> u32 {
-            self.largest
-        }
-
-        pub(super) fn advance_smallest(&mut self, next: u32) {
-            if next > self.smallest {
-                self.smallest = next;
-            }
-        }
-
-        pub(super) fn new() -> Buckets<I> {
-            Buckets {
-                head: Vec::new(),
-                next: index::Vec::new(),
-                previous: index::Vec::new(),
-                count: index::Vec::new(),
-                smallest: 1,
-                largest: 0,
-            }
-        }
-
-        pub(super) fn reset(&mut self, members: u32, counts: u32) {
-            self.head.clear();
-            self.head.resize(counts as usize + 1, NONE);
-            self.next.fill(members, NONE);
-            self.previous.fill(members, NONE);
-            self.count.fill(members, NONE);
-            self.smallest = counts.saturating_add(1);
-            self.largest = 0;
-        }
-
-        pub(super) fn set(&mut self, member: I, count: u32) -> Result<(), invariant::Error> {
-            self.remove(member)?;
-
-            let missing = invariant::Error { at: "bucket::set" };
-            let member_slot = u32::try_from(member.slot()).map_err(|_| missing)?;
-            let head = self.head.get_mut(count as usize).ok_or(missing)?;
-            let old = *head;
-            *head = member_slot;
-
-            if old != NONE {
-                *self.previous.get_mut(I::from_slot(old)).ok_or(missing)? = member_slot;
-            }
-            *self.next.get_mut(member).ok_or(missing)? = old;
-            *self.previous.get_mut(member).ok_or(missing)? = NONE;
-            *self.count.get_mut(member).ok_or(missing)? = count;
-            if count >= 1 && count < self.smallest {
-                self.smallest = count;
-            }
-            if count > self.largest {
-                self.largest = count;
-            }
-            Ok(())
-        }
-
-        pub(super) fn remove(&mut self, member: I) -> Result<(), invariant::Error> {
-            let missing = invariant::Error {
-                at: "bucket::remove",
-            };
-            let count_slot = self.count.get_mut(member).ok_or(missing)?;
-            let count = *count_slot;
-            if count == NONE {
-                return Ok(());
-            }
-            *count_slot = NONE;
-            let next_slot = self.next.get_mut(member).ok_or(missing)?;
-            let next = *next_slot;
-            *next_slot = NONE;
-            let prev_slot = self.previous.get_mut(member).ok_or(missing)?;
-            let previous = *prev_slot;
-            *prev_slot = NONE;
-
-            if previous != NONE {
-                *self.next.get_mut(I::from_slot(previous)).ok_or(missing)? = next;
-            } else {
-                *self.head.get_mut(count as usize).ok_or(missing)? = next;
-            }
-            if next != NONE {
-                *self.previous.get_mut(I::from_slot(next)).ok_or(missing)? = previous;
-            }
-            Ok(())
-        }
-    }
-}
-
 use crate::factor::{eta, submatrix, upper};
 use crate::{index, invariant, slot, tolerance};
+
+const NONE: u32 = u32::MAX;
+
+// Doubly-linked count buckets grouping keys by their current active entry count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Buckets<I> {
+    head: Vec<u32>,
+    next: index::Vec<I, u32>,
+    previous: index::Vec<I, u32>,
+    count: index::Vec<I, u32>,
+    smallest: u32,
+    largest: u32,
+}
+
+impl<I: index::Key> Buckets<I> {
+    #[inline]
+    pub(crate) fn first(&self, count: u32) -> Option<I> {
+        let slot = *self.head.get(count as usize)?;
+        (slot != NONE).then(|| I::from_slot(slot))
+    }
+
+    #[inline]
+    pub(crate) fn next(&self, member: I) -> Option<I> {
+        let slot = *self.next.get(member)?;
+        (slot != NONE).then(|| I::from_slot(slot))
+    }
+
+    #[inline]
+    pub(crate) fn smallest(&self) -> u32 {
+        self.smallest
+    }
+
+    #[inline]
+    pub(crate) fn largest(&self) -> u32 {
+        self.largest
+    }
+
+    fn advance_smallest(&mut self, next: u32) {
+        if next > self.smallest {
+            self.smallest = next;
+        }
+    }
+
+    fn new() -> Buckets<I> {
+        Buckets {
+            head: Vec::new(),
+            next: index::Vec::new(),
+            previous: index::Vec::new(),
+            count: index::Vec::new(),
+            smallest: 1,
+            largest: 0,
+        }
+    }
+
+    fn reset(&mut self, members: u32, counts: u32) {
+        self.head.clear();
+        self.head.resize(counts as usize + 1, NONE);
+        self.next.fill(members, NONE);
+        self.previous.fill(members, NONE);
+        self.count.fill(members, NONE);
+        self.smallest = counts.saturating_add(1);
+        self.largest = 0;
+    }
+
+    fn set(&mut self, member: I, count: u32) -> Result<(), invariant::Error> {
+        self.remove(member)?;
+
+        let missing = invariant::Error { at: "bucket::set" };
+        let member_slot = u32::try_from(member.slot()).map_err(|_| missing)?;
+        let head = self.head.get_mut(count as usize).ok_or(missing)?;
+        let old = *head;
+        *head = member_slot;
+
+        if old != NONE {
+            *self.previous.get_mut(I::from_slot(old)).ok_or(missing)? = member_slot;
+        }
+        *self.next.get_mut(member).ok_or(missing)? = old;
+        *self.previous.get_mut(member).ok_or(missing)? = NONE;
+        *self.count.get_mut(member).ok_or(missing)? = count;
+        if count >= 1 && count < self.smallest {
+            self.smallest = count;
+        }
+        if count > self.largest {
+            self.largest = count;
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, member: I) -> Result<(), invariant::Error> {
+        let missing = invariant::Error {
+            at: "bucket::remove",
+        };
+        let count_slot = self.count.get_mut(member).ok_or(missing)?;
+        let count = *count_slot;
+        if count == NONE {
+            return Ok(());
+        }
+        *count_slot = NONE;
+        let next_slot = self.next.get_mut(member).ok_or(missing)?;
+        let next = *next_slot;
+        *next_slot = NONE;
+        let prev_slot = self.previous.get_mut(member).ok_or(missing)?;
+        let previous = *prev_slot;
+        *prev_slot = NONE;
+
+        if previous != NONE {
+            *self.next.get_mut(I::from_slot(previous)).ok_or(missing)? = next;
+        } else {
+            *self.head.get_mut(count as usize).ok_or(missing)? = next;
+        }
+        if next != NONE {
+            *self.previous.get_mut(I::from_slot(next)).ok_or(missing)? = previous;
+        }
+        Ok(())
+    }
+}
 
 // The part of the basis not yet pivoted: its entries, which rows and positions are still in it,
 // their entry counts by bucket, their largest magnitudes, and the work lists of the latest
@@ -200,11 +189,11 @@ impl Active {
         self.counts.advance_smallest(next);
     }
 
-    pub(crate) fn row_buckets(&self) -> &buckets::Buckets<slot::Row> {
+    pub(crate) fn row_buckets(&self) -> &Buckets<slot::Row> {
         self.counts.rows()
     }
 
-    pub(crate) fn column_buckets(&self) -> &buckets::Buckets<slot::Position> {
+    pub(crate) fn column_buckets(&self) -> &Buckets<slot::Position> {
         self.counts.columns()
     }
 
@@ -346,16 +335,16 @@ impl Active {
 // matters only when it may have fallen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Counts {
-    rows: buckets::Buckets<slot::Row>,
-    columns: buckets::Buckets<slot::Position>,
+    rows: Buckets<slot::Row>,
+    columns: Buckets<slot::Position>,
     parked: Parked,
 }
 
 impl Counts {
     fn new() -> Counts {
         Counts {
-            rows: buckets::Buckets::new(),
-            columns: buckets::Buckets::new(),
+            rows: Buckets::new(),
+            columns: Buckets::new(),
             parked: Parked::new(),
         }
     }
@@ -366,11 +355,11 @@ impl Counts {
         self.parked.reset(size);
     }
 
-    fn rows(&self) -> &buckets::Buckets<slot::Row> {
+    fn rows(&self) -> &Buckets<slot::Row> {
         &self.rows
     }
 
-    fn columns(&self) -> &buckets::Buckets<slot::Position> {
+    fn columns(&self) -> &Buckets<slot::Position> {
         &self.columns
     }
 

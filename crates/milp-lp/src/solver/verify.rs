@@ -16,13 +16,29 @@ use milp_simplex::{
 
 use crate::solver::verify_basis;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SideFreedom {
+    Bounded,
+    Free,
+}
+
+impl SideFreedom {
+    pub(crate) const fn from_free(is_free: bool) -> Self {
+        if is_free { Self::Free } else { Self::Bounded }
+    }
+
+    pub(crate) const fn is_free(self) -> bool {
+        matches!(self, Self::Free)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ActiveCol {
     pub(crate) id: simplex_column::Id,
     pub(crate) lower: i64,
     pub(crate) upper: i64,
-    pub(crate) free_lower: bool,
-    pub(crate) free_upper: bool,
+    pub(crate) free_lower: SideFreedom,
+    pub(crate) free_upper: SideFreedom,
 }
 
 #[derive(Clone, Copy)]
@@ -32,8 +48,8 @@ pub(crate) struct RowView<'a> {
     pub(crate) range: simplex_row::Range,
     pub(crate) box_lower: i64,
     pub(crate) box_upper: i64,
-    pub(crate) free_lower: bool,
-    pub(crate) free_upper: bool,
+    pub(crate) free_lower: SideFreedom,
+    pub(crate) free_upper: SideFreedom,
 }
 
 pub(crate) fn make_row_view<'a>(
@@ -52,9 +68,9 @@ pub(crate) fn make_row_view<'a>(
         low = low.checked_add(at_lo.min(at_hi))?;
         high = high.checked_add(at_lo.max(at_hi))?;
         let (to_lo, to_hi) = if coeff < 0 {
-            (col.free_upper, col.free_lower)
+            (col.free_upper.is_free(), col.free_lower.is_free())
         } else {
-            (col.free_lower, col.free_upper)
+            (col.free_lower.is_free(), col.free_upper.is_free())
         };
         st_lo |= to_lo;
         st_hi |= to_hi;
@@ -92,8 +108,8 @@ pub(crate) fn make_row_view<'a>(
         range,
         box_lower: sat(lower, free_lower)?,
         box_upper: sat(upper, free_upper)?,
-        free_lower,
-        free_upper,
+        free_lower: SideFreedom::from_free(free_lower),
+        free_upper: SideFreedom::from_free(free_upper),
     })
 }
 
@@ -110,12 +126,18 @@ pub(crate) enum SteeringMode {
     AllowSteered,
 }
 
+pub(crate) struct ScaledDualParts {
+    pub(crate) primal_nums: Vec<BigInt>,
+    pub(crate) objective_min_num: BigInt,
+    pub(crate) common_den: BigInt,
+}
+
 pub(crate) struct VerifiedOptimal {
     pub(crate) objective_min: number::Rational,
     pub(crate) primals: Vec<number::Rational>,
     pub(crate) duals_min: Vec<number::Rational>,
     pub(crate) reduced_costs_min: Vec<number::Rational>,
-    pub(crate) scaled_parts: Option<(Vec<BigInt>, BigInt, BigInt)>,
+    pub(crate) scaled_parts: Option<ScaledDualParts>,
 }
 
 pub(crate) enum PrimalCheck {
@@ -139,15 +161,23 @@ pub(crate) enum BasisCheck {
     InvalidBasis,
 }
 
-pub(crate) struct EvalContext<'a> {
+pub(crate) struct VerifyProblem<'a> {
     pub(crate) cols: &'a [ActiveCol],
     pub(crate) rows: &'a [RowView<'a>],
     pub(crate) costs_min: &'a [i64],
     pub(crate) offset_min: i128,
+}
+
+pub(crate) struct BasisStatuses<'a> {
     pub(crate) col_statuses: &'a [simplex_basis::Status],
     pub(crate) row_statuses: &'a [simplex_basis::Status],
     pub(crate) col_to_basic: &'a [u32],
     pub(crate) nonbasic_rows: &'a [u32],
+}
+
+pub(crate) struct EvalContext<'a> {
+    pub(crate) problem: VerifyProblem<'a>,
+    pub(crate) basis: BasisStatuses<'a>,
     pub(crate) need_duals: NeedDuals,
 }
 
@@ -160,7 +190,10 @@ pub(crate) fn evaluate_basis(
     need_duals: NeedDuals,
     cancel: Option<&AtomicBool>,
 ) -> BasisCheck {
-    if cols.iter().any(|c| c.free_lower || c.free_upper) {
+    if cols
+        .iter()
+        .any(|c| c.free_lower.is_free() || c.free_upper.is_free())
+    {
         for (cand_col, _) in view.ray_candidates() {
             if let Some(edge) = view.ray(cand_col) {
                 let entries: Vec<(u32, i128)> = edge
@@ -201,7 +234,7 @@ pub(crate) fn verify_recession_ray(
         let Some(col) = usize::try_from(slot).ok().and_then(|i| cols.get(i)) else {
             return false;
         };
-        if (val > 0 && !col.free_upper) || (val < 0 && !col.free_lower) {
+        if (val > 0 && !col.free_upper.is_free()) || (val < 0 && !col.free_lower.is_free()) {
             return false;
         }
         let cost = usize::try_from(slot)
@@ -326,8 +359,8 @@ pub(crate) fn reconstruct_primals(
 
     let rat_i64 = |v: i64| BigRational::from_integer(BigInt::from(v));
     for (col, val) in cols.iter().zip(&primals) {
-        if (!col.free_lower && *val < rat_i64(col.lower))
-            || (!col.free_upper && *val > rat_i64(col.upper))
+        if (!col.free_lower.is_free() && *val < rat_i64(col.lower))
+            || (!col.free_upper.is_free() && *val > rat_i64(col.upper))
         {
             return None;
         }
@@ -374,15 +407,15 @@ pub(crate) fn assign_nonbasic_i64(
     match status {
         simplex_basis::Status::Basic => Some(0),
         simplex_basis::Status::Lower => {
-            if col.free_lower && !allow_steering {
-                col.free_upper.then_some(0)
+            if col.free_lower.is_free() && !allow_steering {
+                col.free_upper.is_free().then_some(0)
             } else {
                 Some(col.lower)
             }
         }
         simplex_basis::Status::Upper => {
-            if col.free_upper && !allow_steering {
-                col.free_lower.then_some(0)
+            if col.free_upper.is_free() && !allow_steering {
+                col.free_lower.is_free().then_some(0)
             } else {
                 Some(col.upper)
             }

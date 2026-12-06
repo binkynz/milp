@@ -57,15 +57,15 @@ pub(crate) fn reconstruct_basis_exact(
                 }
                 basic_cols.push(c_slot);
             }
-            simplex_basis::Status::Lower if col.free_lower => {
-                if !col.free_upper {
+            simplex_basis::Status::Lower if col.free_lower.is_free() => {
+                if !col.free_upper.is_free() {
                     singly_steered = true;
                 } else if col.lower != 0 {
                     doubly_steered_nonzero = true;
                 }
             }
-            simplex_basis::Status::Upper if col.free_upper => {
-                if !col.free_lower {
+            simplex_basis::Status::Upper if col.free_upper.is_free() => {
+                if !col.free_lower.is_free() {
                     singly_steered = true;
                 } else if col.upper != 0 {
                     doubly_steered_nonzero = true;
@@ -98,14 +98,18 @@ pub(crate) fn reconstruct_basis_exact(
         return verify::BasisCheck::InvalidBasis;
     };
     let ctx = verify::EvalContext {
-        cols,
-        rows,
-        costs_min,
-        offset_min,
-        col_statuses: &col_statuses,
-        row_statuses: &row_statuses,
-        col_to_basic: &col_to_basic,
-        nonbasic_rows: &nonbasic_rows,
+        problem: verify::VerifyProblem {
+            cols,
+            rows,
+            costs_min,
+            offset_min,
+        },
+        basis: verify::BasisStatuses {
+            col_statuses: &col_statuses,
+            row_statuses: &row_statuses,
+            col_to_basic: &col_to_basic,
+            nonbasic_rows: &nonbasic_rows,
+        },
         need_duals,
     };
 
@@ -244,7 +248,11 @@ fn verified_optimal_from_check(
             primals: Vec::new(),
             duals_min,
             reduced_costs_min,
-            scaled_parts: Some((primal_nums, objective_min_num, common_den)),
+            scaled_parts: Some(verify::ScaledDualParts {
+                primal_nums,
+                objective_min_num,
+                common_den,
+            }),
         },
     };
 

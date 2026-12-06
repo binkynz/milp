@@ -278,7 +278,7 @@ impl Finding {
 mod tests {
     use crate::dual::{acceptance, unscaled};
     use crate::index::Key as _;
-    use crate::model::builder::{self, fixture};
+    use crate::model::{builder, fixture};
     use crate::slot;
     use crate::{counter, scale, state};
 

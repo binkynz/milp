@@ -352,7 +352,7 @@ impl node::NodeLp {
         let mut ids = Vec::with_capacity(refs.len());
         for &r in refs {
             let rec = self.cuts.get(r).ok_or(node::NodeError::UnknownCut(r))?;
-            if !rec.deactivated {
+            if rec.activity == cuts::CutActivity::Active {
                 ids.push(rec.engine_row.simplex_id());
             }
         }
@@ -363,7 +363,7 @@ impl node::NodeLp {
             node::NodeError::Invariant(core_invariant::Error::new(&"milp_lp::node::deactivate"))
         })?;
         for &r in refs {
-            self.cuts.set_deactivated(r, true);
+            self.cuts.set_activity(r, cuts::CutActivity::Deactivated);
         }
         self.runtime.loaded_basis = None;
 
@@ -397,7 +397,7 @@ impl node::NodeLp {
         let mut ids = Vec::with_capacity(refs.len());
         for &r in refs {
             let rec = self.cuts.get(r).ok_or(node::NodeError::UnknownCut(r))?;
-            if rec.deactivated {
+            if rec.activity == cuts::CutActivity::Deactivated {
                 ids.push(rec.engine_row.simplex_id());
             }
         }
@@ -408,7 +408,7 @@ impl node::NodeLp {
             node::NodeError::Invariant(core_invariant::Error::new(&"milp_lp::node::reactivate"))
         })?;
         for &r in refs {
-            self.cuts.set_deactivated(r, false);
+            self.cuts.set_activity(r, cuts::CutActivity::Active);
         }
         self.runtime.loaded_basis = None;
 
@@ -537,6 +537,26 @@ impl node::NodeLp {
     /// Clears the cached loaded-basis pointer so the next [`node::NodeLp::load_basis`] reloads.
     pub fn forget_loaded_basis(&mut self) {
         self.runtime.loaded_basis = None;
+    }
+
+    /// Captures the engine's current basis, factorization, and dual steepest-edge weights into a
+    /// single hot-start slot without re-factorizing on resume.
+    #[must_use]
+    pub fn hold(&mut self) -> node::NodeHold {
+        node::NodeHold::new(self.runtime.engine.hold(), self.cuts.generation())
+    }
+
+    /// Restores the hot-start state saved in `hold`, failing with [`node::NodeError::StaleMark`]
+    /// if the engine trail is not standing at `hold`'s mark or the slot was invalidated.
+    pub fn resume(&mut self, hold: &node::NodeHold) -> Result<(), node::NodeError> {
+        if hold.generation() != self.cuts.generation() {
+            return Err(node::NodeError::StaleMark);
+        }
+        self.runtime.loaded_basis = None;
+        self.runtime
+            .engine
+            .resume(hold.as_simplex())
+            .map_err(|_| node::NodeError::StaleMark)
     }
 
     /// Queries the stored [`basis::VarBasisStatus`] of structural `col` inside `snapshot`.

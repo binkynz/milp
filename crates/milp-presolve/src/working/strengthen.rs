@@ -1,3 +1,5 @@
+//! Exact `i128` row arithmetic for activity folding, GCD scaling, and coefficient tightening.
+
 use milp_core::domain;
 use milp_core::model::column;
 

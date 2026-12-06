@@ -108,15 +108,19 @@ pub fn separate(
     }
 
     let cfg = env.control.settings.gomory;
-    let away = cfg.away.approximate();
-    let away_rhs = cfg.away_rhs.approximate();
-    let min_eff = cfg.min_efficacy.approximate();
-    let max_cand = cfg.candidates.as_usize();
+    let away = cfg.fractions.away.approximate();
+    let away_rhs = cfg.fractions.away_rhs.approximate();
+    let min_eff = cfg.limits.min_efficacy.approximate();
+    let max_cand = cfg.fractions.candidates.as_usize();
     let support_bonus = SupportBudgetPolicy::DEFAULT.bonus(
         env.model.problem.rows().len(),
         env.model.problem.columns().len(),
     );
-    let max_support = cfg.max_support.as_usize().saturating_add(support_bonus);
+    let max_support = cfg
+        .limits
+        .max_support
+        .as_usize()
+        .saturating_add(support_bonus);
 
     // Preload active cut metadata so `with_tableau` only reads basis statuses and B^-1 rows.
     let active_cuts: BTreeMap<row_origin::RowRef, lp_cuts::ActiveCut> = lp
@@ -124,7 +128,7 @@ pub fn separate(
         .into_iter()
         .filter(|ac| {
             structure::is_valid_at(ac.validity, env.scope.level, env.scope.lineage)
-                && (cfg.scope == settings::GomoryScope::Node
+                && (cfg.fractions.scope == settings::GomoryScope::Node
                     || ac.validity.region() == validity::Region::Global)
         })
         .map(|ac| (ac.row_ref, ac))
@@ -311,8 +315,9 @@ fn derive_gmi_cut(
     if max_abs_rho <= 1e-12 || !max_abs_rho.is_finite() {
         return None;
     }
-    let min_share = cfg.min_weight.approximate();
-    let target_scale = (1_u64 << cfg.multiplier_bits.get().min(30)) as f64 / max_abs_rho;
+    let min_share = cfg.multipliers.min_weight.approximate();
+    let target_scale =
+        (1_u64 << cfg.multipliers.multiplier_bits.get().min(30)) as f64 / max_abs_rho;
 
     let mut multipliers: Vec<(lp_cuts::NodeRowOrigin, i64)> = Vec::new();
     let mut min_int_mult = u64::MAX;
@@ -336,7 +341,7 @@ fn derive_gmi_cut(
     }
     if multipliers.is_empty()
         || min_int_mult == u64::MAX
-        || max_int_mult > min_int_mult.saturating_mul(cfg.weight_range.get())
+        || max_int_mult > min_int_mult.saturating_mul(cfg.multipliers.weight_range.get())
     {
         return None;
     }
@@ -344,7 +349,7 @@ fn derive_gmi_cut(
     // Build exact ActivityBase: sum_r mult_r * (a_r^T x - g_r * s_r) = 0.
     let mut terms: BTreeMap<TableauVar, i128> = BTreeMap::new();
     let mut activities: BTreeMap<lp_cuts::NodeRowOrigin, RowActivityInfo> = BTreeMap::new();
-    let mut joined_validity = match cfg.scope {
+    let mut joined_validity = match cfg.fractions.scope {
         settings::GomoryScope::Level => ctx.env.scope.validity.unscoped(),
         settings::GomoryScope::Node => {
             if let Some(node) = ctx.env.scope.lineage.and_then(space_node::Lineage::node) {
@@ -386,7 +391,7 @@ fn derive_gmi_cut(
     }
     let divisor = own_coeff.checked_abs()?;
     let sign = own_coeff.signum();
-    let bound_limit = cfg.bound_limit.power();
+    let bound_limit = cfg.multipliers.bound_limit.power();
 
     // Determine exact Shift for every variable in `terms`.
     let mut shifted_terms = Vec::with_capacity(terms.len());
@@ -573,7 +578,7 @@ fn derive_gmi_cut(
                 cut::RoundMode::Exact,
             ),
         );
-        let level_sides: Option<Vec<lp_view::BoundSides>> = (cfg.scope
+        let level_sides: Option<Vec<lp_view::BoundSides>> = (cfg.fractions.scope
             == settings::GomoryScope::Level
             && ctx.env.scope.lineage.is_some())
         .then(|| {
@@ -611,7 +616,7 @@ fn derive_gmi_cut(
         if cut.support() > ctx.limits.max_support {
             continue;
         }
-        let max_range = u128::from(cfg.max_range.get());
+        let max_range = u128::from(cfg.limits.max_range.get());
         if !cut.dynamism().is_some_and(|d| d <= max_range) {
             continue;
         }
@@ -652,7 +657,7 @@ fn read_row_activity(
             if !structure::is_valid_at(validity, ctx.env.scope.level, ctx.env.scope.lineage) {
                 return None;
             }
-            let (exact_lower, exact_upper) = if ctx.env.control.settings.gomory.scope
+            let (exact_lower, exact_upper) = if ctx.env.control.settings.gomory.fractions.scope
                 == settings::GomoryScope::Level
                 && ctx.env.scope.lineage.is_some()
                 && matches!(row_def.origin(), model_row::Origin::Model(_))
@@ -718,7 +723,8 @@ fn determine_var_shift(
 ) -> Option<separate::Shift> {
     let (status, exact_lo, exact_hi, val) = match var {
         TableauVar::Column(col) => {
-            let (lo, hi) = if ctx.env.control.settings.gomory.scope == settings::GomoryScope::Level
+            let (lo, hi) = if ctx.env.control.settings.gomory.fractions.scope
+                == settings::GomoryScope::Level
                 && ctx.env.scope.lineage.is_some()
             {
                 let col_def = ctx.env.model.problem.columns().get(col)?;

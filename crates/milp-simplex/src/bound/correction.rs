@@ -77,7 +77,7 @@ impl Corrector {
     // Total dense-kernel entry updates across all rounds of one correction run (twice one largest
     // kernel), preventing runaway work on uncorrectable systems so the caller's shift can handle
     // them instead.
-    const KERNEL_WORK: u64 = 2 * kernel::Kernel::LARGEST;
+    const KERNEL_WORK: u64 = 2 * kernel::LARGEST;
 
     // Runs the 384-bit correction first, and where that run is refused for anything but a steering
     // side picked again after torn solves that all stayed in range, runs the wide pass in the
