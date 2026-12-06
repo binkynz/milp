@@ -323,8 +323,7 @@ mod tests {
         dual::pricing_weight as weight,
         engine::{self, settings},
         index,
-        model::builder,
-        model::builder::fixture::{bounds, terms},
+        model::{builder, builder::fixture},
         outcome, row, scale, solve, state,
     };
 
@@ -333,17 +332,17 @@ mod tests {
         let mut builder = builder::Builder::new();
         let x0 = builder
             .steered(
-                bounds(1, 1),
+                fixture::bounds(1, 1),
                 column::Steering {
                     lower: true,
                     upper: true,
                 },
             )
             .unwrap();
-        let x1 = builder.column(bounds(0, 5)).unwrap();
+        let x1 = builder.column(fixture::bounds(0, 5)).unwrap();
         let x2 = builder
             .steered(
-                bounds(-100, 100),
+                fixture::bounds(-100, 100),
                 column::Steering {
                     lower: true,
                     upper: true,
@@ -351,13 +350,16 @@ mod tests {
             )
             .unwrap();
         builder
-            .row(terms([(x0, 1), (x1, 1), (x2, 1)]), row::Range::Equal(4))
+            .row(
+                fixture::terms([(x0, 1), (x1, 1), (x2, 1)]),
+                row::Range::Equal(4),
+            )
             .unwrap();
         builder
-            .row(terms([(x1, 1)]), row::Range::AtMost(3))
+            .row(fixture::terms([(x1, 1)]), row::Range::AtMost(3))
             .unwrap();
         let (builder, _) = builder
-            .objective(terms([(x0, 1), (x1, 2), (x2, 3)]))
+            .objective(fixture::terms([(x0, 1), (x1, 2), (x2, 3)]))
             .unwrap();
         let built = builder.build();
         let scaling = scale::Scaling::new(&built);
@@ -383,18 +385,20 @@ mod tests {
     #[test]
     fn crash_bixby_pass_and_threshold_rejection_work_without_singletons() {
         let mut builder = builder::Builder::new();
-        let x0 = builder.column(bounds(0, 10)).unwrap();
-        let x1 = builder.column(bounds(0, 10)).unwrap();
+        let x0 = builder.column(fixture::bounds(0, 10)).unwrap();
+        let x1 = builder.column(fixture::bounds(0, 10)).unwrap();
         // Zero singletons: 2x2 non-singleton equality system with non-orthogonal columns, plus
         // one column whose smaller coefficient (1 vs 200 -> 0.005 < COL_PIVOT_REL = 0.01) is
         // rejected on row 0 by numerical pivot threshold.
         builder
-            .row(terms([(x0, 1), (x1, 2)]), row::Range::Equal(4))
+            .row(fixture::terms([(x0, 1), (x1, 2)]), row::Range::Equal(4))
             .unwrap();
         builder
-            .row(terms([(x0, 200), (x1, 3)]), row::Range::Equal(10))
+            .row(fixture::terms([(x0, 200), (x1, 3)]), row::Range::Equal(10))
             .unwrap();
-        let (builder, _) = builder.objective(terms([(x0, -2), (x1, -3)])).unwrap();
+        let (builder, _) = builder
+            .objective(fixture::terms([(x0, -2), (x1, -3)]))
+            .unwrap();
         let built = Arc::new(builder.build());
         let scaling = scale::Scaling::new(&built);
 
@@ -455,12 +459,14 @@ mod tests {
     #[test]
     fn crash_triangular_handles_pre_solve_append_row() {
         let mut builder = builder::Builder::new();
-        let x0 = builder.column(bounds(0, 10)).unwrap();
-        let x1 = builder.column(bounds(0, 10)).unwrap();
+        let x0 = builder.column(fixture::bounds(0, 10)).unwrap();
+        let x1 = builder.column(fixture::bounds(0, 10)).unwrap();
         builder
-            .row(terms([(x0, 1), (x1, 1)]), row::Range::Equal(6))
+            .row(fixture::terms([(x0, 1), (x1, 1)]), row::Range::Equal(6))
             .unwrap();
-        let (builder, _) = builder.objective(terms([(x0, -1), (x1, -2)])).unwrap();
+        let (builder, _) = builder
+            .objective(fixture::terms([(x0, -1), (x1, -2)]))
+            .unwrap();
         let built = Arc::new(builder.build());
 
         let mut engine = engine::Engine::new(
@@ -474,7 +480,7 @@ mod tests {
             },
         );
         engine
-            .append_row(terms([(x0, 1)]), row::Range::AtMost(4))
+            .append_row(fixture::terms([(x0, 1)]), row::Range::AtMost(4))
             .unwrap();
         assert_eq!(
             engine.dual().pricing().weights().provenance(),
@@ -503,16 +509,20 @@ mod tests {
         // Engine::solve falls back to slack cleanly while preserving caller tightenings, active
         // objective, work/diagnostic parity, and resetting proof multipliers.
         let mut builder = builder::Builder::new();
-        let x0 = builder.column(bounds(0, 100)).unwrap();
-        let x1 = builder.column(bounds(0, 100)).unwrap();
+        let x0 = builder.column(fixture::bounds(0, 100)).unwrap();
+        let x1 = builder.column(fixture::bounds(0, 100)).unwrap();
         builder
-            .row(terms([(x0, 1), (x1, 1)]), row::Range::Equal(10))
+            .row(fixture::terms([(x0, 1), (x1, 1)]), row::Range::Equal(10))
             .unwrap();
         builder
-            .row(terms([(x0, 1), (x1, -1)]), row::Range::AtLeast(2))
+            .row(fixture::terms([(x0, 1), (x1, -1)]), row::Range::AtLeast(2))
             .unwrap();
-        let (mut builder, first) = builder.objective(terms([(x0, 1), (x1, 1)])).unwrap();
-        let second = builder.objective(terms([(x0, 2), (x1, 3)])).unwrap();
+        let (mut builder, first) = builder
+            .objective(fixture::terms([(x0, 1), (x1, 1)]))
+            .unwrap();
+        let second = builder
+            .objective(fixture::terms([(x0, 2), (x1, 3)]))
+            .unwrap();
         let built = Arc::new(builder.build());
 
         let settings = settings::Settings {

@@ -8,6 +8,19 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
+- `fix(presolve,cuts,lp,simplex,spec)`: resolved soundness, validity-join, slot-alignment,
+  replay, deterministic work-accounting, clean-room citation, module-level import hygiene, and
+  TLA+ invariant/state-space findings across `milp-presolve` (VUB direction/sign extraction,
+  fixed/substituted objective offset emission, parallel-column tie ordering and cascading merges,
+  protected row/pinned objective guards, open-endpoint `Implied::of` spans, work-budget stop
+  propagation, `BoundSubstituted`/`ProbedSubstituted`/record replay checks, and general-integer
+  property enumeration), `milp-cuts`/`milp-lp` (negative non-VUB lower-bound relaxation in
+  `flow`, VUB validity joins in `flow`/`mir`/`strong_cg`, `Origin::Level` and
+  `GomoryScope::Level` validity derivation in `cglp`/`gomory`, actual row-side premises in
+  `implied`, local cut proof preservation in `CutPool`, held-row clamping and 1-to-1 bound-side
+  slot alignment/authority gating in `NodeLp`), `milp-simplex` (exact subnormal construction in
+  debug builds and module-level test imports), and `specs/` (`EpochCoordinator`,
+  `LexHoldAndValidity`).
 - `feat(cuts)`: added the published `milp-cuts` crate with zero `milp-simplex` types in its public
   API, implementing nine exact cutting-plane separators (`Knapsack`, `Mir`, `Clique` with
   odd-cycles over `milp_lp::structure::Structure`, `ZeroHalf`, `Flow`, `StrongCg`, `Gomory`,

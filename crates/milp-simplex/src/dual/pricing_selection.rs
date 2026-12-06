@@ -925,7 +925,10 @@ mod tests {
         )
         .unwrap();
         let top_score = selection::Choice::score(infeas, weight);
-        assert!(top_score < 2.0_f64.powi(-1034));
+        // Use exact subnormal bit pattern 2^-1034 (runtime `2.0_f64.powi(-1034)` overflows
+        // denominator 2^1034 to inf -> 0.0 in unoptimized debug builds).
+        let bound_subnormal = f64::from_bits(1_u64 << (52 - 12));
+        assert!(top_score < bound_subnormal);
         assert_eq!(top_score * (1.0 - 1e-12), top_score);
 
         // A smaller canonical var with identical (infeas, weight) must never be skipped by

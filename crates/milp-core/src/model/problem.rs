@@ -756,7 +756,6 @@ mod tests {
     mod steering_tests {
         use milp_simplex::{column as engine_column, row as engine_row};
 
-        use super::super::Steering;
         use crate::model::{builder, column, level, problem, row};
 
         // A free column and one on [0, 4], with the rows given over them and the free column's cost.
@@ -815,7 +814,7 @@ mod tests {
             let limit = engine_column::Bounds::LIMIT;
             // The finite term takes 2^32 of the limit, so the free column's box is 2^52.
             let wide = free(&[(1, 1 << 30, engine_row::Range::AtMost(5))]);
-            let steering = Steering::of(&wide);
+            let steering = problem::Steering::of(&wide);
             let (x, listed) = wide.columns().iter().next().unwrap();
 
             assert_eq!(
@@ -825,7 +824,7 @@ mod tests {
 
             // A coefficient of a million leaves 2^53 / 10^6, whose power of two is 2^33.
             let narrow = free(&[(1_000_000, 0, engine_row::Range::AtMost(5))]);
-            let steering = Steering::of(&narrow);
+            let steering = problem::Steering::of(&narrow);
             let (x, listed) = narrow.columns().iter().next().unwrap();
             assert_eq!(
                 steering.bounds(x, listed),
@@ -837,7 +836,7 @@ mod tests {
         #[test]
         fn a_finite_column_keeps_its_box_beside_a_free_one() {
             let problem = free(&[(1, 1, engine_row::Range::AtMost(5))]);
-            let steering = Steering::of(&problem);
+            let steering = problem::Steering::of(&problem);
             let (y, listed) = problem.columns().iter().nth(1).unwrap();
 
             assert_eq!(steering.bounds(y, listed), Ok(listed.bounds()));
@@ -845,7 +844,10 @@ mod tests {
 
         // A column with the sides given in one row at 2^40 every box meets, which leaves 2^13 per unit
         // less the column's finite side.
-        fn half(lower: column::Side, upper: column::Side) -> (problem::MipProblem, Steering) {
+        fn half(
+            lower: column::Side,
+            upper: column::Side,
+        ) -> (problem::MipProblem, problem::Steering) {
             let mut built = builder::Builder::new();
             let column =
                 column::Column::sided(lower, upper, column::Integrality::Continuous).unwrap();
@@ -869,7 +871,7 @@ mod tests {
                 ))
                 .unwrap();
             let problem = built.build();
-            let steering = Steering::of(&problem);
+            let steering = problem::Steering::of(&problem);
 
             (problem, steering)
         }

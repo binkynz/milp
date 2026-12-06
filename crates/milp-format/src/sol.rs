@@ -670,10 +670,7 @@ mod tests {
 
     use milp_exact::number;
 
-    use crate::sol::{
-        SolError, SolutionFormat, SolutionRecord, parse_json, parse_sol, read_file, write_file,
-        write_json, write_sol,
-    };
+    use crate::sol;
 
     fn rat(text: &str) -> number::Rational {
         text.parse::<number::Rational>().unwrap()
@@ -699,26 +696,26 @@ mod tests {
         values.insert(String::from("x3"), rat("1e-3"));
         values.insert(String::from("z0"), rat("0"));
 
-        let record = SolutionRecord {
+        let record = sol::SolutionRecord {
             status: Some(String::from("optimal")),
             objective: Some(rat("17/4")),
             values,
         };
 
-        let sol_text = write_sol(&record);
-        assert_eq!(parse_sol(&sol_text).unwrap(), record);
+        let sol_text = sol::write_sol(&record);
+        assert_eq!(sol::parse_sol(&sol_text).unwrap(), record);
 
-        let json_text = write_json(&record);
-        assert_eq!(parse_json(&json_text).unwrap(), record);
+        let json_text = sol::write_json(&record);
+        assert_eq!(sol::parse_json(&json_text).unwrap(), record);
         assert_eq!(
-            SolutionFormat::Sol
-                .parse(&SolutionFormat::Sol.write(&record))
+            sol::SolutionFormat::Sol
+                .parse(&sol::SolutionFormat::Sol.write(&record))
                 .unwrap(),
             record
         );
         assert_eq!(
-            SolutionFormat::Json
-                .parse(&SolutionFormat::Json.write(&record))
+            sol::SolutionFormat::Json
+                .parse(&sol::SolutionFormat::Json.write(&record))
                 .unwrap(),
             record
         );
@@ -737,7 +734,7 @@ b -0.25
 c 1e-3
 d 42
 ";
-        let from_sol = parse_sol(sol_input).unwrap();
+        let from_sol = sol::parse_sol(sol_input).unwrap();
         assert_eq!(from_sol.status.as_deref(), Some("optimal solution"));
         assert_eq!(from_sol.objective, Some(rat("-1/4")));
         assert_eq!(from_sol.values.get("a"), Some(&rat("3/2")));
@@ -754,7 +751,7 @@ d 42
                 "c": "1e-3"
             }
         }"#;
-        let from_json = parse_json(json_input).unwrap();
+        let from_json = sol::parse_json(json_input).unwrap();
         assert_eq!(from_json.status, None);
         assert_eq!(from_json.objective, Some(rat("1/1000")));
         assert_eq!(from_json.values.get("a"), Some(&rat("3/2")));
@@ -770,33 +767,33 @@ d 42
         values.insert(String::from("y_line\n"), rat("-0.25"));
         values.insert(String::from("eps"), rat("1e-3"));
 
-        let json_record = SolutionRecord {
+        let json_record = sol::SolutionRecord {
             status: Some(String::from("optimal \"exact\"\t\u{1F600}")),
             objective: Some(rat("9/2")),
             values: values.clone(),
         };
         let json_path = dir.join("out.json");
         let json_gz_path = dir.join("out.json.gz");
-        write_file(&json_path, &json_record).unwrap();
-        write_file(&json_gz_path, &json_record).unwrap();
-        assert_eq!(read_file(&json_path).unwrap(), json_record);
-        assert_eq!(read_file(&json_gz_path).unwrap(), json_record);
+        sol::write_file(&json_path, &json_record).unwrap();
+        sol::write_file(&json_gz_path, &json_record).unwrap();
+        assert_eq!(sol::read_file(&json_path).unwrap(), json_record);
+        assert_eq!(sol::read_file(&json_gz_path).unwrap(), json_record);
 
         let mut sol_values = BTreeMap::new();
         sol_values.insert(String::from("x"), rat("3/2"));
         sol_values.insert(String::from("y"), rat("-0.25"));
         sol_values.insert(String::from("z"), rat("1e-3"));
-        let sol_record = SolutionRecord {
+        let sol_record = sol::SolutionRecord {
             status: Some(String::from("optimal")),
             objective: Some(rat("5/4")),
             values: sol_values,
         };
         let sol_path = dir.join("out.sol");
         let sol_gz_path = dir.join("out.sol.gz");
-        write_file(&sol_path, &sol_record).unwrap();
-        write_file(&sol_gz_path, &sol_record).unwrap();
-        assert_eq!(read_file(&sol_path).unwrap(), sol_record);
-        assert_eq!(read_file(&sol_gz_path).unwrap(), sol_record);
+        sol::write_file(&sol_path, &sol_record).unwrap();
+        sol::write_file(&sol_gz_path, &sol_record).unwrap();
+        assert_eq!(sol::read_file(&sol_path).unwrap(), sol_record);
+        assert_eq!(sol::read_file(&sol_gz_path).unwrap(), sol_record);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -805,32 +802,32 @@ d 42
     fn rejects_duplicate_variables_and_directives() {
         let dup_sol = "x 1\nx 2\n";
         assert!(matches!(
-            parse_sol(dup_sol),
-            Err(SolError::DuplicateVariable { ref name }) if name == "x"
+            sol::parse_sol(dup_sol),
+            Err(sol::SolError::DuplicateVariable { ref name }) if name == "x"
         ));
 
         let dup_obj_sol = "=obj= 1\n=obj= 2\n";
         assert!(matches!(
-            parse_sol(dup_obj_sol),
-            Err(SolError::DuplicateDirective { ref name }) if name == "=obj="
+            sol::parse_sol(dup_obj_sol),
+            Err(sol::SolError::DuplicateDirective { ref name }) if name == "=obj="
         ));
 
         let dup_status_sol = "=status= optimal\n=status= feasible\n";
         assert!(matches!(
-            parse_sol(dup_status_sol),
-            Err(SolError::DuplicateDirective { ref name }) if name == "=status="
+            sol::parse_sol(dup_status_sol),
+            Err(sol::SolError::DuplicateDirective { ref name }) if name == "=status="
         ));
 
         let dup_json = r#"{"values": {"x": "1", "x": "2"}}"#;
         assert!(matches!(
-            parse_json(dup_json),
-            Err(SolError::DuplicateVariable { ref name }) if name == "x"
+            sol::parse_json(dup_json),
+            Err(sol::SolError::DuplicateVariable { ref name }) if name == "x"
         ));
 
         let dup_field_json = r#"{"objective": "1", "objective": "2"}"#;
         assert!(matches!(
-            parse_json(dup_field_json),
-            Err(SolError::DuplicateDirective { ref name }) if name == "objective"
+            sol::parse_json(dup_field_json),
+            Err(sol::SolError::DuplicateDirective { ref name }) if name == "objective"
         ));
     }
 
@@ -838,14 +835,20 @@ d 42
     fn rejects_malformed_sol_json_and_invalid_numbers() {
         for bad_sol in ["x", "x 1 2", "=obj=", "=obj= 1 2", "=status=", "=bad 1"] {
             assert!(
-                matches!(parse_sol(bad_sol), Err(SolError::MalformedSol { .. })),
+                matches!(
+                    sol::parse_sol(bad_sol),
+                    Err(sol::SolError::MalformedSol { .. })
+                ),
                 "expected MalformedSol for {bad_sol:?}"
             );
         }
 
         for bad_num in ["x abc", "x 1/0", "=obj= nan"] {
             assert!(
-                matches!(parse_sol(bad_num), Err(SolError::InvalidNumber { .. })),
+                matches!(
+                    sol::parse_sol(bad_num),
+                    Err(sol::SolError::InvalidNumber { .. })
+                ),
                 "expected InvalidNumber for {bad_num:?}"
             );
         }
@@ -864,34 +867,37 @@ d 42
             "{\"status\": \"line\nbreak\"}",
         ] {
             assert!(
-                matches!(parse_json(bad_json), Err(SolError::MalformedJson { .. })),
+                matches!(
+                    sol::parse_json(bad_json),
+                    Err(sol::SolError::MalformedJson { .. })
+                ),
                 "expected MalformedJson for {bad_json:?}"
             );
         }
 
         assert!(matches!(
-            parse_json(r#"{"values": {"x": "1/0"}}"#),
-            Err(SolError::InvalidNumber { .. })
+            sol::parse_json(r#"{"values": {"x": "1/0"}}"#),
+            Err(sol::SolError::InvalidNumber { .. })
         ));
     }
 
     #[test]
     fn infers_format_from_path_with_or_without_gz() {
         assert_eq!(
-            SolutionFormat::from_path(&PathBuf::from("a.sol")),
-            SolutionFormat::Sol
+            sol::SolutionFormat::from_path(&PathBuf::from("a.sol")),
+            sol::SolutionFormat::Sol
         );
         assert_eq!(
-            SolutionFormat::from_path(&PathBuf::from("a.sol.gz")),
-            SolutionFormat::Sol
+            sol::SolutionFormat::from_path(&PathBuf::from("a.sol.gz")),
+            sol::SolutionFormat::Sol
         );
         assert_eq!(
-            SolutionFormat::from_path(&PathBuf::from("a.json")),
-            SolutionFormat::Json
+            sol::SolutionFormat::from_path(&PathBuf::from("a.json")),
+            sol::SolutionFormat::Json
         );
         assert_eq!(
-            SolutionFormat::from_path(&PathBuf::from("a.json.gz")),
-            SolutionFormat::Json
+            sol::SolutionFormat::from_path(&PathBuf::from("a.json.gz")),
+            sol::SolutionFormat::Json
         );
     }
 }

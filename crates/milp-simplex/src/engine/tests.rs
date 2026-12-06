@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use crate::engine::{self, settings};
 use crate::model::builder;
-use crate::model::builder::fixture::{bounds, terms};
-use crate::row::Range;
+use crate::model::builder::fixture;
+use crate::row;
 use crate::{column, outcome, solve};
 
 pub(super) const BUDGET: solve::Budget = solve::Budget {
@@ -25,18 +25,21 @@ pub(super) fn request(cutoff: Option<i64>) -> solve::Request {
 fn contradictory() -> engine::Engine {
     let mut builder = builder::Builder::new();
     let [first, second, third]: [column::Id; 3] =
-        std::array::from_fn(|_| builder.column(bounds(0, 1)).unwrap());
+        std::array::from_fn(|_| builder.column(fixture::bounds(0, 1)).unwrap());
     builder
-        .row(terms([(first, 1), (second, 1)]), Range::AtLeast(2))
+        .row(
+            fixture::terms([(first, 1), (second, 1)]),
+            row::Range::AtLeast(2),
+        )
         .unwrap();
     builder
         .row(
-            terms([(first, 1), (second, 1), (third, -1)]),
-            Range::AtMost(0),
+            fixture::terms([(first, 1), (second, 1), (third, -1)]),
+            row::Range::AtMost(0),
         )
         .unwrap();
     let (builder, _) = builder
-        .objective(terms([(first, 1), (second, 1), (third, 1)]))
+        .objective(fixture::terms([(first, 1), (second, 1), (third, 1)]))
         .unwrap();
 
     engine::Engine::new(Arc::new(builder.build()), settings::Settings::default())
@@ -46,16 +49,16 @@ fn contradictory() -> engine::Engine {
 pub(super) fn choose_three() -> engine::Engine {
     let mut builder = builder::Builder::new();
     let columns: Vec<column::Id> = (0..5)
-        .map(|_| builder.column(bounds(0, 1)).unwrap())
+        .map(|_| builder.column(fixture::bounds(0, 1)).unwrap())
         .collect();
     builder
         .row(
-            terms(columns.iter().map(|&column| (column, 1))),
-            Range::AtLeast(3),
+            fixture::terms(columns.iter().map(|&column| (column, 1))),
+            row::Range::AtLeast(3),
         )
         .unwrap();
     let (builder, _) = builder
-        .objective(terms(columns.iter().copied().zip(1..)))
+        .objective(fixture::terms(columns.iter().copied().zip(1..)))
         .unwrap();
 
     engine::Engine::new(Arc::new(builder.build()), settings::Settings::default())
@@ -433,15 +436,13 @@ mod asked {
 mod batch {
     use std::sync::Arc;
 
-    use crate::bound::Side;
+    use crate::bound;
     use crate::dual::iteration;
-    use crate::engine::tests::{choose_three, request};
     use crate::engine::{self, settings};
     use crate::index::Key as _;
+    use crate::model::builder::fixture;
     use crate::model::builder::fixture::generator::catalogue;
-    use crate::model::builder::fixture::{self, terms};
-    use crate::row::Range;
-    use crate::term::Terms;
+    use crate::term;
     use crate::{basis, column, cut, outcome, row, solve};
 
     fn solved(name: &str, settings: settings::Settings) -> engine::Engine {
@@ -451,14 +452,14 @@ mod batch {
             .unwrap();
         let mut engine = engine::Engine::new(Arc::new(fixture::model(&instance)), settings);
         assert!(matches!(
-            engine.solve(request(None)).unwrap(),
+            engine.solve(super::request(None)).unwrap(),
             outcome::Outcome::Optimal(_)
         ));
         engine
     }
 
     fn objective(engine: &mut engine::Engine) -> f64 {
-        match engine.solve(request(None)).unwrap() {
+        match engine.solve(super::request(None)).unwrap() {
             outcome::Outcome::Optimal(view) => view.objective(),
             other => panic!("{other:?}"),
         }
@@ -466,7 +467,7 @@ mod batch {
 
     // The optimum's objective, or a certificate the engine proves again.
     fn ending(engine: &mut engine::Engine) -> Option<f64> {
-        match engine.solve(request(None)).unwrap() {
+        match engine.solve(super::request(None)).unwrap() {
             outcome::Outcome::Optimal(view) => Some(view.objective()),
             outcome::Outcome::Infeasible(farkas) => {
                 assert_eq!(engine.verify(&farkas), Ok(true));
@@ -477,14 +478,14 @@ mod batch {
     }
 
     // Packing rows over three neighbouring columns each, which the covering optima break.
-    fn packing(engine: &engine::Engine, count: u32) -> Vec<(Terms, Range)> {
+    fn packing(engine: &engine::Engine, count: u32) -> Vec<(term::Terms, row::Range)> {
         let columns = engine.model().columns();
         (0..count)
             .map(|row| {
                 let at = |offset: u32| column::Id::new((row * 2 + offset) % columns);
                 (
-                    terms([(at(0), 1), (at(1), 1), (at(2), 1)]),
-                    Range::AtMost(1),
+                    fixture::terms([(at(0), 1), (at(1), 1), (at(2), 1)]),
+                    row::Range::AtMost(1),
                 )
             })
             .collect()
@@ -577,17 +578,23 @@ mod batch {
     // rows in it; a refused batch names its first refused row and leaves the engine as it was.
     #[test]
     fn a_refused_batch_names_its_row_and_changes_nothing() {
-        let mut engine = choose_three();
+        let mut engine = super::choose_three();
         assert_eq!(objective(&mut engine), 6.0);
         let (version, cuts) = (engine.version(), engine.counters().rebuilds.cut);
         let [first, second] = [column::Id::new(0), column::Id::new(1)];
 
         let refused = engine.append_rows(
             [
-                (terms([(first, 1), (second, 1)]), Range::AtMost(1)),
-                (terms([(first, 1)]), Range::AtLeast(0)),
-                (terms([(column::Id::new(5), 1)]), Range::AtMost(0)),
-                (terms([(first, 1)]), Range::AtLeast(2)),
+                (
+                    fixture::terms([(first, 1), (second, 1)]),
+                    row::Range::AtMost(1),
+                ),
+                (fixture::terms([(first, 1)]), row::Range::AtLeast(0)),
+                (
+                    fixture::terms([(column::Id::new(5), 1)]),
+                    row::Range::AtMost(0),
+                ),
+                (fixture::terms([(first, 1)]), row::Range::AtLeast(2)),
             ],
             crate::cut::Charge::Batch,
         );
@@ -626,7 +633,7 @@ mod batch {
 
     #[test]
     fn an_empty_batch_changes_nothing() {
-        let mut engine = choose_three();
+        let mut engine = super::choose_three();
         assert_eq!(objective(&mut engine), 6.0);
         let version = engine.version();
 
@@ -643,14 +650,20 @@ mod batch {
     // append does, and owes only its passes over its entries.
     #[test]
     fn a_batch_on_a_fresh_engine_waits_for_the_first_solve_to_factorise() {
-        let mut engine = choose_three();
+        let mut engine = super::choose_three();
         let [first, second, third] = [0, 1, 2].map(column::Id::new);
 
         let ids = engine
             .append_rows(
                 [
-                    (terms([(first, 1), (second, 1)]), Range::AtMost(1)),
-                    (terms([(second, 1), (third, 1)]), Range::AtMost(1)),
+                    (
+                        fixture::terms([(first, 1), (second, 1)]),
+                        row::Range::AtMost(1),
+                    ),
+                    (
+                        fixture::terms([(second, 1), (third, 1)]),
+                        row::Range::AtMost(1),
+                    ),
                 ],
                 crate::cut::Charge::Batch,
             )
@@ -720,9 +733,11 @@ mod batch {
         }
         assert_eq!(engine.counters(), counters);
 
-        let _ = engine.tighten(column::Id::new(0), Side::Upper, 0).unwrap();
+        let _ = engine
+            .tighten(column::Id::new(0), bound::Side::Upper, 0)
+            .unwrap();
         assert!(engine.iterate().is_none());
-        let outcome::Outcome::Optimal(view) = engine.solve(request(None)).unwrap() else {
+        let outcome::Outcome::Optimal(view) = engine.solve(super::request(None)).unwrap() else {
             panic!("not optimal");
         };
         let values: Vec<(column::Id, u64)> = view
@@ -744,12 +759,12 @@ mod batch {
     }
 }
 mod carried {
-    use crate::bound::{Side, Target};
+    use super::faults;
+    use crate::bound;
     use crate::dual::trust;
-    use crate::engine::tests::faults::covering;
     use crate::engine::{self, settings};
-    use crate::model::builder::fixture::terms;
-    use crate::row::Range;
+    use crate::model::builder::fixture;
+    use crate::row;
     use crate::{column, counter, objective, outcome, solve};
 
     const BUDGET: solve::Budget = solve::Budget {
@@ -788,10 +803,10 @@ mod carried {
 
     // The same boxes from the slack basis, for the objective a warm solve must match.
     fn cold(closed: &[column::Id]) -> f64 {
-        let (model, _) = covering();
+        let (model, _) = faults::covering();
         let mut engine = engine::Engine::new(model, settings::Settings::default());
         for &column in closed {
-            let _ = engine.tighten(column, Side::Upper, 0).unwrap();
+            let _ = engine.tighten(column, bound::Side::Upper, 0).unwrap();
         }
 
         match solve(&mut engine, None) {
@@ -820,7 +835,7 @@ mod carried {
     // keeps a node's fixed cost off the size of the model.
     #[test]
     fn a_child_of_a_checked_optimum_is_solved_without_a_pass_over_the_model() {
-        let (model, columns) = covering();
+        let (model, columns) = faults::covering();
         let mut engine = engine::Engine::new(model, settings::Settings::default());
         let (_, bought) = optimum(&mut engine, &columns, 1);
         let &[column] = bought.as_slice() else {
@@ -828,7 +843,7 @@ mod carried {
         };
         let before = engine.counters();
 
-        let _ = engine.tighten(column, Side::Upper, 0).unwrap();
+        let _ = engine.tighten(column, bound::Side::Upper, 0).unwrap();
         let (found, _) = optimum(&mut engine, &columns, 0);
 
         same(found, cold(&bought));
@@ -851,7 +866,7 @@ mod carried {
     // undo, and an appended row.
     #[test]
     fn the_carried_iterate_matches_a_recomputation_across_every_change() {
-        let (model, columns) = covering();
+        let (model, columns) = faults::covering();
         let mut engine = engine::Engine::new(model, settings::Settings::default());
         let (root, bought) = optimum(&mut engine, &columns, 6);
         let &[first, second, third, fourth, fifth, sixth] = bought.as_slice() else {
@@ -861,17 +876,17 @@ mod carried {
         let mark = engine.mark();
         let hold = engine.hold();
 
-        let _ = engine.tighten(first, Side::Upper, 0).unwrap();
-        let _ = engine.tighten(second, Side::Upper, 0).unwrap();
+        let _ = engine.tighten(first, bound::Side::Upper, 0).unwrap();
+        let _ = engine.tighten(second, bound::Side::Upper, 0).unwrap();
         optimum(&mut engine, &columns, 0);
         audited(&mut engine);
 
         let _ = engine
-            .relax(Target::Column(second), Side::Upper, 2)
+            .relax(bound::Target::Column(second), bound::Side::Upper, 2)
             .unwrap();
-        let _ = engine.tighten(third, Side::Lower, 2).unwrap();
+        let _ = engine.tighten(third, bound::Side::Lower, 2).unwrap();
         let _ = engine
-            .restrict(crate::row::Id::new(0), Side::Upper, 2)
+            .restrict(crate::row::Id::new(0), bound::Side::Upper, 2)
             .unwrap();
         optimum(&mut engine, &columns, 0);
         audited(&mut engine);
@@ -882,13 +897,13 @@ mod carried {
         let (resumed, _) = optimum(&mut engine, &columns, 0);
         same(resumed, root);
 
-        let _ = engine.tighten(fourth, Side::Upper, 0).unwrap();
+        let _ = engine.tighten(fourth, bound::Side::Upper, 0).unwrap();
         let cutoff = root.floor() as i64;
         assert!(matches!(
             solve(&mut engine, Some(cutoff)),
             outcome::Outcome::Cutoff(_) | outcome::Outcome::Optimal(_)
         ));
-        let _ = engine.tighten(fifth, Side::Upper, 0).unwrap();
+        let _ = engine.tighten(fifth, bound::Side::Upper, 0).unwrap();
         optimum(&mut engine, &columns, 0);
         audited(&mut engine);
         engine.undo(mark).unwrap();
@@ -897,7 +912,7 @@ mod carried {
         engine.activate(objective::Id::new(1)).unwrap();
         optimum(&mut engine, &columns, 0);
         audited(&mut engine);
-        let _ = engine.tighten(first, Side::Upper, 0).unwrap();
+        let _ = engine.tighten(first, bound::Side::Upper, 0).unwrap();
         optimum(&mut engine, &columns, 0);
         audited(&mut engine);
         engine.undo(switch).unwrap();
@@ -905,11 +920,11 @@ mod carried {
         same(switched_back, root);
         audited(&mut engine);
 
-        let row = terms(bought.iter().map(|&column| (column, 1)));
-        engine.append_row(row, Range::AtMost(4)).unwrap();
+        let row = fixture::terms(bought.iter().map(|&column| (column, 1)));
+        engine.append_row(row, row::Range::AtMost(4)).unwrap();
         optimum(&mut engine, &columns, 0);
         audited(&mut engine);
-        let _ = engine.tighten(sixth, Side::Upper, 0).unwrap();
+        let _ = engine.tighten(sixth, bound::Side::Upper, 0).unwrap();
         optimum(&mut engine, &columns, 0);
         audited(&mut engine);
     }
@@ -918,7 +933,7 @@ mod carried {
     // iterate again, and the count starts over.
     #[test]
     fn the_drift_guard_recomputes_once_the_carried_updates_reach_its_limit() {
-        let (model, columns) = covering();
+        let (model, columns) = faults::covering();
         let mut tight = settings::Settings::default();
         tight.tolerances.acceptance.drift = 4;
         let mut engine = engine::Engine::new(model, tight);
@@ -927,7 +942,7 @@ mod carried {
 
         for &column in &bought {
             let before: counter::Counters = engine.counters();
-            let _ = engine.tighten(column, Side::Upper, 0).unwrap();
+            let _ = engine.tighten(column, bound::Side::Upper, 0).unwrap();
             optimum(&mut engine, &columns, 0);
             let after = engine.counters();
             checked.push(after.rebuilds.possibly_optimal > before.rebuilds.possibly_optimal);
@@ -945,14 +960,14 @@ mod carried {
     // stall.
     #[test]
     fn a_solve_from_a_checked_optimum_starts_unperturbed() {
-        let (model, columns) = covering();
+        let (model, columns) = faults::covering();
         let mut engine = engine::Engine::new(model, settings::Settings::default());
         let (_, bought) = optimum(&mut engine, &columns, 1);
         let &[column] = bought.as_slice() else {
             panic!("{bought:?}");
         };
 
-        let _ = engine.tighten(column, Side::Upper, 0).unwrap();
+        let _ = engine.tighten(column, bound::Side::Upper, 0).unwrap();
         engine.dual.begin(BUDGET.pivots, None);
         engine
             .dual
@@ -971,14 +986,12 @@ mod carried {
 mod charged {
     use std::sync::Arc;
 
-    use crate::cut::Charge;
+    use crate::cut;
     use crate::dual::inverse::fault;
-    use crate::engine::tests::choose_three;
     use crate::engine::{self, settings};
+    use crate::model::builder::fixture;
     use crate::model::builder::fixture::generator::catalogue;
-    use crate::model::builder::fixture::{self, terms};
-    use crate::row::Range;
-    use crate::term::Terms;
+    use crate::term;
     use crate::{column, outcome, row, solve};
 
     fn chunk(pivots: u32) -> solve::Request {
@@ -994,7 +1007,7 @@ mod charged {
     // Rows of three to six columns spread over the model, with every fourth one over a run of 40
     // columns, long enough for PRICE to keep, each at most what its columns' lower bounds reach plus
     // a little, so most cut the optimum off.
-    fn rows(engine: &engine::Engine, count: u32, salt: u32) -> Vec<(Terms, Range)> {
+    fn rows(engine: &engine::Engine, count: u32, salt: u32) -> Vec<(term::Terms, row::Range)> {
         let columns = engine.model().columns();
         (0..count)
             .map(|at| {
@@ -1017,7 +1030,7 @@ mod charged {
                         value * bounds.lower().max(-1_000)
                     })
                     .sum();
-                (terms(picked), Range::AtMost(reach + 1))
+                (fixture::terms(picked), row::Range::AtMost(reach + 1))
             })
             .collect()
     }
@@ -1119,7 +1132,7 @@ mod charged {
                         solve_alike(&mut single, &mut batch, &case);
                         let cuts = rows(&batch, count, salt);
                         let (ours, theirs) = (batch.version(), single.version());
-                        let Ok(ids) = batch.append_rows(cuts.clone(), Charge::Rows) else {
+                        let Ok(ids) = batch.append_rows(cuts.clone(), cut::Charge::Rows) else {
                             break;
                         };
                         let singles: Vec<row::Id> = cuts
@@ -1167,24 +1180,24 @@ mod charged {
             })
             .collect();
         let (builder, _) = builder
-            .objective(terms(columns.iter().map(|&column| (column, -1))))
+            .objective(fixture::terms(columns.iter().map(|&column| (column, -1))))
             .unwrap();
         let model = Arc::new(builder.build());
         let mut single = engine::Engine::new(Arc::clone(&model), settings::Settings::default());
         let mut batch = engine::Engine::new(model, settings::Settings::default());
         solve_alike(&mut single, &mut batch, "empty");
         let version = batch.version();
-        let cuts: Vec<(Terms, Range)> = columns
+        let cuts: Vec<(term::Terms, row::Range)> = columns
             .windows(2)
             .map(|pair| {
                 (
-                    terms(pair.iter().map(|&column| (column, 1))),
-                    Range::AtMost(4),
+                    fixture::terms(pair.iter().map(|&column| (column, 1))),
+                    row::Range::AtMost(4),
                 )
             })
             .collect();
 
-        let ids = batch.append_rows(cuts.clone(), Charge::Rows).unwrap();
+        let ids = batch.append_rows(cuts.clone(), cut::Charge::Rows).unwrap();
         for (terms, range) in cuts {
             let _ = single.append_row(terms, range).unwrap();
         }
@@ -1200,7 +1213,7 @@ mod charged {
     // counting a refactorisation a row.
     #[test]
     fn a_batch_charged_as_rows_counts_a_refactorisation_a_row() {
-        let mut engine = choose_three();
+        let mut engine = super::choose_three();
         assert!(matches!(
             engine.solve(chunk(1_000)).unwrap(),
             outcome::Outcome::Optimal(_)
@@ -1211,10 +1224,16 @@ mod charged {
         let _ = engine
             .append_rows(
                 [
-                    (terms([(first, 1), (second, 1)]), Range::AtMost(1)),
-                    (terms([(second, 1), (third, 1)]), Range::AtMost(1)),
+                    (
+                        fixture::terms([(first, 1), (second, 1)]),
+                        row::Range::AtMost(1),
+                    ),
+                    (
+                        fixture::terms([(second, 1), (third, 1)]),
+                        row::Range::AtMost(1),
+                    ),
                 ],
-                Charge::Rows,
+                cut::Charge::Rows,
             )
             .unwrap();
 
@@ -1242,7 +1261,7 @@ mod charged {
                         ..fault::Fault::default()
                     });
                 }
-                let Ok(_) = batch.append_rows(cuts.clone(), Charge::Rows) else {
+                let Ok(_) = batch.append_rows(cuts.clone(), cut::Charge::Rows) else {
                     continue;
                 };
                 for (terms, range) in cuts {
@@ -1271,9 +1290,8 @@ mod charged {
 mod continued {
     use std::sync::Arc;
 
-    use crate::basis::Weights;
-    use crate::bound::Safe;
-    use crate::bound::Side;
+    use crate::basis;
+    use crate::bound;
     use crate::engine::{self, run, settings};
     use crate::model::builder::fixture;
     use crate::model::builder::fixture::generator::job;
@@ -1308,7 +1326,7 @@ mod continued {
     #[derive(Debug, PartialEq)]
     enum Ended {
         Optimal(Vec<u64>),
-        Cutoff(Safe),
+        Cutoff(bound::Safe),
     }
 
     // Chunks of `pivots` to the end, the n-th from zero asking for `cutoff(n)`: how it ended, its
@@ -1449,18 +1467,18 @@ mod continued {
         let mark = engine.mark();
         engine.undo(mark).unwrap();
         engine.activate(objective::Id::new(0)).unwrap();
-        let _ = engine.basis(Weights::Keep);
+        let _ = engine.basis(basis::Weights::Keep);
         let _ = engine.hold();
         assert_eq!(engine.continuation(), run::Continuation::Continuing);
 
         let column = column::Id::new(0);
         let changes: [fn(&mut engine::Engine, column::Id); 6] = [
             |engine, column| {
-                let _ = engine.tighten(column, Side::Upper, 0).unwrap();
+                let _ = engine.tighten(column, bound::Side::Upper, 0).unwrap();
             },
             |engine, column| {
                 let mark = engine.mark();
-                let _ = engine.tighten(column, Side::Upper, 0).unwrap();
+                let _ = engine.tighten(column, bound::Side::Upper, 0).unwrap();
                 let _ = engine.solve(chunk(4, None)).unwrap();
                 engine.undo(mark).unwrap();
             },
@@ -1468,7 +1486,7 @@ mod continued {
                 engine.activate(objective::Id::new(1)).unwrap();
             },
             |engine, _| {
-                let snapshot = engine.basis(Weights::Keep);
+                let snapshot = engine.basis(basis::Weights::Keep);
                 engine.load(&snapshot).unwrap();
             },
             |engine, _| {
@@ -1526,18 +1544,14 @@ mod continued {
 mod cut {
     use std::sync::Arc;
 
-    use crate::basis::Weights;
-    use crate::bound::{self, Side, Target};
-    use crate::column::Bounds;
-    use crate::engine::tests::{choose_three, request};
+    use crate::bound;
     use crate::engine::{self, settings};
     use crate::model::builder;
-    use crate::model::builder::fixture::{bounds, terms};
-    use crate::row::Range;
+    use crate::model::builder::fixture;
     use crate::{basis, column, cut, hot, outcome, row};
 
     fn objective(engine: &mut engine::Engine) -> f64 {
-        match engine.solve(request(None)).unwrap() {
+        match engine.solve(super::request(None)).unwrap() {
             outcome::Outcome::Optimal(view) => view.objective(),
             other => panic!("{other:?}"),
         }
@@ -1550,39 +1564,47 @@ mod cut {
     // x0 + x1 ≤ 1 over choose_three's columns: the optimum moves from 1 + 2 + 3 to 1 + 3 + 4.
     fn cut(engine: &mut engine::Engine) -> row::Id {
         engine
-            .append_row(terms(columns().map(|column| (column, 1))), Range::AtMost(1))
+            .append_row(
+                fixture::terms(columns().map(|column| (column, 1))),
+                row::Range::AtMost(1),
+            )
             .unwrap()
     }
 
     #[test]
     fn a_cut_is_refused_as_the_builder_refuses_a_row() {
-        let mut engine = choose_three();
+        let mut engine = super::choose_three();
         let [first, _] = columns();
 
         assert_eq!(
-            engine.append_row(terms([(column::Id::new(5), 1)]), Range::AtMost(0)),
+            engine.append_row(
+                fixture::terms([(column::Id::new(5), 1)]),
+                row::Range::AtMost(0)
+            ),
             Err(cut::Error::UnknownColumn(column::Id::new(5)))
         );
         assert_eq!(
-            engine.append_row(terms([(first, 1)]), Range::AtLeast(2)),
+            engine.append_row(fixture::terms([(first, 1)]), row::Range::AtLeast(2)),
             Err(cut::Error::UnreachableRange {
-                range: Range::AtLeast(2),
+                range: row::Range::AtLeast(2),
                 activity_lower: 0,
                 activity_upper: 1,
             })
         );
 
         let mut builder = builder::Builder::new();
-        let wide = builder.column(bounds(0, Bounds::LIMIT)).unwrap();
-        let (builder, _) = builder.objective(terms([(wide, 1)])).unwrap();
+        let wide = builder
+            .column(fixture::bounds(0, column::Bounds::LIMIT))
+            .unwrap();
+        let (builder, _) = builder.objective(fixture::terms([(wide, 1)])).unwrap();
         let mut wide_engine =
             engine::Engine::new(Arc::new(builder.build()), settings::Settings::default());
         assert_eq!(
-            wide_engine.append_row(terms([(wide, 2)]), Range::AtLeast(0)),
+            wide_engine.append_row(fixture::terms([(wide, 2)]), row::Range::AtLeast(0)),
             Err(cut::Error::RowNotRepresentable {
-                range: Range::AtLeast(0),
+                range: row::Range::AtLeast(0),
                 activity_lower: 0,
-                activity_upper: 2 * i128::from(Bounds::LIMIT),
+                activity_upper: 2 * i128::from(column::Bounds::LIMIT),
             })
         );
         assert_eq!((engine.model().rows(), wide_engine.model().rows()), (1, 0));
@@ -1591,11 +1613,13 @@ mod cut {
 
     #[test]
     fn a_cut_survives_undo_keeps_marks_valid_and_matches_a_model_built_with_it() {
-        let mut engine = choose_three();
+        let mut engine = super::choose_three();
         let built = engine.model().clone();
         assert_eq!(objective(&mut engine), 6.0);
         let root = engine.mark();
-        let _ = engine.tighten(column::Id::new(2), Side::Upper, 0).unwrap();
+        let _ = engine
+            .tighten(column::Id::new(2), bound::Side::Upper, 0)
+            .unwrap();
         let child = engine.mark();
 
         let row = cut(&mut engine);
@@ -1614,9 +1638,9 @@ mod cut {
         );
         assert_eq!(objective(&mut cold), 8.0);
         assert_eq!(
-            engine.relax(Target::Row(row), Side::Lower, -1),
+            engine.relax(bound::Target::Row(row), bound::Side::Lower, -1),
             Err(bound::Error::BeyondModel {
-                side: Side::Lower,
+                side: bound::Side::Lower,
                 model: 0,
                 requested: -1,
             })
@@ -1625,7 +1649,7 @@ mod cut {
 
     #[test]
     fn a_cut_on_a_fresh_engine_waits_for_the_first_solve_to_factorise() {
-        let mut engine = choose_three();
+        let mut engine = super::choose_three();
 
         cut(&mut engine);
 
@@ -1635,8 +1659,8 @@ mod cut {
 
     #[test]
     fn a_snapshot_taken_before_a_cut_loads_with_the_cut_basic() {
-        for weights in [Weights::Keep, Weights::Drop] {
-            let mut engine = choose_three();
+        for weights in [basis::Weights::Keep, basis::Weights::Drop] {
+            let mut engine = super::choose_three();
             assert_eq!(objective(&mut engine), 6.0);
             let snapshot = engine.basis(weights);
             cut(&mut engine);
@@ -1648,14 +1672,14 @@ mod cut {
 
     #[test]
     fn a_snapshot_with_rows_the_engine_lacks_is_refused() {
-        let mut engine = choose_three();
+        let mut engine = super::choose_three();
         let model = Arc::new(engine.model().clone());
         let mut other = engine::Engine::new(Arc::clone(&model), settings::Settings::default());
         objective(&mut engine);
         cut(&mut engine);
         objective(&mut engine);
 
-        let snapshot = engine.basis(Weights::Keep);
+        let snapshot = engine.basis(basis::Weights::Keep);
 
         assert_eq!(
             other.load(&snapshot),
@@ -1670,23 +1694,26 @@ mod cut {
     // one: a basis of either describes a row the other lacks.
     #[test]
     fn a_snapshot_from_a_copy_that_took_another_cut_is_foreign() {
-        let mut engine = choose_three();
+        let mut engine = super::choose_three();
         let model = Arc::new(engine.model().clone());
         let mut other = engine::Engine::new(Arc::clone(&model), settings::Settings::default());
         objective(&mut engine);
         objective(&mut other);
         cut(&mut engine);
         other
-            .append_row(terms(columns().map(|column| (column, 1))), Range::AtMost(2))
+            .append_row(
+                fixture::terms(columns().map(|column| (column, 1))),
+                row::Range::AtMost(2),
+            )
             .unwrap();
         objective(&mut engine);
 
         assert_eq!(
-            other.load(&engine.basis(Weights::Keep)),
+            other.load(&engine.basis(basis::Weights::Keep)),
             Err(basis::Error::Foreign)
         );
         assert_eq!(
-            engine.load(&other.basis(Weights::Keep)),
+            engine.load(&other.basis(basis::Weights::Keep)),
             Err(basis::Error::Foreign)
         );
     }
@@ -1694,7 +1721,7 @@ mod cut {
     // A copy of the engine's extended model shares its lineage, so the engine's basis loads there.
     #[test]
     fn a_snapshot_loads_into_a_copy_of_the_extended_model() {
-        let mut engine = choose_three();
+        let mut engine = super::choose_three();
         objective(&mut engine);
         cut(&mut engine);
         objective(&mut engine);
@@ -1703,13 +1730,13 @@ mod cut {
             settings::Settings::default(),
         );
 
-        copy.load(&engine.basis(Weights::Keep)).unwrap();
+        copy.load(&engine.basis(basis::Weights::Keep)).unwrap();
         assert_eq!(objective(&mut copy), 8.0);
     }
 
     #[test]
     fn a_hold_taken_before_a_cut_is_stale() {
-        let mut engine = choose_three();
+        let mut engine = super::choose_three();
         objective(&mut engine);
         let hold = engine.hold();
 
@@ -1721,7 +1748,7 @@ mod cut {
 
     #[test]
     fn a_cut_is_charged_to_the_next_solve() {
-        let mut engine = choose_three();
+        let mut engine = super::choose_three();
         objective(&mut engine);
         cut(&mut engine);
 
@@ -1753,35 +1780,40 @@ mod cut {
     // included, takes the solve on.
     fn wide_with_cut(sign: i64) -> engine::Engine {
         let mut builder = builder::Builder::new();
-        let x0 = builder.column(bounds(0, 1)).unwrap();
-        let x1 = builder.column(bounds(0, 1 << 46)).unwrap();
-        let x2 = builder.column(bounds(0, 1 << 50)).unwrap();
-        builder.row(terms([(x0, 2)]), Range::Equal(1)).unwrap();
+        let x0 = builder.column(fixture::bounds(0, 1)).unwrap();
+        let x1 = builder.column(fixture::bounds(0, 1 << 46)).unwrap();
+        let x2 = builder.column(fixture::bounds(0, 1 << 50)).unwrap();
         builder
-            .row(terms([(x1, 128), (x0, -1)]), Range::Equal(0))
+            .row(fixture::terms([(x0, 2)]), row::Range::Equal(1))
             .unwrap();
-        let (builder, _) = builder.objective(terms([(x2, 1)])).unwrap();
+        builder
+            .row(fixture::terms([(x1, 128), (x0, -1)]), row::Range::Equal(0))
+            .unwrap();
+        let (builder, _) = builder.objective(fixture::terms([(x2, 1)])).unwrap();
         let mut engine =
             engine::Engine::new(Arc::new(builder.build()), settings::Settings::default());
         assert_eq!(objective(&mut engine), 0.0);
 
         let _ = engine
-            .append_row(terms([(x1, 1), (x2, -sign)]), Range::AtMost(0))
+            .append_row(
+                fixture::terms([(x1, 1), (x2, -sign)]),
+                row::Range::AtMost(0),
+            )
             .unwrap();
-        let _ = engine.tighten(x2, Side::Upper, 1 << 49).unwrap();
+        let _ = engine.tighten(x2, bound::Side::Upper, 1 << 49).unwrap();
         engine
     }
 
     #[test]
     fn a_cut_on_a_wide_lp_holds_its_vertex_to_the_strict_tolerance() {
-        match wide_with_cut(1).solve(request(None)).unwrap() {
+        match wide_with_cut(1).solve(super::request(None)).unwrap() {
             outcome::Outcome::Optimal(view) => {
                 assert_eq!(view.value(column::Id::new(2)), Some(1.0 / 256.0));
             }
             other => panic!("{other:?}"),
         }
         assert!(matches!(
-            wide_with_cut(-1).solve(request(None)).unwrap(),
+            wide_with_cut(-1).solve(super::request(None)).unwrap(),
             outcome::Outcome::Infeasible(_)
         ));
     }
@@ -1958,14 +1990,13 @@ mod deferred {
 mod diagnosed {
     use std::sync::Arc;
 
-    use crate::engine::tests::request;
     use crate::engine::{self, settings};
     use crate::model::builder::fixture;
     use crate::model::builder::fixture::generator::catalogue;
     use crate::outcome;
-
     // The counters' factorisation and update entries are the diagnostics' own, drained with them,
     // and a solve that pivots counts updates.
+
     #[test]
     fn the_counters_carry_the_factorisations_and_updates_the_diagnostics_measured() {
         let mut factored = 0;
@@ -1974,7 +2005,7 @@ mod diagnosed {
                 Arc::new(fixture::model(&instance)),
                 settings::Settings::default(),
             );
-            let solved = engine.solve(request(None)).unwrap();
+            let solved = engine.solve(super::request(None)).unwrap();
             let optimal = matches!(solved, outcome::Outcome::Optimal(_));
             let (touched, diagnostics) = (engine.counters().touched, engine.diagnostics());
 
@@ -2009,7 +2040,7 @@ mod diagnosed {
                 Arc::new(fixture::model(&instance)),
                 settings::Settings::default(),
             );
-            let _ = engine.solve(request(None)).unwrap();
+            let _ = engine.solve(super::request(None)).unwrap();
             let (touched, diagnostics) = (engine.counters().touched, engine.diagnostics());
 
             assert_eq!(
@@ -2038,13 +2069,12 @@ mod diagnosed {
 mod faults {
     use std::sync::Arc;
 
-    use crate::bound::Side;
+    use crate::bound;
     use crate::dual::inverse::{self, fault};
-    use crate::engine::tests::request;
     use crate::engine::{self, settings};
     use crate::model::builder;
-    use crate::model::builder::fixture::{bounds, terms};
-    use crate::row::Range;
+    use crate::model::builder::fixture;
+    use crate::row;
     use crate::{column, counter, model, outcome, solve, tolerance};
 
     const BUDGET: solve::Budget = solve::Budget {
@@ -2074,7 +2104,7 @@ mod faults {
                 if random() % 4 != 0 && source != item % SOURCES {
                     continue;
                 }
-                let column = builder.column(bounds(0, 2)).unwrap();
+                let column = builder.column(fixture::bounds(0, 2)).unwrap();
                 candidates.push(column);
                 drawn.push(column);
                 costs.push((column, 100 + i64::try_from(random() % 900).unwrap()));
@@ -2084,16 +2114,16 @@ mod faults {
             let demand = 1 + i64::try_from(random() % 2).unwrap();
             builder
                 .row(
-                    terms(candidates.iter().map(|&column| (column, 1))),
-                    Range::AtLeast(demand),
+                    fixture::terms(candidates.iter().map(|&column| (column, 1))),
+                    row::Range::AtLeast(demand),
                 )
                 .unwrap();
         }
         for drawn in &sources {
             builder
                 .row(
-                    terms(drawn.iter().map(|&column| (column, 1))),
-                    Range::AtMost(40),
+                    fixture::terms(drawn.iter().map(|&column| (column, 1))),
+                    row::Range::AtMost(40),
                 )
                 .unwrap();
         }
@@ -2102,7 +2132,9 @@ mod faults {
             .iter()
             .map(|&(column, cost)| (column, 1 + cost % 13))
             .collect::<Vec<_>>();
-        let (builder, _) = builder.objectives([terms(costs), terms(quality)]).unwrap();
+        let (builder, _) = builder
+            .objectives([fixture::terms(costs), fixture::terms(quality)])
+            .unwrap();
 
         (Arc::new(builder.build()), columns)
     }
@@ -2140,7 +2172,7 @@ mod faults {
             other => panic!("{other:?}"),
         };
         for column in bought {
-            let _ = engine.tighten(column, Side::Upper, 0).unwrap();
+            let _ = engine.tighten(column, bound::Side::Upper, 0).unwrap();
         }
     }
 
@@ -2290,7 +2322,7 @@ mod faults {
             mismatch: fault::Mismatch::Always,
             ..fault::Fault::default()
         });
-        let outcome = ours.solve(request(None)).unwrap();
+        let outcome = ours.solve(super::request(None)).unwrap();
 
         assert!(
             matches!(
@@ -2442,12 +2474,12 @@ mod held {
     use crate::engine::{self, settings};
     use crate::index::{self, Key as _};
     use crate::model::builder::{self, fixture};
-    use crate::row::Range;
+    use crate::row;
     use crate::{column, outcome, solve};
-
     // The retried test's twenty blocks, x_i + z_i + z_(i−1) ≤ 1 and x_i − w_i ≤ 1 with x_i at cost −1
     // and z_i at cost 100·2^30, but with w_i free above, a steering side at 2^33 standing in for it.
     // The slack basis is the optimum the model-unit check rejects; its y = 0 proves −80.
+
     fn steered() -> engine::Engine {
         let mut builder = builder::Builder::new();
         let above = column::Steering {
@@ -2469,10 +2501,10 @@ mod held {
                 .into_iter()
                 .chain(before.map(|&(_, z, _)| (z, 1)));
             builder
-                .row(fixture::terms(terms), Range::AtMost(1))
+                .row(fixture::terms(terms), row::Range::AtMost(1))
                 .unwrap();
             builder
-                .row(fixture::terms([(x, 1), (w, -1)]), Range::AtMost(1))
+                .row(fixture::terms([(x, 1), (w, -1)]), row::Range::AtMost(1))
                 .unwrap();
         }
         let costs = blocks
@@ -2586,14 +2618,13 @@ mod held {
 mod kept {
     use std::sync::Arc;
 
-    use crate::basis::Weights;
-    use crate::bound::Side;
+    use super::faults;
+    use crate::basis;
+    use crate::bound;
     use crate::dual::inverse::fault;
-    use crate::engine::tests::faults::covering;
     use crate::engine::{self, settings};
     use crate::index::{self, Key as _};
-    use crate::model::builder::fixture::terms;
-    use crate::row::Range;
+    use crate::model::builder::fixture;
     use crate::state::nonbasic;
     use crate::{column, outcome, row, solve};
 
@@ -2662,7 +2693,7 @@ mod kept {
     // match the partition.
     #[test]
     fn the_kept_rows_follow_every_change_to_the_basic_set() {
-        let (model, columns) = covering();
+        let (model, columns) = faults::covering();
         let mut engine = engine::Engine::new(Arc::clone(&model), settings::Settings::default());
         kept_rows_agree(&engine, "new");
         let root = optimum(&mut engine);
@@ -2671,12 +2702,12 @@ mod kept {
         let hold = engine.hold();
         let mark = engine.mark();
         for column in bought(&mut engine, &columns) {
-            let _ = engine.tighten(column, Side::Upper, 0).unwrap();
+            let _ = engine.tighten(column, bound::Side::Upper, 0).unwrap();
         }
         kept_rows_agree(&engine, "tighten");
         let _ = optimum(&mut engine);
         kept_rows_agree(&engine, "branch");
-        let branch = engine.basis(Weights::Keep);
+        let branch = engine.basis(basis::Weights::Keep);
         engine.undo(mark).unwrap();
         kept_rows_agree(&engine, "undo");
         engine.resume(&hold).unwrap();
@@ -2689,7 +2720,9 @@ mod kept {
         kept_rows_agree(&engine, "load, solve");
 
         let dense = columns.iter().take(40).map(|&column| (column, 3));
-        let _ = engine.append_row(terms(dense), Range::AtMost(50)).unwrap();
+        let _ = engine
+            .append_row(fixture::terms(dense), row::Range::AtMost(50))
+            .unwrap();
         kept_rows_agree(&engine, "append");
         let appended = optimum(&mut engine);
         kept_rows_agree(&engine, "append, solve");
@@ -2705,7 +2738,7 @@ mod kept {
         kept_rows_agree(&engine, "reactivate, solve");
         assert!((reactivated - appended).abs() <= 1e-9 * (1.0 + appended.abs()));
 
-        let mut rebuilt = engine.rebuild(&[], Weights::Drop).unwrap();
+        let mut rebuilt = engine.rebuild(&[], basis::Weights::Drop).unwrap();
         kept_rows_agree(rebuilt.engine(), "rebuild");
         let _ = optimum(rebuilt.engine());
         kept_rows_agree(rebuilt.engine(), "rebuild, solve");
@@ -2716,10 +2749,10 @@ mod kept {
     // repaired basis, with the kept rows refilled for it.
     #[test]
     fn the_kept_rows_follow_a_repaired_factorisation() {
-        let (model, _) = covering();
+        let (model, _) = faults::covering();
         let mut solved = engine::Engine::new(Arc::clone(&model), settings::Settings::default());
         let expected = optimum(&mut solved);
-        let snapshot = solved.basis(Weights::Keep);
+        let snapshot = solved.basis(basis::Weights::Keep);
         let mut engine = engine::Engine::new(model, settings::Settings::default());
         engine.dual.basis_mut().inverse_mut().inject(fault::Fault {
             singular: fault::Singular { after: 0, count: 1 },
@@ -2738,13 +2771,10 @@ mod kept {
 mod levels {
     use std::sync::Arc;
 
-    use crate::bound::{Side, Target, Tightened};
-    use crate::column::Bounds;
-    use crate::engine::tests::request;
+    use crate::bound;
     use crate::engine::{self, settings};
     use crate::model::builder;
-    use crate::model::builder::fixture::{bounds, terms};
-    use crate::row::Range;
+    use crate::model::builder::fixture;
     use crate::{column, hot, objective, outcome, row};
 
     const QUALITY: [i64; 5] = [3, 5, 2, 4, 1];
@@ -2765,20 +2795,21 @@ mod levels {
         fn new() -> Levels {
             let mut builder = builder::Builder::new();
             let columns: Vec<column::Id> = (0..5)
-                .map(|_| builder.column(bounds(0, 1)).unwrap())
+                .map(|_| builder.column(fixture::bounds(0, 1)).unwrap())
                 .collect();
             builder
                 .row(
-                    terms(columns.iter().map(|&column| (column, 1))),
-                    Range::AtMost(2),
+                    fixture::terms(columns.iter().map(|&column| (column, 1))),
+                    row::Range::AtMost(2),
                 )
                 .unwrap();
-            let negated = || terms(columns.iter().copied().zip(QUALITY.map(|value| -value)));
+            let negated =
+                || fixture::terms(columns.iter().copied().zip(QUALITY.map(|value| -value)));
             let tolerance = builder
-                .row(negated(), Range::AtLeast(-Bounds::LIMIT))
+                .row(negated(), row::Range::AtLeast(-column::Bounds::LIMIT))
                 .unwrap();
             let (builder, ids) = builder
-                .objectives([negated(), terms(columns.iter().copied().zip(COST))])
+                .objectives([negated(), fixture::terms(columns.iter().copied().zip(COST))])
                 .unwrap();
             let [quality, cost] = ids.as_slice() else {
                 panic!("{ids:?}");
@@ -2797,7 +2828,7 @@ mod levels {
 
         // The proven bound, rounded up, and the vertex's values.
         fn solve(&mut self) -> (i64, Vec<f64>) {
-            match self.engine.solve(request(None)).unwrap() {
+            match self.engine.solve(super::request(None)).unwrap() {
                 outcome::Outcome::Optimal(view) => (
                     i64::try_from(view.safe().unwrap().unwrap().value().ceil().unwrap()).unwrap(),
                     self.columns
@@ -2839,8 +2870,10 @@ mod levels {
             "⌊b·(1 + tolerance)⌋ excludes it"
         );
         assert_eq!(
-            levels.engine.restrict(levels.tolerance, Side::Upper, limit),
-            Ok(Tightened::Applied)
+            levels
+                .engine
+                .restrict(levels.tolerance, bound::Side::Upper, limit),
+            Ok(bound::Tightened::Applied)
         );
         assert!(incumbent <= limit);
         levels.engine.activate(levels.cost).unwrap();
@@ -2854,8 +2887,8 @@ mod levels {
 
         levels.engine.undo(root).unwrap();
         assert_eq!(
-            levels.engine.bounds(Target::Row(levels.tolerance)),
-            Some(Bounds::new(-15, 0).unwrap())
+            levels.engine.bounds(bound::Target::Row(levels.tolerance)),
+            Some(column::Bounds::new(-15, 0).unwrap())
         );
         assert_eq!(levels.solve().0, -9);
     }
@@ -2874,10 +2907,10 @@ mod levels {
         assert_eq!(bound + bound.abs() / 4, -11);
         let _ = levels
             .engine
-            .restrict(levels.tolerance, Side::Upper, -11)
+            .restrict(levels.tolerance, bound::Side::Upper, -11)
             .unwrap();
         assert!(matches!(
-            levels.engine.solve(request(None)).unwrap(),
+            levels.engine.solve(super::request(None)).unwrap(),
             outcome::Outcome::Infeasible(_)
         ));
         levels.engine.undo(root).unwrap();
@@ -2885,7 +2918,11 @@ mod levels {
         assert_eq!(limit(bound, incumbent), incumbent);
         let _ = levels
             .engine
-            .restrict(levels.tolerance, Side::Upper, limit(bound, incumbent))
+            .restrict(
+                levels.tolerance,
+                bound::Side::Upper,
+                limit(bound, incumbent),
+            )
             .unwrap();
         assert_eq!(levels.solve().0, incumbent);
     }
@@ -2937,10 +2974,10 @@ mod levels {
         levels.engine.activate(levels.cost).unwrap();
         let _ = levels
             .engine
-            .restrict(levels.tolerance, Side::Upper, -9)
+            .restrict(levels.tolerance, bound::Side::Upper, -9)
             .unwrap();
 
-        match levels.engine.solve(request(Some(-5))).unwrap() {
+        match levels.engine.solve(super::request(Some(-5))).unwrap() {
             outcome::Outcome::Cutoff(bound) => assert!(bound.exceeds(-5) && !bound.exceeds(3)),
             outcome::Outcome::Optimal(view) => {
                 assert_eq!(view.objective(), 3.0);
@@ -2950,7 +2987,7 @@ mod levels {
         }
 
         levels.engine.activate(levels.quality).unwrap();
-        match levels.engine.solve(request(Some(-5))).unwrap() {
+        match levels.engine.solve(super::request(Some(-5))).unwrap() {
             outcome::Outcome::Optimal(view) => assert!(!view.safe().unwrap().unwrap().exceeds(-5)),
             other => panic!("{other:?}"),
         }
@@ -2963,12 +3000,11 @@ mod rebuilt {
 
     use crate::dual::iteration;
     use crate::dual::pricing_weight as weight;
-    use crate::engine::tests::request;
     use crate::engine::{self, rebuilt, settings};
     use crate::index::Key as _;
     use crate::model::builder;
+    use crate::model::builder::fixture;
     use crate::model::builder::fixture::generator::catalogue;
-    use crate::model::builder::fixture::{self, bounds, terms};
     use crate::{basis, column, index, outcome, row, solve, tolerance};
 
     pub(super) const INSTANCES: [&str; 4] = [
@@ -3073,7 +3109,7 @@ mod rebuilt {
     }
 
     fn objective(engine: &mut engine::Engine) -> f64 {
-        match engine.solve(request(None)).unwrap() {
+        match engine.solve(super::request(None)).unwrap() {
             outcome::Outcome::Optimal(view) => view.objective(),
             other => panic!("{other:?}"),
         }
@@ -3184,12 +3220,12 @@ mod rebuilt {
         let width = 16_usize;
         let mut builder = builder::Builder::new();
         let columns: Vec<column::Id> = (0..rows + width as u32)
-            .map(|_| builder.column(bounds(0, 1)).unwrap())
+            .map(|_| builder.column(fixture::bounds(0, 1)).unwrap())
             .collect();
         for start in 0..rows as usize {
             builder
                 .row(
-                    terms(
+                    fixture::terms(
                         columns
                             .get(start..start + width)
                             .unwrap()
@@ -3201,7 +3237,7 @@ mod rebuilt {
                 .unwrap();
         }
         let (builder, _) = builder
-            .objective(terms(columns.iter().map(|&column| (column, 1))))
+            .objective(fixture::terms(columns.iter().map(|&column| (column, 1))))
             .unwrap();
         Arc::new(builder.build())
     }
@@ -3323,16 +3359,15 @@ mod repaired {
 
     use std::sync::Arc;
 
+    use super::rebuilt as test_rebuilt;
     use crate::dual::iteration;
     use crate::dual::pricing_weight as weight;
-    use crate::engine::tests::rebuilt::{INSTANCES, basic_rows, committed, owed, solved, stopped};
-    use crate::engine::tests::request;
     use crate::engine::{self, rebuilt, settings};
     use crate::{basis, outcome, row};
-
     // Every `stride`-th row whose logical is nonbasic.
+
     fn nonbasic_rows(engine: &engine::Engine, stride: usize) -> Vec<row::Id> {
-        let basic = basic_rows(engine, 1);
+        let basic = test_rebuilt::basic_rows(engine, 1);
         (0..engine.model().rows())
             .map(row::Id::new)
             .filter(|row| !basic.contains(row))
@@ -3351,7 +3386,7 @@ mod repaired {
     }
 
     fn solve(engine: &mut engine::Engine) -> (f64, u64) {
-        match engine.solve(request(None)).unwrap() {
+        match engine.solve(super::request(None)).unwrap() {
             outcome::Outcome::Optimal(view) => (view.objective(), engine.counters().pivots),
             other => panic!("{other:?}"),
         }
@@ -3366,21 +3401,21 @@ mod repaired {
     #[test]
     fn a_dropped_nonbasic_logical_takes_one_basic_out_alike_under_both_weights() {
         let (mut repaired, mut slack, mut runs) = (0, 0, Vec::new());
-        for (name, halfway) in INSTANCES
+        for (name, halfway) in test_rebuilt::INSTANCES
             .iter()
             .flat_map(|&name| [(name, false), (name, true)])
         {
             let settings = settings::Settings::default();
             let engine = if halfway {
-                stopped(committed(name), settings)
+                test_rebuilt::stopped(test_rebuilt::committed(name), settings)
             } else {
-                solved(committed(name), settings)
+                test_rebuilt::solved(test_rebuilt::committed(name), settings)
             };
             for stride in [1, 2, 5] {
                 let nonbasic = nonbasic_rows(&engine, stride);
                 assert!(!nonbasic.is_empty(), "{name}");
                 let mut drop = nonbasic.clone();
-                drop.extend(basic_rows(&engine, 3));
+                drop.extend(test_rebuilt::basic_rows(&engine, 3));
                 let mut kept = engine.rebuild(&drop, basis::Weights::Keep).unwrap();
                 let mut dropped = engine.rebuild(&drop, basis::Weights::Drop).unwrap();
                 let removed = u32::try_from(nonbasic.len()).unwrap();
@@ -3438,22 +3473,23 @@ mod repaired {
     // weighs every row.
     #[test]
     fn a_repaired_rebuild_weighs_only_the_rows_it_changed() {
-        for &name in &INSTANCES {
-            let engine = solved(committed(name), settings::Settings::default());
+        for &name in &test_rebuilt::INSTANCES {
+            let engine =
+                test_rebuilt::solved(test_rebuilt::committed(name), settings::Settings::default());
             let drop = nonbasic_rows(&engine, 5);
             let mut kept = engine.rebuild(&drop, basis::Weights::Keep).unwrap();
             let mut dropped = engine.rebuild(&drop, basis::Weights::Drop).unwrap();
             let rows = kept.engine().model().rows();
             assert_eq!(
                 dropped.engine().dual.debt(),
-                owed([
+                test_rebuilt::owed([
                     iteration::Work::refactor(rows),
                     iteration::Work::reweigh(rows)
                 ])
             );
             let debt = kept.engine().dual.debt();
             let weighed = (0..rows).find(|&count| {
-                debt == owed([
+                debt == test_rebuilt::owed([
                     iteration::Work::refactor(rows),
                     iteration::Work::reweigh(count),
                 ])
@@ -3465,27 +3501,25 @@ mod repaired {
 mod restoration {
     use std::sync::Arc;
 
-    use crate::basis::Weights;
-    use crate::bound::Side;
+    use super::faults;
+    use super::warm_bounds;
+    use crate::basis as state_basis;
+    use crate::bound;
     use crate::dual::{basis, trust};
-    use crate::engine::tests::faults::covering;
-    use crate::engine::tests::warm_bounds::{
-        BUDGET, cold_exact, exact_outcome, ranked_settings, request,
-    };
     use crate::engine::{self, settings};
     use crate::model::builder;
-    use crate::model::builder::fixture::{bounds, terms};
-    use crate::row::Range;
+    use crate::model::builder::fixture;
+    use crate::row;
     use crate::state::partition;
     use crate::{index, objective};
-
     // Restoring altered working costs when only nonbasic variables were perturbed or shifted recomputes
     // those nonbasics directly from y without a BTRAN or full matrix scan and agrees with a cold solve.
+
     #[test]
     fn nonbasic_only_cost_restoration_skips_full_reprice_and_matches_cold() {
-        let (model, columns) = covering();
-        let mut engine = engine::Engine::new(model, ranked_settings());
-        let _ = exact_outcome(&mut engine, request(None));
+        let (model, columns) = faults::covering();
+        let mut engine = engine::Engine::new(model, warm_bounds::ranked_settings());
+        let _ = warm_bounds::exact_outcome(&mut engine, warm_bounds::request(None));
 
         let nonbasics: Vec<index::Var> = columns
             .iter()
@@ -3542,9 +3576,9 @@ mod restoration {
                     .unwrap()
             })
             .unwrap();
-        let _ = engine.tighten(basic, Side::Upper, 0).unwrap();
-        let warm = exact_outcome(&mut engine, request(None));
-        assert_eq!(warm, cold_exact(&engine, &columns, None));
+        let _ = engine.tighten(basic, bound::Side::Upper, 0).unwrap();
+        let warm = warm_bounds::exact_outcome(&mut engine, warm_bounds::request(None));
+        assert_eq!(warm, warm_bounds::cold_exact(&engine, &columns, None));
     }
 
     // When any basic variable's working cost was altered, incremental restoration declines cleanly
@@ -3552,9 +3586,9 @@ mod restoration {
     // full reprice matching a cold solve.
     #[test]
     fn basic_cost_alteration_falls_back_cleanly_to_full_reprice() {
-        let (model, columns) = covering();
+        let (model, columns) = faults::covering();
         let mut engine = engine::Engine::new(model, settings::Settings::default());
-        let _ = exact_outcome(&mut engine, request(None));
+        let _ = warm_bounds::exact_outcome(&mut engine, warm_bounds::request(None));
 
         let nonbasics: Vec<index::Var> = columns
             .iter()
@@ -3589,8 +3623,8 @@ mod restoration {
             nonbasics.len() as u64 + 1
         );
 
-        let warm = exact_outcome(&mut engine, request(None));
-        assert_eq!(warm, cold_exact(&engine, &columns, None));
+        let warm = warm_bounds::exact_outcome(&mut engine, warm_bounds::request(None));
+        assert_eq!(warm, warm_bounds::cold_exact(&engine, &columns, None));
     }
 
     // Repeated cancelling shifts never duplicate a variable in `altered`, and when a large scaled true
@@ -3599,17 +3633,20 @@ mod restoration {
     #[test]
     fn cancelling_shifts_and_absorbed_wide_shifts_restore_bitwise_with_reprice() {
         let mut builder = builder::Builder::new();
-        let wide = builder.column(bounds(0, 1)).unwrap();
-        let other = builder.column(bounds(0, 1)).unwrap();
+        let wide = builder.column(fixture::bounds(0, 1)).unwrap();
+        let other = builder.column(fixture::bounds(0, 1)).unwrap();
         builder
-            .row(terms([(wide, 1), (other, 1)]), Range::AtLeast(1))
+            .row(
+                fixture::terms([(wide, 1), (other, 1)]),
+                row::Range::AtLeast(1),
+            )
             .unwrap();
         let (builder, _) = builder
-            .objective(terms([(wide, 1_i64 << 40), (other, 1)]))
+            .objective(fixture::terms([(wide, 1_i64 << 40), (other, 1)]))
             .unwrap();
         let mut engine =
             engine::Engine::new(Arc::new(builder.build()), settings::Settings::default());
-        let _ = exact_outcome(&mut engine, request(None));
+        let _ = warm_bounds::exact_outcome(&mut engine, warm_bounds::request(None));
 
         // Lower objective exponent to 0 so `base[wide] = 2^40` (ulp = 2^-12 >> 1e-6).
         let _ = engine.state.rescale_costs(0);
@@ -3667,9 +3704,9 @@ mod restoration {
     // prologue does not pay for a second reprice, while load and append still clear Standing::Priced.
     #[test]
     fn level_switch_prices_once_without_duplicate_reprice_in_start() {
-        let (model, columns) = covering();
-        let mut engine = engine::Engine::new(model, ranked_settings());
-        let _ = exact_outcome(&mut engine, request(None));
+        let (model, columns) = faults::covering();
+        let mut engine = engine::Engine::new(model, warm_bounds::ranked_settings());
+        let _ = warm_bounds::exact_outcome(&mut engine, warm_bounds::request(None));
 
         engine.activate(objective::Id::new(1)).unwrap();
         assert_eq!(
@@ -3677,14 +3714,14 @@ mod restoration {
             trust::Standing::Priced
         );
         let first = *columns.first().unwrap();
-        let _ = engine.tighten(first, Side::Upper, 0).unwrap();
+        let _ = engine.tighten(first, bound::Side::Upper, 0).unwrap();
         assert_eq!(
             engine.dual.basis_mut().trust().standing(),
             trust::Standing::Priced
         );
 
         let before_start = engine.counters();
-        engine.dual.begin(BUDGET.pivots, None);
+        engine.dual.begin(warm_bounds::BUDGET.pivots, None);
         engine
             .dual
             .start(
@@ -3701,8 +3738,8 @@ mod restoration {
             before_start.touched.by_purpose.btran.dual
         );
 
-        let warm = exact_outcome(&mut engine, request(None));
-        assert_eq!(warm, cold_exact(&engine, &columns, None));
+        let warm = warm_bounds::exact_outcome(&mut engine, warm_bounds::request(None));
+        assert_eq!(warm, warm_bounds::cold_exact(&engine, &columns, None));
 
         // A basis load or appended row clears Standing::Priced back to Unverified.
         engine.activate(objective::Id::new(0)).unwrap();
@@ -3710,27 +3747,27 @@ mod restoration {
             engine.dual.basis_mut().trust().standing(),
             trust::Standing::Priced
         );
-        let snap = engine.basis(Weights::Keep);
+        let snap = engine.basis(state_basis::Weights::Keep);
         engine.load(&snap).unwrap();
         assert_eq!(
             engine.dual.basis_mut().trust().standing(),
             trust::Standing::Unverified
         );
 
-        let _ = exact_outcome(&mut engine, request(None));
+        let _ = warm_bounds::exact_outcome(&mut engine, warm_bounds::request(None));
         engine.activate(objective::Id::new(1)).unwrap();
         assert_eq!(
             engine.dual.basis_mut().trust().standing(),
             trust::Standing::Priced
         );
-        let cut = terms(columns.iter().take(3).map(|&column| (column, 1)));
-        engine.append_row(cut, Range::AtMost(4)).unwrap();
+        let cut = fixture::terms(columns.iter().take(3).map(|&column| (column, 1)));
+        engine.append_row(cut, row::Range::AtMost(4)).unwrap();
         assert_eq!(
             engine.dual.basis_mut().trust().standing(),
             trust::Standing::Unverified
         );
-        let warm = exact_outcome(&mut engine, request(None));
-        assert_eq!(warm, cold_exact(&engine, &columns, None));
+        let warm = warm_bounds::exact_outcome(&mut engine, warm_bounds::request(None));
+        assert_eq!(warm, warm_bounds::cold_exact(&engine, &columns, None));
     }
 
     // At a full acceptance (`drift = 1`) after altered working costs with no nonbasic flips on
@@ -3738,11 +3775,11 @@ mod restoration {
     // pass while matching a cold solve identically.
     #[test]
     fn full_acceptance_after_altered_costs_skips_redundant_primal_when_no_nonbasic_flips() {
-        let mut settings = ranked_settings();
+        let mut settings = warm_bounds::ranked_settings();
         settings.tolerances.acceptance.drift = 1;
-        let (model, columns) = covering();
+        let (model, columns) = faults::covering();
         let mut engine = engine::Engine::new(model, settings);
-        let _ = exact_outcome(&mut engine, request(None));
+        let _ = warm_bounds::exact_outcome(&mut engine, warm_bounds::request(None));
 
         // Perturb a nonbasic so the solve enters Acceptance::accept with altered costs and no flip.
         let nonbasic = columns
@@ -3766,13 +3803,13 @@ mod restoration {
                     .unwrap()
             })
             .unwrap();
-        let _ = engine.tighten(basic, Side::Upper, 0).unwrap();
+        let _ = engine.tighten(basic, bound::Side::Upper, 0).unwrap();
         engine.state.perturb(nonbasic, sign * 1e-6).unwrap();
 
         let before = engine.counters();
-        let warm = exact_outcome(&mut engine, request(None));
+        let warm = warm_bounds::exact_outcome(&mut engine, warm_bounds::request(None));
         let after = engine.counters();
-        assert_eq!(warm, cold_exact(&engine, &columns, None));
+        assert_eq!(warm, warm_bounds::cold_exact(&engine, &columns, None));
         assert!(
             after.rebuilds.possibly_optimal > before.rebuilds.possibly_optimal,
             "expected full acceptance"
@@ -3784,14 +3821,13 @@ mod retried {
 
     use crate::engine::{self, run, settings};
     use crate::model::builder::{self, fixture};
-    use crate::row::Range;
     use crate::{column, counter, outcome, row, solve, tolerance};
-
     // Twenty blocks x_i + z_i + z_(i−1) ≤ 1 and x_i − w_i ≤ 1, x_i at cost −1 beside z_i at cost
     // `cost`, x_i and z_i in [0, 4], w_i in [0, 1]; the optimum is x = 1, at −20. With cost 100·2^30
     // the objective's exponent is 27 and x_i's reduced cost −1 reads −2^-27 at the slack basis,
     // inside the dual tolerance: the scaled test accepts that basis at 0, the model-unit check
     // rejects it, and flipping the x_i to 4 breaks the rows, so the retry pivots.
+
     fn hiding(
         cost: i64,
         settings: settings::Settings,
@@ -3814,12 +3850,12 @@ mod retried {
                 .chain(before.map(|&(_, z, _)| (z, 1)));
             rows.push(
                 builder
-                    .row(fixture::terms(terms), Range::AtMost(1))
+                    .row(fixture::terms(terms), row::Range::AtMost(1))
                     .unwrap(),
             );
             rows.push(
                 builder
-                    .row(fixture::terms([(x, 1), (w, -1)]), Range::AtMost(1))
+                    .row(fixture::terms([(x, 1), (w, -1)]), row::Range::AtMost(1))
                     .unwrap(),
             );
         }
@@ -4025,10 +4061,10 @@ mod retried {
         let x0 = builder.column(fixture::bounds(0, 4)).unwrap();
         let x1 = builder.column(fixture::bounds(0, 4)).unwrap();
         builder
-            .row(fixture::terms([(x0, 1)]), Range::Equal(3))
+            .row(fixture::terms([(x0, 1)]), row::Range::Equal(3))
             .unwrap();
         builder
-            .row(fixture::terms([(x0, 1), (x1, 1)]), Range::AtMost(5))
+            .row(fixture::terms([(x0, 1), (x1, 1)]), row::Range::AtMost(5))
             .unwrap();
         let (builder, _) = builder
             .objective(fixture::terms([(x0, -(1_i64 << 40)), (x1, 1)]))
@@ -4052,9 +4088,7 @@ mod retried {
     }
 }
 mod statuses {
-    use crate::basis::Snapshot;
-    use crate::basis::Weights;
-    use crate::engine::tests::{choose_three, request};
+
     use crate::{basis, outcome};
 
     fn statuses(engine: &crate::engine::Engine) -> Vec<basis::Status> {
@@ -4068,32 +4102,32 @@ mod statuses {
 
     #[test]
     fn statuses_alone_make_the_snapshot_a_capture_without_weights_makes() {
-        let mut engine = choose_three();
+        let mut engine = super::choose_three();
         assert!(matches!(
-            engine.solve(request(None)).unwrap(),
+            engine.solve(super::request(None)).unwrap(),
             outcome::Outcome::Optimal(_)
         ));
 
-        let given = Snapshot::from_statuses(engine.model(), &statuses(&engine)).unwrap();
+        let given = basis::Snapshot::from_statuses(engine.model(), &statuses(&engine)).unwrap();
 
-        assert_eq!(given, engine.basis(Weights::Drop));
+        assert_eq!(given, engine.basis(basis::Weights::Drop));
     }
 
     #[test]
     fn an_optimum_loaded_from_its_statuses_needs_no_pivot() {
-        let mut solved = choose_three();
+        let mut solved = super::choose_three();
         assert!(matches!(
-            solved.solve(request(None)).unwrap(),
+            solved.solve(super::request(None)).unwrap(),
             outcome::Outcome::Optimal(_)
         ));
-        let mut fresh = choose_three();
-        let given = Snapshot::from_statuses(fresh.model(), &statuses(&solved)).unwrap();
+        let mut fresh = super::choose_three();
+        let given = basis::Snapshot::from_statuses(fresh.model(), &statuses(&solved)).unwrap();
 
         fresh.load(&given).unwrap();
         let before = fresh.counters().pivots;
 
         assert!(matches!(
-            fresh.solve(request(None)).unwrap(),
+            fresh.solve(super::request(None)).unwrap(),
             outcome::Outcome::Optimal(_)
         ));
         assert_eq!(fresh.counters().pivots, before);
@@ -4101,16 +4135,16 @@ mod statuses {
 
     #[test]
     fn statuses_must_cover_every_variable_with_one_basic_per_row() {
-        let engine = choose_three();
+        let engine = super::choose_three();
         let mut slack = statuses(&engine);
 
         assert_eq!(
-            Snapshot::from_statuses(engine.model(), slack.get(1..).unwrap()),
+            basis::Snapshot::from_statuses(engine.model(), slack.get(1..).unwrap()),
             Err(basis::Error::Statuses { given: 5, model: 6 })
         );
         *slack.first_mut().unwrap() = basis::Status::Basic;
         assert_eq!(
-            Snapshot::from_statuses(engine.model(), &slack),
+            basis::Snapshot::from_statuses(engine.model(), &slack),
             Err(basis::Error::Basics { basic: 2, rows: 1 })
         );
     }
@@ -4118,29 +4152,26 @@ mod statuses {
 mod warm {
     use std::sync::Arc;
 
-    use crate::basis::Weights;
-    use crate::bound::{self, Relaxed, Side, Target, Tightened};
-    use crate::engine::tests::{choose_three, request};
+    use crate::bound;
     use crate::engine::{self, settings};
     use crate::model::builder;
-    use crate::model::builder::fixture::{bounds, terms};
-    use crate::row::Range;
+    use crate::model::builder::fixture;
     use crate::state::partition;
     use crate::{basis, column, hot, index, outcome, row, tolerance, trail};
-
     // x0 + x1 + x2 ≥ 1 over unit boxes at costs 2, 1 and 3: the optimum takes x1, with y = 1.
+
     fn cheapest_of_three() -> (engine::Engine, [column::Id; 3]) {
         let mut builder = builder::Builder::new();
         let columns: [column::Id; 3] =
-            std::array::from_fn(|_| builder.column(bounds(0, 1)).unwrap());
+            std::array::from_fn(|_| builder.column(fixture::bounds(0, 1)).unwrap());
         builder
             .row(
-                terms(columns.iter().map(|&column| (column, 1))),
-                Range::AtLeast(1),
+                fixture::terms(columns.iter().map(|&column| (column, 1))),
+                row::Range::AtLeast(1),
             )
             .unwrap();
         let (builder, _) = builder
-            .objective(terms(columns.iter().copied().zip([2, 1, 3])))
+            .objective(fixture::terms(columns.iter().copied().zip([2, 1, 3])))
             .unwrap();
 
         let engine = engine::Engine::new(Arc::new(builder.build()), settings::Settings::default());
@@ -4148,7 +4179,7 @@ mod warm {
     }
 
     fn objective(engine: &mut engine::Engine) -> f64 {
-        match engine.solve(request(None)).unwrap() {
+        match engine.solve(super::request(None)).unwrap() {
             outcome::Outcome::Optimal(view) => view.objective(),
             other => panic!("{other:?}"),
         }
@@ -4176,8 +4207,8 @@ mod warm {
         assert_eq!(objective(&mut engine), 1.0);
         let root = engine.mark();
 
-        let _ = engine.tighten(first, Side::Upper, 0).unwrap();
-        let _ = engine.tighten(second, Side::Upper, 0).unwrap();
+        let _ = engine.tighten(first, bound::Side::Upper, 0).unwrap();
+        let _ = engine.tighten(second, bound::Side::Upper, 0).unwrap();
         assert_eq!(objective(&mut engine), 3.0);
         let x0 = index::Var::from(first);
         assert_eq!(
@@ -4194,14 +4225,14 @@ mod warm {
 
     #[test]
     fn every_box_comes_back_bitwise_after_a_full_undo() {
-        let mut engine = choose_three();
+        let mut engine = super::choose_three();
         let fresh = engine.state().domain().clone();
         objective(&mut engine);
         let root = engine.mark();
 
         for slot in 0..3 {
             let column = column::Id::new(slot);
-            let _ = engine.tighten(column, Side::Lower, 1).unwrap();
+            let _ = engine.tighten(column, bound::Side::Lower, 1).unwrap();
             objective(&mut engine);
         }
         engine.undo(root).unwrap();
@@ -4212,73 +4243,79 @@ mod warm {
 
     #[test]
     fn refused_and_idle_changes_leave_no_trail_entry() {
-        let mut engine = choose_three();
+        let mut engine = super::choose_three();
         let column = column::Id::new(0);
         let before = engine.mark();
 
         assert_eq!(
-            engine.tighten(column, Side::Upper, 1),
-            Ok(Tightened::Unchanged)
+            engine.tighten(column, bound::Side::Upper, 1),
+            Ok(bound::Tightened::Unchanged)
         );
         assert_eq!(
-            engine.tighten(column, Side::Upper, -1),
-            Ok(Tightened::Empty)
+            engine.tighten(column, bound::Side::Upper, -1),
+            Ok(bound::Tightened::Empty)
         );
         assert_eq!(
-            engine.tighten(column, Side::Upper, 2),
+            engine.tighten(column, bound::Side::Upper, 2),
             Err(bound::Error::Widens {
-                side: Side::Upper,
+                side: bound::Side::Upper,
                 current: 1,
                 requested: 2
             })
         );
         assert_eq!(
-            engine.relax(Target::Column(column), Side::Lower, -1),
+            engine.relax(bound::Target::Column(column), bound::Side::Lower, -1),
             Err(bound::Error::BeyondModel {
-                side: Side::Lower,
+                side: bound::Side::Lower,
                 model: 0,
                 requested: -1
             })
         );
         assert_eq!(
-            engine.relax(Target::Column(column), Side::Lower, 0),
-            Ok(Relaxed::Unchanged)
+            engine.relax(bound::Target::Column(column), bound::Side::Lower, 0),
+            Ok(bound::Relaxed::Unchanged)
         );
 
         assert_eq!(engine.mark(), before);
-        assert_eq!(engine.bounds(Target::Column(column)), Some(bounds(0, 1)));
+        assert_eq!(
+            engine.bounds(bound::Target::Column(column)),
+            Some(fixture::bounds(0, 1))
+        );
     }
 
     #[test]
     fn unknown_targets_are_refused() {
-        let mut engine = choose_three();
+        let mut engine = super::choose_three();
         let column = column::Id::new(5);
         let row = row::Id::new(1);
 
         assert_eq!(
-            engine.tighten(column, Side::Lower, 0),
+            engine.tighten(column, bound::Side::Lower, 0),
             Err(bound::Error::UnknownColumn(column))
         );
         assert_eq!(
-            engine.relax(Target::Row(row), Side::Lower, 0),
+            engine.relax(bound::Target::Row(row), bound::Side::Lower, 0),
             Err(bound::Error::UnknownRow(row))
         );
-        assert_eq!(engine.bounds(Target::Row(row)), None);
+        assert_eq!(engine.bounds(bound::Target::Row(row)), None);
     }
 
     // The row's range is clipped to its activity range [3, 5] when built, which is as wide as it
     // can be relaxed.
     #[test]
     fn a_row_range_relaxes_only_within_the_model() {
-        let mut engine = choose_three();
-        let row = Target::Row(row::Id::new(0));
+        let mut engine = super::choose_three();
+        let row = bound::Target::Row(row::Id::new(0));
 
-        assert_eq!(engine.bounds(row), Some(bounds(3, 5)));
-        assert_eq!(engine.relax(row, Side::Upper, 5), Ok(Relaxed::Unchanged));
+        assert_eq!(engine.bounds(row), Some(fixture::bounds(3, 5)));
         assert_eq!(
-            engine.relax(row, Side::Upper, 6),
+            engine.relax(row, bound::Side::Upper, 5),
+            Ok(bound::Relaxed::Unchanged)
+        );
+        assert_eq!(
+            engine.relax(row, bound::Side::Upper, 6),
             Err(bound::Error::BeyondModel {
-                side: Side::Upper,
+                side: bound::Side::Upper,
                 model: 5,
                 requested: 6
             })
@@ -4287,8 +4324,8 @@ mod warm {
 
     #[test]
     fn marks_and_holds_of_another_engine_are_foreign() {
-        let mut mine = choose_three();
-        let mut theirs = choose_three();
+        let mut mine = super::choose_three();
+        let mut theirs = super::choose_three();
 
         let mark = theirs.mark();
         let hold = theirs.hold();
@@ -4299,24 +4336,26 @@ mod warm {
 
     #[test]
     fn a_snapshot_loads_only_into_its_own_model() {
-        let mut mine = choose_three();
-        let theirs = choose_three();
+        let mut mine = super::choose_three();
+        let theirs = super::choose_three();
 
         assert_eq!(
-            mine.load(&theirs.basis(Weights::Keep)),
+            mine.load(&theirs.basis(basis::Weights::Keep)),
             Err(basis::Error::Foreign)
         );
     }
 
     #[test]
     fn resume_restores_the_held_iterate_bitwise() {
-        let mut engine = choose_three();
+        let mut engine = super::choose_three();
         objective(&mut engine);
         let held = (engine.state.clone(), engine.dual.clone());
         let hold = engine.hold();
         let mark = engine.mark();
 
-        let _ = engine.tighten(column::Id::new(0), Side::Upper, 0).unwrap();
+        let _ = engine
+            .tighten(column::Id::new(0), bound::Side::Upper, 0)
+            .unwrap();
         assert_eq!(objective(&mut engine), 9.0);
         engine.undo(mark).unwrap();
         engine.resume(&hold).unwrap();
@@ -4328,12 +4367,14 @@ mod warm {
 
     #[test]
     fn a_hold_goes_stale_when_the_trail_moves_or_a_newer_hold_replaces_it() {
-        let mut engine = choose_three();
+        let mut engine = super::choose_three();
         objective(&mut engine);
         let first = engine.hold();
         let mark = engine.mark();
 
-        let _ = engine.tighten(column::Id::new(0), Side::Upper, 0).unwrap();
+        let _ = engine
+            .tighten(column::Id::new(0), bound::Side::Upper, 0)
+            .unwrap();
         assert_eq!(engine.resume(&first), Err(hot::Error::Stale));
 
         engine.undo(mark).unwrap();
@@ -4346,25 +4387,31 @@ mod warm {
 
     #[test]
     fn a_hold_taken_in_a_popped_branch_is_stale_at_the_same_depth() {
-        let mut engine = choose_three();
+        let mut engine = super::choose_three();
         let root = engine.mark();
-        let _ = engine.tighten(column::Id::new(0), Side::Upper, 0).unwrap();
+        let _ = engine
+            .tighten(column::Id::new(0), bound::Side::Upper, 0)
+            .unwrap();
         let hold = engine.hold();
 
         engine.undo(root).unwrap();
-        let _ = engine.tighten(column::Id::new(1), Side::Upper, 0).unwrap();
+        let _ = engine
+            .tighten(column::Id::new(1), bound::Side::Upper, 0)
+            .unwrap();
 
         assert_eq!(engine.resume(&hold), Err(hot::Error::Stale));
     }
 
     #[test]
     fn loading_the_root_snapshot_refactors_once_and_charges_the_next_solve() {
-        let mut engine = choose_three();
+        let mut engine = super::choose_three();
         objective(&mut engine);
         let root = engine.mark();
-        let snapshot = engine.basis(Weights::Drop);
+        let snapshot = engine.basis(basis::Weights::Drop);
 
-        let _ = engine.tighten(column::Id::new(0), Side::Upper, 0).unwrap();
+        let _ = engine
+            .tighten(column::Id::new(0), bound::Side::Upper, 0)
+            .unwrap();
         assert_eq!(objective(&mut engine), 9.0);
         engine.undo(root).unwrap();
         engine.load(&snapshot).unwrap();
@@ -4372,7 +4419,9 @@ mod warm {
         assert_eq!(engine.counters().rebuilds.load, 1);
         assert_eq!(objective(&mut engine), 6.0);
         assert_eq!(
-            engine.basis(Weights::Drop).status(column::Id::new(0)),
+            engine
+                .basis(basis::Weights::Drop)
+                .status(column::Id::new(0)),
             snapshot.status(column::Id::new(0))
         );
     }
@@ -4388,9 +4437,9 @@ mod warm {
             cutoff: None,
             bound: crate::solve::Bound::Each,
         };
-        let mut engine = choose_three();
+        let mut engine = super::choose_three();
         objective(&mut engine);
-        let snapshot = engine.basis(Weights::Drop);
+        let snapshot = engine.basis(basis::Weights::Drop);
 
         assert!(matches!(
             engine.solve(budget(2)).unwrap(),
@@ -4416,8 +4465,8 @@ mod warm {
 mod warm_bounds {
     use std::sync::Arc;
 
-    use crate::bound::{Relaxed, Side, Target, Tightened};
-    use crate::engine::tests::faults::covering;
+    use super::faults;
+    use crate::bound;
     use crate::engine::{self, settings};
     use crate::state::primal;
     use crate::{column, index, objective, outcome, solve};
@@ -4485,24 +4534,32 @@ mod warm_bounds {
         );
         fresh.activate(engine.state.costs().objective()).unwrap();
         for &column in columns {
-            let model = fresh.bounds(Target::Column(column)).unwrap();
-            let current = engine.bounds(Target::Column(column)).unwrap();
+            let model = fresh.bounds(bound::Target::Column(column)).unwrap();
+            let current = engine.bounds(bound::Target::Column(column)).unwrap();
             if current.lower() > model.lower() {
-                let _ = fresh.tighten(column, Side::Lower, current.lower()).unwrap();
+                let _ = fresh
+                    .tighten(column, bound::Side::Lower, current.lower())
+                    .unwrap();
             }
             if current.upper() < model.upper() {
-                let _ = fresh.tighten(column, Side::Upper, current.upper()).unwrap();
+                let _ = fresh
+                    .tighten(column, bound::Side::Upper, current.upper())
+                    .unwrap();
             }
         }
         for slot in 0..engine.model().rows() {
             let row = crate::row::Id::new(slot);
-            let model = fresh.bounds(Target::Row(row)).unwrap();
-            let current = engine.bounds(Target::Row(row)).unwrap();
+            let model = fresh.bounds(bound::Target::Row(row)).unwrap();
+            let current = engine.bounds(bound::Target::Row(row)).unwrap();
             if current.lower() > model.lower() {
-                let _ = fresh.restrict(row, Side::Lower, current.lower()).unwrap();
+                let _ = fresh
+                    .restrict(row, bound::Side::Lower, current.lower())
+                    .unwrap();
             }
             if current.upper() < model.upper() {
-                let _ = fresh.restrict(row, Side::Upper, current.upper()).unwrap();
+                let _ = fresh
+                    .restrict(row, bound::Side::Upper, current.upper())
+                    .unwrap();
             }
         }
         exact_outcome(&mut fresh, request(cutoff))
@@ -4514,7 +4571,7 @@ mod warm_bounds {
     #[test]
     fn basic_only_bound_changes_skip_ftran_and_keep_tracking_past_the_nonbasic_limit() {
         for settings in [settings::Settings::default(), ranked_settings()] {
-            let (model, columns) = covering();
+            let (model, columns) = faults::covering();
             let mut engine = engine::Engine::new(model, settings);
             let _ = exact_outcome(&mut engine, request(None));
 
@@ -4525,16 +4582,20 @@ mod warm_bounds {
                 .filter(|&column| {
                     let var = index::Var::from(column);
                     engine.state.partition().is_basic(var).unwrap()
-                        && engine.bounds(Target::Column(column)).unwrap().upper() > 0
+                        && engine
+                            .bounds(bound::Target::Column(column))
+                            .unwrap()
+                            .upper()
+                            > 0
                 })
                 .take(limit + 3)
                 .collect();
             assert!(basics.len() > limit, "need more basics than limit {limit}");
 
             for &column in &basics {
-                let bounds = engine.bounds(Target::Column(column)).unwrap();
+                let bounds = engine.bounds(bound::Target::Column(column)).unwrap();
                 let _ = engine
-                    .tighten(column, Side::Upper, bounds.upper() - 1)
+                    .tighten(column, bound::Side::Upper, bounds.upper() - 1)
                     .unwrap();
             }
             assert_eq!(engine.state.moved().tracking(), primal::Tracking::Tracked);
@@ -4573,7 +4634,7 @@ mod warm_bounds {
     // Moved to exact zero, so the next solve pays zero FTRAN and zero recomputation.
     #[test]
     fn cancelling_nonbasic_moves_across_undo_skip_ftran_completely() {
-        let (model, columns) = covering();
+        let (model, columns) = faults::covering();
         let mut engine = engine::Engine::new(model, ranked_settings());
         let root = exact_outcome(&mut engine, request(None));
         let mark = engine.mark();
@@ -4593,9 +4654,9 @@ mod warm_bounds {
         assert!(!nonbasics.is_empty());
 
         for &column in &nonbasics {
-            let bounds = engine.bounds(Target::Column(column)).unwrap();
+            let bounds = engine.bounds(bound::Target::Column(column)).unwrap();
             let _ = engine
-                .tighten(column, Side::Lower, bounds.lower() + 1)
+                .tighten(column, bound::Side::Lower, bounds.lower() + 1)
                 .unwrap();
         }
         assert_eq!(engine.state.moved().tracking(), primal::Tracking::Tracked);
@@ -4630,7 +4691,7 @@ mod warm_bounds {
     // engine touches strictly fewer from-scratch entries.
     #[test]
     fn repeated_bound_changes_match_forced_from_scratch_and_reduce_touched_entries() {
-        let (model, columns) = covering();
+        let (model, columns) = faults::covering();
         let mut warm = engine::Engine::new(Arc::clone(&model), settings::Settings::default());
         let mut ranked = engine::Engine::new(Arc::clone(&model), ranked_settings());
         let mut forced = engine::Engine::new(Arc::clone(&model), settings::Settings::default());
@@ -4659,13 +4720,13 @@ mod warm_bounds {
             let mr = ranked.mark();
             let mf = forced.mark();
 
-            for (side, value) in [(Side::Upper, 0), (Side::Lower, 2)] {
+            for (side, value) in [(bound::Side::Upper, 0), (bound::Side::Lower, 2)] {
                 let tw = warm.tighten(column, side, value).unwrap();
                 let tr = ranked.tighten(column, side, value).unwrap();
                 let tf = forced.tighten(column, side, value).unwrap();
                 assert_eq!(tw, tr);
                 assert_eq!(tw, tf);
-                if tw == Tightened::Applied {
+                if tw == bound::Tightened::Applied {
                     forced.dual.distrust();
                     let ow = exact_outcome(&mut warm, request(None));
                     let or = exact_outcome(&mut ranked, request(None));
@@ -4684,17 +4745,26 @@ mod warm_bounds {
         let b0 = *bought.first().unwrap();
         let b1 = *bought.get(1).unwrap();
         let b2 = *bought.get(2).unwrap();
-        let _ = warm.tighten(b0, Side::Lower, 1).unwrap();
-        let _ = ranked.tighten(b0, Side::Lower, 1).unwrap();
-        let _ = forced.tighten(b0, Side::Lower, 1).unwrap();
-        assert_eq!(warm.tighten(b0, Side::Upper, 0), Ok(Tightened::Empty));
-        assert_eq!(ranked.tighten(b0, Side::Upper, 0), Ok(Tightened::Empty));
-        assert_eq!(forced.tighten(b0, Side::Upper, 0), Ok(Tightened::Empty));
+        let _ = warm.tighten(b0, bound::Side::Lower, 1).unwrap();
+        let _ = ranked.tighten(b0, bound::Side::Lower, 1).unwrap();
+        let _ = forced.tighten(b0, bound::Side::Lower, 1).unwrap();
+        assert_eq!(
+            warm.tighten(b0, bound::Side::Upper, 0),
+            Ok(bound::Tightened::Empty)
+        );
+        assert_eq!(
+            ranked.tighten(b0, bound::Side::Upper, 0),
+            Ok(bound::Tightened::Empty)
+        );
+        assert_eq!(
+            forced.tighten(b0, bound::Side::Upper, 0),
+            Ok(bound::Tightened::Empty)
+        );
 
         // 3. Multi-bound tightening + fixing + unfixing via relax.
-        let _ = warm.tighten(b1, Side::Upper, 0).unwrap();
-        let _ = ranked.tighten(b1, Side::Upper, 0).unwrap();
-        let _ = forced.tighten(b1, Side::Upper, 0).unwrap();
+        let _ = warm.tighten(b1, bound::Side::Upper, 0).unwrap();
+        let _ = ranked.tighten(b1, bound::Side::Upper, 0).unwrap();
+        let _ = forced.tighten(b1, bound::Side::Upper, 0).unwrap();
         forced.dual.distrust();
         assert_eq!(
             exact_outcome(&mut warm, request(None)),
@@ -4706,16 +4776,16 @@ mod warm_bounds {
         );
 
         assert_eq!(
-            warm.relax(Target::Column(b1), Side::Upper, 2),
-            Ok(Relaxed::Applied)
+            warm.relax(bound::Target::Column(b1), bound::Side::Upper, 2),
+            Ok(bound::Relaxed::Applied)
         );
         assert_eq!(
-            ranked.relax(Target::Column(b1), Side::Upper, 2),
-            Ok(Relaxed::Applied)
+            ranked.relax(bound::Target::Column(b1), bound::Side::Upper, 2),
+            Ok(bound::Relaxed::Applied)
         );
         assert_eq!(
-            forced.relax(Target::Column(b1), Side::Upper, 2),
-            Ok(Relaxed::Applied)
+            forced.relax(bound::Target::Column(b1), bound::Side::Upper, 2),
+            Ok(bound::Relaxed::Applied)
         );
         forced.dual.distrust();
         assert_eq!(
@@ -4731,9 +4801,9 @@ mod warm_bounds {
         warm.activate(objective::Id::new(1)).unwrap();
         ranked.activate(objective::Id::new(1)).unwrap();
         forced.activate(objective::Id::new(1)).unwrap();
-        let _ = warm.tighten(b2, Side::Upper, 0).unwrap();
-        let _ = ranked.tighten(b2, Side::Upper, 0).unwrap();
-        let _ = forced.tighten(b2, Side::Upper, 0).unwrap();
+        let _ = warm.tighten(b2, bound::Side::Upper, 0).unwrap();
+        let _ = ranked.tighten(b2, bound::Side::Upper, 0).unwrap();
+        let _ = forced.tighten(b2, bound::Side::Upper, 0).unwrap();
         forced.dual.distrust();
         let l1_warm = exact_outcome(&mut warm, request(None));
         let l1_ranked = exact_outcome(&mut ranked, request(None));
@@ -4781,14 +4851,13 @@ mod warm_bounds {
 mod weights {
     use std::sync::Arc;
 
-    use crate::basis::Weights;
+    use crate::basis;
     use crate::dual::{pricing, pricing_weight as weight};
-    use crate::engine::tests::request;
     use crate::engine::{self, settings};
     use crate::model::builder;
+    use crate::model::builder::fixture;
     use crate::model::builder::fixture::generator::catalogue;
-    use crate::model::builder::fixture::{self, bounds, terms};
-    use crate::row::Range;
+    use crate::row;
     use crate::{column, outcome, solve, tolerance};
 
     fn solved(name: &str) -> engine::Engine {
@@ -4801,7 +4870,7 @@ mod weights {
             settings::Settings::default(),
         );
         assert!(matches!(
-            engine.solve(request(None)).unwrap(),
+            engine.solve(super::request(None)).unwrap(),
             outcome::Outcome::Optimal(_)
         ));
         engine
@@ -4826,8 +4895,8 @@ mod weights {
     #[test]
     fn kept_weights_match_an_exact_recomputation_on_the_loaded_basis() {
         let mut engine = solved("stress-15x25-p10-s1");
-        let kept = engine.basis(Weights::Keep);
-        let dropped = engine.basis(Weights::Drop);
+        let kept = engine.basis(basis::Weights::Keep);
+        let dropped = engine.basis(basis::Weights::Drop);
 
         engine.load(&kept).unwrap();
         let carried = weights(&engine);
@@ -4845,12 +4914,15 @@ mod weights {
         let mut engine = solved("stress-15x25-p10-s1");
         let [first, second] = [column::Id::new(0), column::Id::new(1)];
         engine
-            .append_row(terms([(first, 1), (second, 1)]), Range::AtMost(1))
+            .append_row(
+                fixture::terms([(first, 1), (second, 1)]),
+                row::Range::AtMost(1),
+            )
             .unwrap();
 
-        let kept = engine.basis(Weights::Keep);
+        let kept = engine.basis(basis::Weights::Keep);
         let appended = kept.weights().unwrap().weights().to_vec();
-        engine.load(&engine.basis(Weights::Drop)).unwrap();
+        engine.load(&engine.basis(basis::Weights::Drop)).unwrap();
 
         close(&appended, &weights(&engine));
     }
@@ -4894,24 +4966,24 @@ mod weights {
         let width = 16_usize;
         let mut builder = builder::Builder::new();
         let columns: Vec<column::Id> = (0..rows + width as u32)
-            .map(|_| builder.column(bounds(0, 1)).unwrap())
+            .map(|_| builder.column(fixture::bounds(0, 1)).unwrap())
             .collect();
         for start in 0..rows as usize {
             builder
                 .row(
-                    terms(
+                    fixture::terms(
                         columns
                             .get(start..start + width)
                             .unwrap()
                             .iter()
                             .map(|&column| (column, 1)),
                     ),
-                    Range::AtLeast(1),
+                    row::Range::AtLeast(1),
                 )
                 .unwrap();
         }
         let (builder, _) = builder
-            .objective(terms(columns.iter().map(|&column| (column, 1))))
+            .objective(fixture::terms(columns.iter().map(|&column| (column, 1))))
             .unwrap();
         let dse = settings::Settings {
             dual: settings::DualRules {
@@ -4933,9 +5005,9 @@ mod weights {
             outcome::Outcome::Optimal(_)
         ));
 
-        engine.load(&engine.basis(Weights::Keep)).unwrap();
+        engine.load(&engine.basis(basis::Weights::Keep)).unwrap();
         assert!(weights(&engine).iter().any(|&weight| weight != 1.0));
-        engine.load(&engine.basis(Weights::Drop)).unwrap();
+        engine.load(&engine.basis(basis::Weights::Drop)).unwrap();
         assert!(weights(&engine).iter().all(|&weight| weight == 1.0));
     }
 
@@ -4957,7 +5029,7 @@ mod weights {
         };
         let mut engine = engine::Engine::new(Arc::clone(&model), devex);
         assert!(matches!(
-            engine.solve(request(None)).unwrap(),
+            engine.solve(super::request(None)).unwrap(),
             outcome::Outcome::Optimal(_)
         ));
         assert_eq!(
@@ -4966,7 +5038,7 @@ mod weights {
         );
         assert!(engine.diagnostics().devex_pivots > 0);
 
-        let kept = engine.basis(Weights::Keep);
+        let kept = engine.basis(basis::Weights::Keep);
         assert!(kept.weights().is_none());
         let scaling = crate::scale::Scaling::new(&model);
         let mut fresh = pricing::Pricing::new(
@@ -4978,7 +5050,7 @@ mod weights {
 
         let mut other = engine::Engine::new(Arc::clone(&model), settings::Settings::default());
         other.load(&kept).unwrap();
-        let dropped = engine.basis(Weights::Drop);
+        let dropped = engine.basis(basis::Weights::Drop);
         let mut again = engine::Engine::new(model, settings::Settings::default());
         again.load(&dropped).unwrap();
         assert_eq!(weights(&other), weights(&again));
@@ -4999,7 +5071,7 @@ mod weights {
             };
             let mut engine = engine::Engine::new(Arc::new(fixture::model(&instance)), settings);
             assert!(matches!(
-                engine.solve(request(None)).unwrap(),
+                engine.solve(super::request(None)).unwrap(),
                 outcome::Outcome::Optimal(_)
             ));
 
@@ -5027,13 +5099,15 @@ mod weights {
         use crate::index::Key as _;
         let mut builder = builder::Builder::new();
         let cols: Vec<column::Id> = (0..3)
-            .map(|_| builder.column(bounds(0, 5)).unwrap())
+            .map(|_| builder.column(fixture::bounds(0, 5)).unwrap())
             .collect();
         for &col in &cols {
-            builder.row(terms([(col, 1)]), Range::AtLeast(2)).unwrap();
+            builder
+                .row(fixture::terms([(col, 1)]), row::Range::AtLeast(2))
+                .unwrap();
         }
         let (builder, _) = builder
-            .objective(terms([(*cols.first().unwrap(), 1)]))
+            .objective(fixture::terms([(*cols.first().unwrap(), 1)]))
             .unwrap();
         let model = builder.build();
         let scaling = crate::scale::Scaling::new(&model);
@@ -5104,14 +5178,12 @@ mod whole {
 
     use std::sync::Arc;
 
-    use crate::basis::Weights;
-    use crate::bound::{Side, Target};
+    use super::rebuilt;
+    use crate::basis;
+    use crate::bound;
     use crate::dual::iteration;
-    use crate::engine::tests::rebuilt::{INSTANCES, basic_rows, committed, solved, stopped};
-    use crate::engine::tests::request;
     use crate::engine::{self, run, settings};
-    use crate::model::builder::fixture::terms;
-    use crate::row::Range;
+    use crate::model::builder::fixture;
     use crate::{column, outcome, row, solve, tolerance};
 
     fn devex() -> settings::Settings {
@@ -5146,24 +5218,27 @@ mod whole {
         let widest = (0..engine.model().columns())
             .map(column::Id::new)
             .max_by_key(|&column| {
-                let bounds = engine.bounds(Target::Column(column)).unwrap();
+                let bounds = engine.bounds(bound::Target::Column(column)).unwrap();
                 (
                     bounds.upper() - bounds.lower(),
                     std::cmp::Reverse(column.get()),
                 )
             })
             .unwrap();
-        let lower = engine.bounds(Target::Column(widest)).unwrap().lower();
+        let lower = engine
+            .bounds(bound::Target::Column(widest))
+            .unwrap()
+            .lower();
         let _ = engine
-            .append_row(terms([(widest, 1)]), Range::AtMost(lower))
+            .append_row(fixture::terms([(widest, 1)]), row::Range::AtMost(lower))
             .unwrap();
     }
 
     fn made(name: &str, settings: settings::Settings, halfway: bool, cuts: bool) -> engine::Engine {
         let mut engine = if halfway {
-            stopped(committed(name), settings)
+            rebuilt::stopped(rebuilt::committed(name), settings)
         } else {
-            solved(committed(name), settings)
+            rebuilt::solved(rebuilt::committed(name), settings)
         };
         if cuts {
             cut(&mut engine);
@@ -5177,7 +5252,7 @@ mod whole {
             budget: solve::Budget {
                 pivots: solve::Pivots::new(1),
             },
-            ..request(None)
+            ..super::request(None)
         };
         match engine.solve(request).unwrap() {
             outcome::Outcome::Optimal(view) => format!("optimal {:x}", view.objective().to_bits()),
@@ -5192,7 +5267,7 @@ mod whole {
     }
 
     fn ended(engine: &mut engine::Engine) -> String {
-        match engine.solve(request(None)).unwrap() {
+        match engine.solve(super::request(None)).unwrap() {
             outcome::Outcome::Optimal(view) => format!("optimal {:x}", view.objective().to_bits()),
             other => format!("{other:?}"),
         }
@@ -5207,11 +5282,11 @@ mod whole {
     // The upper bound of the `step`-th column halved toward its lower one, on both engines alike.
     fn narrow(old: &mut engine::Engine, new: &mut engine::Engine, step: u32) {
         let column = column::Id::new((step * 7 + 1) % old.model().columns());
-        let bounds = old.bounds(Target::Column(column)).unwrap();
+        let bounds = old.bounds(bound::Target::Column(column)).unwrap();
         let upper = bounds.lower() + (bounds.upper() - bounds.lower()) / 2;
         assert_eq!(
-            old.tighten(column, Side::Upper, upper),
-            new.tighten(column, Side::Upper, upper)
+            old.tighten(column, bound::Side::Upper, upper),
+            new.tighten(column, bound::Side::Upper, upper)
         );
     }
 
@@ -5225,7 +5300,7 @@ mod whole {
     #[test]
     fn a_rebuild_that_keeps_every_row_takes_the_old_engines_pivots() {
         let (mut runs, mut pivoted, mut continued) = (0, 0, 0);
-        for name in INSTANCES {
+        for name in rebuilt::INSTANCES {
             for settings in [
                 settings::Settings::default(),
                 devex(),
@@ -5238,8 +5313,10 @@ mod whole {
                     let mut old = made(name, settings, halfway, cuts);
                     let twin = made(name, settings, halfway, cuts);
                     same(&old, &twin, &at);
-                    let (mut new, renumbering) =
-                        twin.rebuild(&[], Weights::Keep).unwrap().into_parts();
+                    let (mut new, renumbering) = twin
+                        .rebuild(&[], basis::Weights::Keep)
+                        .unwrap()
+                        .into_parts();
                     for row in (0..old.model().rows()).map(row::Id::new) {
                         assert_eq!(renumbering.get(row), Some(row), "{at}");
                     }
@@ -5297,7 +5374,7 @@ mod whole {
                 }
             }
         }
-        assert_eq!(runs, INSTANCES.len() * 16);
+        assert_eq!(runs, rebuilt::INSTANCES.len() * 16);
         assert!(pivoted >= runs, "{pivoted} of {runs} runs' steps pivoted");
         assert!(continued > 0, "no rebuild continued a stopped solve");
     }
@@ -5306,21 +5383,26 @@ mod whole {
     // rebuild without weights starts from the model's.
     #[test]
     fn a_rebuild_that_keeps_every_row_keeps_the_boxes() {
-        let mut old = solved(
-            committed("stress-15x25-p10-s1"),
+        let mut old = rebuilt::solved(
+            rebuilt::committed("stress-15x25-p10-s1"),
             settings::Settings::default(),
         );
         let column = column::Id::new(3);
-        let bounds = old.bounds(Target::Column(column)).unwrap();
-        let _ = old.tighten(column, Side::Lower, bounds.upper()).unwrap();
-        let narrowed = old.bounds(Target::Column(column)).unwrap();
+        let bounds = old.bounds(bound::Target::Column(column)).unwrap();
+        let _ = old
+            .tighten(column, bound::Side::Lower, bounds.upper())
+            .unwrap();
+        let narrowed = old.bounds(bound::Target::Column(column)).unwrap();
         assert_ne!(narrowed, bounds);
 
-        let mut kept = old.rebuild(&[], Weights::Keep).unwrap();
-        let mut dropped = old.rebuild(&[], Weights::Drop).unwrap();
-        assert_eq!(kept.engine().bounds(Target::Column(column)), Some(narrowed));
+        let mut kept = old.rebuild(&[], basis::Weights::Keep).unwrap();
+        let mut dropped = old.rebuild(&[], basis::Weights::Drop).unwrap();
         assert_eq!(
-            dropped.engine().bounds(Target::Column(column)),
+            kept.engine().bounds(bound::Target::Column(column)),
+            Some(narrowed)
+        );
+        assert_eq!(
+            dropped.engine().bounds(bound::Target::Column(column)),
             Some(bounds)
         );
         assert_eq!(dropped.engine().counters().rebuilds.load, 1);
@@ -5339,21 +5421,21 @@ mod whole {
     // weights starts the schedule afresh, as before.
     #[test]
     fn a_weighted_rebuild_that_drops_rows_keeps_the_factor_schedule() {
-        for name in INSTANCES {
-            let mut old = stopped(committed(name), settings::Settings::default());
+        for name in rebuilt::INSTANCES {
+            let mut old = rebuilt::stopped(rebuilt::committed(name), settings::Settings::default());
             old.dual
                 .basis_mut()
                 .inverse_mut()
                 .force_update_limit(tolerance::UPDATE_LIMIT_MIN);
-            let snapshot = old.basis(Weights::Keep);
+            let snapshot = old.basis(basis::Weights::Keep);
             old.load(&snapshot).unwrap();
             let owing = old.dual.debt();
             assert_ne!(owing, iteration::Debt::default(), "{name}");
-            let drop = basic_rows(&old, 3);
+            let drop = rebuilt::basic_rows(&old, 3);
             assert!(!drop.is_empty(), "{name}");
 
-            let mut kept = old.rebuild(&drop, Weights::Keep).unwrap();
-            let mut dropped = old.rebuild(&drop, Weights::Drop).unwrap();
+            let mut kept = old.rebuild(&drop, basis::Weights::Keep).unwrap();
+            let mut dropped = old.rebuild(&drop, basis::Weights::Drop).unwrap();
             let rows = kept.engine().model().rows();
             assert_eq!(kept.engine().counters().rebuilds.load, 1, "{name}");
             let mut expected = owing;
@@ -5373,7 +5455,7 @@ mod whole {
             assert_eq!(limit(&mut kept), tolerance::UPDATE_LIMIT_MIN, "{name}");
             assert_ne!(limit(&mut dropped), tolerance::UPDATE_LIMIT_MIN, "{name}");
             // The forced limit holds through the next solve's start, as on the old engine.
-            let _ = kept.engine().solve(request(None)).unwrap();
+            let _ = kept.engine().solve(super::request(None)).unwrap();
             assert_eq!(limit(&mut kept), tolerance::UPDATE_LIMIT_MIN, "{name}");
         }
     }
@@ -5398,8 +5480,8 @@ mod whole {
     fn budget_prefix_determinism_w_vs_8w() {
         const W: u32 = 64;
 
-        for name in INSTANCES {
-            let model = committed(name);
+        for name in rebuilt::INSTANCES {
+            let model = rebuilt::committed(name);
             for settings in [
                 settings::Settings::default(),
                 devex(),

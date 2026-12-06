@@ -497,11 +497,7 @@ mod tests {
     use num_traits::Zero as _;
     use proptest::prelude::*;
 
-    use super::{
-        Limit, solve_bigint_scaled, solve_i64_scaled, solve_pair_i64_scaled, solve_rational,
-        solve_rational_scaled,
-    };
-    use crate::{dixon, rational};
+    use crate::{dixon, linear, rational};
 
     fn rat(numer: i64, denom: i64) -> BigRational {
         BigRational::new(BigInt::from(numer), BigInt::from(denom))
@@ -512,7 +508,13 @@ mod tests {
         let singular_rows = vec![vec![(0_u32, 2_i64), (1, 4)], vec![(0, 1), (1, 2)]];
         let singular_rhs = vec![BigInt::from(6), BigInt::from(3)];
         assert_eq!(
-            solve_i64_scaled(2, &singular_rows, &singular_rhs, Limit::Unlimited, None),
+            linear::solve_i64_scaled(
+                2,
+                &singular_rows,
+                &singular_rhs,
+                linear::Limit::Unlimited,
+                None
+            ),
             None
         );
 
@@ -521,7 +523,7 @@ mod tests {
             (BTreeMap::from([(0, rat(2, 1)), (1, rat(2, 1))]), rat(5, 1)),
         ];
         assert_eq!(
-            solve_rational(inconsistent_eqs, Limit::Unlimited, None),
+            linear::solve_rational(inconsistent_eqs, linear::Limit::Unlimited, None),
             None
         );
 
@@ -533,8 +535,11 @@ mod tests {
             ),
             (BTreeMap::from([(1, rat(1, 1)), (2, rat(-1, 1))]), rat(1, 1)),
         ];
-        assert_eq!(solve_rational(eqs.clone(), Limit::Steps(1), None), None);
-        let limited_ok = solve_rational(eqs, Limit::Steps(100), None).unwrap();
+        assert_eq!(
+            linear::solve_rational(eqs.clone(), linear::Limit::Steps(1), None),
+            None
+        );
+        let limited_ok = linear::solve_rational(eqs, linear::Limit::Steps(100), None).unwrap();
         assert_eq!(limited_ok.solution.get(&0), Some(&rat(3, 2)));
         assert_eq!(limited_ok.solution.get(&1), Some(&rat(2, 1)));
         assert_eq!(limited_ok.solution.get(&2), Some(&rat(1, 1)));
@@ -553,12 +558,14 @@ mod tests {
                 rat(1, 4),
             ),
         ];
-        let dixon_res = solve_rational(eqs.clone(), Limit::Unlimited, None).unwrap();
+        let dixon_res =
+            linear::solve_rational(eqs.clone(), linear::Limit::Unlimited, None).unwrap();
         assert_eq!(dixon_res.markowitz_ops, 0);
         assert_eq!(dixon_res.solution.get(&10), Some(&rat(1, 1)));
         assert_eq!(dixon_res.solution.get(&20), Some(&rat(1, 1)));
 
-        let scaled_res = solve_rational_scaled(eqs, Limit::Unlimited, None).unwrap();
+        let scaled_res =
+            linear::solve_rational_scaled(eqs, linear::Limit::Unlimited, None).unwrap();
         assert_eq!(scaled_res.markowitz_ops, 0);
         assert_eq!(scaled_res.solution.0.get(&10), Some(&BigInt::from(1)));
         assert_eq!(scaled_res.solution.0.get(&20), Some(&BigInt::from(1)));
@@ -572,7 +579,7 @@ mod tests {
         let rhs = vec![BigInt::from(3), BigInt::from(2)];
 
         assert_eq!(dixon::solve_i64_scaled(2, &rows, &rhs), None);
-        let res = solve_i64_scaled(2, &rows, &rhs, Limit::Unlimited, None).unwrap();
+        let res = linear::solve_i64_scaled(2, &rows, &rhs, linear::Limit::Unlimited, None).unwrap();
         assert!(res.markowitz_ops > 0);
         let (nums, den) = res.solution;
         let rats = rational::Rational::to_rationals(&nums, &den);
@@ -582,7 +589,9 @@ mod tests {
             vec![(0_usize, BigInt::from(dixon::PRIME)), (1, BigInt::zero())],
             vec![(0, BigInt::from(1)), (1, BigInt::from(1))],
         ];
-        let big_res = solve_bigint_scaled(2, &big_rows, &rhs, Limit::Unlimited, None).unwrap();
+        let big_res =
+            linear::solve_bigint_scaled(2, &big_rows, &rhs, linear::Limit::Unlimited, None)
+                .unwrap();
         assert!(big_res.markowitz_ops > 0);
         assert_eq!(
             rational::Rational::to_rationals(&big_res.solution.0, &big_res.solution.1),
@@ -590,8 +599,15 @@ mod tests {
         );
 
         let dual_rhs = vec![BigInt::from(5), BigInt::from(7)];
-        let pair_res =
-            solve_pair_i64_scaled(2, &rows, &rhs, &dual_rhs, Limit::Unlimited, None).unwrap();
+        let pair_res = linear::solve_pair_i64_scaled(
+            2,
+            &rows,
+            &rhs,
+            &dual_rhs,
+            linear::Limit::Unlimited,
+            None,
+        )
+        .unwrap();
         assert!(pair_res.markowitz_ops > 0);
         let ((p_nums, p_den), (d_nums, d_den)) = pair_res.solution;
         assert_eq!(rational::Rational::to_rationals(&p_nums, &p_den), rats);
@@ -609,7 +625,7 @@ mod tests {
 
         let flag = AtomicBool::new(true);
         assert_eq!(
-            solve_i64_scaled(2, &rows, &rhs, Limit::Unlimited, Some(&flag)),
+            linear::solve_i64_scaled(2, &rows, &rhs, linear::Limit::Unlimited, Some(&flag)),
             None
         );
 
@@ -617,7 +633,10 @@ mod tests {
             (BTreeMap::from([(0, rat(2, 1)), (1, rat(1, 1))]), rat(5, 1)),
             (BTreeMap::from([(0, rat(1, 1)), (1, rat(3, 1))]), rat(5, 1)),
         ];
-        assert_eq!(solve_rational(eqs, Limit::Unlimited, Some(&flag)), None);
+        assert_eq!(
+            linear::solve_rational(eqs, linear::Limit::Unlimited, Some(&flag)),
+            None
+        );
         assert!(flag.load(Ordering::Relaxed));
     }
 
@@ -637,7 +656,7 @@ mod tests {
             let rows = vec![vec![(0_u32, a00), (1, a01)], vec![(0, a10), (1, a11)]];
             let rhs = vec![BigInt::from(b0), BigInt::from(b1)];
 
-            let res_i64 = solve_i64_scaled(2, &rows, &rhs, Limit::Unlimited, None);
+            let res_i64 = linear::solve_i64_scaled(2, &rows, &rhs, linear::Limit::Unlimited, None);
             if det == 0 {
                 prop_assert_eq!(res_i64, None);
             } else {
@@ -658,12 +677,14 @@ mod tests {
                         rat(b1, d1),
                     ),
                 ];
-                let rat_res = solve_rational(rat_eqs.clone(), Limit::Unlimited, None).unwrap();
+                let rat_res =
+                    linear::solve_rational(rat_eqs.clone(), linear::Limit::Unlimited, None).unwrap();
                 prop_assert_eq!(rat_res.solution.get(&0), Some(x0));
                 prop_assert_eq!(rat_res.solution.get(&1), Some(x1));
 
                 let scaled_res =
-                    solve_rational_scaled(rat_eqs, Limit::Steps(10_000), None).unwrap();
+                    linear::solve_rational_scaled(rat_eqs, linear::Limit::Steps(10_000), None)
+                        .unwrap();
                 let (s_nums, s_den) = scaled_res.solution;
                 prop_assert_eq!(
                     BigRational::new(s_nums.get(&0).unwrap().clone(), s_den.clone()),
