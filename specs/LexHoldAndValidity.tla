@@ -276,16 +276,17 @@ TypeOK ==
     /\ lastJoinOk \in BOOLEAN
 
 (*
- * Fixed representative multi-level fixture covering Sum (level 0) and Max
- * (levels 1..2) with Taking (component 1) and Idle (component 2).
+ * Representative multi-level fixture covering every Sum/Max combination on active
+ * hold levels (0..1) and every component participation pattern (all Taking,
+ * mixed Taking/Idle, and all Idle).
  *)
 Init ==
     /\ currentLevel       = 0
     /\ currentNode        = 1
-    /\ levelCombine       = [k \in Levels |-> IF k = 0 THEN "Sum" ELSE "Max"]
-    /\ levelParticipation = [k \in Levels |->
-                                [c \in Components |->
-                                    IF c = 1 THEN "Taking" ELSE "Idle"]]
+    /\ levelCombine       \in { [k \in Levels |-> IF k = 0 THEN c0 ELSE c1] :
+                                c0, c1 \in {"Sum", "Max"} }
+    /\ levelParticipation \in { [k \in Levels |-> p] :
+                                p \in [Components -> {"Taking", "Idle"}] }
     /\ levelStatus        = [k \in Levels |-> "Open"]
     /\ compVal            = [k \in Levels |-> [c \in Components |-> UnsetVal]]
     /\ installedHold      = [k \in Levels |-> NoneHold]
@@ -380,14 +381,17 @@ AdvanceLevel(mode) ==
                    activeCrossover, lastJoinOk>>
 
 (*
- * Drop a previously installed hold at level h < currentLevel, invalidating
- * all After(k) (k >= h) cuts, Structure entries, and BasisSnapshots.
+ * Drop a previously installed hold at level h < currentLevel, cascading Drop
+ * to all downstream holds h < k < currentLevel and invalidating all
+ * After(r) (r >= h) cuts, Structure entries, and BasisSnapshots.
  *)
 DropHold(h) ==
     /\ h < currentLevel
     /\ installedHold[h].kind \in {"Exact", "Relative"}
-    /\ LET newHolds == [installedHold EXCEPT ![h] =
-                            [kind |-> "Drop", limits |-> [c \in Components |-> 0]]]
+    /\ LET newHolds == [k \in Levels |->
+                            IF k >= h /\ k < currentLevel /\ installedHold[k].kind /= "None"
+                            THEN [kind |-> "Drop", limits |-> [c \in Components |-> 0]]
+                            ELSE installedHold[k]]
        IN /\ installedHold'   = newHolds
           /\ activeCuts'      = FilterSet(globalCuts, currentLevel, currentNode, newHolds)
           /\ activeStructure' = FilterSet(globalStructure, currentLevel, currentNode, newHolds)
@@ -465,9 +469,15 @@ DeriveJoinedCut ==
 
 (* Capture and hand off BasisSnapshot and CrossoverSnapshot. *)
 SaveBasisSnapshot ==
-    /\ LET joined == JoinSetAlong(
+    /\ LET baseReach ==
+                IF currentLevel = 0 THEN VAll
+                ELSE IF \A h \in 0..(currentLevel - 1) :
+                        installedHold[h].kind \in {"Exact", "Relative"}
+                     THEN VAfter(currentLevel - 1)
+                     ELSE VLevel(currentLevel)
+           joined == JoinSetAlong(
                         activeCuts,
-                        [ok |-> TRUE, validity |-> MkValidity(VAll, RGlobal)],
+                        [ok |-> TRUE, validity |-> MkValidity(baseReach, RGlobal)],
                         currentNode)
            snap == [
                 present  |-> TRUE,
@@ -622,5 +632,13 @@ ValidityLatticeMonotone ==
                     (v1.reach = VAll /\ v2.reach = VAll))
             /\ (ja.validity.region = RGlobal =>
                     (v1.region = RGlobal /\ v2.region = RGlobal))
+
+(*
+ * CrossoverSnapshotInvariant:
+ * - CrossoverSnapshot handoff only occurs after a snapshot has been saved, and
+ *   remains decoupled from cut/hold/node validity checks.
+ *)
+CrossoverSnapshotInvariant ==
+    activeCrossover => savedCrossover
 
 =============================================================================

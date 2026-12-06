@@ -45,13 +45,12 @@ VARIABLES
     workerPhase,             \* [1..W -> {"Ready", "Working", "AtBarrier"}]
     workerTask,              \* [1..W -> TaskOrNone]
     workerOut,               \* [1..W -> WorkerDelta]
-    arrivalOrder,            \* Seq(1..W) recording intra-epoch barrier arrival order
-    lastCommitDeterministic  \* BOOLEAN verifying canonical barrier commit
+    arrivalOrder             \* Seq(1..W) recording intra-epoch barrier arrival order
 
 vars == <<
     status, stopReason, epoch, formulationGen, globalLb, globalIncumbent,
     committedMem, nodes, frontier, workerPhase, workerTask, workerOut,
-    arrivalOrder, lastCommitDeterministic
+    arrivalOrder
 >>
 
 Workers == 1..W
@@ -136,6 +135,25 @@ AllSpawnedSpecs(newInc, newGen, outFn) ==
     SpawnedForWorker(1, newInc, newGen, outFn)
     \o SpawnedForWorker(2, newInc, newGen, outFn)
     \o SpawnedForWorker(3, newInc, newGen, outFn)
+
+RECURSIVE FoldInc(_, _, _, _)
+FoldInc(outFn, order, idx, cur) ==
+    IF idx > Len(order) THEN cur
+    ELSE FoldInc(outFn, order, idx + 1, Min(cur, outFn[order[idx]].incumbent))
+
+RECURSIVE FoldMem(_, _, _, _)
+FoldMem(outFn, order, idx, cur) ==
+    IF idx > Len(order) THEN cur
+    ELSE FoldMem(outFn, order, idx + 1, cur + outFn[order[idx]].addedMem)
+
+RECURSIVE FoldSpawnedSpecs(_, _, _, _, _)
+FoldSpawnedSpecs(newInc, newGen, outFn, order, idx) ==
+    IF idx > Len(order) THEN <<>>
+    ELSE SpawnedForWorker(order[idx], newInc, newGen, outFn)
+         \o FoldSpawnedSpecs(newInc, newGen, outFn, order, idx + 1)
+
+CountBoundInSpecs(specs, b) ==
+    Cardinality({i \in 1..Len(specs) : specs[i].lb = b})
 
 (* Pure canonical barrier reduction depending ONLY on worker-ID order 1..W. *)
 CanonicalBarrierOutcome(inp) ==
@@ -262,7 +280,7 @@ CanonicalBarrierOutcome(inp) ==
             frontier       |-> keptFront \cup pausedNodeIds,
             tasks          |-> [w \in Workers |-> NoneTask]
        ]
-       ELSE (* RestartRoot *)
+       ELSE (* RestartRoot: subsumed frontier/paused nodes are discarded, leaving only newRoot. *)
             LET newRootId == baseLen + keptCount + 1
                 newRoot == [id |-> newRootId, lb |-> newLb, gen |-> nextGen,
                             state |-> "Frontier", owner |-> 0]
@@ -273,7 +291,7 @@ CanonicalBarrierOutcome(inp) ==
                 formulationGen |-> nextGen,
                 globalLb       |-> newLb,
                 globalInc      |-> newInc,
-                committedMem   |-> newMem,
+                committedMem   |-> 1,
                 nodes          |-> Append(allNodes0, newRoot),
                 frontier       |-> {newRootId},
                 tasks          |-> [w \in Workers |-> NoneTask]
@@ -316,7 +334,6 @@ TypeOK ==
     /\ \A w \in Workers : WorkerOutOK(workerOut[w])
     /\ Len(arrivalOrder) <= W
     /\ \A i \in 1..Len(arrivalOrder) : arrivalOrder[i] \in Workers
-    /\ lastCommitDeterministic \in BOOLEAN
 
 Init ==
     /\ status                  = "Running"
@@ -332,7 +349,6 @@ Init ==
     /\ workerTask              = [w \in Workers |-> NoneTask]
     /\ workerOut               = [w \in Workers |-> EmptyOut]
     /\ arrivalOrder            = <<>>
-    /\ lastCommitDeterministic = TRUE
 
 -----------------------------------------------------------------------------
 (* Intra-epoch worker transitions *)
@@ -355,8 +371,7 @@ ClaimFrontierNode(w) ==
                                     gen    |-> formulationGen,
                                     paused |-> FALSE]]
     /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
-                   globalIncumbent, committedMem, workerOut, arrivalOrder,
-                   lastCommitDeterministic>>
+                   globalIncumbent, committedMem, workerOut, arrivalOrder>>
 
 (* Start a heuristic SubMip task anchored at globalLb. *)
 StartSubMip(w) ==
@@ -372,7 +387,7 @@ StartSubMip(w) ==
                             paused |-> FALSE]]
     /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
                    globalIncumbent, committedMem, nodes, frontier,
-                   workerOut, arrivalOrder, lastCommitDeterministic>>
+                   workerOut, arrivalOrder>>
 
 (* Resume a task that yielded/paused at the previous epoch barrier. *)
 ResumePausedTask(w) ==
@@ -388,7 +403,7 @@ ResumePausedTask(w) ==
                       ELSE nodes
     /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
                    globalIncumbent, committedMem, frontier,
-                   workerOut, arrivalOrder, lastCommitDeterministic>>
+                   workerOut, arrivalOrder>>
 
 (* Worker stays idle in this epoch when no task is queued for it. *)
 WorkerIdle(w) ==
@@ -399,7 +414,7 @@ WorkerIdle(w) ==
     /\ arrivalOrder' = Append(arrivalOrder, w)
     /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
                    globalIncumbent, committedMem, nodes, frontier,
-                   workerTask, workerOut, lastCommitDeterministic>>
+                   workerTask, workerOut>>
 
 (* Yield/pause active task at the epoch barrier to resume next epoch. *)
 YieldTask(w) ==
@@ -414,8 +429,7 @@ YieldTask(w) ==
                                 [@ EXCEPT !.state = "Paused"]]
                        ELSE nodes
     /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
-                   globalIncumbent, committedMem, frontier, workerOut,
-                   lastCommitDeterministic>>
+                   globalIncumbent, committedMem, frontier, workerOut>>
 
 (* Tighten lower bound of an active node-owning task and return it via workerOut. *)
 ReturnOrTightenNodeTask(w) ==
@@ -432,8 +446,7 @@ ReturnOrTightenNodeTask(w) ==
             /\ workerPhase'  = [workerPhase EXCEPT ![w] = "AtBarrier"]
             /\ arrivalOrder' = Append(arrivalOrder, w)
     /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
-                   globalIncumbent, committedMem, frontier,
-                   lastCommitDeterministic>>
+                   globalIncumbent, committedMem, frontier>>
 
 (* Fathom an active node-owning task (infeasible or dominated by incumbent). *)
 FathomNodeTask(w) ==
@@ -446,8 +459,7 @@ FathomNodeTask(w) ==
           /\ workerPhase'  = [workerPhase EXCEPT ![w] = "AtBarrier"]
           /\ arrivalOrder' = Append(arrivalOrder, w)
     /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
-                   globalIncumbent, committedMem, frontier, workerOut,
-                   lastCommitDeterministic>>
+                   globalIncumbent, committedMem, frontier, workerOut>>
 
 (* Find an integer feasible solution in NodeLp or SubMip, publishing candidate to workerOut. *)
 FinishWithIncumbent(w) ==
@@ -468,8 +480,7 @@ FinishWithIncumbent(w) ==
                                         [@ EXCEPT !.state = "Fathomed", !.owner = 0]]
                                ELSE nodes
     /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
-                   globalIncumbent, committedMem, frontier,
-                   lastCommitDeterministic>>
+                   globalIncumbent, committedMem, frontier>>
 
 (* Finish SubMip without finding an improving incumbent. *)
 FinishSubMipNoIncumbent(w) ==
@@ -480,8 +491,7 @@ FinishSubMipNoIncumbent(w) ==
     /\ workerPhase'  = [workerPhase EXCEPT ![w] = "AtBarrier"]
     /\ arrivalOrder' = Append(arrivalOrder, w)
     /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
-                   globalIncumbent, committedMem, nodes, frontier, workerOut,
-                   lastCommitDeterministic>>
+                   globalIncumbent, committedMem, nodes, frontier, workerOut>>
 
 (*
  * Branch a NodeLp or StrongBranching task into two child nodes.
@@ -506,8 +516,7 @@ BranchNodeTask(w) ==
             /\ workerPhase'  = [workerPhase EXCEPT ![w] = "AtBarrier"]
             /\ arrivalOrder' = Append(arrivalOrder, w)
     /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
-                   globalIncumbent, committedMem, frontier,
-                   lastCommitDeterministic>>
+                   globalIncumbent, committedMem, frontier>>
 
 (*
  * When local view of global tree memory >= MemLimit, worker pauses adding nodes
@@ -563,13 +572,6 @@ EpochBarrier ==
            /\ workerPhase'             = [w \in Workers |-> "Ready"]
            /\ workerOut'               = [w \in Workers |-> EmptyOut]
            /\ arrivalOrder'            = <<>>
-           /\ lastCommitDeterministic' = (
-                /\ status' = out.status
-                /\ stopReason' = out.stopReason
-                /\ globalLb' = out.globalLb
-                /\ globalIncumbent' = out.globalInc
-                /\ committedMem' = out.committedMem
-                /\ frontier' = out.frontier)
 
 DoneStutter ==
     /\ status = "Done"
@@ -666,11 +668,44 @@ NoLostOpenNodes ==
                     /\ \E r \in 1..Len(nodes) : nodes[r].gen > n.gen
 
 (*
- * DeterministicBarrierCommit: every committed barrier outcome equals the pure
- * canonical reduction in worker-ID order (1..W), independent of arrivalOrder.
+ * DeterministicBarrierCommit: arrivalOrder tracks a duplicate-free permutation
+ * of AtBarrier workers, and at every barrier the pure canonical reduction in
+ * worker-ID order (1..W) agrees on incumbent, memory delta, and spawned child
+ * bound multiset with folding in the recorded arrivalOrder.
  *)
 DeterministicBarrierCommit ==
-    lastCommitDeterministic
+    /\ Len(arrivalOrder) = Cardinality({w \in Workers : workerPhase[w] = "AtBarrier"})
+    /\ \A i \in 1..Len(arrivalOrder) :
+        /\ workerPhase[arrivalOrder[i]] = "AtBarrier"
+        /\ \A j \in 1..Len(arrivalOrder) : (i /= j) => (arrivalOrder[i] /= arrivalOrder[j])
+    /\ (status = "Running" /\ \A w \in Workers : workerPhase[w] = "AtBarrier") =>
+        \A rMode \in AvailableRestartModes :
+            LET inp == [
+                    epoch           |-> epoch,
+                    formulationGen  |-> formulationGen,
+                    globalLb        |-> globalLb,
+                    globalIncumbent |-> globalIncumbent,
+                    committedMem    |-> committedMem,
+                    nodes           |-> nodes,
+                    frontier        |-> frontier,
+                    workerTask      |-> workerTask,
+                    workerOut       |-> workerOut,
+                    restartMode     |-> rMode
+                ]
+                canon == CanonicalBarrierOutcome(inp)
+                foldInc == FoldInc(workerOut, arrivalOrder, 1, globalIncumbent)
+                foldMem == committedMem + FoldMem(workerOut, arrivalOrder, 1, 0)
+                foldSpecs == FoldSpawnedSpecs(
+                                foldInc, formulationGen, workerOut, arrivalOrder, 1)
+                canonSpecs == AllSpawnedSpecs(canon.globalInc, formulationGen, workerOut)
+            IN /\ foldInc = canon.globalInc
+               /\ (canon.stopReason = "None" /\ rMode = "RestartRoot"
+                   => canon.committedMem = 1)
+               /\ (~(canon.stopReason = "None" /\ rMode = "RestartRoot")
+                   => foldMem = canon.committedMem)
+               /\ Len(foldSpecs) = Len(canonSpecs)
+               /\ \A b \in 0..MaxBound :
+                    CountBoundInSpecs(foldSpecs, b) = CountBoundInSpecs(canonSpecs, b)
 
 (*
  * EventuallyTerminates: under fairness, every execution reaches Done cleanly.
