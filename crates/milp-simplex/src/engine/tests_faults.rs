@@ -138,14 +138,14 @@ fn a_corrupted_entry_of_u_is_refactorised_away_at_acceptance() {
     same(found, expected);
     let after = ours.counters();
     assert_eq!(
-        after.carried_acceptances,
-        before.carried_acceptances,
+        after.search.carried_acceptances,
+        before.search.carried_acceptances,
         "{}",
         report(&after)
     );
     assert_eq!(
-        after.rebuilds.acceptance_refactors,
-        before.rebuilds.acceptance_refactors + 1,
+        after.rebuilds.numerical.acceptance_refactors,
+        before.rebuilds.numerical.acceptance_refactors + 1,
         "{}",
         report(&after)
     );
@@ -168,8 +168,18 @@ fn a_singular_refactorisation_backtracks_to_the_last_clean_basis() {
 
     same(found, expected);
     let counters = ours.counters();
-    assert_eq!(counters.rebuilds.backtrack, 1, "{}", report(&counters));
-    assert_eq!(counters.rebuilds.repaired, 1, "{}", report(&counters));
+    assert_eq!(
+        counters.rebuilds.numerical.backtrack,
+        1,
+        "{}",
+        report(&counters)
+    );
+    assert_eq!(
+        counters.rebuilds.numerical.repaired,
+        1,
+        "{}",
+        report(&counters)
+    );
 }
 
 // The same backtrack with every CHUZR read off the heap of its rows, whose weights the repair
@@ -196,9 +206,17 @@ fn a_singular_refactorisation_backtracks_the_same_way_under_the_ranked_chuzr() {
     let found = optimum(&mut ours);
 
     assert_eq!(found.to_bits(), expected.to_bits());
-    assert_eq!(ours.diagnostics().path, scanned.diagnostics().path);
+    assert_eq!(
+        ours.diagnostics().trace.path,
+        scanned.diagnostics().trace.path
+    );
     let counters = ours.counters();
-    assert_eq!(counters.rebuilds.backtrack, 1, "{}", report(&counters));
+    assert_eq!(
+        counters.rebuilds.numerical.backtrack,
+        1,
+        "{}",
+        report(&counters)
+    );
 }
 
 // Every refactorisation after the first is singular: each one halves the update limit and goes
@@ -228,9 +246,13 @@ fn singular_refactorisations_that_keep_coming_end_the_solve_as_singular() {
         "{outcome:?}"
     );
     let counters = ours.counters();
-    assert!(counters.rebuilds.backtrack >= 2, "{}", report(&counters));
     assert!(
-        counters.rebuilds.repaired > counters.rebuilds.backtrack,
+        counters.rebuilds.numerical.backtrack >= 2,
+        "{}",
+        report(&counters)
+    );
+    assert!(
+        counters.rebuilds.numerical.repaired > counters.rebuilds.numerical.backtrack,
         "{}",
         report(&counters)
     );
@@ -264,7 +286,10 @@ fn a_pivot_mismatch_at_the_last_lu_threshold_ends_the_solve_as_pivot_instability
     );
     let counters = ours.counters();
     assert_eq!(
-        (counters.rejected_pivots, counters.rebuilds.pivot_mismatch),
+        (
+            counters.search.rejected_pivots,
+            counters.rebuilds.numerical.pivot_mismatch
+        ),
         (tolerance::LU_THRESHOLDS.len() as u64, 2),
         "{}",
         report(&counters)
@@ -303,13 +328,13 @@ fn every_solve_climbs_the_lu_thresholds_from_the_first() {
     let mut rejected = Vec::new();
     for _ in 0..2 {
         inverse(&mut ours).inject(always);
-        let before = ours.counters().rejected_pivots;
+        let before = ours.counters().search.rejected_pivots;
         let outcome = solve(&mut ours);
         assert!(
             ends(&outcome, outcome::Trouble::PivotInstability),
             "{outcome:?}"
         );
-        rejected.push(ours.counters().rejected_pivots - before);
+        rejected.push(ours.counters().search.rejected_pivots - before);
     }
     inverse(&mut ours).inject(fault::Fault::default());
     let found = optimum(&mut ours);
@@ -338,7 +363,11 @@ fn a_solve_error_on_every_fresh_factor_climbs_the_lu_thresholds_but_not_the_pivo
     let (threshold, pivot, _) = inverse(&mut ours).ladder();
     let counters = ours.counters();
     assert_eq!(threshold, last_threshold(), "{}", report(&counters));
-    assert!(counters.rebuilds.solve_error >= 2, "{}", report(&counters));
+    assert!(
+        counters.rebuilds.numerical.solve_error >= 2,
+        "{}",
+        report(&counters)
+    );
     let ceiling = tolerance::PIVOT_TOLERANCE
         .steps
         .iter()
@@ -367,7 +396,7 @@ fn solve_errors_leave_the_mismatch_budget_whole() {
     );
     let counters = ours.counters();
     assert_eq!(
-        counters.rejected_pivots,
+        counters.search.rejected_pivots,
         tolerance::LU_THRESHOLDS.len() as u64,
         "{}",
         report(&counters)
@@ -391,7 +420,7 @@ fn residuals_failing_at_the_last_lu_threshold_end_the_solve_as_residual() {
     let (threshold, _, _) = inverse(&mut ours).ladder();
     let counters = ours.counters();
     assert_eq!(threshold, last_threshold(), "{}", report(&counters));
-    assert_eq!(counters.rejected_pivots, 0, "{}", report(&counters));
+    assert_eq!(counters.search.rejected_pivots, 0, "{}", report(&counters));
     // A numerical stop lends no iterate to steer by: its x_B need not be finite.
     assert!(ours.iterate().is_none());
 }
@@ -439,15 +468,10 @@ fn rows(engine: &engine::Engine, count: u32, salt: u32) -> Vec<(term::Terms, row
 // The counters as the appends one at a time leave them: all but the entries the factorisations
 // built and their eliminations read or wrote, which a batch counts as it did them, in its one
 // factorisation.
-fn appended(counters: crate::counter::Counters) -> crate::counter::Counters {
-    crate::counter::Counters {
-        touched: crate::counter::Touched {
-            factor: 0,
-            eliminated: 0,
-            ..counters.touched
-        },
-        ..counters
-    }
+fn appended(mut counters: crate::counter::Counters) -> crate::counter::Counters {
+    counters.touched.linear.factor = 0;
+    counters.touched.passes.eliminated = 0;
+    counters
 }
 
 fn following(version: crate::row::Version, count: u32) -> crate::row::Version {
@@ -550,7 +574,8 @@ fn a_batch_charged_as_rows_is_the_appends_one_at_a_time() {
                         "{case}"
                     );
                     assert!(
-                        batch.counters().touched.factor <= single.counters().touched.factor,
+                        batch.counters().touched.linear.factor
+                            <= single.counters().touched.linear.factor,
                         "{case}"
                     );
                     assert_eq!(batch.dual.debt(), single.dual.debt(), "{case}");
@@ -615,7 +640,7 @@ fn a_batch_charged_as_rows_counts_a_refactorisation_a_row() {
         engine.solve(chunk(1_000)).unwrap(),
         outcome::Outcome::Optimal(_)
     ));
-    let (version, cuts) = (engine.version(), engine.counters().rebuilds.cut);
+    let (version, cuts) = (engine.version(), engine.counters().rebuilds.routine.cut);
     let [first, second, third] = [0, 1, 2].map(column::Id::new);
 
     let _ = engine
@@ -635,7 +660,7 @@ fn a_batch_charged_as_rows_counts_a_refactorisation_a_row() {
         .unwrap();
 
     assert_eq!(engine.version(), following(version, 2));
-    assert_eq!(engine.counters().rebuilds.cut, cuts + 2);
+    assert_eq!(engine.counters().rebuilds.routine.cut, cuts + 2);
 }
 
 // A batch whose factorisation is repaired: the first append's is, and every later one's is
@@ -666,14 +691,14 @@ fn a_repaired_batch_charged_as_rows_is_the_appends() {
             }
 
             let case = format!("{} {count}", instance.name);
-            assert_eq!(single.counters().rebuilds.repaired, 1, "{case}");
+            assert_eq!(single.counters().rebuilds.numerical.repaired, 1, "{case}");
             assert_eq!(
                 appended(batch.counters()),
                 appended(single.counters()),
                 "{case}"
             );
             assert!(
-                batch.counters().touched.factor <= single.counters().touched.factor,
+                batch.counters().touched.linear.factor <= single.counters().touched.linear.factor,
                 "{case}"
             );
             assert_eq!(bits(&batch), bits(&single), "{case}");

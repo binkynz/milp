@@ -34,23 +34,64 @@ pub(crate) enum ObjectiveMode {
 #[must_use]
 #[derive(Clone, PartialEq, Eq)]
 pub struct Model {
-    columns: index::Vec<slot::Var, column::Bounds>,
-    // Each column's steering sides; a row's logical carries its own in its clipped range.
-    steering: index::Vec<slot::Var, column::Steering>,
-    // Whether any column or row has a steering side, so a model with none skips every check.
-    steered: bool,
+    columns: ColumnSpec,
     mode: ObjectiveMode,
     rows: index::Vec<slot::Row, row::Clipped>,
     objectives: Vec<Entries>,
-    by_column: sparse::Lines<slot::Row>,
-    by_row: sparse::Lines<slot::Var>,
+    matrix: SparseMatrix,
     lineage: Lineage,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ColumnSpec {
+    bounds: index::Vec<slot::Var, column::Bounds>,
+    // Each column's steering sides; a row's logical carries its own in its clipped range.
+    steering: index::Vec<slot::Var, column::Steering>,
+    // Whether any column or row has a steering side, so a model with none skips every check.
+    presence: SteeringPresence,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SteeringPresence {
+    Absent,
+    Present,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SparseMatrix {
+    by_column: sparse::Lines<slot::Row>,
+    by_row: sparse::Lines<slot::Var>,
+}
+
 impl Model {
+    pub(crate) fn from_parts(
+        columns: index::Vec<slot::Var, column::Bounds>,
+        steering: index::Vec<slot::Var, column::Steering>,
+        mode: ObjectiveMode,
+        rows: index::Vec<slot::Row, row::Clipped>,
+        objectives: Vec<Entries>,
+        by_row: sparse::Lines<slot::Var>,
+        by_column: sparse::Lines<slot::Row>,
+    ) -> Model {
+        let presence = Model::any_steering(&steering, &rows);
+
+        Model {
+            columns: ColumnSpec {
+                bounds: columns,
+                steering,
+                presence,
+            },
+            mode,
+            rows,
+            objectives,
+            matrix: SparseMatrix { by_column, by_row },
+            lineage: Lineage::fresh(),
+        }
+    }
+
     /// Returns the number of structural columns in the model.
     pub fn columns(&self) -> u32 {
-        self.columns.count()
+        self.columns.bounds.count()
     }
 
     /// Returns the number of linear constraint rows in the model (including appended cuts).
@@ -70,7 +111,9 @@ impl Model {
     /// built steering flags.
     pub fn steering(&self, target: bound::Target) -> Option<column::Steering> {
         match target {
-            bound::Target::Column(column) => self.steering.get(slot::Var::from(column)).copied(),
+            bound::Target::Column(column) => {
+                self.columns.steering.get(slot::Var::from(column)).copied()
+            }
             bound::Target::Row(row) => self
                 .rows
                 .get(slot::Row::from(row))
@@ -96,11 +139,11 @@ impl Model {
 
     /// Returns the total number of non-zero entries in the constraint matrix.
     pub fn nonzeros(&self) -> u64 {
-        u64::try_from(self.by_row.nonzeros()).unwrap_or(u64::MAX)
+        u64::try_from(self.matrix.by_row.nonzeros()).unwrap_or(u64::MAX)
     }
 
     pub(crate) fn boxes(&self) -> &index::Vec<slot::Var, column::Bounds> {
-        &self.columns
+        &self.columns.bounds
     }
 
     pub(crate) fn ranges(&self) -> &index::Vec<slot::Row, row::Clipped> {
@@ -108,11 +151,11 @@ impl Model {
     }
 
     pub(crate) fn column_steering(&self) -> &index::Vec<slot::Var, column::Steering> {
-        &self.steering
+        &self.columns.steering
     }
 
     pub(crate) fn steered(&self) -> bool {
-        self.steered
+        self.columns.presence == SteeringPresence::Present
     }
 
     // Each column's steering sides in force over `boxes`, the variables' boxes as they stand,
@@ -123,9 +166,10 @@ impl Model {
     ) -> index::Vec<slot::Var, column::Steering> {
         // A column with no box in `boxes` keeps its built flags, so a short vector never reads
         // a steering side as a bound.
-        self.steering
+        self.columns
+            .steering
             .iter()
-            .zip(self.columns.values())
+            .zip(self.columns.bounds.values())
             .map(|((var, &steering), &built)| {
                 boxes
                     .get(var)
@@ -139,10 +183,10 @@ impl Model {
 
     // The steering sides of a variable, a column's or a row's logical's.
     pub(crate) fn steering_of(&self, var: slot::Var) -> column::Steering {
-        if !self.steered {
+        if self.columns.presence == SteeringPresence::Absent {
             return column::Steering::NONE;
         }
-        if let Some(&steering) = self.steering.get(var) {
+        if let Some(&steering) = self.columns.steering.get(var) {
             return steering;
         }
 
@@ -164,7 +208,7 @@ impl Model {
     }
 
     pub(crate) fn by_column(&self) -> &sparse::Lines<slot::Row> {
-        &self.by_column
+        &self.matrix.by_column
     }
 
     pub(crate) fn lineage(&self) -> &Lineage {
@@ -173,7 +217,7 @@ impl Model {
 
     // The box as built, of a column or of a row's logical.
     pub(crate) fn bounds(&self, var: slot::Var) -> Option<column::Bounds> {
-        if let Some(bounds) = self.columns.get(var) {
+        if let Some(bounds) = self.columns.bounds.get(var) {
             return Some(*bounds);
         }
 
@@ -186,7 +230,7 @@ impl Model {
     }
 
     pub(crate) fn by_row(&self) -> &sparse::Lines<slot::Var> {
-        &self.by_row
+        &self.matrix.by_row
     }
 
     // A pass over every row, column and nonzero, as the exact bound makes.
@@ -202,7 +246,7 @@ impl Model {
     pub(crate) fn appearances(&self, var: slot::Var) -> u32 {
         u32::try_from(var.slot())
             .ok()
-            .and_then(|column| self.by_column.length(column))
+            .and_then(|column| self.matrix.by_column.length(column))
             .and_then(|length| u32::try_from(length).ok())
             .unwrap_or(u32::MAX)
     }
@@ -223,18 +267,23 @@ impl Model {
         let by_row = sparse::Lines::from_lines(
             (0..self.rows())
                 .filter(|&row| keeps(slot::Row::from_slot(row)))
-                .map(|row| self.by_row.line(row).into_iter().flatten()),
+                .map(|row| self.matrix.by_row.line(row).into_iter().flatten()),
         );
+        let presence = Model::any_steering(&self.columns.steering, &rows);
 
         Model {
-            columns: self.columns.clone(),
-            steering: self.steering.clone(),
-            steered: Model::any_steering(&self.steering, &rows),
+            columns: ColumnSpec {
+                bounds: self.columns.bounds.clone(),
+                steering: self.columns.steering.clone(),
+                presence,
+            },
             mode: self.mode,
             rows,
             objectives: self.objectives.clone(),
-            by_column: by_row.transposed(self.columns()),
-            by_row,
+            matrix: SparseMatrix {
+                by_column: by_row.transposed(self.columns()),
+                by_row,
+            },
             lineage: Lineage::fresh(),
         }
     }
@@ -244,14 +293,20 @@ impl Model {
         let row = row::Id::new(self.rows());
         let (range, entries) = cut.into_parts();
 
-        self.steered |= range.steering().any();
+        if range.steering().any() {
+            self.columns.presence = SteeringPresence::Present;
+        }
         self.rows.push(range);
-        self.by_row.push(entries.as_slice().iter().copied());
+        self.matrix.by_row.push(entries.as_slice().iter().copied());
         // The new row has the largest index, so its entries go at the end of each column's
         // line: the column view grown in place is the one a transpose would build.
-        self.by_column
+        self.matrix
+            .by_column
             .extend_across(slot::Row::from(row), entries.as_slice().iter().copied());
-        debug_assert_eq!(self.by_column, self.by_row.transposed(self.columns()));
+        debug_assert_eq!(
+            self.matrix.by_column,
+            self.matrix.by_row.transposed(self.columns())
+        );
         self.lineage.extend();
         row
     }
@@ -263,21 +318,28 @@ impl Model {
         for cut in cuts {
             ids.push(row::Id::new(self.rows()));
             let (range, entries) = cut.into_parts();
-            self.steered |= range.steering().any();
+            if range.steering().any() {
+                self.columns.presence = SteeringPresence::Present;
+            }
             self.rows.push(range);
-            self.by_row.push(entries.as_slice().iter().copied());
+            self.matrix.by_row.push(entries.as_slice().iter().copied());
             self.lineage.extend();
         }
-        self.by_column = self.by_row.transposed(self.columns());
+        self.matrix.by_column = self.matrix.by_row.transposed(self.columns());
         ids
     }
 
     fn any_steering(
         columns: &index::Vec<slot::Var, column::Steering>,
         rows: &index::Vec<slot::Row, row::Clipped>,
-    ) -> bool {
-        columns.values().iter().any(|steering| steering.any())
+    ) -> SteeringPresence {
+        if columns.values().iter().any(|steering| steering.any())
             || rows.values().iter().any(|range| range.steering().any())
+        {
+            SteeringPresence::Present
+        } else {
+            SteeringPresence::Absent
+        }
     }
 }
 
@@ -286,15 +348,15 @@ impl Model {
 impl fmt::Debug for Model {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut printed = formatter.debug_struct("Model");
-        printed.field("columns", &self.columns);
-        if self.steered {
-            printed.field("steering", &self.steering);
+        printed.field("columns", &self.columns.bounds);
+        if self.columns.presence == SteeringPresence::Present {
+            printed.field("steering", &self.columns.steering);
         }
         printed
             .field("rows", &self.rows)
             .field("objectives", &self.objectives)
-            .field("by_column", &self.by_column)
-            .field("by_row", &self.by_row)
+            .field("by_column", &self.matrix.by_column)
+            .field("by_row", &self.matrix.by_row)
             .field("lineage", &self.lineage)
             .finish()
     }

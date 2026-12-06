@@ -1,3 +1,5 @@
+//! Minimal standalone `milp-simplex` LP build-and-solve quickstart.
+
 use std::sync::Arc;
 
 use milp_simplex::engine::{self, settings};
@@ -16,13 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (builder, _cost) = builder.objective(term::Terms::from_values([(x, 3), (y, 2)])?)?;
 
     let mut engine = engine::Engine::new(Arc::new(builder.build()), settings::Settings::default());
-    let request = solve::Request {
-        budget: solve::Budget {
-            pivots: solve::Pivots::new(1_000),
-        },
-        cutoff: None,
-        bound: solve::Bound::Each,
-    };
+    let request = solve::Request::new(solve::Budget::new(solve::Pivots::new(1_000)));
 
     if let outcome::Outcome::Optimal(view) = engine.solve(request)? {
         let proven = view.safe()?.and_then(|safe| safe.value().ceil());
@@ -42,6 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             outcome::Outcome::Optimal(view) => println!("child: {}", view.objective()),
             outcome::Outcome::Infeasible(_) | outcome::Outcome::Cutoff(_) => println!("pruned"),
             outcome::Outcome::Unsolved(unsolved) => println!("open: {:?}", unsolved.cause),
+            other => println!("other: {other:?}"),
         }
     }
     engine.undo(mark)?;

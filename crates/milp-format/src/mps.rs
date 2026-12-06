@@ -18,6 +18,9 @@ use flate2::write::GzEncoder;
 use milp_core::raw as core_raw;
 use milp_exact::decimal;
 
+/// Optional `(lower, upper)` decimal bounds pair (`None` marks an unbounded side).
+pub type DecimalBounds = (Option<decimal::Decimal>, Option<decimal::Decimal>);
+
 /// Parsed MPS linear / mixed-integer program retaining exact decimal literals and section order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mps {
@@ -182,10 +185,9 @@ impl Mps {
         self.rows().iter().position(|row| row.kind == Kind::Free)
     }
 
-    /// Resolves each column's `(lower, upper)` decimal bounds in file order (`None` means free).
-    pub fn boxes(
-        &self,
-    ) -> Result<Vec<(Option<decimal::Decimal>, Option<decimal::Decimal>)>, Error> {
+    /// Optional `(lower, upper)` decimal bounds returned per column or row.
+    /// Returns each column's resolved bounds in file order (`None` means free).
+    pub fn boxes(&self) -> Result<Vec<DecimalBounds>, Error> {
         lowering::Boxing::new(self).boxes()
     }
 
@@ -207,164 +209,6 @@ impl Mps {
             .enumerate()
             .filter_map(|(idx, kind)| (kind == core_raw::RawVarKind::Integer).then_some(idx))
             .collect()
-    }
-
-    /// Returns a continuous relaxation copy of this MPS problem with all integer markers and
-    /// `LI`/`UI`/`BV` bounds converted to continuous `LO`/`UP` bounds.
-    pub fn relax_integrality(&self) -> Mps {
-        let columns: Vec<Column> = self
-            .columns()
-            .iter()
-            .map(|col| Column {
-                name: col.name.clone(),
-                kind: core_raw::RawVarKind::Continuous,
-                entries: col.entries.clone(),
-            })
-            .collect();
-
-        let mut bounds = Vec::with_capacity(self.bounds().len());
-        for b in self.bounds() {
-            match b.kind {
-                Limit::IntegerLower => bounds.push(Bound {
-                    column: b.column,
-                    kind: Limit::Lower,
-                    value: b.value.clone(),
-                }),
-                Limit::IntegerUpper => bounds.push(Bound {
-                    column: b.column,
-                    kind: Limit::Upper,
-                    value: b.value.clone(),
-                }),
-                Limit::Binary => {
-                    bounds.push(Bound {
-                        column: b.column,
-                        kind: Limit::Lower,
-                        value: Some(decimal::Decimal::integer(0)),
-                    });
-                    bounds.push(Bound {
-                        column: b.column,
-                        kind: Limit::Upper,
-                        value: Some(decimal::Decimal::integer(1)),
-                    });
-                }
-                other => bounds.push(Bound {
-                    column: b.column,
-                    kind: other,
-                    value: b.value.clone(),
-                }),
-            }
-        }
-
-        let sections = Sections::new(
-            self.rows().to_vec(),
-            columns,
-            self.rhs().to_vec(),
-            self.ranges().to_vec(),
-            bounds,
-        );
-        Mps::new(self.name().to_owned(), self.sense(), sections)
-            .with_objname(self.objname().map(ToOwned::to_owned))
-            .with_infinity(self.infinity().clone())
-    }
-
-    /// Returns the objective's constant offset in the file's sense (the negated last `RHS` entry
-    /// on the primary objective row, unaffected by `infinity`).
-    pub fn constant(&self) -> decimal::Decimal {
-        self.objective()
-            .and_then(|objective| self.rhs().iter().rev().find(|entry| entry.row == objective))
-            .map_or_else(
-                || decimal::Decimal::integer(0),
-                |entry| entry.value.negated(),
-            )
-    }
-
-    /// Resolves each row's `(lower, upper)` decimal right-hand sides (`None` for an open side).
-    pub fn sides(
-        &self,
-    ) -> Result<Vec<(Option<decimal::Decimal>, Option<decimal::Decimal>)>, Error> {
-        let threshold = lowering::Threshold::new(&self.infinity);
-        let rhs = Mps::by_row(self.rhs(), self.rows().len());
-        let ranges = Mps::by_row(self.ranges(), self.rows().len());
-        let far = |rhs: &decimal::Decimal,
-                   step: &decimal::Decimal|
-         -> Result<Option<decimal::Decimal>, Error> {
-            if threshold.reaches(step) {
-                return Ok(None);
-            }
-
-            Ok(Some(rhs.add(step)?))
-        };
-
-        self.rows()
-            .iter()
-            .zip(rhs)
-            .zip(ranges)
-            .map(|((row, rhs), range)| {
-                let rhs = rhs.unwrap_or_else(|| decimal::Decimal::integer(0));
-                let refused = || Error::InfiniteSide {
-                    row: row.name.clone(),
-                };
-                if row.kind != Kind::Free && range.is_some() && threshold.reaches(&rhs) {
-                    return Err(refused());
-                }
-                let (lower, upper) = match (row.kind, range) {
-                    (Kind::Free, _) => return Ok((None, None)),
-                    (Kind::Equal, None) => (Some(rhs.clone()), Some(rhs)),
-                    (Kind::Equal, Some(range)) if range.is_negative() => {
-                        (far(&rhs, &range)?, Some(rhs))
-                    }
-                    (Kind::Equal, Some(range)) => (Some(rhs.clone()), far(&rhs, &range)?),
-                    (Kind::Less, None) => (None, Some(rhs)),
-                    (Kind::Less, Some(range)) => (far(&rhs, &range.abs().negated())?, Some(rhs)),
-                    (Kind::Greater, None) => (Some(rhs), None),
-                    (Kind::Greater, Some(range)) => (Some(rhs.clone()), far(&rhs, &range.abs())?),
-                };
-
-                Ok((
-                    lower
-                        .map(|lower| threshold.lower(&lower).ok_or_else(refused))
-                        .transpose()?
-                        .flatten(),
-                    upper
-                        .map(|upper| threshold.upper(&upper).ok_or_else(refused))
-                        .transpose()?
-                        .flatten(),
-                ))
-            })
-            .collect()
-    }
-
-    /// Lowers this parsed MPS model into an unscaled exact-decimal [`core_raw::RawModel`].
-    pub fn to_raw(&self) -> Result<core_raw::RawModel, MpsRawError> {
-        raw::to_raw(self)
-    }
-
-    /// Lowers this parsed MPS model into a deterministically permuted [`core_raw::RawModel`].
-    pub fn to_raw_permuted(&self, seed: u64) -> Result<core_raw::RawModel, MpsRawError> {
-        raw::to_raw_permuted(self, seed)
-    }
-
-    /// Reconstructs a canonical `Mps` model from an unscaled [`core_raw::RawModel`].
-    pub fn from_raw(model: &core_raw::RawModel) -> Result<Mps, MpsRawError> {
-        raw::from_raw(model)
-    }
-
-    /// Returns a copy with constraint rows and variable columns deterministically permuted via
-    /// Fisher-Yates using `seed`, preserving primary objective row identity and exact semantics.
-    pub fn permute(&self, seed: PermuteSeed) -> Mps {
-        permute::apply(self, seed)
-    }
-
-    fn by_row(entries: &[Entry], rows: usize) -> Vec<Option<decimal::Decimal>> {
-        let mut values = vec![None; rows];
-
-        for entry in entries {
-            if let Some(value) = values.get_mut(entry.row) {
-                *value = Some(entry.value.clone());
-            }
-        }
-
-        values
     }
 }
 

@@ -28,6 +28,15 @@ pub enum Verdict {
     Rejected(String),
 }
 
+/// Optimization direction specified by a VIPR proof header's `OBJ` section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sense {
+    /// Minimize the objective (`OBJ min`).
+    Minimise,
+    /// Maximize the objective (`OBJ max`).
+    Maximise,
+}
+
 /// Parsed problem header from a VIPR 1.0/1.1 proof (`VAR`, `INT`, `OBJ`, `CON`).
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,8 +45,8 @@ pub struct ParsedProblem {
     pub variables: Vec<String>,
     /// Zero-based indices of integer-constrained variables.
     pub integer: BTreeSet<usize>,
-    /// `true` for `OBJ min`, `false` for `OBJ max`.
-    pub minimise: bool,
+    /// Optimization direction (`OBJ min` or `OBJ max`).
+    pub sense: Sense,
     /// Nonzero objective terms keyed by zero-based variable index.
     pub objective: BTreeMap<usize, BigRational>,
     /// Linear axiom constraints in `CON` order.
@@ -121,9 +130,9 @@ impl<'t> Checker<'t> {
             integer.insert(Checker::variable(words, var_count)?);
         }
         words.expect("OBJ")?;
-        let minimise = match words.word()? {
-            "min" => true,
-            "max" => false,
+        let sense = match words.word()? {
+            "min" => Sense::Minimise,
+            "max" => Sense::Maximise,
             other => return Err(format!("objective sense {other}")),
         };
         let objective: BTreeMap<usize, BigRational> = Checker::terms(words, var_count)?
@@ -142,7 +151,7 @@ impl<'t> Checker<'t> {
         Ok(ParsedProblem {
             variables,
             integer,
-            minimise,
+            sense,
             objective,
             constraints,
         })
@@ -153,7 +162,7 @@ impl<'t> Checker<'t> {
         let header = Checker::parse_header(&mut words)?;
         let variables = header.variables.len();
         let integer = header.integer;
-        let minimise = header.minimise;
+        let sense = header.sense;
         let objective = header.objective;
         let constraints = header.constraints.len();
         let mut lines: Vec<(ParsedLine, BTreeSet<usize>)> = header
@@ -198,7 +207,12 @@ impl<'t> Checker<'t> {
                 .filter_map(|(column, cost)| point.get(column).map(|at| cost * at))
                 .fold(BigRational::zero(), |total, term| total + term);
             best = Some(match best {
-                Some(best) if (minimise && best <= value) || (!minimise && best >= value) => best,
+                Some(best)
+                    if (sense == Sense::Minimise && best <= value)
+                        || (sense == Sense::Maximise && best >= value) =>
+                {
+                    best
+                }
                 _ => value,
             });
         }
@@ -220,7 +234,7 @@ impl<'t> Checker<'t> {
 
         Checker::claimed(
             lines.get(constraints..).unwrap_or_default(),
-            (minimise, &objective),
+            (sense, &objective),
             claim,
             best,
         )
@@ -228,7 +242,7 @@ impl<'t> Checker<'t> {
 
     fn claimed(
         lines: &[(ParsedLine, BTreeSet<usize>)],
-        (minimise, objective): (bool, &BTreeMap<usize, BigRational>),
+        (sense, objective): (Sense, &BTreeMap<usize, BigRational>),
         claim: Option<(Option<BigRational>, Option<BigRational>)>,
         best: Option<BigRational>,
     ) -> Result<(), String> {
@@ -242,9 +256,9 @@ impl<'t> Checker<'t> {
                 false => Err("no derived line is an absurdity free of assumptions".to_owned()),
             };
         };
-        let (proved, reached) = match minimise {
-            true => (lower.map(|lower| (1, lower)), upper),
-            false => (upper.map(|upper| (-1, upper)), lower),
+        let (proved, reached) = match sense {
+            Sense::Minimise => (lower.map(|lower| (1, lower)), upper),
+            Sense::Maximise => (upper.map(|upper| (-1, upper)), lower),
         };
         if let Some((sign, end)) = proved {
             let wanted = ParsedLine::new(sign, end, objective.clone());
@@ -253,9 +267,9 @@ impl<'t> Checker<'t> {
             }
         }
         if let Some(end) = reached {
-            let reaches = best.is_some_and(|best| match minimise {
-                true => best <= end,
-                false => best >= end,
+            let reaches = best.is_some_and(|best| match sense {
+                Sense::Minimise => best <= end,
+                Sense::Maximise => best >= end,
             });
             if !reaches {
                 return Err("no solution reaches the claimed end".to_owned());

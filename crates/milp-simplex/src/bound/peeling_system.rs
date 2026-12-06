@@ -1,7 +1,8 @@
 //! Store the free-column correction system A_Fᵀ δ = R_F in flat compressed rows and column-appearance lists with exact substitution and verification, because singleton peeling needs O(1) slice lookups and exact arithmetic without pointer-chasing.
 
+use milp_exact::integer;
+
 use crate::bound::effort;
-use crate::exact::integer;
 use crate::index::Key as _;
 use crate::{index, slot};
 
@@ -33,19 +34,31 @@ impl index::Key for EquationId {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SolveState {
+    Pending,
+    Solved,
+}
+
+impl SolveState {
+    pub(super) fn is_solved(self) -> bool {
+        matches!(self, SolveState::Solved)
+    }
+}
+
 // Per-unknown row identity and live peeling status.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Unknown {
     pub(super) row: slot::Row,
     pub(super) live: u32,
-    pub(super) done: bool,
+    pub(super) state: SolveState,
 }
 
 // Per-equation live unknown count and elimination status.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct EquationState {
     pub(super) live: u32,
-    pub(super) done: bool,
+    pub(super) state: SolveState,
 }
 
 // One peeling step pairing an equation with the unknown it solves for.

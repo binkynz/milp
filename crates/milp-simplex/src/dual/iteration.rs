@@ -10,6 +10,7 @@
 
 use std::sync::atomic::AtomicBool;
 
+use crate::counter::diagnostics as counter_diag;
 use crate::dual::{
     basis, inverse, perturbation, pivot, pricing_weight as weight, ratio, recovery, trace, unscaled,
 };
@@ -34,7 +35,7 @@ pub(crate) struct Telemetry {
     pub(crate) trace: trace::Trace,
     pub(crate) sample: trace::Sample,
     pub(crate) unscaled: unscaled::Unscaled,
-    pub(crate) retried: counter::Retried,
+    pub(crate) retried: counter_diag::Retried,
 }
 
 // One pivot of the dual simplex from a chosen leaving row: the ratio test, the FTRAN that must
@@ -220,8 +221,8 @@ impl<'d> Iteration<'d> {
             .sample(&mut self.telemetry.sample, counters.pivots)?;
 
         let perturbed = (
-            counters.deferred_perturbations,
-            counters.perturbation_raises,
+            counters.search.deferred_perturbations,
+            counters.search.perturbation_raises,
         );
         let watched = self.step.progress.watch(
             (&mut self.step.perturbation, &mut self.telemetry.tally),
@@ -232,8 +233,8 @@ impl<'d> Iteration<'d> {
             pivot.step(),
         );
         if (
-            counters.deferred_perturbations,
-            counters.perturbation_raises,
+            counters.search.deferred_perturbations,
+            counters.search.perturbation_raises,
         ) != perturbed
         {
             self.telemetry.trace.rebase();

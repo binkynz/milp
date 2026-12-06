@@ -141,7 +141,7 @@ fn a_rebuild_that_keeps_every_row_takes_the_old_engines_pivots() {
                 for row in (0..old.model().rows()).map(row::Id::new) {
                     assert_eq!(renumbering.get(row), Some(row), "{at}");
                 }
-                assert_eq!(new.counters().rebuilds.load, 0, "{at}");
+                assert_eq!(new.counters().rebuilds.routine.load, 0, "{at}");
                 assert_eq!(new.dual.debt(), old.dual.debt(), "{at}");
                 // The last ending and a budget stop's continuation carry: the same reads answer,
                 // and the next solve continues where the old engine's would.
@@ -226,7 +226,7 @@ fn a_rebuild_that_keeps_every_row_keeps_the_boxes() {
         dropped.engine().bounds(bound::Target::Column(column)),
         Some(bounds)
     );
-    assert_eq!(dropped.engine().counters().rebuilds.load, 1);
+    assert_eq!(dropped.engine().counters().rebuilds.routine.load, 1);
 }
 
 fn owed(works: impl IntoIterator<Item = iteration::Work>) -> iteration::Debt {
@@ -258,7 +258,7 @@ fn a_weighted_rebuild_that_drops_rows_keeps_the_factor_schedule() {
         let mut kept = old.rebuild(&drop, basis::Weights::Keep).unwrap();
         let mut dropped = old.rebuild(&drop, basis::Weights::Drop).unwrap();
         let rows = kept.engine().model().rows();
-        assert_eq!(kept.engine().counters().rebuilds.load, 1, "{name}");
+        assert_eq!(kept.engine().counters().rebuilds.routine.load, 1, "{name}");
         let mut expected = owing;
         expected.owe(iteration::Work::refactor(rows));
         assert_eq!(kept.engine().dual.debt(), expected, "{name}");
@@ -554,7 +554,7 @@ fn a_snapshot_of_devex_weights_loads_with_no_coverage() {
         engine.dual.pricing().weights().provenance(),
         weight::Provenance::Reference
     );
-    assert!(engine.diagnostics().devex_pivots > 0);
+    assert!(engine.diagnostics().devex.devex_pivots > 0);
 
     let kept = engine.basis(basis::Weights::Keep);
     assert!(kept.weights().is_none());

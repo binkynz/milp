@@ -1,5 +1,6 @@
-// Demonstrates canonical `number::Rational` arithmetic and the unified `linear`
-// Dixon + sparse Markowitz exact linear system solver.
+//! Demonstrates canonical `number::Rational` arithmetic and the unified `linear`
+//! Dixon + sparse Markowitz exact linear system solver.
+
 use std::collections::BTreeMap;
 use std::error::Error;
 

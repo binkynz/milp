@@ -392,11 +392,11 @@ pub(crate) fn build_engine_from_state(
     let mut col_meta = Vec::with_capacity(user_bounds.len());
 
     for (&bounds, &boxed) in user_bounds.iter().zip(&steering_boxes) {
-        let steering = simplex_column::Steering {
-            lower: bounds.0.is_free(),
-            upper: bounds.1.is_free(),
-        };
-        let id = if steering.lower || steering.upper {
+        let steering = simplex_column::Steering::of(
+            simplex_column::SideRole::from_steering(bounds.0.is_free()),
+            simplex_column::SideRole::from_steering(bounds.1.is_free()),
+        );
+        let id = if steering.any() {
             sb.steered(boxed, steering)
         } else {
             sb.column(boxed)
@@ -404,8 +404,8 @@ pub(crate) fn build_engine_from_state(
         .map_err(|_| solver::LpError::Overflow)?;
         col_meta.push(ColMeta {
             id,
-            initially_free_lower: verify::SideFreedom::from_free(steering.lower),
-            initially_free_upper: verify::SideFreedom::from_free(steering.upper),
+            initially_free_lower: verify::SideFreedom::from_free(steering.lower.is_steering()),
+            initially_free_upper: verify::SideFreedom::from_free(steering.upper.is_steering()),
         });
     }
 
@@ -456,12 +456,17 @@ pub(crate) fn build_engine_from_state(
     Ok((engine, col_meta, row_meta))
 }
 
+const MIN_STEERING_SCALE: i64 = 1_000;
+const STEERING_SCALE_MULTIPLIER: i64 = 1_000;
+const MIN_STEERING_SPAN: i64 = 1_000_000;
+const STEERING_EXTRA_MARGIN: i64 = 1_000;
+
 fn compute_steering_boxes(
     vars: &[(domain::Endpoint, domain::Endpoint)],
     rows: &[PendingRow],
     extra_scale: i64,
 ) -> Result<Vec<simplex_column::Bounds>, solver::LpError> {
-    let mut scale: i64 = 1_000_i64.max(extra_scale.saturating_abs());
+    let mut scale: i64 = MIN_STEERING_SCALE.max(extra_scale.saturating_abs());
     for &(lo, hi) in vars {
         if let Some(l) = lo.finite() {
             scale = scale.max(l.saturating_abs());
@@ -477,12 +482,15 @@ fn compute_steering_boxes(
     let span = if extra_scale >= limit {
         limit
     } else {
-        scale.saturating_mul(1_000).clamp(1_000_000, limit / 4).max(
-            extra_scale
-                .saturating_abs()
-                .saturating_add(1_000)
-                .min(limit),
-        )
+        scale
+            .saturating_mul(STEERING_SCALE_MULTIPLIER)
+            .clamp(MIN_STEERING_SPAN, limit / 4)
+            .max(
+                extra_scale
+                    .saturating_abs()
+                    .saturating_add(STEERING_EXTRA_MARGIN)
+                    .min(limit),
+            )
     };
 
     vars.iter()

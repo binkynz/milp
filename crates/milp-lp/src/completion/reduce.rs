@@ -352,17 +352,16 @@ pub(crate) fn finish_with_solution(
     }
 }
 
+pub(crate) struct CompletionModel {
+    pub(crate) model: simplex_model::Model,
+    pub(crate) cols: Vec<simplex_column::Id>,
+    pub(crate) rows: Vec<simplex_row::Id>,
+    pub(crate) lines: Vec<usize>,
+}
+
 pub(crate) fn build_completion_model(
     reduced: &ReducedProblem,
-) -> Result<
-    (
-        simplex_model::Model,
-        Vec<simplex_column::Id>,
-        Vec<simplex_row::Id>,
-        Vec<usize>,
-    ),
-    completion::CompletionStatus,
-> {
+) -> Result<CompletionModel, completion::CompletionStatus> {
     let mut sb = simplex_builder::Builder::new();
     let mut sim_cols = Vec::with_capacity(reduced.continuous.len());
     for col in &reduced.continuous {
@@ -376,10 +375,10 @@ pub(crate) fn build_completion_model(
         let id = if col.free_lower.is_free() || col.free_upper.is_free() {
             sb.steered(
                 boxed,
-                simplex_column::Steering {
-                    lower: col.free_lower.is_free(),
-                    upper: col.free_upper.is_free(),
-                },
+                simplex_column::Steering::of(
+                    simplex_column::SideRole::from_steering(col.free_lower.is_free()),
+                    simplex_column::SideRole::from_steering(col.free_upper.is_free()),
+                ),
             )
             .map_err(|_| completion::CompletionStatus::Undecided)?
         } else {
@@ -441,5 +440,10 @@ pub(crate) fn build_completion_model(
         .lp_objective(obj_terms)
         .map_err(|_| completion::CompletionStatus::Undecided)?;
 
-    Ok((sb.build(), sim_cols, sim_rows, sim_lines))
+    Ok(CompletionModel {
+        model: sb.build(),
+        cols: sim_cols,
+        rows: sim_rows,
+        lines: sim_lines,
+    })
 }

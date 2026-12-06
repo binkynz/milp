@@ -175,6 +175,7 @@ pub enum ExecError {
 }
 
 /// Execution policy determining how a solver dispatches logical workers per epoch.
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub enum Execution {
     /// Run single-threaded inline on the caller's thread with zero pool overhead.
@@ -242,7 +243,7 @@ impl ThreadPool {
             state: Mutex::new(PoolState {
                 solves: BTreeMap::new(),
                 rr_cursor: SolveId::new(0),
-                shutting_down: false,
+                shutdown: PoolShutdown::Running,
             }),
             work_available: Condvar::new(),
             next_solve: AtomicU64::new(1),
@@ -335,7 +336,7 @@ impl ThreadPool {
 
         {
             let mut state = lock_unpoisoned(&self.inner.shared.state);
-            if state.shutting_down {
+            if state.shutdown == PoolShutdown::ShuttingDown {
                 return Err(ExecError::PoolShutDown);
             }
             if state.solves.contains_key(&solve) {
@@ -346,7 +347,7 @@ impl ThreadPool {
                 SolveQueue {
                     tasks,
                     in_flight: 0,
-                    poisoned: false,
+                    health: QueueHealth::Healthy,
                     panicked_worker: None,
                     barrier: Arc::clone(&barrier),
                 },
@@ -362,7 +363,10 @@ impl ThreadPool {
         // Run WorkerId(0) inline unless already cancelled or poisoned.
         let main_aborted = cancel.is_some_and(clock::CancelToken::is_cancelled) || {
             let state = lock_unpoisoned(&self.inner.shared.state);
-            state.solves.get(&solve).is_some_and(|queue| queue.poisoned)
+            state
+                .solves
+                .get(&solve)
+                .is_some_and(|queue| queue.health == QueueHealth::Poisoned)
         };
         if !main_aborted {
             let main_res = catch_unwind(AssertUnwindSafe(|| task_arc(clock::WorkerId::MAIN)));
@@ -376,7 +380,7 @@ impl ThreadPool {
                 Err(_) => {
                     let mut state = lock_unpoisoned(&self.inner.shared.state);
                     if let Some(queue) = state.solves.get_mut(&solve) {
-                        queue.poisoned = true;
+                        queue.health = QueueHealth::Poisoned;
                         queue.panicked_worker.get_or_insert(clock::WorkerId::MAIN);
                     }
                 }
@@ -391,8 +395,8 @@ impl ThreadPool {
                     break (None, false);
                 };
                 if let Some(queued) = queue.tasks.pop_front() {
-                    let skip =
-                        queue.poisoned || cancel.is_some_and(clock::CancelToken::is_cancelled);
+                    let skip = queue.health == QueueHealth::Poisoned
+                        || cancel.is_some_and(clock::CancelToken::is_cancelled);
                     Some((queued, skip))
                 } else if queue.in_flight > 0 {
                     let barrier_ref = Arc::clone(&queue.barrier);
@@ -402,7 +406,9 @@ impl ThreadPool {
                     continue;
                 } else {
                     let finished = state.solves.remove(&solve);
-                    break finished.map_or((None, false), |q| (q.panicked_worker, q.poisoned));
+                    break finished.map_or((None, false), |q| {
+                        (q.panicked_worker, q.health == QueueHealth::Poisoned)
+                    });
                 }
             };
 
@@ -413,7 +419,7 @@ impl ThreadPool {
                 if res.is_err() {
                     let mut state = lock_unpoisoned(&self.inner.shared.state);
                     if let Some(queue) = state.solves.get_mut(&solve) {
-                        queue.poisoned = true;
+                        queue.health = QueueHealth::Poisoned;
                         queue.panicked_worker.get_or_insert(queued.worker);
                     }
                 }
@@ -456,13 +462,25 @@ impl Drop for PoolInner {
     fn drop(&mut self) {
         {
             let mut state = lock_unpoisoned(&self.shared.state);
-            state.shutting_down = true;
+            state.shutdown = PoolShutdown::ShuttingDown;
         }
         self.shared.work_available.notify_all();
         for handle in self.handles.drain(..) {
             let _ = handle.join();
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PoolShutdown {
+    Running,
+    ShuttingDown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueHealth {
+    Healthy,
+    Poisoned,
 }
 
 struct PoolShared {
@@ -474,13 +492,13 @@ struct PoolShared {
 struct PoolState {
     solves: BTreeMap<SolveId, SolveQueue>,
     rr_cursor: SolveId,
-    shutting_down: bool,
+    shutdown: PoolShutdown,
 }
 
 struct SolveQueue {
     tasks: VecDeque<QueuedTask>,
     in_flight: usize,
-    poisoned: bool,
+    health: QueueHealth,
     panicked_worker: Option<clock::WorkerId>,
     barrier: Arc<Condvar>,
 }
@@ -500,7 +518,7 @@ impl Drop for SolveDrainGuard {
     fn drop(&mut self) {
         let mut state = lock_unpoisoned(&self.shared.state);
         while let Some(queue) = state.solves.get_mut(&self.solve) {
-            queue.poisoned = true;
+            queue.health = QueueHealth::Poisoned;
             queue.tasks.clear();
             if queue.in_flight == 0 {
                 state.solves.remove(&self.solve);
@@ -540,14 +558,17 @@ fn pool_worker_loop(shared: Arc<PoolShared>) {
             let mut state = lock_unpoisoned(&shared.state);
             loop {
                 if let Some((solve, task)) = pick_fair_solve(&mut state) {
-                    let aborted = state.solves.get(&solve).is_some_and(|queue| queue.poisoned)
+                    let aborted = state
+                        .solves
+                        .get(&solve)
+                        .is_some_and(|queue| queue.health == QueueHealth::Poisoned)
                         || task
                             .cancel
                             .as_ref()
                             .is_some_and(clock::CancelToken::is_cancelled);
                     break (solve, task, aborted);
                 }
-                if state.shutting_down {
+                if state.shutdown == PoolShutdown::ShuttingDown {
                     return;
                 }
                 state = shared
@@ -568,7 +589,7 @@ fn pool_worker_loop(shared: Arc<PoolShared>) {
             if let Some(queue) = state.solves.get_mut(&solve) {
                 queue.in_flight = queue.in_flight.saturating_sub(1);
                 if panicked {
-                    queue.poisoned = true;
+                    queue.health = QueueHealth::Poisoned;
                     queue.panicked_worker.get_or_insert(task.worker);
                 }
                 if queue.tasks.is_empty() && queue.in_flight == 0 {

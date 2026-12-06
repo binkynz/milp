@@ -222,12 +222,12 @@ mod tests {
     use std::cmp::Ordering;
 
     use milp_exact::integer::Integer as _;
-    use milp_exact::{integer, vast};
+    use milp_exact::{integer, value, vast};
 
     use crate::bound::{evaluation, multiplier};
     use crate::index::Key as _;
     use crate::model::{builder, fixture};
-    use crate::{coefficient, column, exact, index, model, scale, slot, state, tolerance};
+    use crate::{coefficient, column, index, model, scale, slot, state, tolerance};
 
     type Fraction = integer::Fraction<vast::Vast>;
 
@@ -246,7 +246,7 @@ mod tests {
         acc
     }
 
-    fn rational(value: &exact::Value) -> Fraction {
+    fn rational(value: &value::Value) -> Fraction {
         let num = vast_from_limbs(value.magnitude());
         let num = match value.sign() {
             Ordering::Less => num.checked_neg().unwrap(),

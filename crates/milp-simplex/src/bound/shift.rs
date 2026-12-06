@@ -8,11 +8,12 @@
 
 use std::cmp::Ordering;
 
+use milp_exact::integer::Integer as _;
+use milp_exact::{integer, value, vast, wide};
+
 use crate::bound::{correction, effort, evaluation, kernel, multiplier, peeling};
-use crate::exact::integer::Integer as _;
-use crate::exact::{integer, vast, wide};
 use crate::index::Key as _;
-use crate::{column, exact, index, invariant, model, scale, slot, state};
+use crate::{column, index, invariant, model, scale, slot, state};
 
 // The bound of y = (1 − λ) y′ + λ y* for a reading's multipliers y′, with every column free on
 // both sides projected, and an interior point y*, with the least λ in [0, 1] that leaves no
@@ -89,7 +90,7 @@ impl Shift {
         (reading, common): (&correction::Corrected<vast::Vast>, u16),
         point: &Interior,
         effort: &mut effort::Effort,
-    ) -> Option<(exact::Value, Shifted)> {
+    ) -> Option<(value::Value, Shifted)> {
         let (star, inner) = point.point();
         let exponent = common.max(inner);
         let scale = |value: &vast::Vast, from: u16, other: &vast::Vast| {
@@ -187,8 +188,8 @@ impl Shift {
             correction::Corrected::whole(denominator, multipliers.to_vec(), reduced.to_vec());
         let total = combination.total(model, boxes, effort)?;
         effort.fraction::<vast::Vast>(1);
-        let value = exact::Value::lowest(total, exponent, denominator)
-            .or_else(|| exact::Value::floored(total, exponent, denominator))?;
+        let value = value::Value::lowest(total, exponent, denominator)
+            .or_else(|| value::Value::floored(total, exponent, denominator))?;
 
         let rows: Vec<RowPair> = match p == vast::Vast::ZERO {
             true => Vec::new(),
@@ -204,7 +205,7 @@ impl Shift {
     // +1 where only the upper side steers, −1 where only the lower; none for a free sign or for
     // both, whose weight the projection or the clamp holds at zero.
     fn orientation(steering: column::Steering) -> Option<bool> {
-        match (steering.lower, steering.upper) {
+        match (steering.lower.is_steering(), steering.upper.is_steering()) {
             (false, true) => Some(true),
             (true, false) => Some(false),
             _ => None,
@@ -313,7 +314,7 @@ impl Interior {
         let barred = Interior::barred(model, state);
         let free: Vec<u32> = (0_u32..)
             .zip(model.column_steering().values())
-            .filter(|(_, steering)| steering.lower && steering.upper)
+            .filter(|(_, steering)| steering.lower.is_steering() && steering.upper.is_steering())
             .map(|(column, _)| column)
             .collect();
         let Some(point) = Projection::project(model, (scaled, reduced), &free, &barred, projected)
@@ -355,7 +356,8 @@ impl Interior {
             .iter()
             .map(|(row, range)| {
                 let steering = range.steering();
-                state.rows().deactivated(row) || (steering.lower && steering.upper)
+                state.rows().deactivated(row)
+                    || (steering.lower.is_steering() && steering.upper.is_steering())
             })
             .collect()
     }
@@ -390,7 +392,9 @@ impl Interior {
                 .iter()
                 .zip(model.column_steering().values())
                 .all(|(value, steering)| match (steering.lower, steering.upper) {
-                    (true, true) => *value == vast::Vast::ZERO,
+                    (column::SideRole::Steering, column::SideRole::Steering) => {
+                        *value == vast::Vast::ZERO
+                    }
                     (lower, upper) => Interior::kept(*value, lower, upper),
                 });
         rows && columns
@@ -398,10 +402,14 @@ impl Interior {
 
     // A weight with at most one steering side strictly off it: positive where only the upper
     // side steers, negative where only the lower; any value where neither does.
-    fn kept(value: vast::Vast, lower: bool, upper: bool) -> bool {
+    fn kept(value: vast::Vast, lower: column::SideRole, upper: column::SideRole) -> bool {
         match (lower, upper) {
-            (false, true) => value.signum() == Ordering::Greater,
-            (true, false) => value.signum() == Ordering::Less,
+            (column::SideRole::Owned, column::SideRole::Steering) => {
+                value.signum() == Ordering::Greater
+            }
+            (column::SideRole::Steering, column::SideRole::Owned) => {
+                value.signum() == Ordering::Less
+            }
             _ => true,
         }
     }
@@ -460,12 +468,12 @@ mod tests {
     use std::sync::Arc;
 
     use milp_exact::integer::Integer as _;
-    use milp_exact::{integer, vast};
+    use milp_exact::{integer, value, vast};
 
     use crate::bound::{correction, effort, shift};
     use crate::engine::{self, settings};
     use crate::model::{builder, fixture};
-    use crate::{column, exact, index, model, slot, state};
+    use crate::{column, index, model, slot, state};
 
     type Fraction = integer::Fraction<vast::Vast>;
 
@@ -476,10 +484,7 @@ mod tests {
         let free = built
             .steered(
                 column::Bounds::new(0, 100).unwrap(),
-                column::Steering {
-                    lower: false,
-                    upper: true,
-                },
+                column::Steering::of(column::SideRole::Owned, column::SideRole::Steering),
             )
             .unwrap();
         let boxed = built.column(column::Bounds::new(0, 5).unwrap()).unwrap();
@@ -551,7 +556,7 @@ mod tests {
         acc
     }
 
-    fn rational(value: &exact::Value) -> Fraction {
+    fn rational(value: &value::Value) -> Fraction {
         let num = vast_from_limbs(value.magnitude());
         let num = match value.sign() {
             Ordering::Less => num.checked_neg().unwrap(),
@@ -749,7 +754,7 @@ mod tests {
             .total(&model, &boxes, &mut effort::Effort::default())
             .unwrap();
         let again =
-            exact::Value::lowest(total, kept.exponent(), kept.combination().denominator()).unwrap();
+            value::Value::lowest(total, kept.exponent(), kept.combination().denominator()).unwrap();
         assert_eq!(rational(&again), rational(&value));
     }
 }

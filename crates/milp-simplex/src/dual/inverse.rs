@@ -3,6 +3,7 @@
 use std::sync::atomic::AtomicBool;
 
 use crate::counter;
+use crate::counter::diagnostics as counter_diag;
 #[cfg(test)]
 use crate::dual::{fault, recompute};
 use crate::engine::settings;
@@ -278,7 +279,7 @@ impl Inverse {
         self.factor.take_touched()
     }
 
-    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter::Diagnostics) {
+    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
         self.factor.drain_into(diagnostics);
     }
 

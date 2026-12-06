@@ -18,10 +18,20 @@ use crate::{index, invariant, model, slot, sparse, tolerance};
 pub(crate) struct Scaling {
     structurals: u32,
     columns: Columns,
+    rows: RowExponents,
+    width: Width,
+    matrix: ScaledMatrix,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RowExponents {
     exponents: index::Vec<slot::Row, i32>,
     // Each row's exponent from its own coefficients, without the column exponents.
     raw: index::Vec<slot::Row, i32>,
-    width: Width,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ScaledMatrix {
     by_column: sparse::Lines<slot::Row, f64>,
     by_row: sparse::Lines<slot::Var, f64>,
     largest: f64,
@@ -115,12 +125,12 @@ impl Scaling {
             let box_k = box_cols.exponent(var);
             let finite_max = match (model.boxes().get(var), model.column_steering().get(var)) {
                 (Some(bounds), Some(steering)) => {
-                    let lo = if steering.lower {
+                    let lo = if steering.lower.is_steering() {
                         0
                     } else {
                         bounds.lower().unsigned_abs()
                     };
-                    let hi = if steering.upper {
+                    let hi = if steering.upper.is_steering() {
                         0
                     } else {
                         bounds.upper().unsigned_abs()
@@ -273,13 +283,14 @@ impl Scaling {
         Scaling {
             structurals: model.columns(),
             columns,
-            exponents,
-            raw,
+            rows: RowExponents { exponents, raw },
             width,
-            by_column,
-            by_row,
-            largest,
-            least,
+            matrix: ScaledMatrix {
+                by_column,
+                by_row,
+                largest,
+                least,
+            },
         }
     }
 
@@ -296,26 +307,26 @@ impl Scaling {
             let (exponent, raw) = Scaling::row_exponents(&self.columns, line.clone());
             let scaled: Vec<(slot::Var, f64)> =
                 Scaling::scaled(&self.columns, exponent, line).collect();
-            self.largest = scaled
+            self.matrix.largest = scaled
                 .iter()
-                .fold(self.largest, |largest: f64, &(_, value)| {
+                .fold(self.matrix.largest, |largest: f64, &(_, value)| {
                     largest.max(value.abs())
                 });
-            self.least = self.least.min(exponent);
-            self.exponents.push(exponent);
-            self.raw.push(raw);
-            self.by_row.push(scaled);
+            self.matrix.least = self.matrix.least.min(exponent);
+            self.rows.exponents.push(exponent);
+            self.rows.raw.push(raw);
+            self.matrix.by_row.push(scaled);
         }
 
         match rows.count().checked_sub(first) {
             Some(1) => {
                 let row = slot::Row::from_slot(first);
-                if let Some(line) = self.by_row.line(first) {
-                    self.by_column.extend_across(row, line);
+                if let Some(line) = self.matrix.by_row.line(first) {
+                    self.matrix.by_column.extend_across(row, line);
                 }
             }
             Some(0) | None => {}
-            Some(_) => self.by_column = self.by_row.transposed(self.structurals),
+            Some(_) => self.matrix.by_column = self.matrix.by_row.transposed(self.structurals),
         }
     }
 
@@ -340,17 +351,18 @@ impl Scaling {
 
     // A scaling whose least exponent reads `least`, as a scaling with an exponent below zero would.
     #[cfg(test)]
-    pub(crate) fn with_least(self, least: i32) -> Scaling {
-        Scaling { least, ..self }
+    pub(crate) fn with_least(mut self, least: i32) -> Scaling {
+        self.matrix.least = least;
+        self
     }
 
     // The least exponent over every column and row: no variable's reduced cost is hidden by
     // more than 2^(s − least) under an objective exponent s. 0 for a model with neither.
     pub(crate) fn least(&self) -> i32 {
-        if self.least == i32::MAX {
+        if self.matrix.least == i32::MAX {
             0
         } else {
-            self.least
+            self.matrix.least
         }
     }
 
@@ -373,7 +385,7 @@ impl Scaling {
     }
 
     pub(crate) fn exponent(&self, row: slot::Row) -> Option<i32> {
-        self.exponents.get(row).copied()
+        self.rows.exponents.get(row).copied()
     }
 
     pub(crate) fn factor(&self, row: slot::Row) -> Option<f64> {
@@ -401,7 +413,7 @@ impl Scaling {
         match self.logical(var) {
             Some(row) => {
                 let scaled = self.exponent(row).unwrap_or(0);
-                let raw = self.raw.get(row).copied().unwrap_or(0);
+                let raw = self.rows.raw.get(row).copied().unwrap_or(0);
                 scaled.min(raw.saturating_add(limit))
             }
             None => self.columns.exponent(var).min(limit),
@@ -424,19 +436,19 @@ impl Scaling {
     }
 
     pub(crate) fn rows(&self) -> u32 {
-        self.exponents.count()
+        self.rows.exponents.count()
     }
 
     pub(crate) fn largest(&self) -> f64 {
-        self.largest
+        self.matrix.largest
     }
 
     pub(crate) fn by_column(&self) -> &sparse::Lines<slot::Row, f64> {
-        &self.by_column
+        &self.matrix.by_column
     }
 
     pub(crate) fn by_row(&self) -> &sparse::Lines<slot::Var, f64> {
-        &self.by_row
+        &self.matrix.by_row
     }
 
     pub(crate) fn logical(&self, var: slot::Var) -> Option<slot::Row> {
@@ -464,7 +476,7 @@ impl Scaling {
             None => Some(
                 u32::try_from(var.slot())
                     .ok()
-                    .and_then(|column| self.by_column.line(column))
+                    .and_then(|column| self.matrix.by_column.line(column))
                     .ok_or(invariant::Error {
                         at: "scale::entries",
                     })?,
@@ -791,10 +803,10 @@ mod tests {
     // a steered LP whose boxes stay below 2^14 stays narrow, its scales within 2^10 either way.
     #[test]
     fn a_scaled_lp_with_a_steering_side_is_wide_whatever_its_width() {
-        let upper = crate::column::Steering {
-            lower: false,
-            upper: true,
-        };
+        let upper = crate::column::Steering::of(
+            crate::column::SideRole::Owned,
+            crate::column::SideRole::Steering,
+        );
         let scaling = |width: u32, steering: crate::column::Steering| {
             let mut builder = builder::Builder::new();
             let narrow = builder.column(fixture::bounds(0, 1)).unwrap();

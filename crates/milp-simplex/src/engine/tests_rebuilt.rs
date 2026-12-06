@@ -141,7 +141,7 @@ fn a_weighted_rebuild_carries_the_kept_weights_bit_for_bit() {
             let mut dropped = engine.rebuild(&drop, basis::Weights::Drop).unwrap();
             let rows = kept.engine().model().rows();
 
-            assert_eq!(kept.engine().counters().rebuilds.load, 1, "{name}");
+            assert_eq!(kept.engine().counters().rebuilds.routine.load, 1, "{name}");
             assert_eq!(weights(&mut kept), expected, "{name} {stride}");
             assert_eq!(provenance(&mut kept), weight::Provenance::Exact, "{name}");
             assert_eq!(
@@ -205,7 +205,7 @@ fn weights_that_are_no_norms_are_weighed_afresh_on_a_small_basis() {
         assert!(
             kept.engine().dual.inverse().factor_nonzeros() <= tolerance::REWEIGH_FACTOR_NNZ_BUDGET
         );
-        assert_eq!(kept.engine().counters().rebuilds.load, 1);
+        assert_eq!(kept.engine().counters().rebuilds.routine.load, 1);
         assert_eq!(provenance(&mut kept), weight::Provenance::Exact);
         assert_eq!(weights(&mut kept), weights(&mut dropped));
         assert_eq!(kept.engine().dual.debt(), dropped.engine().dual.debt());
@@ -418,9 +418,9 @@ fn a_dropped_nonbasic_logical_takes_one_basic_out_alike_under_both_weights() {
                     "{name} {stride}"
                 );
                 let counters = rebuilt.engine().counters();
-                assert_eq!(counters.rebuilds.load, 1, "{name} {stride}");
-                assert_eq!(counters.rebuilds.repaired, 0, "{name} {stride}");
-                assert!(counters.touched.ftran > 0, "{name} {stride}");
+                assert_eq!(counters.rebuilds.routine.load, 1, "{name} {stride}");
+                assert_eq!(counters.rebuilds.numerical.repaired, 0, "{name} {stride}");
+                assert!(counters.touched.linear.ftran > 0, "{name} {stride}");
             }
             assert_eq!(statuses(&mut kept), statuses(&mut dropped), "{name}");
             assert_eq!(

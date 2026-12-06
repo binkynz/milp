@@ -7,6 +7,7 @@ use crate::{bound, certificate, solution};
 /// Every pruning claim (`Infeasible`, `Cutoff`) and every safe bound attached to `Optimal` or
 /// `Unsolved` is verified in exact arithmetic. Numerical issues appear as [`Outcome::Unsolved`],
 /// never as an `Err`.
+#[non_exhaustive]
 #[must_use]
 #[derive(Debug)]
 pub enum Outcome<'e> {
@@ -23,6 +24,7 @@ pub enum Outcome<'e> {
 }
 
 /// Details of a solve that stopped before reaching optimality, infeasibility, or cutoff.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unsolved {
     /// Why the solve stopped.

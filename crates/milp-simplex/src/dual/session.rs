@@ -2,12 +2,15 @@
 
 use std::sync::atomic::AtomicBool;
 
+use milp_exact::value;
+
 use crate::bound::vertex;
+use crate::counter::diagnostics as counter_diag;
 use crate::dual::{inverse, iteration, recovery, retry, unscaled};
 use crate::factor::policy;
 use crate::index::Key as _;
 use crate::state::{domain, partition};
-use crate::{certificate, counter, exact, invariant, model, outcome, scale, slot, state};
+use crate::{certificate, counter, invariant, model, outcome, scale, slot, state};
 
 // Whether the engine currently holds an un-solved crashed basis from construction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,14 +64,18 @@ impl super::Dual {
         scaling: &scale::Scaling,
     ) -> Result<unscaled::Ruling, invariant::Error> {
         let tolerance = self.basis.tolerances().feasibility.dual;
-        let retrying = self.session.retry.exponent().is_some();
+        let retry_pass = if self.session.retry.exponent().is_some() {
+            unscaled::RetryPass::Retrying
+        } else {
+            unscaled::RetryPass::Initial
+        };
 
         let ruling = self.telemetry.unscaled.check(
             state,
             scaling,
             tolerance,
             self.session.acceptance.branch(),
-            retrying,
+            retry_pass,
         )?;
         if ruling == unscaled::Ruling::Recheck {
             self.telemetry.retried.rechecked();
@@ -105,9 +112,12 @@ impl super::Dual {
         cancel: Option<&AtomicBool>,
     ) -> Result<super::StartOutcome, invariant::Error> {
         let factor = scale::Scaling::power(state.costs().exponent().saturating_sub(exponent));
-        self.telemetry
-            .retried
-            .round(self.session.retry.exponent().is_none());
+        let round = if self.session.retry.exponent().is_none() {
+            counter_diag::RetryRound::First
+        } else {
+            counter_diag::RetryRound::Subsequent
+        };
+        self.telemetry.retried.round(round);
         self.session.retry = self.session.retry.round(exponent);
         retry::Retry::rescale(state, counters, exponent, retry::Prices::Recomputed);
         self.step.progress.rescale(factor);
@@ -138,10 +148,15 @@ impl super::Dual {
         &mut self,
         state: &mut state::State,
         counters: &mut counter::Counters,
-        ending: Option<counter::Ending>,
+        ending: Option<counter_diag::Ending>,
     ) {
         if let (Some(ending), Some(_)) = (ending, self.session.retry.exponent()) {
-            let ending = ending.capped(self.session.retry.capped(0));
+            let budget = if self.session.retry.capped(0) {
+                counter_diag::RetryBudget::Exhausted
+            } else {
+                counter_diag::RetryBudget::WithinCap
+            };
+            let ending = ending.capped(budget);
             self.telemetry
                 .retried
                 .ended(ending, self.session.retry.used(0));
@@ -257,7 +272,11 @@ impl super::Dual {
             let now = state.domain().bounds(var)?;
             let steering = model.steering_of(var).in_force(built, now);
             let reduced = state.price().reduced(var)?;
-            let opposite = match (status, steering.lower, steering.upper) {
+            let opposite = match (
+                status,
+                steering.lower.is_steering(),
+                steering.upper.is_steering(),
+            ) {
                 (partition::Status::Lower, true, false) if reduced <= dual_tolerance => {
                     Some(partition::Status::Upper)
                 }
@@ -285,7 +304,7 @@ impl super::Dual {
     }
 
     // The held bound, while it was proved against `binding`.
-    pub(crate) fn held(&self, binding: certificate::Binding) -> Option<exact::Value> {
+    pub(crate) fn held(&self, binding: certificate::Binding) -> Option<value::Value> {
         self.session.held.and_then(|held| held.value(binding))
     }
 

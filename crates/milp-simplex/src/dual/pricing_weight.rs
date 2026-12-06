@@ -10,7 +10,7 @@
 
 use std::ops::Range;
 
-use crate::counter;
+use crate::counter::diagnostics as counter_diag;
 use crate::dual::{
     inverse, iteration, pricing, pricing_devex as devex, pricing_tally as tally, workspace,
 };
@@ -146,7 +146,7 @@ impl Weights {
         }
     }
 
-    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter::Diagnostics) {
+    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
         self.tally.drain_into(diagnostics);
     }
 
@@ -527,7 +527,7 @@ enum Keys {
 
 #[cfg(test)]
 mod tests {
-    use crate::counter;
+    use crate::counter::diagnostics as counter_diag;
     use crate::dual::{pricing, pricing_tally as tally, pricing_weight as weight};
     use crate::index::Key as _;
     use crate::sparse::scattered;
@@ -608,8 +608,8 @@ mod tests {
         assert_eq!(weights.edge_weight(1), None);
     }
 
-    fn diagnostics(weights: &mut weight::Weights) -> counter::Diagnostics {
-        let mut diagnostics = counter::Diagnostics::default();
+    fn diagnostics(weights: &mut weight::Weights) -> counter_diag::Diagnostics {
+        let mut diagnostics = counter_diag::Diagnostics::default();
         weights.drain_into(&mut diagnostics);
         diagnostics
     }
@@ -705,11 +705,11 @@ mod tests {
         let diag = diagnostics(&mut weights);
         assert_eq!(
             (
-                diag.nan_weights,
-                diag.infinite_weights,
-                diag.above_ceiling,
-                diag.non_finite_reset,
-                diag.clamped,
+                diag.pricing.nan_weights,
+                diag.pricing.infinite_weights,
+                diag.pricing.above_ceiling,
+                diag.pricing.non_finite_reset,
+                diag.pricing.clamped,
             ),
             (1, 1, 1, 2, 1)
         );
@@ -741,7 +741,11 @@ mod tests {
         assert_eq!(weights.values().get(1).copied(), Some(floor));
         let diag = diagnostics(&mut weights);
         assert_eq!(
-            (diag.floor_binds, diag.clamped, diag.non_finite_reset),
+            (
+                diag.pricing.floor_binds,
+                diag.pricing.clamped,
+                diag.pricing.non_finite_reset
+            ),
             (1, 1, 0)
         );
     }
@@ -888,9 +892,15 @@ mod tests {
         );
         assert_eq!(clamp.weight(3.5, &mut tally), 3.5);
 
-        let mut diagnostics = counter::Diagnostics::default();
+        let mut diagnostics = counter_diag::Diagnostics::default();
         tally.drain_into(&mut diagnostics);
-        assert_eq!((diagnostics.non_finite_reset, diagnostics.clamped), (2, 2));
+        assert_eq!(
+            (
+                diagnostics.pricing.non_finite_reset,
+                diagnostics.pricing.clamped
+            ),
+            (2, 2)
+        );
 
         for bad in [0.0, -0.0, -1.0, f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
             let sanitized = tally::Clamp::new(bad);
@@ -990,11 +1000,17 @@ mod tests {
         let _ = dse.refresh(pos1, &exact, tolerances).unwrap();
         assert_eq!(dse.get(pos0).unwrap(), 5.0);
         assert_eq!(dse.get(pos1).unwrap(), 5.0);
-        let mut diagnostics = counter::Diagnostics::default();
+        let mut diagnostics = counter_diag::Diagnostics::default();
         dse.drain_into(&mut diagnostics);
-        assert_eq!(diagnostics.leaving_high, 1);
-        assert_eq!(diagnostics.leaving_low, 1);
-        assert_eq!((diagnostics.clamped, diagnostics.non_finite_reset), (0, 0));
+        assert_eq!(diagnostics.devex.leaving_high, 1);
+        assert_eq!(diagnostics.devex.leaving_low, 1);
+        assert_eq!(
+            (
+                diagnostics.pricing.clamped,
+                diagnostics.pricing.non_finite_reset
+            ),
+            (0, 0)
+        );
 
         // Extreme norms clamp cleanly to [floor, WEIGHT_CEILING] and reset overflow/NaN to 1.0.
         let tiny = rho(&[(0, 1e-200)]);
@@ -1013,10 +1029,10 @@ mod tests {
         let _ = dse.refresh(pos0, &nan, tolerances).unwrap();
         assert_eq!(dse.get(pos0).unwrap(), 1.0);
 
-        let mut extremes = counter::Diagnostics::default();
+        let mut extremes = counter_diag::Diagnostics::default();
         dse.drain_into(&mut extremes);
-        assert_eq!(extremes.clamped, 2);
-        assert_eq!(extremes.non_finite_reset, 2);
+        assert_eq!(extremes.pricing.clamped, 2);
+        assert_eq!(extremes.pricing.non_finite_reset, 2);
 
         // Under Devex, refresh measures diagnostics only and never overwrites the reference weight.
         let mut devex = weight::Weights::new((4, 0), pricing::Mode::Devex);

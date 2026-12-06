@@ -486,6 +486,7 @@ impl fmt::Display for Decimal {
 }
 
 /// Errors returned while parsing or shifting a [`Decimal`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// Input text is not a valid decimal literal.

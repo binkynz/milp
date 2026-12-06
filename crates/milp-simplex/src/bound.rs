@@ -23,8 +23,9 @@ pub(crate) mod vertex;
 use std::fmt;
 
 use milp_core::domain;
+use milp_exact::value;
 
-use crate::{certificate, column, exact, invariant, model, row, scale, slot};
+use crate::{certificate, column, invariant, model, row, scale, slot};
 
 /// Errors returned when tightening, restricting, or relaxing bounds on an engine.
 #[non_exhaustive]
@@ -82,7 +83,7 @@ pub enum Error {
 #[must_use]
 #[derive(Clone, Copy)]
 pub struct Safe {
-    value: exact::Value,
+    value: value::Value,
     binding: certificate::Binding,
 }
 
@@ -94,12 +95,12 @@ pub struct Multiplier {
 }
 
 impl Safe {
-    pub(crate) fn new(value: exact::Value, binding: certificate::Binding) -> Safe {
+    pub(crate) fn new(value: value::Value, binding: certificate::Binding) -> Safe {
         Safe { value, binding }
     }
 
     /// Returns the exact rational lower bound value.
-    pub fn value(&self) -> exact::Value {
+    pub fn value(&self) -> value::Value {
         self.value
     }
 
@@ -160,17 +161,17 @@ impl Multiplier {
 #[must_use]
 #[derive(Clone, Copy)]
 pub struct Reduced {
-    value: exact::Value,
+    value: value::Value,
     binding: certificate::Binding,
 }
 
 impl Reduced {
-    pub(crate) fn new(value: exact::Value, binding: certificate::Binding) -> Reduced {
+    pub(crate) fn new(value: value::Value, binding: certificate::Binding) -> Reduced {
         Reduced { value, binding }
     }
 
     /// Returns the exact reduced cost value in model units.
-    pub fn value(&self) -> exact::Value {
+    pub fn value(&self) -> value::Value {
         self.value
     }
 

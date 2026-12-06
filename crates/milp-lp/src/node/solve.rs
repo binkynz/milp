@@ -28,16 +28,14 @@ impl node::NodeLp {
         cancel: Option<&AtomicBool>,
     ) -> Result<node::NodeOutcome, node::NodeError> {
         let before = self.runtime.engine.counters();
-        let simplex_req = simplex_solve::Request {
-            budget: simplex_solve::Budget {
-                pivots: simplex_solve::Pivots::new(request.pivot_limit.get()),
-            },
-            cutoff: request.cutoff,
-            bound: match request.bound_policy {
-                node::BoundEvaluationPolicy::Each => simplex_solve::Bound::Each,
-                node::BoundEvaluationPolicy::OnDemand => simplex_solve::Bound::Asked,
-            },
-        };
+        let simplex_req = simplex_solve::Request::new(simplex_solve::Budget::new(
+            simplex_solve::Pivots::new(request.pivot_limit.get()),
+        ))
+        .with_cutoff(request.cutoff)
+        .with_bound(match request.bound_policy {
+            node::BoundEvaluationPolicy::Each => simplex_solve::Bound::Each,
+            node::BoundEvaluationPolicy::OnDemand => simplex_solve::Bound::Asked,
+        });
         let classified = {
             let raw = self
                 .runtime
@@ -172,6 +170,11 @@ fn classify_outcome_parts(
                 safe_value,
             })
         }
+        _ => Ok(node::NodeOutcome::Unsolved {
+            cause: node::NodeUnsolvedCause::Numerical,
+            safe_bound: None,
+            safe_value: None,
+        }),
     }
 }
 
@@ -218,14 +221,10 @@ pub(crate) fn build_node_settings(
         simplex_settings::DualRules::default().refactor
     };
 
-    simplex_settings::Settings {
-        dual: simplex_settings::DualRules {
-            scaling,
-            refactor,
-            ..simplex_settings::DualRules::default()
-        },
-        ..simplex_settings::Settings::default()
-    }
+    let mut settings = simplex_settings::Settings::default();
+    settings.dual.scaling = scaling;
+    settings.dual.refactor = refactor;
+    settings
 }
 
 pub(crate) fn map_tightened(t: simplex_bound::Tightened) -> solver::Tightened {

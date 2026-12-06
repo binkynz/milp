@@ -2,8 +2,9 @@
 //!
 //! An unbounded edge read exactly from the basis the engine stands at, because over steering boxes the engine always ends at a vertex and the edge out of it along a ray candidate is the direction that candidate names.
 
+use milp_exact::{integer, wide};
+
 use crate::bound::{effort, kernel};
-use crate::exact::{integer, wide};
 use crate::index::Key as _;
 use crate::{basis, column, engine, slot};
 

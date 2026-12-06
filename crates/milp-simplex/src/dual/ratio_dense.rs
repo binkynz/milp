@@ -340,7 +340,7 @@ impl breakpoint::Breakpoints {
         }
         filter.eligible += eligible_mask.count_ones() as usize;
         if skipped {
-            filter.skipped = true;
+            filter.skip = collect::FilterSkip::SkippedSome;
         }
         let slow = hidden_mask | push_mask;
         if slow == 0 {
@@ -370,7 +370,7 @@ impl breakpoint::Breakpoints {
             at: "breakpoint::collect",
         };
         let dual_tol = limits.dual();
-        let mut skipped = filter.skipped;
+        let mut skip = filter.skip;
         let mut thresh = filter.thresh;
         while active != 0 {
             let bit = active.trailing_zeros();
@@ -389,7 +389,7 @@ impl breakpoint::Breakpoints {
             }
             let d = *d_chunk.get(lane).ok_or(missing)?;
             if BOUNDED && side_f * d > thresh * directed.abs() {
-                skipped = true;
+                skip = collect::FilterSkip::SkippedSome;
                 continue;
             }
             let bounds = *scaled.get(idx).ok_or(missing)?;
@@ -406,7 +406,7 @@ impl breakpoint::Breakpoints {
                 width: bounds.upper - bounds.lower,
             });
         }
-        filter.skipped = skipped;
+        filter.skip = skip;
         Ok(())
     }
 
@@ -538,7 +538,7 @@ impl breakpoint::Breakpoints {
         let pivot_tol = limits.pivot();
         let mut thresh = filter.thresh;
         let mut eligible = filter.eligible;
-        let mut skipped = filter.skipped;
+        let mut skip = filter.skip;
         while dir_mask != 0 {
             let bit = dir_mask.trailing_zeros();
             dir_mask &= dir_mask - 1;
@@ -558,7 +558,7 @@ impl breakpoint::Breakpoints {
             eligible += 1;
             let d = *d_chunk.get(lane).ok_or(missing)?;
             if BOUNDED && d > thresh * directed {
-                skipped = true;
+                skip = collect::FilterSkip::SkippedSome;
                 continue;
             }
             let bounds = *scaled.get(idx).ok_or(missing)?;
@@ -576,7 +576,7 @@ impl breakpoint::Breakpoints {
             });
         }
         filter.eligible = eligible;
-        filter.skipped = skipped;
+        filter.skip = skip;
         Ok(())
     }
 
@@ -608,7 +608,7 @@ impl breakpoint::Breakpoints {
             filter.eligible += 1;
             let d = *reduced.get(idx).ok_or(missing)?;
             if BOUNDED && d > filter.thresh * directed {
-                filter.skipped = true;
+                filter.skip = collect::FilterSkip::SkippedSome;
                 continue;
             }
             let bounds = *scaled.get(idx).ok_or(missing)?;

@@ -6,5 +6,5 @@ error[E0624]: associated function `new` is private
   |
  ::: src/bound.rs
   |
-  |     pub(crate) fn new(value: exact::Value, binding: certificate::Binding) -> Reduced {
+  |     pub(crate) fn new(value: value::Value, binding: certificate::Binding) -> Reduced {
   |     -------------------------------------------------------------------------------- private associated function defined here

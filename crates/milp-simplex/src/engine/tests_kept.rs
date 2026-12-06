@@ -139,7 +139,7 @@ fn the_kept_rows_follow_a_repaired_factorisation() {
     });
 
     engine.load(&snapshot).unwrap();
-    assert_eq!(engine.counters().rebuilds.repaired, 1);
+    assert_eq!(engine.counters().rebuilds.numerical.repaired, 1);
     kept_rows_agree(&engine, "repair");
     let found = optimum(&mut engine);
 

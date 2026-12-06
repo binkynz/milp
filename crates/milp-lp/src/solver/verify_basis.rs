@@ -139,14 +139,18 @@ pub(crate) fn reconstruct_basis_exact(
         return verified_optimal_from_check(primal_check, duals_min, reduced_costs_min);
     }
 
-    let Some((primal_rhs, primal_rows)) = build_nonbasic_rhs(
+    let Some(NonbasicRhs {
+        rhs: primal_rhs,
+        basic_rows: primal_rows,
+    }) = build_nonbasic_rhs(
         rows,
         &nonbasic_rows,
         &row_statuses,
         &col_to_basic,
         &nonbasic_vals,
         MatrixCollect::WithBasic,
-    ) else {
+    )
+    else {
         return verify::BasisCheck::InvalidBasis;
     };
     let dual_rhs: Vec<BigInt> = basic_cols
@@ -192,14 +196,17 @@ pub(crate) fn reconstruct_basis_exact(
         else {
             return verify::BasisCheck::InvalidBasis;
         };
-        let Some((steered_rhs, _)) = build_nonbasic_rhs(
+        let Some(NonbasicRhs {
+            rhs: steered_rhs, ..
+        }) = build_nonbasic_rhs(
             rows,
             &nonbasic_rows,
             &row_statuses,
             &col_to_basic,
             &steered_vals,
             MatrixCollect::RhsOnly,
-        ) else {
+        )
+        else {
             return verify::BasisCheck::InvalidBasis;
         };
         let Some(solved) = linear::solve_i64_scaled(
@@ -259,6 +266,11 @@ fn verified_optimal_from_check(
     verify::BasisCheck::Optimal(Box::new(opt))
 }
 
+struct NonbasicRhs {
+    rhs: Vec<BigInt>,
+    basic_rows: Vec<Vec<(u32, i64)>>,
+}
+
 fn build_nonbasic_rhs(
     rows: &[verify::RowView<'_>],
     nonbasic_rows: &[u32],
@@ -266,7 +278,7 @@ fn build_nonbasic_rhs(
     col_to_basic: &[u32],
     nonbasic_vals: &[i64],
     collect: MatrixCollect,
-) -> Option<(Vec<BigInt>, Vec<Vec<(u32, i64)>>)> {
+) -> Option<NonbasicRhs> {
     let want_basic = matches!(collect, MatrixCollect::WithBasic);
     let mut primal_rhs = Vec::with_capacity(nonbasic_rows.len());
     let mut primal_rows = if want_basic {
@@ -324,5 +336,8 @@ fn build_nonbasic_rhs(
         });
     }
 
-    Some((primal_rhs, primal_rows))
+    Some(NonbasicRhs {
+        rhs: primal_rhs,
+        basic_rows: primal_rows,
+    })
 }

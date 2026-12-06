@@ -87,7 +87,7 @@ impl<'a> Profile<'a> {
                 .get(slot::Row::from_slot(slot))
                 .and_then(|c| {
                     let steering = c.steering();
-                    if steering.lower && steering.upper {
+                    if steering.lower.is_steering() && steering.upper.is_steering() {
                         // Keep logicals basic in doubly-free rows.
                         None
                     } else if !steering.any() && c.lower() == c.upper() {
@@ -129,9 +129,9 @@ impl<'a> Profile<'a> {
                     if bounds.lower() == bounds.upper() {
                         // Fixed columns always belong nonbasic, even when flagged as steering.
                         None
-                    } else if steering.lower && steering.upper {
+                    } else if steering.lower.is_steering() && steering.upper.is_steering() {
                         Some(0)
-                    } else if steering.lower ^ steering.upper {
+                    } else if steering.lower.is_steering() ^ steering.upper.is_steering() {
                         Some(1)
                     } else {
                         Some(2)
@@ -330,23 +330,11 @@ mod tests {
     fn crash_prefers_free_and_skips_fixed_steered_columns() {
         let mut builder = builder::Builder::new();
         let x0 = builder
-            .steered(
-                fixture::bounds(1, 1),
-                column::Steering {
-                    lower: true,
-                    upper: true,
-                },
-            )
+            .steered(fixture::bounds(1, 1), column::Steering::BOTH)
             .unwrap();
         let x1 = builder.column(fixture::bounds(0, 5)).unwrap();
         let x2 = builder
-            .steered(
-                fixture::bounds(-100, 100),
-                column::Steering {
-                    lower: true,
-                    upper: true,
-                },
-            )
+            .steered(fixture::bounds(-100, 100), column::Steering::BOTH)
             .unwrap();
         builder
             .row(
@@ -413,7 +401,7 @@ mod tests {
         };
         let mut tri_engine = engine::Engine::new(Arc::clone(&built), tri_settings);
         // Before solve: unweighed provenance is honest, never exact unit weights, and 0 upkeep.
-        assert_eq!(tri_engine.counters().touched.price, 0);
+        assert_eq!(tri_engine.counters().touched.linear.price, 0);
         assert_eq!(
             tri_engine.dual().pricing().weights().provenance(),
             weight::Provenance::Unweighed
@@ -579,12 +567,12 @@ mod tests {
         }
         assert_eq!(crashed.counters().solves, 2);
         assert_eq!(
-            crashed.counters().touched.factor,
-            crashed.diagnostics().factor
+            crashed.counters().touched.linear.factor,
+            crashed.diagnostics().algebra.factor
         );
         assert_eq!(
-            crashed.counters().touched.eliminated,
-            crashed.diagnostics().eliminated
+            crashed.counters().touched.passes.eliminated,
+            crashed.diagnostics().algebra.eliminated
         );
         assert!(crashed.multipliers().is_none());
     }

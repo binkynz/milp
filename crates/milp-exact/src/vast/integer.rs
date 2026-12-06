@@ -28,7 +28,7 @@ impl integer::Integer for super::Vast {
         super::Vast {
             limbs,
             len: len as u8,
-            neg: neg && len != 0,
+            sign: super::Sign::from_negative(neg && len != 0),
         }
     }
 
@@ -40,7 +40,7 @@ impl integer::Integer for super::Vast {
             return None;
         }
         let low = <[u64; 6]>::try_from(self.limbs.get(..6)?).ok()?;
-        if !self.neg {
+        if !self.sign.is_negative() {
             return (low[5] >> 63 == 0).then(|| wide::Wide::from_limbs(low));
         }
         if low[5] > (1_u64 << 63)
@@ -68,7 +68,7 @@ impl integer::Integer for super::Vast {
             return None;
         }
         let mag = u128::from(self.limbs[0]) | (u128::from(self.limbs[1]) << 64);
-        if !self.neg {
+        if !self.sign.is_negative() {
             return i128::try_from(mag).ok();
         }
         if mag == (1_u128 << 127) {
@@ -79,12 +79,12 @@ impl integer::Integer for super::Vast {
 
     #[inline]
     fn is_negative(&self) -> bool {
-        self.neg
+        self.sign.is_negative()
     }
 
     #[inline]
     fn signum(&self) -> Ordering {
-        if self.neg {
+        if self.sign.is_negative() {
             Ordering::Less
         } else if self.len == 0 {
             Ordering::Equal
@@ -95,12 +95,12 @@ impl integer::Integer for super::Vast {
 
     #[inline]
     fn checked_add(&self, other: &super::Vast) -> Option<super::Vast> {
-        self.add_signed(other, other.neg)
+        self.add_signed(other, other.sign.is_negative())
     }
 
     #[inline]
     fn checked_sub(&self, other: &super::Vast) -> Option<super::Vast> {
-        self.add_signed(other, !other.neg)
+        self.add_signed(other, !other.sign.is_negative())
     }
 
     #[inline]
@@ -114,7 +114,7 @@ impl integer::Integer for super::Vast {
         Some(super::Vast {
             limbs: self.limbs,
             len: self.len,
-            neg: !self.neg,
+            sign: self.sign.negated(),
         })
     }
 
@@ -124,7 +124,7 @@ impl integer::Integer for super::Vast {
         if used_first == 0 || used_second == 0 {
             return Some(super::Vast::ZERO);
         }
-        let negative = self.neg != other.neg;
+        let negative = self.sign != other.sign;
         if used_first == 1 && used_second == 1 {
             let total = u128::from(self.limbs[0]) * u128::from(other.limbs[0]);
             let lo = total as u64;
@@ -135,7 +135,7 @@ impl integer::Integer for super::Vast {
             return Some(super::Vast {
                 limbs,
                 len: if hi != 0 { 2 } else { 1 },
-                neg: negative,
+                sign: super::Sign::from_negative(negative),
             });
         }
         if used_first + used_second - 2 >= super::LIMBS {
@@ -165,7 +165,7 @@ impl integer::Integer for super::Vast {
         if used_first == 0 || factor == 0 {
             return Some(super::Vast::ZERO);
         }
-        let negative = self.neg != (factor < 0);
+        let negative = self.sign.is_negative() != (factor < 0);
         let mag = factor.unsigned_abs();
         let lo = mag as u64;
         let hi = (mag >> 64) as u64;
@@ -179,7 +179,7 @@ impl integer::Integer for super::Vast {
             return Some(super::Vast {
                 limbs,
                 len: if p_hi != 0 { 2 } else { 1 },
-                neg: negative,
+                sign: super::Sign::from_negative(negative),
             });
         }
         let other = super::Vast::from_i128(factor);
@@ -198,7 +198,7 @@ impl integer::Integer for super::Vast {
         }
         let (shifted, len) =
             limb::Limbs::shift_left_within(&self.limbs, usize::from(self.len), bits);
-        super::Vast::from_mag(shifted, len, self.neg)
+        super::Vast::from_mag(shifted, len, self.sign.is_negative())
     }
 
     fn wrapping_mul(&self, other: &super::Vast) -> super::Vast {
@@ -239,7 +239,7 @@ impl integer::Integer for super::Vast {
         if len == 0 {
             return super::Vast::ZERO;
         }
-        if self.neg != other.neg {
+        if self.sign != other.sign {
             limb::Limbs::negate_low(&mut limbs, words);
             if rem != 0
                 && let Some(top) = limbs.get_mut(words - 1)
@@ -251,7 +251,7 @@ impl integer::Integer for super::Vast {
         super::Vast {
             limbs,
             len: len as u8,
-            neg: false,
+            sign: super::Sign::NonNegative,
         }
     }
 
@@ -281,7 +281,7 @@ impl integer::Integer for super::Vast {
         super::Vast {
             limbs,
             len: len as u8,
-            neg: false,
+            sign: super::Sign::NonNegative,
         }
     }
 
@@ -290,7 +290,7 @@ impl integer::Integer for super::Vast {
         if bits == 0 || bits >= super::Vast::BITS {
             return self.low(bits);
         }
-        let mut low = if self.neg || self.bit_length() > bits {
+        let mut low = if self.sign.is_negative() || self.bit_length() > bits {
             self.low(bits)
         } else {
             *self
@@ -315,7 +315,7 @@ impl integer::Integer for super::Vast {
         super::Vast {
             limbs: low.limbs,
             len: len as u8,
-            neg: len != 0,
+            sign: super::Sign::from_negative(len != 0),
         }
     }
 
@@ -342,7 +342,7 @@ impl integer::Integer for super::Vast {
             return *self;
         }
         if bits >= super::Vast::BITS {
-            return if self.neg {
+            return if self.sign.is_negative() {
                 super::Vast::from_i128(-1)
             } else {
                 super::Vast::ZERO
@@ -350,7 +350,7 @@ impl integer::Integer for super::Vast {
         }
         let (mut shifted, mut len, dropped) =
             limb::Limbs::shift_right_unsigned(&self.limbs, usize::from(self.len), bits);
-        if self.neg && dropped {
+        if self.sign.is_negative() && dropped {
             let mut carry = true;
             for limb in shifted.iter_mut().take(len) {
                 let (sum, over) = limb.overflowing_add(u64::from(carry));
@@ -368,7 +368,7 @@ impl integer::Integer for super::Vast {
         super::Vast {
             limbs: shifted,
             len: len as u8,
-            neg: self.neg && len != 0,
+            sign: super::Sign::from_negative(self.sign.is_negative() && len != 0),
         }
     }
 
@@ -406,7 +406,7 @@ impl integer::Integer for super::Vast {
     // Floor of self / divisor for self ≥ 0 and divisor > 0, by binary long division from the
     // numerator's highest bit.
     fn divide(&self, divisor: &super::Vast) -> Option<super::Vast> {
-        if self.neg || divisor.signum() != Ordering::Greater {
+        if self.sign.is_negative() || divisor.signum() != Ordering::Greater {
             return None;
         }
         if self.len == 0 {
@@ -478,14 +478,14 @@ impl integer::Integer for super::Vast {
         }
         let (out, q_len) =
             limb::Limbs::exact_div_odd_u64(&self.limbs, usize::from(self.len), divisor, inv)?;
-        super::Vast::from_mag(out, q_len, self.neg)
+        super::Vast::from_mag(out, q_len, self.sign.is_negative())
     }
 
     #[inline]
     fn low_u64(&self) -> u64 {
         if self.len == 0 {
             0
-        } else if !self.neg {
+        } else if !self.sign.is_negative() {
             self.limbs[0]
         } else {
             self.limbs[0].wrapping_neg()
@@ -523,7 +523,7 @@ impl integer::Integer for super::Vast {
             } else {
                 acc as u64
             };
-            if self.neg && rest != 0 {
+            if self.sign.is_negative() && rest != 0 {
                 rest = integer::MERSENNE_61 - rest;
             }
             return rest;
@@ -537,7 +537,7 @@ impl integer::Integer for super::Vast {
             .fold(0_u128, |rest, &limb| {
                 ((rest << 64) | u128::from(limb)) % modulus
             });
-        let rest = if self.neg {
+        let rest = if self.sign.is_negative() {
             (modulus - rest) % modulus
         } else {
             rest

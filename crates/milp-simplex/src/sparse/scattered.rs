@@ -16,9 +16,15 @@ pub(crate) struct Scattered<I> {
     member: bitmap::Bitmap,
     index: Vec<I>,
     dense_count: usize,
-    member_used: bool,
+    member_state: MemberBitmap,
     tracking: Index,
     pattern: Pattern,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemberBitmap {
+    Clear,
+    Populated,
 }
 
 impl<I: PartialEq> PartialEq for Scattered<I> {
@@ -67,7 +73,7 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
             member: bitmap::Bitmap::new(size),
             index: Vec::new(),
             dense_count: 0,
-            member_used: false,
+            member_state: MemberBitmap::Clear,
             tracking: Index::Exact,
             pattern: Pattern::Tidy,
         }
@@ -120,7 +126,7 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
         } else {
             self.value.fill(0.0);
         }
-        if self.member_used {
+        if self.member_state == MemberBitmap::Populated {
             if self.tracking == Index::Exact && self.index.len() < self.member.words() {
                 for key in &self.index {
                     self.member.remove(Scattered::<I>::bit(*key));
@@ -128,7 +134,7 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
             } else {
                 self.member.clear();
             }
-            self.member_used = false;
+            self.member_state = MemberBitmap::Clear;
         }
 
         self.index.clear();
@@ -185,7 +191,7 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
         if self.member.insert(Scattered::<I>::bit(key)) {
             self.index.push(key);
         }
-        self.member_used = true;
+        self.member_state = MemberBitmap::Populated;
         *value += delta;
         self.pattern = Pattern::Dirty;
         Ok(())
@@ -209,7 +215,7 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
         self.pattern = Pattern::Dirty;
         if !keys.is_empty() {
             self.restore_member();
-            self.member_used = true;
+            self.member_state = MemberBitmap::Populated;
         }
         let slot_values = &mut self.value;
         let member = &mut self.member;
@@ -228,17 +234,14 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
     pub(crate) fn sparse_parts_mut(&mut self) -> (&mut [f64], &mut bitmap::Bitmap, &mut Vec<I>) {
         self.restore_member();
         self.pattern = Pattern::Dirty;
-        self.member_used = true;
+        self.member_state = MemberBitmap::Populated;
         (&mut self.value, &mut self.member, &mut self.index)
     }
 
     // Borrows values and the sparse index on a cleared vector whose caller writes unique keys
     // without touching the membership bitmap (`Index::Listed`).
     pub(crate) fn listed_parts_mut(&mut self) -> (&mut [f64], &mut Vec<I>) {
-        if self.member_used {
-            self.member.clear();
-            self.member_used = false;
-        }
+        self.clear_member_bitmap();
         self.dense_count = 0;
         self.tracking = Index::Listed;
         self.pattern = Pattern::Dirty;
@@ -264,7 +267,7 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
         if newly_marked {
             self.index.push(key);
         }
-        self.member_used = true;
+        self.member_state = MemberBitmap::Populated;
         *value += delta;
         self.pattern = Pattern::Dirty;
         Ok(newly_marked)
@@ -289,7 +292,7 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
         }
         *slot = value;
         self.member.insert(Scattered::<I>::bit(key));
-        self.member_used = true;
+        self.member_state = MemberBitmap::Populated;
         self.index.push(key);
         Ok(())
     }
@@ -318,10 +321,7 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
     #[inline]
     pub(crate) fn mark_zeroed(&mut self) {
         debug_assert!(self.value.iter().all(|v| v.to_bits() == 0));
-        if self.member_used {
-            self.member.clear();
-            self.member_used = false;
-        }
+        self.clear_member_bitmap();
         self.index.clear();
         self.dense_count = 0;
         self.tracking = Index::Exact;
@@ -367,7 +367,7 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
                     }
                 } else if !other.index.is_empty() {
                     self.index.extend_from_slice(&other.index);
-                    self.member_used = true;
+                    self.member_state = MemberBitmap::Populated;
                     self.pattern = Pattern::Dirty;
                     for &key in &other.index {
                         let slot = key.slot();
@@ -409,12 +409,24 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
     }
 
     #[inline]
+    fn clear_member_bitmap(&mut self) {
+        if self.member_state == MemberBitmap::Populated {
+            self.member.clear();
+            self.member_state = MemberBitmap::Clear;
+        }
+    }
+
+    #[inline]
     fn restore_member(&mut self) {
         if self.tracking == Index::Listed {
             for &key in &self.index {
                 self.member.insert(Scattered::<I>::bit(key));
             }
-            self.member_used = !self.index.is_empty();
+            self.member_state = if self.index.is_empty() {
+                MemberBitmap::Clear
+            } else {
+                MemberBitmap::Populated
+            };
             self.tracking = Index::Exact;
         }
     }
@@ -508,7 +520,11 @@ impl<I: index::Key + Ord> Scattered<I> {
                 }
                 base = base.saturating_add(bitmap::Bitmap::BITS);
             }
-            self.member_used = !self.index.is_empty();
+            self.member_state = if self.index.is_empty() {
+                MemberBitmap::Clear
+            } else {
+                MemberBitmap::Populated
+            };
             self.dense_count = 0;
             self.tracking = Index::Exact;
         }
@@ -531,10 +547,7 @@ impl<I: index::Key + Ord> Scattered<I> {
     // Rebuilds a sorted `Index::Listed` key list from a dense vector whose entries are already
     // zeroed below tolerance (so every nonzero bit pattern is kept), without populating `member`.
     pub(crate) fn rebuild_listed_from_tidy_dense(&mut self) {
-        if self.member_used {
-            self.member.clear();
-            self.member_used = false;
-        }
+        self.clear_member_bitmap();
         self.index.clear();
         let mut base = 0_u32;
         let (chunks, rem) = self.value.as_chunks::<8>();
@@ -580,10 +593,7 @@ impl<I: index::Key + Ord> Scattered<I> {
             self.tidy();
             return;
         }
-        if self.member_used {
-            self.member.clear();
-            self.member_used = false;
-        }
+        self.clear_member_bitmap();
         let zero_bits = tolerance::ZERO.to_bits();
         self.index.clear();
         if self.value.len() <= 32_768 {
@@ -635,10 +645,7 @@ impl<I: index::Key + Ord> Scattered<I> {
             self.tidy();
             return;
         }
-        if self.member_used {
-            self.member.clear();
-            self.member_used = false;
-        }
+        self.clear_member_bitmap();
         let zero_bits = tolerance::ZERO.to_bits();
         let index_limit = self.value.len().saturating_mul(3) / 4;
         self.index.clear();
@@ -696,10 +703,7 @@ impl<I: index::Key + Ord> Scattered<I> {
 
     // Prepares an untidy dense vector for a dense-only fused tidy-and-scan pass.
     pub(crate) fn begin_dense_only_tidy(&mut self) -> &mut [f64] {
-        if self.member_used {
-            self.member.clear();
-            self.member_used = false;
-        }
+        self.clear_member_bitmap();
         self.index.clear();
         &mut self.value
     }

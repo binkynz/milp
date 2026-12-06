@@ -1,6 +1,7 @@
 //! Test degenerate pivots against an objective anchored once and advanced by each pivot's gain, measure weight error at hash-picked positions so sampling is unbiased, and hold carried iterates in debug builds to a from-scratch audit.
 
 use crate::counter;
+use crate::counter::diagnostics as counter_diag;
 #[cfg(test)]
 use crate::dual::fault;
 use crate::dual::inverse;
@@ -14,7 +15,8 @@ use crate::index::Key as _;
 #[cfg(any(test, debug_assertions))]
 use crate::scale;
 use crate::sparse::scattered;
-use crate::{hash, invariant, slot, state, tolerance};
+use crate::state::partition;
+use crate::{invariant, slot, state, tolerance};
 
 // Diagnostics of the pivots themselves: the work of the x_B and d updates, a digest of the path,
 // and how many pivots barely moved the dual objective. The objective that test compares with is
@@ -66,7 +68,7 @@ impl Trace {
             entering.slot() as u64,
             step.to_bits(),
         ] {
-            self.path = hash::SplitMix::mix(self.path ^ value);
+            self.path = partition::SplitMix::mix(self.path ^ value);
         }
 
         let reference = match self.reference {
@@ -85,13 +87,13 @@ impl Trace {
     }
 
     // The path digest runs on; the counts start again.
-    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter::Diagnostics) {
+    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
         let add = |total: &mut u64, part: u64| *total = total.saturating_add(part);
-        add(&mut diagnostics.primal_update, self.primal_update);
-        add(&mut diagnostics.dual_update, self.dual_update);
-        add(&mut diagnostics.anchor, self.anchor);
-        add(&mut diagnostics.degenerate_pivots, self.degenerate);
-        diagnostics.path = self.path;
+        add(&mut diagnostics.algebra.primal_update, self.primal_update);
+        add(&mut diagnostics.algebra.dual_update, self.dual_update);
+        add(&mut diagnostics.algebra.anchor, self.anchor);
+        add(&mut diagnostics.algebra.degenerate_pivots, self.degenerate);
+        diagnostics.trace.path = self.path;
         *self = Trace {
             path: self.path,
             reference: self.reference,
@@ -154,7 +156,7 @@ impl Sample {
         }
 
         for draw in 0..tolerance::SAMPLE_POSITIONS {
-            let hash = hash::SplitMix::mix(tolerance::SAMPLE_SEED ^ pivots ^ draw);
+            let hash = partition::SplitMix::mix(tolerance::SAMPLE_SEED ^ pivots ^ draw);
             let slot = u32::try_from(hash % u64::from(self.rows)).unwrap_or(0);
             let position = slot::Position::from_slot(slot);
 
@@ -182,10 +184,10 @@ impl Sample {
         Ok(())
     }
 
-    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter::Diagnostics) {
-        diagnostics.sampled = diagnostics.sampled.saturating_add(self.sampled);
-        diagnostics.sample = diagnostics.sample.saturating_add(self.summed);
-        diagnostics.sample_error.absorb(&self.error);
+    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
+        diagnostics.search.sampled = diagnostics.search.sampled.saturating_add(self.sampled);
+        diagnostics.search.sample = diagnostics.search.sample.saturating_add(self.summed);
+        diagnostics.trace.sample_error.absorb(&self.error);
         self.sampled = 0;
         self.summed = 0;
         self.error = counter::Histogram::default();
@@ -451,7 +453,7 @@ mod tests {
             engine.solve(request).unwrap(),
             outcome::Outcome::Optimal(_)
         ));
-        assert!(engine.counters().carried_acceptances > before.carried_acceptances);
+        assert!(engine.counters().search.carried_acceptances > before.search.carried_acceptances);
 
         // Now verify Audit::carried directly when carried x_B and carried d differ from fresh by
         // the exact O(2^40 * eps) rounding that separate ±2^40 updates produce.

@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 
 use crate::counter;
+use crate::counter::diagnostics as counter_diag;
 use crate::dual::pivot;
 use crate::dual::{
     pricing_candidate as candidate, pricing_ranking as ranking, pricing_regime as regime,
@@ -28,6 +29,10 @@ impl Shortlist {
     const MAX_ENTRIES: usize = 256;
     const MIN_MAX_DIRTY: usize = 1024;
     const MIN_LISTED: u64 = 256;
+    const SCORE_MIN: f64 = 1.0e-290;
+    const SKIP_FACTOR: f64 = 0.5;
+    const EVICT_SAFETY: f64 = 0.55;
+    const TIE_REL_EPS: f64 = 1.0e-12;
 
     fn new(_rows: u32) -> Shortlist {
         Shortlist {
@@ -207,7 +212,7 @@ impl Selection {
         std::mem::take(&mut self.examined)
     }
 
-    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter::Diagnostics) {
+    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
         self.tally.drain_into(diagnostics);
     }
 
@@ -420,14 +425,14 @@ impl Selection {
             if collect_shortlist {
                 let skip_bound = if top_k.len() == Shortlist::LIMIT
                     && kth_floor.is_finite()
-                    && kth_floor >= 1.0e-290
+                    && kth_floor >= Shortlist::SCORE_MIN
                 {
-                    0.5 * kth_floor
+                    Shortlist::SKIP_FACTOR * kth_floor
                 } else {
                     0.0
                 };
                 if skip_bound > 0.0 && sq < skip_bound * weight {
-                    dropped_floor = dropped_floor.max(0.55 * kth_floor);
+                    dropped_floor = dropped_floor.max(Shortlist::EVICT_SAFETY * kth_floor);
                 } else {
                     let score = Choice::score(infeasibility, weight);
                     if score.is_finite() {
@@ -455,25 +460,26 @@ impl Selection {
                     }
                     best = Choice::better(best, position, var, (infeasibility, weight));
                     if let Some(top) = best {
-                        best_threshold = if top.score.is_finite() && top.score >= 1.0e-290 {
-                            top.score * (1.0 - 1e-12)
-                        } else {
-                            0.0
-                        };
+                        best_threshold =
+                            if top.score.is_finite() && top.score >= Shortlist::SCORE_MIN {
+                                top.score * (1.0 - Shortlist::TIE_REL_EPS)
+                            } else {
+                                0.0
+                            };
                     }
                 }
                 return Ok(true);
             }
 
-            // Guard the threshold check against subnormal scores or products where `1 - 1e-12`
+            // Guard the threshold check against subnormal scores or products where `1 - eps`
             // or `best_threshold * weight` can round back onto or above a tying candidate.
             let bound = best_threshold * weight;
             let below = best.is_some() && bound >= f64::MIN_POSITIVE && sq < bound;
             if !below {
                 best = Choice::better(best, position, var, (infeasibility, weight));
                 if let Some(top) = best {
-                    best_threshold = if top.score.is_finite() && top.score >= 1.0e-290 {
-                        top.score * (1.0 - 1e-12)
+                    best_threshold = if top.score.is_finite() && top.score >= Shortlist::SCORE_MIN {
+                        top.score * (1.0 - Shortlist::TIE_REL_EPS)
                     } else {
                         0.0
                     };
@@ -756,10 +762,10 @@ impl Tally {
         self.ties = self.ties.saturating_add(tie.count());
     }
 
-    fn drain_into(&mut self, diagnostics: &mut counter::Diagnostics) {
+    fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
         let tally = std::mem::take(self);
-        diagnostics.chuzr_ties = diagnostics.chuzr_ties.saturating_add(tally.ties);
-        diagnostics.infeasible.absorb(&tally.listed);
+        diagnostics.search.chuzr_ties = diagnostics.search.chuzr_ties.saturating_add(tally.ties);
+        diagnostics.trace.infeasible.absorb(&tally.listed);
     }
 }
 

@@ -22,6 +22,7 @@ use milp_exact::{decimal, number, rational};
 use crate::{model, raw};
 
 /// Whether integer-variable integrality is enforced during verification.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CheckMode {
     /// Enforce both linear constraints/bounds and integer-variable integrality.

@@ -3,7 +3,7 @@ use crate::model::{builder, fixture};
 use crate::slot;
 use crate::sparse::scattered;
 use crate::state::{cost, domain, partition, primal};
-use crate::{hash, model, scale, state, tolerance};
+use crate::{model, scale, state, tolerance};
 
 // Two unit columns in one row x0 + x1 in [0, 2], costs 3 and −4.
 fn model() -> model::Model {
@@ -252,7 +252,7 @@ fn box_changes_are_recorded_until_too_many_or_a_new_basis_lose_them() {
 fn the_sum_over_the_support_equals_the_full_sum() {
     let mut rng = 0x5eed_u64;
     let mut next = |bound: u32| {
-        rng = hash::SplitMix::mix(rng);
+        rng = partition::SplitMix::mix(rng);
         u32::try_from(rng % u64::from(bound)).unwrap()
     };
     let vars = 150;

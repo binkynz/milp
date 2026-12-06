@@ -9,7 +9,7 @@ use milp_simplex::engine::settings as simplex_settings;
 use milp_simplex::model as simplex_model;
 use milp_simplex::{
     column as simplex_column, engine as simplex_engine, outcome as simplex_outcome,
-    row as simplex_row, solve as simplex_solve, tolerance as simplex_tolerance,
+    row as simplex_row, solve as simplex_solve,
 };
 
 use crate::completion::{certify, reduce};
@@ -84,21 +84,21 @@ pub(crate) fn run_completion(
         }
     }
 
-    let (model, sim_cols, sim_rows, sim_lines) = match reduce::build_completion_model(&reduced) {
+    let reduce::CompletionModel {
+        model,
+        cols: sim_cols,
+        rows: sim_rows,
+        lines: sim_lines,
+    } = match reduce::build_completion_model(&reduced) {
         Ok(built) => built,
         Err(status) => return completion::CompletionResult::empty(status, 0, 0),
     };
 
-    let primary = simplex_settings::Settings {
-        dual: simplex_settings::DualRules {
-            raise: simplex_settings::Raise::Steps,
-            devex: simplex_settings::Devex::Account,
-            refactor: simplex_settings::Trigger::Amortised,
-            scaling: simplex_settings::Scaling::Equilibrated,
-            ..simplex_settings::DualRules::default()
-        },
-        ..simplex_settings::Settings::default()
-    };
+    let mut primary = simplex_settings::Settings::default();
+    primary.dual.raise = simplex_settings::Raise::Steps;
+    primary.dual.devex = simplex_settings::Devex::Account;
+    primary.dual.refactor = simplex_settings::Trigger::Amortised;
+    primary.dual.scaling = simplex_settings::Scaling::Equilibrated;
     let model = Arc::new(model);
     let cap = req.pivot_limit.map_or_else(
         || {
@@ -129,10 +129,8 @@ pub(crate) fn run_completion(
     {
         let mut strict = primary;
         strict.perturbation = simplex_settings::Perturbation::Off;
-        strict.tolerances.feasibility = simplex_tolerance::Feasibility {
-            primal: 1.0e-12,
-            dual: 1.0e-12,
-        };
+        strict.tolerances.feasibility.primal = 1.0e-12;
+        strict.tolerances.feasibility.dual = 1.0e-12;
         let second = run_simplex_attempt(
             &model,
             strict,
@@ -190,13 +188,10 @@ fn run_simplex_attempt(
         }
         let ask = pivots_rem.min(COMPLETION_CHUNK_PIVOTS);
         let chunk_before = eng.counters();
-        let req_solve = simplex_solve::Request {
-            budget: simplex_solve::Budget {
-                pivots: simplex_solve::Pivots::new(ask),
-            },
-            cutoff: None,
-            bound: simplex_solve::Bound::Asked,
-        };
+        let req_solve = simplex_solve::Request::new(simplex_solve::Budget::new(
+            simplex_solve::Pivots::new(ask),
+        ))
+        .with_bound(simplex_solve::Bound::Asked);
         enum ChunkOutcome {
             Done(SimplexStop),
             BudgetMore,
@@ -233,9 +228,7 @@ fn run_simplex_attempt(
                     _ => SimplexStop::Retry,
                 })
             }
-            Ok(simplex_outcome::Outcome::Cutoff(_) | simplex_outcome::Outcome::Unsolved(_)) => {
-                ChunkOutcome::Done(SimplexStop::Other)
-            }
+            Ok(_) => ChunkOutcome::Done(SimplexStop::Other),
         };
         let chunk_after = eng.counters();
         solver::record_counters(clock, chunk_before, chunk_after);

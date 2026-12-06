@@ -299,9 +299,7 @@ pub(super) fn from_raw(raw: &core_raw::RawModel) -> Result<mps::Mps, mps::MpsRaw
     })
 }
 
-fn resolve_raw_boxes(
-    model: &mps::Mps,
-) -> Result<Vec<(Option<decimal::Decimal>, Option<decimal::Decimal>)>, mps::MpsRawError> {
+fn resolve_raw_boxes(model: &mps::Mps) -> Result<Vec<mps::DecimalBounds>, mps::MpsRawError> {
     let mut boxes = model.boxes()?;
     let mut has_explicit_zero_lo = vec![false; model.columns().len()];
     let mut has_neg_up_after_explicit_zero = vec![false; model.columns().len()];

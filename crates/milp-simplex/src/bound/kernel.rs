@@ -7,8 +7,9 @@
 //! - Erwin H. Bareiss (1968). Sylvester's identity and multistep integer-preserving Gaussian elimination. Mathematics of Computation 22(103):565-578.
 //! - Jacques Hadamard (1893). Résolution d'une question relative aux déterminants. Bulletin des Sciences Mathématiques 17:240-246.
 
+use milp_exact::integer;
+
 use crate::bound::{effort, kernel_screen as screen};
-use crate::exact::integer;
 
 // The dense part of the correction's system that no singleton peels off, solved exactly. The
 // right-hand sides are brought to integers over their common denominator, and every entry after
@@ -28,8 +29,10 @@ pub(crate) const LARGEST: u64 = 1 << 23;
 // of the matrix built, read by the checks or copied with its pivot row as an integer
 // operation, the residues' steps as scanned entries, and each entry an elimination step
 // updated as the kernel's own.
+pub(crate) type Equation<I> = (Vec<(u32, i64)>, integer::Fraction<I>);
+
 pub(crate) fn solve<I: integer::Integer>(
-    rows: &[(Vec<(u32, i64)>, integer::Fraction<I>)],
+    rows: &[Equation<I>],
     columns: u32,
     (allowance, effort): (&mut u64, &mut effort::Effort),
 ) -> Option<Vec<integer::Fraction<I>>> {
@@ -407,7 +410,7 @@ mod tests {
 
     // A dense n × n system of coefficients of 34 to 35 bits, from a fixed sequence, and
     // right-hand sides 1..=n: no singleton peels off it, and its minors grow about 35 bits a row.
-    fn dense<I: integer::Integer>(size: u32) -> Vec<(Vec<(u32, i64)>, integer::Fraction<I>)> {
+    fn dense<I: integer::Integer>(size: u32) -> Vec<super::Equation<I>> {
         let mut state = 0x2545_f491_4f6c_dd1d_u64;
         (0..size)
             .map(|row| {
@@ -567,8 +570,15 @@ mod tests {
         );
         // Two right-hand sides to the common denominator; six entries built and two pivot rows
         // copied of three; one row eliminated over three entries.
-        assert_eq!(eff.narrow(), (3, 2, 12));
-        assert_eq!(eff.wide(), (0, 0, 0));
+        assert_eq!(
+            eff.narrow(),
+            effort::WidthOps {
+                kernel: 3,
+                fraction: 2,
+                integer: 12,
+            }
+        );
+        assert_eq!(eff.wide(), effort::WidthOps::default());
         assert_eq!(eff.refusal(), Some(effort::Refusal::Contradiction));
 
         let mut untouched = effort::Effort::default();

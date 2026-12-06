@@ -8,13 +8,16 @@
 
 use std::sync::Arc;
 
+use milp_exact::value;
+
 use crate::bound::{correction, effort, evaluation, proof, shift};
+use crate::counter::diagnostics as counter_diag;
 use crate::engine::settings;
 use crate::index::Key as _;
 use crate::model::builder;
 use crate::{
-    certificate, column, counter, engine, exact, invariant, model, objective, outcome, row, scale,
-    slot, solve, state, term,
+    certificate, column, counter, engine, invariant, model, objective, outcome, row, scale, slot,
+    solve, state, term,
 };
 
 // A caller's request for a root or relaxation reading the correction refused: where it refused
@@ -48,8 +51,8 @@ impl Root {
         evaluated: &proof::Evaluated,
         (model, scaling, state): (&model::Model, &scale::Scaling, &state::State),
         (cap, binding): (solve::Pivots, certificate::Binding),
-        (counters, diagnostics): (&mut counter::Counters, &mut counter::Diagnostics),
-    ) -> Result<Option<exact::Value>, invariant::Error> {
+        (counters, diagnostics): (&mut counter::Counters, &mut counter_diag::Diagnostics),
+    ) -> Result<Option<value::Value>, invariant::Error> {
         self.forget();
         let shifts = evaluated
             .effort()
@@ -100,7 +103,9 @@ impl Root {
                 let steering = model.column_steering_in_force(boxes);
                 let free: Vec<u32> = (0_u32..)
                     .zip(steering.values())
-                    .filter(|(_, steering)| steering.lower && steering.upper)
+                    .filter(|(_, steering)| {
+                        steering.lower.is_steering() && steering.upper.is_steering()
+                    })
                     .map(|(column, _)| column)
                     .collect();
                 match shift::Projection::project(
@@ -328,15 +333,16 @@ impl Auxiliary {
                 continue;
             }
             let steering = range.steering();
-            let (lower, upper) = match (steering.lower, steering.upper) {
+            let (lower, upper) = match (steering.lower.is_steering(), steering.upper.is_steering())
+            {
                 (false, true) => (0, ymax),
                 (true, false) => (-ymax, 0),
                 _ => (-ymax, ymax),
             };
-            let open = column::Steering {
-                lower: lower < 0,
-                upper: upper > 0,
-            };
+            let open = column::Steering::of(
+                column::SideRole::from_steering(lower < 0),
+                column::SideRole::from_steering(upper > 0),
+            );
             let dual = built
                 .steered(column::Bounds::new(lower, upper).ok()?, open)
                 .ok()?;
@@ -345,7 +351,7 @@ impl Auxiliary {
                 let margin = built
                     .column(column::Bounds::new(0, row_margin).ok()?)
                     .ok()?;
-                let sign = if steering.upper { 1 } else { -1 };
+                let sign = if steering.upper.is_steering() { 1 } else { -1 };
                 built
                     .row(
                         term::Terms::from_values([(dual, sign), (margin, -1)]).ok()?,
@@ -376,7 +382,7 @@ impl Auxiliary {
                         .map(|dual| (dual, value))
                 })
                 .collect();
-            let range = match (steering.lower, steering.upper) {
+            let range = match (steering.lower.is_steering(), steering.upper.is_steering()) {
                 (true, true) => row::Range::Equal((cost as f64 / unit).round() as i64),
                 (false, true) => {
                     let margin = built

@@ -2,6 +2,7 @@
 
 use std::sync::atomic::AtomicBool;
 
+use crate::counter::{self, diagnostics as counter_diag};
 use crate::dual::{
     basis_fallback as fallback, basis_pivoting as pivoting, basis_verification as verification,
     inverse, iteration, pivot, pricing, pricing_weight, recompute, trace, trust, workspace,
@@ -9,7 +10,7 @@ use crate::dual::{
 use crate::engine::settings;
 use crate::factor::policy;
 use crate::state::{domain, primal};
-use crate::{basis, counter, cut, invariant, outcome, scale, slot, state, tolerance};
+use crate::{basis, cut, invariant, outcome, scale, slot, state, tolerance};
 
 // Everything keyed by basis position: the factored basis, the vectors solved against it, the
 // steepest-edge weights, the from-scratch recomputation that keeps x, y and d honest, how far
@@ -433,16 +434,15 @@ impl Basis {
     // The work done since the last call: the factor's solves and factorisations, PRICE, CHUZR
     // and the recomputations.
     pub(crate) fn take_touched(&mut self) -> counter::Touched {
-        counter::Touched {
-            price: self.workspace.take_priced(),
-            chuzr: self.pricing.take_examined(),
-            recomputed: self.recompute.take_passed(),
-            ..self.inverse.take_touched()
-        }
+        let mut touched = self.inverse.take_touched();
+        touched.linear.price = self.workspace.take_priced();
+        touched.linear.chuzr = self.pricing.take_examined();
+        touched.passes.recomputed = self.recompute.take_passed();
+        touched
     }
 
     // The diagnostics the factor and pricing recorded since the last call.
-    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter::Diagnostics) {
+    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
         self.inverse.drain_into(diagnostics);
         self.pricing.drain_into(diagnostics);
     }

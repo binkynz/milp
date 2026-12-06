@@ -75,7 +75,7 @@ impl engine::Engine {
     ///
     /// Built lazily on demand without adding to engine counters. Returns `None` if the last
     /// [`Engine::root_bound`](engine::Engine::root_bound) returned no bound, if engine state
-    /// changed since, or if any multiplier exceeds 384-bit [`crate::exact::Value`] limits.
+    /// changed since, or if any multiplier exceeds 384-bit [`milp_exact::value::Value`] limits.
     pub fn root_multipliers(&self) -> Option<(certificate::Binding, correction::Correction)> {
         self.proofs.root.multipliers(self.binding())
     }
@@ -176,7 +176,7 @@ impl engine::Engine {
 
     /// Like [`Engine::safe_bound`](engine::Engine::safe_bound), also returning the
     /// [`correction::Correction`] multipliers whenever a free-column correction yields multipliers
-    /// representable as 384-bit [`crate::exact::Value`]s (`None` for uncorrected bounds,
+    /// representable as 384-bit [`milp_exact::value::Value`]s (`None` for uncorrected bounds,
     /// wide-floored bounds, or wide-pass bounds whose multipliers exceed 384 bits).
     pub fn safe_bound_corrected(
         &mut self,

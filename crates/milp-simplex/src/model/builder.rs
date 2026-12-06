@@ -157,17 +157,15 @@ impl Builder<Objectives> {
         let rows = self.rows.into_ranges();
         let mode = self.objectives.mode();
 
-        model::Model {
-            steered: model::Model::any_steering(&steering, &rows),
-            mode,
+        model::Model::from_parts(
             columns,
             steering,
+            mode,
             rows,
-            objectives: self.objectives.into_lines(),
-            by_column,
+            self.objectives.into_lines(),
             by_row,
-            lineage: model::Lineage::fresh(),
-        }
+            by_column,
+        )
     }
 }
 

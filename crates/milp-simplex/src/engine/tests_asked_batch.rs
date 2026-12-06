@@ -128,7 +128,7 @@ fn a_bound_left_to_asking_is_the_one_each_chunk_reports() {
     assert_eq!(asked.counters(), eager.counters());
     let (once, never) = (eager.counters(), unasked.counters());
     assert_eq!(
-        once.touched.recomputed - never.touched.recomputed,
+        once.touched.passes.recomputed - never.touched.passes.recomputed,
         chunks * eager.model().pass().count()
     );
     assert_eq!(once.pivots, never.pivots);
@@ -421,7 +421,7 @@ fn a_batch_is_one_refactorisation_and_its_rows_exact_weights() {
             let mut single = solved("stress-15x25-p10-s1", settings);
             let rows = batch.model().rows();
             let (before, version) = (weights(&batch), batch.version());
-            let cuts = batch.counters().rebuilds.cut;
+            let cuts = batch.counters().rebuilds.routine.cut;
 
             let ids = batch
                 .append_rows(packing(&batch, count), crate::cut::Charge::Batch)
@@ -433,8 +433,11 @@ fn a_batch_is_one_refactorisation_and_its_rows_exact_weights() {
 
             assert_eq!(ids, singles);
             assert_eq!(batch.version(), version.following());
-            assert_eq!(batch.counters().rebuilds.cut, cuts + 1);
-            assert_eq!(single.counters().rebuilds.cut, cuts + u64::from(count));
+            assert_eq!(batch.counters().rebuilds.routine.cut, cuts + 1);
+            assert_eq!(
+                single.counters().rebuilds.routine.cut,
+                cuts + u64::from(count)
+            );
             assert_eq!(
                 batch.dual.debt(),
                 owed([
@@ -474,7 +477,7 @@ fn a_batch_is_one_refactorisation_and_its_rows_exact_weights() {
 fn a_refused_batch_names_its_row_and_changes_nothing() {
     let mut engine = tests::choose_three();
     assert_eq!(objective(&mut engine), 6.0);
-    let (version, cuts) = (engine.version(), engine.counters().rebuilds.cut);
+    let (version, cuts) = (engine.version(), engine.counters().rebuilds.routine.cut);
     let [first, second] = [column::Id::new(0), column::Id::new(1)];
 
     let refused = engine.append_rows(
@@ -502,7 +505,7 @@ fn a_refused_batch_names_its_row_and_changes_nothing() {
     );
     assert_eq!(engine.model().rows(), 1);
     assert_eq!(engine.version(), version);
-    assert_eq!(engine.counters().rebuilds.cut, cuts);
+    assert_eq!(engine.counters().rebuilds.routine.cut, cuts);
     assert!(engine.iterate().is_some());
     assert_eq!(objective(&mut engine), 6.0);
 }
@@ -564,7 +567,7 @@ fn a_batch_on_a_fresh_engine_waits_for_the_first_solve_to_factorise() {
         .unwrap();
 
     assert_eq!(ids, vec![row::Id::new(1), row::Id::new(2)]);
-    assert_eq!(engine.counters().rebuilds.cut, 0);
+    assert_eq!(engine.counters().rebuilds.routine.cut, 0);
     assert_eq!(engine.dual.debt(), owed([iteration::Work::entries(4)]));
     // x0 + x1 ≤ 1 and x1 + x2 ≤ 1 with three chosen: x1 = 0, x0 = x2 = 1 and one of x3, x4.
     assert_eq!(objective(&mut engine), 1.0 + 3.0 + 4.0);
@@ -725,22 +728,26 @@ fn the_counters_carry_the_factorisations_and_updates_the_diagnostics_measured() 
         let optimal = matches!(solved, outcome::Outcome::Optimal(_));
         let (touched, diagnostics) = (engine.counters().touched, engine.diagnostics());
 
-        assert_eq!(touched.factor, diagnostics.factor, "{}", instance.name);
         assert_eq!(
-            touched.update,
-            diagnostics.chuzc
-                + diagnostics.dse_update
-                + diagnostics.primal_update
-                + diagnostics.dual_update
-                + diagnostics.refresh
-                + diagnostics.devex,
+            touched.linear.factor, diagnostics.algebra.factor,
+            "{}",
+            instance.name
+        );
+        assert_eq!(
+            touched.linear.update,
+            diagnostics.algebra.chuzc
+                + diagnostics.pricing.dse_update
+                + diagnostics.algebra.primal_update
+                + diagnostics.algebra.dual_update
+                + diagnostics.pricing.refresh
+                + diagnostics.devex.devex,
             "{}",
             instance.name
         );
         if optimal && engine.counters().pivots > 0 {
-            assert!(touched.update > 0, "{}", instance.name);
+            assert!(touched.linear.update > 0, "{}", instance.name);
         }
-        factored += touched.factor;
+        factored += touched.linear.factor;
     }
 
     assert!(factored > 0);
@@ -760,22 +767,26 @@ fn the_counters_carry_the_eliminations_and_replacements_the_diagnostics_measured
         let (touched, diagnostics) = (engine.counters().touched, engine.diagnostics());
 
         assert_eq!(
-            touched.eliminated, diagnostics.eliminated,
+            touched.passes.eliminated, diagnostics.algebra.eliminated,
             "{}",
             instance.name
         );
-        assert_eq!(touched.replaced, diagnostics.replaced, "{}", instance.name);
+        assert_eq!(
+            touched.passes.replaced, diagnostics.algebra.replaced,
+            "{}",
+            instance.name
+        );
         assert_eq!(
             touched.solves(),
-            touched.ftran + touched.btran + touched.price,
+            touched.linear.ftran + touched.linear.btran + touched.linear.price,
             "{}",
             instance.name
         );
         if engine.counters().pivots > 0 {
-            assert!(touched.replaced > 0, "{}", instance.name);
+            assert!(touched.passes.replaced > 0, "{}", instance.name);
         }
-        eliminated += touched.eliminated;
-        replaced += touched.replaced;
+        eliminated += touched.passes.eliminated;
+        replaced += touched.passes.replaced;
     }
 
     assert!(eliminated > 0);

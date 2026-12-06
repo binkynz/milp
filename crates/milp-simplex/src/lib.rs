@@ -13,7 +13,7 @@
 //!   exact reduced cost ([`bound::Reduced`]), cutoff termination
 //!   ([`outcome::Outcome::Cutoff`]), and Farkas infeasibility certificate
 //!   ([`certificate::Farkas`]) is verified in exact multi-precision integer arithmetic
-//!   ([`exact::Value`]).
+//!   ([`milp_exact::value::Value`]).
 //! - **State-bound proofs.** Every proof carries a [`certificate::Binding`] pairing the
 //!   trail [`trail::Mark`] and row-set [`row::Version`] it holds for. Confirming a
 //!   stale binding via [`engine::Engine::confirm`] returns an error rather than accepting a stale
@@ -38,9 +38,9 @@
 //! | [`solution`], [`iterate`], [`tableau`], [`ray`] | Optimal [`solution::View`], stopped [`iterate::Iterate`], cut-separation [`tableau::Tableau`], and exact [`ray::Ray`] edges |
 //! | [`bound`] | Exact [`bound::Safe`] bounds, [`bound::Reduced`] costs, [`bound::correction::Correction`], [`bound::listing::Listing`], [`bound::deferred::Deferred`], and mutation enums |
 //! | [`certificate`] | Exact [`certificate::Farkas`] infeasibility proofs, [`certificate::Binding`], and confirmation errors |
-//! | [`exact`] | 384-bit rational [`exact::Value`] with exact rounding (`ceil`, `floor`, `exceeds`, `steps_within`) |
+//! | [`milp_exact`] | 384-bit rational [`milp_exact::value::Value`] with exact rounding (`ceil`, `floor`, `exceeds`, `steps_within`) |
 //! | [`basis`], [`hot`], [`trail`], [`cut`] | 2-bit [`basis::Snapshot`], single-slot [`hot::Hold`], undo [`trail::Mark`], and cut batch accounting |
-//! | [`tolerance`], [`counter`], [`crossover`], [`invariant`] | Scaled-space [`tolerance::Tolerances`], deterministic [`counter::Counters`] & [`counter::Diagnostics`], opaque [`crossover::EngineSnapshot`], and [`invariant::Error`] |
+//! | [`tolerance`], [`counter`], [`crossover`], [`invariant`] | Scaled-space [`tolerance::Tolerances`], deterministic [`counter::Counters`] & [`counter::diagnostics::Diagnostics`], opaque [`crossover::EngineSnapshot`], and [`invariant::Error`] |
 //!
 //! # Quick Start
 //!
@@ -63,13 +63,7 @@
 //!     let (builder, _cost) = builder.objective(term::Terms::from_values([(x, 3), (y, 2)])?)?;
 //!
 //!     let mut engine = engine::Engine::new(Arc::new(builder.build()), settings::Settings::default());
-//!     let request = solve::Request {
-//!         budget: solve::Budget {
-//!             pivots: solve::Pivots::new(1_000),
-//!         },
-//!         cutoff: None,
-//!         bound: solve::Bound::Each,
-//!     };
+//!     let request = solve::Request::new(solve::Budget::new(solve::Pivots::new(1_000)));
 //!
 //!     match engine.solve(request)? {
 //!         outcome::Outcome::Optimal(view) => {
@@ -109,7 +103,6 @@ pub mod counter;
 pub mod crossover;
 pub mod cut;
 pub mod engine;
-pub mod exact;
 pub mod hot;
 pub(crate) use milp_core::index;
 pub mod invariant;
@@ -129,7 +122,6 @@ pub mod trail;
 
 pub(crate) mod dual;
 pub(crate) mod factor;
-pub(crate) mod hash;
 pub(crate) mod scale;
 pub(crate) mod slot;
 pub(crate) mod sparse;

@@ -11,6 +11,7 @@ use crate::model::{column, level, problem, row, value};
 use crate::space::{hold, lazy, solution};
 
 /// Whether an accepted point's continuous completion is proved optimal or primal-feasible only.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Optimality {
     /// Continuous variables are proved dual-optimal for the fixed integer assignment.
@@ -21,6 +22,7 @@ pub enum Optimality {
 }
 
 /// A feasible point accepted by the caller's domain, paired with its caller witness and rank.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Accepted<W> {
     witness: W,
@@ -93,6 +95,7 @@ impl InfeasibleOrUnbounded {
 }
 
 /// Exact dual lower bound on a minimized level, or proof that no feasible point exists.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Proven {
     /// Exact lower bound on the minimized level value.
@@ -244,6 +247,7 @@ impl Ray {
 }
 
 /// Reason [`Ray::check`] rejected a candidate direction.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum Refusal {
     /// The ray had no entries.

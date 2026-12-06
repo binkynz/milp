@@ -7,9 +7,15 @@ use crate::model::{builder, fixture, generator};
 use crate::sparse::{self, scattered};
 use crate::{column, index, model, row, slot, tolerance};
 
+struct ProductEta {
+    leaving: usize,
+    pivot: f64,
+    column: Vec<(usize, f64)>,
+}
+
 struct ProductForm {
     base: factor::Factor,
-    etas: Vec<(usize, f64, Vec<(usize, f64)>)>,
+    etas: Vec<ProductEta>,
     rows: u32,
 }
 
@@ -33,10 +39,10 @@ impl ProductForm {
             *x.get_mut(position.slot()).unwrap() = value;
         }
 
-        for (leaving, pivot, column) in &self.etas {
-            let solved = *x.get(*leaving).unwrap() / pivot;
-            *x.get_mut(*leaving).unwrap() = solved;
-            for &(position, value) in column {
+        for eta in &self.etas {
+            let solved = *x.get(eta.leaving).unwrap() / eta.pivot;
+            *x.get_mut(eta.leaving).unwrap() = solved;
+            for &(position, value) in &eta.column {
                 *x.get_mut(position).unwrap() -= value * solved;
             }
         }
@@ -46,13 +52,14 @@ impl ProductForm {
     fn btran(&mut self, rhs: &[f64]) -> Vec<f64> {
         let mut x = rhs.to_vec();
 
-        for (leaving, pivot, column) in self.etas.iter().rev() {
-            let sum: f64 = column
+        for eta in self.etas.iter().rev() {
+            let sum: f64 = eta
+                .column
                 .iter()
                 .map(|&(position, value)| value * x.get(position).unwrap())
                 .sum();
-            let entry = x.get_mut(*leaving).unwrap();
-            *entry = (*entry - sum) / pivot;
+            let entry = x.get_mut(eta.leaving).unwrap();
+            *entry = (*entry - sum) / eta.pivot;
         }
 
         let mut scattered = scattered::Scattered::new(self.rows);
@@ -90,7 +97,11 @@ impl ProductForm {
             .map(|(position, &value)| (position, value))
             .collect();
 
-        self.etas.push((leaving, pivot, column));
+        self.etas.push(ProductEta {
+            leaving,
+            pivot,
+            column,
+        });
     }
 }
 
@@ -848,7 +859,7 @@ fn every_route_agrees_bitwise_on_denser_right_hand_sides() {
                         problem.solve(&mut factor, &rhs)
                     };
                     let touched = factor.take_touched();
-                    (bits(&values), touched.ftran + touched.btran)
+                    (bits(&values), touched.linear.ftran + touched.linear.btran)
                 })
                 .collect();
                 assert!(
@@ -885,7 +896,7 @@ fn reaching_and_walking_touch_less_than_sweeping_on_a_sparse_right_hand_side() {
     let mut touched = |density: f64| {
         factor.schedule.density.force(density);
         problem.solve(&mut factor, &rhs);
-        factor.take_touched().ftran
+        factor.take_touched().linear.ftran
     };
     let reached = touched(0.0);
     let walked = touched(0.2);
@@ -980,7 +991,7 @@ fn kernel_scans_grow_linearly(build: fn(u32) -> Problem) {
             factor::Factorised::Complete
         );
         problem.assert_nonsingular(&mut factor, &basic, &mut Rng(3));
-        factor.take_touched().kernel
+        factor.take_touched().linear.kernel
     };
     let small = scans(100);
     let large = scans(400);

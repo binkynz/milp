@@ -9,7 +9,9 @@
 
 use std::fmt;
 
-use crate::{bound, exact, invariant, row, trail};
+use milp_exact::value;
+
+use crate::{bound, invariant, row, trail};
 
 /// An exact Farkas proof that the active LP has no feasible point.
 ///
@@ -22,14 +24,14 @@ use crate::{bound, exact, invariant, row, trail};
 #[derive(Clone)]
 pub struct Farkas {
     multipliers: Vec<(row::Id, bound::Multiplier)>,
-    margin: exact::Value,
+    margin: value::Value,
     binding: Binding,
 }
 
 impl Farkas {
     pub(crate) fn new(
         multipliers: Vec<(row::Id, bound::Multiplier)>,
-        margin: exact::Value,
+        margin: value::Value,
         binding: Binding,
     ) -> Farkas {
         Farkas {
@@ -45,7 +47,7 @@ impl Farkas {
     }
 
     /// Returns the strictly positive exact contradiction margin proved by [`Farkas::multipliers`].
-    pub fn margin(&self) -> exact::Value {
+    pub fn margin(&self) -> value::Value {
         self.margin
     }
 

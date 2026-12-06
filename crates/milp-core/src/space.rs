@@ -26,6 +26,7 @@ pub mod acceptor {
 
     /// Whether the caller's feasibility domain accepts every integral point that satisfies all rows
     /// and bounds, or may refuse some.
+    #[non_exhaustive]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum Acceptance {
         /// Every integral point satisfying the rows and boxes is accepted; column dominance and

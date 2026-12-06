@@ -221,13 +221,14 @@ fn scripted(rules: settings::DualRules, entering: Entering, limit: u32) -> Caugh
             .tabu(pivot::Change::new(position, entering));
         let priced = dual.basis.workspace().row().value(entering).unwrap();
         let pivot = pivot::Pivot::new(leaving, entering, 0.0, priced);
-        let refactorisations = counters.rebuilds.update_limit + counters.rebuilds.amortised;
+        let refactorisations =
+            counters.rebuilds.routine.update_limit + counters.rebuilds.routine.amortised;
         let exit = dual
             .iteration()
             .enter(&mut state, &scaling, &mut counters, pivot, None)
             .unwrap();
         assert_eq!(exit, None);
-        if counters.cycles > 0 && caught.refactorisations_before.is_none() {
+        if counters.search.cycles > 0 && caught.refactorisations_before.is_none() {
             caught.refactorisations_before = Some(refactorisations);
             caught.tabu = dual
                 .step
@@ -235,16 +236,16 @@ fn scripted(rules: settings::DualRules, entering: Entering, limit: u32) -> Caugh
                 .tabu(pivot::Change::new(position, entering));
         }
     }
-    caught.cycles = counters.cycles;
+    caught.cycles = counters.search.cycles;
     caught.pivots = counters.pivots;
-    caught.amortised = counters.rebuilds.amortised;
+    caught.amortised = counters.rebuilds.routine.amortised;
     assert_eq!(
         dual.iterate(&mut state, &scaling, &mut counters, None)
             .unwrap(),
         iteration::Exit::Optimal
     );
     if entering == Entering::Ring {
-        assert!(counters.rebuilds.update_limit + counters.rebuilds.amortised >= 2);
+        assert!(counters.rebuilds.routine.update_limit + counters.rebuilds.routine.amortised >= 2);
     }
     caught
 }

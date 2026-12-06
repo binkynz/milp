@@ -1,5 +1,6 @@
-// Build a small MILP as plain `RawModel` data, round-trip it through MPS text, and
-// round-trip an exact rational `SolutionRecord` through both `.sol` and `.json` formats.
+//! Build a small MILP as plain `RawModel` data, round-trip it through MPS text, and
+//! round-trip an exact rational `SolutionRecord` through both `.sol` and `.json` formats.
+
 use std::collections::BTreeMap;
 use std::error::Error;
 

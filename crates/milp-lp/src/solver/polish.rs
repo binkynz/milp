@@ -14,11 +14,26 @@ use milp_simplex::model::builder as simplex_builder;
 use milp_simplex::{
     basis as simplex_basis, certificate as simplex_cert, column as simplex_column,
     counter as simplex_counter, engine as simplex_engine, outcome as simplex_outcome,
-    solve as simplex_solve, term as simplex_term, tolerance as simplex_tolerance,
+    solve as simplex_solve, term as simplex_term,
 };
 
 use crate::solver;
 use crate::solver::verify;
+
+const C384_INT_WEIGHT: u64 = 3;
+const C384_KERNEL_WEIGHT: u64 = 12;
+const C384_FRAC_WEIGHT: u64 = 84;
+const CWIDE_PROJECTED_WEIGHT: u64 = 7;
+const CWIDE_SHIFTED_WEIGHT: u64 = 13;
+const CWIDE_INT_WEIGHT: u64 = 14;
+const CWIDE_KERNEL_WEIGHT: u64 = 38;
+const CWIDE_FRAC_WEIGHT: u64 = 58;
+
+const POLISH_PRIMAL_TOL: f64 = 1.0e-12;
+const POLISH_STRICT_PRIMAL_TOL: f64 = 1.0e-13;
+const POLISH_STRICT_DUAL_TOL: f64 = 1.0e-12;
+const POLISH_MODERATE_DUAL_TOL: f64 = 1.0e-8;
+const POLISH_RELAXED_DUAL_TOL: f64 = 1.0e-7;
 
 #[derive(Clone, Copy)]
 pub(crate) struct PolishContext<'a> {
@@ -57,14 +72,10 @@ pub(crate) fn build_engine_settings(
         simplex_settings::DualRules::default().refactor
     };
 
-    simplex_settings::Settings {
-        dual: simplex_settings::DualRules {
-            scaling,
-            refactor,
-            ..simplex_settings::DualRules::default()
-        },
-        ..simplex_settings::Settings::default()
-    }
+    let mut settings = simplex_settings::Settings::default();
+    settings.dual.scaling = scaling;
+    settings.dual.refactor = refactor;
+    settings
 }
 
 pub(crate) fn record_counters(
@@ -77,21 +88,35 @@ pub(crate) fn record_counters(
         .touched
         .solves()
         .saturating_sub(before.touched.solves());
-    let chuzr_touched = after.touched.chuzr.saturating_sub(before.touched.chuzr);
-    let kernel_touched = after.touched.kernel.saturating_sub(before.touched.kernel);
+    let chuzr_touched = after
+        .touched
+        .linear
+        .chuzr
+        .saturating_sub(before.touched.linear.chuzr);
+    let kernel_touched = after
+        .touched
+        .linear
+        .kernel
+        .saturating_sub(before.touched.linear.kernel);
     let recomputed_touched = after
         .touched
+        .passes
         .recomputed
-        .saturating_sub(before.touched.recomputed);
+        .saturating_sub(before.touched.passes.recomputed);
     let touched_total = solves_touched
         .saturating_add(chuzr_touched)
         .saturating_add(kernel_touched)
         .saturating_add(recomputed_touched);
     let obj_touched = after
         .touched
+        .passes
         .objective
-        .saturating_sub(before.touched.objective);
-    let bound_touched = after.touched.bound.saturating_sub(before.touched.bound);
+        .saturating_sub(before.touched.passes.objective);
+    let bound_touched = after
+        .touched
+        .passes
+        .bound
+        .saturating_sub(before.touched.passes.bound);
     let net_touched = touched_total
         .saturating_sub(obj_touched)
         .saturating_sub(bound_touched);
@@ -103,15 +128,21 @@ pub(crate) fn record_counters(
         clock.record(clock::CounterFamily::Engine, engine_work);
     }
 
-    let factor_touched = after.touched.factor.saturating_sub(before.touched.factor);
+    let factor_touched = after
+        .touched
+        .linear
+        .factor
+        .saturating_sub(before.touched.linear.factor);
     let elim_touched = after
         .touched
+        .passes
         .eliminated
-        .saturating_sub(before.touched.eliminated);
+        .saturating_sub(before.touched.passes.eliminated);
     let replace_touched = after
         .touched
+        .passes
         .replaced
-        .saturating_sub(before.touched.replaced);
+        .saturating_sub(before.touched.passes.replaced);
     let factor_work = factor_touched
         .saturating_add(elim_touched)
         .saturating_add(replace_touched);
@@ -119,58 +150,75 @@ pub(crate) fn record_counters(
         clock.record(clock::CounterFamily::Factorisation, factor_work);
     }
 
-    let update_work = after.touched.update.saturating_sub(before.touched.update);
+    let update_work = after
+        .touched
+        .linear
+        .update
+        .saturating_sub(before.touched.linear.update);
     if update_work > 0 {
         clock.record(clock::CounterFamily::Update, update_work);
     }
 
     let c384_int = after
         .touched
-        .corrected_integer
-        .saturating_sub(before.touched.corrected_integer);
+        .correction
+        .integer
+        .saturating_sub(before.touched.correction.integer);
     let c384_kernel = after
         .touched
-        .corrected_kernel
-        .saturating_sub(before.touched.corrected_kernel);
+        .correction
+        .kernel
+        .saturating_sub(before.touched.correction.kernel);
     let c384_frac = after
         .touched
-        .corrected_fraction
-        .saturating_sub(before.touched.corrected_fraction);
+        .correction
+        .fraction
+        .saturating_sub(before.touched.correction.fraction);
+
     let c384 = c384_int
-        .saturating_mul(3)
-        .saturating_add(c384_kernel.saturating_mul(12))
-        .saturating_add(c384_frac.saturating_mul(84));
+        .saturating_mul(C384_INT_WEIGHT)
+        .saturating_add(c384_kernel.saturating_mul(C384_KERNEL_WEIGHT))
+        .saturating_add(c384_frac.saturating_mul(C384_FRAC_WEIGHT));
     if c384 > 0 {
         clock.record(clock::CounterFamily::Correction384, c384);
     }
 
     let cw_verified = after
         .touched
+        .root
         .verified
-        .saturating_sub(before.touched.verified);
+        .saturating_sub(before.touched.root.verified);
     let cw_projected = after
         .touched
+        .root
         .projected
-        .saturating_sub(before.touched.projected);
-    let cw_shifted = after.touched.shifted.saturating_sub(before.touched.shifted);
+        .saturating_sub(before.touched.root.projected);
+    let cw_shifted = after
+        .touched
+        .root
+        .shifted
+        .saturating_sub(before.touched.root.shifted);
     let cw_int = after
         .touched
-        .widened_integer
-        .saturating_sub(before.touched.widened_integer);
+        .widened
+        .integer
+        .saturating_sub(before.touched.widened.integer);
     let cw_kernel = after
         .touched
-        .widened_kernel
-        .saturating_sub(before.touched.widened_kernel);
+        .widened
+        .kernel
+        .saturating_sub(before.touched.widened.kernel);
     let cw_frac = after
         .touched
-        .widened_fraction
-        .saturating_sub(before.touched.widened_fraction);
+        .widened
+        .fraction
+        .saturating_sub(before.touched.widened.fraction);
     let cwide = cw_verified
-        .saturating_add(cw_projected.saturating_mul(7))
-        .saturating_add(cw_shifted.saturating_mul(13))
-        .saturating_add(cw_int.saturating_mul(14))
-        .saturating_add(cw_kernel.saturating_mul(38))
-        .saturating_add(cw_frac.saturating_mul(58));
+        .saturating_add(cw_projected.saturating_mul(CWIDE_PROJECTED_WEIGHT))
+        .saturating_add(cw_shifted.saturating_mul(CWIDE_SHIFTED_WEIGHT))
+        .saturating_add(cw_int.saturating_mul(CWIDE_INT_WEIGHT))
+        .saturating_add(cw_kernel.saturating_mul(CWIDE_KERNEL_WEIGHT))
+        .saturating_add(cw_frac.saturating_mul(CWIDE_FRAC_WEIGHT));
     if cwide > 0 {
         clock.record(clock::CounterFamily::CorrectionWide, cwide);
     }
@@ -203,10 +251,8 @@ fn run_polish_pass(
     if let Some(scaling) = pass.scaling {
         tight.dual.scaling = scaling;
     }
-    tight.tolerances.feasibility = simplex_tolerance::Feasibility {
-        primal: pass.primal,
-        dual: pass.dual,
-    };
+    tight.tolerances.feasibility.primal = pass.primal;
+    tight.tolerances.feasibility.dual = pass.dual;
     let mut polish_eng = simplex_engine::Engine::new(Arc::clone(ctx.model), tight);
     if matches!(pass.warm, WarmMode::Warm) && polish_eng.load(snap).is_err() {
         return PolishResult {
@@ -216,13 +262,9 @@ fn run_polish_pass(
         };
     }
     let before = polish_eng.counters();
-    let req = simplex_solve::Request {
-        budget: simplex_solve::Budget {
-            pivots: simplex_solve::Pivots::new(20_000),
-        },
-        cutoff: None,
-        bound: simplex_solve::Bound::Each,
-    };
+    let req = simplex_solve::Request::new(simplex_solve::Budget::new(simplex_solve::Pivots::new(
+        20_000,
+    )));
     let res = polish_eng.solve_with_cancel(req, cancel);
     let (check, cancelled) = match res {
         Ok(simplex_outcome::Outcome::Optimal(view)) => {
@@ -282,29 +324,29 @@ pub(crate) fn polish_basis(
         PolishPass {
             perturbation: simplex_settings::Perturbation::Off,
             scaling: None,
-            primal: 1.0e-12,
-            dual: 1.0e-12,
+            primal: POLISH_PRIMAL_TOL,
+            dual: POLISH_STRICT_DUAL_TOL,
             warm: WarmMode::Warm,
         },
         PolishPass {
             perturbation: simplex_settings::Perturbation::On,
             scaling: None,
-            primal: 1.0e-13,
-            dual: 1.0e-8,
+            primal: POLISH_STRICT_PRIMAL_TOL,
+            dual: POLISH_MODERATE_DUAL_TOL,
             warm: WarmMode::Warm,
         },
         PolishPass {
             perturbation: simplex_settings::Perturbation::On,
             scaling: Some(simplex_settings::Scaling::BoxRow),
-            primal: 1.0e-12,
-            dual: 1.0e-8,
+            primal: POLISH_PRIMAL_TOL,
+            dual: POLISH_MODERATE_DUAL_TOL,
             warm: WarmMode::Warm,
         },
         PolishPass {
             perturbation: simplex_settings::Perturbation::On,
             scaling: None,
-            primal: 1.0e-12,
-            dual: 1.0e-7,
+            primal: POLISH_PRIMAL_TOL,
+            dual: POLISH_RELAXED_DUAL_TOL,
             warm: WarmMode::Fresh,
         },
     ];
@@ -376,11 +418,11 @@ pub(crate) fn check_zero_objective_feasibility(
         let Ok(boxed) = simplex_column::Bounds::new(col.lower, col.upper) else {
             return fail_or_cancel(0);
         };
-        let steering = simplex_column::Steering {
-            lower: col.free_lower.is_free(),
-            upper: col.free_upper.is_free(),
-        };
-        let res = if steering.lower || steering.upper {
+        let steering = simplex_column::Steering::of(
+            simplex_column::SideRole::from_steering(col.free_lower.is_free()),
+            simplex_column::SideRole::from_steering(col.free_upper.is_free()),
+        );
+        let res = if steering.any() {
             sb.steered(boxed, steering)
         } else {
             sb.column(boxed)
@@ -427,13 +469,10 @@ pub(crate) fn check_zero_objective_feasibility(
     };
     let mut eng = simplex_engine::Engine::new(Arc::new(sb.build()), base_settings);
     let before = eng.counters();
-    let req = simplex_solve::Request {
-        budget: simplex_solve::Budget {
-            pivots: simplex_solve::Pivots::new(50_000),
-        },
-        cutoff: None,
-        bound: simplex_solve::Bound::Asked,
-    };
+    let req = simplex_solve::Request::new(simplex_solve::Budget::new(simplex_solve::Pivots::new(
+        50_000,
+    )))
+    .with_bound(simplex_solve::Bound::Asked);
     let check = match eng.solve_with_cancel(req, cancel) {
         Ok(simplex_outcome::Outcome::Optimal(view)) => {
             match verify::reconstruct_primals(

@@ -4,8 +4,9 @@
 //!
 //! - Jacques Hadamard (1893). Résolution d'une question relative aux déterminants. Bulletin des Sciences Mathématiques 17:240-246.
 
+use milp_exact::integer;
+
 use crate::bound::effort;
-use crate::exact::integer;
 
 // An upper bound on a product of squared norms, mantissa · 2^exponent, each factor rounded up to
 // its leading 64 bits, so the bound is decided in integers alone.

@@ -14,16 +14,43 @@ const MARKOWITZ_SEARCH: usize = 8;
 const NONE: u32 = u32::MAX;
 const DOT_CHUNK: usize = 64;
 
+#[derive(Clone, Copy, Debug)]
+struct LowerEntry {
+    row: u32,
+    factor: u64,
+}
+
+#[derive(Clone, Debug)]
+struct LowerTriangular {
+    pivots: Vec<u32>,
+    offsets: Vec<usize>,
+    entries: Vec<LowerEntry>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct UpperPivot {
+    row: u32,
+    col: u32,
+    inv_pivot: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct UpperEntry {
+    col: u32,
+    val: u64,
+}
+
+#[derive(Clone, Debug)]
+struct UpperTriangular {
+    pivots: Vec<UpperPivot>,
+    offsets: Vec<usize>,
+    entries: Vec<UpperEntry>,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Factor {
-    l_piv: Vec<u32>,
-    l_off: Vec<usize>,
-    l_row: Vec<u32>,
-    l_val: Vec<u64>,
-    u_meta: Vec<(u32, u32, u64)>,
-    u_off: Vec<usize>,
-    u_col: Vec<u32>,
-    u_val: Vec<u64>,
+    lower: LowerTriangular,
+    upper: UpperTriangular,
 }
 
 struct Buckets {
@@ -161,13 +188,11 @@ impl Factor {
         let mut l_piv = Vec::with_capacity(unknowns);
         let mut l_off = Vec::with_capacity(unknowns + 1);
         l_off.push(0);
-        let mut l_row = Vec::new();
-        let mut l_val = Vec::new();
-        let mut u_meta = Vec::with_capacity(unknowns);
+        let mut l_entries = Vec::new();
+        let mut u_pivots = Vec::with_capacity(unknowns);
         let mut u_off = Vec::with_capacity(unknowns + 1);
         u_off.push(0);
-        let mut u_col = Vec::new();
-        let mut u_val = Vec::new();
+        let mut u_entries = Vec::new();
 
         let mut work_val = vec![0_u64; unknowns];
         let mut work_mark = vec![0_u32; unknowns];
@@ -196,21 +221,24 @@ impl Factor {
 
             let piv_entries = std::mem::take(rows.get_mut(pivot_row as usize)?);
             let mut pivot_val = 0_u64;
-            let u_start = u_col.len();
+            let u_start = u_entries.len();
             for &(c, v) in &piv_entries {
                 if c == pivot_col {
                     pivot_val = v;
                 } else {
-                    u_col.push(c);
-                    u_val.push(v);
+                    u_entries.push(UpperEntry { col: c, val: v });
                     let deg = col_deg.get_mut(c as usize)?;
                     *deg = deg.checked_sub(1)?;
                     col_buckets.update(c, *deg as usize)?;
                 }
             }
-            let u_end = u_col.len();
+            let u_end = u_entries.len();
             let inv_pivot = inv_mod(pivot_val)?;
-            u_meta.push((pivot_row, pivot_col, inv_pivot));
+            u_pivots.push(UpperPivot {
+                row: pivot_row,
+                col: pivot_col,
+                inv_pivot,
+            });
             u_off.push(u_end);
 
             let raw_col = std::mem::take(cols.get_mut(pivot_col as usize)?);
@@ -231,9 +259,7 @@ impl Factor {
                 }
             }
 
-            let off_cols = u_col.get(u_start..u_end)?;
-            let off_vals = u_val.get(u_start..u_end)?;
-            let l_start = l_row.len();
+            let l_start = l_entries.len();
 
             for &other_r in &affected {
                 let other_idx = other_r as usize;
@@ -262,11 +288,14 @@ impl Factor {
                 }
 
                 let factor = mul_mod(other_val, inv_pivot);
-                l_row.push(other_r);
-                l_val.push(factor);
+                l_entries.push(LowerEntry {
+                    row: other_r,
+                    factor,
+                });
 
-                for (&c, &v) in off_cols.iter().zip(off_vals) {
-                    let delta = mul_mod(factor, v);
+                for entry in u_entries.get(u_start..u_end)? {
+                    let delta = mul_mod(factor, entry.val);
+                    let c = entry.col;
                     let c_idx = c as usize;
                     let mark = work_mark.get_mut(c_idx)?;
                     if *mark == stamp {
@@ -310,21 +339,23 @@ impl Factor {
                     row_buckets.update(other_r, new_deg)?;
                 }
             }
-            if l_row.len() > l_start {
+            if l_entries.len() > l_start {
                 l_piv.push(pivot_row);
-                l_off.push(l_row.len());
+                l_off.push(l_entries.len());
             }
         }
 
         Some(Factor {
-            l_piv,
-            l_off,
-            l_row,
-            l_val,
-            u_meta,
-            u_off,
-            u_col,
-            u_val,
+            lower: LowerTriangular {
+                pivots: l_piv,
+                offsets: l_off,
+                entries: l_entries,
+            },
+            upper: UpperTriangular {
+                pivots: u_pivots,
+                offsets: u_off,
+                entries: u_entries,
+            },
         })
     }
 
@@ -356,60 +387,68 @@ impl Factor {
             return None;
         }
 
+        #[derive(Clone, Copy)]
+        struct MarkowitzCandidate {
+            score: usize,
+            row: u32,
+            col: u32,
+        }
+
         row_buckets.take_smallest(MARKOWITZ_SEARCH, candidates);
-        let mut best: Option<((usize, u32, u32), (u32, u32))> = None;
+        let mut best: Option<MarkowitzCandidate> = None;
         for &(len, r) in candidates.iter() {
             let row = rows.get(r as usize)?;
             let r_minus = len.saturating_sub(1);
             for &(c, _) in row {
                 let c_minus = (*col_deg.get(c as usize)? as usize).saturating_sub(1);
-                let score = r_minus.saturating_mul(c_minus);
-                let key = (score, r, c);
-                if best.is_none_or(|(best_key, _)| key < best_key) {
-                    best = Some((key, (r, c)));
+                let cand = MarkowitzCandidate {
+                    score: r_minus.saturating_mul(c_minus),
+                    row: r,
+                    col: c,
+                };
+                if best.is_none_or(|prev| {
+                    (cand.score, cand.row, cand.col) < (prev.score, prev.row, prev.col)
+                }) {
+                    best = Some(cand);
                 }
             }
         }
 
-        best.map(|(_, pair)| pair)
+        best.map(|cand| (cand.row, cand.col))
     }
 
     pub(super) fn solve_into(&self, rhs: &[u64], z: &mut [u64], x: &mut [u64]) -> Option<()> {
         z.copy_from_slice(rhs);
-        for (idx, &pivot_row) in self.l_piv.iter().enumerate() {
+        for (idx, &pivot_row) in self.lower.pivots.iter().enumerate() {
             let z_p = *z.get(pivot_row as usize)?;
             if z_p == 0 {
                 continue;
             }
-            let start = *self.l_off.get(idx)?;
-            let end = *self.l_off.get(idx + 1)?;
-            let targets = self.l_row.get(start..end)?;
-            let factors = self.l_val.get(start..end)?;
-            for (&target_row, &factor) in targets.iter().zip(factors) {
-                let prod = mul_mod(factor, z_p);
-                let slot = z.get_mut(target_row as usize)?;
+            let start = *self.lower.offsets.get(idx)?;
+            let end = *self.lower.offsets.get(idx + 1)?;
+            for entry in self.lower.entries.get(start..end)? {
+                let prod = mul_mod(entry.factor, z_p);
+                let slot = z.get_mut(entry.row as usize)?;
                 *slot = sub_mod(*slot, prod);
             }
         }
 
         x.fill(0);
-        for (idx, &(pivot_row, pivot_col, inv_pivot)) in self.u_meta.iter().enumerate().rev() {
-            let start = *self.u_off.get(idx)?;
-            let end = *self.u_off.get(idx + 1)?;
-            let cols = self.u_col.get(start..end)?;
-            let vals = self.u_val.get(start..end)?;
-            let mut acc = *z.get(pivot_row as usize)?;
-            for (col_chunk, val_chunk) in cols.chunks(DOT_CHUNK).zip(vals.chunks(DOT_CHUNK)) {
+        for (idx, pivot) in self.upper.pivots.iter().enumerate().rev() {
+            let start = *self.upper.offsets.get(idx)?;
+            let end = *self.upper.offsets.get(idx + 1)?;
+            let mut acc = *z.get(pivot.row as usize)?;
+            for chunk in self.upper.entries.get(start..end)?.chunks(DOT_CHUNK) {
                 let mut block = 0_u128;
-                for (&col, &val) in col_chunk.iter().zip(val_chunk) {
-                    let x_c = *x.get(col as usize)?;
-                    block += u128::from(val) * u128::from(x_c);
+                for entry in chunk {
+                    let x_c = *x.get(entry.col as usize)?;
+                    block += u128::from(entry.val) * u128::from(x_c);
                 }
                 if block != 0 {
                     acc = sub_mod(acc, fold_u128(block));
                 }
             }
-            *x.get_mut(pivot_col as usize)? = mul_mod(acc, inv_pivot);
+            *x.get_mut(pivot.col as usize)? = mul_mod(acc, pivot.inv_pivot);
         }
 
         Some(())
@@ -423,32 +462,28 @@ impl Factor {
     ) -> Option<()> {
         acc.copy_from_slice(rhs);
         y.fill(0);
-        for (idx, &(pivot_row, pivot_col, inv_pivot)) in self.u_meta.iter().enumerate() {
-            let val = mul_mod(*acc.get(pivot_col as usize)?, inv_pivot);
-            *y.get_mut(pivot_row as usize)? = val;
+        for (idx, pivot) in self.upper.pivots.iter().enumerate() {
+            let val = mul_mod(*acc.get(pivot.col as usize)?, pivot.inv_pivot);
+            *y.get_mut(pivot.row as usize)? = val;
             if val != 0 {
-                let start = *self.u_off.get(idx)?;
-                let end = *self.u_off.get(idx + 1)?;
-                let cols = self.u_col.get(start..end)?;
-                let vals = self.u_val.get(start..end)?;
-                for (&col, &entry) in cols.iter().zip(vals) {
-                    let slot = acc.get_mut(col as usize)?;
-                    *slot = sub_mod(*slot, mul_mod(entry, val));
+                let start = *self.upper.offsets.get(idx)?;
+                let end = *self.upper.offsets.get(idx + 1)?;
+                for entry in self.upper.entries.get(start..end)? {
+                    let slot = acc.get_mut(entry.col as usize)?;
+                    *slot = sub_mod(*slot, mul_mod(entry.val, val));
                 }
             }
         }
 
-        for (idx, &pivot_row) in self.l_piv.iter().enumerate().rev() {
-            let start = *self.l_off.get(idx)?;
-            let end = *self.l_off.get(idx + 1)?;
-            let targets = self.l_row.get(start..end)?;
-            let factors = self.l_val.get(start..end)?;
+        for (idx, &pivot_row) in self.lower.pivots.iter().enumerate().rev() {
+            let start = *self.lower.offsets.get(idx)?;
+            let end = *self.lower.offsets.get(idx + 1)?;
             let mut cur = *y.get(pivot_row as usize)?;
-            for (row_chunk, val_chunk) in targets.chunks(DOT_CHUNK).zip(factors.chunks(DOT_CHUNK)) {
+            for chunk in self.lower.entries.get(start..end)?.chunks(DOT_CHUNK) {
                 let mut block = 0_u128;
-                for (&target_row, &factor) in row_chunk.iter().zip(val_chunk) {
-                    let y_t = *y.get(target_row as usize)?;
-                    block += u128::from(factor) * u128::from(y_t);
+                for entry in chunk {
+                    let y_t = *y.get(entry.row as usize)?;
+                    block += u128::from(entry.factor) * u128::from(y_t);
                 }
                 if block != 0 {
                     cur = sub_mod(cur, fold_u128(block));

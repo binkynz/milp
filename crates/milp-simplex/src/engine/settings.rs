@@ -9,6 +9,7 @@ use crate::tolerance;
 /// [`Settings::default`] selects the standard measured configuration. Non-default rule switches
 /// alter only which basis trajectory is followed, never the soundness of exact bounds or
 /// certificates.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     /// Scaled-space numerical tolerances.
@@ -36,6 +37,7 @@ impl Default for Settings {
 }
 
 /// Controls whether anti-degeneracy cost perturbation is applied during dual simplex solves.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Perturbation {
     /// Perturb working costs to break dual degeneracy (true costs are restored before acceptance).
@@ -48,6 +50,7 @@ pub enum Perturbation {
 /// Controls whether FTRAN and BTRAN use hypersparse reachability traversal.
 ///
 /// Both modes produce bit-identical numerical results; only touched work counts differ.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Hypersparsity {
     /// Use reachability-guided hypersparse solves when density is low.
@@ -58,9 +61,10 @@ pub enum Hypersparsity {
 }
 
 /// Controls diagnostic exact-weight sampling recorded into
-/// [`crate::counter::Diagnostics::sample_error`].
+/// [`crate::counter::diagnostics::TraceHistograms::sample_error`].
 ///
 /// Pure measurement; changes no pivot, route, or work counter.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Sampling {
     /// Do not sample exact weights.
@@ -87,6 +91,7 @@ impl Sampling {
 ///
 /// [`DualRules::default`] selects [`Window::Kept`], [`Devex::Account`], [`Trigger::UpdateLimit`],
 /// [`Chuzr::Gauged`], [`Raise::Steps`], [`Crash::Off`], and [`Scaling::BoxRow`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DualRules {
     /// Cycle-guard window behavior across basis refactorizations.
@@ -106,6 +111,7 @@ pub struct DualRules {
 }
 
 /// Matrix scaling strategy used when constructing the scaled LP model.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Scaling {
     /// Wide-box column scaling followed by a single power-of-two row pass.
@@ -117,6 +123,7 @@ pub enum Scaling {
 }
 
 /// Initial basis selection strategy when starting a solve from scratch.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Crash {
     /// Start from the all-logical (slack) basis.
@@ -134,7 +141,8 @@ pub enum Crash {
 /// Controls whether leaving-row selection scans infeasible rows or ranks them in a heap.
 ///
 /// Both variants select the exact same leaving row on every pivot; only
-/// [`crate::counter::Touched::chuzr`] differs.
+/// [`crate::counter::LinearTouched::chuzr`] differs.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Chuzr {
     /// Adaptively switch between linear scan (with shortlist) and candidate heap using measured
@@ -148,6 +156,7 @@ pub enum Chuzr {
 /// Selects between dual steepest-edge weights and Devex reference weights.
 ///
 /// Weights only steer leaving-row choice and never affect exact bounds or certificates.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Devex {
     /// Use dual steepest-edge weights throughout.
@@ -167,6 +176,7 @@ pub enum Devex {
 /// [`Raise::default`] selects [`Raise::Steps`], avoiding per-pivot working-objective sweeps while
 /// perturbation is active. Changes only working-cost scheduling; true costs are restored before
 /// acceptance.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Raise {
     /// Raise after `stall_pivots` consecutive pivots without working-objective increase.
@@ -181,6 +191,7 @@ pub enum Raise {
 ///
 /// Both variants read factor sizes only, preserving identical trajectories regardless of
 /// [`Hypersparsity`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Trigger {
     /// Refactorize after a fixed update count.
@@ -204,6 +215,7 @@ impl Trigger {
 
 /// Controls whether the cycle guard retains recent basis fingerprints across routine
 /// refactorizations of the same basis.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Window {
     /// Keep the recent-basis window across refactorizations that leave the basis unchanged.

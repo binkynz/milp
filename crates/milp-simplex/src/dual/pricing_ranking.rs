@@ -495,9 +495,9 @@ mod tests {
 
     use crate::dual::pivot;
     use crate::dual::pricing_ranking as ranking;
-    use crate::hash;
     use crate::index::Key as _;
     use crate::slot;
+    use crate::state::partition;
 
     fn entry(slot: u32, score: f64) -> ranking::Entry {
         let var = slot::Var::from_slot(slot);
@@ -529,7 +529,7 @@ mod tests {
         for seed in 0..20_u64 {
             let entries: Vec<ranking::Entry> = (0..60_u32)
                 .map(|slot| {
-                    let draw = hash::SplitMix::mix(seed ^ u64::from(slot));
+                    let draw = partition::SplitMix::mix(seed ^ u64::from(slot));
                     entry(
                         slot,
                         *scores.get((draw % scores.len() as u64) as usize).unwrap(),
@@ -577,7 +577,7 @@ mod tests {
             let _ = heap.set(entry(slot, f64::from(slot % 7))).unwrap();
         }
         for slot in 0..30_u32 {
-            let draw = hash::SplitMix::mix(u64::from(slot));
+            let draw = partition::SplitMix::mix(u64::from(slot));
             match draw % 3 {
                 0 => {
                     let _ = heap.remove(slot::Position::from_slot(slot)).unwrap();

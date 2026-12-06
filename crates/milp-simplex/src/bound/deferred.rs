@@ -4,9 +4,11 @@
 
 use std::fmt;
 
+use milp_exact::value;
+
 use crate::bound::{effort, evaluation, proof};
 use crate::{
-    certificate, column, exact, index, invariant, model, objective, row, scale, slot, state, trail,
+    certificate, column, index, invariant, model, objective, row, scale, slot, state, trail,
 };
 
 /// Captures the inputs of an exact safe dual bound without running the exact pass immediately.
@@ -22,7 +24,7 @@ pub struct Deferred {
     scope: Scope,
     duals: Vec<f64>,
     boxes: Vec<CapturedBox>,
-    held: Option<exact::Value>,
+    held: Option<value::Value>,
     // What the eager evaluation gave at capture, which the deferred one must give again.
     #[cfg(debug_assertions)]
     eager: evaluation::Reading,
@@ -34,7 +36,7 @@ impl Deferred {
         state: &state::State,
         trail: &trail::Trail,
         anchor: trail::Mark,
-        (binding, held): (certificate::Binding, Option<exact::Value>),
+        (binding, held): (certificate::Binding, Option<value::Value>),
     ) -> Result<Deferred, invariant::Error> {
         let stale = || invariant::Error {
             at: "deferred::capture",
@@ -86,7 +88,7 @@ impl Deferred {
 
     // The held bound of a retry's rejected optimum, which the engine sets beside the evaluated
     // one; the evaluation itself reads only y.
-    pub(crate) fn held(&self) -> Option<exact::Value> {
+    pub(crate) fn held(&self) -> Option<value::Value> {
         self.held
     }
 

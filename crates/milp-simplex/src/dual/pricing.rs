@@ -14,7 +14,7 @@
 
 use std::ops::Range;
 
-use crate::counter;
+use crate::counter::diagnostics as counter_diag;
 use crate::dual::{
     inverse, iteration, pivot, pricing_account as account, pricing_regime,
     pricing_selection as selection, pricing_weight as weight, workspace,
@@ -173,7 +173,7 @@ impl Pricing {
         self.selection.take_examined()
     }
 
-    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter::Diagnostics) {
+    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
         self.selection.drain_into(diagnostics);
         self.weights.drain_into(diagnostics);
     }

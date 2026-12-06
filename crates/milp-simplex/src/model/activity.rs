@@ -82,8 +82,8 @@ impl Activity {
     pub(crate) fn representable(self) -> bool {
         let steering = self.steering();
 
-        (steering.lower || column::Bounds::admits(self.lower))
-            && (steering.upper || column::Bounds::admits(self.upper))
+        (steering.lower.is_steering() || column::Bounds::admits(self.lower))
+            && (steering.upper.is_steering() || column::Bounds::admits(self.upper))
     }
 
     // The whole range as a logical's box, each steering side saturated at the limit; None when a
@@ -92,8 +92,8 @@ impl Activity {
         let steering = self.steering();
 
         row::Clipped::new(
-            Activity::saturate(self.lower, steering.lower),
-            Activity::saturate(self.upper, steering.upper),
+            Activity::saturate(self.lower, steering.lower.is_steering()),
+            Activity::saturate(self.upper, steering.upper.is_steering()),
             steering,
         )
     }
@@ -123,19 +123,23 @@ impl Activity {
         }
 
         let (own_lower, own_upper) = range.bounds();
-        let steering = column::Steering {
-            lower: self.steering_lower != 0
-                && own_lower.is_none_or(|own| i128::from(own) < self.lower),
-            upper: self.steering_upper != 0
-                && own_upper.is_none_or(|own| i128::from(own) > self.upper),
-        };
+        let steering = column::Steering::of(
+            column::SideRole::from_steering(
+                self.steering_lower != 0
+                    && own_lower.is_none_or(|own| i128::from(own) < self.lower),
+            ),
+            column::SideRole::from_steering(
+                self.steering_upper != 0
+                    && own_upper.is_none_or(|own| i128::from(own) > self.upper),
+            ),
+        );
         let written = row::Written {
-            lower: own_lower.filter(|_| steering.lower),
-            upper: own_upper.filter(|_| steering.upper),
+            lower: own_lower.filter(|_| steering.lower.is_steering()),
+            upper: own_upper.filter(|_| steering.upper.is_steering()),
         };
         row::Clipped::with_written(
-            Activity::saturate(lower, steering.lower),
-            Activity::saturate(upper, steering.upper),
+            Activity::saturate(lower, steering.lower.is_steering()),
+            Activity::saturate(upper, steering.upper.is_steering()),
             steering,
             written,
         )
@@ -162,9 +166,9 @@ impl Activity {
         let at_lower = i128::from(value) * i128::from(bounds.lower());
         let at_upper = i128::from(value) * i128::from(bounds.upper());
         let (from_lower, from_upper) = if value < 0 {
-            (steering.upper, steering.lower)
+            (steering.upper.is_steering(), steering.lower.is_steering())
         } else {
-            (steering.lower, steering.upper)
+            (steering.lower.is_steering(), steering.upper.is_steering())
         };
 
         Activity {
@@ -177,10 +181,10 @@ impl Activity {
 
     // Which sides of the range a steering side contributes to.
     fn steering(self) -> column::Steering {
-        column::Steering {
-            lower: self.steering_lower != 0,
-            upper: self.steering_upper != 0,
-        }
+        column::Steering::of(
+            column::SideRole::from_steering(self.steering_lower != 0),
+            column::SideRole::from_steering(self.steering_upper != 0),
+        )
     }
 
     fn saturate(side: i128, steering: bool) -> i128 {

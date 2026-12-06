@@ -7,20 +7,35 @@
 use crate::model::{annotation, column, indicator, level, objective, priority, problem, row, tie};
 use crate::{domain, invariant};
 
+#[derive(Clone, Debug, Default)]
+struct MatrixFields {
+    columns: Vec<column::Column>,
+    rows: Vec<row::Row>,
+    indicators: Vec<indicator::Indicator>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ObjectiveFields {
+    objectives: Vec<objective::Objective>,
+    levels: Vec<level::Level>,
+    tie: Vec<tie::Entry>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MetadataFields {
+    priorities: Option<priority::Order>,
+    annotations: Vec<annotation::Entry>,
+}
+
 /// Builds a [`problem::MipProblem`] in canonical insertion order.
 ///
 /// Columns, rows, objectives, and levels are assigned dense ids as added, and each addition may
 /// reference only items added before it.
 #[derive(Clone, Debug, Default)]
 pub struct Builder {
-    columns: Vec<column::Column>,
-    rows: Vec<row::Row>,
-    indicators: Vec<indicator::Indicator>,
-    objectives: Vec<objective::Objective>,
-    levels: Vec<level::Level>,
-    tie: Vec<tie::Entry>,
-    priorities: Option<priority::Order>,
-    annotations: Vec<annotation::Entry>,
+    matrix: MatrixFields,
+    objectives: ObjectiveFields,
+    metadata: MetadataFields,
 }
 
 impl Builder {
@@ -35,10 +50,12 @@ impl Builder {
         bounds: domain::Bounds,
         integrality: column::Integrality,
     ) -> Result<column::Id, invariant::Error> {
-        let slot = u32::try_from(self.columns.len())
+        let slot = u32::try_from(self.matrix.columns.len())
             .map_err(|_| invariant::Error::new(&"builder::column"))?;
 
-        self.columns.push(column::Column::new(bounds, integrality));
+        self.matrix
+            .columns
+            .push(column::Column::new(bounds, integrality));
         Ok(column::Id::new(slot))
     }
 
@@ -53,19 +70,19 @@ impl Builder {
 
     /// Adds a column constructed via [`column::Column::sided`] (which may have free sides).
     pub fn sided(&mut self, column: column::Column) -> Result<column::Id, invariant::Error> {
-        let slot = u32::try_from(self.columns.len())
+        let slot = u32::try_from(self.matrix.columns.len())
             .map_err(|_| invariant::Error::new(&"builder::sided"))?;
 
-        self.columns.push(column);
+        self.matrix.columns.push(column);
         Ok(column::Id::new(slot))
     }
 
     /// Adds a pre-built [`column::Column`] and returns its [`column::Id`].
     pub fn add_column(&mut self, column: column::Column) -> Result<column::Id, invariant::Error> {
-        let slot = u32::try_from(self.columns.len())
+        let slot = u32::try_from(self.matrix.columns.len())
             .map_err(|_| invariant::Error::new(&"builder::add_column"))?;
 
-        self.columns.push(column);
+        self.matrix.columns.push(column);
         Ok(column::Id::new(slot))
     }
 
@@ -80,13 +97,13 @@ impl Builder {
         origin: row::Origin,
     ) -> Result<row::Id, Error> {
         let at = || invariant::Error::new(&"builder::row");
-        let activity = row::Activity::of(&terms, &self.columns).ok_or_else(at)?;
+        let activity = row::Activity::of(&terms, &self.matrix.columns).ok_or_else(at)?;
         if !activity.meets(range) {
             return Err(Error::Unreachable);
         }
-        let slot = u32::try_from(self.rows.len()).map_err(|_| at())?;
+        let slot = u32::try_from(self.matrix.rows.len()).map_err(|_| at())?;
 
-        self.rows.push(row::Row::new(terms, range, origin));
+        self.matrix.rows.push(row::Row::new(terms, range, origin));
         Ok(row::Id::new(slot))
     }
 
@@ -111,13 +128,13 @@ impl Builder {
     /// range, or [`Error::Invariant`] on unknown column ids or `i128` activity overflow.
     pub fn add_row(&mut self, row: row::Row) -> Result<row::Id, Error> {
         let at = || invariant::Error::new(&"builder::add_row");
-        let activity = row::Activity::of(row.terms(), &self.columns).ok_or_else(at)?;
+        let activity = row::Activity::of(row.terms(), &self.matrix.columns).ok_or_else(at)?;
         if !activity.meets(row.range()) {
             return Err(Error::Unreachable);
         }
-        let slot = u32::try_from(self.rows.len()).map_err(|_| at())?;
+        let slot = u32::try_from(self.matrix.rows.len()).map_err(|_| at())?;
 
-        self.rows.push(row);
+        self.matrix.rows.push(row);
         Ok(row::Id::new(slot))
     }
 
@@ -130,9 +147,11 @@ impl Builder {
         if !self.known(&terms) {
             return Err(at());
         }
-        let slot = u32::try_from(self.objectives.len()).map_err(|_| at())?;
+        let slot = u32::try_from(self.objectives.objectives.len()).map_err(|_| at())?;
 
-        self.objectives.push(objective::Objective::new(terms));
+        self.objectives
+            .objectives
+            .push(objective::Objective::new(terms));
         Ok(objective::Id::new(slot))
     }
 
@@ -140,16 +159,20 @@ impl Builder {
     /// hold row.
     pub fn level(&mut self, level: level::Level) -> Result<level::Id, invariant::Error> {
         let at = || invariant::Error::new(&"builder::level");
-        let objective = self.objectives.get(level.objective().slot()).is_some();
+        let objective = self
+            .objectives
+            .objectives
+            .get(level.objective().slot())
+            .is_some();
         let row = level
             .row()
-            .is_none_or(|row| self.rows.get(row.slot()).is_some());
+            .is_none_or(|row| self.matrix.rows.get(row.slot()).is_some());
         if !objective || !row {
             return Err(at());
         }
-        let slot = u32::try_from(self.levels.len()).map_err(|_| at())?;
+        let slot = u32::try_from(self.objectives.levels.len()).map_err(|_| at())?;
 
-        self.levels.push(level);
+        self.objectives.levels.push(level);
         Ok(level::Id::new(slot))
     }
 
@@ -162,9 +185,9 @@ impl Builder {
         row: row::Id,
     ) -> Result<(), invariant::Error> {
         let at = || invariant::Error::new(&"builder::indicator");
-        let stated = self.rows.get(row.slot()).ok_or_else(at)?;
-        let switch = self.columns.get(literal.slot()).ok_or_else(at)?;
-        let held = self.columns.get(forced.slot()).ok_or_else(at)?;
+        let stated = self.matrix.rows.get(row.slot()).ok_or_else(at)?;
+        let switch = self.matrix.columns.get(literal.slot()).ok_or_else(at)?;
+        let held = self.matrix.columns.get(forced.slot()).ok_or_else(at)?;
         let domain::Range::AtMost(scale) = stated.range() else {
             return Err(at());
         };
@@ -182,7 +205,8 @@ impl Builder {
             return Err(at());
         }
 
-        self.indicators
+        self.matrix
+            .indicators
             .push(indicator::Indicator::new(literal, forced, row));
         Ok(())
     }
@@ -193,17 +217,18 @@ impl Builder {
         classes: Vec<Option<priority::Class>>,
         indicators: Option<priority::Class>,
     ) -> Result<(), invariant::Error> {
-        if classes.len() != self.columns.len() {
+        if classes.len() != self.matrix.columns.len() {
             return Err(invariant::Error::new(&"builder::priorities"));
         }
 
-        self.priorities = Some(priority::Order::new(classes, indicators));
+        self.metadata.priorities = Some(priority::Order::new(classes, indicators));
         Ok(())
     }
 
     /// Appends a tie-breaking entry on a finite-bounded integer column.
     pub fn tie(&mut self, entry: tie::Entry) -> Result<(), invariant::Error> {
         let integer = self
+            .matrix
             .columns
             .get(entry.column().slot())
             .is_some_and(|listed| {
@@ -213,7 +238,7 @@ impl Builder {
             return Err(invariant::Error::new(&"builder::tie"));
         }
 
-        self.tie.push(entry);
+        self.objectives.tie.push(entry);
         Ok(())
     }
 
@@ -225,15 +250,20 @@ impl Builder {
         values: Vec<Option<u32>>,
     ) -> Result<(), invariant::Error> {
         let count = match target {
-            annotation::Target::Columns => self.columns.len(),
-            annotation::Target::Rows => self.rows.len(),
+            annotation::Target::Columns => self.matrix.columns.len(),
+            annotation::Target::Rows => self.matrix.rows.len(),
         };
-        let declared = self.annotations.iter().any(|listed| listed.key() == key);
+        let declared = self
+            .metadata
+            .annotations
+            .iter()
+            .any(|listed| listed.key() == key);
         if values.len() != count || declared {
             return Err(invariant::Error::new(&"builder::annotate"));
         }
 
-        self.annotations
+        self.metadata
+            .annotations
             .push(annotation::Entry::new(key, target, values));
         Ok(())
     }
@@ -241,17 +271,17 @@ impl Builder {
     /// Finalizes the builder into an immutable [`problem::MipProblem`], inferring branching
     /// priorities from row patterns and annotations when none were set explicitly.
     pub fn build(self) -> problem::MipProblem {
-        let annotations = annotation::Annotations::new(self.annotations);
-        let priorities = self.priorities.unwrap_or_else(|| {
-            priority::Pattern::new(&self.columns, &self.rows, &annotations).order()
+        let annotations = annotation::Annotations::new(self.metadata.annotations);
+        let priorities = self.metadata.priorities.unwrap_or_else(|| {
+            priority::Pattern::new(&self.matrix.columns, &self.matrix.rows, &annotations).order()
         });
 
         problem::MipProblem::new(
-            column::Columns::new(self.columns),
-            row::Rows::new(self.rows),
-            indicator::Indicators::new(self.indicators),
-            objective::Objectives::new(self.objectives, self.levels),
-            tie::Order::new(self.tie),
+            column::Columns::new(self.matrix.columns),
+            row::Rows::new(self.matrix.rows),
+            indicator::Indicators::new(self.matrix.indicators),
+            objective::Objectives::new(self.objectives.objectives, self.objectives.levels),
+            tie::Order::new(self.objectives.tie),
             priorities,
             annotations,
         )
@@ -260,7 +290,7 @@ impl Builder {
     fn known(&self, terms: &[(column::Id, i64)]) -> bool {
         terms
             .iter()
-            .all(|(id, _)| self.columns.get(id.slot()).is_some())
+            .all(|(id, _)| self.matrix.columns.get(id.slot()).is_some())
     }
 }
 

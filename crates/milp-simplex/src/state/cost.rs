@@ -16,14 +16,29 @@ use crate::{counter, index, invariant, model, objective, scale, slot};
 // and the support holds every variable whose working cost may be nonzero.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Costs {
+    vectors: CostVectors,
+    tracking: CostTracking,
+    active: ActiveObjective,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct CostVectors {
     base: index::Vec<slot::Var, f64>,
     perturbation: index::Vec<slot::Var, f64>,
     shift: index::Vec<slot::Var, f64>,
     working: index::Vec<slot::Var, f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct CostTracking {
     altered: Vec<slot::Var>,
     listed: index::Vec<slot::Var, Listed>,
     support: Support,
-    objective: objective::Id,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActiveObjective {
+    id: objective::Id,
     // The exponent the active objective is scaled by now, and the one its activation chose.
     exponent: i32,
     activated: i32,
@@ -46,27 +61,33 @@ impl Costs {
         listed.fill(vars, Listed::No);
 
         Costs {
-            base: zeros.clone(),
-            perturbation: zeros.clone(),
-            shift: zeros.clone(),
-            working: zeros,
-            altered: Vec::new(),
-            listed,
-            support: Support::new(vars),
-            objective: objective::Id::new(0),
-            exponent: 0,
-            activated: 0,
+            vectors: CostVectors {
+                base: zeros.clone(),
+                perturbation: zeros.clone(),
+                shift: zeros.clone(),
+                working: zeros,
+            },
+            tracking: CostTracking {
+                altered: Vec::new(),
+                listed,
+                support: Support::new(vars),
+            },
+            active: ActiveObjective {
+                id: objective::Id::new(0),
+                exponent: 0,
+                activated: 0,
+            },
         }
     }
 
     // A new row's logical, which costs nothing in every objective.
     pub(crate) fn append(&mut self) {
-        self.base.push(0.0);
-        self.perturbation.push(0.0);
-        self.shift.push(0.0);
-        self.working.push(0.0);
-        self.listed.push(Listed::No);
-        self.support.append(self.working.count());
+        self.vectors.base.push(0.0);
+        self.vectors.perturbation.push(0.0);
+        self.vectors.shift.push(0.0);
+        self.vectors.working.push(0.0);
+        self.tracking.listed.push(Listed::No);
+        self.tracking.support.append(self.vectors.working.count());
     }
 
     pub(crate) fn activate(
@@ -81,142 +102,153 @@ impl Costs {
         let exponent = scaling.objective_exponent(costs);
         let factor = scale::Scaling::power(-exponent);
 
-        self.base.values_mut().fill(0.0);
+        self.vectors.base.values_mut().fill(0.0);
         for &(var, cost) in costs {
-            if let Some(slot) = self.base.get_mut(var) {
+            if let Some(slot) = self.vectors.base.get_mut(var) {
                 *slot = cost as f64 * factor * scaling.column_factor(var);
             }
         }
-        self.support.rebuild(self.base.values());
-        self.objective = objective;
-        self.exponent = exponent;
-        self.activated = exponent;
-        self.perturbation.values_mut().fill(0.0);
-        self.shift.values_mut().fill(0.0);
-        self.working
+        self.tracking.support.rebuild(self.vectors.base.values());
+        self.active = ActiveObjective {
+            id: objective,
+            exponent,
+            activated: exponent,
+        };
+        self.vectors.perturbation.values_mut().fill(0.0);
+        self.vectors.shift.values_mut().fill(0.0);
+        self.vectors
+            .working
             .values_mut()
-            .copy_from_slice(self.base.values());
-        self.listed.values_mut().fill(Listed::No);
-        self.altered.clear();
+            .copy_from_slice(self.vectors.base.values());
+        self.tracking.listed.values_mut().fill(Listed::No);
+        self.tracking.altered.clear();
         true
     }
 
     pub(crate) fn objective(&self) -> objective::Id {
-        self.objective
+        self.active.id
     }
 
     // The active objective is scaled by 2^-exponent.
     pub(crate) fn exponent(&self) -> i32 {
-        self.exponent
+        self.active.exponent
     }
 
     pub(crate) fn activated(&self) -> i32 {
-        self.activated
+        self.active.activated
     }
 
     // The active objective at 2^-exponent instead: every cost, true, perturbed, shifted and
     // working, multiplied by the power of two between the two exponents, which is exact for
     // costs of at most 2^46 at any exponent from 0 to 62, so going back is bit for bit.
     pub(crate) fn rescale(&mut self, exponent: i32) -> counter::Pass {
-        let factor = scale::Scaling::power(self.exponent.saturating_sub(exponent));
+        let factor = scale::Scaling::power(self.active.exponent.saturating_sub(exponent));
         for values in [
-            &mut self.base,
-            &mut self.perturbation,
-            &mut self.shift,
-            &mut self.working,
+            &mut self.vectors.base,
+            &mut self.vectors.perturbation,
+            &mut self.vectors.shift,
+            &mut self.vectors.working,
         ] {
             for value in values.values_mut() {
                 *value *= factor;
             }
         }
-        self.exponent = exponent;
-        counter::Pass::over(u64::from(self.working.count()))
+        self.active.exponent = exponent;
+        counter::Pass::over(u64::from(self.vectors.working.count()))
     }
 
     pub(crate) fn restore(&mut self) {
-        for &var in &self.altered {
+        for &var in &self.tracking.altered {
             if let (Some(perturbation), Some(shift), Some(working), Some(&base), Some(listed)) = (
-                self.perturbation.get_mut(var),
-                self.shift.get_mut(var),
-                self.working.get_mut(var),
-                self.base.get(var),
-                self.listed.get_mut(var),
+                self.vectors.perturbation.get_mut(var),
+                self.vectors.shift.get_mut(var),
+                self.vectors.working.get_mut(var),
+                self.vectors.base.get(var),
+                self.tracking.listed.get_mut(var),
             ) {
                 *perturbation = 0.0;
                 *shift = 0.0;
                 *working = base;
                 *listed = Listed::No;
                 if base == 0.0 {
-                    self.support.remove(var);
+                    self.tracking.support.remove(var);
                 }
             }
         }
-        self.altered.clear();
+        self.tracking.altered.clear();
     }
 
     // Back to the working costs of a hold under the same objective. The true costs are the
     // held ones, so unaltered held costs need only the listed ones restored.
     pub(crate) fn resume(&mut self, held: &Costs) {
-        if held.altered.is_empty() {
+        if held.tracking.altered.is_empty() {
             self.restore();
             return;
         }
 
-        self.perturbation.clone_from(&held.perturbation);
-        self.shift.clone_from(&held.shift);
-        self.working.clone_from(&held.working);
-        self.altered.clone_from(&held.altered);
-        self.listed.clone_from(&held.listed);
-        self.support.clone_from(&held.support);
+        self.vectors
+            .perturbation
+            .clone_from(&held.vectors.perturbation);
+        self.vectors.shift.clone_from(&held.vectors.shift);
+        self.vectors.working.clone_from(&held.vectors.working);
+        self.tracking.altered.clone_from(&held.tracking.altered);
+        self.tracking.listed.clone_from(&held.tracking.listed);
+        self.tracking.support.clone_from(&held.tracking.support);
     }
 
     pub(crate) fn altered(&self) -> bool {
-        !self.altered.is_empty()
+        !self.tracking.altered.is_empty()
     }
 
     pub(crate) fn altered_count(&self) -> usize {
-        self.altered.len()
+        self.tracking.altered.len()
     }
 
     pub(crate) fn altered_at(&self, slot: usize) -> Option<slot::Var> {
-        self.altered.get(slot).copied()
+        self.tracking.altered.get(slot).copied()
     }
 
     #[cfg(test)]
     pub(crate) fn differs(&self) -> bool {
-        self.working.values() != self.base.values()
+        self.vectors.working.values() != self.vectors.base.values()
     }
 
     pub(crate) fn base(&self, var: slot::Var) -> Result<f64, invariant::Error> {
-        self.base
+        self.vectors
+            .base
             .get(var)
             .copied()
             .ok_or(invariant::Error { at: "cost::base" })
     }
 
     pub(crate) fn largest(&self) -> f64 {
-        self.base
+        self.vectors
+            .base
             .values()
             .iter()
             .fold(0.0, |largest: f64, cost| largest.max(cost.abs()))
     }
 
     pub(crate) fn working_slice(&self) -> &[f64] {
-        self.working.values()
+        self.vectors.working.values()
     }
 
     pub(crate) fn working(&self, var: slot::Var) -> Result<f64, invariant::Error> {
-        self.working.get(var).copied().ok_or(invariant::Error {
-            at: "cost::working",
-        })
+        self.vectors
+            .working
+            .get(var)
+            .copied()
+            .ok_or(invariant::Error {
+                at: "cost::working",
+            })
     }
 
     pub(crate) fn working_values(&self) -> &[f64] {
-        self.working.values()
+        self.vectors.working.values()
     }
 
     pub(super) fn support(&self) -> &Support {
-        &self.support
+        &self.tracking.support
     }
 
     pub(crate) fn shift(&mut self, var: slot::Var, delta: f64) -> Result<(), invariant::Error> {
@@ -225,8 +257,8 @@ impl Costs {
             self.alter(var)?;
         }
 
-        *self.shift.get_mut(var).ok_or(missing)? += delta;
-        *self.working.get_mut(var).ok_or(missing)? += delta;
+        *self.vectors.shift.get_mut(var).ok_or(missing)? += delta;
+        *self.vectors.working.get_mut(var).ok_or(missing)? += delta;
         Ok(())
     }
 
@@ -238,24 +270,24 @@ impl Costs {
         if value != 0.0 {
             self.alter(var)?;
         }
-        let previous = self.perturbation.get_mut(var).ok_or(missing)?;
+        let previous = self.vectors.perturbation.get_mut(var).ok_or(missing)?;
         let delta = value - *previous;
 
         *previous = value;
-        *self.working.get_mut(var).ok_or(missing)? += delta;
+        *self.vectors.working.get_mut(var).ok_or(missing)? += delta;
         Ok(delta)
     }
 
     // Lists the variable the first time its working cost leaves the true one.
     fn alter(&mut self, var: slot::Var) -> Result<(), invariant::Error> {
         let missing = invariant::Error { at: "cost::alter" };
-        let listed = self.listed.get_mut(var).ok_or(missing)?;
+        let listed = self.tracking.listed.get_mut(var).ok_or(missing)?;
 
         if *listed == Listed::No {
             *listed = Listed::Yes;
-            self.altered.push(var);
+            self.tracking.altered.push(var);
         }
-        self.support.insert(var)
+        self.tracking.support.insert(var)
     }
 }
 

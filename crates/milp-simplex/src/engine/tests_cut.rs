@@ -84,7 +84,7 @@ fn a_cut_survives_undo_keeps_marks_valid_and_matches_a_model_built_with_it() {
     let row = cut(&mut engine);
     assert_eq!(row, row::Id::new(1));
     assert_eq!((engine.model().rows(), built.rows()), (2, 1));
-    assert_eq!(engine.counters().rebuilds.cut, 1);
+    assert_eq!(engine.counters().rebuilds.routine.cut, 1);
     assert_eq!(objective(&mut engine), 10.0);
 
     engine.undo(child).unwrap();
@@ -112,7 +112,7 @@ fn a_cut_on_a_fresh_engine_waits_for_the_first_solve_to_factorise() {
 
     cut(&mut engine);
 
-    assert_eq!(engine.counters().rebuilds.cut, 0);
+    assert_eq!(engine.counters().rebuilds.routine.cut, 0);
     assert_eq!(objective(&mut engine), 8.0);
 }
 
@@ -282,10 +282,7 @@ fn a_cut_on_a_wide_lp_holds_its_vertex_to_the_strict_tolerance() {
 
 fn steered() -> engine::Engine {
     let mut builder = builder::Builder::new();
-    let above = column::Steering {
-        lower: false,
-        upper: true,
-    };
+    let above = column::Steering::of(column::SideRole::Owned, column::SideRole::Steering);
     let blocks: Vec<_> = (0..20)
         .map(|_| {
             (
@@ -399,9 +396,9 @@ fn holding_the_rejected_optimums_bound_counts_no_pass() {
     let pass = engine.spec.problem.model().pass().count();
     let _ = unsolved(engine.solve(request(2)).unwrap());
     assert!(engine.dual.held(engine.binding()).is_some());
-    assert_eq!(engine.stats.counters.touched.bound, pass);
-    assert_eq!(engine.stats.counters.unbounded_bounds, 0);
-    assert_eq!(engine.stats.counters.safe_bound_overflows, 0);
+    assert_eq!(engine.stats.counters.touched.passes.bound, pass);
+    assert_eq!(engine.stats.counters.proofs.unbounded_bounds, 0);
+    assert_eq!(engine.stats.counters.proofs.safe_bound_overflows, 0);
 }
 
 // A held bound answers only for the solve that held it: the next fresh solve starts with none.
@@ -482,16 +479,11 @@ fn ended(
 }
 
 // The counters with what `unsolved` chunks add taken out: a solve and an exact-bound pass each.
-fn unchunked(counters: counter::Counters, unsolved: u64, pass: u64) -> counter::Counters {
-    counter::Counters {
-        solves: counters.solves - unsolved,
-        touched: counter::Touched {
-            recomputed: counters.touched.recomputed - unsolved * pass,
-            bound: counters.touched.bound - unsolved * pass,
-            ..counters.touched
-        },
-        ..counters
-    }
+fn unchunked(mut counters: counter::Counters, unsolved: u64, pass: u64) -> counter::Counters {
+    counters.solves -= unsolved;
+    counters.touched.passes.recomputed -= unsolved * pass;
+    counters.touched.passes.bound -= unsolved * pass;
+    counters
 }
 
 // The optimum's objective under the price.

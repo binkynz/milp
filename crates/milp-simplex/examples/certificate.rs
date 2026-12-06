@@ -1,5 +1,6 @@
-// An infeasible node: the engine proves it with an exact Farkas certificate, which the caller can
-// check again, and which goes stale once the engine moves off the node.
+//! An infeasible node: the engine proves it with an exact Farkas certificate, which the caller can
+//! check again, and which goes stale once the engine moves off the node.
+
 use std::error::Error;
 use std::sync::Arc;
 
@@ -19,13 +20,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (builder, _cost) = builder.objective(term::Terms::from_values([(x, 1), (y, 1)])?)?;
 
     let mut engine = engine::Engine::new(Arc::new(builder.build()), settings::Settings::default());
-    let request = solve::Request {
-        budget: solve::Budget {
-            pivots: solve::Pivots::new(1_000),
-        },
-        cutoff: None,
-        bound: solve::Bound::Each,
-    };
+    let request = solve::Request::new(solve::Budget::new(solve::Pivots::new(1_000)));
 
     // x ≥ 4 and y ≥ 4 cannot both hold under x + y ≤ 6.
     let mark = engine.mark();

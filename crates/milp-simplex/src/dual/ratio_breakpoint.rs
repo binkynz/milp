@@ -28,13 +28,31 @@ pub(crate) struct Breakpoints {
     pub(super) candidates: Vec<Candidate>,
     overflow: Vec<Candidate>,
     reach: Vec<f64>,
+    cursor: PassCursor,
+    scratch: ArrangeScratch,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PassCursor {
     passes: u32,
     sorting: Sorting,
     // The group a pass handed out and left as it lies, until it is crossed.
-    pub(super) loose: Option<Range<usize>>,
+    loose: Option<Range<usize>>,
     // Puts every group in order as its pass hands it out, the walk the deferred one is held to.
     #[cfg(test)]
-    eager: bool,
+    eager: EagerSort,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum EagerSort {
+    #[default]
+    Deferred,
+    Eager,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ArrangeScratch {
     // Scratch for `arrange`, empty between calls.
     keys: Vec<u128>,
     arranged: Vec<Candidate>,
@@ -74,12 +92,14 @@ impl Breakpoints {
         if start >= self.candidates.len() {
             return None;
         }
-        if self.sorting == Sorting::Scanning && self.passes >= tolerance::BFRT_PASSES_BEFORE_SORT {
+        if self.cursor.sorting == Sorting::Scanning
+            && self.cursor.passes >= tolerance::BFRT_PASSES_BEFORE_SORT
+        {
             self.settle();
             self.sort(start);
         }
 
-        Some(match self.sorting {
+        Some(match self.cursor.sorting {
             Sorting::Scanning => self.pass(start),
             Sorting::Sorted { from } => self.walk(start, from),
         })
@@ -90,11 +110,13 @@ impl Breakpoints {
         if start >= self.candidates.len() {
             return NextWithin::Done;
         }
-        if self.sorting == Sorting::Scanning && self.passes >= tolerance::BFRT_PASSES_BEFORE_SORT {
+        if self.cursor.sorting == Sorting::Scanning
+            && self.cursor.passes >= tolerance::BFRT_PASSES_BEFORE_SORT
+        {
             self.settle();
             self.sort(start);
         }
-        match self.sorting {
+        match self.cursor.sorting {
             Sorting::Scanning => {
                 self.settle();
                 let remaining = self.candidates.get(start..).unwrap_or_default();
@@ -121,10 +143,13 @@ impl Breakpoints {
     }
 
     #[cfg(test)]
-    pub(crate) fn of(candidates: Vec<Candidate>, eager: bool) -> Breakpoints {
+    pub(crate) fn of(candidates: Vec<Candidate>, eager: EagerSort) -> Breakpoints {
         Breakpoints {
             candidates,
-            eager,
+            cursor: PassCursor {
+                eager,
+                ..PassCursor::default()
+            },
             ..Breakpoints::default()
         }
     }
@@ -137,7 +162,7 @@ impl Breakpoints {
     // reads in order. Otherwise, and for every group the slope passes, whose order the flips and
     // the gain keep, the group is put in order and its drop summed in that order.
     pub(crate) fn cross(&mut self, group: Range<usize>, slope: f64) -> Crossing {
-        if self.loose.as_ref() == Some(&group) {
+        if self.cursor.loose.as_ref() == Some(&group) {
             let members = self.candidates.get(group.clone()).unwrap_or_default();
             let drop: f64 = members.iter().map(Candidate::lowering).sum();
             if Breakpoints::clear_of(slope, drop, members.len()) && slope - drop <= 0.0 {
@@ -159,9 +184,9 @@ impl Breakpoints {
         if !self.overflow.is_empty() {
             self.candidates.append(&mut self.overflow);
         }
-        self.passes = 0;
-        self.sorting = Sorting::Scanning;
-        self.loose = None;
+        self.cursor.passes = 0;
+        self.cursor.sorting = Sorting::Scanning;
+        self.cursor.loose = None;
         self.reach.clear();
     }
 
@@ -185,14 +210,18 @@ impl Breakpoints {
         self.candidates.clear();
         self.overflow.clear();
         self.reach.clear();
-        self.passes = 0;
-        self.sorting = Sorting::Scanning;
-        self.loose = None;
+        self.cursor.passes = 0;
+        self.cursor.sorting = Sorting::Scanning;
+        self.cursor.loose = None;
+    }
+
+    pub(super) fn set_loose(&mut self, range: Range<usize>) {
+        self.cursor.loose = Some(range);
     }
 
     fn pass(&mut self, start: usize) -> usize {
         self.settle();
-        self.passes += 1;
+        self.cursor.passes += 1;
         let remaining = self.candidates.get_mut(start..).unwrap_or_default();
         let reach = remaining.iter().fold(f64::INFINITY, |lowest, candidate| {
             lowest.min(candidate.relaxed())
@@ -222,9 +251,9 @@ impl Breakpoints {
             length = 1;
         }
 
-        self.loose = Some(start..start + length);
+        self.cursor.loose = Some(start..start + length);
         #[cfg(test)]
-        if self.eager {
+        if self.cursor.eager == EagerSort::Eager {
             self.settle();
         }
         length
@@ -247,7 +276,7 @@ impl Breakpoints {
 
     // Puts the group a pass left as it lies in order.
     fn settle(&mut self) {
-        if let Some(group) = self.loose.take() {
+        if let Some(group) = self.cursor.loose.take() {
             self.arrange(group.start, group.end);
         }
     }
@@ -280,7 +309,7 @@ impl Breakpoints {
             lowest = lowest.min(candidate.relaxed());
             *reach = lowest;
         }
-        self.sorting = Sorting::Sorted { from: start };
+        self.cursor.sorting = Sorting::Sorted { from: start };
     }
 
     // Puts the candidates in `start..end` in breakpoint then variable order. A group can hold
@@ -294,17 +323,18 @@ impl Breakpoints {
         if range.len() < 2 {
             return;
         }
-        self.keys.clear();
-        self.keys.extend(
+        self.scratch.keys.clear();
+        self.scratch.keys.extend(
             (0_u32..)
                 .zip(range)
                 .map(|(at, candidate)| candidate.key(at)),
         );
-        self.keys.sort_unstable();
+        self.scratch.keys.sort_unstable();
 
-        self.arranged.clear();
-        self.arranged.extend(
-            self.keys
+        self.scratch.arranged.clear();
+        self.scratch.arranged.extend(
+            self.scratch
+                .keys
                 .iter()
                 .filter_map(|&key| {
                     usize::try_from(key & u128::from(u32::MAX))
@@ -314,12 +344,12 @@ impl Breakpoints {
                 .copied(),
         );
         if let Some(range) = self.candidates.get_mut(start..end) {
-            for (slot, candidate) in range.iter_mut().zip(&self.arranged) {
+            for (slot, candidate) in range.iter_mut().zip(&self.scratch.arranged) {
                 *slot = *candidate;
             }
         }
-        self.keys.clear();
-        self.arranged.clear();
+        self.scratch.keys.clear();
+        self.scratch.arranged.clear();
     }
 }
 
@@ -509,7 +539,7 @@ mod tests {
             breakpoints.arrange(start, end);
 
             prop_assert_eq!(&breakpoints.candidates, &expected);
-            prop_assert!(breakpoints.keys.is_empty() && breakpoints.arranged.is_empty());
+            prop_assert!(breakpoints.scratch.keys.is_empty() && breakpoints.scratch.arranged.is_empty());
         }
     }
 
@@ -1070,18 +1100,21 @@ mod tests {
         let candidates: Vec<_> = (0..count)
             .map(|idx| candidate((idx + 1) as f64, u32::try_from(idx).unwrap()))
             .collect();
-        let mut bp = breakpoint::Breakpoints::of(candidates, false);
+        let mut bp = breakpoint::Breakpoints::of(candidates, breakpoint::EagerSort::Deferred);
         let mut start = 0;
         while let breakpoint::NextWithin::Group(len) = bp.next_within(start, 100.0) {
             start += len;
         }
-        assert!(matches!(bp.sorting, breakpoint::Sorting::Sorted { .. }));
+        assert!(matches!(
+            bp.cursor.sorting,
+            breakpoint::Sorting::Sorted { .. }
+        ));
         assert!(bp.overflow.is_empty());
 
         bp.merge_overflow();
-        assert_eq!(bp.sorting, breakpoint::Sorting::Scanning);
-        assert_eq!(bp.passes, 0);
-        assert!(bp.loose.is_none());
+        assert_eq!(bp.cursor.sorting, breakpoint::Sorting::Scanning);
+        assert_eq!(bp.cursor.passes, 0);
+        assert!(bp.cursor.loose.is_none());
         assert!(bp.reach.is_empty());
         assert!(matches!(
             bp.next_within(0, 100.0),

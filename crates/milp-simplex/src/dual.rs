@@ -42,6 +42,7 @@ pub(crate) mod workspace;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::counter::diagnostics as counter_diag;
 use crate::engine::settings;
 use crate::sparse::scattered;
 use crate::{counter, cut, invariant, outcome, scale, slot, solve, state};
@@ -132,7 +133,7 @@ impl Dual {
                 trace: trace::Trace::new(),
                 sample: trace::Sample::new(scaling.rows(), settings.diagnostics),
                 unscaled: unscaled::Unscaled::default(),
-                retried: counter::Retried::default(),
+                retried: counter_diag::Retried::default(),
             },
             #[cfg(test)]
             pivot_trip: PivotTrip::default(),
@@ -419,8 +420,8 @@ impl Dual {
     }
 
     // What the solves measured since the last call; the path digest runs on.
-    pub(crate) fn take_diagnostics(&mut self) -> counter::Diagnostics {
-        let mut diagnostics = counter::Diagnostics::default();
+    pub(crate) fn take_diagnostics(&mut self) -> counter_diag::Diagnostics {
+        let mut diagnostics = counter_diag::Diagnostics::default();
         self.basis.drain_into(&mut diagnostics);
         self.step.ratio.drain_into(&mut diagnostics);
         self.telemetry.trace.drain_into(&mut diagnostics);
@@ -428,7 +429,7 @@ impl Dual {
         self.telemetry.sample.drain_into(&mut diagnostics);
         self.telemetry.unscaled.drain_into(&mut diagnostics);
         diagnostics.retried = self.telemetry.retried;
-        self.telemetry.retried = counter::Retried::default();
+        self.telemetry.retried = counter_diag::Retried::default();
         diagnostics
     }
 

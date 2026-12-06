@@ -1,7 +1,8 @@
-// A small depth-first branch-and-bound over one engine: plunge with `mark` and `tighten`, re-solve
-// warm, prune on the exact bound and on infeasibility, and backtrack with `undo`.
-//
-// Pick items to cover a weight of at least 10 at the least cost; each item is taken or not.
+//! A small depth-first branch-and-bound over one engine: plunge with `mark` and `tighten`, re-solve
+//! warm, prune on the exact bound and on infeasibility, and backtrack with `undo`.
+//!
+//! Pick items to cover a weight of at least 10 at the least cost; each item is taken or not.
+
 use std::error::Error;
 use std::sync::Arc;
 
@@ -23,14 +24,9 @@ struct Search {
 
 impl Search {
     fn request(&self) -> solve::Request {
-        solve::Request {
-            budget: solve::Budget {
-                pivots: solve::Pivots::new(1_000),
-            },
-            // With integer costs, a node whose exact bound exceeds best - 1 holds nothing better.
-            cutoff: self.incumbent.as_ref().map(|(best, _)| best - 1),
-            bound: solve::Bound::Each,
-        }
+        // With integer costs, a node whose exact bound exceeds best - 1 holds nothing better.
+        solve::Request::new(solve::Budget::new(solve::Pivots::new(1_000)))
+            .with_cutoff(self.incumbent.as_ref().map(|(best, _)| best - 1))
     }
 
     fn explore(&mut self) -> Result<(), Box<dyn Error>> {
@@ -57,6 +53,9 @@ impl Search {
             }
             outcome::Outcome::Unsolved(unsolved) => {
                 return Err(format!("node left open: {:?}", unsolved.cause).into());
+            }
+            other => {
+                return Err(format!("unexpected node outcome: {other:?}").into());
             }
         };
 

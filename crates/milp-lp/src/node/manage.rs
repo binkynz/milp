@@ -113,10 +113,10 @@ pub(crate) fn lower_problem_without(
                     .map_err(|_| problem::Error::Engine)?;
                 built.steered(
                     to_simplex_bounds(bounds)?,
-                    simplex_column::Steering {
-                        lower: listed.lower().is_free(),
-                        upper: listed.upper().is_free(),
-                    },
+                    simplex_column::Steering::of(
+                        simplex_column::SideRole::from_steering(listed.lower().is_free()),
+                        simplex_column::SideRole::from_steering(listed.upper().is_free()),
+                    ),
                 )
             };
 
@@ -739,10 +739,7 @@ mod tests {
 
         assert_eq!(
             model.steering(simplex_bound::Target::Column(x)),
-            Some(simplex_column::Steering {
-                lower: true,
-                upper: true
-            })
+            Some(simplex_column::Steering::BOTH)
         );
         assert_eq!(
             model.steering(simplex_bound::Target::Column(y)),

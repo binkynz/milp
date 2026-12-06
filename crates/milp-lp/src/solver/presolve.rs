@@ -79,8 +79,8 @@ pub(crate) fn try_solve_presolved(
             id: col.id,
             lower: col.bounds.lower(),
             upper: col.bounds.upper(),
-            free_lower: verify::SideFreedom::from_free(col.steering.lower),
-            free_upper: verify::SideFreedom::from_free(col.steering.upper),
+            free_lower: verify::SideFreedom::from_free(col.steering.lower.is_steering()),
+            free_upper: verify::SideFreedom::from_free(col.steering.upper.is_steering()),
         });
         red_costs.push(col.cost.map_or(0, simplex_coeff::Coefficient::get));
     }
@@ -113,13 +113,9 @@ pub(crate) fn try_solve_presolved(
     let cap = options
         .pivot_limit
         .map_or(solver::PivotLimit::DEFAULT.get(), solver::PivotLimit::get);
-    let req = simplex_solve::Request {
-        budget: simplex_solve::Budget {
-            pivots: simplex_solve::Pivots::new(cap),
-        },
-        cutoff: None,
-        bound: simplex_solve::Bound::Asked,
-    };
+    let req =
+        simplex_solve::Request::new(simplex_solve::Budget::new(simplex_solve::Pivots::new(cap)))
+            .with_bound(simplex_solve::Bound::Asked);
     enum PresolvedStop {
         Infeasible,
         Cancelled,
@@ -146,9 +142,7 @@ pub(crate) fn try_solve_presolved(
                 cancel,
             ))
         }
-        Ok(simplex_outcome::Outcome::Unsolved(_) | simplex_outcome::Outcome::Cutoff(_)) => {
-            PresolvedStop::Fallback
-        }
+        Ok(_) => PresolvedStop::Fallback,
     };
     let after = red_eng.counters();
     polish::record_counters(clock, before, after);

@@ -564,10 +564,10 @@ fn a_deferred_perturbation_applied_on_a_stall_is_charged_its_passes() {
     let applied = counters;
     assert_eq!(watch(&mut counters), None);
 
-    assert_eq!(applied.deferred_perturbations, 1);
-    assert_eq!(applied.perturbation_raises, 0);
-    assert_eq!(applied.touched.recomputed, 3 + 4);
-    assert_eq!(counters.touched.recomputed, 3 + 4 + 4);
+    assert_eq!(applied.search.deferred_perturbations, 1);
+    assert_eq!(applied.search.perturbation_raises, 0);
+    assert_eq!(applied.touched.passes.recomputed, 3 + 4);
+    assert_eq!(counters.touched.passes.recomputed, 3 + 4 + 4);
 }
 
 #[test]
@@ -705,9 +705,9 @@ fn a_pivot_whose_priced_sign_disagrees_with_the_fresh_column_is_rejected_and_mad
         .unwrap();
 
     assert_eq!(exit, None);
-    assert_eq!(counters.rejected_pivots, 1);
+    assert_eq!(counters.search.rejected_pivots, 1);
     assert_eq!(counters.pivots, 0);
-    assert_eq!(counters.rebuilds.pivot_mismatch, 1);
+    assert_eq!(counters.rebuilds.numerical.pivot_mismatch, 1);
     assert!(
         dual.step
             .recovery
@@ -736,9 +736,9 @@ fn a_pivot_that_agrees_only_loosely_is_taken_and_refactorised_after() {
         .enter(&mut state, &scaling, &mut counters, pivot, None)
         .unwrap();
 
-    assert_eq!(counters.rejected_pivots, 0);
+    assert_eq!(counters.search.rejected_pivots, 0);
     assert_eq!(counters.pivots, 1);
-    assert_eq!(counters.rebuilds.pivot_mismatch, 1);
+    assert_eq!(counters.rebuilds.numerical.pivot_mismatch, 1);
     assert_eq!(
         state.partition().status(entering).unwrap(),
         partition::Status::Basic(position)

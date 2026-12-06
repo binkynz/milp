@@ -20,6 +20,7 @@
 //!   proof analysis in a numerically exact MIP solver. arXiv:2403.13567.
 
 mod equilibrate;
+mod equilibrate_rows;
 mod exact;
 mod rescale;
 
@@ -178,7 +179,7 @@ impl ExactScaler {
             equilibrate::run_coupled_column_scaling(&mut columns_state, &mut matrix_state, abort)?;
         }
 
-        equilibrate::finalize_spec(working, columns_state, matrix_state)
+        equilibrate_rows::finalize_spec(working, columns_state, matrix_state)
     }
 }
 

@@ -327,9 +327,9 @@ mod tests {
     use crate::dual::{
         pricing_candidate as candidate, pricing_ranking as ranking, pricing_selection as selection,
     };
-    use crate::hash;
     use crate::index::Key as _;
     use crate::slot;
+    use crate::state::partition;
 
     const ROWS: u32 = 40;
 
@@ -339,7 +339,7 @@ mod tests {
     impl Draws {
         fn next(&mut self, below: u64) -> u64 {
             self.0 = self.0.wrapping_add(1);
-            hash::SplitMix::mix(self.0) % below
+            partition::SplitMix::mix(self.0) % below
         }
 
         fn pick<T: Copy>(&mut self, from: &[T]) -> T {

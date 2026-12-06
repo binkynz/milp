@@ -16,6 +16,7 @@ mod solve;
 use std::sync::Arc;
 
 use crate::bound::proof;
+use crate::counter::diagnostics as counter_diag;
 use crate::cut;
 use crate::hot;
 use crate::{
@@ -91,11 +92,11 @@ impl Engine {
         counters
     }
 
-    /// Returns a snapshot of the engine's non-steering [`counter::Diagnostics`].
-    pub fn diagnostics(&self) -> counter::Diagnostics {
+    /// Returns a snapshot of the engine's non-steering [`counter_diag::Diagnostics`].
+    pub fn diagnostics(&self) -> counter_diag::Diagnostics {
         let mut diagnostics = self.stats.diagnostics;
         diagnostics.absorb(&self.proofs.proof.tallied());
-        diagnostics.path = self.stats.diagnostics.path;
+        diagnostics.trace.path = self.stats.diagnostics.trace.path;
         diagnostics
     }
 
@@ -216,10 +217,9 @@ impl Engine {
     // counters too.
     pub(super) fn tally(&mut self) {
         self.stats.counters.touched.absorb(self.dual.take_touched());
-        self.stats.counters.touched.absorb(counter::Touched {
-            price: self.state.take_upkeep(),
-            ..counter::Touched::default()
-        });
+        let mut upkeep = counter::Touched::default();
+        upkeep.linear.price = self.state.take_upkeep();
+        self.stats.counters.touched.absorb(upkeep);
         let diagnostics = self.dual.take_diagnostics();
         self.stats
             .counters
@@ -262,7 +262,7 @@ struct History {
 #[derive(Debug, Default)]
 struct Stats {
     counters: counter::Counters,
-    diagnostics: counter::Diagnostics,
+    diagnostics: counter_diag::Diagnostics,
 }
 
 // The model as this engine solves it, with the scaled copies of its matrix, which change

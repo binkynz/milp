@@ -17,15 +17,25 @@ use crate::{invariant, scale, slot, state, tolerance};
 // The scattered vectors one iteration solves into, allocated once per engine.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Workspace {
+    tableau: TableauVectors,
+    basis: BasisVectors,
+    rho_bits: Vec<u64>,
+    priced: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TableauVectors {
     rho: scattered::Scattered<slot::Row>,
-    unit: scattered::Scattered<slot::Position>,
     row: scattered::Scattered<slot::Var>,
     column: scattered::Scattered<slot::Position>,
     tau: scattered::Scattered<slot::Position>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct BasisVectors {
+    unit: scattered::Scattered<slot::Position>,
     flip: scattered::Scattered<slot::Position>,
     rhs: scattered::Scattered<slot::Row>,
-    rho_bits: Vec<u64>,
-    priced: u64,
 }
 
 impl Workspace {
@@ -33,13 +43,17 @@ impl Workspace {
         let rows = scaling.rows();
 
         Workspace {
-            rho: scattered::Scattered::new(rows),
-            unit: scattered::Scattered::new(rows),
-            row: scattered::Scattered::new(scaling.structurals().saturating_add(rows)),
-            column: scattered::Scattered::new(rows),
-            tau: scattered::Scattered::new(rows),
-            flip: scattered::Scattered::new(rows),
-            rhs: scattered::Scattered::new(rows),
+            tableau: TableauVectors {
+                rho: scattered::Scattered::new(rows),
+                row: scattered::Scattered::new(scaling.structurals().saturating_add(rows)),
+                column: scattered::Scattered::new(rows),
+                tau: scattered::Scattered::new(rows),
+            },
+            basis: BasisVectors {
+                unit: scattered::Scattered::new(rows),
+                flip: scattered::Scattered::new(rows),
+                rhs: scattered::Scattered::new(rows),
+            },
             rho_bits: Vec::new(),
             priced: 0,
         }
@@ -47,31 +61,31 @@ impl Workspace {
 
     // ρ_r = B⁻ᵀe_r.
     pub(crate) fn rho(&self) -> &scattered::Scattered<slot::Row> {
-        &self.rho
+        &self.tableau.rho
     }
 
     // α_r = ρ_rᵀ[A −I].
     pub(crate) fn row(&self) -> &scattered::Scattered<slot::Var> {
-        &self.row
+        &self.tableau.row
     }
 
     pub(crate) fn row_mut(&mut self) -> &mut scattered::Scattered<slot::Var> {
-        &mut self.row
+        &mut self.tableau.row
     }
 
     // α_q = B⁻¹a_q.
     pub(crate) fn column(&self) -> &scattered::Scattered<slot::Position> {
-        &self.column
+        &self.tableau.column
     }
 
     // τ = B⁻¹ρ_r.
     pub(crate) fn tau(&self) -> &scattered::Scattered<slot::Position> {
-        &self.tau
+        &self.tableau.tau
     }
 
     // B⁻¹ Σ a_j Δx_j over the flipped nonbasics.
     pub(crate) fn flip(&self) -> &scattered::Scattered<slot::Position> {
-        &self.flip
+        &self.basis.flip
     }
 
     pub(crate) fn btran_unit(
@@ -79,9 +93,15 @@ impl Workspace {
         inverse: &mut inverse::Inverse,
         position: slot::Position,
     ) -> Result<(), invariant::Error> {
-        self.unit.clear();
-        self.unit.add(position, 1.0, scattered::Mode::Sparse)?;
-        inverse.btran(&self.unit, &mut self.rho, factor::route::Purpose::Unit)
+        self.basis.unit.clear();
+        self.basis
+            .unit
+            .add(position, 1.0, scattered::Mode::Sparse)?;
+        inverse.btran(
+            &self.basis.unit,
+            &mut self.tableau.rho,
+            factor::route::Purpose::Unit,
+        )
     }
 
     // The same solve under its own running density, for reads that must not steer the pivots'.
@@ -90,9 +110,15 @@ impl Workspace {
         inverse: &mut inverse::Inverse,
         position: slot::Position,
     ) -> Result<(), invariant::Error> {
-        self.unit.clear();
-        self.unit.add(position, 1.0, scattered::Mode::Sparse)?;
-        inverse.btran(&self.unit, &mut self.rho, factor::route::Purpose::Tableau)
+        self.basis.unit.clear();
+        self.basis
+            .unit
+            .add(position, 1.0, scattered::Mode::Sparse)?;
+        inverse.btran(
+            &self.basis.unit,
+            &mut self.tableau.rho,
+            factor::route::Purpose::Tableau,
+        )
     }
 
     // α_rj for the nonbasic j, the only entries the ratio test and the dual step read. A sparse
@@ -134,7 +160,8 @@ impl Workspace {
         finish: PriceFinish,
     ) -> Result<(), invariant::Error> {
         let estimated_entries = || -> usize {
-            self.rho
+            self.tableau
+                .rho
                 .keys()
                 .map(|row| {
                     if state.nonbasic().keeps(row) {
@@ -146,7 +173,7 @@ impl Workspace {
                 })
                 .sum()
         };
-        let density = self.rho.count() as f64 / f64::from(scaling.rows().max(1));
+        let density = self.tableau.rho.count() as f64 / f64::from(scaling.rows().max(1));
         let aspect = if scaling.structurals() > scaling.rows().saturating_mul(4) {
             MatrixAspect::Wide
         } else {
@@ -157,19 +184,21 @@ impl Workspace {
             || {
                 let entries = estimated_entries();
                 cached_entries = Some(entries);
-                let rows = entries.saturating_add(self.rho.count());
+                let rows = entries.saturating_add(self.tableau.rho.count());
                 let columns = scaling.structurals() as usize + scaling.by_column().nonzeros();
                 rows <= columns
             };
 
-        self.row.clear();
+        self.tableau.row.clear();
         if by_rows {
             let entries = cached_entries.unwrap_or_else(estimated_entries);
             self.price_rows(scaling, state, entries, aspect)?;
             match finish {
-                PriceFinish::TidyExact => self.row.tidy(),
-                PriceFinish::TidyDense => self.row.tidy_dense(),
-                PriceFinish::DeferDenseTidy if !self.row.is_dense_dirty() => self.row.tidy_dense(),
+                PriceFinish::TidyExact => self.tableau.row.tidy(),
+                PriceFinish::TidyDense => self.tableau.row.tidy_dense(),
+                PriceFinish::DeferDenseTidy if !self.tableau.row.is_dense_dirty() => {
+                    self.tableau.row.tidy_dense()
+                }
                 PriceFinish::DeferDenseTidy => {}
             }
         } else {
@@ -197,12 +226,12 @@ impl Workspace {
         scaling: &scale::Scaling,
         entering: slot::Var,
     ) -> Result<(), invariant::Error> {
-        self.rhs.clear();
-        scaling.add_column(entering, 1.0, &mut self.rhs)?;
-        self.rhs.tidy();
+        self.basis.rhs.clear();
+        scaling.add_column(entering, 1.0, &mut self.basis.rhs)?;
+        self.basis.rhs.tidy();
         inverse.ftran(
-            &self.rhs,
-            &mut self.column,
+            &self.basis.rhs,
+            &mut self.tableau.column,
             factor::route::Purpose::Entering,
         )
     }
@@ -211,7 +240,11 @@ impl Workspace {
         &mut self,
         inverse: &mut inverse::Inverse,
     ) -> Result<(), invariant::Error> {
-        inverse.ftran(&self.rho, &mut self.tau, factor::route::Purpose::Edge)
+        inverse.ftran(
+            &self.tableau.rho,
+            &mut self.tableau.tau,
+            factor::route::Purpose::Edge,
+        )
     }
 
     // B⁻¹ Σ a_j Δx_j over the net-moved nonbasics the state recorded since x_B was last in line,
@@ -222,19 +255,23 @@ impl Workspace {
         scaling: &scale::Scaling,
         state: &state::State,
     ) -> Result<(), invariant::Error> {
-        self.rhs.clear();
+        self.basis.rhs.clear();
         for (var, delta) in state.moved().nonbasics() {
             if delta != 0.0 {
-                scaling.add_column(var, delta, &mut self.rhs)?;
+                scaling.add_column(var, delta, &mut self.basis.rhs)?;
             }
         }
-        self.rhs.tidy();
+        self.basis.rhs.tidy();
 
-        self.flip.clear();
-        if self.rhs.count() == 0 {
+        self.basis.flip.clear();
+        if self.basis.rhs.count() == 0 {
             return Ok(());
         }
-        inverse.ftran(&self.rhs, &mut self.flip, factor::route::Purpose::Moved)
+        inverse.ftran(
+            &self.basis.rhs,
+            &mut self.basis.flip,
+            factor::route::Purpose::Moved,
+        )
     }
 
     // One solve for every flip, taken before the flips change any status.
@@ -245,17 +282,21 @@ impl Workspace {
         state: &state::State,
         flips: &[slot::Var],
     ) -> Result<(), invariant::Error> {
-        self.rhs.clear();
+        self.basis.rhs.clear();
         for &var in flips {
-            scaling.add_column(var, state.flip_delta(var)?, &mut self.rhs)?;
+            scaling.add_column(var, state.flip_delta(var)?, &mut self.basis.rhs)?;
         }
-        self.rhs.tidy();
+        self.basis.rhs.tidy();
 
-        self.flip.clear();
-        if self.rhs.count() == 0 {
+        self.basis.flip.clear();
+        if self.basis.rhs.count() == 0 {
             return Ok(());
         }
-        inverse.ftran(&self.rhs, &mut self.flip, factor::route::Purpose::Moved)
+        inverse.ftran(
+            &self.basis.rhs,
+            &mut self.basis.flip,
+            factor::route::Purpose::Moved,
+        )
     }
 
     fn price_rows(
@@ -280,12 +321,12 @@ impl Workspace {
         let mut priced = 0_u64;
 
         if dense {
-            self.row.set_lost();
-            let row_values = self.row.values_mut();
+            self.tableau.row.set_lost();
+            let row_values = self.tableau.row.values_mut();
             if row_values.len() < total_vars {
                 return Err(missing);
             }
-            for (row, rho) in self.rho.entries() {
+            for (row, rho) in self.tableau.rho.entries() {
                 if state.nonbasic().keeps(row) {
                     #[cfg(debug_assertions)]
                     if !state.nonbasic().agrees(row, scaling.by_row(), partition)? {
@@ -324,7 +365,7 @@ impl Workspace {
             }
         } else {
             let sides = partition.side_slice();
-            for (row, rho) in self.rho.entries() {
+            for (row, rho) in self.tableau.rho.entries() {
                 if state.nonbasic().keeps(row) {
                     #[cfg(debug_assertions)]
                     if !state.nonbasic().agrees(row, scaling.by_row(), partition)? {
@@ -334,12 +375,12 @@ impl Workspace {
                     }
                     let (vars, values) = state.nonbasic().row_slices(row).ok_or(missing)?;
                     priced += vars.len() as u64;
-                    self.row.add_scaled_slice(vars, values, rho)?;
+                    self.tableau.row.add_scaled_slice(vars, values, rho)?;
                 } else {
                     let line = u32::try_from(row.slot()).map_err(|_| missing)?;
                     let (vars, values) = scaling.by_row().line_slices(line).ok_or(missing)?;
                     priced += vars.len() as u64;
-                    let (row_values, row_member, row_index) = self.row.sparse_parts_mut();
+                    let (row_values, row_member, row_index) = self.tableau.row.sparse_parts_mut();
                     for (&var, &value) in vars.iter().zip(values) {
                         let slot = var.slot();
                         if *sides.get(slot).ok_or(missing)? != 0 {
@@ -356,7 +397,7 @@ impl Workspace {
                 priced += 1;
                 let logical = scaling.logical_of(row).ok_or(missing)?;
                 if *sides.get(logical.slot()).ok_or(missing)? != 0 {
-                    self.row.add_sparse(logical, -rho)?;
+                    self.tableau.row.add_sparse(logical, -rho)?;
                 }
             }
         }
@@ -375,7 +416,7 @@ impl Workspace {
         };
         let structurals = scaling.structurals() as usize;
         let total_vars = structurals.saturating_add(scaling.rows() as usize);
-        let rho_values = self.rho.values();
+        let rho_values = self.tableau.rho.values();
         let sides = partition.side_slice();
         let by_col = scaling.by_column();
         if sides.len() < total_vars {
@@ -384,19 +425,20 @@ impl Workspace {
 
         if matches!(output, ColumnOutput::Listed) {
             let mut priced = 0_u64;
-            let use_rho_bits = self.rho.count().saturating_mul(4) <= scaling.rows() as usize;
+            let use_rho_bits =
+                self.tableau.rho.count().saturating_mul(4) <= scaling.rows() as usize;
             if use_rho_bits {
                 let words = (scaling.rows() as usize).div_ceil(64);
                 self.rho_bits.resize(words, 0);
                 self.rho_bits.fill(0);
-                for (row, _) in self.rho.entries() {
+                for (row, _) in self.tableau.rho.entries() {
                     let slot = row.slot();
                     if let Some(word) = self.rho_bits.get_mut(slot >> 6) {
                         *word |= 1_u64 << (slot & 63);
                     }
                 }
             }
-            let (row_values, row_index) = self.row.listed_parts_mut();
+            let (row_values, row_index) = self.tableau.row.listed_parts_mut();
             if row_values.len() < total_vars {
                 return Err(missing);
             }
@@ -440,7 +482,7 @@ impl Workspace {
                 }
             }
 
-            for (row, rho) in self.rho.entries() {
+            for (row, rho) in self.tableau.rho.entries() {
                 priced += 1;
                 let logical = scaling.logical_of(row).ok_or(missing)?;
                 let slot = logical.slot();
@@ -452,7 +494,7 @@ impl Workspace {
                     }
                 }
             }
-            self.row.finish_listed_tidy();
+            self.tableau.row.finish_listed_tidy();
             self.priced += priced;
             return Ok(());
         }
@@ -473,15 +515,15 @@ impl Workspace {
                 }
             }
             if let Some(sum) = sum {
-                self.row.push_ordered(var, sum)?;
+                self.tableau.row.push_ordered(var, sum)?;
             }
         }
 
-        for (row, rho) in self.rho.entries() {
+        for (row, rho) in self.tableau.rho.entries() {
             self.priced += 1;
             let logical = scaling.logical_of(row).ok_or(missing)?;
             if !partition.is_basic(logical)? {
-                self.row.push_ordered(logical, -rho)?;
+                self.tableau.row.push_ordered(logical, -rho)?;
             }
         }
         Ok(())

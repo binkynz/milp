@@ -149,10 +149,9 @@ impl<'e> Tableau<'e> {
         };
 
         self.workspace.price_indexed(scaling, state)?;
-        counters.touched.absorb(counter::Touched {
-            price: self.workspace.take_priced(),
-            ..counter::Touched::default()
-        });
+        let mut priced_touched = counter::Touched::default();
+        priced_touched.linear.price = self.workspace.take_priced();
+        counters.touched.absorb(priced_touched);
         for (var, value) in self.workspace.row().entries() {
             if scaling.logical(var).is_some() {
                 continue;
@@ -545,21 +544,17 @@ mod tests {
         }
         let after = engine.counters();
 
-        assert!(after.touched.btran > before.touched.btran);
-        assert!(after.touched.price > before.touched.price);
+        assert!(after.touched.linear.btran > before.touched.linear.btran);
+        assert!(after.touched.linear.price > before.touched.linear.price);
         assert_eq!(
-            after.touched.btran - before.touched.btran,
-            after.touched.by_purpose.btran.tableau - before.touched.by_purpose.btran.tableau
+            after.touched.linear.btran - before.touched.linear.btran,
+            after.touched.linear.by_purpose.btran.tableau
+                - before.touched.linear.by_purpose.btran.tableau
         );
-        let charged = crate::counter::Counters {
-            touched: crate::counter::Touched {
-                btran: before.touched.btran,
-                price: before.touched.price,
-                by_purpose: before.touched.by_purpose,
-                ..after.touched
-            },
-            ..after
-        };
+        let mut charged = after;
+        charged.touched.linear.btran = before.touched.linear.btran;
+        charged.touched.linear.price = before.touched.linear.price;
+        charged.touched.linear.by_purpose = before.touched.linear.by_purpose;
         assert_eq!(charged, before);
     }
 

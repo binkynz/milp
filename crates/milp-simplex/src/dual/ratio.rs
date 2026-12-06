@@ -11,6 +11,7 @@
 use std::ops::Range;
 
 use crate::counter;
+use crate::counter::diagnostics as counter_diag;
 use crate::dual::{pivot, ratio_breakpoint as breakpoint, recovery};
 use crate::sparse::scattered;
 use crate::{invariant, scale, slot, state, tolerance};
@@ -76,7 +77,7 @@ impl Ratio {
         self.gain
     }
 
-    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter::Diagnostics) {
+    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
         self.tally.drain_into(diagnostics);
     }
 
@@ -668,15 +669,15 @@ impl Tally {
         self.ties = self.ties.saturating_add(tie.count());
     }
 
-    fn drain_into(&mut self, diagnostics: &mut counter::Diagnostics) {
+    fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
         let tally = std::mem::take(self);
         let add = |total: &mut u64, part: u64| *total = total.saturating_add(part);
-        add(&mut diagnostics.chuzc, tally.work);
-        add(&mut diagnostics.ratio_tests, tally.tests);
-        add(&mut diagnostics.groups_passed, tally.groups);
-        add(&mut diagnostics.wide_box_walks, tally.wide);
-        add(&mut diagnostics.chuzc_ties, tally.ties);
-        diagnostics.alpha.absorb(&tally.alpha);
+        add(&mut diagnostics.algebra.chuzc, tally.work);
+        add(&mut diagnostics.search.ratio_tests, tally.tests);
+        add(&mut diagnostics.search.groups_passed, tally.groups);
+        add(&mut diagnostics.search.wide_box_walks, tally.wide);
+        add(&mut diagnostics.search.chuzc_ties, tally.ties);
+        diagnostics.trace.alpha.absorb(&tally.alpha);
     }
 }
 
@@ -783,7 +784,7 @@ mod tests {
 
     fn walked(
         candidates: &[breakpoint::Candidate],
-        eager: bool,
+        eager: breakpoint::EagerSort,
         (slope, hidden, retry): (f64, f64, bool),
         excluded: u32,
     ) -> (ratio::Ratio, ratio::Choice) {
@@ -814,8 +815,10 @@ mod tests {
         ) {
             let slope = slope_for(&candidates, &picks, nudge, any);
             let given = (slope, hidden, retry);
-            let (deferred, choice) = walked(&candidates, false, given, excluded);
-            let (sorted, expected) = walked(&candidates, true, given, excluded);
+            let (deferred, choice) =
+                walked(&candidates, breakpoint::EagerSort::Deferred, given, excluded);
+            let (sorted, expected) =
+                walked(&candidates, breakpoint::EagerSort::Eager, given, excluded);
 
             prop_assert_eq!(choice, expected);
             prop_assert_eq!(deferred.flips(), sorted.flips());
@@ -889,8 +892,8 @@ mod tests {
             retry in any::<bool>(),
         ) {
             let given = (slope, 0.0, retry);
-            let (deferred, choice) = walked(&candidates, false, given, 0);
-            let (sorted, expected) = walked(&candidates, true, given, 0);
+            let (deferred, choice) = walked(&candidates, breakpoint::EagerSort::Deferred, given, 0);
+            let (sorted, expected) = walked(&candidates, breakpoint::EagerSort::Eager, given, 0);
 
             prop_assert_eq!(choice, expected);
             prop_assert_eq!(deferred.flips(), sorted.flips());

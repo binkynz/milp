@@ -1,0 +1,435 @@
+//! Mutable presolve workspace, state records, and reduced model emission.
+
+use std::cmp::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+use milp_exact::{value, wide};
+
+use crate::index::Key as _;
+use crate::model::builder;
+use crate::presolve;
+use crate::{coefficient, column, model, objective, row, slot, term};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CancelState {
+    Running,
+    Cancelled,
+}
+
+#[inline]
+pub(super) fn cancel_state(cancel: Option<&AtomicBool>) -> CancelState {
+    if cancel.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
+        CancelState::Cancelled
+    } else {
+        CancelState::Running
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EntityStatus {
+    Alive,
+    Eliminated,
+}
+
+impl EntityStatus {
+    #[inline]
+    pub(super) const fn is_alive(self) -> bool {
+        matches!(self, EntityStatus::Alive)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SideFreedom {
+    Bounded,
+    Steered,
+}
+
+impl SideFreedom {
+    #[inline]
+    pub(super) const fn join(self, role: column::SideRole) -> Self {
+        if role.is_steering() {
+            SideFreedom::Steered
+        } else {
+            self
+        }
+    }
+
+    #[inline]
+    pub(super) const fn is_bounded(self) -> bool {
+        matches!(self, SideFreedom::Bounded)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StrictBounds {
+    Valid,
+    Infeasible,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WorkingStatus {
+    Ready,
+    Infeasible,
+    Cancelled,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ColState {
+    pub(super) lower: i64,
+    pub(super) upper: i64,
+    pub(super) steering: column::Steering,
+    pub(super) cost: i128,
+    pub(super) status: EntityStatus,
+}
+
+#[derive(Clone)]
+pub(super) struct RowState {
+    pub(super) lower: Option<i64>,
+    pub(super) upper: Option<i64>,
+    pub(super) status: EntityStatus,
+    pub(super) entries: Vec<(u32, i64)>,
+}
+
+pub(super) struct Working {
+    pub(super) cols: Vec<ColState>,
+    pub(super) rows: Vec<RowState>,
+    pub(super) col_rows: Vec<Vec<u32>>,
+    pub(super) steps: Vec<presolve::Reduction>,
+    pub(super) obj_offset: i128,
+    pub(super) obj_gcd: i128,
+    pub(super) stats: presolve::Stats,
+}
+
+impl Working {
+    pub(super) fn from_model(model: &model::Model) -> Working {
+        let num_cols = model.columns() as usize;
+        let num_rows = model.rows() as usize;
+        let mut cols = Vec::with_capacity(num_cols);
+        for slot in 0..model.columns() {
+            let var = slot::Var::from_slot(slot);
+            let (lower, upper) = model
+                .boxes()
+                .get(var)
+                .map_or((0, 0), |b| (b.lower(), b.upper()));
+            let steering = model
+                .column_steering()
+                .get(var)
+                .copied()
+                .unwrap_or(column::Steering::NONE);
+            cols.push(ColState {
+                lower,
+                upper,
+                steering,
+                cost: 0,
+                status: EntityStatus::Alive,
+            });
+        }
+        if let Some(obj) = model.objective(objective::Id::new(0)) {
+            for &(var, cost) in obj {
+                if let Some(col) = cols.get_mut(var.slot()) {
+                    col.cost = i128::from(cost);
+                }
+            }
+        }
+
+        let mut rows = Vec::with_capacity(num_rows);
+        let mut col_rows = vec![Vec::new(); num_cols];
+        for r_slot in 0..model.rows() {
+            let row_id = slot::Row::from_slot(r_slot);
+            let clipped = model.ranges().get(row_id).copied();
+            let (lower, upper) = match clipped {
+                Some(c) => {
+                    let st = c.steering();
+                    let wr = c.written();
+                    let lo = if st.lower.is_steering() {
+                        wr.lower
+                    } else {
+                        Some(c.lower())
+                    };
+                    let hi = if st.upper.is_steering() {
+                        wr.upper
+                    } else {
+                        Some(c.upper())
+                    };
+                    (lo, hi)
+                }
+                None => (Some(0), Some(0)),
+            };
+            let mut entries = Vec::new();
+            if let Some(line) = model.by_row().line(r_slot) {
+                for (var, coeff) in line {
+                    let c_slot = u32::try_from(var.slot()).unwrap_or(u32::MAX);
+                    entries.push((c_slot, coeff));
+                    if let Some(list) = col_rows.get_mut(var.slot()) {
+                        list.push(r_slot);
+                    }
+                }
+            }
+            rows.push(RowState {
+                lower,
+                upper,
+                status: EntityStatus::Alive,
+                entries,
+            });
+        }
+
+        Working {
+            cols,
+            rows,
+            col_rows,
+            steps: Vec::new(),
+            obj_offset: 0,
+            obj_gcd: 1,
+            stats: presolve::Stats::default(),
+        }
+    }
+
+    pub(super) fn run(&mut self, cancel: Option<&AtomicBool>) -> WorkingStatus {
+        self.reduce_row_gcds();
+        if cancel_state(cancel) == CancelState::Cancelled {
+            return WorkingStatus::Cancelled;
+        }
+
+        for _round in 0..4 {
+            let before = self.stats;
+            if self.fix_initially_fixed_vars() == WorkingStatus::Infeasible {
+                return WorkingStatus::Infeasible;
+            }
+            if cancel_state(cancel) == CancelState::Cancelled {
+                return WorkingStatus::Cancelled;
+            }
+            if self.process_rows() == WorkingStatus::Infeasible {
+                return WorkingStatus::Infeasible;
+            }
+            if cancel_state(cancel) == CancelState::Cancelled {
+                return WorkingStatus::Cancelled;
+            }
+            self.eliminate_free_col_singletons();
+            if cancel_state(cancel) == CancelState::Cancelled {
+                return WorkingStatus::Cancelled;
+            }
+            if self.eliminate_equality_doubletons() == WorkingStatus::Infeasible {
+                return WorkingStatus::Infeasible;
+            }
+            if cancel_state(cancel) == CancelState::Cancelled {
+                return WorkingStatus::Cancelled;
+            }
+            self.eliminate_empty_cols();
+            self.dual_fix_cols();
+            self.reduce_parallel_cols();
+            if cancel_state(cancel) == CancelState::Cancelled {
+                return WorkingStatus::Cancelled;
+            }
+            if self.stats == before {
+                break;
+            }
+        }
+
+        self.reduce_objective_gcd();
+        WorkingStatus::Ready
+    }
+
+    pub(super) fn row_activity(&self, entries: &[(u32, i64)]) -> Option<Activity> {
+        let mut min = 0_i128;
+        let mut max = 0_i128;
+        let mut lower_freedom = SideFreedom::Bounded;
+        let mut upper_freedom = SideFreedom::Bounded;
+        for &(c_u32, a) in entries {
+            let col = self.cols.get(c_u32 as usize)?;
+            if a > 0 {
+                lower_freedom = lower_freedom.join(col.steering.lower);
+                upper_freedom = upper_freedom.join(col.steering.upper);
+                min = min.checked_add(i128::from(a).checked_mul(i128::from(col.lower))?)?;
+                max = max.checked_add(i128::from(a).checked_mul(i128::from(col.upper))?)?;
+            } else if a < 0 {
+                lower_freedom = lower_freedom.join(col.steering.upper);
+                upper_freedom = upper_freedom.join(col.steering.lower);
+                min = min.checked_add(i128::from(a).checked_mul(i128::from(col.upper))?)?;
+                max = max.checked_add(i128::from(a).checked_mul(i128::from(col.lower))?)?;
+            }
+        }
+        Some(Activity {
+            min,
+            max,
+            lower_freedom,
+            upper_freedom,
+        })
+    }
+
+    pub(super) fn row_activity_with(
+        &self,
+        entries: &[(u32, i64)],
+        override_col: (u32, ColState),
+    ) -> Option<Activity> {
+        let mut min = 0_i128;
+        let mut max = 0_i128;
+        let mut lower_freedom = SideFreedom::Bounded;
+        let mut upper_freedom = SideFreedom::Bounded;
+        for &(c_u32, a) in entries {
+            let col = if c_u32 == override_col.0 {
+                &override_col.1
+            } else {
+                self.cols.get(c_u32 as usize)?
+            };
+            if a > 0 {
+                lower_freedom = lower_freedom.join(col.steering.lower);
+                upper_freedom = upper_freedom.join(col.steering.upper);
+                min = min.checked_add(i128::from(a).checked_mul(i128::from(col.lower))?)?;
+                max = max.checked_add(i128::from(a).checked_mul(i128::from(col.upper))?)?;
+            } else if a < 0 {
+                lower_freedom = lower_freedom.join(col.steering.upper);
+                upper_freedom = upper_freedom.join(col.steering.lower);
+                min = min.checked_add(i128::from(a).checked_mul(i128::from(col.upper))?)?;
+                max = max.checked_add(i128::from(a).checked_mul(i128::from(col.lower))?)?;
+            }
+        }
+        Some(Activity {
+            min,
+            max,
+            lower_freedom,
+            upper_freedom,
+        })
+    }
+
+    pub(super) fn into_presolved(self, orig_model: &model::Model) -> Option<presolve::Presolved> {
+        let orig_columns = orig_model.columns();
+        let orig_rows = orig_model.rows();
+        let mut built = builder::Builder::new();
+        let mut col_map = vec![None; self.cols.len()];
+        let mut col_ids: Vec<Option<column::Id>> = vec![None; self.cols.len()];
+
+        let mut reduced_columns = Vec::new();
+        for (c_idx, col) in self.cols.iter().enumerate() {
+            if !col.status.is_alive() {
+                continue;
+            }
+            let bounds = column::Bounds::new(col.lower, col.upper).ok()?;
+            let id = if col.steering.any() {
+                built.steered(bounds, col.steering).ok()?
+            } else {
+                built.column(bounds).ok()?
+            };
+            let cost = i64::try_from(col.cost).ok()?;
+            let checked_cost = match cost {
+                0 => None,
+                nz => Some(coefficient::Coefficient::try_from(nz).ok()?),
+            };
+            *col_map.get_mut(c_idx)? = Some(id);
+            *col_ids.get_mut(c_idx)? = Some(id);
+            reduced_columns.push(presolve::ReducedColumn {
+                id,
+                bounds,
+                steering: col.steering,
+                cost: checked_cost,
+            });
+        }
+
+        let mut reduced_rows = Vec::new();
+        for row_state in &self.rows {
+            if !row_state.status.is_alive() {
+                continue;
+            }
+            let mut pairs = Vec::with_capacity(row_state.entries.len());
+            let mut red_terms = Vec::with_capacity(row_state.entries.len());
+            for &(c_u32, coeff) in &row_state.entries {
+                if let Some(id) = col_ids.get(c_u32 as usize).copied().flatten() {
+                    let checked_coeff = coefficient::Coefficient::try_from(coeff).ok()?;
+                    pairs.push((id, coeff));
+                    red_terms.push((id, checked_coeff));
+                }
+            }
+            red_terms.sort_unstable_by_key(|&(id, _)| id);
+            let terms = term::Terms::from_values(pairs).ok()?;
+            let range = match (row_state.lower, row_state.upper) {
+                (None, None) => continue,
+                (None, Some(upper)) => row::Range::AtMost(upper),
+                (Some(lower), None) => row::Range::AtLeast(lower),
+                (Some(lower), Some(upper)) if lower == upper => row::Range::Equal(lower),
+                (Some(lower), Some(upper)) => row::Range::between(lower, upper).ok()?,
+            };
+            let row_id = built.row(terms, range).ok()?;
+            reduced_rows.push(presolve::ReducedRow {
+                id: row_id,
+                terms: red_terms,
+                range,
+            });
+        }
+
+        let mut obj_pairs = Vec::new();
+        for (c_idx, col) in self.cols.iter().enumerate() {
+            if !col.status.is_alive() || col.cost == 0 {
+                continue;
+            }
+            let id = col_ids.get(c_idx).copied().flatten()?;
+            let cost = i64::try_from(col.cost).ok()?;
+            obj_pairs.push((id, cost));
+        }
+        let obj_terms = term::Terms::from_values(obj_pairs).ok()?;
+        let built = match orig_model.objective_mode() {
+            model::ObjectiveMode::SingleLevel => built.lp_objective(obj_terms).ok()?.0,
+            model::ObjectiveMode::MultiLevel => match built.objective(obj_terms.clone()) {
+                Ok((ready, _)) => ready,
+                Err(rejected) => rejected.into_builder().lp_objective(obj_terms).ok()?.0,
+            },
+        };
+
+        Some(presolve::Presolved {
+            model: built.build(),
+            stack: presolve::PostsolveStack {
+                orig_columns,
+                orig_rows,
+                col_map,
+                objective_gcd: self.obj_gcd,
+                objective_offset: self.obj_offset,
+                steps: self.steps,
+            },
+            stats: self.stats,
+            reduced_columns,
+            reduced_rows,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Activity {
+    pub(super) min: i128,
+    pub(super) max: i128,
+    pub(super) lower_freedom: SideFreedom,
+    pub(super) upper_freedom: SideFreedom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SingletonOutcome {
+    Eliminated,
+    Kept,
+    Infeasible,
+}
+
+pub(super) fn div_exact_u64(val: value::Value, divisor: u64) -> Option<value::Value> {
+    let abs_num = wide::Wide::from_limbs(val.magnitude());
+    let num = match val.sign() {
+        Ordering::Less => abs_num.checked_neg()?,
+        Ordering::Equal => return Some(value::Value::ZERO),
+        Ordering::Greater => abs_num,
+    };
+    let den = wide::Wide::from_limbs(val.denominator()).checked_mul_i128(i128::from(divisor))?;
+    value::Value::fraction(num, u32::from(val.exponent()), den)
+}
+
+pub(super) fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+pub(super) fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}

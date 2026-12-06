@@ -11,6 +11,7 @@
 /// [`Tolerances::default`] provides the standard measured defaults. Tolerances steer floating-point
 /// decisions only; exact safe dual bounds and Farkas certificates are always verified in exact
 /// arithmetic.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tolerances {
     /// Primal and dual feasibility tolerances.
@@ -65,6 +66,7 @@ impl Default for Tolerances {
 /// Thresholds a factored basis must satisfy before its iterate is trusted, how many
 /// incremental updates a verified iterate is carried across, and how many cleanup rounds are
 /// allowed after restoring true costs.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Acceptance {
     /// Maximum allowed primal or dual residual after recomputation.
@@ -78,6 +80,7 @@ pub struct Acceptance {
 }
 
 /// Maximum allowed bound violations for primal values and reduced costs in scaled space.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Feasibility {
     /// Maximum allowed primal violation outside a variable's scaled box.
@@ -87,6 +90,7 @@ pub struct Feasibility {
 }
 
 /// Configuration for anti-degeneracy cost perturbation.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Perturbation {
     /// Initial perturbation magnitude in scaled cost units.
@@ -101,6 +105,7 @@ pub struct Perturbation {
 }
 
 /// Pivot-element magnitude schedule, growth multiplier, and row/column agreement thresholds.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pivoting {
     /// Minimum pivot-element magnitude schedule indexed by eta update count.
@@ -113,6 +118,7 @@ pub struct Pivoting {
 
 /// Relative mismatch thresholds between `alpha_rq` from the pivot row and `alpha_q[r]`
 /// from FTRAN.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mismatch {
     /// Relative mismatch at or above which the factor is marked drifting for
@@ -144,6 +150,7 @@ impl Mismatch {
 }
 
 /// Three-step pivot tolerance schedule tightening as factor updates accumulate.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Schedule {
     /// Ordered schedule steps checked against the current eta update count.
@@ -162,6 +169,7 @@ impl Schedule {
 
 /// Pivot tolerance applied while the factor carries fewer than `updates_below` updates in a
 /// [`Schedule`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Step {
     /// Exclusive upper bound on eta updates for this step.
@@ -171,6 +179,7 @@ pub struct Step {
 }
 
 /// Thresholds steering dual steepest-edge weights and Devex framework resets.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pricing {
     /// Minimum allowed steepest-edge or Devex pricing weight after clamping.

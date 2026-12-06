@@ -340,7 +340,7 @@ fn rows_and_columns_agree() {
     let by_row: Vec<Vec<(u32, i64)>> = (0..model.rows())
         .map(|row| {
             model
-                .by_row
+                .by_row()
                 .line(row)
                 .unwrap()
                 .map(|(var, value)| (u32::try_from(var.slot()).unwrap(), value))
@@ -355,7 +355,7 @@ fn rows_and_columns_agree() {
     let by_column: Vec<Vec<(u32, i64)>> = (0..model.columns())
         .map(|column| {
             model
-                .by_column
+                .by_column()
                 .line(column)
                 .unwrap()
                 .map(|(row, value)| (u32::try_from(row.slot()).unwrap(), value))
@@ -371,8 +371,8 @@ fn rows_and_columns_agree() {
             vec![(1, 5)]
         ]
     );
-    assert_eq!(model.by_row.nonzeros(), 5);
-    assert_eq!(model.by_column.count(), 4);
+    assert_eq!(model.by_row().nonzeros(), 5);
+    assert_eq!(model.by_column().count(), 4);
     assert_eq!(
         model.objective(objective::Id::new(0)),
         Some([(slot::Var::from(*b), 2), (slot::Var::from(*d), 1)].as_slice())

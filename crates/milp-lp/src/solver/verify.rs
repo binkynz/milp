@@ -90,14 +90,15 @@ pub(crate) fn make_row_view<'a>(
     } else if lower > upper && req_hi < low && st_lo {
         lower = upper;
     }
-    let free_lower = st_lo && own_lo.is_none_or(|own| i128::from(own) < low);
-    let free_upper = st_hi && own_hi.is_none_or(|own| i128::from(own) > high);
+    let free_lower =
+        SideFreedom::from_free(st_lo && own_lo.is_none_or(|own| i128::from(own) < low));
+    let free_upper =
+        SideFreedom::from_free(st_hi && own_hi.is_none_or(|own| i128::from(own) > high));
     let limit = i128::from(domain::BOUND_LIMIT);
-    let sat = |side: i128, steers: bool| -> Option<i64> {
-        let clamped = if steers {
-            side.clamp(-limit, limit)
-        } else {
-            side
+    let sat = |side: i128, freedom: SideFreedom| -> Option<i64> {
+        let clamped = match freedom {
+            SideFreedom::Free => side.clamp(-limit, limit),
+            SideFreedom::Bounded => side,
         };
         i64::try_from(clamped).ok()
     };
@@ -108,8 +109,8 @@ pub(crate) fn make_row_view<'a>(
         range,
         box_lower: sat(lower, free_lower)?,
         box_upper: sat(upper, free_upper)?,
-        free_lower: SideFreedom::from_free(free_lower),
-        free_upper: SideFreedom::from_free(free_upper),
+        free_lower,
+        free_upper,
     })
 }
 

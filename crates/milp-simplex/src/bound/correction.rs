@@ -6,30 +6,31 @@
 //!
 //! - Daniel E. Steffy, Kati Wolter (2013). Valid linear programming bounds for exact mixed-integer programming. INFORMS Journal on Computing 25(2):271-284.
 
+use milp_exact::{integer, value, vast, wide};
+
 use crate::bound::{effort, evaluation, kernel, listing, peeling};
-use crate::exact::{integer, vast, wide};
 use crate::index::Key as _;
-use crate::{column, exact, index, model, row, slot, state};
+use crate::{column, index, model, row, slot, state};
 
 /// Exact non-zero row multipliers in model units behind a corrected or shifted safe dual bound.
 ///
-/// Each [`exact::Value`] is individually reduced to lowest terms. Returned by
+/// Each [`value::Value`] is individually reduced to lowest terms. Returned by
 /// [`crate::solution::View::safe_correction`], [`crate::engine::Engine::correction`],
 /// [`crate::engine::Engine::safe_bound_corrected`], and [`crate::engine::Engine::root_multipliers`].
 #[must_use]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Correction {
-    multipliers: Vec<(row::Id, exact::Value)>,
+    multipliers: Vec<(row::Id, value::Value)>,
     moved: u32,
 }
 
 impl Correction {
-    pub(crate) fn new(multipliers: Vec<(row::Id, exact::Value)>, moved: u32) -> Correction {
+    pub(crate) fn new(multipliers: Vec<(row::Id, value::Value)>, moved: u32) -> Correction {
         Correction { multipliers, moved }
     }
 
     /// Returns the non-zero `(row, multiplier)` pairs in ascending [`row::Id`] order.
-    pub fn multipliers(&self) -> &[(row::Id, exact::Value)] {
+    pub fn multipliers(&self) -> &[(row::Id, value::Value)] {
         &self.multipliers
     }
 
@@ -88,7 +89,7 @@ impl Corrector {
         (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
         steering: &index::Vec<slot::Var, column::Steering>,
         effort: &mut effort::Effort,
-    ) -> Option<(exact::Value, Option<Correction>, Option<listing::Widened>)> {
+    ) -> Option<(value::Value, Option<Correction>, Option<listing::Widened>)> {
         let (scaled, reduced, common) = evaluation.parts();
         let held = match Corrector::correct::<wide::Wide>(
             model,
@@ -142,7 +143,8 @@ impl Corrector {
             .iter()
             .zip(steering.values())
             .map(|(value, steering)| {
-                steering.picked(value.signum()) || (steering.lower && steering.upper)
+                steering.picked(value.signum())
+                    || (steering.lower.is_steering() && steering.upper.is_steering())
             })
             .collect();
         let mut barred: Vec<bool> = model
@@ -150,7 +152,8 @@ impl Corrector {
             .iter()
             .map(|(row, range)| {
                 let steering = range.steering();
-                rows.deactivated(row) || (steering.lower && steering.upper)
+                rows.deactivated(row)
+                    || (steering.lower.is_steering() && steering.upper.is_steering())
             })
             .collect();
 
@@ -321,7 +324,7 @@ impl<I: integer::Integer> Corrected<I> {
                 effort.fraction::<I>(1);
                 multipliers.push((
                     row::Id::new(slot),
-                    exact::Value::lowest(multiplier, common, self.denominator)?,
+                    value::Value::lowest(multiplier, common, self.denominator)?,
                 ));
             }
         }
@@ -337,10 +340,10 @@ impl<I: integer::Integer> Corrected<I> {
         boxes: &index::Vec<slot::Var, column::Bounds>,
         common: u16,
         effort: &mut effort::Effort,
-    ) -> Option<(exact::Value, Correction)> {
+    ) -> Option<(value::Value, Correction)> {
         let total = self.total(model, boxes, effort)?;
         effort.fraction::<I>(1);
-        let value = exact::Value::lowest(total, common, self.denominator)?;
+        let value = value::Value::lowest(total, common, self.denominator)?;
         Some((value, self.correction(common, effort)?))
     }
 
@@ -424,7 +427,7 @@ impl Widening {
         (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
         steering: &index::Vec<slot::Var, column::Steering>,
         effort: &mut effort::Effort,
-    ) -> Option<(exact::Value, Option<Correction>, Option<listing::Widened>)> {
+    ) -> Option<(value::Value, Option<Correction>, Option<listing::Widened>)> {
         let (scaled, reduced, common) = evaluation.parts();
         effort.unrefused();
         let corrected = match Corrector::correct::<vast::Vast>(
@@ -442,7 +445,7 @@ impl Widening {
             return None;
         };
         effort.fraction::<vast::Vast>(1);
-        if let Some(value) = exact::Value::lowest(total, common, corrected.denominator()) {
+        if let Some(value) = value::Value::lowest(total, common, corrected.denominator()) {
             // The list's values are read as they always were, so the effort is the same either
             // way; only where one leaves 384 bits are the multipliers themselves kept, moved, not
             // copied, the reduced costs dropped, and nothing more computed.
@@ -453,23 +456,24 @@ impl Widening {
         }
 
         for shift in Widening::COARSER {
-            let Some((scaled, reduced, coarse)) = evaluation.coarser(model, shift, effort) else {
+            let Some(grid) = evaluation.coarser(model, shift, effort) else {
                 continue;
             };
             let Attempt::Held(corrected) = Corrector::correct::<wide::Wide>(
                 model,
                 (rows, steering),
-                (&scaled, &reduced),
+                (&grid.scaled, &grid.reduced),
                 effort,
             ) else {
                 continue;
             };
-            if let Some((value, correction)) = corrected.bound(model, boxes, coarse, effort) {
+            if let Some((value, correction)) = corrected.bound(model, boxes, grid.exponent, effort)
+            {
                 return Some((value, Some(correction), None));
             }
         }
         effort.fraction::<vast::Vast>(1);
-        let floored = exact::Value::floored(total, common, corrected.denominator());
+        let floored = value::Value::floored(total, common, corrected.denominator());
         if floored.is_none() {
             effort.refuse(effort::Refusal::Width);
         }
@@ -480,7 +484,7 @@ impl Widening {
     // width where no exit set one, an exact step having left the range.
     fn refused(
         effort: &mut effort::Effort,
-    ) -> Option<(exact::Value, Option<Correction>, Option<listing::Widened>)> {
+    ) -> Option<(value::Value, Option<Correction>, Option<listing::Widened>)> {
         if effort.refusal().is_none() {
             effort.refuse(effort::Refusal::Width);
         }

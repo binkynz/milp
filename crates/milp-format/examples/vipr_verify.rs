@@ -1,5 +1,6 @@
-// Write a minimal valid VIPR 1.0 certificate via `vipr::writer` and verify it via
-// `vipr::checker` in exact rational arithmetic.
+//! Write a minimal valid VIPR 1.0 certificate via `vipr::writer` and verify it via
+//! `vipr::checker` in exact rational arithmetic.
+
 use std::error::Error;
 
 use num_bigint::BigInt;

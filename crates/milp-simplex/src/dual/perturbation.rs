@@ -6,11 +6,11 @@
 //!
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 
-use crate::counter;
+use crate::counter::{self, diagnostics as counter_diag};
 use crate::engine::settings;
 use crate::index::Key as _;
 use crate::state::partition;
-use crate::{hash, invariant, scale, slot, state, tolerance};
+use crate::{invariant, scale, slot, state, tolerance};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Perturbation {
@@ -146,7 +146,7 @@ impl Perturbation {
 
     // SplitMix64 of the column index, as a fraction in [0, 1): the same spread on every run.
     fn key(seed: u64, slot: u32) -> f64 {
-        let z = hash::SplitMix::mix(seed ^ u64::from(slot));
+        let z = partition::SplitMix::mix(seed ^ u64::from(slot));
 
         (z >> 11) as f64 / (1_u64 << 53) as f64
     }
@@ -186,9 +186,11 @@ impl Tally {
         Ok(())
     }
 
-    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter::Diagnostics) {
-        diagnostics.perturbation_checks =
-            diagnostics.perturbation_checks.saturating_add(self.checks);
+    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
+        diagnostics.search.perturbation_checks = diagnostics
+            .search
+            .perturbation_checks
+            .saturating_add(self.checks);
         *self = Tally::default();
     }
 }

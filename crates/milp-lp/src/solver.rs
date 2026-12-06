@@ -288,12 +288,18 @@ pub enum LpError {
     Invariant(#[from] core_invariant::Error),
 }
 
+pub(crate) struct PendingObjective {
+    pub(crate) sense: raw::RawSense,
+    pub(crate) terms: Vec<(u32, i64)>,
+    pub(crate) offset: i64,
+}
+
 /// Incremental builder for a stateful warm-started [`LpSolver`].
 #[derive(Default)]
 pub struct LpBuilder {
     pub(crate) vars: Vec<(domain::Endpoint, domain::Endpoint)>,
     pub(crate) rows: Vec<solver_rebuild::PendingRow>,
-    pub(crate) objective: Option<(raw::RawSense, Vec<(u32, i64)>, i64)>,
+    pub(crate) objective: Option<PendingObjective>,
 }
 
 /// Stateful incremental warm-started exact dual simplex LP solver.

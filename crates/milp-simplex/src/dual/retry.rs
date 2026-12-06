@@ -2,7 +2,9 @@
 
 use std::cmp::Ordering;
 
-use crate::{certificate, counter, exact, scale, state, tolerance};
+use milp_exact::value;
+
+use crate::{certificate, counter, scale, state, tolerance};
 
 // Whether this solve pivots at a lowered objective exponent. Every solve starts idle, counting
 // its pivots across its continuations; the first optimum whose reduced costs fail in model units
@@ -147,26 +149,26 @@ impl Retry {
 // proved against. It answers only while those are the engine's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Held {
-    value: exact::Value,
+    value: value::Value,
     binding: certificate::Binding,
 }
 
 impl Held {
-    pub(crate) fn new(value: exact::Value, binding: certificate::Binding) -> Held {
+    pub(crate) fn new(value: value::Value, binding: certificate::Binding) -> Held {
         Held { value, binding }
     }
 
     // The held bound, when it was proved against `binding`.
-    pub(crate) fn value(self, binding: certificate::Binding) -> Option<exact::Value> {
+    pub(crate) fn value(self, binding: certificate::Binding) -> Option<value::Value> {
         (self.binding == binding).then_some(self.value)
     }
 
     // The larger of `current` and `held`, and whether the held one gave it: a current bound
     // that ties it, or that cannot be compared exactly with it, is kept.
     pub(crate) fn better(
-        current: Option<exact::Value>,
-        held: Option<exact::Value>,
-    ) -> (Option<exact::Value>, bool) {
+        current: Option<value::Value>,
+        held: Option<value::Value>,
+    ) -> (Option<value::Value>, bool) {
         match (current, held) {
             (_, None) => (current, false),
             (None, Some(held)) => (Some(held), true),
@@ -188,8 +190,9 @@ pub(crate) enum Prices {
 
 #[cfg(test)]
 mod tests {
+    use milp_exact::{value, wide};
+
     use crate::dual::retry;
-    use crate::exact::{self, wide};
     use crate::tolerance;
 
     #[test]
@@ -223,8 +226,8 @@ mod tests {
         assert!(again.capped(allowance - 5));
     }
 
-    fn value(numerator: i128, exponent: u16) -> exact::Value {
-        exact::Value::new(wide::Wide::from_i128(numerator), exponent)
+    fn value(numerator: i128, exponent: u16) -> value::Value {
+        value::Value::new(wide::Wide::from_i128(numerator), exponent)
     }
 
     // The held bound gives the answer only where it is strictly the larger, or the only one; a tie

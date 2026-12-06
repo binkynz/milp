@@ -21,25 +21,51 @@ use crate::{invariant, slot, sparse, tolerance};
 // of ρ_r, and the pattern of α_r is tidied after, so that order changes no bit.
 #[derive(Debug)]
 pub(crate) struct Nonbasic {
-    // True when no row reaches `PRICE_DENSE_ROW`, skipping all per-entry/column buffers.
-    empty: bool,
-    // Whether each row is kept, where its block starts and how many entries it holds.
-    kept: Vec<bool>,
-    start: Vec<u32>,
-    held: Vec<u32>,
-    // The block contents: variable, value, and the matrix entry the slot holds.
+    mode: ActivityMode,
+    rows: Vec<RowBlock>,
+    pool: BlockPool,
+    entries: Vec<MatrixEntry>,
+    columns: ColumnMap,
+    upkeep: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivityMode {
+    Empty,
+    Active,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowKept {
+    Skipped,
+    Kept,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowBlock {
+    kept: RowKept,
+    start: u32,
+    held: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+struct BlockPool {
     var: Vec<slot::Var>,
     value: Vec<f64>,
     holds: Vec<u32>,
-    // Per matrix entry, in row-wise order: its row and value, its slot while it is held, and the
-    // matrix entries of its column, as one list per column.
-    row: Vec<slot::Row>,
-    entry_value: Vec<f64>,
-    slot: Vec<u32>,
-    column_start: Vec<u32>,
-    column: Vec<u32>,
-    // Entries placed or moved since the last call to `take_upkeep`.
-    upkeep: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MatrixEntry {
+    row: slot::Row,
+    value: f64,
+    slot: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ColumnMap {
+    start: Vec<u32>,
+    entries: Vec<u32>,
 }
 
 impl Nonbasic {
@@ -48,114 +74,141 @@ impl Nonbasic {
     // Every structural nonbasic, as on the slack basis. The matrix's own offsets are in range by
     // construction, so a miss here can only skip an entry, which `agrees` would report.
     pub(crate) fn new(by_row: &sparse::Lines<slot::Var, f64>, structurals: u32) -> Nonbasic {
-        let rows = by_row.count();
-        let kept: Vec<bool> = (0..rows)
-            .map(|row| by_row.length(row).unwrap_or(0) >= tolerance::PRICE_DENSE_ROW)
+        let row_count = by_row.count();
+        let kept: Vec<RowKept> = (0..row_count)
+            .map(|row| {
+                if by_row.length(row).unwrap_or(0) >= tolerance::PRICE_DENSE_ROW {
+                    RowKept::Kept
+                } else {
+                    RowKept::Skipped
+                }
+            })
             .collect();
-        if !kept.iter().any(|&row_kept| row_kept) {
+        if !kept.contains(&RowKept::Kept) {
+            let rows = kept
+                .into_iter()
+                .map(|kept| RowBlock {
+                    kept,
+                    start: 0,
+                    held: 0,
+                })
+                .collect();
             return Nonbasic {
-                empty: true,
-                kept,
-                start: Vec::new(),
-                held: Vec::new(),
-                var: Vec::new(),
-                value: Vec::new(),
-                holds: Vec::new(),
-                row: Vec::new(),
-                entry_value: Vec::new(),
-                slot: Vec::new(),
-                column_start: Vec::new(),
-                column: Vec::new(),
+                mode: ActivityMode::Empty,
+                rows,
+                pool: BlockPool::default(),
+                entries: Vec::new(),
+                columns: ColumnMap::default(),
                 upkeep: 0,
             };
         }
-        let start: Vec<u32> = std::iter::once(0)
-            .chain((0..rows).zip(&kept).scan(0_u32, |total, (row, &kept)| {
-                let length = u32::try_from(by_row.length(row).unwrap_or(0)).unwrap_or(u32::MAX);
-                *total = total.saturating_add(if kept { length } else { 0 });
-                Some(*total)
-            }))
-            .collect();
-        let (row, (entry_var, entry_value)): (Vec<slot::Row>, (Vec<slot::Var>, Vec<f64>)) = (0
-            ..rows)
-            .zip(&kept)
-            .filter(|&(_, &kept)| kept)
-            .flat_map(|(row, _)| {
-                by_row
-                    .line(row)
-                    .into_iter()
-                    .flatten()
-                    .map(move |(var, value)| (slot::Row::from_slot(row), (var, value)))
-            })
-            .unzip();
-        let entries = u32::try_from(row.len()).unwrap_or(u32::MAX);
+        let mut total = 0_u32;
+        let mut rows = Vec::with_capacity(kept.len().saturating_add(1));
+        for (row, &row_kept) in (0..row_count).zip(&kept) {
+            let length = if row_kept == RowKept::Kept {
+                u32::try_from(by_row.length(row).unwrap_or(0)).unwrap_or(u32::MAX)
+            } else {
+                0
+            };
+            rows.push(RowBlock {
+                kept: row_kept,
+                start: total,
+                held: length,
+            });
+            total = total.saturating_add(length);
+        }
+        rows.push(RowBlock {
+            kept: RowKept::Skipped,
+            start: total,
+            held: 0,
+        });
+
+        let mut pool_var = Vec::with_capacity(total as usize);
+        let mut pool_value = Vec::with_capacity(total as usize);
+        let mut pool_holds = Vec::with_capacity(total as usize);
+        let mut entries = Vec::with_capacity(total as usize);
+        for (row_idx, &row_kept) in (0..row_count).zip(&kept) {
+            if row_kept != RowKept::Kept {
+                continue;
+            }
+            for (var, value) in by_row.line(row_idx).into_iter().flatten() {
+                let entry_idx = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+                pool_var.push(var);
+                pool_value.push(value);
+                pool_holds.push(entry_idx);
+                entries.push(MatrixEntry {
+                    row: slot::Row::from_slot(row_idx),
+                    value,
+                    slot: entry_idx,
+                });
+            }
+        }
 
         let mut column_start = vec![0_u32; structurals as usize + 1];
-        for var in &entry_var {
+        for var in &pool_var {
             if let Some(count) = column_start.get_mut(var.slot() + 1) {
                 *count += 1;
             }
         }
-        let mut total = 0;
+        let mut running = 0_u32;
         for slot in &mut column_start {
-            total += *slot;
-            *slot = total;
+            running += *slot;
+            *slot = running;
         }
         let mut cursor = column_start.clone();
-        let mut column = vec![0_u32; entry_var.len()];
-        for (entry, var) in (0_u32..).zip(&entry_var) {
+        let mut column_entries = vec![0_u32; pool_var.len()];
+        for (entry, var) in (0_u32..).zip(&pool_var) {
             let Some(next) = cursor.get_mut(var.slot()) else {
                 continue;
             };
-            if let Some(stored) = column.get_mut(*next as usize) {
+            if let Some(stored) = column_entries.get_mut(*next as usize) {
                 *stored = entry;
                 *next += 1;
             }
         }
 
         Nonbasic {
-            empty: false,
-            kept,
-            held: start
-                .windows(2)
-                .map(|pair| match pair {
-                    [begin, end] => end.saturating_sub(*begin),
-                    _ => 0,
-                })
-                .collect(),
-            start,
-            var: entry_var,
-            value: entry_value.clone(),
-            holds: (0..entries).collect(),
-            row,
-            entry_value,
-            slot: (0..entries).collect(),
-            column_start,
-            column,
+            mode: ActivityMode::Active,
+            rows,
+            pool: BlockPool {
+                var: pool_var,
+                value: pool_value,
+                holds: pool_holds,
+            },
+            entries,
+            columns: ColumnMap {
+                start: column_start,
+                entries: column_entries,
+            },
             upkeep: 0,
         }
     }
 
     pub(crate) fn keeps(&self, row: slot::Row) -> bool {
-        !self.empty && self.kept.get(row.slot()).copied().unwrap_or(false)
+        self.mode == ActivityMode::Active
+            && self
+                .rows
+                .get(row.slot())
+                .is_some_and(|block| block.kept == RowKept::Kept)
     }
 
     pub(crate) fn row_len(&self, row: slot::Row) -> Option<usize> {
-        if self.empty {
+        if self.mode == ActivityMode::Empty {
             return Some(0);
         }
-        self.held.get(row.slot()).map(|&held| held as usize)
+        self.rows.get(row.slot()).map(|block| block.held as usize)
     }
 
     // The nonbasic entries of a kept row as contiguous slices, in no particular order.
     pub(crate) fn row_slices(&self, row: slot::Row) -> Option<(&[slot::Var], &[f64])> {
-        if self.empty {
+        if self.mode == ActivityMode::Empty {
             return None;
         }
-        let begin = *self.start.get(row.slot())? as usize;
-        let end = begin + *self.held.get(row.slot())? as usize;
-        let vars = self.var.get(begin..end)?;
-        let values = self.value.get(begin..end)?;
+        let block = self.rows.get(row.slot())?;
+        let begin = block.start as usize;
+        let end = begin + block.held as usize;
+        let vars = self.pool.var.get(begin..end)?;
+        let values = self.pool.value.get(begin..end)?;
 
         Some((vars, values))
     }
@@ -165,11 +218,15 @@ impl Nonbasic {
         &mut self,
         partition: &partition::Partition,
     ) -> Result<(), invariant::Error> {
-        if self.empty {
+        if self.mode == ActivityMode::Empty {
             return Ok(());
         }
-        self.held.fill(0);
-        self.slot.fill(Nonbasic::ABSENT);
+        for block in &mut self.rows {
+            block.held = 0;
+        }
+        for entry in &mut self.entries {
+            entry.slot = Nonbasic::ABSENT;
+        }
         for slot in 0..self.structurals() {
             let var = slot::Var::from_slot(slot);
             if !partition.is_basic(var)? {
@@ -185,7 +242,7 @@ impl Nonbasic {
         entering: slot::Var,
         leaving: slot::Var,
     ) -> Result<(), invariant::Error> {
-        if self.empty {
+        if self.mode == ActivityMode::Empty {
             return Ok(());
         }
         if entering.slot() < self.structurals() as usize {
@@ -200,7 +257,7 @@ impl Nonbasic {
     // Just built and refilled afresh over a model with rows appended at once: the upkeep becomes
     // that of a refill over its leading `rows` rows only, the model the first of them made.
     pub(crate) fn refilled_to(&mut self, rows: usize) {
-        if self.empty {
+        if self.mode == ActivityMode::Empty {
             self.upkeep = 0;
             return;
         }
@@ -210,24 +267,25 @@ impl Nonbasic {
     // Adds the upkeep that refills over the models of each of `models` leading rows would count,
     // from the entries the rows hold now.
     pub(crate) fn refilled_over(&mut self, models: std::ops::Range<usize>) {
-        if self.empty {
+        if self.mode == ActivityMode::Empty {
             return;
         }
         let mut model = self.held_through(models.start);
         let mut over: u64 = 0;
         for row in models {
             over = over.saturating_add(model);
-            model = model.saturating_add(self.held.get(row).map_or(0, |&held| u64::from(held)));
+            model =
+                model.saturating_add(self.rows.get(row).map_or(0, |block| u64::from(block.held)));
         }
         self.upkeep = self.upkeep.saturating_add(over);
     }
 
     // The entries the leading `rows` rows hold.
     fn held_through(&self, rows: usize) -> u64 {
-        self.held
+        self.rows
             .iter()
             .take(rows)
-            .map(|&held| u64::from(held))
+            .map(|block| u64::from(block.held))
             .sum()
     }
 
@@ -250,12 +308,17 @@ impl Nonbasic {
         let line = u32::try_from(row.slot()).map_err(|_| missing)?;
         let line_entries = by_row.line(line).ok_or(missing)?;
         if !self.keeps(row) {
-            return Ok(self.empty || self.held.get(row.slot()).copied() == Some(0));
+            return Ok(self.mode == ActivityMode::Empty
+                || self
+                    .rows
+                    .get(row.slot())
+                    .is_some_and(|block| block.held == 0));
         }
-        let begin = *self.start.get(row.slot()).ok_or(missing)?;
+        let block = self.rows.get(row.slot()).ok_or(missing)?;
+        let begin = block.start;
         let next_row = row.slot().checked_add(1).ok_or(missing)?;
-        let end = *self.start.get(next_row).ok_or(missing)?;
-        let held = *self.held.get(row.slot()).ok_or(missing)?;
+        let end = self.rows.get(next_row).ok_or(missing)?.start;
+        let held = block.held;
         let held_end = begin.checked_add(held).ok_or(missing)?;
         if held_end > end {
             return Ok(false);
@@ -268,7 +331,7 @@ impl Nonbasic {
                 return Ok(false);
             };
             count += 1;
-            let slot = *self.slot.get(entry as usize).ok_or(missing)?;
+            let slot = self.entries.get(entry as usize).ok_or(missing)?.slot;
 
             if partition.is_basic(var)? {
                 if slot != Nonbasic::ABSENT {
@@ -280,9 +343,9 @@ impl Nonbasic {
                 return Ok(false);
             }
             let slot = slot as usize;
-            if self.holds.get(slot) != Some(&entry)
-                || self.var.get(slot) != Some(&var)
-                || self.value.get(slot).map(|entry| entry.to_bits()) != Some(value.to_bits())
+            if self.pool.holds.get(slot) != Some(&entry)
+                || self.pool.var.get(slot) != Some(&var)
+                || self.pool.value.get(slot).map(|v| v.to_bits()) != Some(value.to_bits())
             {
                 return Ok(false);
             }
@@ -293,31 +356,30 @@ impl Nonbasic {
     }
 
     fn structurals(&self) -> u32 {
-        u32::try_from(self.column_start.len().saturating_sub(1)).unwrap_or(u32::MAX)
+        u32::try_from(self.columns.start.len().saturating_sub(1)).unwrap_or(u32::MAX)
     }
 
     fn insert(&mut self, var: slot::Var) -> Result<(), invariant::Error> {
         let missing = invariant::Error {
             at: "nonbasic::insert",
         };
-        let (begin, end) = Nonbasic::span(&self.column_start, var).ok_or(missing)?;
+        let (begin, end) = Nonbasic::span(&self.columns.start, var).ok_or(missing)?;
 
         for at in begin..end {
-            let entry = *self.column.get(at).ok_or(missing)?;
-            let row = *self.row.get(entry as usize).ok_or(missing)?;
-            let held = self.held.get_mut(row.slot()).ok_or(missing)?;
-            let slot = self.start.get(row.slot()).ok_or(missing)? + *held;
-            *held += 1;
+            let entry_idx = *self.columns.entries.get(at).ok_or(missing)?;
+            let entry = self.entries.get_mut(entry_idx as usize).ok_or(missing)?;
+            let block = self.rows.get_mut(entry.row.slot()).ok_or(missing)?;
+            let slot = block.start + block.held;
+            block.held += 1;
 
-            let placed = self.slot.get_mut(entry as usize).ok_or(missing)?;
-            if *placed != Nonbasic::ABSENT {
+            if entry.slot != Nonbasic::ABSENT {
                 return Err(missing);
             }
-            *placed = slot;
-            *self.var.get_mut(slot as usize).ok_or(missing)? = var;
-            *self.value.get_mut(slot as usize).ok_or(missing)? =
-                *self.entry_value.get(entry as usize).ok_or(missing)?;
-            *self.holds.get_mut(slot as usize).ok_or(missing)? = entry;
+            entry.slot = slot;
+            let entry_value = entry.value;
+            *self.pool.var.get_mut(slot as usize).ok_or(missing)? = var;
+            *self.pool.value.get_mut(slot as usize).ok_or(missing)? = entry_value;
+            *self.pool.holds.get_mut(slot as usize).ok_or(missing)? = entry_idx;
         }
         self.upkeep = self.upkeep.saturating_add((end - begin) as u64);
         Ok(())
@@ -327,30 +389,32 @@ impl Nonbasic {
         let missing = invariant::Error {
             at: "nonbasic::remove",
         };
-        let (begin, end) = Nonbasic::span(&self.column_start, var).ok_or(missing)?;
+        let (begin, end) = Nonbasic::span(&self.columns.start, var).ok_or(missing)?;
 
         for at in begin..end {
-            let entry = *self.column.get(at).ok_or(missing)?;
-            let row = *self.row.get(entry as usize).ok_or(missing)?;
-            let slot = std::mem::replace(
-                self.slot.get_mut(entry as usize).ok_or(missing)?,
-                Nonbasic::ABSENT,
-            );
-            let held = self.held.get_mut(row.slot()).ok_or(missing)?;
-            *held = held.checked_sub(1).ok_or(missing)?;
-            let last = self.start.get(row.slot()).ok_or(missing)? + *held;
+            let entry_idx = *self.columns.entries.get(at).ok_or(missing)?;
+            let (entry_row, slot) = {
+                let entry = self.entries.get_mut(entry_idx as usize).ok_or(missing)?;
+                (
+                    entry.row,
+                    std::mem::replace(&mut entry.slot, Nonbasic::ABSENT),
+                )
+            };
+            let block = self.rows.get_mut(entry_row.slot()).ok_or(missing)?;
+            block.held = block.held.checked_sub(1).ok_or(missing)?;
+            let last = block.start + block.held;
             if slot == Nonbasic::ABSENT || slot > last {
                 return Err(missing);
             }
 
-            let moved = *self.holds.get(last as usize).ok_or(missing)?;
-            let moved_var = *self.var.get(last as usize).ok_or(missing)?;
-            let moved_value = *self.value.get(last as usize).ok_or(missing)?;
-            *self.holds.get_mut(slot as usize).ok_or(missing)? = moved;
-            *self.var.get_mut(slot as usize).ok_or(missing)? = moved_var;
-            *self.value.get_mut(slot as usize).ok_or(missing)? = moved_value;
-            if moved != entry {
-                *self.slot.get_mut(moved as usize).ok_or(missing)? = slot;
+            let moved = *self.pool.holds.get(last as usize).ok_or(missing)?;
+            let moved_var = *self.pool.var.get(last as usize).ok_or(missing)?;
+            let moved_value = *self.pool.value.get(last as usize).ok_or(missing)?;
+            *self.pool.holds.get_mut(slot as usize).ok_or(missing)? = moved;
+            *self.pool.var.get_mut(slot as usize).ok_or(missing)? = moved_var;
+            *self.pool.value.get_mut(slot as usize).ok_or(missing)? = moved_value;
+            if moved != entry_idx {
+                self.entries.get_mut(moved as usize).ok_or(missing)?.slot = slot;
             }
         }
         self.upkeep = self.upkeep.saturating_add((end - begin) as u64);
@@ -360,16 +424,16 @@ impl Nonbasic {
     // What the slot of a held matrix entry holds: its variable, its value's bits and whether it
     // points back at the entry; None while the entry is absent.
     fn content(&self, entry: usize) -> Option<(Option<slot::Var>, Option<u64>, bool)> {
-        let slot = *self.slot.get(entry)?;
+        let slot = self.entries.get(entry)?.slot;
         if slot == Nonbasic::ABSENT {
             return None;
         }
         let slot = slot as usize;
 
         Some((
-            self.var.get(slot).copied(),
-            self.value.get(slot).map(|value| value.to_bits()),
-            self.holds.get(slot).map(|&held| held as usize) == Some(entry),
+            self.pool.var.get(slot).copied(),
+            self.pool.value.get(slot).map(|value| value.to_bits()),
+            self.pool.holds.get(slot).map(|&held| held as usize) == Some(entry),
         ))
     }
 
@@ -386,20 +450,16 @@ impl Nonbasic {
 // back at it, or nothing while it is absent.
 impl PartialEq for Nonbasic {
     fn eq(&self, other: &Nonbasic) -> bool {
-        self.empty == other.empty
-            && self.kept == other.kept
-            && self.start == other.start
-            && self.held == other.held
-            && self.row == other.row
+        self.mode == other.mode
+            && self.rows == other.rows
+            && self.entries.len() == other.entries.len()
             && self
-                .entry_value
+                .entries
                 .iter()
-                .map(|value| value.to_bits())
-                .eq(other.entry_value.iter().map(|value| value.to_bits()))
-            && self.column_start == other.column_start
-            && self.column == other.column
-            && self.slot.len() == other.slot.len()
-            && (0..self.slot.len()).all(|entry| self.content(entry) == other.content(entry))
+                .zip(&other.entries)
+                .all(|(a, b)| a.row == b.row && a.value.to_bits() == b.value.to_bits())
+            && self.columns == other.columns
+            && (0..self.entries.len()).all(|entry| self.content(entry) == other.content(entry))
     }
 }
 
@@ -408,35 +468,23 @@ impl PartialEq for Nonbasic {
 impl Clone for Nonbasic {
     fn clone(&self) -> Nonbasic {
         Nonbasic {
-            empty: self.empty,
-            kept: self.kept.clone(),
-            start: self.start.clone(),
-            held: self.held.clone(),
-            var: self.var.clone(),
-            value: self.value.clone(),
-            holds: self.holds.clone(),
-            row: self.row.clone(),
-            entry_value: self.entry_value.clone(),
-            slot: self.slot.clone(),
-            column_start: self.column_start.clone(),
-            column: self.column.clone(),
+            mode: self.mode,
+            rows: self.rows.clone(),
+            pool: self.pool.clone(),
+            entries: self.entries.clone(),
+            columns: self.columns.clone(),
             upkeep: 0,
         }
     }
 
     fn clone_from(&mut self, source: &Nonbasic) {
-        self.empty = source.empty;
-        self.kept.clone_from(&source.kept);
-        self.start.clone_from(&source.start);
-        self.held.clone_from(&source.held);
-        self.var.clone_from(&source.var);
-        self.value.clone_from(&source.value);
-        self.holds.clone_from(&source.holds);
-        self.row.clone_from(&source.row);
-        self.entry_value.clone_from(&source.entry_value);
-        self.slot.clone_from(&source.slot);
-        self.column_start.clone_from(&source.column_start);
-        self.column.clone_from(&source.column);
+        self.mode = source.mode;
+        self.rows.clone_from(&source.rows);
+        self.pool.var.clone_from(&source.pool.var);
+        self.pool.value.clone_from(&source.pool.value);
+        self.pool.holds.clone_from(&source.pool.holds);
+        self.entries.clone_from(&source.entries);
+        self.columns.clone_from(&source.columns);
     }
 }
 
@@ -553,19 +601,22 @@ mod tests {
         let nb = nonbasic::Nonbasic::new(&by_row, 40);
 
         let mut valued = nb.clone();
-        *valued.value.first_mut().unwrap() = -1.0;
+        *valued.pool.value.first_mut().unwrap() = -1.0;
         assert_ne!(valued, nb);
 
         let mut named = nb.clone();
-        named.var.swap(0, 1);
-        named.value.swap(0, 1);
+        named.pool.var.swap(0, 1);
+        named.pool.value.swap(0, 1);
         assert_ne!(named, nb);
 
         let mut reordered = nb.clone();
-        reordered.var.swap(0, 1);
-        reordered.value.swap(0, 1);
-        reordered.holds.swap(0, 1);
-        reordered.slot.swap(0, 1);
+        reordered.pool.var.swap(0, 1);
+        reordered.pool.value.swap(0, 1);
+        reordered.pool.holds.swap(0, 1);
+        let s0 = reordered.entries.first().unwrap().slot;
+        let s1 = reordered.entries.get(1).unwrap().slot;
+        reordered.entries.get_mut(0).unwrap().slot = s1;
+        reordered.entries.get_mut(1).unwrap().slot = s0;
         assert_eq!(reordered, nb);
     }
 }

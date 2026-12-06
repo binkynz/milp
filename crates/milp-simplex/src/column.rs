@@ -112,6 +112,33 @@ fn bounds_with(bounds: Bounds, side: bound::Side, value: i64) -> Bounds {
     Bounds::new(lower, upper).unwrap_or(bounds)
 }
 
+/// Whether a column or row bound side belongs to the LP model or acts as a steering stand-in.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SideRole {
+    /// Bound side belongs directly to the modeled LP.
+    #[default]
+    Owned,
+    /// Finite stand-in kept so iterates remain bounded while exact checks treat it as open.
+    Steering,
+}
+
+impl SideRole {
+    /// Returns `true` if this side is a steering stand-in.
+    pub const fn is_steering(self) -> bool {
+        matches!(self, SideRole::Steering)
+    }
+
+    /// Maps a steering flag to the corresponding [`SideRole`].
+    pub const fn from_steering(steered: bool) -> SideRole {
+        if steered {
+            SideRole::Steering
+        } else {
+            SideRole::Owned
+        }
+    }
+}
+
 /// Marks which sides of a column's box are finite stand-ins for unbounded sides.
 ///
 /// A steering side keeps iterates finite during pivoting, but no exact safe dual bound,
@@ -121,20 +148,31 @@ fn bounds_with(bounds: Bounds, side: bound::Side, value: i64) -> Bounds {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Steering {
     /// Whether the column's built lower bound is a steering stand-in.
-    pub lower: bool,
+    pub lower: SideRole,
     /// Whether the column's built upper bound is a steering stand-in.
-    pub upper: bool,
+    pub upper: SideRole,
 }
 
 impl Steering {
     /// Neither side is a steering stand-in; both bounds belong to the LP.
     pub const NONE: Steering = Steering {
-        lower: false,
-        upper: false,
+        lower: SideRole::Owned,
+        upper: SideRole::Owned,
     };
 
-    /// Returns whether `side` is marked as a steering stand-in.
-    pub fn side(self, side: bound::Side) -> bool {
+    /// Both lower and upper sides are steering stand-ins.
+    pub const BOTH: Steering = Steering {
+        lower: SideRole::Steering,
+        upper: SideRole::Steering,
+    };
+
+    /// Constructs a [`Steering`] pair from explicit lower and upper roles.
+    pub const fn of(lower: SideRole, upper: SideRole) -> Steering {
+        Steering { lower, upper }
+    }
+
+    /// Returns the role of `side`.
+    pub fn side(self, side: bound::Side) -> SideRole {
         match side {
             bound::Side::Lower => self.lower,
             bound::Side::Upper => self.upper,
@@ -143,7 +181,7 @@ impl Steering {
 
     /// Returns `true` if either the lower or upper side is marked as steering.
     pub fn any(self) -> bool {
-        self.lower || self.upper
+        self.lower.is_steering() || self.upper.is_steering()
     }
 
     // The sides that still steer once the box `built` was built with is `now`: a side keeps its
@@ -151,8 +189,12 @@ impl Steering {
     // engine never moves a box past the built one, so it is a side of the reading's LP.
     pub(crate) fn in_force(self, built: Bounds, now: Bounds) -> Steering {
         Steering {
-            lower: self.lower && now.lower() == built.lower(),
-            upper: self.upper && now.upper() == built.upper(),
+            lower: SideRole::from_steering(
+                self.lower.is_steering() && now.lower() == built.lower(),
+            ),
+            upper: SideRole::from_steering(
+                self.upper.is_steering() && now.upper() == built.upper(),
+            ),
         }
     }
 
@@ -160,8 +202,8 @@ impl Steering {
     // one picks the lower side and a negative one the upper; zero picks nothing that counts.
     pub(crate) fn picked(self, sign: Ordering) -> bool {
         match sign {
-            Ordering::Greater => self.lower,
-            Ordering::Less => self.upper,
+            Ordering::Greater => self.lower.is_steering(),
+            Ordering::Less => self.upper.is_steering(),
             Ordering::Equal => false,
         }
     }

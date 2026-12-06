@@ -54,9 +54,9 @@ impl engine::Engine {
         let state = state::State::renewed(model, scaling, &self.state)?;
 
         self.proofs.proof.forget(&mut self.stats.counters);
-        let path = self.stats.diagnostics.path;
+        let path = self.stats.diagnostics.trace.path;
         self.stats.diagnostics.absorb(&self.proofs.proof.tallied());
-        self.stats.diagnostics.path = path;
+        self.stats.diagnostics.trace.path = path;
         self.state = state;
         self.dual = dual::Dual::new(scaling, self.spec.settings);
         self.proofs.proof = proof::Proof::new(model.rows(), model.columns());

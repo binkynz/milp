@@ -210,7 +210,11 @@ impl solver::LpBuilder {
         offset: i64,
     ) -> Result<(), solver::LpError> {
         let summed = sum_lp_terms(self.vars.len(), terms)?;
-        self.objective = Some((sense, summed, offset));
+        self.objective = Some(solver::PendingObjective {
+            sense,
+            terms: summed,
+            offset,
+        });
 
         Ok(())
     }
@@ -227,7 +231,12 @@ impl solver::LpBuilder {
         self,
         options: solver::LpOptions,
     ) -> Result<solver::LpSolver, solver::LpError> {
-        let Some((sense, raw_obj, offset)) = self.objective else {
+        let Some(solver::PendingObjective {
+            sense,
+            terms: raw_obj,
+            offset,
+        }) = self.objective
+        else {
             return Err(solver::LpError::NoObjective);
         };
 

@@ -5,12 +5,13 @@
 use std::cmp::Ordering;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+use milp_exact::value;
+
 use crate::bound::{self, correction, effort, evaluation, listing, multiplier, vertex};
+use crate::counter::diagnostics as counter_diag;
 use crate::index::Key as _;
 use crate::sparse::scattered;
-use crate::{
-    certificate, column, counter, exact, index, invariant, model, row, scale, slot, state,
-};
+use crate::{certificate, column, counter, index, invariant, model, row, scale, slot, state};
 
 // The exact multipliers behind the engine's safe bounds and certificates. A cutoff check or a
 // candidate ray needs its evaluation at once, on scratch of its own; an optimum's waits for a
@@ -24,7 +25,7 @@ pub(crate) struct Proof {
     optimum: Optimum,
     vertex: vertex::Vertex,
     // What the bounds counted so far measured beyond the counters: the corrections tried.
-    tallied: counter::Diagnostics,
+    tallied: counter_diag::Diagnostics,
 }
 
 // The exact bound of the optimum the last solve ended on. It is evaluated on the first request,
@@ -50,7 +51,11 @@ impl Optimum {
 
     // No optimum stands any more: an overflow its evaluation found and its correction's work
     // move into the counters, and its buffers wait for the next evaluation.
-    fn forget(&mut self, counters: &mut counter::Counters, tallied: &mut counter::Diagnostics) {
+    fn forget(
+        &mut self,
+        counters: &mut counter::Counters,
+        tallied: &mut counter_diag::Diagnostics,
+    ) {
         let Some(settled) = self.settled.take() else {
             return;
         };
@@ -65,7 +70,11 @@ impl Optimum {
         }
     }
 
-    fn settle(&mut self, counters: &mut counter::Counters, tallied: &mut counter::Diagnostics) {
+    fn settle(
+        &mut self,
+        counters: &mut counter::Counters,
+        tallied: &mut counter_diag::Diagnostics,
+    ) {
         self.forget(counters, tallied);
         self.settled = Some(OnceLock::new());
     }
@@ -134,7 +143,7 @@ impl Proof {
             current: None,
             optimum: Optimum::new(),
             vertex: vertex::Vertex::new(),
-            tallied: counter::Diagnostics::default(),
+            tallied: counter_diag::Diagnostics::default(),
         }
     }
 
@@ -199,7 +208,7 @@ impl Proof {
         state: &state::State,
         binding: certificate::Binding,
         counters: &mut counter::Counters,
-    ) -> Result<Option<exact::Value>, invariant::Error> {
+    ) -> Result<Option<value::Value>, invariant::Error> {
         let scratch = self
             .scratch
             .get_or_insert_with(|| Evaluated::new(model.rows(), model.columns()));
@@ -225,7 +234,7 @@ impl Proof {
         scaling: &scale::Scaling,
         state: &state::State,
         counters: &mut counter::Counters,
-    ) -> Result<Option<exact::Value>, invariant::Error> {
+    ) -> Result<Option<value::Value>, invariant::Error> {
         let mut evaluated = self
             .leaving_scratch
             .lock()
@@ -243,7 +252,7 @@ impl Proof {
 
     // The corrections the bounds counted so far tried, with the standing optimum's once its
     // bound was read.
-    pub(crate) fn tallied(&self) -> counter::Diagnostics {
+    pub(crate) fn tallied(&self) -> counter_diag::Diagnostics {
         let mut tallied = self.tallied;
         if let Some((reading, _)) = self.optimum.uncounted() {
             tallied.read(reading);
@@ -291,7 +300,7 @@ impl Proof {
         state: &state::State,
         duals: impl IntoIterator<Item = (row::Id, f64)>,
         counters: &mut counter::Counters,
-    ) -> Option<(exact::Value, Option<correction::Correction>)> {
+    ) -> Option<(value::Value, Option<correction::Correction>)> {
         let objective_exponent = state.costs().exponent();
         let mut scaled = index::Vec::new();
         scaled.fill(model.rows(), 0.0);
@@ -343,7 +352,7 @@ impl Evaluated {
         }
     }
 
-    pub(crate) fn bound(&self) -> Option<exact::Value> {
+    pub(crate) fn bound(&self) -> Option<value::Value> {
         self.reading.and_then(evaluation::Reading::value)
     }
 
@@ -369,7 +378,7 @@ impl Evaluated {
     }
 
     // An uncorrected bound's exact reduced costs; a corrected bound's are not kept.
-    pub(crate) fn reduced(&self, var: slot::Var) -> Option<exact::Value> {
+    pub(crate) fn reduced(&self, var: slot::Var) -> Option<value::Value> {
         if !self.uncorrected() {
             return None;
         }
@@ -456,7 +465,7 @@ impl Evaluated {
         state: &state::State,
         rho: &scattered::Scattered<slot::Row>,
         direction: f64,
-    ) -> Result<(Option<exact::Value>, u64), invariant::Error> {
+    ) -> Result<(Option<value::Value>, u64), invariant::Error> {
         self.reading = None;
         let ray = (0..model.rows())
             .map(|row| direction * rho.value(slot::Row::from_slot(row)).unwrap_or(0.0));
@@ -509,7 +518,7 @@ impl Evaluated {
         scaling: &scale::Scaling,
         state: &state::State,
         duals: impl Iterator<Item = f64> + Clone,
-    ) -> Option<(exact::Value, Option<correction::Correction>)> {
+    ) -> Option<(value::Value, Option<correction::Correction>)> {
         self.multipliers
             .round(
                 scaling,

@@ -1,6 +1,6 @@
 //! Check an accepted optimum's reduced costs in model units where the objective's exponent can hide them, because the scaled test accepts a d̃_j that 2^s shrank inside the dual tolerance however far wrong it is.
 
-use crate::counter;
+use crate::counter::diagnostics as counter_diag;
 use crate::dual::acceptance;
 use crate::index::Key as _;
 use crate::state::partition;
@@ -13,11 +13,17 @@ use crate::{invariant, scale, slot, state};
 // here, not in the work counters, and an optimum it lets stand keeps the path it always had.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Unscaled {
-    measured: counter::Hidden,
+    measured: counter_diag::Hidden,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetryPass {
+    Initial,
+    Retrying,
 }
 
 impl Unscaled {
-    // `retrying` holds the check to every optimum of a solve that lowered its exponent, at or
+    // `retry_pass` holds the check to every optimum of a solve that lowered its exponent, at or
     // below the least one too, so that what passes there by construction is checked. A failure
     // read on the carried d is checked again on a recomputed one before anything acts on it.
     pub(crate) fn check(
@@ -26,62 +32,73 @@ impl Unscaled {
         scaling: &scale::Scaling,
         tolerance: f64,
         branch: acceptance::Branch,
-        retrying: bool,
+        retry_pass: RetryPass,
     ) -> Result<Ruling, invariant::Error> {
         let add = |total: &mut u64| *total = total.saturating_add(1);
         let (exponent, least) = (state.costs().exponent(), scaling.least());
         let measured = &mut self.measured;
-        measured.objective.record(exponent);
-        measured.least.record(least);
-        if exponent <= least && !retrying {
-            add(&mut measured.skipped);
+        measured.exponents.objective.record(exponent);
+        measured.exponents.least.record(least);
+        if exponent <= least && retry_pass == RetryPass::Initial {
+            add(&mut measured.counts.skipped);
             return Ok(Ruling::Optimal);
         }
 
-        add(&mut measured.checked);
-        measured.read = measured
+        add(&mut measured.counts.checked);
+        measured.counts.read = measured
+            .counts
             .read
             .saturating_add(u64::from(state.partition().vars()));
         let carried = branch == acceptance::Branch::Carried;
         if carried {
-            add(&mut measured.carried);
+            add(&mut measured.counts.carried);
         }
         let largest_cost = state.costs().largest();
         let margin = Unscaled::margin(tolerance, largest_cost);
-        measured.margin.record(margin);
+        measured.exponents.margin.record(margin);
 
-        let wide = scale::Scaling::power(counter::Hidden::WIDE_FLIP_EXPONENT);
+        let wide = scale::Scaling::power(counter_diag::Hidden::WIDE_FLIP_EXPONENT);
         let floor = Unscaled::ulp(largest_cost);
         let found = Finding::of(state, scaling, exponent, tolerance, (wide, floor))?;
-        measured.read = measured.read.saturating_add(found.read);
+        measured.counts.read = measured.counts.read.saturating_add(found.read);
         if !found.failed() {
             return Ok(Ruling::Optimal);
         }
-        add(&mut measured.failed);
-        if found.largest_scaled > tolerance {
-            add(&mut measured.beyond);
+        add(&mut measured.counts.failed);
+        if found.scaled.largest > tolerance {
+            add(&mut measured.classification.beyond);
         } else {
-            add(&mut measured.slack);
+            add(&mut measured.classification.slack);
         }
         if carried {
-            add(&mut measured.carried_failed);
+            add(&mut measured.classification.carried_failed);
         }
-        if found.largest_scaled < Unscaled::ulp(largest_cost) {
-            add(&mut measured.noise);
+        if found.scaled.largest < Unscaled::ulp(largest_cost) {
+            add(&mut measured.classification.noise);
         }
         if !found.acts() {
-            add(&mut measured.quiet);
+            add(&mut measured.counts.quiet);
         }
-        measured.failing = measured.failing.saturating_add(found.failing);
-        measured.wide = measured.wide.saturating_add(found.wide);
-        if found.largest.to_bits() > measured.largest {
-            measured.largest = found.largest.to_bits();
-            measured.largest_hiding = found.hiding.to_bits();
+        measured.classification.failing = measured
+            .classification
+            .failing
+            .saturating_add(found.counts.failing);
+        measured.classification.wide = measured
+            .classification
+            .wide
+            .saturating_add(found.counts.wide);
+        if found.largest.value.to_bits() > measured.max_violation.largest {
+            measured.max_violation.largest = found.largest.value.to_bits();
+            measured.max_violation.largest_hiding = found.largest.hiding.to_bits();
         }
-        measured.hiding.record(Finding::exponent_of(found.hiding));
-        let recorded = found.lowered_all(exponent, least, tolerance);
-        measured.lowered.record(recorded);
         measured
+            .exponents
+            .hiding
+            .record(Finding::exponent_of(found.largest.hiding));
+        let recorded = found.lowered_all(exponent, least, tolerance);
+        measured.exponents.lowered.record(recorded);
+        measured
+            .exponents
             .lowered_margin
             .record(margin.saturating_sub(exponent.saturating_sub(recorded)));
         if !found.acts() {
@@ -100,9 +117,9 @@ impl Unscaled {
         })
     }
 
-    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter::Diagnostics) {
+    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
         diagnostics.hidden.absorb(&self.measured);
-        self.measured = counter::Hidden::default();
+        self.measured = counter_diag::Hidden::default();
     }
 
     // The tolerance's binary exponent less that of ulp(cost), ulp(c) = 2^(⌊log2 c⌋ − 52).
@@ -136,20 +153,33 @@ pub(crate) enum Ruling {
 // computed it, u·(|c̃_j| + Σ_i |ã_ij·y_i|), the allowance standing in for the error y carries
 // from its own solve. A failing |d̃_j| below either was never seen recovered by a lower
 // exponent, and a basis that is optimal in exact arithmetic shows them by the dozen.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Finding {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FailureCounts {
     failing: u64,
     // Failing variables whose box reaches 2^WIDE_FLIP_EXPONENT in model units.
     wide: u64,
-    // The largest failing |d_j| and its hiding factor.
-    largest: f64,
-    hiding: f64,
-    // The least failing |d̃_j|, which sets how far s may be lowered, and the largest.
-    least_scaled: f64,
-    largest_scaled: f64,
-    // The failing variables at or above the floor, and the least |d̃_j| among them.
+    // Failing variables at or above the floor.
     acting: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct LargestFailure {
+    value: f64,
+    hiding: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ScaledExtremes {
+    least: f64,
+    largest: f64,
     least_acting: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Finding {
+    counts: FailureCounts,
+    largest: LargestFailure,
+    scaled: ScaledExtremes,
     // The column entries read for the rounding bounds.
     read: u64,
 }
@@ -170,8 +200,11 @@ impl Finding {
         let (partition, domain, price) = (state.partition(), state.domain(), state.price());
         let power = scale::Scaling::power(exponent);
         let mut finding = Finding {
-            least_scaled: f64::INFINITY,
-            least_acting: f64::INFINITY,
+            scaled: ScaledExtremes {
+                least: f64::INFINITY,
+                largest: 0.0,
+                least_acting: f64::INFINITY,
+            },
             ..Finding::default()
         };
 
@@ -194,22 +227,24 @@ impl Finding {
                 continue;
             }
 
-            finding.failing = finding.failing.saturating_add(1);
+            finding.counts.failing = finding.counts.failing.saturating_add(1);
             let (lower, upper) = domain.get(var)?;
             if (upper - lower) / factor >= wide {
-                finding.wide = finding.wide.saturating_add(1);
+                finding.counts.wide = finding.counts.wide.saturating_add(1);
             }
-            if d.abs() > finding.largest {
-                finding.largest = d.abs();
-                finding.hiding = hiding;
+            if d.abs() > finding.largest.value {
+                finding.largest = LargestFailure {
+                    value: d.abs(),
+                    hiding,
+                };
             }
-            finding.least_scaled = finding.least_scaled.min(scaled.abs());
-            finding.largest_scaled = finding.largest_scaled.max(scaled.abs());
+            finding.scaled.least = finding.scaled.least.min(scaled.abs());
+            finding.scaled.largest = finding.scaled.largest.max(scaled.abs());
             let rounding = Finding::rounding(state, scaling, var)?;
             finding.read = finding.read.saturating_add(rounding.1);
             if scaled.abs() >= floor && scaled.abs() >= Finding::ROUNDING_ALLOWANCE * rounding.0 {
-                finding.acting = finding.acting.saturating_add(1);
-                finding.least_acting = finding.least_acting.min(scaled.abs());
+                finding.counts.acting = finding.counts.acting.saturating_add(1);
+                finding.scaled.least_acting = finding.scaled.least_acting.min(scaled.abs());
             }
         }
         Ok(finding)
@@ -235,24 +270,24 @@ impl Finding {
     }
 
     fn failed(&self) -> bool {
-        self.failing > 0
+        self.counts.failing > 0
     }
 
     fn acts(&self) -> bool {
-        self.acting > 0
+        self.counts.acting > 0
     }
 
     // The largest exponent below `exponent`, never below `least`, at which every acting |d̃_j|
     // reads at least twice the tolerance: rescaled by 2^(exponent − lowered), the least one is
     // |d̃_j| · 2^(exponent − lowered) ≥ 2 · tolerance. The exponent a retry lowers to.
     fn lowered(&self, exponent: i32, least: i32, tolerance: f64) -> i32 {
-        Finding::lowering(self.least_acting, exponent, least, tolerance)
+        Finding::lowering(self.scaled.least_acting, exponent, least, tolerance)
     }
 
     // The same over every failing |d̃_j|, acting or not: what the counters record per failed
     // optimum.
     fn lowered_all(&self, exponent: i32, least: i32, tolerance: f64) -> i32 {
-        Finding::lowering(self.least_scaled, exponent, least, tolerance)
+        Finding::lowering(self.scaled.least, exponent, least, tolerance)
     }
 
     fn lowering(least_value: f64, exponent: i32, least: i32, tolerance: f64) -> i32 {
@@ -276,11 +311,12 @@ impl Finding {
 
 #[cfg(test)]
 mod tests {
+    use crate::counter::diagnostics as counter_diag;
     use crate::dual::{acceptance, unscaled};
     use crate::index::Key as _;
     use crate::model::{builder, fixture};
     use crate::slot;
-    use crate::{counter, scale, state};
+    use crate::{scale, state};
 
     const TOLERANCE: f64 = 1e-7;
 
@@ -324,14 +360,20 @@ mod tests {
         }
     }
 
-    fn observed(cost: i64, branch: acceptance::Branch) -> counter::Hidden {
+    fn observed(cost: i64, branch: acceptance::Branch) -> counter_diag::Hidden {
         let (mut state, scaling) = priced(cost);
         slack_prices(&mut state);
         let mut unscaled = unscaled::Unscaled::default();
         unscaled
-            .check(&state, &scaling, TOLERANCE, branch, false)
+            .check(
+                &state,
+                &scaling,
+                TOLERANCE,
+                branch,
+                unscaled::RetryPass::Initial,
+            )
             .unwrap();
-        let mut diagnostics = counter::Diagnostics::default();
+        let mut diagnostics = counter_diag::Diagnostics::default();
         unscaled.drain_into(&mut diagnostics);
         diagnostics.hidden
     }
@@ -340,9 +382,9 @@ mod tests {
     fn an_objective_exponent_at_the_least_exponent_is_skipped() {
         let hidden = observed(1000, acceptance::Branch::Full);
 
-        assert_eq!((hidden.skipped, hidden.checked), (1, 0));
-        assert_eq!(hidden.objective.counts.first().copied(), Some(1));
-        assert_eq!(hidden.least.total(), 1);
+        assert_eq!((hidden.counts.skipped, hidden.counts.checked), (1, 0));
+        assert_eq!(hidden.exponents.objective.counts.first().copied(), Some(1));
+        assert_eq!(hidden.exponents.least.total(), 1);
     }
 
     // A cost of 2^40 sets s = 30, so x2's reduced cost −1 reads −2^-30 scaled, inside the tolerance,
@@ -351,19 +393,40 @@ mod tests {
     fn a_reduced_cost_the_objective_exponent_hides_fails_in_model_units() {
         let hidden = observed(1 << 40, acceptance::Branch::Carried);
 
-        assert_eq!((hidden.skipped, hidden.checked, hidden.carried), (0, 1, 1));
-        assert_eq!((hidden.failed, hidden.slack, hidden.beyond), (1, 1, 0));
         assert_eq!(
-            (hidden.carried_failed, hidden.failing, hidden.wide),
+            (
+                hidden.counts.skipped,
+                hidden.counts.checked,
+                hidden.counts.carried
+            ),
+            (0, 1, 1)
+        );
+        assert_eq!(
+            (
+                hidden.counts.failed,
+                hidden.classification.slack,
+                hidden.classification.beyond
+            ),
             (1, 1, 0)
         );
-        assert_eq!(f64::from_bits(hidden.largest), 1.0);
-        assert_eq!(f64::from_bits(hidden.largest_hiding), (1_u64 << 30) as f64);
-        assert_eq!(hidden.objective.counts.get(30).copied(), Some(1));
-        assert_eq!(hidden.hiding.counts.get(30).copied(), Some(1));
+        assert_eq!(
+            (
+                hidden.classification.carried_failed,
+                hidden.classification.failing,
+                hidden.classification.wide
+            ),
+            (1, 1, 0)
+        );
+        assert_eq!(f64::from_bits(hidden.max_violation.largest), 1.0);
+        assert_eq!(
+            f64::from_bits(hidden.max_violation.largest_hiding),
+            (1_u64 << 30) as f64
+        );
+        assert_eq!(hidden.exponents.objective.counts.get(30).copied(), Some(1));
+        assert_eq!(hidden.exponents.hiding.counts.get(30).copied(), Some(1));
         // 2^-30 · 2^(30 − s') reads at least 2e-7 from s' = 22 down.
-        assert_eq!(hidden.lowered.counts.get(22).copied(), Some(1));
-        assert_eq!((hidden.noise, hidden.quiet), (0, 0));
+        assert_eq!(hidden.exponents.lowered.counts.get(22).copied(), Some(1));
+        assert_eq!((hidden.classification.noise, hidden.counts.quiet), (0, 0));
     }
 
     #[test]
@@ -374,28 +437,42 @@ mod tests {
         let mut unscaled = unscaled::Unscaled::default();
         assert_eq!(
             unscaled
-                .check(&state, &scaling, TOLERANCE, acceptance::Branch::Full, false)
+                .check(
+                    &state,
+                    &scaling,
+                    TOLERANCE,
+                    acceptance::Branch::Full,
+                    unscaled::RetryPass::Initial,
+                )
                 .unwrap(),
             unscaled::Ruling::Optimal
         );
-        let mut diagnostics = counter::Diagnostics::default();
+        let mut diagnostics = counter_diag::Diagnostics::default();
         unscaled.drain_into(&mut diagnostics);
 
         assert_eq!(
-            (diagnostics.hidden.checked, diagnostics.hidden.failed),
+            (
+                diagnostics.hidden.counts.checked,
+                diagnostics.hidden.counts.failed
+            ),
             (1, 0)
         );
-        assert_eq!(diagnostics.hidden.margin.total(), 1);
+        assert_eq!(diagnostics.hidden.exponents.margin.total(), 1);
     }
 
     #[test]
     fn the_lowered_exponent_stays_below_s_and_at_or_above_the_least_one() {
         let found = |least_scaled: f64| unscaled::Finding {
-            failing: 1,
-            least_scaled,
-            largest_scaled: least_scaled,
-            acting: 1,
-            least_acting: least_scaled,
+            counts: unscaled::FailureCounts {
+                failing: 1,
+                acting: 1,
+                ..unscaled::FailureCounts::default()
+            },
+            scaled: unscaled::ScaledExtremes {
+                least: least_scaled,
+                largest: least_scaled,
+                least_acting: least_scaled,
+            },
             ..unscaled::Finding::default()
         };
 
@@ -435,17 +512,26 @@ mod tests {
         state.set_reduced(slot::Var::from_slot(1), -2e-7).unwrap();
         let mut unscaled = unscaled::Unscaled::default();
         let ruling = unscaled
-            .check(&state, &scaling, TOLERANCE, acceptance::Branch::Full, false)
+            .check(
+                &state,
+                &scaling,
+                TOLERANCE,
+                acceptance::Branch::Full,
+                unscaled::RetryPass::Initial,
+            )
             .unwrap();
-        let mut diagnostics = counter::Diagnostics::default();
+        let mut diagnostics = counter_diag::Diagnostics::default();
         unscaled.drain_into(&mut diagnostics);
 
         assert_eq!(state.costs().exponent(), 0);
         assert_eq!(
-            (diagnostics.hidden.skipped, diagnostics.hidden.checked),
+            (
+                diagnostics.hidden.counts.skipped,
+                diagnostics.hidden.counts.checked
+            ),
             (0, 1)
         );
-        assert_eq!(diagnostics.hidden.failed, 1);
+        assert_eq!(diagnostics.hidden.counts.failed, 1);
         assert_eq!(ruling, unscaled::Ruling::Retry(-1));
     }
 
@@ -467,9 +553,9 @@ mod tests {
             .set_reduced(slot::Var::from_slot(1), -scale::Scaling::power(-40))
             .unwrap();
         let found = unscaled::Finding::of(&state, &scaling, 62, TOLERANCE, wide).unwrap();
-        assert_eq!(found.failing, 1);
-        assert_eq!(found.largest, scale::Scaling::power(22));
-        assert_eq!(found.hiding, scale::Scaling::power(62));
+        assert_eq!(found.counts.failing, 1);
+        assert_eq!(found.largest.value, scale::Scaling::power(22));
+        assert_eq!(found.largest.hiding, scale::Scaling::power(62));
         assert!(found.acts());
     }
 
@@ -491,7 +577,7 @@ mod tests {
         state.set_reduced(var, -scale::Scaling::power(-33)).unwrap();
         let wide = (f64::INFINITY, 0.0);
         let found = unscaled::Finding::of(&state, &scaling, 30, TOLERANCE, wide).unwrap();
-        assert_eq!(found.failing, 1);
+        assert_eq!(found.counts.failing, 1);
         assert!(!found.acts());
     }
 
@@ -510,16 +596,29 @@ mod tests {
             .unwrap();
         let mut unscaled = unscaled::Unscaled::default();
         let ruling = unscaled
-            .check(&state, &scaling, TOLERANCE, acceptance::Branch::Full, false)
+            .check(
+                &state,
+                &scaling,
+                TOLERANCE,
+                acceptance::Branch::Full,
+                unscaled::RetryPass::Initial,
+            )
             .unwrap();
-        let mut diagnostics = counter::Diagnostics::default();
+        let mut diagnostics = counter_diag::Diagnostics::default();
         unscaled.drain_into(&mut diagnostics);
         let hidden = diagnostics.hidden;
 
         assert_eq!(ruling, unscaled::Ruling::Optimal);
-        assert_eq!((hidden.failed, hidden.noise, hidden.quiet), (1, 0, 1));
-        assert_eq!(hidden.lowered.total(), 1);
-        assert_eq!(hidden.lowered_margin.total(), 1);
+        assert_eq!(
+            (
+                hidden.counts.failed,
+                hidden.classification.noise,
+                hidden.counts.quiet
+            ),
+            (1, 0, 1)
+        );
+        assert_eq!(hidden.exponents.lowered.total(), 1);
+        assert_eq!(hidden.exponents.lowered_margin.total(), 1);
     }
 
     #[test]
@@ -537,7 +636,13 @@ mod tests {
             .unwrap();
         let mut unscaled = unscaled::Unscaled::default();
         let ruling = unscaled
-            .check(&state, &scaling, TOLERANCE, acceptance::Branch::Full, false)
+            .check(
+                &state,
+                &scaling,
+                TOLERANCE,
+                acceptance::Branch::Full,
+                unscaled::RetryPass::Initial,
+            )
             .unwrap();
         let exponent = state.costs().exponent();
         let margin = unscaled::Unscaled::margin(TOLERANCE, state.costs().largest());

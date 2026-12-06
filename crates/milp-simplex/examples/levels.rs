@@ -1,8 +1,9 @@
-// Lexicographic levels: solve the first objective, hold it at its optimum through a row that
-// carries the same terms, then switch to the second objective in place and re-solve warm.
-//
-// Buy 10 units from three sources. First minimise the price; among the cheapest plans, buy as
-// little as possible from the first source.
+//! Lexicographic levels: solve the first objective, hold it at its optimum through a row that
+//! carries the same terms, then switch to the second objective in place and re-solve warm.
+//!
+//! Buy 10 units from three sources. First minimise the price; among the cheapest plans, buy as
+//! little as possible from the first source.
+
 use std::error::Error;
 use std::sync::Arc;
 
@@ -28,13 +29,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let first_source_level = builder.objective(term::Terms::from_values([(first, 1)])?)?;
 
     let mut engine = engine::Engine::new(Arc::new(builder.build()), settings::Settings::default());
-    let request = solve::Request {
-        budget: solve::Budget {
-            pivots: solve::Pivots::new(1_000),
-        },
-        cutoff: None,
-        bound: solve::Bound::Each,
-    };
+    let request = solve::Request::new(solve::Budget::new(solve::Pivots::new(1_000)));
 
     engine.activate(price_level)?;
     let incumbent = match engine.solve(request)? {

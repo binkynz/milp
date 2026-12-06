@@ -3,6 +3,9 @@
 use crate::bound::{self, correction, deferred, listing, proof};
 use crate::{basis, certificate, column, engine, invariant, ray, row, scale, slot, trail};
 
+/// Slice of `(row, multiplier)` pairs backing a [`View::safe_multipliers`] query.
+pub type RowMultipliers<'e> = &'e [(row::Id, bound::Multiplier)];
+
 /// Borrowed view over the verified optimal iterate produced by [`engine::Engine::solve`].
 ///
 /// Floating-point accessors ([`View::objective`], [`View::value`], [`View::dual`],
@@ -116,8 +119,7 @@ impl<'e> View<'e> {
     /// [`certificate::Binding`], or `Ok(None)` if no finite uncorrected bound was produced.
     pub fn safe_multipliers(
         &self,
-    ) -> Result<Option<(certificate::Binding, &'e [(row::Id, bound::Multiplier)])>, invariant::Error>
-    {
+    ) -> Result<Option<(certificate::Binding, RowMultipliers<'e>)>, invariant::Error> {
         let binding = self.engine.binding();
 
         Ok(self
@@ -193,8 +195,8 @@ impl<'e> View<'e> {
                 _ => steering,
             };
             let side = match self.status(column)? {
-                basis::Status::Lower if steering.lower => bound::Side::Lower,
-                basis::Status::Upper if steering.upper => bound::Side::Upper,
+                basis::Status::Lower if steering.lower.is_steering() => bound::Side::Lower,
+                basis::Status::Upper if steering.upper.is_steering() => bound::Side::Upper,
                 basis::Status::Basic | basis::Status::Lower | basis::Status::Upper => return None,
             };
             let reduced = self.reduced_cost(column)?;

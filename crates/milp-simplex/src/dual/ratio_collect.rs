@@ -19,13 +19,19 @@ pub(super) enum ThresholdMode {
     Fixed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FilterSkip {
+    None,
+    SkippedSome,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Filter {
     pub(super) hidden: f64,
     pub(super) eligible: usize,
     pub(super) min_relaxed: f64,
     pub(super) thresh: f64,
-    pub(super) skipped: bool,
+    pub(super) skip: FilterSkip,
     pub(super) threshold_mode: ThresholdMode,
 }
 
@@ -36,7 +42,7 @@ impl Filter {
             eligible: 0,
             min_relaxed: f64::INFINITY,
             thresh: f64::INFINITY,
-            skipped: false,
+            skip: FilterSkip::None,
             threshold_mode: ThresholdMode::Dynamic,
         }
     }
@@ -116,7 +122,7 @@ impl breakpoint::Breakpoints {
             filter.thresh = limit;
             filter.threshold_mode = ThresholdMode::Fixed;
             self.scan::<true>(row, state, (direction, limits), &mut filter)?;
-            let mode = if !filter.skipped {
+            let mode = if filter.skip == FilterSkip::None {
                 breakpoint::ScanMode::Complete
             } else if inner.is_finite() && outer > inner {
                 let inner_thresh = breakpoint::Breakpoints::threshold(inner);
@@ -288,7 +294,7 @@ impl breakpoint::Breakpoints {
     }
 
     fn finish_bounded(&mut self, filter: Filter) -> breakpoint::Scan {
-        if !filter.skipped {
+        if filter.skip == FilterSkip::None {
             return breakpoint::Scan {
                 hidden: filter.hidden,
                 eligible: filter.eligible,
@@ -305,7 +311,8 @@ impl breakpoint::Breakpoints {
         let cutoff = filter.min_relaxed.max(0.0);
         self.candidates
             .retain(|candidate| candidate.step() <= cutoff);
-        self.loose = Some(0..self.candidates.len());
+        let loose_end = self.candidates.len();
+        self.set_loose(0..loose_end);
         breakpoint::Scan {
             hidden: filter.hidden,
             eligible: filter.eligible,
@@ -581,7 +588,7 @@ impl breakpoint::Breakpoints {
         let dual_tol = limits.dual();
         let pivot_tol = limits.pivot();
         let mut eligible = filter.eligible;
-        let mut skipped = filter.skipped;
+        let mut skipped = filter.skip;
         let mut thresh = filter.thresh;
         let (struct_keys, tail_keys) = if sorted {
             keys.split_at(keys.partition_point(|var| var.slot() < structurals))
@@ -606,7 +613,7 @@ impl breakpoint::Breakpoints {
             eligible += 1;
             let d = *reduced.get(slot).ok_or(missing)?;
             if BOUNDED && d > thresh * directed {
-                skipped = true;
+                skipped = FilterSkip::SkippedSome;
                 continue;
             }
             let bounds = *scaled.get(slot).ok_or(missing)?;
@@ -624,7 +631,7 @@ impl breakpoint::Breakpoints {
             });
         }
         filter.eligible = eligible;
-        filter.skipped = skipped;
+        filter.skip = skipped;
         for &var in tail_keys {
             let slot = var.slot();
             let alpha = *row_values.get(slot).ok_or(missing)?;
@@ -658,7 +665,7 @@ impl breakpoint::Breakpoints {
         let pivot_tol = limits.pivot();
         let has_fixed = fixed_count != 0;
         let mut eligible = filter.eligible;
-        let mut skipped = filter.skipped;
+        let mut skipped = filter.skip;
         let mut thresh = filter.thresh;
         for &var in keys {
             let slot = var.slot();
@@ -684,7 +691,7 @@ impl breakpoint::Breakpoints {
             eligible += 1;
             let &d = reduced.get(slot).ok_or(missing)?;
             if BOUNDED && side_f * d > thresh * abs_alpha {
-                skipped = true;
+                skipped = FilterSkip::SkippedSome;
                 continue;
             }
             let bounds = *scaled.get(slot).ok_or(missing)?;
@@ -702,7 +709,7 @@ impl breakpoint::Breakpoints {
             });
         }
         filter.eligible = eligible;
-        filter.skipped = skipped;
+        filter.skip = skipped;
         Ok(())
     }
 
@@ -740,7 +747,7 @@ impl breakpoint::Breakpoints {
         filter.eligible += 1;
         let d = *reduced.get(slot).ok_or(missing)?;
         if BOUNDED && side * d > filter.thresh * directed.abs() {
-            filter.skipped = true;
+            filter.skip = FilterSkip::SkippedSome;
             return Ok(());
         }
         let bounds = *scaled.get(slot).ok_or(missing)?;

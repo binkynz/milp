@@ -44,11 +44,11 @@ pub(crate) fn lower_scaled_spec(
     for col in &spec.columns {
         let bounds = simplex_column::Bounds::new(col.bounds.lower(), col.bounds.upper())
             .map_err(|_| solver::LpError::Overflow)?;
-        let steering = simplex_column::Steering {
-            lower: col.lower_side.is_free(),
-            upper: col.upper_side.is_free(),
-        };
-        let id = if steering.lower || steering.upper {
+        let steering = simplex_column::Steering::of(
+            simplex_column::SideRole::from_steering(col.lower_side.is_free()),
+            simplex_column::SideRole::from_steering(col.upper_side.is_free()),
+        );
+        let id = if steering.any() {
             sb.steered(bounds, steering)
         } else {
             sb.column(bounds)
@@ -58,8 +58,8 @@ pub(crate) fn lower_scaled_spec(
             id,
             lower: col.bounds.lower(),
             upper: col.bounds.upper(),
-            free_lower: verify::SideFreedom::from_free(steering.lower),
-            free_upper: verify::SideFreedom::from_free(steering.upper),
+            free_lower: verify::SideFreedom::from_free(steering.lower.is_steering()),
+            free_upper: verify::SideFreedom::from_free(steering.upper.is_steering()),
         });
     }
 
@@ -142,7 +142,7 @@ pub(crate) fn lower_scaled_spec(
         let actual = model
             .steering(simplex_bound::Target::Row(meta.id))
             .unwrap_or_default();
-        if (actual.lower, actual.upper) != (exp_lo, exp_hi) {
+        if (actual.lower.is_steering(), actual.upper.is_steering()) != (exp_lo, exp_hi) {
             return Err(solver::LpError::SteeringMismatch { row: idx });
         }
     }
@@ -181,13 +181,8 @@ pub(crate) fn solve_scaled_impl(
     let cap = options
         .pivot_limit
         .map_or(solver::PivotLimit::DEFAULT.get(), solver::PivotLimit::get);
-    let req = simplex_solve::Request {
-        budget: simplex_solve::Budget {
-            pivots: simplex_solve::Pivots::new(cap),
-        },
-        cutoff: None,
-        bound: simplex_solve::Bound::Each,
-    };
+    let req =
+        simplex_solve::Request::new(simplex_solve::Budget::new(simplex_solve::Pivots::new(cap)));
     let row_views = lowered
         .rows
         .iter()
@@ -243,6 +238,10 @@ pub(crate) fn solve_scaled_impl(
             }
         }
         Ok(simplex_outcome::Outcome::Cutoff(_)) => DirectStop::Cutoff,
+        Ok(_) => DirectStop::Unsolved {
+            verdict: solver::LpVerdict::Unsolved,
+            scaled_bound: None,
+        },
     };
     let after = eng.counters();
     polish::record_counters(clock, before, after);

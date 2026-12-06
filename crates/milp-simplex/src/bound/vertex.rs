@@ -6,7 +6,8 @@
 //!
 //! - David L. Applegate, William Cook, Sanjeeb Dash, Daniel G. Espinoza (2007). Exact solutions to linear programming problems. Operations Research Letters 35(6):693-699.
 
-use crate::exact::wide;
+use milp_exact::wide;
+
 use crate::index::Key as _;
 use crate::state::partition;
 use crate::{invariant, model, scale, slot, state, tolerance};
@@ -248,6 +249,8 @@ struct Interval {
 
 #[cfg(test)]
 mod tests {
+    use milp_exact::wide;
+
     use crate::bound::vertex;
     use crate::model::{builder, fixture};
     use crate::{scale, state};
@@ -299,15 +302,12 @@ mod tests {
         let tiny = scale::Scaling::power(-200);
 
         let interval = vertex::Vertex::grid(tiny).unwrap();
-        assert_eq!(
-            (interval.lower, interval.upper),
-            (crate::exact::wide::Wide::ZERO, step)
-        );
+        assert_eq!((interval.lower, interval.upper), (wide::Wide::ZERO, step));
 
         let interval = vertex::Vertex::grid(-tiny).unwrap();
         assert_eq!(
             (interval.lower, interval.upper),
-            (step.checked_neg().unwrap(), crate::exact::wide::Wide::ZERO)
+            (step.checked_neg().unwrap(), wide::Wide::ZERO)
         );
     }
 
@@ -318,8 +318,8 @@ mod tests {
     }
 
     // A value whole·2^128 + fraction on the grid, built from its parts.
-    fn joined(whole: i128, fraction: u128) -> crate::exact::wide::Wide {
-        let wide = crate::exact::wide::Wide::from_i128;
+    fn joined(whole: i128, fraction: u128) -> wide::Wide {
+        let wide = wide::Wide::from_i128;
         let high = wide(whole).checked_shl(128).unwrap();
         let half = wide((fraction >> 1) as i128).checked_shl(1).unwrap();
 
@@ -398,8 +398,8 @@ mod tests {
     #[test]
     fn zero_of_either_sign_is_on_the_grid_at_zero() {
         let zero = vertex::Interval {
-            lower: crate::exact::wide::Wide::ZERO,
-            upper: crate::exact::wide::Wide::ZERO,
+            lower: wide::Wide::ZERO,
+            upper: wide::Wide::ZERO,
         };
 
         assert_eq!(vertex::Vertex::grid(0.0), Some(zero));
@@ -435,7 +435,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            (by_width, counters.touched.recomputed),
+            (by_width, counters.touched.passes.recomputed),
             (vertex::Fit::Within, 0)
         );
         let always = proof
@@ -448,6 +448,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(always, vertex::Fit::Outside);
-        assert_eq!(counters.touched.recomputed, model.pass().count());
+        assert_eq!(counters.touched.passes.recomputed, model.pass().count());
     }
 }

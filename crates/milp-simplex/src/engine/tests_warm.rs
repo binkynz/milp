@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use milp_exact::value;
+
 use crate::dual::{basis as dual_basis, trust};
 use crate::engine::{self, settings, tests, tests_faults as faults};
 use crate::model::{builder, fixture};
@@ -264,7 +266,7 @@ fn loading_the_root_snapshot_refactors_once_and_charges_the_next_solve() {
     engine.undo(root).unwrap();
     engine.load(&snapshot).unwrap();
 
-    assert_eq!(engine.counters().rebuilds.load, 1);
+    assert_eq!(engine.counters().rebuilds.routine.load, 1);
     assert_eq!(objective(&mut engine), 6.0);
     assert_eq!(
         engine
@@ -337,8 +339,8 @@ pub(super) fn ranked_settings() -> settings::Settings {
 #[derive(Debug, PartialEq)]
 pub(super) enum Exact {
     Optimal(i128, i128),
-    Infeasible(crate::exact::Value),
-    Cutoff(crate::exact::Value),
+    Infeasible(value::Value),
+    Cutoff(value::Value),
     Budget,
 }
 
@@ -454,14 +456,17 @@ fn basic_only_bound_changes_skip_ftran_and_keep_tracking_past_the_nonbasic_limit
         engine.tally();
         let after_start = engine.counters();
         assert_eq!(
-            after_start.touched.by_purpose.ftran.moved,
-            before.touched.by_purpose.ftran.moved
+            after_start.touched.linear.by_purpose.ftran.moved,
+            before.touched.linear.by_purpose.ftran.moved
         );
         assert_eq!(
-            after_start.touched.by_purpose.ftran.primal,
-            before.touched.by_purpose.ftran.primal
+            after_start.touched.linear.by_purpose.ftran.primal,
+            before.touched.linear.by_purpose.ftran.primal
         );
-        assert_eq!(after_start.touched.recomputed, before.touched.recomputed);
+        assert_eq!(
+            after_start.touched.passes.recomputed,
+            before.touched.passes.recomputed
+        );
 
         let warm = exact_outcome(&mut engine, request(None));
         let cold = cold_exact(&engine, &columns, None);
@@ -511,16 +516,16 @@ fn cancelling_nonbasic_moves_across_undo_skip_ftran_completely() {
     assert_eq!(again, root);
     assert_eq!(after.pivots, before.pivots);
     assert_eq!(
-        after.touched.by_purpose.ftran.moved,
-        before.touched.by_purpose.ftran.moved
+        after.touched.linear.by_purpose.ftran.moved,
+        before.touched.linear.by_purpose.ftran.moved
     );
     assert_eq!(
-        after.touched.by_purpose.ftran.primal,
-        before.touched.by_purpose.ftran.primal
+        after.touched.linear.by_purpose.ftran.primal,
+        before.touched.linear.by_purpose.ftran.primal
     );
     assert_eq!(
-        after.touched.by_purpose.btran.dual,
-        before.touched.by_purpose.btran.dual
+        after.touched.linear.by_purpose.btran.dual,
+        before.touched.linear.by_purpose.btran.dual
     );
 }
 
@@ -663,16 +668,18 @@ fn repeated_bound_changes_match_forced_from_scratch_and_reduce_touched_entries()
     // level-switch sequence.
     let warm_after = warm.counters();
     let forced_after = forced.counters();
-    let warm_recomputed = warm_after.touched.recomputed - warm_before.touched.recomputed;
-    let forced_recomputed = forced_after.touched.recomputed - forced_before.touched.recomputed;
-    let warm_primal =
-        warm_after.touched.by_purpose.ftran.primal - warm_before.touched.by_purpose.ftran.primal;
-    let forced_primal = forced_after.touched.by_purpose.ftran.primal
-        - forced_before.touched.by_purpose.ftran.primal;
-    let warm_dual =
-        warm_after.touched.by_purpose.btran.dual - warm_before.touched.by_purpose.btran.dual;
-    let forced_dual =
-        forced_after.touched.by_purpose.btran.dual - forced_before.touched.by_purpose.btran.dual;
+    let warm_recomputed =
+        warm_after.touched.passes.recomputed - warm_before.touched.passes.recomputed;
+    let forced_recomputed =
+        forced_after.touched.passes.recomputed - forced_before.touched.passes.recomputed;
+    let warm_primal = warm_after.touched.linear.by_purpose.ftran.primal
+        - warm_before.touched.linear.by_purpose.ftran.primal;
+    let forced_primal = forced_after.touched.linear.by_purpose.ftran.primal
+        - forced_before.touched.linear.by_purpose.ftran.primal;
+    let warm_dual = warm_after.touched.linear.by_purpose.btran.dual
+        - warm_before.touched.linear.by_purpose.btran.dual;
+    let forced_dual = forced_after.touched.linear.by_purpose.btran.dual
+        - forced_before.touched.linear.by_purpose.btran.dual;
     assert!(
         warm_recomputed * 3 < forced_recomputed * 2,
         "expected >33% recomputed reduction: warm={warm_recomputed}, forced={forced_recomputed}"
@@ -729,15 +736,15 @@ fn nonbasic_only_cost_restoration_skips_full_reprice_and_matches_cold() {
     engine.tally();
     let after_restore = engine.counters();
     assert_eq!(
-        after_restore.touched.by_purpose.btran.dual,
-        before.touched.by_purpose.btran.dual
+        after_restore.touched.linear.by_purpose.btran.dual,
+        before.touched.linear.by_purpose.btran.dual
     );
     assert!(
-        after_restore.touched.recomputed > before.touched.recomputed
-            && after_restore.touched.recomputed - before.touched.recomputed
+        after_restore.touched.passes.recomputed > before.touched.passes.recomputed
+            && after_restore.touched.passes.recomputed - before.touched.passes.recomputed
                 < u64::from(engine.model().rows()),
         "expected sparse charged restoration, got recomputed delta {}",
-        after_restore.touched.recomputed - before.touched.recomputed
+        after_restore.touched.passes.recomputed - before.touched.passes.recomputed
     );
 
     let basic = columns
@@ -794,7 +801,7 @@ fn basic_cost_alteration_falls_back_cleanly_to_full_reprice() {
     engine.tally();
     let after = engine.counters();
     assert_eq!(
-        after.touched.recomputed - before.touched.recomputed,
+        after.touched.passes.recomputed - before.touched.passes.recomputed,
         nonbasics.len() as u64 + 1
     );
 
@@ -908,8 +915,8 @@ fn level_switch_prices_once_without_duplicate_reprice_in_start() {
     engine.tally();
     let after_start = engine.counters();
     assert_eq!(
-        after_start.touched.by_purpose.btran.dual,
-        before_start.touched.by_purpose.btran.dual
+        after_start.touched.linear.by_purpose.btran.dual,
+        before_start.touched.linear.by_purpose.btran.dual
     );
 
     let warm = exact_outcome(&mut engine, request(None));
@@ -985,7 +992,8 @@ fn full_acceptance_after_altered_costs_skips_redundant_primal_when_no_nonbasic_f
     let after = engine.counters();
     assert_eq!(warm, cold_exact(&engine, &columns, None));
     assert!(
-        after.rebuilds.possibly_optimal > before.rebuilds.possibly_optimal,
+        after.rebuilds.verification.possibly_optimal
+            > before.rebuilds.verification.possibly_optimal,
         "expected full acceptance"
     );
 }

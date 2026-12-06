@@ -1,7 +1,8 @@
 //! Solve the correction's system A_Fᵀ δ = R_F by peeling singletons off both sides before a dense kernel, because the free columns' rows are sparse and most such systems are triangular once a spare row may absorb an equation.
 
+use milp_exact::{integer, wide};
+
 use crate::bound::{effort, kernel, peeling_system as system};
-use crate::exact::{integer, wide};
 use crate::index::Key as _;
 use crate::{index, model, slot};
 
@@ -28,6 +29,8 @@ pub(crate) enum Torn {
     Failed,
     Unread,
 }
+
+pub(crate) type Deltas<I> = Vec<(slot::Row, integer::Fraction<I>)>;
 
 impl<I: integer::Integer> Peeling<I> {
     // The system of the columns `equations`, over every row not `barred`, with R_j on the right.
@@ -58,7 +61,7 @@ impl<I: integer::Integer> Peeling<I> {
                         let id = unknowns.push(system::Unknown {
                             row,
                             live: 0,
-                            done: false,
+                            state: system::SolveState::Pending,
                         });
                         *slot = Some(id);
                         id
@@ -80,7 +83,10 @@ impl<I: integer::Integer> Peeling<I> {
         let mut equation_states = index::Vec::new();
         for live in equations.lengths()? {
             let _ = u32::try_from(equation_states.values().len()).ok()?;
-            equation_states.push(system::EquationState { live, done: false });
+            equation_states.push(system::EquationState {
+                live,
+                state: system::SolveState::Pending,
+            });
         }
 
         Some(Peeling {
@@ -100,7 +106,7 @@ impl<I: integer::Integer> Peeling<I> {
     pub(crate) fn solve(
         self,
         (allowance, effort): (&mut u64, &mut effort::Effort),
-    ) -> Option<(Vec<(slot::Row, integer::Fraction<I>)>, Torn)> {
+    ) -> Option<(Deltas<I>, Torn)> {
         let torn = self
             .copied(effort)
             .values(Tearing::On, (allowance, &mut *effort));
@@ -197,7 +203,7 @@ impl<I: integer::Integer> Peeling<I> {
             effort.scanned(1);
             if let Some(equation) = equations.pop() {
                 let state = self.equation_states.get(equation)?;
-                if state.done || state.live != 1 {
+                if state.state.is_solved() || state.live != 1 {
                     continue;
                 }
                 let unknown = self.live_unknowns(equation)?.next()?;
@@ -206,7 +212,7 @@ impl<I: integer::Integer> Peeling<I> {
                 forward.push(system::Step { equation, unknown });
             } else if let Some(unknown) = unknowns.pop() {
                 let state = self.unknowns.get(unknown)?;
-                if state.done || state.live != 1 {
+                if state.state.is_solved() || state.live != 1 {
                     continue;
                 }
                 let equation = self.live_equations(unknown)?.next()?;
@@ -231,20 +237,20 @@ impl<I: integer::Integer> Peeling<I> {
             .equation_states
             .values()
             .iter()
-            .filter(|state| !state.done)
+            .filter(|state| !state.state.is_solved())
             .count();
         debug_assert!(
             self.equation_states
                 .values()
                 .iter()
-                .all(|state| state.done || state.live != 1)
+                .all(|state| state.state.is_solved() || state.live != 1)
         );
         let mut live_unknowns = 0_usize;
         let mut live_edges = 0_u64;
         let mut best: Option<(u32, system::UnknownId)> = None;
         for (unknown, state) in self.unknowns.iter() {
             let degree = state.live;
-            if state.done || degree == 0 {
+            if state.state.is_solved() || degree == 0 {
                 continue;
             }
             live_unknowns += 1;
@@ -272,7 +278,7 @@ impl<I: integer::Integer> Peeling<I> {
         column_of.fill(self.unknowns.count(), None);
         let mut unknowns = Vec::new();
         for (unknown, state) in self.unknowns.iter() {
-            if !state.done && state.live > 0 {
+            if !state.state.is_solved() && state.live > 0 {
                 *column_of.get_mut(unknown)? = Some(u32::try_from(unknowns.len()).ok()?);
                 unknowns.push(unknown);
             }
@@ -280,7 +286,7 @@ impl<I: integer::Integer> Peeling<I> {
 
         let mut system = Vec::new();
         for (equation, state) in self.equation_states.iter() {
-            if state.done || state.live == 0 {
+            if state.state.is_solved() || state.live == 0 {
                 continue;
             }
             let mut terms = Vec::new();
@@ -327,7 +333,7 @@ impl<I: integer::Integer> Peeling<I> {
             .iter()
             .filter_map(|&term| {
                 let state = self.unknowns.get(term.unknown)?;
-                let alone = !state.done && state.live == 1;
+                let alone = !state.state.is_solved() && state.live == 1;
                 alone.then_some((term.coeff.unsigned_abs(), term.unknown))
             })
             .min()
@@ -348,11 +354,9 @@ impl<I: integer::Integer> Peeling<I> {
         &self,
         equation: system::EquationId,
     ) -> Option<impl Iterator<Item = system::UnknownId> + '_> {
-        Some(
-            self.equations.terms(equation)?.iter().filter_map(|&term| {
-                (!self.unknowns.get(term.unknown)?.done).then_some(term.unknown)
-            }),
-        )
+        Some(self.equations.terms(equation)?.iter().filter_map(|&term| {
+            (!self.unknowns.get(term.unknown)?.state.is_solved()).then_some(term.unknown)
+        }))
     }
 
     fn live_equations(
@@ -364,7 +368,7 @@ impl<I: integer::Integer> Peeling<I> {
                 .of(unknown)?
                 .iter()
                 .filter_map(|&equation| {
-                    (!self.equation_states.get(equation)?.done).then_some(equation)
+                    (!self.equation_states.get(equation)?.state.is_solved()).then_some(equation)
                 }),
         )
     }
@@ -376,12 +380,12 @@ impl<I: integer::Integer> Peeling<I> {
         unknowns: &mut Vec<system::UnknownId>,
         effort: &mut effort::Effort,
     ) -> Option<()> {
-        self.equation_states.get_mut(equation)?.done = true;
+        self.equation_states.get_mut(equation)?.state = system::SolveState::Solved;
         let terms = self.equations.terms(equation)?;
         effort.scanned(u64::try_from(terms.len()).ok()?);
         for &term in terms {
             let entry = self.unknowns.get_mut(term.unknown)?;
-            if entry.done {
+            if entry.state.is_solved() {
                 continue;
             }
             entry.live = entry.live.checked_sub(1)?;
@@ -399,12 +403,12 @@ impl<I: integer::Integer> Peeling<I> {
         equations: &mut Vec<system::EquationId>,
         effort: &mut effort::Effort,
     ) -> Option<()> {
-        self.unknowns.get_mut(unknown)?.done = true;
+        self.unknowns.get_mut(unknown)?.state = system::SolveState::Solved;
         let appearances = self.appearances.of(unknown)?;
         effort.scanned(u64::try_from(appearances.len()).ok()?);
         for &equation in appearances {
             let entry = self.equation_states.get_mut(equation)?;
-            if entry.done {
+            if entry.state.is_solved() {
                 continue;
             }
             entry.live = entry.live.checked_sub(1)?;
@@ -425,8 +429,9 @@ enum Tearing {
 
 #[cfg(test)]
 mod tests {
+    use milp_exact::{vast, wide};
+
     use crate::bound::{effort, peeling};
-    use crate::exact::{vast, wide};
     use crate::model::fixture;
     use crate::model::{self, builder};
     use crate::{column, index, slot};

@@ -368,11 +368,17 @@ pub mod ratio {
             denominator: NonZeroU32::MIN,
         };
 
+        /// The exact ratio `1/1`.
+        pub const ONE: Ratio = Ratio {
+            numerator: 1,
+            denominator: NonZeroU32::MIN,
+        };
+
         /// Constructs a reduced ratio `numerator / denominator`.
         ///
         /// Returns [`Error::ZeroDenominator`] if `denominator == 0`, or [`Error::AboveOne`] if
         /// `numerator > denominator`.
-        pub fn new(numerator: u32, denominator: u32) -> Result<Ratio, Error> {
+        pub const fn new(numerator: u32, denominator: u32) -> Result<Ratio, Error> {
             let Some(nonzero) = NonZeroU32::new(denominator) else {
                 return Err(Error::ZeroDenominator);
             };
@@ -384,7 +390,10 @@ pub mod ratio {
             }
 
             let divisor = Ratio::gcd(numerator, nonzero.get());
-            let reduced = NonZeroU32::new(nonzero.get() / divisor).unwrap_or(nonzero);
+            let reduced = match NonZeroU32::new(nonzero.get() / divisor) {
+                Some(v) => v,
+                None => nonzero,
+            };
 
             Ok(Ratio {
                 numerator: numerator / divisor,
@@ -393,12 +402,12 @@ pub mod ratio {
         }
 
         /// Reduced numerator of the ratio.
-        pub fn numerator(self) -> u32 {
+        pub const fn numerator(self) -> u32 {
             self.numerator
         }
 
         /// Reduced positive denominator of the ratio.
-        pub fn denominator(self) -> NonZeroU32 {
+        pub const fn denominator(self) -> NonZeroU32 {
             self.denominator
         }
 
@@ -407,8 +416,13 @@ pub mod ratio {
             f64::from(self.numerator) / f64::from(self.denominator.get())
         }
 
-        fn gcd(left: u32, right: u32) -> u32 {
-            milp_exact::integer::gcd_u32(left, right).max(1)
+        const fn gcd(mut left: u32, mut right: u32) -> u32 {
+            while right != 0 {
+                let rem = left % right;
+                left = right;
+                right = rem;
+            }
+            if left == 0 { 1 } else { left }
         }
     }
 

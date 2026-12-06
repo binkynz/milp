@@ -118,13 +118,13 @@ impl<'e> Run<'e> {
                 Step::Continue => continue,
                 Step::Stop(outcome::Cause::Budget | outcome::Cause::Cancelled) => None,
                 Step::Stop(outcome::Cause::Numerical(trouble)) => Some(match trouble {
-                    outcome::Trouble::Dual => counter::Ending::Exhausted,
-                    outcome::Trouble::Vertex => counter::Ending::Vertex,
-                    _ => counter::Ending::Troubled,
+                    outcome::Trouble::Dual => counter::diagnostics::Ending::Exhausted,
+                    outcome::Trouble::Vertex => counter::diagnostics::Ending::Vertex,
+                    _ => counter::diagnostics::Ending::Troubled,
                 }),
-                Step::Optimal => Some(counter::Ending::Optimal),
-                Step::Infeasible(_) => Some(counter::Ending::Infeasible),
-                Step::Cutoff(_) => Some(counter::Ending::Cutoff),
+                Step::Optimal => Some(counter::diagnostics::Ending::Optimal),
+                Step::Infeasible(_) => Some(counter::diagnostics::Ending::Infeasible),
+                Step::Cutoff(_) => Some(counter::diagnostics::Ending::Cutoff),
             };
             self.dual.leave(self.state, self.counters, ending);
             match step {

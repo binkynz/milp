@@ -75,13 +75,13 @@ fn the_steps_rule_raises_on_degenerate_pivots_without_reading_the_objective() {
     let waiting = counters;
     assert_eq!(watch(&mut counters, 0.0), None);
 
-    assert_eq!(waiting.perturbation_raises, 0);
-    assert_eq!(waiting.touched.recomputed, 0);
-    assert_eq!(counters.perturbation_raises, 1);
-    assert_eq!(counters.touched.recomputed, 3 + 4);
+    assert_eq!(waiting.search.perturbation_raises, 0);
+    assert_eq!(waiting.touched.passes.recomputed, 0);
+    assert_eq!(counters.search.perturbation_raises, 1);
+    assert_eq!(counters.touched.passes.recomputed, 3 + 4);
     assert_eq!(watch(&mut counters, 0.0), None);
-    assert_eq!(counters.perturbation_raises, 1);
-    assert_eq!(counters.touched.recomputed, 3 + 4);
+    assert_eq!(counters.search.perturbation_raises, 1);
+    assert_eq!(counters.touched.passes.recomputed, 3 + 4);
     assert_eq!(
         perturbation.stall(tolerances.perturbation),
         perturbation::Stall::Never
@@ -118,7 +118,7 @@ fn the_objective_rule_raises_once_the_working_objective_stalls() {
     // First watch establishes the initial best objective; the next `limit - 1` pivots fail to
     // improve it without yet reaching `limit`.
     assert_eq!(watch(&mut counters), None);
-    assert_eq!(counters.touched.recomputed, 4);
+    assert_eq!(counters.touched.passes.recomputed, 4);
     for _ in 1..limit {
         assert_eq!(watch(&mut counters), None);
     }
@@ -126,15 +126,15 @@ fn the_objective_rule_raises_once_the_working_objective_stalls() {
     assert_eq!(watch(&mut counters), None);
 
     let per_pivot_reads = (u64::from(limit) + 1) * 4;
-    assert_eq!(waiting.perturbation_raises, 0);
-    assert_eq!(waiting.touched.recomputed, u64::from(limit) * 4);
-    assert_eq!(counters.perturbation_raises, 1);
-    assert_eq!(counters.touched.recomputed, per_pivot_reads + 3 + 4);
+    assert_eq!(waiting.search.perturbation_raises, 0);
+    assert_eq!(waiting.touched.passes.recomputed, u64::from(limit) * 4);
+    assert_eq!(counters.search.perturbation_raises, 1);
+    assert_eq!(counters.touched.passes.recomputed, per_pivot_reads + 3 + 4);
 
     // Once raised, further pivots neither raise again nor read the working objective.
     assert_eq!(watch(&mut counters), None);
-    assert_eq!(counters.perturbation_raises, 1);
-    assert_eq!(counters.touched.recomputed, per_pivot_reads + 3 + 4);
+    assert_eq!(counters.search.perturbation_raises, 1);
+    assert_eq!(counters.touched.passes.recomputed, per_pivot_reads + 3 + 4);
     assert_eq!(
         objective.stall(tolerances.perturbation),
         perturbation::Stall::Never
@@ -234,7 +234,7 @@ fn a_recall_from_devex_weighs_every_position_afresh() {
         dual.basis.pricing().weights().provenance(),
         weight::Provenance::Exact
     );
-    assert_eq!(dual.take_diagnostics().devex_recalls, 1);
+    assert_eq!(dual.take_diagnostics().devex.devex_recalls, 1);
     assert_eq!(
         dual.basis.pivoting().renew().unwrap(),
         iteration::Work::NONE
@@ -287,10 +287,7 @@ fn exact_weights_put_back_after_a_recall_are_not_weighed_again() {
 #[test]
 fn unconfirmed_retreats_steering_nonbasics_once_when_strict_check_fails() {
     let mut builder = builder::Builder::new();
-    let steer = column::Steering {
-        lower: false,
-        upper: true,
-    };
+    let steer = column::Steering::of(column::SideRole::Owned, column::SideRole::Steering);
     let open = fixture::bounds(0, 1_i64 << 53);
     let x0 = builder.steered(open, steer).unwrap();
     let x1 = builder.steered(open, steer).unwrap();
@@ -495,7 +492,7 @@ fn unconfirmed_recalls_steepest_edge_and_bars_adaptive_devex() {
         dual.basis.pricing().weights().provenance(),
         weight::Provenance::Exact
     );
-    assert_eq!(dual.take_diagnostics().devex_recalls, 1);
+    assert_eq!(dual.take_diagnostics().devex.devex_recalls, 1);
 
     // Further refactor boundaries stay barred from switching back to Devex.
     for _ in 0..8 {
@@ -546,8 +543,8 @@ fn unconfirmed_recalls_steepest_edge_and_bars_adaptive_devex() {
         weight::Pending::Reweigh
     );
     let recovery_diag = dual2.take_diagnostics();
-    assert_eq!(recovery_diag.dse_switches, 0);
-    assert_eq!(recovery_diag.devex_recalls, 0);
+    assert_eq!(recovery_diag.devex.dse_switches, 0);
+    assert_eq!(recovery_diag.devex.devex_recalls, 0);
     assert_ne!(
         dual2.basis.pivoting().renew().unwrap(),
         iteration::Work::NONE

@@ -87,15 +87,21 @@ fn a_child_of_a_checked_optimum_is_solved_without_a_pass_over_the_model() {
     same(found, cold(&bought));
     let after = engine.counters();
     assert!(
-        after.touched.recomputed - before.touched.recomputed < u64::from(engine.model().rows()),
+        after.touched.passes.recomputed - before.touched.passes.recomputed
+            < u64::from(engine.model().rows()),
         "{after:#?}"
     );
-    assert_eq!(after.carried_acceptances, before.carried_acceptances + 1);
     assert_eq!(
-        after.rebuilds.possibly_optimal,
-        before.rebuilds.possibly_optimal
+        after.search.carried_acceptances,
+        before.search.carried_acceptances + 1
     );
-    assert!(after.touched.chuzr - before.touched.chuzr < u64::from(engine.model().rows()));
+    assert_eq!(
+        after.rebuilds.verification.possibly_optimal,
+        before.rebuilds.verification.possibly_optimal
+    );
+    assert!(
+        after.touched.linear.chuzr - before.touched.linear.chuzr < u64::from(engine.model().rows())
+    );
     audited(&mut engine);
 }
 
@@ -183,7 +189,10 @@ fn the_drift_guard_recomputes_once_the_carried_updates_reach_its_limit() {
         let _ = engine.tighten(column, bound::Side::Upper, 0).unwrap();
         optimum(&mut engine, &columns, 0);
         let after = engine.counters();
-        checked.push(after.rebuilds.possibly_optimal > before.rebuilds.possibly_optimal);
+        checked.push(
+            after.rebuilds.verification.possibly_optimal
+                > before.rebuilds.verification.possibly_optimal,
+        );
         assert!(matches!(
             engine.dual.basis_mut().trust().standing(),
             trust::Standing::Verified(drift) if !drift.reaches(tight.tolerances.acceptance.drift)
@@ -315,8 +324,8 @@ fn a_hidden_reduced_cost_is_retried_to_the_optimum() {
     };
     assert_eq!(view.objective(), -20.0);
     let retried = engine.diagnostics().retried;
-    assert_eq!((retried.solves, retried.optimal), (1, 1));
-    assert!(retried.pivots > 7, "{retried:?}");
+    assert_eq!((retried.summary.solves, retried.resolved.optimal), (1, 1));
+    assert!(retried.summary.pivots > 7, "{retried:?}");
 }
 
 // A retry cut into chunks pivots as one solve does: each chunk that stops inside it leaves at the
@@ -339,15 +348,10 @@ fn a_retry_cut_into_chunks_pivots_as_one_solve() {
         if pivots < 1024 {
             assert!(inside > 0, "{pivots}");
         }
-        let expected = counter::Counters {
-            solves: counters.solves - unsolved,
-            touched: counter::Touched {
-                recomputed: counters.touched.recomputed - unsolved * pass - inside * boundary,
-                bound: counters.touched.bound - unsolved * pass,
-                ..counters.touched
-            },
-            ..counters
-        };
+        let mut expected = counters;
+        expected.solves -= unsolved;
+        expected.touched.passes.recomputed -= unsolved * pass + inside * boundary;
+        expected.touched.passes.bound -= unsolved * pass;
         assert_eq!(expected, once, "{pivots}");
     }
 }
@@ -361,8 +365,8 @@ fn a_retry_keeps_the_cutoff_in_the_units_of_its_exponent() {
         engine.solve(request(u32::MAX, Some(1_000))).unwrap(),
         outcome::Outcome::Optimal(_)
     ));
-    assert!(engine.diagnostics().retried.solves > 0);
-    assert_eq!(engine.counters().cutoff_checks, 0);
+    assert!(engine.diagnostics().retried.summary.solves > 0);
+    assert_eq!(engine.counters().proofs.cutoff_checks, 0);
 
     let (mut engine, _, _) = hiding(COST, settings::Settings::default());
     let outcome::Outcome::Cutoff(bound) = engine.solve(request(u32::MAX, Some(-30))).unwrap()
@@ -370,7 +374,7 @@ fn a_retry_keeps_the_cutoff_in_the_units_of_its_exponent() {
         panic!("a cutoff of −30 below the optimum −20 is not met");
     };
     assert!(bound.value().exceeds(-30));
-    assert_eq!(engine.diagnostics().retried.cutoff, 1);
+    assert_eq!(engine.diagnostics().retried.resolved.cutoff, 1);
 }
 
 // After a retried optimum every reader sees the model's exponent: the duals and reduced costs a
@@ -407,7 +411,7 @@ fn a_retried_optimum_reads_as_the_same_basis_without_a_retry() {
             .map(|safe| safe.value()),
         retried.2
     );
-    assert_eq!(engine.diagnostics().retried.solves, 1);
+    assert_eq!(engine.diagnostics().retried.summary.solves, 1);
 
     // The same basis, solved again from the trusted iterate: no pivot and no retry.
     let pivots = engine.counters().pivots;
@@ -416,7 +420,7 @@ fn a_retried_optimum_reads_as_the_same_basis_without_a_retry() {
     };
     assert_eq!(read(&view), retried);
     assert_eq!(engine.counters().pivots, pivots);
-    assert_eq!(engine.diagnostics().retried.solves, 1);
+    assert_eq!(engine.diagnostics().retried.summary.solves, 1);
 }
 
 // A caller's dual tolerance of 1e-6 is the model-unit check's too: with the objective's exponent
@@ -442,10 +446,13 @@ fn the_check_reads_the_callers_dual_tolerance() {
         };
         assert_eq!(view.objective(), -20.0);
         let retried = engine.diagnostics().retried;
-        assert_eq!((retried.solves, retried.rounds), (solves, solves));
+        assert_eq!(
+            (retried.summary.solves, retried.summary.rounds),
+            (solves, solves)
+        );
         let hidden = engine.diagnostics().hidden;
-        assert_eq!(hidden.objective.counts.get(21).copied(), Some(1));
-        assert_eq!(hidden.checked, 1 + solves);
+        assert_eq!(hidden.exponents.objective.counts.get(21).copied(), Some(1));
+        assert_eq!(hidden.counts.checked, 1 + solves);
     }
 }
 
@@ -474,12 +481,24 @@ fn equality_rows_raise_no_false_failure() {
     assert_eq!(view.objective(), -3.0 * (1_u64 << 40) as f64);
     let diagnostics = engine.diagnostics();
     assert_eq!(
-        diagnostics.hidden.objective.counts.get(30).copied(),
+        diagnostics
+            .hidden
+            .exponents
+            .objective
+            .counts
+            .get(30)
+            .copied(),
         Some(1)
     );
     assert_eq!(
-        (diagnostics.hidden.checked, diagnostics.hidden.failed),
+        (
+            diagnostics.hidden.counts.checked,
+            diagnostics.hidden.counts.failed
+        ),
         (1, 0)
     );
-    assert_eq!(diagnostics.retried, counter::Retried::default());
+    assert_eq!(
+        diagnostics.retried,
+        counter::diagnostics::Retried::default()
+    );
 }

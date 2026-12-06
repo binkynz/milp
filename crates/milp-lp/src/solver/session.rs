@@ -11,6 +11,9 @@ use milp_simplex::{engine as simplex_engine, outcome as simplex_outcome, solve a
 use crate::solver;
 use crate::solver::{direct, outcome, polish, rebuild, verify};
 
+const DEFAULT_PIVOT_MULTIPLIER: u64 = 64;
+const MIN_DEFAULT_PIVOTS: u64 = 100_000;
+
 impl fmt::Debug for solver::LpSolver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LpSolver")
@@ -86,8 +89,11 @@ impl solver::LpSolver {
                 let size = u64::try_from(self.engine.cols.len())
                     .unwrap_or(u64::MAX)
                     .saturating_add(u64::try_from(self.engine.rows.len()).unwrap_or(u64::MAX));
-                u32::try_from(size.saturating_mul(64).clamp(100_000, u64::from(u32::MAX)))
-                    .unwrap_or(u32::MAX)
+                u32::try_from(
+                    size.saturating_mul(DEFAULT_PIVOT_MULTIPLIER)
+                        .clamp(MIN_DEFAULT_PIVOTS, u64::from(u32::MAX)),
+                )
+                .unwrap_or(u32::MAX)
             },
             solver::PivotLimit::get,
         );
@@ -116,13 +122,10 @@ impl solver::LpSolver {
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<Vec<f64>>, solver::LpError> {
         let before = self.engine.simplex.counters();
-        let req = simplex_solve::Request {
-            budget: simplex_solve::Budget {
-                pivots: simplex_solve::Pivots::new(max_pivots),
-            },
-            cutoff: None,
-            bound: simplex_solve::Bound::Asked,
-        };
+        let req = simplex_solve::Request::new(simplex_solve::Budget::new(
+            simplex_solve::Pivots::new(max_pivots),
+        ))
+        .with_bound(simplex_solve::Bound::Asked);
         let primals_res: Result<Option<Vec<f64>>, solver::LpError> =
             match self.engine.simplex.solve_with_cancel(req, cancel) {
                 Err(_) => Err(solver::LpError::Invariant(core_invariant::Error::new(
@@ -137,7 +140,7 @@ impl solver::LpSolver {
 
                     Ok(Some(primals))
                 }
-                Ok(simplex_outcome::Outcome::Cutoff(_) | simplex_outcome::Outcome::Unsolved(_)) => {
+                Ok(_) => {
                     if let Some(iter) = self.engine.simplex.iterate() {
                         let mut primals = Vec::with_capacity(self.engine.cols.len());
                         for meta in &self.engine.cols {
@@ -197,13 +200,9 @@ impl solver::LpSolver {
         for attempt in 0..2 {
             let active_cols = self.snapshot_active_columns()?;
             let before = self.engine.simplex.counters();
-            let req = simplex_solve::Request {
-                budget: simplex_solve::Budget {
-                    pivots: simplex_solve::Pivots::new(pivots_remaining),
-                },
-                cutoff: None,
-                bound: simplex_solve::Bound::Each,
-            };
+            let req = simplex_solve::Request::new(simplex_solve::Budget::new(
+                simplex_solve::Pivots::new(pivots_remaining),
+            ));
             let step = match self.engine.simplex.solve_with_cancel(req, cancel) {
                 Err(_) => {
                     let after = self.engine.simplex.counters();
@@ -254,6 +253,11 @@ impl solver::LpSolver {
                     }
                 }
                 Ok(simplex_outcome::Outcome::Cutoff(_)) => SolveStep::Cutoff,
+                Ok(_) => SolveStep::Unsolved {
+                    verdict: solver::LpVerdict::Unsolved,
+                    scaled_bound: None,
+                    cause: UnsolvedCause::Other,
+                },
             };
             let after = self.engine.simplex.counters();
             polish::record_counters(clock, before, after);

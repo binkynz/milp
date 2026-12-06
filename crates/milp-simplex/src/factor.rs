@@ -10,7 +10,9 @@
 mod active;
 mod arena;
 mod elimination;
+mod elimination_dense;
 mod eta;
+mod eta_row;
 mod lower;
 pub(crate) mod policy;
 pub(crate) mod reach;
@@ -22,6 +24,7 @@ mod upper_table;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::counter;
+use crate::counter::diagnostics as counter_diag;
 use crate::engine::settings;
 use crate::sparse::scattered;
 use crate::{index, invariant, slot, sparse};
@@ -247,8 +250,12 @@ impl Factor {
         if purpose.steers() {
             self.stats.last_touched = touched;
         }
-        self.stats.touched.ftran = self.stats.touched.ftran.saturating_add(touched);
-        self.stats.touched.by_purpose.charge(purpose, touched);
+        self.stats.touched.linear.ftran = self.stats.touched.linear.ftran.saturating_add(touched);
+        self.stats
+            .touched
+            .linear
+            .by_purpose
+            .charge(purpose, touched);
         Ok(())
     }
 
@@ -306,8 +313,13 @@ impl Factor {
         if purpose == route::Purpose::Sample {
             self.stats.tally.sampled(touched);
         } else {
-            self.stats.touched.btran = self.stats.touched.btran.saturating_add(touched);
-            self.stats.touched.by_purpose.charge(purpose, touched);
+            self.stats.touched.linear.btran =
+                self.stats.touched.linear.btran.saturating_add(touched);
+            self.stats
+                .touched
+                .linear
+                .by_purpose
+                .charge(purpose, touched);
         }
         Ok(())
     }
@@ -324,12 +336,12 @@ impl Factor {
 
     // The kernel's scans counted since the touched work was last taken.
     pub(crate) fn scanned(&self) -> u64 {
-        self.stats.touched.kernel
+        self.stats.touched.linear.kernel
     }
 
     // Scans counted for factorisations this one stands for.
     pub(crate) fn rescan(&mut self, scanned: u64) {
-        self.stats.touched.kernel = self.stats.touched.kernel.saturating_add(scanned);
+        self.stats.touched.linear.kernel = self.stats.touched.linear.kernel.saturating_add(scanned);
     }
 
     // Back to a held factor, into the buffers already here. The elimination's and the solves'
@@ -378,7 +390,7 @@ impl Factor {
         std::mem::take(&mut self.stats.touched)
     }
 
-    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter::Diagnostics) {
+    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
         self.stats.tally.drain_into(diagnostics);
     }
 
@@ -409,11 +421,13 @@ impl Factor {
         &mut self,
         position: slot::Position,
     ) -> Result<Option<policy::Reason>, invariant::Error> {
-        let (spike, work) = self.workspace.scratch.take_spike()?;
-        let replaced =
-            self.factors
-                .upper
-                .replace(position, spike, work, &mut self.factors.update)?;
+        let spike = self.workspace.scratch.take_spike()?;
+        let replaced = self.factors.upper.replace(
+            position,
+            spike.entries,
+            spike.positions,
+            &mut self.factors.update,
+        )?;
         self.stats.tally.replaced(replaced.entries);
 
         let nonzeros = self
@@ -513,7 +527,7 @@ impl Factor {
             Ok(completion)
         })?;
         let scanned = self.workspace.elimination.take_scanned();
-        self.stats.touched.kernel = self.stats.touched.kernel.saturating_add(scanned);
+        self.stats.touched.linear.kernel = self.stats.touched.linear.kernel.saturating_add(scanned);
         let eliminated = self.workspace.elimination.take_eliminated();
         if completion == elimination::Completion::Cancelled {
             return Ok(elimination::Completion::Cancelled);
@@ -568,12 +582,15 @@ impl Tally {
         self.sample = self.sample.saturating_add(work);
     }
 
-    fn drain_into(&mut self, diagnostics: &mut counter::Diagnostics) {
+    fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
         let tally = std::mem::take(self);
-        diagnostics.factor = diagnostics.factor.saturating_add(tally.factor);
-        diagnostics.eliminated = diagnostics.eliminated.saturating_add(tally.eliminated);
-        diagnostics.replaced = diagnostics.replaced.saturating_add(tally.replaced);
-        diagnostics.sample = diagnostics.sample.saturating_add(tally.sample);
+        diagnostics.algebra.factor = diagnostics.algebra.factor.saturating_add(tally.factor);
+        diagnostics.algebra.eliminated = diagnostics
+            .algebra
+            .eliminated
+            .saturating_add(tally.eliminated);
+        diagnostics.algebra.replaced = diagnostics.algebra.replaced.saturating_add(tally.replaced);
+        diagnostics.search.sample = diagnostics.search.sample.saturating_add(tally.sample);
     }
 }
 
@@ -632,15 +649,7 @@ impl Scratch {
         self.held = Held::Nothing;
     }
 
-    fn take_spike(
-        &mut self,
-    ) -> Result<
-        (
-            &[(slot::Row, f64)],
-            &mut scattered::Scattered<slot::Position>,
-        ),
-        invariant::Error,
-    > {
+    fn take_spike(&mut self) -> Result<Spike<'_>, invariant::Error> {
         if self.held != Held::Spike {
             return Err(invariant::Error {
                 at: "scratch::take_spike without a kept spike",
@@ -648,8 +657,16 @@ impl Scratch {
         }
 
         self.held = Held::Nothing;
-        Ok((&self.spike, &mut self.positions))
+        Ok(Spike {
+            entries: &self.spike,
+            positions: &mut self.positions,
+        })
     }
+}
+
+struct Spike<'a> {
+    entries: &'a [(slot::Row, f64)],
+    positions: &'a mut scattered::Scattered<slot::Position>,
 }
 
 // Whether the scratch holds a spike the next update may take.

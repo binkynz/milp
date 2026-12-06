@@ -1,6 +1,7 @@
 //! Clamp every pricing weight to one finite range (resetting non-finite weights to 1) and tally weight accuracy and Devex events for diagnostics, because no numerical update may poison row selection and every weight event must remain observable.
 
 use crate::counter;
+use crate::counter::diagnostics as counter_diag;
 use crate::dual::pricing;
 use crate::tolerance;
 
@@ -51,37 +52,52 @@ impl Clamp {
 // switched to and from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Tally {
+    dse: DseTally,
+    leaving: LeavingTally,
+    devex: DevexTally,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DseTally {
     updated: u64,
     floor_binds: u64,
     nan: u64,
     infinite: u64,
     above_ceiling: u64,
-    refresh: u64,
     clamped: u64,
     non_finite_reset: u64,
-    leaving_low: u64,
-    leaving_high: u64,
-    devex: u64,
-    devex_pivots: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LeavingTally {
+    refresh: u64,
+    low: u64,
+    high: u64,
+    error: counter::Histogram,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DevexTally {
+    reads: u64,
+    pivots: u64,
     framework_starts: u64,
     devex_switches: u64,
     dse_switches: u64,
     recalls: u64,
-    leaving_error: counter::Histogram,
 }
 
 impl Tally {
     // One weight the update computed, before the floor or any bound.
     pub(super) fn updated(&mut self, weight: f64, floor: f64) {
-        self.updated = self.updated.saturating_add(1);
+        self.dse.updated = self.dse.updated.saturating_add(1);
         if weight.is_nan() {
-            self.nan = self.nan.saturating_add(1);
+            self.dse.nan = self.dse.nan.saturating_add(1);
         } else if weight.is_infinite() {
-            self.infinite = self.infinite.saturating_add(1);
+            self.dse.infinite = self.dse.infinite.saturating_add(1);
         } else if weight < floor {
-            self.floor_binds = self.floor_binds.saturating_add(1);
+            self.dse.floor_binds = self.dse.floor_binds.saturating_add(1);
         } else if weight > tolerance::WEIGHT_CEILING {
-            self.above_ceiling = self.above_ceiling.saturating_add(1);
+            self.dse.above_ceiling = self.dse.above_ceiling.saturating_add(1);
         }
     }
 
@@ -93,73 +109,96 @@ impl Tally {
         entries: usize,
         estimate: Estimate,
     ) {
-        self.refresh = self
+        self.leaving.refresh = self
+            .leaving
             .refresh
             .saturating_add(u64::try_from(entries).unwrap_or(u64::MAX));
-        self.leaving_error.record((carried - exact).abs() / exact);
+        self.leaving.error.record((carried - exact).abs() / exact);
         match estimate {
-            Estimate::Low => self.leaving_low = self.leaving_low.saturating_add(1),
+            Estimate::Low => self.leaving.low = self.leaving.low.saturating_add(1),
             Estimate::Close => {}
-            Estimate::High => self.leaving_high = self.leaving_high.saturating_add(1),
+            Estimate::High => self.leaving.high = self.leaving.high.saturating_add(1),
         }
     }
 
     // Entries of the priced row a framework check read.
     pub(super) fn referenced(&mut self, entries: u64) {
-        self.devex = self.devex.saturating_add(entries);
+        self.devex.reads = self.devex.reads.saturating_add(entries);
     }
 
     // A framework started afresh, writing `entries` weights and members.
     pub(super) fn restarted(&mut self, entries: u64) {
-        self.devex = self.devex.saturating_add(entries);
-        self.framework_starts = self.framework_starts.saturating_add(1);
+        self.devex.reads = self.devex.reads.saturating_add(entries);
+        self.devex.framework_starts = self.devex.framework_starts.saturating_add(1);
     }
 
     pub(super) fn devex_pivot(&mut self) {
-        self.devex_pivots = self.devex_pivots.saturating_add(1);
+        self.devex.pivots = self.devex.pivots.saturating_add(1);
     }
 
     pub(super) fn switched(&mut self, mode: pricing::Mode) {
         match mode {
-            pricing::Mode::Devex => self.devex_switches = self.devex_switches.saturating_add(1),
-            pricing::Mode::Dse => self.dse_switches = self.dse_switches.saturating_add(1),
+            pricing::Mode::Devex => {
+                self.devex.devex_switches = self.devex.devex_switches.saturating_add(1)
+            }
+            pricing::Mode::Dse => {
+                self.devex.dse_switches = self.devex.dse_switches.saturating_add(1)
+            }
         }
     }
 
     pub(super) fn recalled(&mut self) {
-        self.recalls = self.recalls.saturating_add(1);
+        self.devex.recalls = self.devex.recalls.saturating_add(1);
     }
 
-    pub(super) fn drain_into(&mut self, diagnostics: &mut counter::Diagnostics) {
+    pub(super) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
         let tally = std::mem::take(self);
         let add = |total: &mut u64, part: u64| *total = total.saturating_add(part);
-        add(&mut diagnostics.dse_update, tally.updated);
-        add(&mut diagnostics.floor_binds, tally.floor_binds);
-        add(&mut diagnostics.nan_weights, tally.nan);
-        add(&mut diagnostics.infinite_weights, tally.infinite);
-        add(&mut diagnostics.above_ceiling, tally.above_ceiling);
-        add(&mut diagnostics.refresh, tally.refresh);
-        add(&mut diagnostics.clamped, tally.clamped);
-        add(&mut diagnostics.non_finite_reset, tally.non_finite_reset);
-        add(&mut diagnostics.leaving_low, tally.leaving_low);
-        add(&mut diagnostics.leaving_high, tally.leaving_high);
-        add(&mut diagnostics.devex, tally.devex);
-        add(&mut diagnostics.devex_pivots, tally.devex_pivots);
-        add(&mut diagnostics.framework_starts, tally.framework_starts);
-        add(&mut diagnostics.devex_switches, tally.devex_switches);
-        add(&mut diagnostics.dse_switches, tally.dse_switches);
-        add(&mut diagnostics.devex_recalls, tally.recalls);
-        diagnostics.leaving_error.absorb(&tally.leaving_error);
+        add(&mut diagnostics.pricing.dse_update, tally.dse.updated);
+        add(&mut diagnostics.pricing.floor_binds, tally.dse.floor_binds);
+        add(&mut diagnostics.pricing.nan_weights, tally.dse.nan);
+        add(
+            &mut diagnostics.pricing.infinite_weights,
+            tally.dse.infinite,
+        );
+        add(
+            &mut diagnostics.pricing.above_ceiling,
+            tally.dse.above_ceiling,
+        );
+        add(&mut diagnostics.pricing.refresh, tally.leaving.refresh);
+        add(&mut diagnostics.pricing.clamped, tally.dse.clamped);
+        add(
+            &mut diagnostics.pricing.non_finite_reset,
+            tally.dse.non_finite_reset,
+        );
+        add(&mut diagnostics.devex.leaving_low, tally.leaving.low);
+        add(&mut diagnostics.devex.leaving_high, tally.leaving.high);
+        add(&mut diagnostics.devex.devex, tally.devex.reads);
+        add(&mut diagnostics.devex.devex_pivots, tally.devex.pivots);
+        add(
+            &mut diagnostics.devex.framework_starts,
+            tally.devex.framework_starts,
+        );
+        add(
+            &mut diagnostics.devex.devex_switches,
+            tally.devex.devex_switches,
+        );
+        add(
+            &mut diagnostics.devex.dse_switches,
+            tally.devex.dse_switches,
+        );
+        add(&mut diagnostics.devex.devex_recalls, tally.devex.recalls);
+        diagnostics.trace.leaving_error.absorb(&tally.leaving.error);
     }
 
     // A finite weight the clamp moved to the floor or the ceiling.
     fn clamped(&mut self) {
-        self.clamped = self.clamped.saturating_add(1);
+        self.dse.clamped = self.dse.clamped.saturating_add(1);
     }
 
     // A non-finite weight the clamp wrote as 1.
     fn reset_non_finite(&mut self) {
-        self.non_finite_reset = self.non_finite_reset.saturating_add(1);
+        self.dse.non_finite_reset = self.dse.non_finite_reset.saturating_add(1);
     }
 }
 

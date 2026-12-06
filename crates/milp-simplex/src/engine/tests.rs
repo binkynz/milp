@@ -75,9 +75,12 @@ fn a_ray_whose_candidates_are_narrower_than_the_infeasibility_is_certified() {
     };
     assert_eq!(farkas.margin().sign(), std::cmp::Ordering::Greater);
     assert!(!farkas.multipliers().is_empty());
-    assert_eq!((engine.counters().pivots, engine.counters().rays), (1, 1));
-    assert_eq!(engine.counters().certificates, 1);
-    assert_eq!(engine.counters().certificate_failures, 0);
+    assert_eq!(
+        (engine.counters().pivots, engine.counters().proofs.rays),
+        (1, 1)
+    );
+    assert_eq!(engine.counters().proofs.certificates, 1);
+    assert_eq!(engine.counters().proofs.certificate_failures, 0);
 }
 
 #[test]

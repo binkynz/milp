@@ -1,7 +1,8 @@
 //! Count what a bound's correction did by kind of operation and by width alongside its last refusal cause, because a refused correction does as much work as one that holds, its operations differ by orders of magnitude, and a caller's shift runs only for specific refusal causes.
 
+use milp_exact::integer;
+
 use crate::counter;
-use crate::exact::integer;
 
 // The correction's work in one evaluation. Width-free: the plain passes over the columns and
 // their nonzeros that recompute the reduced costs, priced as the bound's own pass, and the entries
@@ -13,15 +14,31 @@ use crate::exact::integer;
 // a copy. Every count saturates. Beside the counts, the exit that last refused a step, which
 // a refused reading keeps as its cause.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Effort {
+struct ScanCounts {
     passed: u64,
     scanned: u64,
-    kernel: u64,
-    fraction: u64,
-    integer: u64,
-    wide_kernel: u64,
-    wide_fraction: u64,
-    wide_integer: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WidthOps {
+    pub(crate) kernel: u64,
+    pub(crate) fraction: u64,
+    pub(crate) integer: u64,
+}
+
+impl WidthOps {
+    fn total(self) -> u64 {
+        self.kernel
+            .saturating_add(self.fraction)
+            .saturating_add(self.integer)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Effort {
+    scans: ScanCounts,
+    narrow: WidthOps,
+    wide: WidthOps,
     refusal: Option<Refusal>,
 }
 
@@ -44,36 +61,27 @@ pub(crate) enum Refusal {
 impl Effort {
     // The passes that recompute reduced costs, as the bound's pass is counted.
     pub(crate) fn pass(&self) -> counter::Pass {
-        counter::Pass::over(self.passed)
+        counter::Pass::over(self.scans.passed)
     }
 
     // The bookkeeping's entries, as from-scratch passes are counted.
     pub(crate) fn scan(&self) -> counter::Pass {
-        counter::Pass::over(self.scanned)
+        counter::Pass::over(self.scans.scanned)
     }
 
     // The kernel, fraction and integer counts in the 384-bit integer.
-    pub(crate) fn narrow(&self) -> (u64, u64, u64) {
-        (self.kernel, self.fraction, self.integer)
+    pub(crate) fn narrow(&self) -> WidthOps {
+        self.narrow
     }
 
     // The same counts in the correction-only wide integer.
-    pub(crate) fn wide(&self) -> (u64, u64, u64) {
-        (self.wide_kernel, self.wide_fraction, self.wide_integer)
+    pub(crate) fn wide(&self) -> WidthOps {
+        self.wide
     }
 
     // Every kernel, fraction and integer operation at either width, for a stage counted as one.
     pub(crate) fn operations(&self) -> u64 {
-        [
-            self.kernel,
-            self.fraction,
-            self.integer,
-            self.wide_kernel,
-            self.wide_fraction,
-            self.wide_integer,
-        ]
-        .into_iter()
-        .fold(0, u64::saturating_add)
+        self.narrow.total().saturating_add(self.wide.total())
     }
 
     // The exit that last refused a step, if any did.
@@ -92,36 +100,36 @@ impl Effort {
     }
 
     pub(crate) fn passed(&mut self, count: u64) {
-        self.passed = self.passed.saturating_add(count);
+        self.scans.passed = self.scans.passed.saturating_add(count);
     }
 
     pub(crate) fn scanned(&mut self, count: u64) {
-        self.scanned = self.scanned.saturating_add(count);
+        self.scans.scanned = self.scans.scanned.saturating_add(count);
     }
 
     pub(crate) fn kernel<I: integer::Integer>(&mut self, count: u64) {
         let counter = if I::CORRECTION_ONLY {
-            &mut self.wide_kernel
+            &mut self.wide.kernel
         } else {
-            &mut self.kernel
+            &mut self.narrow.kernel
         };
         *counter = counter.saturating_add(count);
     }
 
     pub(crate) fn fraction<I: integer::Integer>(&mut self, count: u64) {
         let counter = if I::CORRECTION_ONLY {
-            &mut self.wide_fraction
+            &mut self.wide.fraction
         } else {
-            &mut self.fraction
+            &mut self.narrow.fraction
         };
         *counter = counter.saturating_add(count);
     }
 
     pub(crate) fn integer<I: integer::Integer>(&mut self, count: u64) {
         let counter = if I::CORRECTION_ONLY {
-            &mut self.wide_integer
+            &mut self.wide.integer
         } else {
-            &mut self.integer
+            &mut self.narrow.integer
         };
         *counter = counter.saturating_add(count);
     }

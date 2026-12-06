@@ -12,19 +12,49 @@ use std::cmp::Ordering;
 
 pub(super) const LIMBS: usize = 56;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Sign {
+    NonNegative,
+    Negative,
+}
+
+impl Sign {
+    #[inline]
+    pub(super) const fn from_negative(negative: bool) -> Sign {
+        if negative {
+            Sign::Negative
+        } else {
+            Sign::NonNegative
+        }
+    }
+
+    #[inline]
+    pub(super) const fn is_negative(self) -> bool {
+        matches!(self, Sign::Negative)
+    }
+
+    #[inline]
+    pub(super) const fn negated(self) -> Sign {
+        match self {
+            Sign::NonNegative => Sign::Negative,
+            Sign::Negative => Sign::NonNegative,
+        }
+    }
+}
+
 /// Signed 3,584-bit integer covering `[-2^3583, 2^3583 - 1]`, stored in sign-magnitude with an
 /// active limb count so arithmetic touches only limbs in use.
 #[derive(Clone, Copy, Debug)]
 pub struct Vast {
     pub(super) limbs: [u64; LIMBS],
     pub(super) len: u8,
-    pub(super) neg: bool,
+    pub(super) sign: Sign,
 }
 
 impl PartialEq for Vast {
     #[inline]
     fn eq(&self, other: &Vast) -> bool {
-        if self.len != other.len || self.neg != other.neg {
+        if self.len != other.len || self.sign != other.sign {
             return false;
         }
         let len = usize::from(self.len);
@@ -39,7 +69,7 @@ impl Vast {
     pub const ZERO: Vast = Vast {
         limbs: [0; LIMBS],
         len: 0,
-        neg: false,
+        sign: Sign::NonNegative,
     };
     /// Multiplicative identity (`1`).
     pub const ONE: Vast = {
@@ -48,7 +78,7 @@ impl Vast {
         Vast {
             limbs,
             len: 1,
-            neg: false,
+            sign: Sign::NonNegative,
         }
     };
     pub(super) const BITS: u32 = 3584;
@@ -59,7 +89,7 @@ impl Vast {
         if value == 0 {
             return Vast::ZERO;
         }
-        let neg = value < 0;
+        let sign = Sign::from_negative(value < 0);
         let mag = value.unsigned_abs();
         let lo = mag as u64;
         let hi = (mag >> 64) as u64;
@@ -67,7 +97,7 @@ impl Vast {
         limbs[0] = lo;
         limbs[1] = hi;
         let len = if hi != 0 { 2 } else { 1 };
-        Vast { limbs, len, neg }
+        Vast { limbs, len, sign }
     }
 
     /// Returns the little-endian 64-bit limbs of `|self|` up to its highest nonzero limb (empty
@@ -92,7 +122,9 @@ impl Vast {
 
     #[inline]
     pub(super) fn is_min(&self) -> bool {
-        self.neg && usize::from(self.len) == LIMBS && self.limbs[LIMBS - 1] == (1_u64 << 63)
+        self.sign.is_negative()
+            && usize::from(self.len) == LIMBS
+            && self.limbs[LIMBS - 1] == (1_u64 << 63)
     }
 
     #[inline]
@@ -106,7 +138,7 @@ impl Vast {
         Some(Vast {
             limbs,
             len: u8::try_from(len).ok()?,
-            neg,
+            sign: Sign::from_negative(neg),
         })
     }
 
@@ -129,7 +161,7 @@ impl Vast {
         Some(Vast {
             limbs,
             len: u8::try_from(len).ok()?,
-            neg,
+            sign: Sign::from_negative(neg),
         })
     }
 
@@ -140,7 +172,7 @@ impl Vast {
             return Vast {
                 limbs,
                 len: len as u8,
-                neg: false,
+                sign: Sign::NonNegative,
             };
         }
         let mut mag = limbs;
@@ -149,7 +181,7 @@ impl Vast {
         Vast {
             limbs: mag,
             len: len as u8,
-            neg: len != 0,
+            sign: Sign::from_negative(len != 0),
         }
     }
 
@@ -159,7 +191,7 @@ impl Vast {
         if let (Some(dst), Some(src)) = (out.get_mut(..copy), self.limbs.get(..copy)) {
             dst.copy_from_slice(src);
         }
-        if self.neg {
+        if self.sign.is_negative() {
             limb::Limbs::negate_low(&mut out, words);
         }
         out
@@ -183,10 +215,11 @@ impl Vast {
         if other.len == 0 {
             return Some(*self);
         }
+        let self_neg = self.sign.is_negative();
         if self.len == 1 && other.len == 1 {
             let a = self.limbs[0];
             let b = other.limbs[0];
-            if self.neg == other_neg {
+            if self_neg == other_neg {
                 let sum = u128::from(a) + u128::from(b);
                 let lo = sum as u64;
                 let hi = (sum >> 64) as u64;
@@ -196,7 +229,7 @@ impl Vast {
                 return Some(Vast {
                     limbs,
                     len: if hi != 0 { 2 } else { 1 },
-                    neg: self.neg,
+                    sign: self.sign,
                 });
             }
             let diff = a.abs_diff(b);
@@ -208,10 +241,14 @@ impl Vast {
             return Some(Vast {
                 limbs,
                 len: 1,
-                neg: if a > b { self.neg } else { other_neg },
+                sign: if a > b {
+                    self.sign
+                } else {
+                    Sign::from_negative(other_neg)
+                },
             });
         }
-        if self.neg == other_neg {
+        if self_neg == other_neg {
             let (out, len, overflow) = limb::Limbs::add_unsigned(
                 &self.limbs,
                 usize::from(self.len),
@@ -221,7 +258,7 @@ impl Vast {
             if overflow {
                 return None;
             }
-            return Vast::from_mag(out, len, self.neg);
+            return Vast::from_mag(out, len, self_neg);
         }
         match self.cmp_mag(other) {
             Ordering::Equal => Some(Vast::ZERO),
@@ -232,7 +269,7 @@ impl Vast {
                     &other.limbs,
                     usize::from(other.len),
                 );
-                Vast::from_mag(out, len, self.neg)
+                Vast::from_mag(out, len, self_neg)
             }
             Ordering::Less => {
                 let (out, len) = limb::Limbs::sub_unsigned(
@@ -250,11 +287,11 @@ impl Vast {
 impl Ord for Vast {
     #[inline]
     fn cmp(&self, other: &Vast) -> Ordering {
-        match (self.neg, other.neg) {
-            (true, false) => Ordering::Less,
-            (false, true) => Ordering::Greater,
-            (false, false) => self.cmp_mag(other),
-            (true, true) => other.cmp_mag(self),
+        match (self.sign, other.sign) {
+            (Sign::Negative, Sign::NonNegative) => Ordering::Less,
+            (Sign::NonNegative, Sign::Negative) => Ordering::Greater,
+            (Sign::NonNegative, Sign::NonNegative) => self.cmp_mag(other),
+            (Sign::Negative, Sign::Negative) => other.cmp_mag(self),
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Internal invariant errors and subsystem fault attribution.
 
 /// Compact two-word internal invariant fault carrying its static detection site and [`Origin`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("internal invariant broken at {at}")]
 pub struct Error {

@@ -15,6 +15,12 @@ use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::{invariant, slot, tolerance};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackState {
+    Unpacked,
+    Packed,
+}
+
 // U by rows: its off-diagonal entries, each row's pivot, the order the rows pivot in, and the
 // search a sparse right-hand side's solve follows through them.
 #[derive(Debug, PartialEq)]
@@ -25,8 +31,8 @@ pub(crate) struct Upper {
     pending: Vec<Reverse<u32>>,
     small_pending: Vec<u32>,
     reach: reach::Reach,
-    columns_packed: bool,
-    rows_packed: bool,
+    columns_packed: PackState,
+    rows_packed: PackState,
 }
 
 // What a Forrest-Tomlin replacement produced: the new diagonal, the spike's ‖·‖∞, and the
@@ -48,8 +54,8 @@ impl Upper {
             pending: Vec::new(),
             small_pending: Vec::new(),
             reach: reach::Reach::new(),
-            columns_packed: false,
-            rows_packed: false,
+            columns_packed: PackState::Unpacked,
+            rows_packed: PackState::Unpacked,
         }
     }
 
@@ -58,26 +64,26 @@ impl Upper {
         self.pivots.reset(size);
         self.order.reset(size);
         self.reach.reset(size);
-        self.columns_packed = false;
-        self.rows_packed = false;
+        self.columns_packed = PackState::Unpacked;
+        self.rows_packed = PackState::Unpacked;
     }
 
     fn pack_columns_if_needed(&mut self) -> Result<(), invariant::Error> {
-        if !self.columns_packed && self.entries.nonzeros() >= 256 {
+        if self.columns_packed == PackState::Unpacked && self.entries.nonzeros() >= 256 {
             self.order.ensure_dense();
             self.entries
                 .pack_columns(self.order.dense_slice().iter().rev().map(|p| p.position))?;
-            self.columns_packed = true;
+            self.columns_packed = PackState::Packed;
         }
         Ok(())
     }
 
     fn pack_rows_if_needed(&mut self) -> Result<(), invariant::Error> {
-        if !self.rows_packed && self.entries.nonzeros() >= 256 {
+        if self.rows_packed == PackState::Unpacked && self.entries.nonzeros() >= 256 {
             self.order.ensure_dense();
             self.entries
                 .pack_rows(self.order.dense_slice().iter().map(|p| p.row))?;
-            self.rows_packed = true;
+            self.rows_packed = PackState::Packed;
         }
         Ok(())
     }

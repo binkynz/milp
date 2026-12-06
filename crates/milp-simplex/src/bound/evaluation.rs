@@ -7,10 +7,17 @@
 //! - Arnold Neumaier, Oleg Shcherbina (2004). Safe bounds in linear and mixed-integer linear programming. Mathematical Programming 99(2):283-296.
 //! - Daniel E. Steffy, Kati Wolter (2013). Valid linear programming bounds for exact mixed-integer programming. INFORMS Journal on Computing 25(2):271-284.
 
+use milp_exact::{value, wide};
+
 use crate::bound::{correction, effort, listing, multiplier};
-use crate::exact::wide;
 use crate::index::Key as _;
-use crate::{column, exact, index, model, slot, state};
+use crate::{column, index, model, slot, state};
+
+pub(crate) struct CoarserGrid {
+    pub(crate) scaled: index::Vec<slot::Row, i128>,
+    pub(crate) reduced: index::Vec<slot::Var, wide::Wide>,
+    pub(crate) exponent: u16,
+}
 
 // The exact value of Σ_i min(Y_i L_i, Y_i U_i) + Σ_j min(R_j l_j, R_j u_j) with R = 2^E c − Aᵀ Y,
 // for multipliers brought to the common denominator 2^E. Weak duality makes it a lower bound
@@ -39,8 +46,8 @@ pub(crate) struct Evaluation {
 // −∞, or that same −∞ after the correction was tried and could not be made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reading {
-    Value(exact::Value),
-    Corrected(exact::Value),
+    Value(value::Value),
+    Corrected(value::Value),
     Overflow,
     Unbounded,
     Refused,
@@ -71,10 +78,10 @@ impl Evaluation {
     }
 
     // R_j of the last evaluation, over the same denominator as its value.
-    pub(crate) fn reduced(&self, var: slot::Var) -> Option<exact::Value> {
+    pub(crate) fn reduced(&self, var: slot::Var) -> Option<value::Value> {
         self.reduced
             .get(var)
-            .map(|&reduced| exact::Value::new(reduced, self.common))
+            .map(|&reduced| value::Value::new(reduced, self.common))
     }
 
     // `boxes` holds every variable's box in model units, logicals after the structurals; an
@@ -168,11 +175,7 @@ impl Evaluation {
         model: &model::Model,
         shift: u16,
         effort: &mut effort::Effort,
-    ) -> Option<(
-        index::Vec<slot::Row, i128>,
-        index::Vec<slot::Var, wide::Wide>,
-        u16,
-    )> {
+    ) -> Option<CoarserGrid> {
         let common = self.common.checked_sub(shift)?;
         let divisor = 1_i128.checked_shl(u32::from(shift))?;
         effort.passed(u64::try_from(self.scaled.values().len()).ok()?);
@@ -194,7 +197,11 @@ impl Evaluation {
                 },
             );
         }
-        Some((scaled, reduced, common))
+        Some(CoarserGrid {
+            scaled,
+            reduced,
+            exponent: common,
+        })
     }
 
     // The multipliers behind the last bound, when it was corrected.
@@ -319,7 +326,7 @@ impl Evaluation {
         }
         let total = total.value()?;
 
-        Some(Reading::Value(exact::Value::new(total, self.common)))
+        Some(Reading::Value(value::Value::new(total, self.common)))
     }
 
     // A column and its nonzeros.
@@ -443,7 +450,7 @@ impl Evaluation {
 }
 
 impl Reading {
-    pub(crate) fn value(self) -> Option<exact::Value> {
+    pub(crate) fn value(self) -> Option<value::Value> {
         match self {
             Reading::Value(value) | Reading::Corrected(value) => Some(value),
             Reading::Overflow | Reading::Unbounded | Reading::Refused => None,
