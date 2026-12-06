@@ -231,23 +231,7 @@ impl solver::LpBuilder {
             return Err(solver::LpError::NoObjective);
         };
 
-        let mut costs_min = vec![0_i64; self.vars.len()];
-        for (slot, coeff) in raw_obj {
-            let min_coeff = match sense {
-                raw::RawSense::Minimize => coeff,
-                raw::RawSense::Maximize => coeff.checked_neg().ok_or(solver::LpError::Overflow)?,
-            };
-            if let Some(c) = usize::try_from(slot)
-                .ok()
-                .and_then(|i| costs_min.get_mut(i))
-            {
-                *c = min_coeff;
-            }
-        }
-        let offset_min = match sense {
-            raw::RawSense::Minimize => i128::from(offset),
-            raw::RawSense::Maximize => -i128::from(offset),
-        };
+        let (costs_min, offset_min) = sum_costs_min(self.vars.len(), sense, raw_obj, offset)?;
 
         rebuild::build_solver_from_parts(
             self.vars, self.rows, costs_min, offset_min, sense, options,
@@ -319,6 +303,33 @@ pub(crate) fn sum_lp_terms(
     }
 
     Ok(out)
+}
+
+pub(crate) fn sum_costs_min(
+    num_vars: usize,
+    sense: raw::RawSense,
+    raw_obj: Vec<(u32, i64)>,
+    offset: i64,
+) -> Result<(Vec<i64>, i128), solver::LpError> {
+    let mut costs_min = vec![0_i64; num_vars];
+    for (slot, coeff) in raw_obj {
+        let min_coeff = match sense {
+            raw::RawSense::Minimize => coeff,
+            raw::RawSense::Maximize => coeff.checked_neg().ok_or(solver::LpError::Overflow)?,
+        };
+        if let Some(c) = usize::try_from(slot)
+            .ok()
+            .and_then(|i| costs_min.get_mut(i))
+        {
+            *c = min_coeff;
+        }
+    }
+    let offset_min = match sense {
+        raw::RawSense::Minimize => i128::from(offset),
+        raw::RawSense::Maximize => -i128::from(offset),
+    };
+
+    Ok((costs_min, offset_min))
 }
 
 pub(crate) fn range_magnitude(range: simplex_row::Range) -> i64 {

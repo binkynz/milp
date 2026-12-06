@@ -162,6 +162,28 @@ impl node::NodeLp {
         Ok(())
     }
 
+    /// Deactivates appended cuts `refs` in the engine and forgets their [`row_origin::RowRef`]
+    /// keys so subsequent node-local pools never collide on reused IDs.
+    pub fn forget_deactivated_cuts(
+        &mut self,
+        refs: &[row_origin::RowRef],
+    ) -> Result<(), node::NodeError> {
+        let existing: Vec<row_origin::RowRef> = refs
+            .iter()
+            .copied()
+            .filter(|&r| self.cuts.get(r).is_some())
+            .collect();
+        if existing.is_empty() {
+            return Ok(());
+        }
+        self.deactivate_cuts(&existing)?;
+        for r in existing {
+            self.cuts.remove(r);
+        }
+
+        Ok(())
+    }
+
     /// Reactivates previously deactivated cuts `refs` in place.
     pub fn reactivate_cuts(&mut self, refs: &[row_origin::RowRef]) -> Result<(), node::NodeError> {
         let mut ids = Vec::with_capacity(refs.len());

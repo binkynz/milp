@@ -102,7 +102,7 @@ impl ImplicationGraph {
         }
         if let Some(idx) = from.index()
             && let Some(bucket) = self.edges.get_mut(idx)
-            && !bucket.iter().any(|&(dest, _)| dest == to)
+            && (bucket.len() > 32 || !bucket.iter().any(|&(dest, _)| dest == to))
         {
             bucket.push((to, witness));
             self.edge_count = self.edge_count.saturating_add(1);
@@ -111,7 +111,7 @@ impl ImplicationGraph {
         if self.edge_count < self.edge_limit
             && let Some(idx_c) = to.negated().index()
             && let Some(bucket_c) = self.edges.get_mut(idx_c)
-            && !bucket_c.iter().any(|&(dest, _)| dest == from.negated())
+            && (bucket_c.len() > 32 || !bucket_c.iter().any(|&(dest, _)| dest == from.negated()))
         {
             bucket_c.push((from.negated(), witness));
             self.edge_count = self.edge_count.saturating_add(1);
@@ -361,11 +361,17 @@ impl ImplicationGraph {
                     .push((member.lit.column(), rep.lit.column(), relation_pol));
             }
         }
-        // Check transitive self-contradiction `lit ->* ~lit` (means `~lit` is forced).
+        // Check bounded transitive self-contradiction `lit ->* ~lit` (means `~lit` is forced).
+        const MAX_TRANSITIVE_STEPS: usize = 250_000;
         let num_cols = n / 2;
+        let mut reach_stamp = vec![0_u32; n];
+        let mut stamp_id = 0_u32;
+        let mut total_steps = 0_usize;
         for col_idx in 0..num_cols {
-            if scheduler::PresolveScheduler::flag_cancelled(cancel) {
-                return None;
+            if total_steps >= MAX_TRANSITIVE_STEPS
+                || scheduler::PresolveScheduler::flag_cancelled(cancel)
+            {
+                break;
             }
             let Ok(col_u32) = u32::try_from(col_idx) else {
                 break;
@@ -376,8 +382,22 @@ impl ImplicationGraph {
             ) else {
                 continue;
             };
-            let pos_reaches_neg = self.reaches(pos_lit, neg_lit);
-            let neg_reaches_pos = self.reaches(neg_lit, pos_lit);
+            stamp_id = stamp_id.saturating_add(1);
+            let pos_reaches_neg = self.reaches_stamped(
+                pos_lit,
+                neg_lit,
+                &mut reach_stamp,
+                stamp_id,
+                &mut total_steps,
+            );
+            stamp_id = stamp_id.saturating_add(1);
+            let neg_reaches_pos = self.reaches_stamped(
+                neg_lit,
+                pos_lit,
+                &mut reach_stamp,
+                stamp_id,
+                &mut total_steps,
+            );
             if pos_reaches_neg && neg_reaches_pos {
                 analysis.conflict_col = Some(col_u32);
                 return Some(analysis);
@@ -395,7 +415,15 @@ impl ImplicationGraph {
         Some(analysis)
     }
 
-    fn reaches(&self, start: clique::Literal, target: clique::Literal) -> bool {
+    fn reaches_stamped(
+        &self,
+        start: clique::Literal,
+        target: clique::Literal,
+        reach_stamp: &mut [u32],
+        stamp: u32,
+        total_steps: &mut usize,
+    ) -> bool {
+        const MAX_PER_SOURCE_STEPS: usize = 4_096;
         let Some(start_idx) = start.index() else {
             return false;
         };
@@ -405,22 +433,27 @@ impl ImplicationGraph {
         if self.edges.get(start_idx).is_none_or(Vec::is_empty) {
             return false;
         }
-        let mut visited = vec![false; self.edges.len()];
         let mut stack = vec![start_idx];
+        let mut local_steps = 0_usize;
         while let Some(u) = stack.pop() {
             if u == target_idx {
                 return true;
             }
-            if visited.get(u).copied().unwrap_or(true) {
+            if local_steps >= MAX_PER_SOURCE_STEPS {
+                break;
+            }
+            if reach_stamp.get(u).copied().unwrap_or(stamp) == stamp {
                 continue;
             }
-            if let Some(slot) = visited.get_mut(u) {
-                *slot = true;
+            if let Some(slot) = reach_stamp.get_mut(u) {
+                *slot = stamp;
             }
+            local_steps = local_steps.saturating_add(1);
+            *total_steps = total_steps.saturating_add(1);
             if let Some(neighbors) = self.edges.get(u) {
                 for &(lit, _) in neighbors {
                     if let Some(v) = lit.index()
-                        && !visited.get(v).copied().unwrap_or(true)
+                        && reach_stamp.get(v).copied().unwrap_or(stamp) != stamp
                     {
                         stack.push(v);
                     }

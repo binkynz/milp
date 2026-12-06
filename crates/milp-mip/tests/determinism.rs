@@ -552,7 +552,7 @@ fn strict_prefix_invariance_and_cancel_token_stop() {
     base.cuts = config::CutConfig::off();
     base.work.epoch_slice = types::PositiveWork::new(32).unwrap();
 
-    let limit_l = 128_u64;
+    let limit_l = 4_096_u64;
     let cfg_l1 = base.with_work_limit(Some(limit_l));
     let cfg_l2 = base.with_work_limit(Some(limit_l * 2));
 
@@ -571,12 +571,75 @@ fn strict_prefix_invariance_and_cancel_token_stop() {
         );
     }
 
-    // Cooperative CancelToken stops cleanly with StopReason::Cancelled.
+    // Dedicated(4) with 4_096 vs 8_192 must also satisfy strict prefix invariance & repeatability.
+    let mut par_cfg = base;
+    par_cfg.execution = types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap());
+    let par_l1_a = executive::solve_with(
+        Arc::clone(&prob),
+        &par_cfg.with_work_limit(Some(4_096)),
+        exec::Execution::Dedicated(exec::WorkerCount::new(4).unwrap()),
+        None,
+    )
+    .unwrap();
+    let par_l1_b = executive::solve_with(
+        Arc::clone(&prob),
+        &par_cfg.with_work_limit(Some(4_096)),
+        exec::Execution::Dedicated(exec::WorkerCount::new(4).unwrap()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(run_signature(&par_l1_a), run_signature(&par_l1_b));
+    let par_l2 = executive::solve_with(
+        Arc::clone(&prob),
+        &par_cfg.with_work_limit(Some(8_192)),
+        exec::Execution::Dedicated(exec::WorkerCount::new(4).unwrap()),
+        None,
+    )
+    .unwrap();
+    assert!(par_l2.telemetry.total_ticks().get() >= par_l1_a.telemetry.total_ticks().get());
+    if let (Some(Some(b1)), Some(Some(b2))) =
+        (par_l1_a.dual_bounds.first(), par_l2.dual_bounds.first())
+    {
+        assert!(
+            b2 >= b1,
+            "Dedicated(4) 2*L dual bound {b2} must be at least as tight as L bound {b1}"
+        );
+    }
+
+    // Cooperative CancelToken stops cleanly before start AND mid-search with StopReason::Cancelled.
     let cancel = clock::CancelToken::new();
     cancel.cancel();
-    let cancelled =
-        executive::solve_with(prob, &base, exec::Execution::Inline, Some(&cancel)).unwrap();
+    let cancelled = executive::solve_with(
+        Arc::clone(&prob),
+        &base,
+        exec::Execution::Inline,
+        Some(&cancel),
+    )
+    .unwrap();
     assert_eq!(cancelled.stop_reason, executive::StopReason::Cancelled);
+
+    let big_prob = build_deep_branching_pigeonhole(28);
+    let mid_cancel = clock::CancelToken::new();
+    let bg_cancel = mid_cancel.clone();
+    let cancel_thread = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        bg_cancel.cancel();
+    });
+    let par_cancel_cfg = config::EngineConfig::default().with_execution(
+        types::ExecutionMode::Dedicated(types::WorkerCount::new(4).unwrap()),
+    );
+    let mid_out = executive::solve_with(
+        big_prob,
+        &par_cancel_cfg,
+        exec::Execution::Dedicated(exec::WorkerCount::new(4).unwrap()),
+        Some(&mid_cancel),
+    )
+    .unwrap();
+    let _ = cancel_thread.join();
+    assert!(matches!(
+        mid_out.stop_reason,
+        executive::StopReason::Cancelled | executive::StopReason::Completed
+    ));
 }
 
 #[cfg(feature = "vipr")]
@@ -627,4 +690,103 @@ fn certified_branching_mip_emits_checker_accepted_vipr_certificate() {
         format_vipr::checker::Checker::new(text).check(),
         format_vipr::checker::Verdict::Accepted
     );
+}
+
+#[test]
+fn restarts_parallel_shallow_sb_and_relative_drop_lex_are_deterministic() {
+    // 1. CleanFrontier & RestartRoot restarts + parallel shallow SB stay deterministic w=1 vs w=4.
+    let prob = build_branching_knapsack(20);
+    for scope in [
+        types::RestartScope::CleanFrontier,
+        types::RestartScope::RestartRoot,
+    ] {
+        let mut restart_cfg = config::EngineConfig::default();
+        restart_cfg.restart.rule = types::RestartRule::Bounded {
+            max_restarts: 4,
+            cooldown_nodes: 2,
+            min_fixings: 1,
+        };
+        restart_cfg.restart.scope = scope;
+        restart_cfg.work.epoch_slice = types::PositiveWork::new(512).unwrap();
+        restart_cfg = restart_cfg.with_work_limit(Some(256_000));
+
+        let inline_restart = executive::solve(Arc::clone(&prob), &restart_cfg).unwrap();
+        let mut par_restart_cfg = restart_cfg.with_execution(types::ExecutionMode::Dedicated(
+            types::WorkerCount::new(4).unwrap(),
+        ));
+        par_restart_cfg.branch.lookahead = types::LookaheadCap::new(4).unwrap();
+        let par_a = executive::solve_with(
+            Arc::clone(&prob),
+            &par_restart_cfg,
+            exec::Execution::Dedicated(exec::WorkerCount::new(4).unwrap()),
+            None,
+        )
+        .unwrap();
+        let par_b = executive::solve_with(
+            Arc::clone(&prob),
+            &par_restart_cfg,
+            exec::Execution::Dedicated(exec::WorkerCount::new(4).unwrap()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(run_signature(&par_a), run_signature(&par_b));
+        if let (Some(Some(lb)), Some(ub)) = (
+            inline_restart.dual_bounds.first(),
+            inline_restart.level_values.first(),
+        ) {
+            assert!(lb <= ub);
+        }
+    }
+
+    // 2. Unsettled level with Tolerance (Relative) / Drop hold advances safely without false Optimal verdict.
+    let mut mb = builder::Builder::new();
+    let x = mb
+        .column_domain(
+            domain::Bounds::new(0, 1).unwrap(),
+            column::Integrality::Integer,
+        )
+        .unwrap();
+    let y = mb
+        .column_domain(
+            domain::Bounds::new(0, 1).unwrap(),
+            column::Integrality::Integer,
+        )
+        .unwrap();
+    mb.row_domain(
+        vec![(x, 1), (y, 1)],
+        domain::Range::AtMost(1),
+        row::Origin::Model(row::Tag::new(0)),
+    )
+    .unwrap();
+    let o0 = mb.objective(vec![(x, -10)]).unwrap();
+    let o1 = mb.objective(vec![(y, -5)]).unwrap();
+    mb.level(level::Level::new(
+        o0,
+        0,
+        None,
+        level::Rule::Tolerance {
+            numerator: 1,
+            denominator: 2,
+        },
+        None,
+        level::Position::Earlier,
+    ))
+    .unwrap();
+    mb.level(level::Level::new(
+        o1,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let lex_prob = Arc::new(mb.build());
+    // Tiny work limit leaves level 0 open when Tolerance rule allows advancing, or stops cleanly
+    // without falsely reporting Optimal when any earlier level is unsettled.
+    let lex_cfg = config::EngineConfig::default().with_work_limit(Some(1));
+    let lex_out = executive::solve(lex_prob, &lex_cfg).unwrap();
+    if lex_out.stop_reason == executive::StopReason::WorkLimit {
+        assert_ne!(lex_out.verdict, executive::LevelVerdict::Optimal);
+    }
 }

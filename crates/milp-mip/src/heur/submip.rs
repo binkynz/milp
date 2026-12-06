@@ -21,12 +21,17 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
+use num_traits::ToPrimitive as _;
+
 use milp_core::model::{builder, column, level, problem, row};
-use milp_core::space::{node as space_node, point};
+use milp_core::space::{acceptor, node as space_node, point};
 use milp_core::{clock, domain};
 use milp_exact::number;
 use milp_lp::structure;
-use milp_presolve::postsolve;
+use milp_presolve::{
+    outcome as presolve_outcome, postsolve, primal, scheduler as presolve_sched,
+    settings as presolve_settings,
+};
 
 use crate::config;
 use crate::config::types;
@@ -46,6 +51,8 @@ pub enum SubMipKind {
     LocalBranching,
     /// Fischetti-Monaci Proximity Search minimizing Hamming distance under an objective cutoff.
     Proximity,
+    /// Partial lock-fixing sub-MIP fixing a prefix of propagated integer columns.
+    Fixing,
 }
 
 /// Specification used to construct a neighborhood sub-MIP child problem.
@@ -58,12 +65,14 @@ pub struct NeighborhoodSpec<'a> {
     pub active_level: level::Id,
     /// Active domain bounds at the parent node/root.
     pub bounds: &'a [domain::Bounds],
-    /// Neighborhood kind (`Rins`, `Rens`, `LocalBranching`, or `Proximity`).
+    /// Neighborhood kind (`Rins`, `Rens`, `LocalBranching`, `Proximity`, or `Fixing`).
     pub kind: SubMipKind,
     /// Reference LP relaxation primal values (`Rins` / `Rens`).
     pub relaxed: Option<&'a [f64]>,
     /// Reference incumbent integer values (`Rins`, `LocalBranching`, `Proximity`).
     pub incumbent: Option<&'a [i64]>,
+    /// Pre-propagated partial `(column, value)` integer fixings for `Fixing`.
+    pub fixed_assignments: Option<&'a [(column::Id, i64)]>,
     /// Minimum fixed-integer ratio in per-mille (`0..=1_000`) for soft `Rins`/`Rens`.
     pub floor_per_mille: types::PerMille,
     /// Hamming-ball radius `k` for `LocalBranching`.
@@ -88,6 +97,7 @@ impl<'a> NeighborhoodSpec<'a> {
             kind,
             relaxed: None,
             incumbent: None,
+            fixed_assignments: None,
             floor_per_mille: types::PerMille::new(250).unwrap_or_default(),
             radius: 20,
             proximity_target_linear: None,
@@ -103,6 +113,16 @@ impl<'a> NeighborhoodSpec<'a> {
     ) -> Self {
         self.relaxed = relaxed;
         self.incumbent = incumbent;
+        self
+    }
+
+    /// Attaches partial integer fixings for [`SubMipKind::Fixing`].
+    #[must_use]
+    pub const fn with_fixed_assignments(
+        mut self,
+        fixed_assignments: Option<&'a [(column::Id, i64)]>,
+    ) -> Self {
+        self.fixed_assignments = fixed_assignments;
         self
     }
 
@@ -185,6 +205,20 @@ impl SubMipSession {
         self.total_spent_raw
     }
 
+    fn flush_step_work(&mut self, parent_clock: &mut clock::WorkClock) -> u64 {
+        let clock_delta = self.worker.clock.take_delta();
+        let before = parent_clock.spent_raw();
+        for family in clock::CounterFamily::ALL {
+            let count = clock_delta.stats().get(family);
+            if count > 0 {
+                parent_clock.record(family, count);
+            }
+        }
+        let spent = parent_clock.spent_raw().saturating_sub(before);
+        self.total_spent_raw = self.total_spent_raw.saturating_add(spent);
+        spent
+    }
+
     /// Executes at most one deterministic work chunk (`chunk_work_raw`) inline on this session's
     /// single [`state::WorkerState`], returning [`SubMipStepOutcome`].
     pub fn step(
@@ -212,25 +246,27 @@ impl SubMipSession {
 
         loop {
             if cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire)) {
-                let delta = self.worker.clock.spent_raw().saturating_sub(before);
-                self.total_spent_raw = self.total_spent_raw.saturating_add(delta);
-                parent_clock.record(clock::CounterFamily::Polish, delta);
+                let delta = self.flush_step_work(parent_clock);
                 return SubMipStepOutcome::Cancelled { spent_raw: delta };
             }
 
             let elapsed_slice = self.worker.clock.spent_raw().saturating_sub(before);
             if elapsed_slice >= slice_cap {
-                self.total_spent_raw = self.total_spent_raw.saturating_add(elapsed_slice);
-                parent_clock.record(clock::CounterFamily::Polish, elapsed_slice);
-                return SubMipStepOutcome::Yielded {
-                    spent_raw: elapsed_slice,
-                };
+                let delta = self.flush_step_work(parent_clock);
+                if self.total_spent_raw >= self.total_budget_raw {
+                    return match self.best_point.clone() {
+                        Some(pt) => SubMipStepOutcome::Found {
+                            point: pt,
+                            spent_raw: delta,
+                        },
+                        None => SubMipStepOutcome::Exhausted { spent_raw: delta },
+                    };
+                }
+                return SubMipStepOutcome::Yielded { spent_raw: delta };
             }
 
             let Some(node) = self.node_store.pop_next(&self.config.memory) else {
-                let delta = self.worker.clock.spent_raw().saturating_sub(before);
-                self.total_spent_raw = self.total_spent_raw.saturating_add(delta);
-                parent_clock.record(clock::CounterFamily::Polish, delta);
+                let delta = self.flush_step_work(parent_clock);
                 return match self.best_point.clone() {
                     Some(pt) => SubMipStepOutcome::Found {
                         point: pt,
@@ -269,9 +305,7 @@ impl SubMipSession {
                             self.best_obj = Some(inc.candidate.active_value);
                             self.best_point = Some(pt.clone());
                             if self.stop_on_first {
-                                let delta = self.worker.clock.spent_raw().saturating_sub(before);
-                                self.total_spent_raw = self.total_spent_raw.saturating_add(delta);
-                                parent_clock.record(clock::CounterFamily::Polish, delta);
+                                let delta = self.flush_step_work(parent_clock);
                                 return SubMipStepOutcome::Found {
                                     point: pt,
                                     spent_raw: delta,
@@ -285,7 +319,6 @@ impl SubMipSession {
                     incumbent,
                     ..
                 }) => {
-                    self.node_store.complete_active(node.id);
                     if let Some(inc) = incumbent {
                         let pts: Vec<i64> = inc
                             .candidate
@@ -293,19 +326,59 @@ impl SubMipSession {
                             .iter()
                             .map(|r| r.as_i128().and_then(|v| i64::try_from(v).ok()).unwrap_or(0))
                             .collect();
-                        self.best_obj = Some(inc.candidate.active_value);
-                        self.best_point = Some(point::Point::new(pts));
+                        let better = self
+                            .best_obj
+                            .as_ref()
+                            .is_none_or(|cur| inc.candidate.active_value < *cur);
+                        if better {
+                            self.best_obj = Some(inc.candidate.active_value);
+                            let pt = point::Point::new(pts);
+                            self.best_point = Some(pt.clone());
+                            if self.stop_on_first {
+                                for child in children {
+                                    self.node_store.push_frontier(child, &self.config.memory);
+                                }
+                                self.node_store.complete_active(node.id);
+                                let delta = self.flush_step_work(parent_clock);
+                                return SubMipStepOutcome::Found {
+                                    point: pt,
+                                    spent_raw: delta,
+                                };
+                            }
+                        }
                     }
                     for child in children {
                         self.node_store.push_frontier(child, &self.config.memory);
                     }
+                    self.node_store.complete_active(node.id);
                 }
-                Ok(search::NodeProcessOutcome::Paused(_)) | Err(_) => {
+                Ok(search::NodeProcessOutcome::Paused(_)) => {
                     self.node_store.return_active(node.id, &self.config.memory);
-                    let delta = self.worker.clock.spent_raw().saturating_sub(before);
-                    self.total_spent_raw = self.total_spent_raw.saturating_add(delta);
-                    parent_clock.record(clock::CounterFamily::Polish, delta);
-                    return SubMipStepOutcome::Cancelled { spent_raw: delta };
+                    let delta = self.flush_step_work(parent_clock);
+                    if cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire)) {
+                        return SubMipStepOutcome::Cancelled { spent_raw: delta };
+                    }
+                    if self.total_spent_raw >= self.total_budget_raw {
+                        return match self.best_point.clone() {
+                            Some(pt) => SubMipStepOutcome::Found {
+                                point: pt,
+                                spent_raw: delta,
+                            },
+                            None => SubMipStepOutcome::Exhausted { spent_raw: delta },
+                        };
+                    }
+                    return SubMipStepOutcome::Yielded { spent_raw: delta };
+                }
+                Err(_) => {
+                    self.node_store.return_active(node.id, &self.config.memory);
+                    let delta = self.flush_step_work(parent_clock);
+                    return match self.best_point.clone() {
+                        Some(pt) => SubMipStepOutcome::Found {
+                            point: pt,
+                            spent_raw: delta,
+                        },
+                        None => SubMipStepOutcome::Exhausted { spent_raw: delta },
+                    };
                 }
             }
         }
@@ -334,6 +407,7 @@ impl SubMipRunner {
             SubMipKind::Rens => build_rens(spec, &base_boxes),
             SubMipKind::LocalBranching => build_local_branching(spec, &base_boxes),
             SubMipKind::Proximity => build_proximity(spec, &base_boxes),
+            SubMipKind::Fixing => build_fixing(spec, &base_boxes),
         }
     }
 
@@ -349,6 +423,19 @@ impl SubMipRunner {
         cfg: &config::EngineConfig,
         total_budget_raw: u64,
     ) -> Option<SubMipSession> {
+        self.start_session_with_cancel(spec, cfg, total_budget_raw, None)
+    }
+
+    /// Opens a chunked inline [`SubMipSession`] with cooperative cancellation propagated into
+    /// child lightweight presolve.
+    #[must_use]
+    pub fn start_session_with_cancel(
+        &self,
+        spec: &NeighborhoodSpec<'_>,
+        cfg: &config::EngineConfig,
+        total_budget_raw: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<SubMipSession> {
         let child_problem = Arc::new(self.build_neighborhood(spec)?);
         let child_level = match spec.kind {
             SubMipKind::Proximity => level::Id::new(0),
@@ -359,15 +446,112 @@ impl SubMipRunner {
             .with_execution(types::ExecutionMode::Inline);
         child_cfg.work.epoch_slice = cfg.work.epoch_slice;
 
+        let mut pre_clock =
+            clock::WorkClock::new(clock::WorkerId::MAIN, child_cfg.work.family_weights());
+        let presolve_col_cap = match spec.kind {
+            SubMipKind::Fixing | SubMipKind::Rens | SubMipKind::Rins => 65_536,
+            SubMipKind::LocalBranching | SubMipKind::Proximity => 20_000,
+        };
+        let (reduced_problem, postsolve_map, sub_structure, child_problem) =
+            if cfg.presolve.enabled.is_on()
+                && child_problem.columns().len() > 32
+                && child_problem.columns().len() <= presolve_col_cap
+            {
+                let mut pset = cfg.presolve.to_presolve_settings().ok()?;
+                if let presolve_settings::PresolveMode::On(ref mut caps) = pset.mode {
+                    caps.rounds = presolve_settings::Rounds::new(2).unwrap_or(caps.rounds);
+                    caps.effort = presolve_settings::Effort::new(4).unwrap_or(caps.effort);
+                }
+                pset.strengthen = presolve_settings::StrengthenMode::Off;
+                pset.structure = presolve_settings::StructureMode::Off;
+                let mut sched = presolve_sched::PresolveScheduler::new(&mut pre_clock, cancel);
+                let no_hold = primal::NoHold::new();
+                let acceptance = if child_problem.families().is_empty() {
+                    acceptor::Acceptance::Every
+                } else {
+                    acceptor::Acceptance::Refusing
+                };
+                match primal::Presolve::run_scheduled(
+                    &child_problem,
+                    pset,
+                    &no_hold,
+                    acceptance,
+                    &mut sched,
+                ) {
+                    presolve_outcome::Outcome::Infeasible(_) => {
+                        if spec.kind == SubMipKind::Rens {
+                            let base_boxes = active_bounds_vec(spec.problem, spec.bounds);
+                            let relaxed_child = build_rens_with_mode(spec, &base_boxes, false)?;
+                            let child_prob = Arc::new(relaxed_child);
+                            let mut retry_sched =
+                                presolve_sched::PresolveScheduler::new(&mut pre_clock, cancel);
+                            match primal::Presolve::run_scheduled(
+                                &child_prob,
+                                pset,
+                                &no_hold,
+                                acceptance,
+                                &mut retry_sched,
+                            ) {
+                                presolve_outcome::Outcome::Infeasible(_) => return None,
+                                presolve_outcome::Outcome::Reduced(r) => (
+                                    Arc::clone(r.problem()),
+                                    Arc::clone(r.postsolve()),
+                                    r.structure().clone(),
+                                    child_prob,
+                                ),
+                                presolve_outcome::Outcome::Unchanged(_)
+                                | presolve_outcome::Outcome::Stopped { .. }
+                                | _ => (
+                                    Arc::clone(&child_prob),
+                                    Arc::new(postsolve::Postsolve::identity()),
+                                    structure::Structure::new(),
+                                    child_prob,
+                                ),
+                            }
+                        } else {
+                            return None;
+                        }
+                    }
+                    presolve_outcome::Outcome::Reduced(r) => (
+                        Arc::clone(r.problem()),
+                        Arc::clone(r.postsolve()),
+                        r.structure().clone(),
+                        child_problem,
+                    ),
+                    presolve_outcome::Outcome::Unchanged(_)
+                    | presolve_outcome::Outcome::Stopped { .. }
+                    | _ => (
+                        Arc::clone(&child_problem),
+                        Arc::new(postsolve::Postsolve::identity()),
+                        structure::Structure::new(),
+                        child_problem,
+                    ),
+                }
+            } else {
+                (
+                    Arc::clone(&child_problem),
+                    Arc::new(postsolve::Postsolve::identity()),
+                    structure::Structure::new(),
+                    child_problem,
+                )
+            };
+        let presolve_spent = pre_clock.spent_raw();
+
         let ctx = Arc::new(state::LevelContext::new(
+            Arc::clone(&reduced_problem),
             Arc::clone(&child_problem),
-            Arc::clone(&child_problem),
-            Arc::new(postsolve::Postsolve::identity()),
-            &structure::Structure::new(),
+            postsolve_map,
+            &sub_structure,
             child_level,
             Vec::new(),
         ));
-        let worker = state::WorkerState::new(&ctx, clock::WorkerId::MAIN, 0, &child_cfg).ok()?;
+        let mut worker =
+            state::WorkerState::new(&ctx, clock::WorkerId::MAIN, 0, &child_cfg).ok()?;
+        if presolve_spent > 0 {
+            worker
+                .clock
+                .record(clock::CounterFamily::Scan, presolve_spent);
+        }
         let mut store = node_store::NodeStore::new();
         let root = node_store::NodeRecord::new(
             node_store::NodeId::ROOT,
@@ -385,7 +569,7 @@ impl SubMipRunner {
             ctx,
             worker,
             node_store: store,
-            pseudocosts: branch::PseudocostTable::new(child_problem.columns().len()),
+            pseudocosts: branch::PseudocostTable::new(reduced_problem.columns().len()),
             clauses: conflict::ConflictClauseStore::default(),
             config: child_cfg,
             best_point: None,
@@ -393,7 +577,7 @@ impl SubMipRunner {
             total_spent_raw: 0,
             total_budget_raw: total_budget_raw.max(1),
             chunk_work_raw: cfg.heur.submip_chunk_work.max(1_024),
-            stop_on_first: spec.kind == SubMipKind::Proximity,
+            stop_on_first: matches!(spec.kind, SubMipKind::Proximity | SubMipKind::Fixing),
         })
     }
 
@@ -406,7 +590,8 @@ impl SubMipRunner {
         clock: &mut clock::WorkClock,
         cancel: Option<&AtomicBool>,
     ) -> SubMipStepOutcome {
-        let Some(mut session) = self.start_session(spec, cfg, total_budget_raw) else {
+        let Some(mut session) = self.start_session_with_cancel(spec, cfg, total_budget_raw, cancel)
+        else {
             return SubMipStepOutcome::Infeasible { spent_raw: 0 };
         };
         let mut total_delta = 0_u64;
@@ -491,7 +676,7 @@ fn build_rins(
             .copied()
             .unwrap_or(b.lower())
             .clamp(b.lower(), b.upper());
-        let diff = (lv - (iv as f64)).abs();
+        let diff = (lv - iv.to_f64().unwrap_or(0.0)).abs();
         if diff <= AGREE_EPS {
             if let Ok(fb) = domain::Bounds::fixed(iv)
                 && let Some(slot) = updated.get_mut(col_id.slot())
@@ -536,12 +721,30 @@ fn build_rens(
     spec: &NeighborhoodSpec<'_>,
     base_boxes: &[domain::Bounds],
 ) -> Option<problem::MipProblem> {
+    build_rens_with_mode(spec, base_boxes, true)
+}
+
+fn build_rens_with_mode(
+    spec: &NeighborhoodSpec<'_>,
+    base_boxes: &[domain::Bounds],
+    tighten_fractionals: bool,
+) -> Option<problem::MipProblem> {
     let lp = spec.relaxed?;
     let mut updated = base_boxes.to_vec();
     let mut fixed_count = 0_usize;
     let mut tightened_count = 0_usize;
     let mut total_ints = 0_usize;
-    let mut soft_pool: Vec<(f64, column::Id, i64)> = Vec::new();
+    let mut extra_cands: Vec<(f64, u64, column::Id, i64)> = Vec::new();
+    let mut abs_costs = vec![0_u64; spec.problem.columns().len()];
+    if let Some(lvl) = spec.problem.objectives().level(spec.active_level)
+        && let Some(obj) = spec.problem.objectives().objective(lvl.objective())
+    {
+        for (col_id, coeff) in obj.terms() {
+            if let Some(cell) = abs_costs.get_mut(col_id.slot()) {
+                *cell = (*cell).max(coeff.unsigned_abs());
+            }
+        }
+    }
 
     for (col_id, col_def) in spec.problem.columns().iter() {
         if col_def.integrality() != column::Integrality::Integer {
@@ -558,43 +761,57 @@ fn build_rens(
         }
         let rounded = lv.round();
         let diff = (lv - rounded).abs();
-        if diff <= AGREE_EPS && rounded.abs() < 9.0e15 {
-            let rv = (rounded as i64).clamp(b.lower(), b.upper());
+        if diff <= AGREE_EPS
+            && let Some(rv) = rounded.to_i64()
+        {
+            let rv = rv.clamp(b.lower(), b.upper());
             if let Ok(fb) = domain::Bounds::fixed(rv)
                 && let Some(slot) = updated.get_mut(col_id.slot())
             {
                 *slot = fb;
                 fixed_count = fixed_count.saturating_add(1);
             }
-        } else if lv.floor().abs() < 9.0e15 && lv.ceil().abs() < 9.0e15 {
-            let lo = (lv.floor() as i64).clamp(b.lower(), b.upper());
-            let hi = (lv.ceil() as i64).clamp(lo, b.upper());
-            if (lo > b.lower() || hi < b.upper())
-                && let Ok(nb) = domain::Bounds::new(lo, hi)
-                && let Some(slot) = updated.get_mut(col_id.slot())
-            {
-                *slot = nb;
-                tightened_count = tightened_count.saturating_add(1);
+        } else {
+            if let Some(target) = rounded.to_i64() {
+                let clamped = target.clamp(b.lower(), b.upper());
+                let cost = abs_costs.get(col_id.slot()).copied().unwrap_or(0);
+                extra_cands.push((diff, cost, col_id, clamped));
             }
-            let target_v = (rounded as i64).clamp(lo, hi);
-            soft_pool.push((diff, col_id, target_v));
+            if tighten_fractionals
+                && let (Some(lo_raw), Some(hi_raw)) = (lv.floor().to_i64(), lv.ceil().to_i64())
+            {
+                let lo = lo_raw.clamp(b.lower(), b.upper());
+                let hi = hi_raw.clamp(lo, b.upper());
+                if (lo > b.lower() || hi < b.upper())
+                    && let Ok(nb) = domain::Bounds::new(lo, hi)
+                    && let Some(slot) = updated.get_mut(col_id.slot())
+                {
+                    *slot = nb;
+                    tightened_count = tightened_count.saturating_add(1);
+                }
+            }
         }
     }
 
     if total_ints <= 1 {
         return None;
     }
-    let required = (total_ints
-        .saturating_mul(usize::try_from(spec.floor_per_mille.get()).unwrap_or(0)))
-    .div_ceil(1_000)
+    let required = usize::try_from(
+        u128::from(spec.floor_per_mille.get())
+            .saturating_mul(u128::try_from(total_ints).unwrap_or(u128::MAX))
+            .div_ceil(1_000_u128),
+    )
+    .unwrap_or(usize::MAX)
     .min(total_ints.saturating_sub(1));
-    if fixed_count < required {
-        soft_pool.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        for (_, col_id, val) in soft_pool {
-            if fixed_count >= required {
-                break;
-            }
-            if let Ok(fb) = domain::Bounds::fixed(val)
+    if tighten_fractionals && fixed_count < required && !extra_cands.is_empty() {
+        extra_cands.sort_by(|(ld, lc, lid, _), (rd, rc, rid, _)| {
+            ld.total_cmp(rd)
+                .then_with(|| rc.cmp(lc))
+                .then_with(|| lid.cmp(rid))
+        });
+        let need = required.saturating_sub(fixed_count);
+        for (_, _, col_id, target) in extra_cands.into_iter().take(need) {
+            if let Ok(fb) = domain::Bounds::fixed(target)
                 && let Some(slot) = updated.get_mut(col_id.slot())
             {
                 *slot = fb;
@@ -603,6 +820,54 @@ fn build_rens(
         }
     }
     if (fixed_count == 0 && tightened_count == 0) || fixed_count >= total_ints {
+        return None;
+    }
+
+    rebuild_with_bounds(spec.problem, &updated, &[], None)
+}
+
+fn build_fixing(
+    spec: &NeighborhoodSpec<'_>,
+    base_boxes: &[domain::Bounds],
+) -> Option<problem::MipProblem> {
+    let fixed = spec.fixed_assignments?;
+    if fixed.is_empty() {
+        return None;
+    }
+    let mut updated = base_boxes.to_vec();
+    let mut applied = 0_usize;
+    for &(col_id, val) in fixed {
+        let Some(col_def) = spec.problem.columns().get(col_id) else {
+            continue;
+        };
+        if col_def.integrality() != column::Integrality::Integer {
+            continue;
+        }
+        let b = updated.get(col_id.slot()).copied()?;
+        if b.is_fixed() {
+            continue;
+        }
+        let clamped = val.clamp(b.lower(), b.upper());
+        if let Ok(fb) = domain::Bounds::fixed(clamped)
+            && let Some(slot) = updated.get_mut(col_id.slot())
+        {
+            *slot = fb;
+            applied = applied.saturating_add(1);
+        }
+    }
+    if applied == 0 {
+        return None;
+    }
+    let remaining_ints = spec
+        .problem
+        .columns()
+        .iter()
+        .filter(|(cid, cdef)| {
+            cdef.integrality() == column::Integrality::Integer
+                && updated.get(cid.slot()).is_some_and(|b| !b.is_fixed())
+        })
+        .count();
+    if remaining_ints == 0 {
         return None;
     }
 
@@ -847,5 +1112,17 @@ mod tests {
         .with_params(cfg.heur.rins_floor_per_mille, 2, Some(4));
         let prox_out = runner.run_inline(&prox_spec, &cfg, 100_000, &mut clk, None);
         assert!(matches!(prox_out, submip::SubMipStepOutcome::Found { .. }));
+
+        // Fixing half the integer columns leaves a solvable residual child MIP.
+        let fixed = vec![(x0, 0), (x1, 1)];
+        let fix_spec = submip::NeighborhoodSpec::new(
+            &problem,
+            level::Id::new(0),
+            &[],
+            submip::SubMipKind::Fixing,
+        )
+        .with_fixed_assignments(Some(&fixed));
+        let fix_out = runner.run_inline(&fix_spec, &cfg, 100_000, &mut clk, None);
+        assert!(matches!(fix_out, submip::SubMipStepOutcome::Found { .. }));
     }
 }

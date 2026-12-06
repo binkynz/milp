@@ -107,13 +107,33 @@ pub fn solve_pure_lp(
         lp.restore_crossover(cross_snap);
     }
 
-    let pivot_cap = match cfg.work.work_limit {
-        Some(limit) => u32::try_from((limit / 64).max(1)).unwrap_or(u32::MAX),
-        None => u32::MAX,
-    };
     let cancel_atomic = req.cancel.map(clock::CancelToken::as_atomic);
     let lp_before = work_clock.spent_raw();
-    let lp_outcome = lp.solve_with_cancel(pivot_cap, &mut work_clock, cancel_atomic)?;
+    const PURE_LP_CHUNK_PIVOTS: u32 = 2_048;
+    let lp_outcome = loop {
+        if let Some(limit) = cfg.work.work_limit
+            && work_clock.spent_raw() >= limit
+        {
+            let mut tel =
+                telemetry::SearchTelemetry::new(cfg.work.family_weights(), cfg.heur.lp_floor);
+            let mut delta = telemetry::TelemetryDelta::new(clock::WorkerId::MAIN);
+            let lp_spent = work_clock.spent_raw().saturating_sub(lp_before);
+            delta.record_phase(telemetry::Phase::RootLp, lp_spent);
+            delta.node_lp_raw = lp_spent;
+            delta.clock_delta = Some(work_clock.take_delta());
+            tel.commit_barrier_epoch([delta], None, None);
+            return Ok(executive::LevelResult::new(
+                executive::LevelVerdict::Unknown,
+                executive::StopReason::WorkLimit,
+                tel,
+            ));
+        }
+        let chunk_out =
+            lp.solve_with_cancel(PURE_LP_CHUNK_PIVOTS, &mut work_clock, cancel_atomic)?;
+        if chunk_out.verdict() != lp_solver::LpVerdict::PivotLimit {
+            break chunk_out;
+        }
+    };
     let lp_spent = work_clock.spent_raw().saturating_sub(lp_before);
 
     let offset_rat = number::Rational::from(lvl.offset());

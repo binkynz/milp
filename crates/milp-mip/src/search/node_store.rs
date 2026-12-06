@@ -13,8 +13,8 @@
 //! - Tobias Achterberg (2007). Constraint Integer Programming. PhD thesis, Technische Universität
 //!   Berlin. Published by Cuvillier, Göttingen, 2009.
 
-use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::model::column;
 use milp_core::space::node as space_node;
@@ -33,6 +33,7 @@ const BASIS_WEIGHT_BYTES_PER_SLOT: u64 = 8;
 const PAUSED_TASK_BYTES: u64 = 96;
 
 /// Worker-strided deterministic node identifier `(worker, local_seq)`.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId {
     /// Logical worker that allocated this node (`WorkerId::MAIN` for coordinator root).
@@ -86,11 +87,24 @@ pub enum NodeStatus {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SelectionOrder {
-    /// Select open node minimizing exact lower bound (ties: shallower depth, canonical [`NodeId`]).
+    /// Select open node minimizing exact lower bound (ties: deeper depth, better estimate, canonical [`NodeId`]).
     #[default]
     BestBound,
-    /// Select deepest open node first under memory pressure (ties: smaller bound, canonical [`NodeId`]).
+    /// Select deepest open node first under memory pressure or plunging (ties: better estimate, smaller bound, canonical [`NodeId`]).
     SoftDfs,
+}
+
+/// Strategy override when popping a node from [`NodeStore`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PopStrategy {
+    /// Follow the store's active [`SelectionOrder`] policy.
+    #[default]
+    Policy,
+    /// Temporarily plunge deepest-first (best estimate) while updating memory-pressure policy cleanly.
+    Plunge,
+    /// Temporarily plunge deepest-first preferring upward (`up`) children when seeking a first incumbent.
+    PlungeUp,
 }
 
 /// Single branching/domain bound delta stored along a queued node's path.
@@ -253,6 +267,7 @@ impl PausedTask {
 }
 
 /// Deterministic worker-local sequence allocator for strided [`NodeId`] generation.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorkerNodeAllocator {
     worker: clock::WorkerId,
@@ -277,11 +292,88 @@ impl WorkerNodeAllocator {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct EstimateKey(f64);
+
+impl PartialEq for EstimateKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0) == Ordering::Equal
+    }
+}
+
+impl Eq for EstimateKey {}
+
+impl PartialOrd for EstimateKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for EstimateKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct BestBoundKey {
+    lower_bound: number::Rational,
+    depth: Reverse<u32>,
+    estimate: EstimateKey,
+    id: NodeId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SoftDfsKey {
+    depth: Reverse<u32>,
+    estimate: EstimateKey,
+    lower_bound: number::Rational,
+    id: Reverse<NodeId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PlungeUpKey {
+    depth: Reverse<u32>,
+    id: Reverse<NodeId>,
+    estimate: EstimateKey,
+    lower_bound: number::Rational,
+}
+
+fn best_bound_key(node: &NodeRecord) -> BestBoundKey {
+    BestBoundKey {
+        lower_bound: node.lower_bound.clone(),
+        depth: Reverse(node.depth),
+        estimate: EstimateKey(node.estimate),
+        id: node.id,
+    }
+}
+
+fn soft_dfs_key(node: &NodeRecord) -> SoftDfsKey {
+    SoftDfsKey {
+        depth: Reverse(node.depth),
+        estimate: EstimateKey(node.estimate),
+        lower_bound: node.lower_bound.clone(),
+        id: Reverse(node.id),
+    }
+}
+
+fn plunge_up_key(node: &NodeRecord) -> PlungeUpKey {
+    PlungeUpKey {
+        depth: Reverse(node.depth),
+        id: Reverse(node.id),
+        estimate: EstimateKey(node.estimate),
+        lower_bound: node.lower_bound.clone(),
+    }
+}
+
 /// Memory-aware open-node frontier and paused-task store conserving the global dual lower bound.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct NodeStore {
     frontier: BTreeMap<NodeId, NodeRecord>,
+    best_bound_idx: BTreeSet<BestBoundKey>,
+    soft_dfs_idx: BTreeSet<SoftDfsKey>,
+    plunge_up_idx: BTreeSet<PlungeUpKey>,
     active: BTreeMap<NodeId, NodeRecord>,
     paused: BTreeMap<clock::WorkerId, PausedTask>,
     order: SelectionOrder,
@@ -304,6 +396,9 @@ impl NodeStore {
     pub fn new() -> Self {
         Self {
             frontier: BTreeMap::new(),
+            best_bound_idx: BTreeSet::new(),
+            soft_dfs_idx: BTreeSet::new(),
+            plunge_up_idx: BTreeSet::new(),
             active: BTreeMap::new(),
             paused: BTreeMap::new(),
             order: SelectionOrder::BestBound,
@@ -378,9 +473,10 @@ impl NodeStore {
     /// Returns the minimum exact lower bound across all open frontier, active, and paused nodes.
     #[must_use]
     pub fn min_open_lower_bound(&self) -> Option<number::Rational> {
-        self.frontier
-            .values()
-            .map(|n| &n.lower_bound)
+        self.best_bound_idx
+            .first()
+            .map(|k| &k.lower_bound)
+            .into_iter()
             .chain(self.active.values().map(|n| &n.lower_bound))
             .chain(self.paused.values().map(|t| &t.lower_bound))
             .min()
@@ -405,9 +501,18 @@ impl NodeStore {
             node.basis = None;
         }
         let bytes = node.declared_bytes();
+        let b_key = best_bound_key(&node);
+        let d_key = soft_dfs_key(&node);
+        let u_key = plunge_up_key(&node);
         if let Some(prev) = self.frontier.insert(node.id, node) {
+            self.best_bound_idx.remove(&best_bound_key(&prev));
+            self.soft_dfs_idx.remove(&soft_dfs_key(&prev));
+            self.plunge_up_idx.remove(&plunge_up_key(&prev));
             self.sub_bytes(prev.declared_bytes());
         }
+        self.best_bound_idx.insert(b_key);
+        self.soft_dfs_idx.insert(d_key);
+        self.plunge_up_idx.insert(u_key);
         self.add_bytes(bytes);
         self.update_selection_order(memory);
     }
@@ -415,9 +520,26 @@ impl NodeStore {
     /// Pops the next frontier node according to [`Self::selection_order`], moving it into the
     /// active set and returning a clone.
     pub fn pop_next(&mut self, memory: &config::MemoryConfig) -> Option<NodeRecord> {
+        self.pop_next_with(memory, PopStrategy::Policy)
+    }
+
+    /// Pops the next frontier node using `strategy`, moving it into the active set and returning a
+    /// clone while keeping memory-pressure tracking current.
+    pub fn pop_next_with(
+        &mut self,
+        memory: &config::MemoryConfig,
+        strategy: PopStrategy,
+    ) -> Option<NodeRecord> {
         self.update_selection_order(memory);
-        let chosen_id = self.pick_next_id()?;
+        let chosen_id = match strategy {
+            PopStrategy::Policy => self.pick_next_id_with(self.order)?,
+            PopStrategy::Plunge => self.pick_next_id_with(SelectionOrder::SoftDfs)?,
+            PopStrategy::PlungeUp => self.plunge_up_idx.first().map(|k| k.id.0)?,
+        };
         let mut node = self.frontier.remove(&chosen_id)?;
+        self.best_bound_idx.remove(&best_bound_key(&node));
+        self.soft_dfs_idx.remove(&soft_dfs_key(&node));
+        self.plunge_up_idx.remove(&plunge_up_key(&node));
         node.status = NodeStatus::Active;
         let cloned = node.clone();
         self.active.insert(node.id, node);
@@ -428,10 +550,18 @@ impl NodeStore {
     /// Marks an active node as branched/fathomed and removes it from the active set, releasing its
     /// declared bytes.
     pub fn complete_active(&mut self, node_id: NodeId) -> Option<NodeRecord> {
+        let node = self.complete_active_deferred(node_id)?;
+        self.recompute_global_lb(None);
+
+        Some(node)
+    }
+
+    /// Removes a completed active node without recomputing `published_global_lb` yet (used inside
+    /// atomic epoch barrier reduction after all spawned/returned replacements are inserted).
+    pub(crate) fn complete_active_deferred(&mut self, node_id: NodeId) -> Option<NodeRecord> {
         let mut node = self.active.remove(&node_id)?;
         self.sub_bytes(node.declared_bytes());
         node.status = NodeStatus::Fathomed;
-        self.recompute_global_lb(None);
 
         Some(node)
     }
@@ -450,6 +580,11 @@ impl NodeStore {
 
     /// Registers or updates a paused intra-epoch task holding an open node across an epoch barrier.
     pub fn record_paused(&mut self, task: PausedTask) {
+        self.record_paused_deferred(task);
+        self.recompute_global_lb(None);
+    }
+
+    pub(crate) fn record_paused_deferred(&mut self, task: PausedTask) {
         if let Some(mut node) = self.active.remove(&task.node_id) {
             self.sub_bytes(node.declared_bytes());
             node.status = NodeStatus::Paused;
@@ -458,7 +593,41 @@ impl NodeStore {
             self.sub_bytes(prev.declared_bytes);
         }
         self.add_bytes(task.declared_bytes);
-        self.recompute_global_lb(None);
+    }
+
+    /// Moves a paused task back into the active set when resumed by a worker, conserving
+    /// `published_global_lb` without advancing it prematurely.
+    pub fn resume_paused(
+        &mut self,
+        worker: clock::WorkerId,
+        mut node: NodeRecord,
+    ) -> Option<PausedTask> {
+        let task = self.paused.remove(&worker)?;
+        self.sub_bytes(task.declared_bytes);
+        node.status = NodeStatus::Active;
+        let bytes = node.declared_bytes();
+        if let Some(prev) = self.active.insert(node.id, node) {
+            self.sub_bytes(prev.declared_bytes());
+        }
+        self.add_bytes(bytes);
+
+        Some(task)
+    }
+
+    /// Moves a paused task back into the open frontier (e.g., on restart or cancellation),
+    /// conserving `published_global_lb`.
+    pub fn return_paused_to_frontier(
+        &mut self,
+        worker: clock::WorkerId,
+        mut node: NodeRecord,
+        memory: &config::MemoryConfig,
+    ) -> Option<PausedTask> {
+        let task = self.paused.remove(&worker)?;
+        self.sub_bytes(task.declared_bytes);
+        node.status = NodeStatus::Frontier;
+        self.push_frontier(node, memory);
+
+        Some(task)
     }
 
     /// Clears and returns a worker's paused task when resumed or completed.
@@ -473,6 +642,16 @@ impl NodeStore {
     /// Prunes all frontier and paused nodes dominated by `cutoff`, returning the count pruned and
     /// conserving the global lower bound.
     pub fn prune_above(&mut self, cutoff: &number::Rational, prune_equal: bool) -> usize {
+        self.prune_above_collecting(cutoff, prune_equal).len()
+    }
+
+    /// Prunes all frontier and paused nodes dominated by `cutoff`, returning the pruned [`NodeId`]s
+    /// in deterministic order while conserving the global lower bound.
+    pub fn prune_above_collecting(
+        &mut self,
+        cutoff: &number::Rational,
+        prune_equal: bool,
+    ) -> Vec<NodeId> {
         let is_dominated = |lb: &number::Rational| -> bool {
             if prune_equal {
                 lb >= cutoff
@@ -481,17 +660,22 @@ impl NodeStore {
             }
         };
 
-        let drop_frontier: Vec<NodeId> = self
-            .frontier
+        let mut drop_frontier: Vec<NodeId> = self
+            .best_bound_idx
             .iter()
-            .filter(|(_, node)| is_dominated(&node.lower_bound))
-            .map(|(&id, _)| id)
+            .rev()
+            .take_while(|k| is_dominated(&k.lower_bound))
+            .map(|k| k.id)
             .collect();
-        let mut pruned = 0_usize;
+        drop_frontier.sort();
+        let mut pruned_ids = Vec::with_capacity(drop_frontier.len());
         for id in drop_frontier {
             if let Some(node) = self.frontier.remove(&id) {
+                self.best_bound_idx.remove(&best_bound_key(&node));
+                self.soft_dfs_idx.remove(&soft_dfs_key(&node));
+                self.plunge_up_idx.remove(&plunge_up_key(&node));
                 self.sub_bytes(node.declared_bytes());
-                pruned = pruned.saturating_add(1);
+                pruned_ids.push(id);
             }
         }
 
@@ -504,13 +688,13 @@ impl NodeStore {
         for w in drop_paused {
             if let Some(task) = self.paused.remove(&w) {
                 self.sub_bytes(task.declared_bytes);
-                pruned = pruned.saturating_add(1);
+                pruned_ids.push(task.node_id);
             }
         }
 
         self.recompute_global_lb(Some(cutoff));
 
-        pruned
+        pruned_ids
     }
 
     /// Recomputes and returns the conserved global lower bound using optional `incumbent_bound`
@@ -560,6 +744,9 @@ impl NodeStore {
                     .unwrap_or_else(number::Rational::zero);
 
                 self.frontier.clear();
+                self.best_bound_idx.clear();
+                self.soft_dfs_idx.clear();
+                self.plunge_up_idx.clear();
                 self.active.clear();
                 self.paused.clear();
                 self.tree_bytes = 0;
@@ -589,18 +776,10 @@ impl NodeStore {
         }
     }
 
-    fn pick_next_id(&self) -> Option<NodeId> {
-        match self.order {
-            SelectionOrder::BestBound => self
-                .frontier
-                .values()
-                .min_by(|a, b| compare_best_bound(a, b))
-                .map(|n| n.id),
-            SelectionOrder::SoftDfs => self
-                .frontier
-                .values()
-                .min_by(|a, b| compare_soft_dfs(a, b))
-                .map(|n| n.id),
+    fn pick_next_id_with(&self, order: SelectionOrder) -> Option<NodeId> {
+        match order {
+            SelectionOrder::BestBound => self.best_bound_idx.first().map(|k| k.id),
+            SelectionOrder::SoftDfs => self.soft_dfs_idx.first().map(|k| k.id.0),
         }
     }
 
@@ -638,9 +817,11 @@ impl NodeStore {
     }
 
     fn recompute_global_lb(&mut self, incumbent_bound: Option<&number::Rational>) {
-        let candidate = match self.min_open_lower_bound() {
-            Some(min_open) => Some(min_open),
-            None => incumbent_bound.cloned(),
+        let candidate = match (self.min_open_lower_bound(), incumbent_bound) {
+            (Some(min_open), Some(inc)) => Some(min_open.min(inc.clone())),
+            (Some(min_open), None) => Some(min_open),
+            (None, Some(inc)) => Some(inc.clone()),
+            (None, None) => None,
         };
         if let Some(next_lb) = candidate {
             let tighter = self
@@ -652,20 +833,6 @@ impl NodeStore {
             }
         }
     }
-}
-
-fn compare_best_bound(a: &NodeRecord, b: &NodeRecord) -> Ordering {
-    a.lower_bound
-        .cmp(&b.lower_bound)
-        .then_with(|| a.depth.cmp(&b.depth))
-        .then_with(|| a.id.cmp(&b.id))
-}
-
-fn compare_soft_dfs(a: &NodeRecord, b: &NodeRecord) -> Ordering {
-    b.depth
-        .cmp(&a.depth)
-        .then_with(|| a.lower_bound.cmp(&b.lower_bound))
-        .then_with(|| b.id.cmp(&a.id))
 }
 
 #[cfg(test)]
@@ -736,12 +903,12 @@ mod tests {
         let _ = &mut mem;
 
         let mut store = node_store::NodeStore::new();
-        for seq in 1..=5_u64 {
+        for seq in 1..=5_u32 {
             let n = node_store::NodeRecord::new(
-                node_store::NodeId::new(clock::WorkerId::MAIN, seq),
+                node_store::NodeId::new(clock::WorkerId::MAIN, u64::from(seq)),
                 number::Rational::from(i128::from(seq)),
-                seq as f64,
-                u32::try_from(seq).unwrap(),
+                f64::from(seq),
+                seq,
                 0,
                 space_node::Lineage::default(),
                 Vec::new(),

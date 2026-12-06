@@ -66,7 +66,12 @@ impl ParallelRow {
                     continue;
                 };
                 let mut merged_into_existing = false;
-                for &surv_slot in &survivors {
+                for &surv_slot in survivors.iter().take(32) {
+                    if scheduler::PresolveScheduler::flag_cancelled(cancel)
+                        || !scheduler.record_work(1).is_running()
+                    {
+                        return Ok(false);
+                    }
                     let Ok(s_idx) = usize::try_from(surv_slot) else {
                         continue;
                     };

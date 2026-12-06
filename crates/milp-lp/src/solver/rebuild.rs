@@ -4,12 +4,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use milp_core::{domain, invariant as core_invariant, raw};
+use milp_simplex::basis as simplex_basis;
 use milp_simplex::model::builder as simplex_builder;
 use milp_simplex::{
     bound as simplex_bound, column as simplex_column, engine as simplex_engine, row as simplex_row,
     term as simplex_term,
 };
 
+use crate::basis;
 use crate::solver;
 use crate::solver::{builder, direct, polish, row_scale, verify};
 
@@ -104,6 +106,50 @@ impl solver::LpSolver {
                 range: r.range,
             })
             .collect()
+    }
+
+    pub(crate) fn replace_objective_warm(
+        &mut self,
+        sense: raw::RawSense,
+        terms: impl IntoIterator<Item = (solver::Var, i64)>,
+    ) -> Result<(), solver::LpError> {
+        let raw_obj = builder::sum_lp_terms(self.cols.len(), terms)?;
+        let (costs_min, offset_min) = builder::sum_costs_min(self.cols.len(), sense, raw_obj, 0)?;
+
+        let prev_basis = self
+            .engine
+            .basis(basis::WeightRetention::Discard.to_simplex());
+        let mut statuses = Vec::with_capacity(self.cols.len().saturating_add(self.rows.len()));
+        for col in &self.cols {
+            statuses.push(
+                prev_basis
+                    .status(col.id)
+                    .unwrap_or(simplex_basis::Status::Lower),
+            );
+        }
+        for row in &self.rows {
+            statuses.push(
+                prev_basis
+                    .row_status(row.id)
+                    .unwrap_or(simplex_basis::Status::Basic),
+            );
+        }
+
+        let pending = self.pending_rows();
+        let (mut rebuilt_engine, rebuilt_cols, rebuilt_rows) =
+            build_engine_from_state(&self.user_bounds, &pending, &costs_min, 0, self.options)?;
+        let warm_opt =
+            simplex_basis::Snapshot::from_statuses(rebuilt_engine.model(), &statuses).ok();
+        if let Some(warm) = warm_opt {
+            let _ = rebuilt_engine.load(&warm);
+        }
+
+        self.sense = sense;
+        self.costs_min = costs_min;
+        self.offset_min = offset_min;
+        self.replace_engine(rebuilt_engine, rebuilt_cols, rebuilt_rows);
+
+        Ok(())
     }
 
     pub(crate) fn replace_engine(

@@ -143,15 +143,20 @@ pub struct CutConfig {
 
 impl Default for CutConfig {
     fn default() -> Self {
+        let family_bits = (1_u16 << cut::SeparatorSlot::Knapsack.index())
+            | (1_u16 << cut::SeparatorSlot::Mir.index())
+            | (1_u16 << cut::SeparatorSlot::Clique.index())
+            | (1_u16 << cut::SeparatorSlot::ZeroHalf.index())
+            | (1_u16 << cut::SeparatorSlot::Gomory.index());
         Self {
-            family_bits: (1_u16 << cut::SEPARATOR_COUNT) - 1,
+            family_bits,
             root_rounds: 16,
-            node_rounds: 4,
+            node_rounds: 1,
             node_max_depth: 8,
             node_min_processed: 8,
             work_cap_multiple: 2,
             work_cap_floor: 65_536,
-            gomory_candidates: 10,
+            gomory_candidates: 48,
             gomory_max_passes: 3,
             round_cap: 64,
             pool_capacity: 4_096,
@@ -244,7 +249,7 @@ impl Default for BranchConfig {
         Self {
             reliability: types::ReliabilityThreshold::DEFAULT,
             lookahead: types::LookaheadCap::DEFAULT,
-            lookahead_schedule: types::LookaheadSchedule::Fixed,
+            lookahead_schedule: types::LookaheadSchedule::DepthDecayed,
             strong_pivots: types::PivotCap::new(32)
                 .unwrap_or(types::PivotCap::new(0).unwrap_or_else(|_| unreachable_pivot())),
             min_probe_pivots: types::PivotCap::new(32).unwrap_or_else(|_| unreachable_pivot()),
@@ -346,7 +351,7 @@ impl Default for DiveConfig {
             root_sprint: types::FeatureSwitch::On,
             root_sprint_base: 131_072,
             root_sprint_factor: 1,
-            pump_mode: types::PumpMode::Feasibility,
+            pump_mode: types::PumpMode::Objective,
             pump_seat: types::PumpSeat::RootLp,
             pump_binary_rounds: 10_000,
             pump_integer_rounds: 2_000,
@@ -444,12 +449,12 @@ impl Default for HeurConfig {
             rins_enabled: types::FeatureSwitch::On,
             rins_floor_per_mille: types::PerMille::new(250).unwrap_or_default(),
             tree_rens_period: 8,
-            tree_rens_max_runs: 8,
+            tree_rens_max_runs: 3,
             local_branching_enabled: types::FeatureSwitch::On,
             local_branching_radius: 20,
             proximity_enabled: types::FeatureSwitch::On,
             breakout_enabled: types::FeatureSwitch::On,
-            submip_share_per_mille: types::PerMille::new(500).unwrap_or_default(),
+            submip_share_per_mille: types::PerMille::new(250).unwrap_or_default(),
             submip_max_grains: 128,
             submip_chunk_work: 16_384,
         }

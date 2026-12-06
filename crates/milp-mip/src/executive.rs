@@ -28,6 +28,7 @@ use milp_core::certificate::proof;
 use milp_core::model::{level, problem};
 use milp_core::space::hold;
 use milp_core::{clock, exec, invariant, raw, scale};
+use milp_cuts::cut;
 use milp_exact::number;
 use milp_lp::{basis, node as lp_node, solver as lp_solver};
 use milp_presolve::outcome as presolve_outcome;
@@ -136,7 +137,7 @@ pub enum ExecutiveError {
     Presolve(#[from] presolve_outcome::PresolveError),
     /// Error from `milp-cuts`.
     #[error("cut separation error: {0}")]
-    Cuts(#[from] milp_cuts::cut::CutError),
+    Cuts(#[from] cut::CutError),
     /// Error from parallel worker execution pool.
     #[error("execution pool error: {0}")]
     Exec(#[from] exec::ExecError),

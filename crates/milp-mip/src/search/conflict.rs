@@ -92,6 +92,41 @@ pub enum TrailReason {
     StrongProbe,
 }
 
+/// Origin classification of a column bound side inside [`DomainTrail`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BoundOrigin {
+    /// Exact finite bound derived from the problem or deterministic propagation/branching.
+    #[default]
+    Exact,
+    /// Power-of-two steering bound standing in for an unbounded (`Free`) endpoint.
+    Steered,
+}
+
+/// Exact-vs-steered origin state for the `(lower, upper)` endpoints of a column.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct BoxOrigin {
+    /// Origin of the lower bound.
+    pub lower: BoundOrigin,
+    /// Origin of the upper bound.
+    pub upper: BoundOrigin,
+}
+
+impl BoxOrigin {
+    /// Creates a [`BoxOrigin`] pair `(lower, upper)`.
+    #[must_use]
+    pub const fn new(lower: BoundOrigin, upper: BoundOrigin) -> Self {
+        Self { lower, upper }
+    }
+
+    /// Exact finite origin on both lower and upper sides.
+    pub const EXACT: Self = Self {
+        lower: BoundOrigin::Exact,
+        upper: BoundOrigin::Exact,
+    };
+}
+
 /// One reversible bound tightening entry on [`DomainTrail`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +137,8 @@ pub struct TrailEntry {
     pub side: domain::Side,
     /// Previous column bounds before tightening.
     pub previous: domain::Bounds,
+    /// Previous exact-vs-steered origin flags before tightening.
+    pub previous_origin: BoxOrigin,
     /// New bound value on `side`.
     pub new_value: i64,
     /// Decision depth (`0` at root).
@@ -110,6 +147,39 @@ pub struct TrailEntry {
     pub reason: TrailReason,
     /// Validity scope inherited by any clause resolving through this entry.
     pub validity: validity::Validity,
+}
+
+impl TrailEntry {
+    /// Creates a [`TrailEntry`] recording one reversible bound tightening.
+    #[must_use]
+    pub const fn new(
+        column: column::Id,
+        side: domain::Side,
+        previous: domain::Bounds,
+        new_value: i64,
+        depth: u32,
+        reason: TrailReason,
+        validity: validity::Validity,
+    ) -> Self {
+        Self {
+            column,
+            side,
+            previous,
+            previous_origin: BoxOrigin::new(BoundOrigin::Steered, BoundOrigin::Steered),
+            new_value,
+            depth,
+            reason,
+            validity,
+        }
+    }
+
+    /// Sets the [`BoxOrigin`] recorded prior to this tightening.
+    #[must_use]
+    pub const fn with_previous_origin(mut self, previous_origin: BoxOrigin) -> Self {
+        self.previous_origin = previous_origin;
+
+        self
+    }
 }
 
 /// Reversible checkpoint on [`DomainTrail`].
@@ -136,6 +206,7 @@ pub enum TightenOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DomainTrail {
     boxes: Vec<domain::Bounds>,
+    origins: Vec<BoxOrigin>,
     entries: Vec<TrailEntry>,
 }
 
@@ -143,33 +214,35 @@ impl DomainTrail {
     /// Initializes a domain trail from `problem`'s column domains (steered if free).
     #[must_use]
     pub fn from_problem(problem: &problem::MipProblem) -> Self {
-        let boxes = problem
-            .columns()
-            .iter()
-            .map(|(_, col)| {
-                let lo = match col.lower() {
-                    column::Side::Finite(v) => domain::Endpoint::Finite(v),
-                    column::Side::Free => domain::Endpoint::Free,
-                };
-                let hi = match col.upper() {
-                    column::Side::Finite(v) => domain::Endpoint::Finite(v),
-                    column::Side::Free => domain::Endpoint::Free,
-                };
-                domain::Bounds::steered(lo, hi).unwrap_or(domain::Bounds::ZERO)
-            })
-            .collect();
+        let mut boxes = Vec::with_capacity(problem.columns().len());
+        let mut origins = Vec::with_capacity(problem.columns().len());
+        for (_, col) in problem.columns().iter() {
+            let (lo, lo_orig) = match col.lower() {
+                column::Side::Finite(v) => (domain::Endpoint::Finite(v), BoundOrigin::Exact),
+                column::Side::Free => (domain::Endpoint::Free, BoundOrigin::Steered),
+            };
+            let (hi, hi_orig) = match col.upper() {
+                column::Side::Finite(v) => (domain::Endpoint::Finite(v), BoundOrigin::Exact),
+                column::Side::Free => (domain::Endpoint::Free, BoundOrigin::Steered),
+            };
+            boxes.push(domain::Bounds::steered(lo, hi).unwrap_or(domain::Bounds::ZERO));
+            origins.push(BoxOrigin::new(lo_orig, hi_orig));
+        }
 
         Self {
             boxes,
+            origins,
             entries: Vec::new(),
         }
     }
 
-    /// Initializes a domain trail directly from explicit column `boxes`.
+    /// Initializes a domain trail directly from explicit column `boxes` (all marked exact).
     #[must_use]
     pub fn from_bounds(boxes: Vec<domain::Bounds>) -> Self {
+        let origins = vec![BoxOrigin::EXACT; boxes.len()];
         Self {
             boxes,
+            origins,
             entries: Vec::new(),
         }
     }
@@ -184,6 +257,28 @@ impl DomainTrail {
     #[must_use]
     pub fn bounds(&self, col: column::Id) -> Option<domain::Bounds> {
         self.boxes.get(col.slot()).copied()
+    }
+
+    /// Returns exact-vs-steered origin flags for `col`.
+    #[must_use]
+    pub fn origin(&self, col: column::Id) -> Option<BoxOrigin> {
+        self.origins.get(col.slot()).copied()
+    }
+
+    /// Returns `true` when `col`'s lower bound is exact (not a free-variable steering bound).
+    #[must_use]
+    pub fn is_lower_exact(&self, col: column::Id) -> bool {
+        self.origins
+            .get(col.slot())
+            .is_some_and(|o| o.lower == BoundOrigin::Exact)
+    }
+
+    /// Returns `true` when `col`'s upper bound is exact (not a free-variable steering bound).
+    #[must_use]
+    pub fn is_upper_exact(&self, col: column::Id) -> bool {
+        self.origins
+            .get(col.slot())
+            .is_some_and(|o| o.upper == BoundOrigin::Exact)
     }
 
     /// Returns all active column boxes as a slice.
@@ -209,10 +304,13 @@ impl DomainTrail {
     /// Undoes all tightenings back to `mark`.
     pub fn undo(&mut self, mark: TrailMark) {
         while self.entries.len() > mark.len {
-            if let Some(entry) = self.entries.pop()
-                && let Some(slot) = self.boxes.get_mut(entry.column.slot())
-            {
-                *slot = entry.previous;
+            if let Some(entry) = self.entries.pop() {
+                if let Some(slot) = self.boxes.get_mut(entry.column.slot()) {
+                    *slot = entry.previous;
+                }
+                if let Some(slot) = self.origins.get_mut(entry.column.slot()) {
+                    *slot = entry.previous_origin;
+                }
             }
         }
     }
@@ -230,23 +328,33 @@ impl DomainTrail {
         let Some(cur) = self.boxes.get(col.slot()).copied() else {
             return TightenOutcome::Unchanged;
         };
-        let (new_lo, new_hi, changed) = match side {
+        let cur_origin = self
+            .origins
+            .get(col.slot())
+            .copied()
+            .unwrap_or(BoxOrigin::EXACT);
+        let (new_lo, new_hi, next_origin) = match side {
             domain::Side::Lower => {
-                if value <= cur.lower() {
+                if cur_origin.lower == BoundOrigin::Exact && value <= cur.lower() {
                     return TightenOutcome::Unchanged;
                 }
-                (value, cur.upper(), true)
+                (
+                    value.max(cur.lower()),
+                    cur.upper(),
+                    BoxOrigin::new(BoundOrigin::Exact, cur_origin.upper),
+                )
             }
             domain::Side::Upper => {
-                if value >= cur.upper() {
+                if cur_origin.upper == BoundOrigin::Exact && value >= cur.upper() {
                     return TightenOutcome::Unchanged;
                 }
-                (cur.lower(), value, true)
+                (
+                    cur.lower(),
+                    value.min(cur.upper()),
+                    BoxOrigin::new(cur_origin.lower, BoundOrigin::Exact),
+                )
             }
         };
-        if !changed {
-            return TightenOutcome::Unchanged;
-        }
         if new_lo > new_hi {
             return TightenOutcome::Empty;
         }
@@ -256,21 +364,31 @@ impl DomainTrail {
         if let Some(slot) = self.boxes.get_mut(col.slot()) {
             *slot = next;
         }
-        self.entries.push(TrailEntry {
-            column: col,
-            side,
-            previous: cur,
-            new_value: value,
-            depth,
-            reason,
-            validity: validity_scope,
-        });
+        if let Some(slot) = self.origins.get_mut(col.slot()) {
+            *slot = next_origin;
+        }
+        self.entries.push(
+            TrailEntry::new(
+                col,
+                side,
+                cur,
+                match side {
+                    domain::Side::Lower => new_lo,
+                    domain::Side::Upper => new_hi,
+                },
+                depth,
+                reason,
+                validity_scope,
+            )
+            .with_previous_origin(cur_origin),
+        );
 
         TightenOutcome::Tightened
     }
 }
 
 /// Atomic integer bound literal `x[column] >= value` or `x[column] <= value`.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Literal {
     /// Target integer column.
@@ -413,6 +531,30 @@ pub struct ConflictClause {
     pub validity: validity::Validity,
     watch0: usize,
     watch1: usize,
+}
+
+impl ConflictClause {
+    /// Creates a [`ConflictClause`] with watched indices initialized to `(0, 1)`.
+    #[must_use]
+    pub fn new(
+        id: ClauseId,
+        literals: Vec<Literal>,
+        lbd: u16,
+        activity: u64,
+        age: u64,
+        validity: validity::Validity,
+    ) -> Self {
+        Self {
+            id,
+            literals,
+            lbd,
+            activity,
+            age,
+            validity,
+            watch0: 0,
+            watch1: 1,
+        }
+    }
 }
 
 /// Result of propagating [`ConflictClauseStore`] over a [`DomainTrail`].
@@ -578,13 +720,37 @@ impl ConflictClauseStore {
         Some(id)
     }
 
+    /// Returns `true` when neither unit nor learned multi-literal clauses are stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.units.is_empty() && self.clauses.is_empty()
+    }
+
     /// Removes clauses whose validity no longer holds at `level` (for level transitions).
     pub fn drop_level(&mut self, level: level::Id) {
-        self.units.retain(|(_, _, val)| val.reach().holds_at(level));
+        self.retain_valid_with(|v| v.reach().holds_at(level));
+    }
+
+    /// Removes clauses and units whose [`validity::Validity`] fails `pred`, keeping `dedup`
+    /// synchronized for both non-unit clauses and unit clauses.
+    pub fn retain_valid_with<F>(&mut self, mut pred: F)
+    where
+        F: FnMut(validity::Validity) -> bool,
+    {
+        let mut kept_units = Vec::with_capacity(self.units.len());
+        for (id, lit, val) in self.units.drain(..) {
+            if pred(val) {
+                kept_units.push((id, lit, val));
+            } else {
+                self.dedup.remove(&[lit][..]);
+            }
+        }
+        self.units = kept_units;
+
         let drop_ids: Vec<ClauseId> = self
             .clauses
             .iter()
-            .filter(|(_, c)| !c.validity.reach().holds_at(level))
+            .filter(|(_, c)| !pred(c.validity))
             .map(|(&id, _)| id)
             .collect();
         for id in drop_ids {
@@ -625,7 +791,11 @@ impl ConflictClauseStore {
             let Some(bounds) = trail.bounds(lit.column) else {
                 continue;
             };
-            match lit.evaluate(bounds, true, true) {
+            match lit.evaluate(
+                bounds,
+                trail.is_lower_exact(lit.column),
+                trail.is_upper_exact(lit.column),
+            ) {
                 LiteralState::Satisfied => {}
                 LiteralState::Falsified => {
                     return ClausePropagationOutcome::Conflict { clause: id, steps };
@@ -703,12 +873,20 @@ impl ConflictClauseStore {
                 };
 
                 steps = steps.saturating_add(2);
-                let s0 = trail
-                    .bounds(lit0.column)
-                    .map_or(LiteralState::Open, |b| lit0.evaluate(b, true, true));
-                let s1 = trail
-                    .bounds(lit1.column)
-                    .map_or(LiteralState::Open, |b| lit1.evaluate(b, true, true));
+                let s0 = trail.bounds(lit0.column).map_or(LiteralState::Open, |b| {
+                    lit0.evaluate(
+                        b,
+                        trail.is_lower_exact(lit0.column),
+                        trail.is_upper_exact(lit0.column),
+                    )
+                });
+                let s1 = trail.bounds(lit1.column).map_or(LiteralState::Open, |b| {
+                    lit1.evaluate(
+                        b,
+                        trail.is_lower_exact(lit1.column),
+                        trail.is_upper_exact(lit1.column),
+                    )
+                });
                 if s0 == LiteralState::Satisfied || s1 == LiteralState::Satisfied {
                     continue;
                 }
@@ -727,7 +905,11 @@ impl ConflictClauseStore {
                         if let Some(cand) = clause.literals.get(idx).copied()
                             && let Some(b) = trail.bounds(cand.column)
                         {
-                            let st = cand.evaluate(b, true, true);
+                            let st = cand.evaluate(
+                                b,
+                                trail.is_lower_exact(cand.column),
+                                trail.is_upper_exact(cand.column),
+                            );
                             if st != LiteralState::Falsified {
                                 new_w0 = idx;
                                 new_s0 = st;
@@ -745,7 +927,11 @@ impl ConflictClauseStore {
                         if let Some(cand) = clause.literals.get(idx).copied()
                             && let Some(b) = trail.bounds(cand.column)
                         {
-                            let st = cand.evaluate(b, true, true);
+                            let st = cand.evaluate(
+                                b,
+                                trail.is_lower_exact(cand.column),
+                                trail.is_upper_exact(cand.column),
+                            );
                             if st != LiteralState::Falsified {
                                 new_w1 = idx;
                                 new_s1 = st;
@@ -951,6 +1137,18 @@ pub struct LearnedConflictRow {
     pub validity: validity::Validity,
 }
 
+impl LearnedConflictRow {
+    /// Creates a [`LearnedConflictRow`].
+    #[must_use]
+    pub fn new(terms: Vec<(column::Id, i64)>, upper: i64, validity: validity::Validity) -> Self {
+        Self {
+            terms,
+            upper,
+            validity,
+        }
+    }
+}
+
 /// Seed conflict handed to 1-UIP resolution.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -975,6 +1173,24 @@ pub struct ResolutionOutcome {
     pub lbd: u16,
     /// Deterministic resolution steps taken.
     pub steps: usize,
+}
+
+impl ResolutionOutcome {
+    /// Creates a [`ResolutionOutcome`].
+    #[must_use]
+    pub fn new(
+        learned_clause: Option<ClauseId>,
+        learned_columns: Vec<column::Id>,
+        lbd: u16,
+        steps: usize,
+    ) -> Self {
+        Self {
+            learned_clause,
+            learned_columns,
+            lbd,
+            steps,
+        }
+    }
 }
 
 /// Stateless exact conflict analysis helpers (Farkas extraction, 1-UIP resolution, and
@@ -1034,10 +1250,11 @@ impl ConflictAnalyzer {
                 continue;
             }
             let (lo, hi) = row_def.bounds();
-            let row_rhs = if int_mult.is_positive() { hi? } else { lo? };
-            rhs += &int_mult * BigInt::from(row_rhs);
+            let row_rhs = if int_mult.is_positive() { lo? } else { hi? };
+            let neg_mult = -int_mult;
+            rhs += &neg_mult * BigInt::from(row_rhs);
             for &(col, coeff) in row_def.terms() {
-                let delta = &int_mult * BigInt::from(coeff);
+                let delta = &neg_mult * BigInt::from(coeff);
                 let entry = acc.entry(col).or_insert_with(|| BigInt::from(0_i64));
                 *entry += delta;
             }
@@ -1198,6 +1415,12 @@ impl ConflictAnalyzer {
         let mut steps = 0_usize;
         let mut cursor = entries.len();
         let mut sim_boxes = trail.all_bounds().to_vec();
+        let mut sim_origins: Vec<BoxOrigin> = (0..trail.num_columns())
+            .map(|slot| {
+                let col = column::Id::new(u32::try_from(slot).unwrap_or(u32::MAX));
+                trail.origin(col).unwrap_or(BoxOrigin::EXACT)
+            })
+            .collect();
 
         while count_at_current_depth(&premises, entries, level_start) > 1
             && cursor > level_start
@@ -1210,13 +1433,22 @@ impl ConflictAnalyzer {
             if let Some(slot) = sim_boxes.get_mut(item.column.slot()) {
                 *slot = item.previous;
             }
+            if let Some(slot) = sim_origins.get_mut(item.column.slot()) {
+                *slot = item.previous_origin;
+            }
 
             let Some(&req_val) = premises.get(&(item.column, item.side)) else {
                 continue;
             };
             let met_before = match item.side {
-                domain::Side::Lower => item.previous.lower() >= req_val,
-                domain::Side::Upper => item.previous.upper() <= req_val,
+                domain::Side::Lower => {
+                    item.previous_origin.lower == BoundOrigin::Exact
+                        && item.previous.lower() >= req_val
+                }
+                domain::Side::Upper => {
+                    item.previous_origin.upper == BoundOrigin::Exact
+                        && item.previous.upper() <= req_val
+                }
             };
             let met_after = match item.side {
                 domain::Side::Lower => item.new_value >= req_val,
@@ -1232,12 +1464,20 @@ impl ConflictAnalyzer {
             let resolved = match item.reason {
                 TrailReason::Propagation { row: r_id } => {
                     if let Some(r_def) = problem.rows().get(r_id) {
+                        let is_target_int = problem
+                            .columns()
+                            .get(item.column)
+                            .is_some_and(|c| c.integrality() == column::Integrality::Integer);
                         explain_row_implication(
                             r_def,
                             &sim_boxes,
-                            item.column,
-                            item.side,
-                            req_val,
+                            &sim_origins,
+                            RowTarget {
+                                column: item.column,
+                                side: item.side,
+                                value: req_val,
+                                is_int: is_target_int,
+                            },
                             &mut antecedent_premises,
                         )
                     } else {
@@ -1247,16 +1487,24 @@ impl ConflictAnalyzer {
                 TrailReason::Clause { id: cid } => {
                     if let Some(clause) = clauses.get(cid) {
                         if let Some(joined) = scope.join(clause.validity) {
-                            scope = joined;
+                            let mut all_negated = true;
                             for &lit in &clause.literals {
                                 if lit.column == item.column && lit.side == item.side {
                                     continue;
                                 }
                                 if let Some(neg) = lit.negated() {
                                     insert_premise(&mut antecedent_premises, neg);
+                                } else {
+                                    all_negated = false;
+                                    break;
                                 }
                             }
-                            true
+                            if all_negated {
+                                scope = joined;
+                                true
+                            } else {
+                                false
+                            }
                         } else {
                             false
                         }
@@ -1305,7 +1553,15 @@ impl ConflictAnalyzer {
                 let Some(val) = premises.get(&key).copied() else {
                     continue;
                 };
-                if is_redundant_clause_premise(key, val, entries, level_start, clauses, &premises) {
+                if is_redundant_clause_premise(
+                    Literal::new(key.0, key.1, val),
+                    entries,
+                    level_start,
+                    clauses,
+                    &premises,
+                    &mut scope,
+                    level,
+                ) {
                     premises.remove(&key);
                 }
             }
@@ -1366,15 +1622,21 @@ impl ConflictAnalyzer {
 
         let mut least = 0_i128;
         for &(col, coeff) in terms {
+            if coeff == 0 {
+                continue;
+            }
             let Some(b) = trail.bounds(col) else {
                 return TightenOutcome::Unchanged;
             };
-            let contrib = if coeff >= 0 {
-                i128::from(coeff).checked_mul(i128::from(b.lower()))
+            let (bound_val, exact) = if coeff > 0 {
+                (b.lower(), trail.is_lower_exact(col))
             } else {
-                i128::from(coeff).checked_mul(i128::from(b.upper()))
+                (b.upper(), trail.is_upper_exact(col))
             };
-            let Some(c_val) = contrib else {
+            if !exact {
+                return TightenOutcome::Unchanged;
+            }
+            let Some(c_val) = i128::from(coeff).checked_mul(i128::from(bound_val)) else {
                 return TightenOutcome::Unchanged;
             };
             let Some(next) = least.checked_add(c_val) else {
@@ -1525,13 +1787,16 @@ fn premise_depth(col: column::Id, side: domain::Side, val: i64, entries: &[Trail
 }
 
 fn is_redundant_clause_premise(
-    key: (column::Id, domain::Side),
-    val: i64,
+    target: Literal,
     entries: &[TrailEntry],
     level_start: usize,
     clauses: &ConflictClauseStore,
     premises: &BTreeMap<(column::Id, domain::Side), i64>,
+    scope: &mut validity::Validity,
+    level: level::Id,
 ) -> bool {
+    let key = (target.column, target.side);
+    let val = target.value;
     let Some(slice) = entries.get(..level_start) else {
         return false;
     };
@@ -1549,7 +1814,16 @@ fn is_redundant_clause_premise(
         if let TrailReason::Clause { id } = entry.reason
             && let Some(clause) = clauses.get(id)
         {
-            return clause.literals.iter().all(|lit| {
+            let Some(joined) = scope
+                .join(clause.validity)
+                .and_then(|s| s.join(entry.validity))
+            else {
+                return false;
+            };
+            if !joined.reach().holds_at(level) {
+                return false;
+            }
+            let redundant = clause.literals.iter().all(|lit| {
                 if lit.column == key.0 && lit.side == key.1 {
                     return true;
                 }
@@ -1560,6 +1834,11 @@ fn is_redundant_clause_premise(
                         domain::Side::Upper => pv <= neg.value,
                     })
             });
+            if redundant {
+                *scope = joined;
+                return true;
+            }
+            return false;
         }
         return false;
     }
@@ -1577,11 +1856,22 @@ fn explain_row_contradiction(
         let mut min_act = 0_i128;
         let mut ok = true;
         for &(col, coeff) in row_def.terms() {
+            if coeff == 0 {
+                continue;
+            }
             let Some(b) = trail.bounds(col) else {
                 ok = false;
                 break;
             };
-            let v = if coeff >= 0 { b.lower() } else { b.upper() };
+            let (v, exact) = if coeff > 0 {
+                (b.lower(), trail.is_lower_exact(col))
+            } else {
+                (b.upper(), trail.is_upper_exact(col))
+            };
+            if !exact {
+                ok = false;
+                break;
+            }
             if let Some(p) = i128::from(coeff).checked_mul(i128::from(v))
                 && let Some(sum) = min_act.checked_add(p)
             {
@@ -1593,8 +1883,10 @@ fn explain_row_contradiction(
         }
         if ok && min_act > i128::from(upper) {
             for &(col, coeff) in row_def.terms() {
-                if let Some(b) = trail.bounds(col) {
-                    if coeff >= 0 {
+                if coeff != 0
+                    && let Some(b) = trail.bounds(col)
+                {
+                    if coeff > 0 {
                         insert_premise(out, Literal::new(col, domain::Side::Lower, b.lower()));
                     } else {
                         insert_premise(out, Literal::new(col, domain::Side::Upper, b.upper()));
@@ -1608,11 +1900,22 @@ fn explain_row_contradiction(
         let mut max_act = 0_i128;
         let mut ok = true;
         for &(col, coeff) in row_def.terms() {
+            if coeff == 0 {
+                continue;
+            }
             let Some(b) = trail.bounds(col) else {
                 ok = false;
                 break;
             };
-            let v = if coeff >= 0 { b.upper() } else { b.lower() };
+            let (v, exact) = if coeff > 0 {
+                (b.upper(), trail.is_upper_exact(col))
+            } else {
+                (b.lower(), trail.is_lower_exact(col))
+            };
+            if !exact {
+                ok = false;
+                break;
+            }
             if let Some(p) = i128::from(coeff).checked_mul(i128::from(v))
                 && let Some(sum) = max_act.checked_add(p)
             {
@@ -1624,8 +1927,10 @@ fn explain_row_contradiction(
         }
         if ok && max_act < i128::from(lower) {
             for &(col, coeff) in row_def.terms() {
-                if let Some(b) = trail.bounds(col) {
-                    if coeff >= 0 {
+                if coeff != 0
+                    && let Some(b) = trail.bounds(col)
+                {
+                    if coeff > 0 {
                         insert_premise(out, Literal::new(col, domain::Side::Upper, b.upper()));
                     } else {
                         insert_premise(out, Literal::new(col, domain::Side::Lower, b.lower()));
@@ -1639,32 +1944,176 @@ fn explain_row_contradiction(
     false
 }
 
+struct RowTarget {
+    column: column::Id,
+    side: domain::Side,
+    value: i64,
+    is_int: bool,
+}
+
 fn explain_row_implication(
     row_def: &row::Row,
     boxes: &[domain::Bounds],
-    target_col: column::Id,
-    _target_side: domain::Side,
-    _target_val: i64,
+    origins: &[BoxOrigin],
+    target: RowTarget,
     out: &mut BTreeMap<(column::Id, domain::Side), i64>,
 ) -> bool {
-    let mut found_target = false;
-    for &(col, coeff) in row_def.terms() {
-        if col == target_col {
-            found_target = true;
-            continue;
+    let target_col = target.column;
+    let target_side = target.side;
+    let target_val = target.value;
+    let is_target_int = target.is_int;
+    let target_coeff = row_def
+        .terms()
+        .iter()
+        .find(|&&(c, coeff)| c == target_col && coeff != 0)
+        .map(|&(_, coeff)| coeff);
+    let Some(a_t) = target_coeff else {
+        return false;
+    };
+    let (lo, hi) = row_def.bounds();
+
+    // Check upper row: sum a_j x_j <= upper.
+    let upper_matches_side = matches!(
+        (target_side, a_t > 0),
+        (domain::Side::Upper, true) | (domain::Side::Lower, false)
+    );
+    if upper_matches_side && let Some(upper) = hi {
+        let mut min_other = 0_i128;
+        let mut ok = true;
+        for &(col, coeff) in row_def.terms() {
+            if col == target_col || coeff == 0 {
+                continue;
+            }
+            let (Some(b), Some(orig)) = (
+                boxes.get(col.slot()).copied(),
+                origins.get(col.slot()).copied(),
+            ) else {
+                ok = false;
+                break;
+            };
+            let (v, exact) = if coeff > 0 {
+                (b.lower(), orig.lower == BoundOrigin::Exact)
+            } else {
+                (b.upper(), orig.upper == BoundOrigin::Exact)
+            };
+            if !exact {
+                ok = false;
+                break;
+            }
+            if let Some(p) = i128::from(coeff).checked_mul(i128::from(v))
+                && let Some(sum) = min_other.checked_add(p)
+            {
+                min_other = sum;
+            } else {
+                ok = false;
+                break;
+            }
         }
-        let Some(b) = boxes.get(col.slot()).copied() else {
-            return false;
-        };
-        if coeff > 0 {
-            insert_premise(out, Literal::new(col, domain::Side::Lower, b.lower()));
-        } else if coeff < 0 {
-            insert_premise(out, Literal::new(col, domain::Side::Upper, b.upper()));
+        if ok {
+            let proves = if is_target_int {
+                let adj = match target_side {
+                    domain::Side::Upper => i128::from(target_val).checked_add(1),
+                    domain::Side::Lower => i128::from(target_val).checked_sub(1),
+                };
+                adj.and_then(|v| i128::from(a_t).checked_mul(v))
+                    .and_then(|t| min_other.checked_add(t))
+                    .is_some_and(|lhs| lhs > i128::from(upper))
+            } else {
+                i128::from(a_t)
+                    .checked_mul(i128::from(target_val))
+                    .and_then(|t| min_other.checked_add(t))
+                    .is_some_and(|lhs| lhs >= i128::from(upper))
+            };
+            if proves {
+                for &(col, coeff) in row_def.terms() {
+                    if col == target_col || coeff == 0 {
+                        continue;
+                    }
+                    if let Some(b) = boxes.get(col.slot()).copied() {
+                        if coeff > 0 {
+                            insert_premise(out, Literal::new(col, domain::Side::Lower, b.lower()));
+                        } else {
+                            insert_premise(out, Literal::new(col, domain::Side::Upper, b.upper()));
+                        }
+                    }
+                }
+                let _ = Ordering::Equal;
+                return true;
+            }
         }
     }
-    let _ = Ordering::Equal;
 
-    found_target
+    // Check lower row: sum a_j x_j >= lower.
+    let lower_matches_side = matches!(
+        (target_side, a_t > 0),
+        (domain::Side::Lower, true) | (domain::Side::Upper, false)
+    );
+    if lower_matches_side && let Some(lower) = lo {
+        let mut max_other = 0_i128;
+        let mut ok = true;
+        for &(col, coeff) in row_def.terms() {
+            if col == target_col || coeff == 0 {
+                continue;
+            }
+            let (Some(b), Some(orig)) = (
+                boxes.get(col.slot()).copied(),
+                origins.get(col.slot()).copied(),
+            ) else {
+                ok = false;
+                break;
+            };
+            let (v, exact) = if coeff > 0 {
+                (b.upper(), orig.upper == BoundOrigin::Exact)
+            } else {
+                (b.lower(), orig.lower == BoundOrigin::Exact)
+            };
+            if !exact {
+                ok = false;
+                break;
+            }
+            if let Some(p) = i128::from(coeff).checked_mul(i128::from(v))
+                && let Some(sum) = max_other.checked_add(p)
+            {
+                max_other = sum;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let proves = if is_target_int {
+                let adj = match target_side {
+                    domain::Side::Upper => i128::from(target_val).checked_add(1),
+                    domain::Side::Lower => i128::from(target_val).checked_sub(1),
+                };
+                adj.and_then(|v| i128::from(a_t).checked_mul(v))
+                    .and_then(|t| max_other.checked_add(t))
+                    .is_some_and(|lhs| lhs < i128::from(lower))
+            } else {
+                i128::from(a_t)
+                    .checked_mul(i128::from(target_val))
+                    .and_then(|t| max_other.checked_add(t))
+                    .is_some_and(|lhs| lhs <= i128::from(lower))
+            };
+            if proves {
+                for &(col, coeff) in row_def.terms() {
+                    if col == target_col || coeff == 0 {
+                        continue;
+                    }
+                    if let Some(b) = boxes.get(col.slot()).copied() {
+                        if coeff > 0 {
+                            insert_premise(out, Literal::new(col, domain::Side::Upper, b.upper()));
+                        } else {
+                            insert_premise(out, Literal::new(col, domain::Side::Lower, b.lower()));
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 fn gcd_bigint(a: &BigInt, b: &BigInt) -> BigInt {
@@ -1691,9 +2140,12 @@ fn floor_div_bigint(a: &BigInt, b: &BigInt) -> BigInt {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::sync::Arc;
 
     use milp_core::model::{builder, column, level, row};
+    use milp_core::space::node as space_node;
     use milp_core::{clock, domain};
+    use milp_lp::{node as lp_node, solver as lp_solver};
 
     use crate::search::conflict;
 
@@ -1816,12 +2268,19 @@ mod tests {
         let mut b = builder::Builder::new();
         let x = b.add_column(column::Column::binary().unwrap()).unwrap();
         let y = b.add_column(column::Column::binary().unwrap()).unwrap();
-        // x + y <= 1
+        // x - y <= 0 (so x >= 1 implies y >= 1) and x + y <= 1 (conflict when x >= 1, y >= 1)
         let r0 = b
+            .add_row(row::Row::at_most(
+                vec![(x, 1), (y, -1)],
+                0,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+        let r1 = b
             .add_row(row::Row::at_most(
                 vec![(x, 1), (y, 1)],
                 1,
-                row::Origin::Model(row::Tag::new(0)),
+                row::Origin::Model(row::Tag::new(1)),
             ))
             .unwrap();
         let obj = b.objective(vec![(x, -1), (y, -1)]).unwrap();
@@ -1854,17 +2313,131 @@ mod tests {
             conflict::TrailReason::Propagation { row: r0 },
             problem.validity(),
         );
-        // Contradiction on row r0: x >= 1 & y >= 1 violates x + y <= 1.
+        // Contradiction on row r1: x >= 1 & y >= 1 violates x + y <= 1; resolving y >= 1 via r0
+        // yields unit clause x <= 0.
         let res = conflict::ConflictAnalyzer::resolve_1uip(
             &problem,
             &trail,
-            conflict::ConflictSeed::Row(r0),
+            conflict::ConflictSeed::Row(r1),
+            1,
+            level::Id::new(0),
+            &mut store,
+            &BTreeSet::new(),
+        );
+        let cid = res.learned_clause.unwrap();
+        assert_eq!(store.unit_count(), 1);
+        assert_eq!(
+            store.units().first().map(|(id, lit, _)| (*id, *lit)),
+            Some((cid, conflict::Literal::new(x, domain::Side::Upper, 0)))
+        );
+    }
+
+    #[test]
+    fn farkas_signs_and_unjustified_row_implication_fail_closed() {
+        let mut b = builder::Builder::new();
+        let x = b.add_column(column::Column::binary().unwrap()).unwrap();
+        let y = b.add_column(column::Column::binary().unwrap()).unwrap();
+        // z has lower bound 0 and Free upper bound so its upper origin starts Steered.
+        let z = b
+            .add_column(
+                column::Column::sided(
+                    column::Side::Finite(0),
+                    column::Side::Free,
+                    column::Integrality::Continuous,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let r_upper = b
+            .add_row(row::Row::at_most(
+                vec![(x, 1), (y, 1)],
+                1,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+        let _r_lower = b
+            .add_row(row::Row::at_least(
+                vec![(x, 2), (y, 2)],
+                3,
+                row::Origin::Model(row::Tag::new(1)),
+            ))
+            .unwrap();
+        let obj = b.objective(vec![(x, 1)]).unwrap();
+        b.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let problem = b.build();
+
+        let trail = conflict::DomainTrail::from_problem(&problem);
+        assert!(!trail.is_upper_exact(z));
+        assert!(trail.is_lower_exact(z));
+
+        // Bogus propagation reason: r_upper (x + y <= 1) cannot imply y >= 1.
+        let mut bogus_trail = trail.clone();
+        bogus_trail.tighten(
+            x,
+            domain::Side::Lower,
+            1,
+            1,
+            conflict::TrailReason::Branch,
+            problem.validity(),
+        );
+        bogus_trail.tighten(
+            y,
+            domain::Side::Lower,
+            1,
+            1,
+            conflict::TrailReason::Propagation { row: r_upper },
+            problem.validity(),
+        );
+        let mut store = conflict::ConflictClauseStore::default();
+        let res = conflict::ConflictAnalyzer::resolve_1uip(
+            &problem,
+            &bogus_trail,
+            conflict::ConflictSeed::Row(r_upper),
             1,
             level::Id::new(0),
             &mut store,
             &BTreeSet::new(),
         );
         assert!(res.learned_clause.is_some());
-        assert_eq!(store.unit_count(), 1);
+        // Must retain both (x <= 0) and (y <= 0) because r_upper did NOT explain y >= 1.
+        assert_eq!(store.unit_count(), 0);
+        assert_eq!(store.clause_count(), 1);
+
+        // Real LP Farkas certificate on x + y <= 1 & x + y >= 3 verifies analyze_farkas signs.
+        let mut nlp =
+            lp_node::NodeLp::new(Arc::new(problem.clone()), lp_solver::LpOptions::default())
+                .unwrap();
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let out = nlp
+            .solve_with_cancel(lp_node::NodeSolveRequest::default(), &mut clk, None)
+            .unwrap();
+        let lp_node::NodeOutcome::Infeasible { farkas } = out else {
+            panic!("expected infeasible LP with Farkas certificate");
+        };
+        if let Some((row, _cols)) = conflict::ConflictAnalyzer::analyze_farkas(
+            &farkas,
+            &problem,
+            level::Id::new(0),
+            &space_node::Lineage::default(),
+            16,
+        ) {
+            // Valid learned <= row cannot hold at (0,0,0) if constant contradicts, or must be
+            // satisfied by every feasible point (here none). Specifically rhs must be < 0 since all
+            // coeffs sum to 0 when x+y cancelled between x+y<=1 and x+y>=3!
+            assert!(
+                row.terms.is_empty() && row.upper < 0,
+                "expected infeasible Farkas combination 0 <= {}, got {:?}",
+                row.upper,
+                row.terms
+            );
+        }
     }
 }

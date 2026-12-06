@@ -11,6 +11,7 @@ use milp_core::model::{column, problem};
 use milp_core::space::{acceptor, validity};
 use milp_core::{clock, domain};
 use milp_cuts::pool;
+use milp_lp::structure;
 use milp_presolve::{outcome as presolve_outcome, postsolve, primal, scheduler as presolve_sched};
 
 use crate::config;
@@ -121,6 +122,7 @@ pub fn execute_restart(
             let Some(tightened_orig) = apply_lifted_fixings(ctx, &shared.global_fixings) else {
                 return RestartOutcome::ProvenInfeasible { presolve_raw: 0 };
             };
+            let tightened_orig_arc = Arc::new(tightened_orig);
 
             let (new_prob, new_postsolve, new_structure) =
                 if cfg.presolve.enabled.is_on() && !cfg.certified.is_on() {
@@ -129,13 +131,13 @@ pub fn execute_restart(
                         let mut sched =
                             presolve_sched::PresolveScheduler::new(&mut work_clock, cancel_atom);
                         let no_hold = primal::NoHold::new();
-                        let acceptance = if tightened_orig.families().is_empty() {
+                        let acceptance = if tightened_orig_arc.families().is_empty() {
                             acceptor::Acceptance::Every
                         } else {
                             acceptor::Acceptance::Refusing
                         };
                         match primal::Presolve::run_scheduled(
-                            &tightened_orig,
+                            &tightened_orig_arc,
                             pset,
                             &no_hold,
                             acceptance,
@@ -155,29 +157,29 @@ pub fn execute_restart(
                             presolve_outcome::Outcome::Unchanged(_)
                             | presolve_outcome::Outcome::Stopped { .. }
                             | _ => (
-                                Arc::new(tightened_orig),
+                                Arc::clone(&tightened_orig_arc),
                                 Arc::new(postsolve::Postsolve::identity()),
-                                milp_lp::structure::Structure::new(),
+                                structure::Structure::new(),
                             ),
                         }
                     } else {
                         (
-                            Arc::new(tightened_orig),
+                            Arc::clone(&tightened_orig_arc),
                             Arc::new(postsolve::Postsolve::identity()),
-                            milp_lp::structure::Structure::new(),
+                            structure::Structure::new(),
                         )
                     }
                 } else {
                     (
-                        Arc::new(tightened_orig),
+                        Arc::clone(&tightened_orig_arc),
                         Arc::new(postsolve::Postsolve::identity()),
-                        milp_lp::structure::Structure::new(),
+                        structure::Structure::new(),
                     )
                 };
 
             let mut new_ctx = state::LevelContext::new(
                 new_prob,
-                Arc::clone(&ctx.original_problem),
+                tightened_orig_arc,
                 new_postsolve,
                 &new_structure,
                 ctx.active_level,

@@ -108,6 +108,56 @@ impl solver::LpSolver {
         self.solve_with_cancel(max_pivots, &mut clock, None)
     }
 
+    /// Solves the current LP warm-started from the active basis strictly for steering primal
+    /// `f64` values (skipping exact certificate construction and basis verification), returning
+    /// `None` if proven infeasible or cancelled without a primal iterate.
+    pub fn solve_steered_primals(
+        &mut self,
+        max_pivots: u32,
+        clock: &mut clock::WorkClock,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<Vec<f64>>, solver::LpError> {
+        let before = self.engine.counters();
+        let req = simplex_solve::Request {
+            budget: simplex_solve::Budget {
+                pivots: simplex_solve::Pivots::new(max_pivots),
+            },
+            cutoff: None,
+            bound: simplex_solve::Bound::Asked,
+        };
+        let primals_res: Result<Option<Vec<f64>>, solver::LpError> =
+            match self.engine.solve_with_cancel(req, cancel) {
+                Err(_) => Err(solver::LpError::Invariant(core_invariant::Error::new(
+                    &"milp_lp::solver::solve_steered",
+                ))),
+                Ok(simplex_outcome::Outcome::Infeasible(_)) => Ok(None),
+                Ok(simplex_outcome::Outcome::Optimal(view)) => {
+                    let mut primals = Vec::with_capacity(self.cols.len());
+                    for meta in &self.cols {
+                        primals.push(view.value(meta.id).unwrap_or(0.0));
+                    }
+
+                    Ok(Some(primals))
+                }
+                Ok(simplex_outcome::Outcome::Cutoff(_) | simplex_outcome::Outcome::Unsolved(_)) => {
+                    if let Some(iter) = self.engine.iterate() {
+                        let mut primals = Vec::with_capacity(self.cols.len());
+                        for meta in &self.cols {
+                            primals.push(iter.value(meta.id).unwrap_or(0.0));
+                        }
+
+                        Ok(Some(primals))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            };
+        let after = self.engine.counters();
+        polish::record_counters(clock, before, after);
+
+        primals_res
+    }
+
     /// Solves the current LP warm-started from the active basis while updating `clock` and
     /// polling `cancel`.
     pub fn solve_with_cancel(

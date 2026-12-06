@@ -55,10 +55,20 @@ impl Parallel {
                 continue;
             }
             let mut remaining = group;
+            let mut pair_scans = 0_usize;
             while let Some(seed) = remaining.first().copied() {
+                if pair_scans >= 4_096 {
+                    break;
+                }
                 let mut matched = vec![seed];
                 let mut next_rem = Vec::new();
                 for &col_slot in remaining.iter().skip(1) {
+                    if scheduler::PresolveScheduler::flag_cancelled(cancel)
+                        || !scheduler.record_work(1).is_running()
+                    {
+                        return Ok(false);
+                    }
+                    pair_scans = pair_scans.saturating_add(1);
                     if Self::columns_match(working, &tie_entries, seed, col_slot) {
                         matched.push(col_slot);
                     } else {

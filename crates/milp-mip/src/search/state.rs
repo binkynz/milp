@@ -13,9 +13,10 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use num_bigint::BigInt;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
-use milp_core::model::{column, level, problem, row, value};
+use milp_core::model::{column, level, problem, value};
 use milp_core::space::{hold, solution, validity};
 use milp_core::{clock, domain, raw, scale};
 use milp_cuts::{cut, pool, scheduler};
@@ -25,6 +26,7 @@ use milp_presolve::postsolve;
 
 use crate::candidate;
 use crate::config;
+use crate::lex::{component, holds};
 use crate::search::{branch, conflict, node_store};
 use crate::telemetry;
 
@@ -70,21 +72,52 @@ impl LevelCutoffConfig {
         }
     }
 
-    /// Computes a sound integer LP cutoff `c^T x + offset <= cutoff` (never over-pruning tied
-    /// or non-integral optima) given current `incumbent`.
+    /// Converts a raw LP engine dual bound (`c^T x`) into a proven level objective lower bound by
+    /// adding [`Self::objective_offset`] and rounding up onto [`Self::grid`] when integral.
+    #[must_use]
+    pub fn bound_from_safe(&self, lp_safe_bound: &number::Rational) -> number::Rational {
+        let total = lp_safe_bound.clone() + number::Rational::from(self.objective_offset);
+        let Some(step_val) = self.grid.filter(|&g| g >= 1) else {
+            return total;
+        };
+        let big = total.to_big_rational();
+        let numer = big.numer();
+        let denom = big.denom();
+        let (q, r) = (numer / denom, numer % denom);
+        let ceil_big = if r.is_positive() { q + 1 } else { q };
+        let aligned = if step_val == 1 {
+            ceil_big
+        } else {
+            let step = BigInt::from(step_val);
+            let rem = &ceil_big % &step;
+            if rem.is_positive() {
+                ceil_big + (step - rem)
+            } else if rem.is_negative() {
+                ceil_big - rem
+            } else {
+                ceil_big
+            }
+        };
+
+        aligned.to_i128().map_or(total, number::Rational::from)
+    }
+
+    /// Computes a sound integer LP cutoff `c^T x <= cutoff` (in engine objective coordinates
+    /// without `objective_offset`, never over-pruning tied or non-integral optima) given `incumbent`.
     #[must_use]
     pub fn safe_lp_cutoff(&self, incumbent: &number::Rational) -> Option<i64> {
-        let big = incumbent.to_big_rational();
-        let is_int = incumbent.is_integer();
+        let lp_inc = incumbent.clone() - number::Rational::from(self.objective_offset);
+        let big = lp_inc.to_big_rational();
+        let is_int = lp_inc.is_integer();
         let raw_i128 = if self.position == level::Position::Earlier && is_int {
             let step = self.grid.unwrap_or(0);
             if step > 0 {
-                incumbent.as_i128()?.checked_sub(step)?
+                lp_inc.as_i128()?.checked_sub(step)?
             } else {
-                incumbent.as_i128()?
+                lp_inc.as_i128()?
             }
         } else if is_int {
-            incumbent.as_i128()?
+            lp_inc.as_i128()?
         } else {
             // Ceiling division for non-integral incumbent avoids pruning fractional completions.
             let (q, r) = (big.numer() / big.denom(), big.numer() % big.denom());
@@ -140,7 +173,11 @@ impl LevelContext {
     ) -> Self {
         let filtered = raw_structure.filter_for_level(active_level);
         let cutoff_config = LevelCutoffConfig::from_problem(&problem, active_level);
-        let base_validity = problem.validity();
+        let mut base_validity = problem.validity();
+        for h in &held_limits {
+            let after_h = level::View::new(h.level(), level::Position::Earlier).after();
+            base_validity = base_validity.join(after_h).unwrap_or(base_validity);
+        }
 
         Self {
             problem,
@@ -154,6 +191,19 @@ impl LevelContext {
             cutoff_config,
             base_validity,
         }
+    }
+
+    /// Refines `structure` and `base_validity` against an outer [`holds::HoldTable`] (`After(k)`
+    /// reaches are invalidated if any earlier hold was `Drop` or `None`).
+    #[must_use]
+    pub fn with_holds(
+        mut self,
+        raw_structure: &structure::Structure,
+        hold_table: &holds::HoldTable,
+    ) -> Self {
+        self.structure = component::filter_structure(raw_structure, hold_table, self.active_level);
+        self.base_validity = hold_table.level_entry_validity(self.active_level);
+        self
     }
 
     /// Attaches optional unscaled [`raw::RawModel`] and [`scale::Rescale`] handles.
@@ -194,6 +244,215 @@ impl GlobalFixing {
             value,
             validity,
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RootReducedCostEntry {
+    column: column::Id,
+    abs_rc: number::Rational,
+    anchor_side: domain::Side,
+    anchor_value: i64,
+    opposite_bound: i64,
+}
+
+/// Exact rational root reduced-cost table for sound global variable fixing whenever an
+/// incumbent improves.
+///
+/// Stores only integer variables anchored at a finite bound with a non-zero proven dyadic reduced
+/// cost under unrounded `raw_lp_lb = safe_bound + objective_offset`.
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct SafeReducedCostTable {
+    raw_lp_lb: number::Rational,
+    cutoff_config: LevelCutoffConfig,
+    basis_validity: validity::Validity,
+    entries: Vec<RootReducedCostEntry>,
+}
+
+impl SafeReducedCostTable {
+    /// Captures exact anchored integer reduced costs from a root LP optimal outcome.
+    #[must_use]
+    pub fn from_root_outcome(
+        active_level: level::Id,
+        problem: &problem::MipProblem,
+        cutoff_config: LevelCutoffConfig,
+        basis_validity: validity::Validity,
+        safe_bound: &number::Rational,
+        reduced_costs: &[lp_node::SafeReducedCost],
+        existing_fixings: &[GlobalFixing],
+    ) -> Option<Self> {
+        if reduced_costs.is_empty() {
+            return None;
+        }
+        let n_cols = problem.columns().len();
+        let mut cur_lo: Vec<i64> = problem
+            .columns()
+            .iter()
+            .map(|(_, c)| c.bounds().lower())
+            .collect();
+        let mut cur_hi: Vec<i64> = problem
+            .columns()
+            .iter()
+            .map(|(_, c)| c.bounds().upper())
+            .collect();
+        for fx in existing_fixings {
+            if !fx.validity.reach().holds_at(active_level)
+                || fx.validity.region() != validity::Region::Global
+            {
+                continue;
+            }
+            let idx = fx.column.slot();
+            if idx < n_cols {
+                match fx.side {
+                    domain::Side::Lower => {
+                        if let Some(slot) = cur_lo.get_mut(idx) {
+                            *slot = (*slot).max(fx.value);
+                        }
+                    }
+                    domain::Side::Upper => {
+                        if let Some(slot) = cur_hi.get_mut(idx) {
+                            *slot = (*slot).min(fx.value);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut entries = Vec::with_capacity(reduced_costs.len());
+        for src in reduced_costs {
+            let Some(col) = problem.columns().get(src.column) else {
+                continue;
+            };
+            if col.integrality() != column::Integrality::Integer {
+                continue;
+            }
+            let idx = src.column.slot();
+            let lo = cur_lo.get(idx).copied().unwrap_or(col.bounds().lower());
+            let hi = cur_hi.get(idx).copied().unwrap_or(col.bounds().upper());
+            if lo >= hi {
+                continue;
+            }
+            let rc_br = src.reduced_cost.to_big_rational();
+            if rc_br.is_positive() {
+                if col.lower().finite().is_some() {
+                    entries.push(RootReducedCostEntry {
+                        column: src.column,
+                        abs_rc: src.reduced_cost.clone(),
+                        anchor_side: domain::Side::Lower,
+                        anchor_value: lo,
+                        opposite_bound: hi,
+                    });
+                }
+            } else if rc_br.is_negative() && col.upper().finite().is_some() {
+                entries.push(RootReducedCostEntry {
+                    column: src.column,
+                    abs_rc: number::Rational::from_big(-rc_br),
+                    anchor_side: domain::Side::Upper,
+                    anchor_value: hi,
+                    opposite_bound: lo,
+                });
+            }
+        }
+
+        if entries.is_empty() {
+            return None;
+        }
+        let raw_lp_lb = safe_bound.clone() + number::Rational::from(cutoff_config.objective_offset);
+
+        Some(Self {
+            raw_lp_lb,
+            cutoff_config,
+            basis_validity,
+            entries,
+        })
+    }
+
+    /// Returns the unrounded exact root LP lower bound (including level objective offset).
+    #[must_use]
+    pub const fn raw_lp_lb(&self) -> &number::Rational {
+        &self.raw_lp_lb
+    }
+
+    /// Derives exact sound [`GlobalFixing`]s against `incumbent`, monotonically tightening
+    /// opposite bounds stored in `self` so repeated calls never emit duplicate fixings.
+    pub fn derive_fixings(&mut self, incumbent: &number::Rational) -> Vec<GlobalFixing> {
+        let Some(validity) = self
+            .basis_validity
+            .join(self.cutoff_config.at_cutoff_validity)
+        else {
+            return Vec::new();
+        };
+
+        let gap = incumbent.clone() - self.raw_lp_lb.clone();
+        let gap_br = gap.to_big_rational();
+        let non_pos_gap = !gap_br.is_positive();
+        let mut derived = Vec::new();
+
+        for entry in &mut self.entries {
+            if entry.anchor_side == domain::Side::Lower
+                && entry.opposite_bound <= entry.anchor_value
+                || entry.anchor_side == domain::Side::Upper
+                    && entry.opposite_bound >= entry.anchor_value
+            {
+                continue;
+            }
+
+            let Some(k_max) = (if non_pos_gap {
+                Some(0_i128)
+            } else {
+                let ratio = &gap_br / entry.abs_rc.to_big_rational();
+                let denom = ratio.denom();
+                let eff_numer = match self.cutoff_config.position {
+                    level::Position::Earlier => ratio.numer() - 1,
+                    level::Position::Last => ratio.numer().clone(),
+                };
+                let (q, r) = (&eff_numer / denom, &eff_numer % denom);
+                let floored = if r.is_negative() { q - 1 } else { q };
+                floored.to_i128().map(|k| k.max(0))
+            }) else {
+                continue;
+            };
+
+            match entry.anchor_side {
+                domain::Side::Lower => {
+                    let Some(new_hi_128) = i128::from(entry.anchor_value).checked_add(k_max) else {
+                        continue;
+                    };
+                    if new_hi_128 < i128::from(entry.opposite_bound)
+                        && let Ok(new_hi) = i64::try_from(new_hi_128)
+                        && new_hi >= entry.anchor_value
+                    {
+                        entry.opposite_bound = new_hi;
+                        derived.push(GlobalFixing::new(
+                            entry.column,
+                            domain::Side::Upper,
+                            new_hi,
+                            validity,
+                        ));
+                    }
+                }
+                domain::Side::Upper => {
+                    let Some(new_lo_128) = i128::from(entry.anchor_value).checked_sub(k_max) else {
+                        continue;
+                    };
+                    if new_lo_128 > i128::from(entry.opposite_bound)
+                        && let Ok(new_lo) = i64::try_from(new_lo_128)
+                        && new_lo <= entry.anchor_value
+                    {
+                        entry.opposite_bound = new_lo;
+                        derived.push(GlobalFixing::new(
+                            entry.column,
+                            domain::Side::Lower,
+                            new_lo,
+                            validity,
+                        ));
+                    }
+                }
+            }
+        }
+
+        derived
     }
 }
 
@@ -352,12 +611,24 @@ impl SharedState {
         ctx: &LevelContext,
         cfg: &config::EngineConfig,
     ) {
+        let _ = self.commit_epoch_barrier_collecting(outputs, ctx, cfg);
+    }
+
+    /// Commits a batch of [`WorkerEpochOutput`]s in strict canonical [`clock::WorkerId`] order,
+    /// returning any open [`node_store::NodeId`]s pruned by cutoff dominance.
+    pub fn commit_epoch_barrier_collecting(
+        &mut self,
+        outputs: Vec<WorkerEpochOutput>,
+        ctx: &LevelContext,
+        cfg: &config::EngineConfig,
+    ) -> Vec<node_store::NodeId> {
         let mut sorted = outputs;
         sorted.sort_by_key(|out| out.worker);
 
         let mut tel_deltas = Vec::with_capacity(sorted.len());
         let mut pc_deltas = Vec::with_capacity(sorted.len());
         let mut cut_snaps = Vec::with_capacity(sorted.len());
+        let mut all_completed = Vec::new();
 
         for mut out in sorted {
             if let Some(inc) = out.incumbent.take()
@@ -366,18 +637,18 @@ impl SharedState {
                 out.telemetry.incumbents_found = out.telemetry.incumbents_found.saturating_add(1);
             }
 
-            for nid in out.completed_nodes {
-                self.node_store.complete_active(nid);
-            }
+            // Insert all surviving/returned/paused replacements BEFORE completing finished parents
+            // so `min_open_lower_bound` never skips over newly spawned child lower bounds.
             for nid in out.returned_nodes {
                 self.node_store.return_active(nid, &cfg.memory);
             }
             if let Some(paused) = out.paused_task {
-                self.node_store.record_paused(paused);
+                self.node_store.record_paused_deferred(paused);
             }
             for node in out.spawned_nodes {
                 self.node_store.push_frontier(node, &cfg.memory);
             }
+            all_completed.extend(out.completed_nodes);
 
             for fixing in out.global_fixings {
                 self.global_fixings.push(fixing);
@@ -396,10 +667,21 @@ impl SharedState {
             cut_snaps.push(out.cut_snapshot);
         }
 
-        if let Some(inc_obj) = self.incumbent_objective().cloned() {
-            let prune_equal = ctx.cutoff_config.position == level::Position::Earlier;
-            self.node_store.prune_above(&inc_obj, prune_equal);
+        for nid in all_completed {
+            self.node_store.complete_active_deferred(nid);
         }
+        let inc_ub_before_prune = self.incumbent_objective().cloned();
+        let _ = self
+            .node_store
+            .conserve_global_lower_bound(inc_ub_before_prune.as_ref());
+
+        let pruned_ids = if let Some(inc_obj) = inc_ub_before_prune {
+            let prune_equal = ctx.cutoff_config.position == level::Position::Earlier;
+            self.node_store
+                .prune_above_collecting(&inc_obj, prune_equal)
+        } else {
+            Vec::new()
+        };
 
         self.pseudocosts.merge_deltas(&pc_deltas);
         self.cut_scheduler.merge_workers(&cut_snaps);
@@ -408,6 +690,8 @@ impl SharedState {
         let inc_ub = self.incumbent_objective().cloned();
         self.telemetry
             .commit_barrier_epoch(tel_deltas, dual_lb, inc_ub);
+
+        pruned_ids
     }
 }
 
@@ -422,6 +706,8 @@ pub struct WorkerState {
     pub rng: clock::DeterministicRng,
     /// Warm-started search-node LP relaxation solver.
     pub node_lp: lp_node::NodeLp,
+    /// Cached exact `i128` activity propagator reused cleanly across search nodes.
+    pub(crate) activity_prop: propagation::activity::OwnedActivityPropagator,
     /// Reversible exact domain trail with justification reasons.
     pub trail: conflict::DomainTrail,
     /// Worker-local cutting-plane cache.
@@ -452,6 +738,8 @@ impl WorkerState {
             node_lp.activate_objective(lvl.objective())?;
         }
         let trail = conflict::DomainTrail::from_problem(&ctx.problem);
+        let activity_prop =
+            propagation::activity::OwnedActivityPropagator::from_problem(Arc::clone(&ctx.problem));
         let clock = clock::WorkClock::new(worker_id, cfg.work.family_weights());
         let rng = clock::DeterministicRng::new(
             cfg.seed,
@@ -465,6 +753,7 @@ impl WorkerState {
             clock,
             rng,
             node_lp,
+            activity_prop,
             trail,
             local_cuts: pool::LocalCutStore::new(),
             cut_scheduler: scheduler::CutScheduler::new(cfg.heur.lp_floor),
@@ -475,84 +764,96 @@ impl WorkerState {
         })
     }
 
-    /// Runs exact `i128` activity propagation over `ctx.problem` starting from current `trail`
-    /// bounds, synchronizing any newly tightened bounds back into `trail` and `node_lp`.
+    /// Runs exact `i128` activity propagation over `ctx.problem` starting from exact `trail`
+    /// bounds, synchronizing any newly tightened bounds and row justifications back into `trail`
+    /// and `node_lp`.
     pub fn propagate_activity(
         &mut self,
         ctx: &LevelContext,
         max_entries: u64,
         depth: u32,
     ) -> propagation::activity::PropagationVerdict {
-        let mut prop = propagation::activity::ActivityPropagator::with_bounds(
-            &ctx.problem,
-            self.trail.all_bounds(),
-        );
-        let verdict = prop.propagate(max_entries, &mut self.clock);
-        if verdict == propagation::activity::PropagationVerdict::Empty {
-            return propagation::activity::PropagationVerdict::Empty;
-        }
+        self.propagate_activity_deltas(ctx, &[], &[], max_entries, depth)
+    }
 
-        for (col_id, col_def) in ctx.problem.columns().iter() {
-            let _ = col_def;
-            let Some((lo_ep, hi_ep)) = prop.bounds(col_id) else {
-                continue;
-            };
-            let Some(cur) = self.trail.bounds(col_id) else {
-                continue;
-            };
-            if let domain::Endpoint::Finite(lo) = lo_ep
-                && lo > cur.lower()
+    pub(crate) fn propagate_activity_deltas(
+        &mut self,
+        ctx: &LevelContext,
+        fixings: &[GlobalFixing],
+        deltas: &[node_store::NodeBoundDelta],
+        max_entries: u64,
+        depth: u32,
+    ) -> propagation::activity::PropagationVerdict {
+        let prop_mark = self.activity_prop.mark();
+        if depth == 0 {
+            self.activity_prop.enqueue_all();
+        }
+        let mut domain_empty = false;
+        for fixing in fixings {
+            if fixing.validity.reach().holds_at(ctx.active_level)
+                && fixing.validity.region() == validity::Region::Global
+                && self
+                    .activity_prop
+                    .tighten(fixing.column, fixing.side, fixing.value)
+                    == propagation::activity::PropagationVerdict::Empty
             {
-                let out = self.trail.tighten(
-                    col_id,
-                    domain::Side::Lower,
-                    lo,
-                    depth,
-                    conflict::TrailReason::Propagation {
-                        row: row::Id::new(0),
-                    },
-                    ctx.base_validity,
-                );
-                if out == conflict::TightenOutcome::Empty {
-                    return propagation::activity::PropagationVerdict::Empty;
-                }
-                if out == conflict::TightenOutcome::Tightened
-                    && matches!(
-                        self.node_lp.tighten(col_id, domain::Side::Lower, lo),
-                        Ok(solver::Tightened::Empty)
-                    )
-                {
-                    return propagation::activity::PropagationVerdict::Empty;
-                }
+                domain_empty = true;
+                break;
             }
-            if let domain::Endpoint::Finite(hi) = hi_ep
-                && hi < cur.upper()
-            {
-                let out = self.trail.tighten(
-                    col_id,
-                    domain::Side::Upper,
-                    hi,
-                    depth,
-                    conflict::TrailReason::Propagation {
-                        row: row::Id::new(0),
-                    },
-                    ctx.base_validity,
-                );
-                if out == conflict::TightenOutcome::Empty {
-                    return propagation::activity::PropagationVerdict::Empty;
-                }
-                if out == conflict::TightenOutcome::Tightened
-                    && matches!(
-                        self.node_lp.tighten(col_id, domain::Side::Upper, hi),
-                        Ok(solver::Tightened::Empty)
-                    )
+        }
+        if !domain_empty {
+            for delta in deltas {
+                if self
+                    .activity_prop
+                    .tighten(delta.column, delta.side, delta.value)
+                    == propagation::activity::PropagationVerdict::Empty
                 {
-                    return propagation::activity::PropagationVerdict::Empty;
+                    domain_empty = true;
+                    break;
                 }
             }
         }
+        let verdict = if domain_empty {
+            propagation::activity::PropagationVerdict::Empty
+        } else {
+            let prop_before = self.clock.spent_raw();
+            let v = self.activity_prop.propagate(max_entries, &mut self.clock);
+            let prop_spent = self.clock.spent_raw().saturating_sub(prop_before);
+            self.pending_telemetry
+                .record_phase(telemetry::Phase::PropagationConflict, prop_spent);
+            if v == propagation::activity::PropagationVerdict::Empty {
+                propagation::activity::PropagationVerdict::Empty
+            } else {
+                let mut res = propagation::activity::PropagationVerdict::Holds;
+                for event in self.activity_prop.propagated_bounds() {
+                    let out = self.trail.tighten(
+                        event.column,
+                        event.side,
+                        event.value,
+                        depth,
+                        conflict::TrailReason::Propagation { row: event.row },
+                        ctx.base_validity,
+                    );
+                    if out == conflict::TightenOutcome::Empty {
+                        res = propagation::activity::PropagationVerdict::Empty;
+                        break;
+                    }
+                    if out == conflict::TightenOutcome::Tightened
+                        && matches!(
+                            self.node_lp.tighten(event.column, event.side, event.value),
+                            Ok(solver::Tightened::Empty)
+                        )
+                    {
+                        res = propagation::activity::PropagationVerdict::Empty;
+                        break;
+                    }
+                }
+                res
+            }
+        };
+        self.activity_prop.undo(prop_mark);
 
-        propagation::activity::PropagationVerdict::Holds
+        verdict
     }
 
     /// Flushes buffered clock, telemetry, pseudocost, and cut-scheduler deltas into a
@@ -572,6 +873,66 @@ impl WorkerState {
 
         out
     }
+}
+
+/// Runs exact `i128` activity propagation on explicit `trail`/`node_lp`/`work_clock` parts (for
+/// callers holding an active [`clock::ClockFrame`]).
+pub(crate) fn propagate_activity_on(
+    trail: &mut conflict::DomainTrail,
+    node_lp: &mut lp_node::NodeLp,
+    work_clock: &mut clock::WorkClock,
+    ctx: &LevelContext,
+    max_entries: u64,
+    depth: u32,
+) -> propagation::activity::PropagationVerdict {
+    let mut prop = propagation::activity::ActivityPropagator::new(&ctx.problem);
+    for (col_id, _) in ctx.problem.columns().iter() {
+        let Some(cur) = trail.bounds(col_id) else {
+            continue;
+        };
+        if trail.is_lower_exact(col_id)
+            && prop.tighten(col_id, domain::Side::Lower, cur.lower())
+                == propagation::activity::PropagationVerdict::Empty
+        {
+            return propagation::activity::PropagationVerdict::Empty;
+        }
+        if trail.is_upper_exact(col_id)
+            && prop.tighten(col_id, domain::Side::Upper, cur.upper())
+                == propagation::activity::PropagationVerdict::Empty
+        {
+            return propagation::activity::PropagationVerdict::Empty;
+        }
+    }
+    let mark = prop.mark();
+    let verdict = prop.propagate(max_entries, work_clock);
+    if verdict == propagation::activity::PropagationVerdict::Empty {
+        return propagation::activity::PropagationVerdict::Empty;
+    }
+    let _ = mark;
+
+    for event in prop.propagated_bounds() {
+        let out = trail.tighten(
+            event.column,
+            event.side,
+            event.value,
+            depth,
+            conflict::TrailReason::Propagation { row: event.row },
+            ctx.base_validity,
+        );
+        if out == conflict::TightenOutcome::Empty {
+            return propagation::activity::PropagationVerdict::Empty;
+        }
+        if out == conflict::TightenOutcome::Tightened
+            && matches!(
+                node_lp.tighten(event.column, event.side, event.value),
+                Ok(solver::Tightened::Empty)
+            )
+        {
+            return propagation::activity::PropagationVerdict::Empty;
+        }
+    }
+
+    propagation::activity::PropagationVerdict::Holds
 }
 
 fn rational_to_value_floor(r: &number::Rational) -> value::Value {
@@ -616,11 +977,12 @@ fn compute_tie_vector(problem: &problem::MipProblem, values: &[number::Rational]
 mod tests {
     use std::sync::Arc;
 
-    use milp_core::clock;
+    use milp_core::certificate::proof;
     use milp_core::model::{builder, column, level, row};
     use milp_core::space::{node as space_node, validity};
+    use milp_core::{clock, domain};
     use milp_exact::number;
-    use milp_lp::structure;
+    use milp_lp::{node as lp_node, structure};
     use milp_presolve::postsolve;
 
     use crate::candidate;
@@ -715,7 +1077,7 @@ mod tests {
                 level_values: vec![number::Rational::from(1), number::Rational::from(1)],
                 raw_objectives: None,
                 active_value: number::Rational::from(1),
-                optimality: milp_core::certificate::proof::Optimality::Proved,
+                optimality: proof::Optimality::Proved,
             },
         ));
 
@@ -732,5 +1094,109 @@ mod tests {
         );
         assert_eq!(s_fwd.telemetry.total_raw(), s_rev.telemetry.total_raw());
         assert_eq!(s_fwd.telemetry.node_lp_raw(), s_rev.telemetry.node_lp_raw());
+    }
+
+    #[test]
+    fn cutoff_config_adds_offset_and_tightens_integer_grid() {
+        let cfg = state::LevelCutoffConfig {
+            objective_offset: 10,
+            grid: Some(2),
+            position: level::Position::Earlier,
+            rule: level::Rule::Exact,
+            at_cutoff_validity: level::View::new(level::Id::new(0), level::Position::Earlier)
+                .at_cutoff(),
+        };
+        let slightly_below_neg_three =
+            number::Rational::new(-3_000_000_000_001, 1_000_000_000_000).unwrap();
+        let cfg_unit = state::LevelCutoffConfig {
+            objective_offset: 0,
+            grid: Some(1),
+            ..cfg
+        };
+        assert_eq!(
+            cfg_unit.bound_from_safe(&slightly_below_neg_three),
+            number::Rational::from(-3)
+        );
+        // -13/2 + 10 = +7/2 = 3.5 -> ceil = 4 -> multiple of 2 is 4.
+        let half = number::Rational::new(-13, 2).unwrap();
+        assert_eq!(cfg.bound_from_safe(&half), number::Rational::from(4));
+        // -27/2 + 10 = -7/2 = -3.5 -> ceil = -3 -> aligned up to multiple of 2 is -2.
+        let neg_half = number::Rational::new(-27, 2).unwrap();
+        assert_eq!(cfg.bound_from_safe(&neg_half), number::Rational::from(-2));
+        // Cutoff subtracts offset (10) and step (2) at Earlier position.
+        assert_eq!(cfg.safe_lp_cutoff(&number::Rational::from(14)), Some(2));
+    }
+
+    #[test]
+    fn safe_reduced_cost_table_fixes_within_exact_rational_gap() {
+        let mut b = builder::Builder::new();
+        let x0 = b
+            .add_column(column::Column::bounded(0, 5, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x1 = b
+            .add_column(column::Column::bounded(0, 3, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let obj = b.objective(vec![(x0, 2), (x1, -3)]).unwrap();
+        b.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let l0 = level::Id::new(0);
+        let prob = b.build();
+
+        let cutoff_last = state::LevelCutoffConfig::from_problem(&prob, l0);
+        let safe_lb = number::Rational::new(21, 2).unwrap(); // 10.5
+        let rcs = vec![
+            lp_node::SafeReducedCost::new(x0, number::Rational::from(2)),
+            lp_node::SafeReducedCost::new(x1, number::Rational::from(-3)),
+        ];
+        let mut tbl = state::SafeReducedCostTable::from_root_outcome(
+            l0,
+            &prob,
+            cutoff_last,
+            prob.validity(),
+            &safe_lb,
+            &rcs,
+            &[],
+        )
+        .unwrap();
+
+        // At inc = 14.5, gap = 4.0: x0 step k<=2 (0..=2), x1 step k<=1 (2..=3).
+        let fixes = tbl.derive_fixings(&number::Rational::new(29, 2).unwrap());
+        assert_eq!(fixes.len(), 2);
+        assert_eq!(
+            fixes.first().map(|f| (f.column, f.side, f.value)),
+            Some((x0, domain::Side::Upper, 2))
+        );
+        assert_eq!(
+            fixes.get(1).map(|f| (f.column, f.side, f.value)),
+            Some((x1, domain::Side::Lower, 2))
+        );
+        // Repeating with same incumbent produces no duplicates.
+        assert!(
+            tbl.derive_fixings(&number::Rational::new(29, 2).unwrap())
+                .is_empty()
+        );
+
+        // Under Position::Earlier with exact gap = 4.0 and rc = 2, k=2 yields obj==inc (pruned), so x0<=1.
+        let mut cutoff_earlier = cutoff_last;
+        cutoff_earlier.position = level::Position::Earlier;
+        let mut tbl_early = state::SafeReducedCostTable::from_root_outcome(
+            l0,
+            &prob,
+            cutoff_earlier,
+            prob.validity(),
+            &safe_lb,
+            &rcs,
+            &[],
+        )
+        .unwrap();
+        let early_fixes = tbl_early.derive_fixings(&number::Rational::new(29, 2).unwrap());
+        assert_eq!(early_fixes.first().map(|f| f.value), Some(1));
     }
 }

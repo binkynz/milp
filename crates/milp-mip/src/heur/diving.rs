@@ -313,6 +313,26 @@ impl DivingDriver {
         frame: &mut clock::ClockFrame<'_>,
     ) -> DiveOutcome {
         let lp_mark = lp.mark();
+        if lp.iterate().is_none() {
+            if let Some(snap) = parent_basis {
+                let _ = lp.load_basis(snap);
+            }
+            let mut warm_req = lp_node::NodeSolveRequest::default();
+            warm_req.pivot_limit =
+                solver::PivotLimit::new(req.config.pivots.get().saturating_mul(16).max(2_048));
+            warm_req.cutoff = req.cutoff;
+            warm_req.bound_policy = lp_node::BoundEvaluationPolicy::OnDemand;
+            if !matches!(
+                lp.solve_with_cancel(warm_req, frame.clock_mut(), req.cancel),
+                Ok(lp_node::NodeOutcome::Optimal { .. })
+            ) {
+                let _ = lp.undo(lp_mark);
+                if let Some(snap) = parent_basis {
+                    let _ = lp.load_basis(snap);
+                }
+                return DiveOutcome::NoPoint;
+            }
+        }
         let outcome = self.run_inner(req, lp, frame);
         let _ = lp.undo(lp_mark);
         if let Some(snap) = parent_basis {
@@ -333,9 +353,15 @@ impl DivingDriver {
         let degrees = column_degrees(req.problem);
 
         let no_inc_boost = req.incumbent_values.is_none() && req.config.rapid.is_on();
-        let max_backtracks = if no_inc_boost { 6_usize } else { 3_usize };
+        let max_backtracks = if no_inc_boost { 8_usize } else { 4_usize };
         let mut backtracks = 0_usize;
-        let mut batch_cap = 32_usize;
+        let mut batch_cap = if req.problem.columns().len() > 20_000 {
+            8_usize
+        } else {
+            16_usize
+        };
+        let mut prop =
+            propagation::activity::ActivityPropagator::with_bounds(req.problem, &active_boxes);
 
         loop {
             if frame.is_expired() || is_cancelled(req.cancel) {
@@ -367,7 +393,7 @@ impl DivingDriver {
                                 .get(id.slot())
                                 .copied()
                                 .unwrap_or(domain::Bounds::ZERO);
-                            (v.round() as i64).clamp(b.lower(), b.upper())
+                            v.round().to_i64().unwrap_or(0).clamp(b.lower(), b.upper())
                         } else {
                             0
                         }
@@ -379,6 +405,7 @@ impl DivingDriver {
             }
 
             let step_mark = lp.mark();
+            let prop_mark = prop.mark();
             let saved_boxes = active_boxes.clone();
             let batch_size = if req.incumbent_values.is_none() && picks.len() > 16 && batch_cap > 1
             {
@@ -404,6 +431,8 @@ impl DivingDriver {
                         lp.tighten(col, side, val),
                         Err(_) | Ok(solver::Tightened::Empty)
                     )
+                    || prop.tighten(col, side, val)
+                        == propagation::activity::PropagationVerdict::Empty
                 {
                     tighten_ok = false;
                     break;
@@ -411,10 +440,6 @@ impl DivingDriver {
             }
 
             if tighten_ok {
-                let mut prop = propagation::activity::ActivityPropagator::with_bounds(
-                    req.problem,
-                    &active_boxes,
-                );
                 if prop.propagate(4_096, frame.clock_mut())
                     == propagation::activity::PropagationVerdict::Empty
                 {
@@ -426,7 +451,7 @@ impl DivingDriver {
 
             if tighten_ok {
                 let mut lp_req = lp_node::NodeSolveRequest::default();
-                lp_req.pivot_limit = solver::PivotLimit::new(req.config.pivots.get().max(64));
+                lp_req.pivot_limit = solver::PivotLimit::new(req.config.pivots.get().max(512));
                 lp_req.cutoff = req.cutoff;
                 lp_req.bound_policy = lp_node::BoundEvaluationPolicy::OnDemand;
 
@@ -443,18 +468,19 @@ impl DivingDriver {
                 }
             }
 
-            // Dead end: undo and try flipping primary candidate or shrinking batch.
+            // Dead end: undo and shrink batch first before spending alternate-side backtracks.
             let _ = lp.undo(step_mark);
+            prop.undo(prop_mark);
             active_boxes = saved_boxes;
+            if batch_size > 1 {
+                batch_cap = (batch_cap / 2).max(1);
+                continue;
+            }
             if backtracks >= max_backtracks {
                 return DiveOutcome::NoPoint;
             }
             backtracks = backtracks.saturating_add(1);
 
-            if batch_size > 1 {
-                batch_cap = (batch_cap / 2).max(1);
-                continue;
-            }
             if let Some(&(col, dir, below)) = picks.first() {
                 let (alt_side, alt_val) = match dir {
                     branch::BranchDirection::Down => match below.checked_add(1) {
@@ -468,11 +494,13 @@ impl DivingDriver {
                         lp.tighten(col, alt_side, alt_val),
                         Err(_) | Ok(solver::Tightened::Empty)
                     )
+                    || prop.tighten(col, alt_side, alt_val)
+                        == propagation::activity::PropagationVerdict::Empty
                 {
                     return DiveOutcome::NoPoint;
                 }
                 let mut lp_req = lp_node::NodeSolveRequest::default();
-                lp_req.pivot_limit = solver::PivotLimit::new(req.config.pivots.get().max(64));
+                lp_req.pivot_limit = solver::PivotLimit::new(req.config.pivots.get().max(512));
                 lp_req.cutoff = req.cutoff;
                 if !matches!(
                     lp.solve_with_cancel(lp_req, frame.clock_mut(), req.cancel),
@@ -567,7 +595,8 @@ impl RootSprint {
         let budget = cfg
             .dive
             .root_sprint_factor
-            .saturating_mul(cfg.dive.root_sprint_base.max(telemetry_snap.node_lp_raw()));
+            .saturating_mul(cfg.dive.root_sprint_base.max(telemetry_snap.node_lp_raw()))
+            .min(1_048_576);
         let stage_cap = (budget / 3).max(16_384);
         let bounds = active_bounds_vec(problem, &[]);
         let parent_basis = lp.save_basis(basis::WeightRetention::Keep);
@@ -668,7 +697,7 @@ impl RootSprint {
                     .map(|(i, b)| {
                         let v = relaxed.get(i).copied().unwrap_or(0.0);
                         if v.is_finite() {
-                            (v.round() as i64).clamp(b.lower(), b.upper())
+                            v.round().to_i64().unwrap_or(0).clamp(b.lower(), b.upper())
                         } else {
                             0_i64.clamp(b.lower(), b.upper())
                         }
@@ -818,7 +847,7 @@ impl FeasibilityPump {
                 c.integrality() == column::Integrality::Integer
                     && boxes
                         .get(id.slot())
-                        .is_some_and(|b| !b.is_fixed() && !(b.lower() >= 0 && b.upper() <= 1))
+                        .is_some_and(|b| !b.is_fixed() && (b.lower() < 0 || b.upper() > 1))
             })
             .map(|(id, _)| id)
             .collect();
@@ -827,15 +856,32 @@ impl FeasibilityPump {
             return DiveOutcome::NoPoint;
         }
 
+        let costs = level_costs(problem, active_level);
+        let mut base_pump_lp = build_base_pump_lp(problem, &boxes, &costs);
+
+        let has_continuous = problem
+            .columns()
+            .iter()
+            .any(|(_, c)| c.integrality() != column::Integrality::Integer);
+
         let mut lp_vals = match seed_relaxed {
             Some(s) if s.len() == problem.columns().len() => s.to_vec(),
-            _ => match solve_initial_relaxation(problem, active_level, &boxes, frame, cancel) {
+            _ => match base_pump_lp.as_mut().and_then(|base| {
+                base.lp
+                    .solve_steered_primals(5_000, frame.clock_mut(), cancel)
+                    .ok()
+                    .flatten()
+            }) {
                 Some(v) => v,
-                None => return DiveOutcome::NoPoint,
+                None => {
+                    match solve_initial_relaxation(problem, active_level, &boxes, frame, cancel) {
+                        Some(v) => v,
+                        None => return DiveOutcome::NoPoint,
+                    }
+                }
             },
         };
 
-        let costs = level_costs(problem, active_level);
         let locks_list: Vec<(u32, u32)> = problem
             .columns()
             .iter()
@@ -877,14 +923,44 @@ impl FeasibilityPump {
                 if frame.is_expired() || is_cancelled(cancel) {
                     break;
                 }
-                let mut rounded = round_with_propagation(problem, &boxes, &lp_vals, frame);
-                let viols = count_pure_int_violations(problem, &rounded);
-                if viols == 0 && tried.insert(rounded.clone()) {
-                    return DiveOutcome::Candidate(candidate::CandidatePoint::ReducedIntegral(
-                        point::Point::new(rounded),
-                    ));
+                let mut rounded = round_nearest_direct(problem, &boxes, &lp_vals);
+                frame.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(active_cols.len()).unwrap_or(1).max(1),
+                );
+                let all_active_near = active_cols.iter().all(|c| {
+                    let lv = lp_vals.get(c.slot()).copied().unwrap_or(0.0);
+                    let tv = rounded
+                        .get(c.slot())
+                        .copied()
+                        .unwrap_or(0)
+                        .to_f64()
+                        .unwrap_or(0.0);
+                    (lv - tv).abs() <= 1e-4
+                });
+                let viols = count_row_feasibility_violations(problem, &rounded);
+                if (viols == 0
+                    || (has_continuous
+                        && all_active_near
+                        && (!binary_only || general_int_cols.is_empty())))
+                    && tried.insert(rounded.clone())
+                {
+                    let cont_ok = !has_continuous
+                        || complete_continuous_feasible(
+                            &mut base_pump_lp,
+                            problem,
+                            &costs,
+                            &rounded,
+                            frame,
+                            cancel,
+                        );
+                    if cont_ok {
+                        return DiveOutcome::Candidate(candidate::CandidatePoint::ReducedIntegral(
+                            point::Point::new(rounded),
+                        ));
+                    }
                 }
-                if viols > 0 && viols <= 64 {
+                if viols > 0 && viols <= 256 {
                     let replace = best_near.as_ref().is_none_or(|(bv, _)| viols < *bv);
                     if replace {
                         best_near = Some((viols, rounded.clone()));
@@ -907,7 +983,12 @@ impl FeasibilityPump {
                         .copied()
                         .map(|c| {
                             let lp_v = lp_vals.get(c.slot()).copied().unwrap_or(0.0);
-                            let t_v = rounded.get(c.slot()).copied().unwrap_or(0) as f64;
+                            let t_v = rounded
+                                .get(c.slot())
+                                .copied()
+                                .unwrap_or(0)
+                                .to_f64()
+                                .unwrap_or(0.0);
                             ((lp_v - t_v).abs(), c)
                         })
                         .collect();
@@ -918,8 +999,13 @@ impl FeasibilityPump {
                 } else if history.contains(&key) {
                     for &col in active_cols {
                         let lp_v = lp_vals.get(col.slot()).copied().unwrap_or(0.0);
-                        let t_v = rounded.get(col.slot()).copied().unwrap_or(0) as f64;
-                        let noise = (rng.next_bounded(1_001) as f64) / 1_000.0 - 0.3;
+                        let t_v = rounded
+                            .get(col.slot())
+                            .copied()
+                            .unwrap_or(0)
+                            .to_f64()
+                            .unwrap_or(0.0);
+                        let noise = rng.next_bounded(1_001).to_f64().unwrap_or(0.0) / 1_000.0 - 0.3;
                         if (lp_v - t_v).abs() + noise.max(0.0) > 0.5 {
                             flip_target(col, &boxes, &lp_vals, &mut rounded);
                         }
@@ -935,7 +1021,8 @@ impl FeasibilityPump {
                     history.remove(0);
                 }
 
-                // Solve projection LP toward `rounded` via LpBuilder.
+                // Solve projection LP toward `rounded`, reusing warm persistent `base_pump_lp`
+                // whenever all active projection targets sit at column bounds.
                 let proj = ProjectionSpec {
                     problem,
                     boxes: &boxes,
@@ -945,7 +1032,8 @@ impl FeasibilityPump {
                     blend_share_ppm: blend_share,
                     binary_only,
                 };
-                let Some(next_lp) = solve_projection_lp(&proj, frame, cancel) else {
+                let Some(next_lp) = solve_projection_lp(&mut base_pump_lp, &proj, frame, cancel)
+                else {
                     break;
                 };
                 lp_vals = next_lp;
@@ -957,18 +1045,41 @@ impl FeasibilityPump {
                     .iter()
                     .map(|c| {
                         let lv = lp_vals.get(c.slot()).copied().unwrap_or(0.0);
-                        let tv = rounded.get(c.slot()).copied().unwrap_or(0) as f64;
+                        let tv = rounded
+                            .get(c.slot())
+                            .copied()
+                            .unwrap_or(0)
+                            .to_f64()
+                            .unwrap_or(0.0);
                         (lv - tv).abs()
                     })
                     .sum();
                 if dist <= PUMP_REACHED_EPS {
-                    let final_pt = round_with_propagation(problem, &boxes, &lp_vals, frame);
-                    if count_pure_int_violations(problem, &final_pt) == 0 {
-                        return DiveOutcome::Candidate(candidate::CandidatePoint::ReducedIntegral(
-                            point::Point::new(final_pt),
-                        ));
+                    let final_pt = round_nearest_direct(problem, &boxes, &lp_vals);
+                    if (count_row_feasibility_violations(problem, &final_pt) == 0
+                        || (has_continuous && (!binary_only || general_int_cols.is_empty())))
+                        && tried.insert(final_pt.clone())
+                    {
+                        let cont_ok = !has_continuous
+                            || complete_continuous_feasible(
+                                &mut base_pump_lp,
+                                problem,
+                                &costs,
+                                &final_pt,
+                                frame,
+                                cancel,
+                            );
+                        if cont_ok {
+                            return DiveOutcome::Candidate(
+                                candidate::CandidatePoint::ReducedIntegral(point::Point::new(
+                                    final_pt,
+                                )),
+                            );
+                        }
                     }
-                    break;
+                    if stall_rounds >= stall_cap {
+                        break;
+                    }
                 }
                 if best_dist.is_none_or(|b| dist < b * 0.9) {
                     best_dist = Some(dist);
@@ -985,9 +1096,7 @@ impl FeasibilityPump {
         if is_cancelled(cancel) {
             return DiveOutcome::Cancelled;
         }
-        if let Some((_, near_vals)) = best_near
-            && !frame.is_expired()
-        {
+        if let Some((_, near_vals)) = best_near {
             let jreq = lp_free::JumpRequest::new(
                 problem,
                 active_level,
@@ -996,9 +1105,10 @@ impl FeasibilityPump {
                 lp_free::JumpConfig::default(),
             )
             .with_cancel(cancel);
-            if let lp_free::LpFreeOutcome::Candidate(cand) =
-                lp_free::FeasibilityJump::new().run(&jreq, rng, frame)
-            {
+            let mut jump_frame = frame.clock_mut().push_frame(131_072);
+            let jump_out = lp_free::FeasibilityJump::new().run(&jreq, rng, &mut jump_frame);
+            let _ = jump_frame.finish();
+            if let lp_free::LpFreeOutcome::Candidate(cand) = jump_out {
                 return DiveOutcome::Candidate(cand);
             }
         }
@@ -1107,7 +1217,12 @@ fn pick_dive_candidates(
             DiveStrategy::Fractional => (closer_dir, normalize_zero(min_frac), 0, 0.0),
             DiveStrategy::Coefficient => {
                 let lc = req.structure.locks.counts(col_id, req.active_level, None);
-                let cost = costs.get(col_id.slot()).copied().unwrap_or(0) as f64;
+                let cost = costs
+                    .get(col_id.slot())
+                    .copied()
+                    .unwrap_or(0)
+                    .to_f64()
+                    .unwrap_or(0.0);
                 let dir = if lc.down < lc.up {
                     branch::BranchDirection::Down
                 } else if lc.up < lc.down {
@@ -1181,7 +1296,7 @@ fn pick_dive_candidates(
                     } else {
                         branch::BranchDirection::Up
                     };
-                    let gap = (v - (target as f64)).abs();
+                    let gap = (v - target.to_f64().unwrap_or(0.0)).abs();
                     let dist = match dir {
                         branch::BranchDirection::Down => d_down,
                         branch::BranchDirection::Up => d_up,
@@ -1302,6 +1417,31 @@ fn tail_complete(
     }
 }
 
+fn round_nearest_direct(
+    problem: &problem::MipProblem,
+    boxes: &[domain::Bounds],
+    lp_vals: &[f64],
+) -> Vec<i64> {
+    problem
+        .columns()
+        .iter()
+        .map(|(col, col_def)| {
+            let Some(b) = boxes.get(col.slot()).copied() else {
+                return 0;
+            };
+            if col_def.integrality() != column::Integrality::Integer || b.is_fixed() {
+                return 0_i64.clamp(b.lower(), b.upper());
+            }
+            let v = lp_vals.get(col.slot()).copied().unwrap_or(0.0);
+            if v.is_finite() {
+                v.round().to_i64().unwrap_or(0).clamp(b.lower(), b.upper())
+            } else {
+                0_i64.clamp(b.lower(), b.upper())
+            }
+        })
+        .collect()
+}
+
 fn round_with_propagation(
     problem: &problem::MipProblem,
     boxes: &[domain::Bounds],
@@ -1345,13 +1485,13 @@ fn round_with_propagation(
         let hi = hi_ep.finite().unwrap_or(domain::BOUND_LIMIT);
         let v = lp_vals.get(col.slot()).copied().unwrap_or(0.0);
         let nearest = if v.is_finite() {
-            (v.round() as i64).clamp(lo, hi)
+            v.round().to_i64().unwrap_or(0).clamp(lo, hi)
         } else {
             0_i64.clamp(lo, hi)
         };
-        if lo == hi {
+        if lo == hi || frame.is_expired() {
             if let Some(slot) = chosen_vals.get_mut(col.slot()) {
-                *slot = lo;
+                *slot = nearest;
             }
             continue;
         }
@@ -1411,8 +1551,9 @@ fn flip_target(col: column::Id, boxes: &[domain::Bounds], lp_vals: &[f64], round
     if b.lower() >= 0 && b.upper() <= 1 {
         *cur = b.lower().saturating_add(b.upper()).saturating_sub(*cur);
     } else {
-        let lp_v = lp_vals.get(col.slot()).copied().unwrap_or(*cur as f64);
-        let dir = if lp_v >= (*cur as f64) { 1 } else { -1 };
+        let cur_f = cur.to_f64().unwrap_or(0.0);
+        let lp_v = lp_vals.get(col.slot()).copied().unwrap_or(cur_f);
+        let dir = if lp_v >= cur_f { 1 } else { -1 };
         let next = cur.saturating_add(dir).clamp(b.lower(), b.upper());
         *cur = if next == *cur {
             cur.saturating_sub(dir).clamp(b.lower(), b.upper())
@@ -1420,6 +1561,55 @@ fn flip_target(col: column::Id, boxes: &[domain::Bounds], lp_vals: &[f64], round
             next
         };
     }
+}
+
+fn count_row_feasibility_violations(problem: &problem::MipProblem, values: &[i64]) -> usize {
+    problem
+        .rows()
+        .iter()
+        .filter(|(_, r)| {
+            let mut act_int = 0_i128;
+            let mut cont_min: Option<i128> = Some(0);
+            let mut cont_max: Option<i128> = Some(0);
+            for &(col, coeff) in r.terms() {
+                if coeff == 0 {
+                    continue;
+                }
+                let Some(col_def) = problem.columns().get(col) else {
+                    continue;
+                };
+                if col_def.integrality() == column::Integrality::Integer {
+                    let v = values.get(col.slot()).copied().unwrap_or(0);
+                    act_int =
+                        act_int.saturating_add(i128::from(coeff).saturating_mul(i128::from(v)));
+                } else {
+                    let (tlo, thi) = lp_free::continuous_term_range(
+                        i128::from(coeff),
+                        col_def.lower(),
+                        col_def.upper(),
+                    );
+                    cont_min = match (cont_min, tlo) {
+                        (Some(a), Some(b)) => a.checked_add(b),
+                        _ => None,
+                    };
+                    cont_max = match (cont_max, thi) {
+                        (Some(a), Some(b)) => a.checked_add(b),
+                        _ => None,
+                    };
+                }
+            }
+            let (lo, hi) = r.bounds();
+            let lo_broken = match (lo, cont_max) {
+                (Some(l), Some(cm)) => act_int.saturating_add(cm) < i128::from(l),
+                _ => false,
+            };
+            let hi_broken = match (hi, cont_min) {
+                (Some(h), Some(cm)) => act_int.saturating_add(cm) > i128::from(h),
+                _ => false,
+            };
+            lo_broken || hi_broken
+        })
+        .count()
 }
 
 fn count_pure_int_violations(problem: &problem::MipProblem, values: &[i64]) -> usize {
@@ -1506,7 +1696,105 @@ struct ProjectionSpec<'a> {
     binary_only: bool,
 }
 
+struct BasePumpLp {
+    lp: solver::LpSolver,
+    vars: Vec<solver::Var>,
+}
+
+fn build_base_pump_lp(
+    problem: &problem::MipProblem,
+    boxes: &[domain::Bounds],
+    costs: &[i64],
+) -> Option<BasePumpLp> {
+    let mut builder = solver::LpBuilder::new();
+    let mut vars = Vec::with_capacity(problem.columns().len());
+    for (col_id, _) in problem.columns().iter() {
+        let b = boxes.get(col_id.slot()).copied()?;
+        vars.push(builder.add_bounded(b.lower(), b.upper()).ok()?);
+    }
+    for (_, r_def) in problem.rows().iter() {
+        let terms: Vec<(solver::Var, i64)> = r_def
+            .terms()
+            .iter()
+            .filter_map(|&(c, v)| Some((*vars.get(c.slot())?, v)))
+            .collect();
+        builder.add_row(terms, r_def.domain_range()).ok()?;
+    }
+    let obj_terms: Vec<(solver::Var, i64)> = vars
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &v)| {
+            let c = costs.get(i).copied().unwrap_or(0);
+            (c != 0).then_some((v, c))
+        })
+        .collect();
+    builder
+        .set_objective(raw::RawSense::Minimize, obj_terms)
+        .ok()?;
+    let opts = solver::LpOptions::new().with_presolve(solver::PresolveMode::Off);
+    let lp = builder.build_with_options(opts).ok()?;
+
+    Some(BasePumpLp { lp, vars })
+}
+
+fn complete_continuous_feasible(
+    base: &mut Option<BasePumpLp>,
+    problem: &problem::MipProblem,
+    costs: &[i64],
+    rounded: &[i64],
+    frame: &mut clock::ClockFrame<'_>,
+    cancel: Option<&AtomicBool>,
+) -> bool {
+    let Some(base_lp) = base.as_mut() else {
+        return true;
+    };
+    let mark = base_lp.lp.mark();
+    for (col_id, col_def) in problem.columns().iter() {
+        if col_def.integrality() != column::Integrality::Integer {
+            continue;
+        }
+        let Some(&var) = base_lp.vars.get(col_id.slot()) else {
+            let _ = base_lp.lp.undo(mark);
+            return false;
+        };
+        let target = rounded.get(col_id.slot()).copied().unwrap_or(0);
+        if matches!(
+            base_lp.lp.tighten(var, solver::Side::Lower, target),
+            Ok(solver::Tightened::Empty) | Err(_)
+        ) || matches!(
+            base_lp.lp.tighten(var, solver::Side::Upper, target),
+            Ok(solver::Tightened::Empty) | Err(_)
+        ) {
+            let _ = base_lp.lp.undo(mark);
+            return false;
+        }
+    }
+    let obj_terms: Vec<(solver::Var, i64)> = base_lp
+        .vars
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &v)| {
+            let c = costs.get(i).copied().unwrap_or(0);
+            (c != 0).then_some((v, c))
+        })
+        .collect();
+    let ok = base_lp
+        .lp
+        .set_objective(raw::RawSense::Minimize, obj_terms)
+        .is_ok()
+        && base_lp
+            .lp
+            .solve_steered_primals(1_000, frame.clock_mut(), cancel)
+            .ok()
+            .flatten()
+            .is_some();
+    let _ = base_lp.lp.undo(mark);
+
+    ok
+}
+
 fn solve_projection_lp(
+    base: &mut Option<BasePumpLp>,
     spec: &ProjectionSpec<'_>,
     frame: &mut clock::ClockFrame<'_>,
     cancel: Option<&AtomicBool>,
@@ -1518,6 +1806,91 @@ fn solve_projection_lp(
     let costs = spec.costs;
     let blend_share_ppm = spec.blend_share_ppm;
     let binary_only = spec.binary_only;
+
+    // Fast persistent warm-started path whenever no interior split slacks are needed
+    // (always holds in binary stage and whenever general-integer targets sit at bounds).
+    let needs_interior = !binary_only
+        && problem.columns().iter().any(|(col_id, col_def)| {
+            if col_def.integrality() != column::Integrality::Integer {
+                return false;
+            }
+            let Some(b) = boxes.get(col_id.slot()).copied() else {
+                return false;
+            };
+            if b.is_fixed() {
+                return false;
+            }
+            let (dl, ul) = locks.get(col_id.slot()).copied().unwrap_or((0, 0));
+            if (dl == 0) != (ul == 0) {
+                return false;
+            }
+            let t = target
+                .get(col_id.slot())
+                .copied()
+                .unwrap_or(b.lower())
+                .clamp(b.lower(), b.upper());
+            t > b.lower() && t < b.upper()
+        });
+
+    if !needs_interior && let Some(base_lp) = base.as_mut() {
+        let mut obj_terms: Vec<(solver::Var, i64)> = Vec::new();
+        for (col_id, col_def) in problem.columns().iter() {
+            if col_def.integrality() != column::Integrality::Integer {
+                continue;
+            }
+            let b = boxes.get(col_id.slot()).copied()?;
+            if b.is_fixed() {
+                continue;
+            }
+            let is_bin = b.lower() >= 0 && b.upper() <= 1;
+            if binary_only && !is_bin {
+                continue;
+            }
+            let (dl, ul) = locks.get(col_id.slot()).copied().unwrap_or((0, 0));
+            if (dl == 0) != (ul == 0) {
+                continue;
+            }
+            let t = target
+                .get(col_id.slot())
+                .copied()
+                .unwrap_or(b.lower())
+                .clamp(b.lower(), b.upper());
+            let var = *base_lp.vars.get(col_id.slot())?;
+            let dist_w = if blend_share_ppm > 0 {
+                1_000_i64
+            } else {
+                1_i64
+            };
+            if t == b.lower() {
+                obj_terms.push((var, dist_w));
+            } else if t == b.upper() {
+                obj_terms.push((var, -dist_w));
+            }
+        }
+        if blend_share_ppm > 0 {
+            let obj_scale = i64::try_from(blend_share_ppm / 1_000).unwrap_or(0);
+            if obj_scale > 0 {
+                for (idx, &v) in base_lp.vars.iter().enumerate() {
+                    let c = costs.get(idx).copied().unwrap_or(0);
+                    if c != 0
+                        && let Some(sc) = c.checked_mul(obj_scale)
+                    {
+                        obj_terms.push((v, sc));
+                    }
+                }
+            }
+        }
+        base_lp
+            .lp
+            .set_objective(raw::RawSense::Minimize, obj_terms)
+            .ok()?;
+
+        return base_lp
+            .lp
+            .solve_steered_primals(2_000, frame.clock_mut(), cancel)
+            .ok()?;
+    }
+
     let mut builder = solver::LpBuilder::new();
     let mut vars = Vec::with_capacity(problem.columns().len());
     for (col_id, _) in problem.columns().iter() {
@@ -1590,20 +1963,15 @@ fn solve_projection_lp(
     builder
         .set_objective(raw::RawSense::Minimize, obj_terms)
         .ok()?;
-    let mut lp = builder.build().ok()?;
-    let out = lp
-        .solve_with_cancel(2_000, frame.clock_mut(), cancel)
-        .ok()?;
-    let primals = out.primals_slice()?;
+    let opts = solver::LpOptions::new().with_presolve(solver::PresolveMode::Off);
+    let mut lp = builder.build_with_options(opts).ok()?;
+    let primals = lp
+        .solve_steered_primals(2_000, frame.clock_mut(), cancel)
+        .ok()??;
 
     Some(
         vars.iter()
-            .map(|v| {
-                primals.get(v.index()).map_or(0.0, |r| {
-                    let b = r.to_big_rational();
-                    b.numer().to_f64().unwrap_or(0.0) / b.denom().to_f64().unwrap_or(1.0)
-                })
-            })
+            .map(|v| primals.get(v.index()).copied().unwrap_or(0.0))
             .collect(),
     )
 }

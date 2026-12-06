@@ -69,10 +69,12 @@ pub fn separate(
     let away_rhs = cfg.away_rhs.approximate();
     let min_eff = cfg.min_efficacy.approximate();
     let max_cand = cfg.candidates.as_usize();
-    let max_support = cfg
-        .max_support
-        .as_usize()
-        .saturating_add(env.problem.columns().len() / 10);
+    let support_bonus = if env.problem.rows().len() <= 512 {
+        env.problem.columns().len()
+    } else {
+        env.problem.columns().len() / 4
+    };
+    let max_support = cfg.max_support.as_usize().saturating_add(support_bonus);
 
     // Preload active cut metadata so `with_tableau` only reads basis statuses and B^-1 rows.
     let active_cuts: BTreeMap<row_origin::RowRef, lp_cuts::ActiveCut> = lp
@@ -341,9 +343,12 @@ fn derive_gmi_cut(
         shifted_terms.push((var, s_coeff, shift));
     }
 
-    // Try k in {1, -1} (positive or negative orientation of the equality) and pick best efficacy.
+    // Try k in {1, -1} first, falling back to {2, -2, 3, -3} if the normalized RHS fraction was too close to integer.
     let mut best_cut: Option<cut::Cut> = None;
-    for k in [1_i128, -1_i128] {
+    for k in [1_i128, -1_i128, 2_i128, -2_i128, 3_i128, -3_i128] {
+        if k.abs() > 1 && best_cut.is_some() {
+            break;
+        }
         let Some(k_upper) = upper.checked_mul(k) else {
             continue;
         };

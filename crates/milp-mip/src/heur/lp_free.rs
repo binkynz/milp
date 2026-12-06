@@ -18,6 +18,8 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
+use num_traits::ToPrimitive as _;
+
 use milp_core::model::{column, level, problem, row};
 use milp_core::space::point;
 use milp_core::{clock, domain};
@@ -91,14 +93,30 @@ fn round_f64_clamped(val: f64, lo: i64, hi: i64) -> i64 {
     if !val.is_finite() {
         return 0_i64.clamp(lo, hi);
     }
-    let rounded = val.round();
-    if rounded <= (lo as f64) {
-        lo
-    } else if rounded >= (hi as f64) {
-        hi
-    } else {
-        (rounded as i64).clamp(lo, hi)
+    val.round().to_i64().map_or_else(
+        || if val.is_sign_negative() { lo } else { hi },
+        |r| r.clamp(lo, hi),
+    )
+}
+
+fn floor_f64_clamped(val: f64, lo: i64, hi: i64) -> i64 {
+    if !val.is_finite() {
+        return 0_i64.clamp(lo, hi);
     }
+    val.floor().to_i64().map_or_else(
+        || if val.is_sign_negative() { lo } else { hi },
+        |r| r.clamp(lo, hi),
+    )
+}
+
+fn ceil_f64_clamped(val: f64, lo: i64, hi: i64) -> i64 {
+    if !val.is_finite() {
+        return 0_i64.clamp(lo, hi);
+    }
+    val.ceil().to_i64().map_or_else(
+        || if val.is_sign_negative() { lo } else { hi },
+        |r| r.clamp(lo, hi),
+    )
 }
 
 /// Request parameters for [`Rounding::run`].
@@ -198,6 +216,24 @@ impl Rounding {
 
         int_cols.sort_by(|(fa, ca), (fb, cb)| fa.total_cmp(fb).then_with(|| ca.cmp(cb)));
 
+        let mut fallback_vals: Vec<i64> = problem
+            .columns()
+            .iter()
+            .map(|(col_id, _)| {
+                let b = base_boxes
+                    .get(col_id.slot())
+                    .copied()
+                    .unwrap_or(domain::Bounds::ZERO);
+                let rv = relaxed.get(col_id.slot()).copied().unwrap_or(0.0);
+                round_f64_clamped(rv, b.lower(), b.upper())
+            })
+            .collect();
+        let mut free_int_cols = Vec::with_capacity(int_cols.len());
+
+        for &(_, col_id) in &int_cols {
+            free_int_cols.push(col_id);
+        }
+
         for (_, col_id) in int_cols {
             if frame.is_expired() || is_cancelled(cancel) {
                 return if is_cancelled(cancel) {
@@ -212,16 +248,15 @@ impl Rounding {
             let lo = lo_ep.finite().unwrap_or(-domain::BOUND_LIMIT);
             let hi = hi_ep.finite().unwrap_or(domain::BOUND_LIMIT);
             if lo == hi {
+                if let Some(slot) = fallback_vals.get_mut(col_id.slot()) {
+                    *slot = lo;
+                }
                 continue;
             }
             let lp_val = relaxed.get(col_id.slot()).copied().unwrap_or(0.0);
-            let floor_val = if lp_val.is_finite() {
-                (lp_val.floor() as i64).clamp(lo, hi)
-            } else {
-                0_i64.clamp(lo, hi)
-            };
+            let floor_val = floor_f64_clamped(lp_val, lo, hi);
             let ceil_val = if lp_val.is_finite() {
-                (lp_val.ceil() as i64).clamp(lo, hi)
+                ceil_f64_clamped(lp_val, lo, hi)
             } else {
                 floor_val
             };
@@ -270,24 +305,46 @@ impl Rounding {
                 } else {
                     floor_val
                 };
-                if alt == chosen {
-                    return LpFreeOutcome::NoPoint;
+                let mark_alt = prop.mark();
+                let alt_ok = alt != chosen
+                    && prop.tighten(col_id, domain::Side::Lower, alt)
+                        != propagation::activity::PropagationVerdict::Empty
+                    && prop.tighten(col_id, domain::Side::Upper, alt)
+                        != propagation::activity::PropagationVerdict::Empty
+                    && prop.propagate(4_096, frame.clock_mut())
+                        != propagation::activity::PropagationVerdict::Empty;
+                if alt_ok {
+                    chosen = alt;
+                } else {
+                    prop.undo(mark_alt);
                 }
-                chosen = alt;
-                if prop.tighten(col_id, domain::Side::Lower, chosen)
-                    == propagation::activity::PropagationVerdict::Empty
-                    || prop.tighten(col_id, domain::Side::Upper, chosen)
-                        == propagation::activity::PropagationVerdict::Empty
-                    || prop.propagate(4_096, frame.clock_mut())
-                        == propagation::activity::PropagationVerdict::Empty
-                {
-                    return LpFreeOutcome::NoPoint;
-                }
+            }
+            if let Some(slot) = fallback_vals.get_mut(col_id.slot()) {
+                *slot = chosen;
             }
             frame.record(clock::CounterFamily::Polish, 1);
         }
 
-        build_integral_outcome(problem, &prop)
+        if let LpFreeOutcome::Candidate(cand) = build_integral_outcome(problem, &prop) {
+            return LpFreeOutcome::Candidate(cand);
+        }
+        if !frame.is_expired()
+            && !is_cancelled(cancel)
+            && sweep_coordinate_seed(
+                problem,
+                &base_boxes,
+                &free_int_cols,
+                &mut fallback_vals,
+                frame,
+                cancel,
+            )
+        {
+            return LpFreeOutcome::Candidate(candidate::CandidatePoint::ReducedIntegral(
+                point::Point::new(fallback_vals),
+            ));
+        }
+
+        LpFreeOutcome::NoPoint
     }
 }
 
@@ -405,11 +462,32 @@ impl ShiftPropagate {
         struct StackFrame {
             col: column::Id,
             mark: propagation::activity::ActivityMark,
-            prev_vals: Vec<i64>,
+            undo_len: usize,
             remaining: Vec<i64>,
         }
         let mut stack: Vec<StackFrame> = Vec::new();
+        let mut undo_log: Vec<(usize, i64)> = Vec::new();
         let mut backtracks = 0_usize;
+
+        let apply_val =
+            |work_vals: &mut [i64], undo_log: &mut Vec<(usize, i64)>, slot: usize, next: i64| {
+                if let Some(cell) = work_vals.get_mut(slot)
+                    && *cell != next
+                {
+                    undo_log.push((slot, *cell));
+                    *cell = next;
+                }
+            };
+        let rollback_vals =
+            |work_vals: &mut [i64], undo_log: &mut Vec<(usize, i64)>, target_len: usize| {
+                while undo_log.len() > target_len {
+                    if let Some((slot, old)) = undo_log.pop()
+                        && let Some(cell) = work_vals.get_mut(slot)
+                    {
+                        *cell = old;
+                    }
+                }
+            };
 
         loop {
             if frame.is_expired() || is_cancelled(cancel) {
@@ -435,13 +513,16 @@ impl ShiftPropagate {
                 .copied()
                 .unwrap_or(lo)
                 .clamp(lo, hi);
-            let lp_val = relaxed.get(col.slot()).copied().unwrap_or(cur as f64);
+            let lp_val = relaxed
+                .get(col.slot())
+                .copied()
+                .unwrap_or_else(|| cur.to_f64().unwrap_or(0.0));
 
             let mut candidates = Vec::with_capacity(5);
             candidates.push(cur);
             if lp_val.is_finite() {
-                candidates.push((lp_val.floor() as i64).clamp(lo, hi));
-                candidates.push((lp_val.ceil() as i64).clamp(lo, hi));
+                candidates.push(floor_f64_clamped(lp_val, lo, hi));
+                candidates.push(ceil_f64_clamped(lp_val, lo, hi));
             }
             candidates.push(lo);
             candidates.push(hi);
@@ -463,10 +544,8 @@ impl ShiftPropagate {
             while let Some(&val) = candidates.get(idx) {
                 idx = idx.saturating_add(1);
                 let mark = prop.mark();
-                let prev_vals = work_vals.clone();
-                if let Some(slot) = work_vals.get_mut(col.slot()) {
-                    *slot = val;
-                }
+                let undo_len = undo_log.len();
+                apply_val(&mut work_vals, &mut undo_log, col.slot(), val);
                 let ok = prop.tighten(col, domain::Side::Lower, val)
                     != propagation::activity::PropagationVerdict::Empty
                     && prop.tighten(col, domain::Side::Upper, val)
@@ -474,21 +553,21 @@ impl ShiftPropagate {
                     && prop.propagate(4_096, frame.clock_mut())
                         != propagation::activity::PropagationVerdict::Empty;
                 if ok {
-                    // Clamp propagated columns in work_vals.
-                    for (c_id, _) in problem.columns().iter() {
-                        if let Some((nl, nu)) = prop.bounds(c_id)
-                            && let Some(slot) = work_vals.get_mut(c_id.slot())
+                    for event in prop.propagated_bounds() {
+                        if let Some((nl, nu)) = prop.bounds(event.column)
+                            && let Some(&cur_v) = work_vals.get(event.column.slot())
                         {
                             let l = nl.finite().unwrap_or(-domain::BOUND_LIMIT);
                             let u = nu.finite().unwrap_or(domain::BOUND_LIMIT);
-                            *slot = (*slot).clamp(l, u);
+                            let clamped = cur_v.clamp(l, u);
+                            apply_val(&mut work_vals, &mut undo_log, event.column.slot(), clamped);
                         }
                     }
                     if idx < candidates.len() && stack.len() < max_stack {
                         stack.push(StackFrame {
                             col,
                             mark,
-                            prev_vals,
+                            undo_len,
                             remaining: candidates.get(idx..).unwrap_or(&[]).to_vec(),
                         });
                     }
@@ -496,7 +575,7 @@ impl ShiftPropagate {
                     break;
                 }
                 prop.undo(mark);
-                work_vals = prev_vals;
+                rollback_vals(&mut work_vals, &mut undo_log, undo_len);
             }
 
             if !fixed_ok {
@@ -507,14 +586,12 @@ impl ShiftPropagate {
                 while let Some(top) = stack.pop() {
                     backtracks = backtracks.saturating_add(1);
                     prop.undo(top.mark);
-                    work_vals = top.prev_vals;
+                    rollback_vals(&mut work_vals, &mut undo_log, top.undo_len);
                     if let Some(next_val) = top.remaining.first().copied() {
                         let rest = top.remaining.get(1..).unwrap_or(&[]).to_vec();
                         let mark2 = prop.mark();
-                        let prev2 = work_vals.clone();
-                        if let Some(slot) = work_vals.get_mut(top.col.slot()) {
-                            *slot = next_val;
-                        }
+                        let undo_len2 = undo_log.len();
+                        apply_val(&mut work_vals, &mut undo_log, top.col.slot(), next_val);
                         let ok = prop.tighten(top.col, domain::Side::Lower, next_val)
                             != propagation::activity::PropagationVerdict::Empty
                             && prop.tighten(top.col, domain::Side::Upper, next_val)
@@ -522,11 +599,26 @@ impl ShiftPropagate {
                             && prop.propagate(4_096, frame.clock_mut())
                                 != propagation::activity::PropagationVerdict::Empty;
                         if ok {
+                            for event in prop.propagated_bounds() {
+                                if let Some((nl, nu)) = prop.bounds(event.column)
+                                    && let Some(&cur_v) = work_vals.get(event.column.slot())
+                                {
+                                    let l = nl.finite().unwrap_or(-domain::BOUND_LIMIT);
+                                    let u = nu.finite().unwrap_or(domain::BOUND_LIMIT);
+                                    let clamped = cur_v.clamp(l, u);
+                                    apply_val(
+                                        &mut work_vals,
+                                        &mut undo_log,
+                                        event.column.slot(),
+                                        clamped,
+                                    );
+                                }
+                            }
                             if !rest.is_empty() && stack.len() < max_stack {
                                 stack.push(StackFrame {
                                     col: top.col,
                                     mark: mark2,
-                                    prev_vals: prev2,
+                                    undo_len: undo_len2,
                                     remaining: rest,
                                 });
                             }
@@ -534,7 +626,7 @@ impl ShiftPropagate {
                             break;
                         }
                         prop.undo(mark2);
-                        work_vals = prev2;
+                        rollback_vals(&mut work_vals, &mut undo_log, undo_len2);
                     }
                     if backtracks >= SHIFT_MAX_BACKTRACKS {
                         return None;
@@ -825,11 +917,12 @@ impl Breakout {
             })
             .collect();
 
-        // Zero forced columns of inactive/active indicators where needed, then run weighted repair.
-        let mut weights = vec![1_u64; problem.rows().len()];
-        let mut best_viols = count_violated_rows(problem, &values);
+        // Maintain incremental row activities and column-to-row adjacency for O(degree) move eval.
+        let mut inc_rows = IncrementalRows::new(problem, &values, None);
+        frame.record(clock::CounterFamily::Scan, inc_rows.setup_nnz.max(1));
+        let mut best_viols = inc_rows.viol_count();
         let mut best_values = values.clone();
-        let mut best_penalty: u128 = total_weighted_violation(problem, &values, &weights);
+        let mut best_penalty: u128 = inc_rows.penalty();
         let mut idle_rounds = 0_u32;
 
         while !frame.is_expired() && !is_cancelled(cancel) {
@@ -852,16 +945,15 @@ impl Breakout {
                     let cur = best_values.get(col_id.slot()).copied().unwrap_or(b.lower());
                     let step_target = if cost > 0 { b.lower() } else { b.upper() };
                     if step_target != cur {
-                        if let Some(slot) = best_values.get_mut(col_id.slot()) {
-                            *slot = step_target;
+                        let (new_viols, _, deg) =
+                            inc_rows.eval_move(col_id.slot(), cur, step_target);
+                        frame.record(clock::CounterFamily::Polish, deg.max(1));
+                        if new_viols == 0 {
+                            inc_rows.apply_move(&mut best_values, col_id.slot(), step_target);
                         }
-                        if count_violated_rows(problem, &best_values) > 0
-                            && let Some(slot) = best_values.get_mut(col_id.slot())
-                        {
-                            *slot = cur;
-                        }
+                    } else {
+                        frame.record(clock::CounterFamily::Polish, 1);
                     }
-                    frame.record(clock::CounterFamily::Polish, 1);
                 }
                 return LpFreeOutcome::Candidate(candidate::CandidatePoint::ReducedIntegral(
                     point::Point::new(best_values),
@@ -869,15 +961,25 @@ impl Breakout {
             }
 
             let mut improved_round = false;
-            for (row_id, row_def) in problem.rows().iter() {
+            for r_idx in 0..problem.rows().len() {
                 if frame.is_expired() || is_cancelled(cancel) {
                     break;
                 }
-                let viol = row_violation(row_def, &values);
-                if viol == 0 {
+                let Some(r_id) = u32::try_from(r_idx).ok().map(row::Id::new) else {
+                    continue;
+                };
+                let Some(row_def) = problem.rows().get(r_id) else {
+                    continue;
+                };
+                if inc_rows.row_violation_at(r_idx) == 0 {
                     continue;
                 }
+                let r_act = inc_rows.activity_at(r_idx);
+                let r_lo = inc_rows.lower_at(r_idx).unwrap_or(i128::MIN);
                 for &(col_id, coeff) in row_def.terms() {
+                    if frame.is_expired() || is_cancelled(cancel) {
+                        break;
+                    }
                     if coeff == 0 {
                         continue;
                     }
@@ -894,9 +996,7 @@ impl Breakout {
                         continue;
                     }
                     let cur = values.get(col_id.slot()).copied().unwrap_or(b.lower());
-                    let step = if row_activity(row_def, &values)
-                        < i128::from(row_def.bounds().0.unwrap_or(i64::MIN))
-                    {
+                    let step = if r_act < r_lo {
                         if coeff > 0 { 1 } else { -1 }
                     } else if coeff > 0 {
                         -1
@@ -907,32 +1007,26 @@ impl Breakout {
                     if cand_val == cur {
                         continue;
                     }
-                    let before_p = total_weighted_violation(problem, &values, &weights);
-                    if let Some(slot) = values.get_mut(col_id.slot()) {
-                        *slot = cand_val;
-                    }
-                    let after_p = total_weighted_violation(problem, &values, &weights);
-                    frame.record(
-                        clock::CounterFamily::Polish,
-                        u64::try_from(row_def.terms().len()).unwrap_or(1),
-                    );
+                    let before_p = inc_rows.penalty();
+                    let (new_viols, after_p, deg) =
+                        inc_rows.eval_move(col_id.slot(), cur, cand_val);
+                    frame.record(clock::CounterFamily::Polish, deg.max(1));
                     if after_p < before_p {
+                        inc_rows.apply_move(&mut values, col_id.slot(), cand_val);
                         improved_round = true;
-                        let v_cnt = count_violated_rows(problem, &values);
-                        if v_cnt < best_viols {
-                            best_viols = v_cnt;
+                        if new_viols < best_viols {
+                            best_viols = new_viols;
                             best_values = values.clone();
                         }
-                    } else if let Some(slot) = values.get_mut(col_id.slot()) {
-                        *slot = cur;
                     }
                 }
-                if !improved_round && let Some(w) = weights.get_mut(row_id.slot()) {
-                    *w = w.saturating_add(1).min(JUMP_DEFAULT_WEIGHT_CAP);
-                }
+            }
+            if !improved_round {
+                let bump_cost = inc_rows.bump_violated_weights(JUMP_DEFAULT_WEIGHT_CAP);
+                frame.record(clock::CounterFamily::Scan, bump_cost.max(1));
             }
 
-            let cur_p = total_weighted_violation(problem, &values, &weights);
+            let cur_p = inc_rows.penalty();
             if cur_p.saturating_mul(100) < best_penalty.saturating_mul(99) {
                 best_penalty = cur_p;
                 idle_rounds = 0;
@@ -995,11 +1089,8 @@ fn run_jump_walk(
         (terms, rhs)
     });
 
-    let num_rows = problem
-        .rows()
-        .len()
-        .saturating_add(usize::from(extra_cutoff_row.is_some()));
-    let mut weights = vec![1_u64; num_rows];
+    let mut inc_rows = IncrementalRows::new(problem, &values, extra_cutoff_row);
+    frame.record(clock::CounterFamily::Scan, inc_rows.setup_nnz.max(1));
 
     let int_cols: Vec<column::Id> = problem
         .columns()
@@ -1012,7 +1103,7 @@ fn run_jump_walk(
         .collect();
 
     if int_cols.is_empty() {
-        if count_violated_with_cutoff(problem, &values, extra_cutoff_row) == 0 {
+        if inc_rows.viol_count() == 0 {
             return LpFreeOutcome::Candidate(candidate::CandidatePoint::ReducedIntegral(
                 point::Point::new(values),
             ));
@@ -1020,11 +1111,11 @@ fn run_jump_walk(
         return LpFreeOutcome::NoPoint;
     }
 
-    let mut best_viols = count_violated_with_cutoff(problem, &values, extra_cutoff_row);
+    let mut best_viols = inc_rows.viol_count();
     let mut best_values = values.clone();
-    let mut reference_penalty =
-        weighted_viol_with_cutoff(problem, &values, &weights, extra_cutoff_row);
+    let mut reference_penalty = inc_rows.penalty();
     let mut last_progress_spent = frame.elapsed_raw();
+    let mut row_cursor = 0_usize;
 
     while !frame.is_expired() && !is_cancelled(cancel) {
         if best_viols == 0 {
@@ -1042,18 +1133,24 @@ fn run_jump_walk(
                         continue;
                     };
                     let cur = best_values.get(col_id.slot()).copied().unwrap_or(b.lower());
-                    let cand = if cost > 0 { b.lower() } else { b.upper() };
-                    if cand != cur {
-                        if let Some(slot) = best_values.get_mut(col_id.slot()) {
-                            *slot = cand;
+                    let extreme = if cost > 0 { b.lower() } else { b.upper() };
+                    let step = if cost > 0 {
+                        cur.saturating_sub(1).clamp(b.lower(), b.upper())
+                    } else {
+                        cur.saturating_add(1).clamp(b.lower(), b.upper())
+                    };
+                    for cand in [extreme, step] {
+                        if cand == cur {
+                            frame.record(clock::CounterFamily::Polish, 1);
+                            continue;
                         }
-                        if count_violated_with_cutoff(problem, &best_values, extra_cutoff_row) > 0
-                            && let Some(slot) = best_values.get_mut(col_id.slot())
-                        {
-                            *slot = cur;
+                        let (new_viols, _, deg) = inc_rows.eval_move(col_id.slot(), cur, cand);
+                        frame.record(clock::CounterFamily::Polish, deg.max(1));
+                        if new_viols == 0 {
+                            inc_rows.apply_move(&mut best_values, col_id.slot(), cand);
+                            break;
                         }
                     }
-                    frame.record(clock::CounterFamily::Polish, 1);
                 }
             }
             return LpFreeOutcome::Candidate(candidate::CandidatePoint::ReducedIntegral(
@@ -1066,26 +1163,38 @@ fn run_jump_walk(
         }
 
         let sample_n = usize::try_from(cfg.sample.max(1)).unwrap_or(35);
-        let cur_penalty = weighted_viol_with_cutoff(problem, &values, &weights, extra_cutoff_row);
+        let cur_penalty = inc_rows.penalty();
         let mut best_move: Option<(column::Id, i64, u128)> = None;
 
         let mut cand_cols: BTreeSet<column::Id> = BTreeSet::new();
-        if cfg.focus == WalkFocus::ViolatedRow {
-            for (_, r_def) in problem.rows().iter() {
-                if row_violation(r_def, &values) > 0 {
+        let row_count = problem.rows().len();
+        if cfg.focus == WalkFocus::ViolatedRow && row_count > 0 {
+            let per_row_cap = (sample_n / 4).clamp(4, 12);
+            let mut started_at = row_cursor;
+            for offset in 0..row_count {
+                let r_idx = (row_cursor + offset) % row_count;
+                if inc_rows.row_violation_at(r_idx) == 0 {
+                    continue;
+                }
+                let mut added_here = 0_usize;
+                if let Some(r_id) = u32::try_from(r_idx).ok().map(row::Id::new)
+                    && let Some(r_def) = problem.rows().get(r_id)
+                {
                     for &(col, _) in r_def.terms() {
-                        if int_cols.binary_search(&col).is_ok() {
-                            cand_cols.insert(col);
-                            if cand_cols.len() >= sample_n {
+                        if int_cols.binary_search(&col).is_ok() && cand_cols.insert(col) {
+                            added_here = added_here.saturating_add(1);
+                            if cand_cols.len() >= sample_n || added_here >= per_row_cap {
                                 break;
                             }
                         }
                     }
                 }
+                started_at = (r_idx + 1) % row_count;
                 if cand_cols.len() >= sample_n {
                     break;
                 }
             }
+            row_cursor = started_at;
         }
         while cand_cols.len() < sample_n.min(int_cols.len()) {
             let pick_idx =
@@ -1098,25 +1207,22 @@ fn run_jump_walk(
             }
         }
 
+        let mut trials = Vec::with_capacity(12);
         for col in cand_cols {
+            if frame.is_expired() || is_cancelled(cancel) {
+                break;
+            }
             let Some(b) = base_boxes.get(col.slot()).copied() else {
                 continue;
             };
             let cur = values.get(col.slot()).copied().unwrap_or(b.lower());
-            for trial in [
-                cur.saturating_sub(1).clamp(b.lower(), b.upper()),
-                cur.saturating_add(1).clamp(b.lower(), b.upper()),
-                b.lower(),
-                b.upper(),
-            ] {
+            collect_jump_trials(&inc_rows, col.slot(), cur, b, 12, &mut trials);
+            for &trial in &trials {
                 if trial == cur {
                     continue;
                 }
-                if let Some(slot) = values.get_mut(col.slot()) {
-                    *slot = trial;
-                }
-                let p = weighted_viol_with_cutoff(problem, &values, &weights, extra_cutoff_row);
-                frame.record(clock::CounterFamily::Polish, 4);
+                let (_, p, deg) = inc_rows.eval_move(col.slot(), cur, trial);
+                frame.record(clock::CounterFamily::Polish, deg.max(1));
                 if p < cur_penalty {
                     let saving = cur_penalty - p;
                     let replace = match best_move {
@@ -1127,69 +1233,82 @@ fn run_jump_walk(
                         best_move = Some((col, trial, saving));
                     }
                 }
-                if let Some(slot) = values.get_mut(col.slot()) {
-                    *slot = cur;
+                if frame.is_expired() {
+                    break;
                 }
             }
         }
 
         if let Some((col, new_val, _)) = best_move {
-            if let Some(slot) = values.get_mut(col.slot()) {
-                *slot = new_val;
-            }
-            let viols = count_violated_with_cutoff(problem, &values, extra_cutoff_row);
+            inc_rows.apply_move(&mut values, col.slot(), new_val);
+            let viols = inc_rows.viol_count();
             if viols < best_viols {
                 best_viols = viols;
                 best_values = values.clone();
             }
-            let new_p = weighted_viol_with_cutoff(problem, &values, &weights, extra_cutoff_row);
+            let new_p = inc_rows.penalty();
             if new_p.saturating_mul(10) <= reference_penalty.saturating_mul(9) {
                 reference_penalty = new_p;
                 last_progress_spent = frame.elapsed_raw();
             }
         } else {
-            // Escape local minimum by bumping weights on violated rows and nudging one column.
-            let mut hit_cap = false;
-            for (r_id, r_def) in problem.rows().iter() {
-                if row_violation(r_def, &values) > 0
-                    && let Some(w) = weights.get_mut(r_id.slot())
+            // Escape local minimum by bumping violated row weights and picking the best move
+            // among integer columns appearing in one sampled violated row.
+            let bump_cost = inc_rows.bump_violated_weights(cfg.weight_cap.max(2));
+            let broken_rows: Vec<usize> = (0..row_count)
+                .filter(|&r_idx| inc_rows.row_violation_at(r_idx) > 0)
+                .collect();
+            let mut best_escape: Option<(column::Id, i64, u128)> = None;
+            if !broken_rows.is_empty() {
+                let draw = usize::try_from(
+                    rng.next_bounded(u64::try_from(broken_rows.len()).unwrap_or(1)),
+                )
+                .unwrap_or(0);
+                if let Some(&r_idx) = broken_rows.get(draw)
+                    && let Some(r_id) = u32::try_from(r_idx).ok().map(row::Id::new)
+                    && let Some(r_def) = problem.rows().get(r_id)
                 {
-                    *w = w.saturating_add(1);
-                    if *w >= cfg.weight_cap.max(2) {
-                        hit_cap = true;
+                    let mut row_cols: BTreeSet<column::Id> = BTreeSet::new();
+                    for &(col, _) in r_def.terms() {
+                        if int_cols.binary_search(&col).is_ok() {
+                            row_cols.insert(col);
+                        }
+                    }
+                    for col in row_cols {
+                        if frame.is_expired() || is_cancelled(cancel) {
+                            break;
+                        }
+                        let Some(b) = base_boxes.get(col.slot()).copied() else {
+                            continue;
+                        };
+                        let cur = values.get(col.slot()).copied().unwrap_or(b.lower());
+                        collect_jump_trials(&inc_rows, col.slot(), cur, b, 8, &mut trials);
+                        for &trial in &trials {
+                            if trial == cur {
+                                continue;
+                            }
+                            let (_, p, deg) = inc_rows.eval_move(col.slot(), cur, trial);
+                            frame.record(clock::CounterFamily::Polish, deg.max(1));
+                            let replace = match best_escape {
+                                None => true,
+                                Some((bc, _, bp)) => p < bp || (p == bp && col < bc),
+                            };
+                            if replace {
+                                best_escape = Some((col, trial, p));
+                            }
+                        }
                     }
                 }
             }
-            if let Some((terms, rhs)) = extra_cutoff_row
-                && terms_activity(terms, &values) > rhs
-                && let Some(w) = weights.last_mut()
-            {
-                *w = w.saturating_add(1);
-                if *w >= cfg.weight_cap.max(2) {
-                    hit_cap = true;
+            if let Some((col, alt, _)) = best_escape {
+                inc_rows.apply_move(&mut values, col.slot(), alt);
+                let viols = inc_rows.viol_count();
+                if viols < best_viols {
+                    best_viols = viols;
+                    best_values = values.clone();
                 }
             }
-            if hit_cap {
-                for w in &mut weights {
-                    *w = w.div_ceil(2).max(1);
-                }
-            }
-            let pick =
-                usize::try_from(rng.next_bounded(u64::try_from(int_cols.len()).unwrap_or(1)))
-                    .unwrap_or(0);
-            if let Some(&col) = int_cols.get(pick)
-                && let Some(b) = base_boxes.get(col.slot()).copied()
-                && let Some(slot) = values.get_mut(col.slot())
-            {
-                let cur = *slot;
-                let alt = if cur > b.lower() {
-                    b.lower()
-                } else {
-                    b.upper()
-                };
-                *slot = alt;
-            }
-            frame.record(clock::CounterFamily::Polish, 4);
+            frame.record(clock::CounterFamily::Polish, bump_cost.max(4));
         }
     }
 
@@ -1229,20 +1348,12 @@ fn build_shift_start(
                     round_f64_clamped(v, lo, hi)
                 }
                 ShiftStartKind::Zero => 0_i64.clamp(lo, hi),
-                ShiftStartKind::LpFloor => {
-                    if v.is_finite() {
-                        (v.floor() as i64).clamp(lo, hi)
-                    } else {
-                        0_i64.clamp(lo, hi)
-                    }
-                }
+                ShiftStartKind::LpFloor => floor_f64_clamped(v, lo, hi),
                 ShiftStartKind::LpCeil => {
                     if v.is_finite() && (v - v.floor()) > 0.05 {
-                        (v.ceil() as i64).clamp(lo, hi)
-                    } else if v.is_finite() {
-                        (v.floor() as i64).clamp(lo, hi)
+                        ceil_f64_clamped(v, lo, hi)
                     } else {
-                        0_i64.clamp(lo, hi)
+                        floor_f64_clamped(v, lo, hi)
                     }
                 }
                 ShiftStartKind::Lock => {
@@ -1250,13 +1361,13 @@ fn build_shift_start(
                     let wide = i128::from(hi) - i128::from(lo) > 1_000_000;
                     if locks.down < locks.up {
                         if wide && v.is_finite() {
-                            (v.floor() as i64).clamp(lo, hi)
+                            floor_f64_clamped(v, lo, hi)
                         } else {
                             lo
                         }
                     } else if locks.up < locks.down {
                         if wide && v.is_finite() {
-                            (v.ceil() as i64).clamp(lo, hi)
+                            ceil_f64_clamped(v, lo, hi)
                         } else {
                             hi
                         }
@@ -1298,10 +1409,14 @@ fn select_shift_column(
             continue;
         }
         frame.record(clock::CounterFamily::Polish, 1);
-        let lp_v = relaxed
-            .get(col_id.slot())
-            .copied()
-            .unwrap_or(values.get(col_id.slot()).copied().unwrap_or(0) as f64);
+        let lp_v = relaxed.get(col_id.slot()).copied().unwrap_or_else(|| {
+            values
+                .get(col_id.slot())
+                .copied()
+                .unwrap_or(0)
+                .to_f64()
+                .unwrap_or(0.0)
+        });
         let frac = if lp_v.is_finite() {
             (lp_v - lp_v.round()).abs()
         } else {
@@ -1369,6 +1484,950 @@ fn build_integral_outcome(
     ))
 }
 
+/// Chooses the lowest-violation starting integer vector among standard box endpoints
+/// (`Zero`, `Lower`, `Upper`, `Cost`, `Lock`), breaking ties by lowest level objective and canonical
+/// order (Berthold 2006).
+#[must_use]
+pub fn best_box_seed(
+    problem: &problem::MipProblem,
+    structure_store: &structure::Structure,
+    active_level: level::Id,
+    bounds: &[domain::Bounds],
+) -> Vec<i64> {
+    let base_boxes = active_bounds_vec(problem, bounds);
+    let costs = level_costs(problem, active_level);
+    let mut best: Option<(usize, i128, Vec<i64>)> = None;
+
+    for kind in [
+        BoxSeedKind::Zero,
+        BoxSeedKind::Lock,
+        BoxSeedKind::Cost,
+        BoxSeedKind::Lower,
+        BoxSeedKind::Upper,
+    ] {
+        let candidate: Vec<i64> = problem
+            .columns()
+            .iter()
+            .enumerate()
+            .map(|(slot, (col_id, col_def))| {
+                let b = base_boxes
+                    .get(slot)
+                    .copied()
+                    .unwrap_or(domain::Bounds::ZERO);
+                if col_def.integrality() != column::Integrality::Integer || b.is_fixed() {
+                    return 0_i64.clamp(b.lower(), b.upper());
+                }
+                let c = costs.get(slot).copied().unwrap_or(0);
+                let cost_end = if c < 0 { b.upper() } else { b.lower() };
+                match kind {
+                    BoxSeedKind::Zero => 0_i64.clamp(b.lower(), b.upper()),
+                    BoxSeedKind::Lower => b.lower(),
+                    BoxSeedKind::Upper => b.upper(),
+                    BoxSeedKind::Cost => cost_end,
+                    BoxSeedKind::Lock => {
+                        let locks = structure_store.locks.counts(col_id, active_level, None);
+                        if locks.down < locks.up {
+                            b.lower()
+                        } else if locks.up < locks.down {
+                            b.upper()
+                        } else {
+                            cost_end
+                        }
+                    }
+                }
+            })
+            .collect();
+        let viols = count_violated_rows(problem, &candidate);
+        let obj: i128 = candidate.iter().zip(&costs).fold(0_i128, |acc, (&v, &c)| {
+            acc.saturating_add(i128::from(v).saturating_mul(i128::from(c)))
+        });
+        let replace = match &best {
+            None => true,
+            Some((bv, bo, _)) => viols < *bv || (viols == *bv && obj < *bo),
+        };
+        if replace {
+            best = Some((viols, obj, candidate));
+        }
+    }
+
+    best.map_or_else(
+        || {
+            base_boxes
+                .iter()
+                .map(|b| 0_i64.clamp(b.lower(), b.upper()))
+                .collect()
+        },
+        |(_, _, v)| v,
+    )
+}
+
+/// Result of lock- and cost-guided constructive propagation ([`lock_fixing_detailed`]).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LockFixingOutcome {
+    /// Complete feasible integral assignment.
+    Candidate(candidate::CandidatePoint),
+    /// Partial assignment when propagation stopped short of fixing every integer column.
+    Partial {
+        /// Lowest-violation full integer seed vector for fallback local search.
+        seed: Vec<i64>,
+        /// Subset of initially free integer columns that tightened to singletons on the trail.
+        fixed: Vec<(column::Id, i64)>,
+        /// Total initially free integer columns before fixing.
+        free_integers: usize,
+    },
+}
+
+/// Runs a fast LP-free lock-, constraint-, and objective-guided constructive propagation pass
+/// with one-opt coordinate sweep (Berthold 2006; Gamrath et al. 2019), returning either a complete
+/// feasible integral point or a partial propagated fixing set plus lowest-violation seed.
+pub fn lock_fixing_detailed(
+    problem: &problem::MipProblem,
+    structure_store: &structure::Structure,
+    active_level: level::Id,
+    bounds: &[domain::Bounds],
+    frame: &mut clock::ClockFrame<'_>,
+    cancel: Option<&AtomicBool>,
+) -> LockFixingOutcome {
+    let base_boxes = active_bounds_vec(problem, bounds);
+    let costs = level_costs(problem, active_level);
+    let mut free_cols: Vec<column::Id> = Vec::new();
+    let mut lock_ordered: Vec<(u64, column::Id)> = Vec::new();
+    for (col_id, col_def) in problem.columns().iter() {
+        if col_def.integrality() != column::Integrality::Integer {
+            continue;
+        }
+        let Some(b) = base_boxes.get(col_id.slot()).copied() else {
+            continue;
+        };
+        if b.is_fixed() {
+            continue;
+        }
+        free_cols.push(col_id);
+        let lc = structure_store.locks.counts(col_id, active_level, None);
+        let total_locks = u64::from(lc.down).saturating_add(u64::from(lc.up));
+        let score = total_locks
+            .saturating_mul(4)
+            .saturating_add(u64::from(lc.down.abs_diff(lc.up)));
+        lock_ordered.push((score, col_id));
+    }
+    let free_integers = free_cols.len();
+    lock_ordered.sort_by(|(sa, ca), (sb, cb)| sb.cmp(sa).then_with(|| ca.cmp(cb)));
+
+    let mut unweighted_deg = vec![0_u64; problem.columns().len()];
+    let mut row_deg = vec![0_u64; problem.columns().len()];
+    let mut pull = vec![0_i128; problem.columns().len()];
+    for (_, r_def) in problem.rows().iter() {
+        let (lo_r, hi_r) = r_def.domain_range().bounds();
+        let tight_wt: u64 = match (lo_r, hi_r) {
+            (Some(l), Some(u)) if u.saturating_sub(l) <= 1 => 4,
+            _ => 1,
+        };
+        let dir: i128 = match (lo_r, hi_r) {
+            (Some(l), _) if l > 0 => 1,
+            (_, Some(u)) if u < 0 => -1,
+            _ => 0,
+        };
+        for &(col, coeff) in r_def.terms() {
+            if let Some(slot) = unweighted_deg.get_mut(col.slot()) {
+                *slot = slot.saturating_add(1);
+            }
+            if let Some(slot) = row_deg.get_mut(col.slot()) {
+                *slot = slot.saturating_add(tight_wt);
+            }
+            if dir != 0
+                && let Some(pslot) = pull.get_mut(col.slot())
+            {
+                *pslot = pslot.saturating_add(dir.saturating_mul(i128::from(coeff)));
+            }
+        }
+    }
+
+    let base_inputs = PropDiveInputs {
+        problem,
+        structure_store,
+        active_level,
+        base_boxes: &base_boxes,
+        costs: &costs,
+        pull: &[],
+        free_cols: &free_cols,
+        max_backtracks: 8,
+    };
+
+    let mut best_fixed: Vec<(column::Id, i64)> = Vec::new();
+    let mut best_vals: Option<Vec<i64>> = None;
+    let mut best_viols = usize::MAX;
+
+    if let Some(cand) = try_prop_fixing_order(
+        &base_inputs,
+        &lock_ordered,
+        &mut best_fixed,
+        &mut best_vals,
+        &mut best_viols,
+        frame,
+        cancel,
+    ) {
+        return LockFixingOutcome::Candidate(cand);
+    }
+
+    if !frame.is_expired() && !is_cancelled(cancel) && !free_cols.is_empty() {
+        let mut constrained_ordered: Vec<(u64, column::Id)> = free_cols
+            .iter()
+            .map(|&col_id| {
+                (
+                    unweighted_deg.get(col_id.slot()).copied().unwrap_or(0),
+                    col_id,
+                )
+            })
+            .collect();
+        constrained_ordered.sort_by(|(sa, ca), (sb, cb)| sb.cmp(sa).then_with(|| ca.cmp(cb)));
+        if let Some(cand) = try_prop_fixing_order(
+            &base_inputs,
+            &constrained_ordered,
+            &mut best_fixed,
+            &mut best_vals,
+            &mut best_viols,
+            frame,
+            cancel,
+        ) {
+            return LockFixingOutcome::Candidate(cand);
+        }
+    }
+
+    if !frame.is_expired() && !is_cancelled(cancel) && !free_cols.is_empty() {
+        let has_nonzero_cost = free_cols
+            .iter()
+            .any(|col_id| costs.get(col_id.slot()).copied().unwrap_or(0) != 0);
+        if has_nonzero_cost {
+            let mut obj_ordered: Vec<(u64, column::Id)> = free_cols
+                .iter()
+                .map(|&col_id| {
+                    let abs_c = costs
+                        .get(col_id.slot())
+                        .copied()
+                        .unwrap_or(0)
+                        .unsigned_abs();
+                    (abs_c, col_id)
+                })
+                .collect();
+            obj_ordered.sort_by(|(sa, ca), (sb, cb)| sb.cmp(sa).then_with(|| ca.cmp(cb)));
+            if let Some(cand) = try_prop_fixing_order(
+                &base_inputs,
+                &obj_ordered,
+                &mut best_fixed,
+                &mut best_vals,
+                &mut best_viols,
+                frame,
+                cancel,
+            ) {
+                return LockFixingOutcome::Candidate(cand);
+            }
+        }
+    }
+
+    if !frame.is_expired() && !is_cancelled(cancel) && !free_cols.is_empty() {
+        let tight_inputs = PropDiveInputs {
+            pull: &pull,
+            max_backtracks: 12,
+            ..base_inputs
+        };
+        let mut tight_ordered: Vec<(u64, column::Id)> = free_cols
+            .iter()
+            .map(|&col_id| (row_deg.get(col_id.slot()).copied().unwrap_or(0), col_id))
+            .collect();
+        tight_ordered.sort_by(|(sa, ca), (sb, cb)| sb.cmp(sa).then_with(|| ca.cmp(cb)));
+        if let Some(cand) = try_prop_fixing_order(
+            &tight_inputs,
+            &tight_ordered,
+            &mut best_fixed,
+            &mut best_vals,
+            &mut best_viols,
+            frame,
+            cancel,
+        ) {
+            return LockFixingOutcome::Candidate(cand);
+        }
+    }
+
+    let partial = best_vals.unwrap_or_else(|| {
+        base_boxes
+            .iter()
+            .map(|b| 0_i64.clamp(b.lower(), b.upper()))
+            .collect()
+    });
+    let mut seed = best_box_or_partial(problem, structure_store, active_level, bounds, partial);
+    if !frame.is_expired()
+        && !is_cancelled(cancel)
+        && sweep_coordinate_seed(problem, &base_boxes, &free_cols, &mut seed, frame, cancel)
+    {
+        return LockFixingOutcome::Candidate(candidate::CandidatePoint::ReducedIntegral(
+            point::Point::new(seed),
+        ));
+    }
+
+    LockFixingOutcome::Partial {
+        seed,
+        fixed: best_fixed,
+        free_integers,
+    }
+}
+
+fn try_prop_fixing_order(
+    inputs: &PropDiveInputs<'_>,
+    ordered: &[(u64, column::Id)],
+    best_fixed: &mut Vec<(column::Id, i64)>,
+    best_vals: &mut Option<Vec<i64>>,
+    best_viols: &mut usize,
+    frame: &mut clock::ClockFrame<'_>,
+    cancel: Option<&AtomicBool>,
+) -> Option<candidate::CandidatePoint> {
+    let mut vals = Vec::new();
+    let (cand, fixed) = run_prop_fixing_order(inputs, ordered, &mut vals, frame, cancel);
+    if cand.is_some() {
+        return cand;
+    }
+    if fixed.len() > best_fixed.len() {
+        *best_fixed = fixed;
+    }
+    let viols = count_violated_rows(inputs.problem, &vals);
+    if viols < *best_viols {
+        *best_viols = viols;
+        *best_vals = Some(vals);
+    }
+
+    None
+}
+
+#[derive(Clone, Copy)]
+struct PropDiveInputs<'a> {
+    problem: &'a problem::MipProblem,
+    structure_store: &'a structure::Structure,
+    active_level: level::Id,
+    base_boxes: &'a [domain::Bounds],
+    costs: &'a [i64],
+    pull: &'a [i128],
+    free_cols: &'a [column::Id],
+    max_backtracks: u32,
+}
+
+fn run_prop_fixing_order(
+    inputs: &PropDiveInputs<'_>,
+    ordered: &[(u64, column::Id)],
+    vals: &mut Vec<i64>,
+    frame: &mut clock::ClockFrame<'_>,
+    cancel: Option<&AtomicBool>,
+) -> (Option<candidate::CandidatePoint>, Vec<(column::Id, i64)>) {
+    let mut prop =
+        propagation::activity::ActivityPropagator::with_bounds(inputs.problem, inputs.base_boxes);
+    *vals = inputs
+        .base_boxes
+        .iter()
+        .map(|b| 0_i64.clamp(b.lower(), b.upper()))
+        .collect();
+    let mut backtracks = 0_u32;
+
+    for &(_, col_id) in ordered {
+        if frame.is_expired() || is_cancelled(cancel) {
+            break;
+        }
+        let Some((lo_ep, hi_ep)) = prop.bounds(col_id) else {
+            continue;
+        };
+        let lo = lo_ep.finite().unwrap_or(-domain::BOUND_LIMIT);
+        let hi = hi_ep.finite().unwrap_or(domain::BOUND_LIMIT);
+        if lo == hi {
+            if let Some(cell) = vals.get_mut(col_id.slot()) {
+                *cell = lo;
+            }
+            continue;
+        }
+        let lc = inputs
+            .structure_store
+            .locks
+            .counts(col_id, inputs.active_level, None);
+        let c = inputs.costs.get(col_id.slot()).copied().unwrap_or(0);
+        let p = inputs.pull.get(col_id.slot()).copied().unwrap_or(0);
+        let pref = if lc.down < lc.up {
+            lo
+        } else if lc.up < lc.down {
+            hi
+        } else if c > 0 || (c == 0 && p < 0) {
+            lo
+        } else if c < 0 || (c == 0 && p > 0) {
+            hi
+        } else {
+            0_i64.clamp(lo, hi)
+        };
+        let alt = if pref == lo { hi } else { lo };
+        let mark = prop.mark();
+        let ok = prop.tighten(col_id, domain::Side::Lower, pref)
+            != propagation::activity::PropagationVerdict::Empty
+            && prop.tighten(col_id, domain::Side::Upper, pref)
+                != propagation::activity::PropagationVerdict::Empty
+            && prop.propagate(2_048, frame.clock_mut())
+                != propagation::activity::PropagationVerdict::Empty;
+        if ok {
+            if let Some(cell) = vals.get_mut(col_id.slot()) {
+                *cell = pref;
+            }
+            continue;
+        }
+        prop.undo(mark);
+        if backtracks < inputs.max_backtracks && alt != pref {
+            backtracks = backtracks.saturating_add(1);
+            let mark2 = prop.mark();
+            let ok2 = prop.tighten(col_id, domain::Side::Lower, alt)
+                != propagation::activity::PropagationVerdict::Empty
+                && prop.tighten(col_id, domain::Side::Upper, alt)
+                    != propagation::activity::PropagationVerdict::Empty
+                && prop.propagate(2_048, frame.clock_mut())
+                    != propagation::activity::PropagationVerdict::Empty;
+            if ok2 {
+                if let Some(cell) = vals.get_mut(col_id.slot()) {
+                    *cell = alt;
+                }
+                continue;
+            }
+            prop.undo(mark2);
+        }
+        if let Some(cell) = vals.get_mut(col_id.slot()) {
+            *cell = pref;
+        }
+    }
+
+    if let LpFreeOutcome::Candidate(cand) = build_integral_outcome(inputs.problem, &prop) {
+        return (Some(cand), Vec::new());
+    }
+    if count_violated_rows(inputs.problem, vals) == 0 {
+        return (
+            Some(candidate::CandidatePoint::ReducedIntegral(
+                point::Point::new(vals.clone()),
+            )),
+            Vec::new(),
+        );
+    }
+
+    let fixed: Vec<(column::Id, i64)> = inputs
+        .free_cols
+        .iter()
+        .filter_map(|&col_id| {
+            let (lo_ep, hi_ep) = prop.bounds(col_id)?;
+            let lo = lo_ep.finite()?;
+            let hi = hi_ep.finite()?;
+            (lo == hi).then_some((col_id, lo))
+        })
+        .collect();
+
+    (None, fixed)
+}
+
+fn sweep_coordinate_seed(
+    problem: &problem::MipProblem,
+    base_boxes: &[domain::Bounds],
+    free_cols: &[column::Id],
+    values: &mut [i64],
+    frame: &mut clock::ClockFrame<'_>,
+    cancel: Option<&AtomicBool>,
+) -> bool {
+    let mut inc_rows = IncrementalRows::new(problem, values, None);
+    frame.record(clock::CounterFamily::Scan, inc_rows.setup_nnz.max(1));
+    if inc_rows.viol_count() == 0 {
+        return true;
+    }
+    let mut trials = Vec::with_capacity(12);
+    for _pass in 0..3 {
+        let mut improved = false;
+        for &col_id in free_cols {
+            if frame.is_expired() || is_cancelled(cancel) || inc_rows.viol_count() == 0 {
+                break;
+            }
+            let Some(b) = base_boxes.get(col_id.slot()).copied() else {
+                continue;
+            };
+            let cur = values.get(col_id.slot()).copied().unwrap_or(b.lower());
+            let mut best_cand = cur;
+            let mut best_viols = inc_rows.viol_count();
+            let mut best_pen = inc_rows.penalty();
+            collect_jump_trials(&inc_rows, col_id.slot(), cur, b, 6, &mut trials);
+            if !trials.contains(&0) {
+                let z = 0_i64.clamp(b.lower(), b.upper());
+                if z != cur && !trials.contains(&z) {
+                    trials.push(z);
+                }
+            }
+            for &cand in &trials {
+                if cand == cur {
+                    continue;
+                }
+                let (nv, np, deg) = inc_rows.eval_move(col_id.slot(), cur, cand);
+                frame.record(clock::CounterFamily::Scan, deg.max(1));
+                if nv < best_viols || (nv == best_viols && np < best_pen) {
+                    best_viols = nv;
+                    best_pen = np;
+                    best_cand = cand;
+                }
+            }
+            if best_cand != cur {
+                inc_rows.apply_move(values, col_id.slot(), best_cand);
+                improved = true;
+            }
+        }
+        if !improved || inc_rows.viol_count() == 0 || frame.is_expired() || is_cancelled(cancel) {
+            break;
+        }
+    }
+
+    inc_rows.viol_count() == 0
+}
+
+pub(crate) fn projected_violation_score(
+    problem: &problem::MipProblem,
+    values: &[i64],
+) -> (usize, u128) {
+    let inc = IncrementalRows::new(problem, values, None);
+    (inc.viol_count(), inc.penalty())
+}
+
+/// Runs a fast LP-free lock- and cost-guided constructive propagation pass (Gamrath et al. 2019),
+/// returning either a feasible integral candidate or the lowest-violation starting assignment for
+/// downstream walk repair.
+pub fn lock_fixing_seed(
+    problem: &problem::MipProblem,
+    structure_store: &structure::Structure,
+    active_level: level::Id,
+    bounds: &[domain::Bounds],
+    frame: &mut clock::ClockFrame<'_>,
+    cancel: Option<&AtomicBool>,
+) -> Result<candidate::CandidatePoint, Vec<i64>> {
+    match lock_fixing_detailed(
+        problem,
+        structure_store,
+        active_level,
+        bounds,
+        frame,
+        cancel,
+    ) {
+        LockFixingOutcome::Candidate(cand) => Ok(cand),
+        LockFixingOutcome::Partial { seed, .. } => Err(seed),
+    }
+}
+
+fn best_box_or_partial(
+    problem: &problem::MipProblem,
+    structure_store: &structure::Structure,
+    active_level: level::Id,
+    bounds: &[domain::Bounds],
+    partial: Vec<i64>,
+) -> Vec<i64> {
+    let box_seed = best_box_seed(problem, structure_store, active_level, bounds);
+    if count_violated_rows(problem, &partial) < count_violated_rows(problem, &box_seed) {
+        partial
+    } else {
+        box_seed
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BoxSeedKind {
+    Zero,
+    Lock,
+    Cost,
+    Lower,
+    Upper,
+}
+
+fn collect_jump_trials(
+    inc_rows: &IncrementalRows,
+    slot: usize,
+    cur: i64,
+    bounds: domain::Bounds,
+    limit: usize,
+    out: &mut Vec<i64>,
+) {
+    out.clear();
+    for cand in [
+        cur.saturating_sub(1).clamp(bounds.lower(), bounds.upper()),
+        cur.saturating_add(1).clamp(bounds.lower(), bounds.upper()),
+        bounds.lower(),
+        bounds.upper(),
+    ] {
+        if cand != cur && !out.contains(&cand) {
+            out.push(cand);
+        }
+    }
+    if bounds.upper() > bounds.lower().saturating_add(1) {
+        inc_rows.push_critical_trials(slot, cur, bounds, out, limit);
+    }
+}
+
+struct IncrementalRows {
+    activities: Vec<i128>,
+    bounds: Vec<(Option<i128>, Option<i128>)>,
+    weights: Vec<u64>,
+    col_rows: Vec<Vec<(usize, i64)>>,
+    viol_count: usize,
+    penalty: u128,
+    setup_nnz: u64,
+}
+
+impl IncrementalRows {
+    fn new(
+        problem: &problem::MipProblem,
+        values: &[i64],
+        cutoff_row: Option<(&[(column::Id, i64)], i128)>,
+    ) -> Self {
+        let num_cols = problem.columns().len();
+        let num_model_rows = problem.rows().len();
+        let total_rows = num_model_rows.saturating_add(usize::from(cutoff_row.is_some()));
+        let mut activities = Vec::with_capacity(total_rows);
+        let mut bounds = Vec::with_capacity(total_rows);
+        let mut col_rows: Vec<Vec<(usize, i64)>> = vec![Vec::new(); num_cols];
+        let mut setup_nnz = 0_u64;
+
+        for (r_idx, (_, r_def)) in problem.rows().iter().enumerate() {
+            let mut act = 0_i128;
+            let mut cont_min: Option<i128> = Some(0);
+            let mut cont_max: Option<i128> = Some(0);
+            for &(col, coeff) in r_def.terms() {
+                if coeff == 0 {
+                    continue;
+                }
+                let is_int = problem
+                    .columns()
+                    .get(col)
+                    .is_some_and(|c| c.integrality() == column::Integrality::Integer);
+                if is_int {
+                    let v = values.get(col.slot()).copied().unwrap_or(0);
+                    act = act.saturating_add(i128::from(coeff).saturating_mul(i128::from(v)));
+                    if let Some(adj) = col_rows.get_mut(col.slot()) {
+                        adj.push((r_idx, coeff));
+                    }
+                } else if let Some(col_def) = problem.columns().get(col) {
+                    let (term_lo, term_hi) =
+                        continuous_term_range(i128::from(coeff), col_def.lower(), col_def.upper());
+                    cont_min = match (cont_min, term_lo) {
+                        (Some(a), Some(b)) => a.checked_add(b),
+                        _ => None,
+                    };
+                    cont_max = match (cont_max, term_hi) {
+                        (Some(a), Some(b)) => a.checked_add(b),
+                        _ => None,
+                    };
+                }
+                setup_nnz = setup_nnz.saturating_add(1);
+            }
+            let (lo, hi) = r_def.bounds();
+            let eff_lo = match (lo, cont_max) {
+                (Some(l), Some(cm)) => Some(i128::from(l).saturating_sub(cm)),
+                _ => None,
+            };
+            let eff_hi = match (hi, cont_min) {
+                (Some(h), Some(cm)) => Some(i128::from(h).saturating_sub(cm)),
+                _ => None,
+            };
+            activities.push(act);
+            bounds.push((eff_lo, eff_hi));
+        }
+
+        if let Some((terms, rhs)) = cutoff_row {
+            let r_idx = num_model_rows;
+            let mut act = 0_i128;
+            let mut cont_min: Option<i128> = Some(0);
+            for &(col, coeff) in terms {
+                if coeff == 0 {
+                    continue;
+                }
+                let is_int = problem
+                    .columns()
+                    .get(col)
+                    .is_some_and(|c| c.integrality() == column::Integrality::Integer);
+                if is_int {
+                    let v = values.get(col.slot()).copied().unwrap_or(0);
+                    act = act.saturating_add(i128::from(coeff).saturating_mul(i128::from(v)));
+                    if let Some(adj) = col_rows.get_mut(col.slot()) {
+                        adj.push((r_idx, coeff));
+                    }
+                } else if let Some(col_def) = problem.columns().get(col) {
+                    let (term_lo, _) =
+                        continuous_term_range(i128::from(coeff), col_def.lower(), col_def.upper());
+                    cont_min = match (cont_min, term_lo) {
+                        (Some(a), Some(b)) => a.checked_add(b),
+                        _ => None,
+                    };
+                }
+                setup_nnz = setup_nnz.saturating_add(1);
+            }
+            let eff_hi = cont_min.map(|cm| rhs.saturating_sub(cm));
+            activities.push(act);
+            bounds.push((None, eff_hi));
+        }
+
+        let weights = vec![1_u64; total_rows];
+        let mut viol_count = 0_usize;
+        let mut penalty = 0_u128;
+        for (idx, (&act, &b)) in activities.iter().zip(bounds.iter()).enumerate() {
+            let v = Self::viol_for(act, b);
+            if v > 0 {
+                viol_count = viol_count.saturating_add(1);
+                let w = weights.get(idx).copied().unwrap_or(1);
+                let capped = v.min(JUMP_LARGEST_VIOL);
+                penalty = penalty.saturating_add(
+                    u128::try_from(capped)
+                        .unwrap_or(0)
+                        .saturating_mul(u128::from(w)),
+                );
+            }
+        }
+
+        Self {
+            activities,
+            bounds,
+            weights,
+            col_rows,
+            viol_count,
+            penalty,
+            setup_nnz,
+        }
+    }
+
+    fn viol_for(act: i128, b: (Option<i128>, Option<i128>)) -> i128 {
+        let mut viol = 0_i128;
+        if let Some(lo) = b.0
+            && act < lo
+        {
+            viol = viol.saturating_add(lo - act);
+        }
+        if let Some(hi) = b.1
+            && act > hi
+        {
+            viol = viol.saturating_add(act - hi);
+        }
+
+        viol
+    }
+
+    fn viol_count(&self) -> usize {
+        self.viol_count
+    }
+
+    fn penalty(&self) -> u128 {
+        self.penalty
+    }
+
+    fn activity_at(&self, idx: usize) -> i128 {
+        self.activities.get(idx).copied().unwrap_or(0)
+    }
+
+    fn lower_at(&self, idx: usize) -> Option<i128> {
+        self.bounds.get(idx).and_then(|b| b.0)
+    }
+
+    fn row_violation_at(&self, idx: usize) -> i128 {
+        let act = self.activities.get(idx).copied().unwrap_or(0);
+        let b = self.bounds.get(idx).copied().unwrap_or((None, None));
+        Self::viol_for(act, b)
+    }
+
+    fn eval_move(&self, col_slot: usize, cur: i64, cand: i64) -> (usize, u128, u64) {
+        let Some(adj) = self.col_rows.get(col_slot) else {
+            return (self.viol_count, self.penalty, 0);
+        };
+        let delta_x = i128::from(cand).saturating_sub(i128::from(cur));
+        let mut next_viols = self.viol_count;
+        let mut removed_p = 0_u128;
+        let mut added_p = 0_u128;
+
+        for &(r_idx, coeff) in adj {
+            let old_act = self.activities.get(r_idx).copied().unwrap_or(0);
+            let b = self.bounds.get(r_idx).copied().unwrap_or((None, None));
+            let w = u128::from(self.weights.get(r_idx).copied().unwrap_or(1));
+            let old_v = Self::viol_for(old_act, b);
+            let new_act = old_act.saturating_add(i128::from(coeff).saturating_mul(delta_x));
+            let new_v = Self::viol_for(new_act, b);
+            if old_v > 0 && new_v == 0 {
+                next_viols = next_viols.saturating_sub(1);
+            } else if old_v == 0 && new_v > 0 {
+                next_viols = next_viols.saturating_add(1);
+            }
+            if old_v > 0 {
+                removed_p = removed_p.saturating_add(
+                    u128::try_from(old_v.min(JUMP_LARGEST_VIOL))
+                        .unwrap_or(0)
+                        .saturating_mul(w),
+                );
+            }
+            if new_v > 0 {
+                added_p = added_p.saturating_add(
+                    u128::try_from(new_v.min(JUMP_LARGEST_VIOL))
+                        .unwrap_or(0)
+                        .saturating_mul(w),
+                );
+            }
+        }
+        let next_p = self
+            .penalty
+            .saturating_sub(removed_p)
+            .saturating_add(added_p);
+        let deg = u64::try_from(adj.len()).unwrap_or(1);
+
+        (next_viols, next_p, deg)
+    }
+
+    fn apply_move(&mut self, values: &mut [i64], col_slot: usize, cand: i64) {
+        let cur = values.get(col_slot).copied().unwrap_or(0);
+        if cur == cand {
+            return;
+        }
+        if let Some(slot) = values.get_mut(col_slot) {
+            *slot = cand;
+        }
+        let Some(adj) = self.col_rows.get(col_slot) else {
+            return;
+        };
+        let delta_x = i128::from(cand).saturating_sub(i128::from(cur));
+        let mut removed_p = 0_u128;
+        let mut added_p = 0_u128;
+
+        for &(r_idx, coeff) in adj {
+            let Some(act_slot) = self.activities.get_mut(r_idx) else {
+                continue;
+            };
+            let old_act = *act_slot;
+            let b = self.bounds.get(r_idx).copied().unwrap_or((None, None));
+            let w = u128::from(self.weights.get(r_idx).copied().unwrap_or(1));
+            let old_v = Self::viol_for(old_act, b);
+            let new_act = old_act.saturating_add(i128::from(coeff).saturating_mul(delta_x));
+            *act_slot = new_act;
+            let new_v = Self::viol_for(new_act, b);
+            if old_v > 0 && new_v == 0 {
+                self.viol_count = self.viol_count.saturating_sub(1);
+            } else if old_v == 0 && new_v > 0 {
+                self.viol_count = self.viol_count.saturating_add(1);
+            }
+            if old_v > 0 {
+                removed_p = removed_p.saturating_add(
+                    u128::try_from(old_v.min(JUMP_LARGEST_VIOL))
+                        .unwrap_or(0)
+                        .saturating_mul(w),
+                );
+            }
+            if new_v > 0 {
+                added_p = added_p.saturating_add(
+                    u128::try_from(new_v.min(JUMP_LARGEST_VIOL))
+                        .unwrap_or(0)
+                        .saturating_mul(w),
+                );
+            }
+        }
+        self.penalty = self
+            .penalty
+            .saturating_sub(removed_p)
+            .saturating_add(added_p);
+    }
+
+    fn bump_violated_weights(&mut self, weight_cap: u64) -> u64 {
+        let mut hit_cap = false;
+        for (r_idx, (&act, &b)) in self.activities.iter().zip(self.bounds.iter()).enumerate() {
+            if Self::viol_for(act, b) > 0
+                && let Some(w) = self.weights.get_mut(r_idx)
+            {
+                *w = w.saturating_add(1);
+                if *w >= weight_cap {
+                    hit_cap = true;
+                }
+            }
+        }
+        if hit_cap {
+            for w in &mut self.weights {
+                *w = w.div_ceil(2).max(1);
+            }
+        }
+        let mut penalty = 0_u128;
+        for (r_idx, (&act, &b)) in self.activities.iter().zip(self.bounds.iter()).enumerate() {
+            let v = Self::viol_for(act, b);
+            if v > 0 {
+                let w = u128::from(self.weights.get(r_idx).copied().unwrap_or(1));
+                penalty = penalty.saturating_add(
+                    u128::try_from(v.min(JUMP_LARGEST_VIOL))
+                        .unwrap_or(0)
+                        .saturating_mul(w),
+                );
+            }
+        }
+        self.penalty = penalty;
+
+        u64::try_from(self.activities.len()).unwrap_or(1)
+    }
+
+    fn push_critical_trials(
+        &self,
+        col_slot: usize,
+        cur: i64,
+        box_b: domain::Bounds,
+        trials: &mut Vec<i64>,
+        max_trials: usize,
+    ) {
+        let Some(adj) = self.col_rows.get(col_slot) else {
+            return;
+        };
+        for &(r_idx, coeff) in adj {
+            if trials.len() >= max_trials {
+                break;
+            }
+            if coeff == 0 {
+                continue;
+            }
+            let act = self.activities.get(r_idx).copied().unwrap_or(0);
+            let (lo, hi) = self.bounds.get(r_idx).copied().unwrap_or((None, None));
+            let c128 = i128::from(coeff);
+            let abs_c = c128.abs();
+            let mut delta_opt: Option<i128> = None;
+            if let Some(l) = lo
+                && act < l
+            {
+                let step = (l - act).saturating_add(abs_c - 1) / abs_c;
+                delta_opt = Some(if c128 > 0 { step } else { -step });
+            } else if let Some(h) = hi
+                && act > h
+            {
+                let step = (act - h).saturating_add(abs_c - 1) / abs_c;
+                delta_opt = Some(if c128 > 0 { -step } else { step });
+            }
+            if let Some(delta) = delta_opt
+                && let Some(raw) = i128::from(cur).checked_add(delta)
+            {
+                let clamped = raw.clamp(i128::from(box_b.lower()), i128::from(box_b.upper()));
+                if let Ok(cand) = i64::try_from(clamped)
+                    && cand != cur
+                    && !trials.contains(&cand)
+                {
+                    trials.push(cand);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn continuous_term_range(
+    coeff: i128,
+    lower: column::Side,
+    upper: column::Side,
+) -> (Option<i128>, Option<i128>) {
+    let lo_term = match lower {
+        column::Side::Finite(v) => coeff.checked_mul(i128::from(v)),
+        column::Side::Free => None,
+    };
+    let hi_term = match upper {
+        column::Side::Finite(v) => coeff.checked_mul(i128::from(v)),
+        column::Side::Free => None,
+    };
+    if coeff >= 0 {
+        (lo_term, hi_term)
+    } else {
+        (hi_term, lo_term)
+    }
+}
+
 fn row_activity(r: &row::Row, values: &[i64]) -> i128 {
     terms_activity(r.terms(), values)
 }
@@ -1406,55 +2465,6 @@ fn count_violated_rows(problem: &problem::MipProblem, values: &[i64]) -> usize {
         .iter()
         .filter(|(_, r)| row_violation(r, values) > 0)
         .count()
-}
-
-fn count_violated_with_cutoff(
-    problem: &problem::MipProblem,
-    values: &[i64],
-    cutoff_row: Option<(&[(column::Id, i64)], i128)>,
-) -> usize {
-    let mut c = count_violated_rows(problem, values);
-    if let Some((terms, rhs)) = cutoff_row
-        && terms_activity(terms, values) > rhs
-    {
-        c = c.saturating_add(1);
-    }
-
-    c
-}
-
-fn total_weighted_violation(
-    problem: &problem::MipProblem,
-    values: &[i64],
-    weights: &[u64],
-) -> u128 {
-    weighted_viol_with_cutoff(problem, values, weights, None)
-}
-
-fn weighted_viol_with_cutoff(
-    problem: &problem::MipProblem,
-    values: &[i64],
-    weights: &[u64],
-    cutoff_row: Option<(&[(column::Id, i64)], i128)>,
-) -> u128 {
-    let mut sum = 0_u128;
-    for (r_id, r_def) in problem.rows().iter() {
-        let v = row_violation(r_def, values).min(JUMP_LARGEST_VIOL);
-        if v > 0 {
-            let w = weights.get(r_id.slot()).copied().unwrap_or(1);
-            sum = sum.saturating_add(u128::try_from(v).unwrap_or(0).saturating_mul(u128::from(w)));
-        }
-    }
-    if let Some((terms, rhs)) = cutoff_row {
-        let act = terms_activity(terms, values);
-        if act > rhs {
-            let v = (act - rhs).min(JUMP_LARGEST_VIOL);
-            let w = weights.last().copied().unwrap_or(1);
-            sum = sum.saturating_add(u128::try_from(v).unwrap_or(0).saturating_mul(u128::from(w)));
-        }
-    }
-
-    sum
 }
 
 #[cfg(test)]

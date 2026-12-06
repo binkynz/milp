@@ -27,7 +27,7 @@ use milp_core::model::{column, level, problem};
 use milp_core::{domain, exec, scale};
 use milp_exact::number;
 
-use crate::config;
+use crate::config::{self, types};
 use crate::search::node_store;
 
 /// Errors raised when certified VIPR prerequisites fail or proof emission exceeds limits.
@@ -95,8 +95,8 @@ pub fn verify_prerequisites(
     rescale: Option<&scale::Rescale>,
 ) -> Result<u64, ViprError> {
     let proof_cap = match cfg.certified {
-        crate::config::types::CertifiedMode::On { proof_cap } => proof_cap,
-        crate::config::types::CertifiedMode::Off => return Ok(0),
+        types::CertifiedMode::On { proof_cap } => proof_cap,
+        types::CertifiedMode::Off => return Ok(0),
     };
     if cfg.presolve.enabled.is_on() {
         return Err(ViprError::PresolveEnabled);
@@ -246,38 +246,27 @@ impl ViprRecorder {
         Ok(())
     }
 
-    /// Records a single-child fixing transition `parent_id -> child_id` (e.g. one-sided closure
-    /// where the complementary child was closed by `closed_proof`).
+    /// Records a single-child fixing transition `parent_id -> open_child` where the
+    /// complementary `closed_child` will be attached to a leaf proof via [`Self::record_leaf`],
+    /// recording both branch assumptions so `unsplit_branches` discharges them cleanly.
     pub fn record_unary_branch(
         &mut self,
         parent_id: node_store::NodeId,
         col: column::Id,
         side: domain::Side,
         val: i64,
-        child_id: node_store::NodeId,
+        open_child: node_store::NodeId,
+        closed_child: node_store::NodeId,
     ) -> Result<(), ViprError> {
-        let mut child_bounds = self
-            .tree_nodes
-            .get(&parent_id)
-            .ok_or(ViprError::UnknownReference)?
-            .active_bounds
-            .clone();
-        let asm = self.dag.assume_bound(col, side, val)?;
-        child_bounds.tighten(col.slot(), side, asm, val);
-
-        // Model as a degenerate link where parent delegates to child (without complementary split).
-        self.tree_nodes.insert(
-            child_id,
-            BranchRecord {
-                asm_step: None,
-                children: None,
-                leaf_claim: None,
-                active_bounds: child_bounds,
-            },
-        );
-        if let Some(parent_rec) = self.tree_nodes.get_mut(&parent_id) {
-            parent_rec.children = Some([(child_id, side), (child_id, side)]);
-        }
+        let below = match side {
+            domain::Side::Upper => val,
+            domain::Side::Lower => val.checked_sub(1).ok_or(ViprError::CapacityOverflow)?,
+        };
+        let (down_id, up_id) = match side {
+            domain::Side::Upper => (open_child, closed_child),
+            domain::Side::Lower => (closed_child, open_child),
+        };
+        self.record_branch(parent_id, col, below, down_id, up_id)?;
 
         Ok(())
     }
@@ -410,8 +399,7 @@ mod tests {
     use milp_exact::number;
     use milp_format::vipr as format_vipr;
 
-    use crate::config;
-    use crate::config::types;
+    use crate::config::{self, types};
     use crate::search::node_store;
     use crate::vipr;
     use crate::vipr::{dag, emit};

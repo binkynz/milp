@@ -14,6 +14,7 @@ use crate::working::{probe as working_probe, rewrite, row as working_row, streng
 
 const MAX_PROBE_COLUMNS: usize = 512;
 const PROBE_BRANCH_STEP_CAP: u64 = 512;
+const MAX_PROBE_WORK: u64 = 128_000;
 
 /// One learned branch deduction collected during probing for [`milp_lp::structure::Structure`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,12 +68,18 @@ impl Probe {
         }
         candidates.sort_unstable();
         candidates.truncate(MAX_PROBE_COLUMNS);
+        let mut scratch =
+            working_probe::ProbeScratch::from_base(&working.columns.boxes, &working.columns.opens);
+        let probe_start_raw = scheduler.elapsed_raw();
 
         for (_, col_slot) in candidates {
             if scheduler::PresolveScheduler::flag_cancelled(cancel)
                 || !scheduler.poll().is_continue()
             {
                 return Ok(false);
+            }
+            if scheduler.elapsed_raw().saturating_sub(probe_start_raw) >= MAX_PROBE_WORK {
+                break;
             }
             let Ok(col_idx) = usize::try_from(col_slot) else {
                 continue;
@@ -103,10 +110,22 @@ impl Probe {
                 &working.columns.opens,
                 &working.columns.kinds,
             );
-            let out_lo =
-                engine.probe_branch(col_slot, lo_val, PROBE_BRANCH_STEP_CAP, scheduler, cancel);
-            let out_hi =
-                engine.probe_branch(col_slot, hi_val, PROBE_BRANCH_STEP_CAP, scheduler, cancel);
+            let out_lo = engine.probe_branch_with_scratch(
+                &mut scratch,
+                col_slot,
+                lo_val,
+                PROBE_BRANCH_STEP_CAP,
+                scheduler,
+                cancel,
+            );
+            let out_hi = engine.probe_branch_with_scratch(
+                &mut scratch,
+                col_slot,
+                hi_val,
+                PROBE_BRANCH_STEP_CAP,
+                scheduler,
+                cancel,
+            );
             match (out_lo, out_hi) {
                 (working_probe::BranchOutcome::Interrupted, _)
                 | (_, working_probe::BranchOutcome::Interrupted) => return Ok(false),
@@ -139,6 +158,7 @@ impl Probe {
                         ));
                     }
                     scheduler.record_yield(scheduler::ReductionYield::Fix, 1);
+                    scratch.sync_column(col_slot, &working.columns.boxes, &working.columns.opens);
                 }
                 (_, working_probe::BranchOutcome::Infeasible { witness_row }) => {
                     report.observations.push(ProbeObservation {
@@ -158,6 +178,7 @@ impl Probe {
                         ));
                     }
                     scheduler.record_yield(scheduler::ReductionYield::Fix, 1);
+                    scratch.sync_column(col_slot, &working.columns.boxes, &working.columns.opens);
                 }
                 (
                     working_probe::BranchOutcome::Feasible { changes: c_lo, .. },
@@ -218,6 +239,11 @@ impl Probe {
                                 ));
                             }
                             scheduler.record_yield(scheduler::ReductionYield::Bound, 1);
+                            scratch.sync_column(
+                                other_slot,
+                                &working.columns.boxes,
+                                &working.columns.opens,
+                            );
                         }
                         if !new_open.is_upper_open()
                             && (old_o.is_upper_open() || new_bounds.upper() < old_b.upper())
@@ -244,6 +270,11 @@ impl Probe {
                                 ));
                             }
                             scheduler.record_yield(scheduler::ReductionYield::Bound, 1);
+                            scratch.sync_column(
+                                other_slot,
+                                &working.columns.boxes,
+                                &working.columns.opens,
+                            );
                         }
                     }
                 }

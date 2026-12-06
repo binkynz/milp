@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use milp_core::model::{level, problem};
 use milp_core::space::validity;
-use milp_core::{raw, scale};
+use milp_core::{raw, row_origin, scale};
 use milp_cuts::pool;
 use milp_lp::{basis, structure};
 
@@ -198,26 +198,33 @@ pub fn filter_structure(
     holds: &holds::HoldTable,
     level: level::Id,
 ) -> structure::Structure {
-    let mut filtered = raw_structure.filter_for_level(level);
-    filtered.cliques.retain_valid(level, None);
-    filtered.implications.retain_valid(level, None);
-    filtered.vubs.retain_valid(level, None);
-    let _ = holds;
-
-    filtered
+    raw_structure.filter_with(|v| holds.is_valid_at(v, level, None))
 }
 
 /// Drops any cuts in `cut_pool` whose validity is stale at `level` or invalidated by dropped holds.
 pub fn filter_cut_pool(cut_pool: &mut pool::CutPool, holds: &holds::HoldTable, level: level::Id) {
     let _ = cut_pool.drop_level(level);
-    let _ = holds;
+    let to_evict: Vec<row_origin::PoolRef> = cut_pool
+        .cuts_valid_at(level, None)
+        .into_iter()
+        .filter_map(|(rref, cut)| {
+            if holds.is_valid_at(cut.validity(), level, None) {
+                None
+            } else {
+                rref.pool()
+            }
+        })
+        .collect();
+    for pref in to_evict {
+        let _ = cut_pool.evict(pref);
+    }
 }
 
-/// Drops any learned conflict clauses whose validity no longer holds at `level`.
+/// Drops any learned conflict clauses whose validity no longer holds at `level` or under `holds`.
 pub fn filter_conflict_clauses(
     clauses: &mut conflict::ConflictClauseStore,
-    _holds: &holds::HoldTable,
+    holds: &holds::HoldTable,
     level: level::Id,
 ) {
-    clauses.drop_level(level);
+    clauses.retain_valid_with(|v| holds.is_valid_at(v, level, None));
 }

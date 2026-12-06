@@ -170,6 +170,14 @@ pub struct ProofNode {
     pub kind: ProofNodeKind,
 }
 
+impl ProofNode {
+    /// Creates a [`ProofNode`].
+    #[must_use]
+    pub const fn new(id: ProofStepId, kind: ProofNodeKind) -> Self {
+        Self { id, kind }
+    }
+}
+
 /// Terminal proof outcome represented by a [`ProofStepId`] in [`ProofDag`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -590,10 +598,11 @@ impl ProofDag {
         }
         let k_rhs = scaled_inc - BigRational::one();
         let unscaled_rhs = &k_rhs * &g_rat;
-        if let Some((_, scaled_step, existing_k)) = &self.cutoff_premise
-            && *existing_k == k_rhs
-        {
-            return Ok(Some((*scaled_step, unscaled_rhs)));
+        if let Some((_, scaled_step, existing_k)) = &self.cutoff_premise {
+            if *existing_k == k_rhs {
+                return Ok(Some((*scaled_step, unscaled_rhs)));
+            }
+            return Ok(None);
         }
         let scaled_terms = if grid == 1 {
             None
@@ -689,6 +698,100 @@ impl ProofDag {
         })?;
 
         Ok(ProvedClaim::Absurd(step))
+    }
+
+    /// Records an exact `Absurd` proof leaf from crossed bounds `lo > hi` on column `col_slot`.
+    pub fn derive_crossed_bound_leaf(
+        &mut self,
+        active: &NodeActiveBounds,
+        col_slot: usize,
+    ) -> Result<ProvedClaim, vipr::ViprError> {
+        let lower = active
+            .lower
+            .get(col_slot)
+            .and_then(|o| o.as_ref())
+            .ok_or(vipr::ViprError::MissingBoundAxiom { col: col_slot })?;
+        let upper = active
+            .upper
+            .get(col_slot)
+            .and_then(|o| o.as_ref())
+            .ok_or(vipr::ViprError::MissingBoundAxiom { col: col_slot })?;
+        let rhs = &lower.value - &upper.value;
+        if !rhs.is_positive() {
+            return Err(vipr::ViprError::NonContradictoryFarkas);
+        }
+        let step = self.push(ProofNodeKind::Linear {
+            constraint: ViprConstraintSpec::new(ViprSense::AtLeast, rhs, Some(Vec::new())),
+            terms: vec![
+                (lower.step, BigRational::one()),
+                (upper.step, -BigRational::one()),
+            ],
+        })?;
+
+        Ok(ProvedClaim::Absurd(step))
+    }
+
+    /// Derives an exact 1-row Farkas `Absurd` proof leaf when column bounds alone make `row_id`
+    /// unreachable.
+    pub fn derive_unreachable_row_leaf(
+        &mut self,
+        problem: &problem::MipProblem,
+        active: &NodeActiveBounds,
+        row_id: row::Id,
+    ) -> Result<ProvedClaim, vipr::ViprError> {
+        let row_def = problem
+            .rows()
+            .get(row_id)
+            .ok_or(vipr::ViprError::UnknownReference)?;
+        let (lo, hi) = row_def.bounds();
+
+        let mut min_act = Some(BigRational::zero());
+        let mut max_act = Some(BigRational::zero());
+        for &(col_id, coeff) in row_def.terms() {
+            if coeff == 0 {
+                continue;
+            }
+            let c_rat = BigRational::from_integer(BigInt::from(coeff));
+            let col_slot = col_id.slot();
+            let lo_val = active
+                .lower
+                .get(col_slot)
+                .and_then(|o| o.as_ref())
+                .map(|b| &b.value);
+            let hi_val = active
+                .upper
+                .get(col_slot)
+                .and_then(|o| o.as_ref())
+                .map(|b| &b.value);
+            let (for_min, for_max) = if coeff > 0 {
+                (lo_val, hi_val)
+            } else {
+                (hi_val, lo_val)
+            };
+            min_act = min_act.zip(for_min).map(|(acc, v)| acc + &c_rat * v);
+            max_act = max_act.zip(for_max).map(|(acc, v)| acc + &c_rat * v);
+        }
+
+        if let (Some(upper), Some(min_v)) = (hi, min_act)
+            && min_v > BigRational::from_integer(BigInt::from(upper))
+        {
+            return self.derive_farkas_leaf(
+                problem,
+                active,
+                &[(row_id, number::Rational::from(-1_i64))],
+            );
+        }
+        if let (Some(lower), Some(max_v)) = (lo, max_act)
+            && max_v < BigRational::from_integer(BigInt::from(lower))
+        {
+            return self.derive_farkas_leaf(
+                problem,
+                active,
+                &[(row_id, number::Rational::from(1_i64))],
+            );
+        }
+
+        Err(vipr::ViprError::NonContradictoryFarkas)
     }
 
     /// Records a dual lower-bound proof leaf `c^T x >= bound` from exact LP row duals,

@@ -160,6 +160,30 @@ pub struct LevelOutcomeRecord {
     pub telemetry: telemetry::SearchTelemetry,
 }
 
+impl LevelOutcomeRecord {
+    /// Creates a [`LevelOutcomeRecord`] summarizing one lexicographic level.
+    #[must_use]
+    pub fn new(
+        level: level::Id,
+        verdict: executive::LevelVerdict,
+        stop_reason: executive::StopReason,
+        objective_value: Option<number::Rational>,
+        dual_bound: Option<number::Rational>,
+        hold_kind: holds::HoldKind,
+        telemetry: telemetry::SearchTelemetry,
+    ) -> Self {
+        Self {
+            level,
+            verdict,
+            stop_reason,
+            objective_value,
+            dual_bound,
+            hold_kind,
+            telemetry,
+        }
+    }
+}
+
 /// Canonical multi-level lexicographic solve outcome returned by [`LexOrchestrator`].
 #[non_exhaustive]
 #[derive(Clone, Debug)]
@@ -188,6 +212,31 @@ pub struct SolveOutcome {
     #[cfg(feature = "vipr")]
     #[cfg_attr(docsrs, doc(cfg(feature = "vipr")))]
     pub vipr_proof: Option<Vec<u8>>,
+}
+
+impl SolveOutcome {
+    /// Creates a [`SolveOutcome`] from terminal verdict, stop reason, and telemetry.
+    #[must_use]
+    pub fn new(
+        verdict: executive::LevelVerdict,
+        stop_reason: executive::StopReason,
+        telemetry: telemetry::SearchTelemetry,
+    ) -> Self {
+        Self {
+            verdict,
+            stop_reason,
+            level_values: Vec::new(),
+            dual_bounds: Vec::new(),
+            levels: Vec::new(),
+            incumbent: None,
+            component_incumbents: Vec::new(),
+            ray: None,
+            ray_level: None,
+            telemetry,
+            #[cfg(feature = "vipr")]
+            vipr_proof: None,
+        }
+    }
 }
 
 /// Outer lexicographic multi-level orchestrator.
@@ -269,6 +318,7 @@ impl LexOrchestrator {
         let mut final_stop = executive::StopReason::Completed;
         let mut final_ray: Option<proof::Ray> = None;
         let mut final_ray_level: Option<level::Id> = None;
+        let mut any_unsettled = false;
 
         for (lvl_idx, &(lvl_id, lvl_def)) in level_defs.iter().enumerate() {
             let level_cfg = opts
@@ -313,7 +363,8 @@ impl LexOrchestrator {
                     Arc::clone(&level_cfg_arc),
                     base_execution.clone(),
                     solve_id,
-                );
+                )
+                .with_hold_table(hold_table.clone());
                 if let (Some(rm), Some(rs)) = (&comp.raw_model, &comp.rescale) {
                     spec.raw_model = Some(Arc::clone(rm));
                     spec.rescale = Some(Arc::clone(rs));
@@ -384,9 +435,9 @@ impl LexOrchestrator {
                     }
                 }
 
-                // Update warm-start handoff for next level.
+                // Update warm-start handoff for next level with exact level-entry validity.
                 if let Some(handoff) = handoffs.get_mut(c_idx) {
-                    let b_val = held_problem.validity();
+                    let b_val = hold_table.level_entry_validity(lvl_id);
                     handoff.capture(res.basis.clone(), b_val, res.crossover);
                 }
 
@@ -439,17 +490,38 @@ impl LexOrchestrator {
             dual_bounds.push(level_dual.clone());
             let level_obj_val = combine_incumbent_values(combine, &readings);
 
-            let (level_verdict, hold_kind) = if any_infeasible {
-                (executive::LevelVerdict::Infeasible, holds::HoldKind::None)
+            let is_last = lvl_idx + 1 == level_defs.len();
+            let has_level_work_override = opts
+                .level_overrides
+                .get(&lvl_id)
+                .and_then(|ov| ov.work_limit)
+                .is_some();
+            let can_advance_unsettled = !is_last
+                && !any_infeasible
+                && !any_unbounded
+                && !any_inf_or_unb
+                && has_level_work_override
+                && level_stop == executive::StopReason::WorkLimit;
+
+            let (level_verdict, hold_kind, advanced_unsettled) = if any_infeasible {
+                (
+                    executive::LevelVerdict::Infeasible,
+                    holds::HoldKind::None,
+                    false,
+                )
             } else if any_unbounded {
-                (executive::LevelVerdict::Unbounded, holds::HoldKind::None)
+                (
+                    executive::LevelVerdict::Unbounded,
+                    holds::HoldKind::None,
+                    false,
+                )
             } else if any_inf_or_unb {
                 (
                     executive::LevelVerdict::InfeasibleOrUnbounded,
                     holds::HoldKind::None,
+                    false,
                 )
             } else if all_optimal {
-                let is_last = lvl_idx + 1 == level_defs.len();
                 let hk = if !is_last {
                     let rec = hold_table.install_hold(
                         lvl_idx,
@@ -462,25 +534,53 @@ impl LexOrchestrator {
                 } else {
                     holds::HoldKind::None
                 };
-                (executive::LevelVerdict::Optimal, hk)
+                (executive::LevelVerdict::Optimal, hk, false)
+            } else if can_advance_unsettled {
+                let all_vals = readings.iter().all(|(v, _)| v.is_some());
+                if !matches!(lvl_def.rule(), level::Rule::Exact) && all_vals {
+                    let rec = hold_table.install_hold(
+                        lvl_idx,
+                        lvl_def.rule(),
+                        holds::LevelStatus::Feasible,
+                        combine,
+                        &readings,
+                    )?;
+                    (executive::LevelVerdict::Feasible, rec.kind, true)
+                } else {
+                    hold_table.mark_dropped(lvl_idx);
+                    let v = if level_obj_val.is_some() {
+                        executive::LevelVerdict::Feasible
+                    } else {
+                        executive::LevelVerdict::Unknown
+                    };
+                    (v, holds::HoldKind::Drop, true)
+                }
             } else if level_obj_val.is_some() {
-                (executive::LevelVerdict::Feasible, holds::HoldKind::None)
+                (
+                    executive::LevelVerdict::Feasible,
+                    holds::HoldKind::None,
+                    false,
+                )
             } else {
-                (executive::LevelVerdict::Unknown, holds::HoldKind::None)
+                (
+                    executive::LevelVerdict::Unknown,
+                    holds::HoldKind::None,
+                    false,
+                )
             };
 
             let level_tel = comp_results
                 .first()
                 .map_or_else(telemetry::SearchTelemetry::default, |r| r.telemetry.clone());
-            level_records.push(LevelOutcomeRecord {
-                level: lvl_id,
-                verdict: level_verdict,
-                stop_reason: level_stop,
-                objective_value: level_obj_val,
-                dual_bound: level_dual,
+            level_records.push(LevelOutcomeRecord::new(
+                lvl_id,
+                level_verdict,
+                level_stop,
+                level_obj_val,
+                level_dual,
                 hold_kind,
-                telemetry: level_tel,
-            });
+                level_tel,
+            ));
 
             if any_infeasible {
                 final_verdict = executive::LevelVerdict::Infeasible;
@@ -497,6 +597,10 @@ impl LexOrchestrator {
                 final_stop = executive::StopReason::Completed;
                 break;
             }
+            if advanced_unsettled {
+                any_unsettled = true;
+                continue;
+            }
             if level_stop != executive::StopReason::Completed || !all_optimal {
                 final_stop = level_stop;
                 final_verdict = if comp_incumbents.iter().all(Option::is_some) {
@@ -505,6 +609,13 @@ impl LexOrchestrator {
                     executive::LevelVerdict::Unknown
                 };
                 break;
+            }
+            if any_unsettled && is_last {
+                final_verdict = if comp_incumbents.iter().all(Option::is_some) {
+                    executive::LevelVerdict::Feasible
+                } else {
+                    executive::LevelVerdict::Unknown
+                };
             }
         }
 
@@ -618,6 +729,11 @@ fn telemetry_to_delta(tel: &telemetry::SearchTelemetry) -> telemetry::TelemetryD
     d.cuts_applied = tel.cuts_applied();
     d.conflicts_learned = tel.conflicts_learned();
     d.incumbents_found = tel.incumbents_found();
+    d.clock_delta = Some(clock::ClockDelta::new(
+        clock::WorkerId::MAIN,
+        *tel.global_clock().stats(),
+        tel.total_raw(),
+    ));
 
     d
 }
@@ -656,7 +772,13 @@ fn twin_check_lp_feasible(
         builder.add_row(terms, range)?;
     }
     builder.set_objective(raw::RawSense::Minimize, Vec::new())?;
-    let mut lp = builder.build_with_options(lp_solver::LpOptions::default())?;
+    let mut lp = match builder.build_with_options(lp_solver::LpOptions::default()) {
+        Ok(lp) => lp,
+        Err(lp_solver::LpError::UnreachableRow | lp_solver::LpError::CrossedRange) => {
+            return Ok(Some(false));
+        }
+        Err(err) => return Err(err.into()),
+    };
     let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
     let out = lp.solve_with_cancel(100_000, &mut clk, cancel.map(clock::CancelToken::as_atomic))?;
     match out.verdict() {

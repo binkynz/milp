@@ -142,10 +142,18 @@ impl CliqueTable {
 
     /// Retains in place only cliques valid at `level` and optional `lineage`.
     pub fn retain_valid(&mut self, level: model_level::Id, lineage: Option<&space_node::Lineage>) {
+        self.retain_with(|v| structure::is_valid_at(v, level, lineage));
+    }
+
+    /// Retains in place only cliques whose [`validity::Validity`] satisfies `pred`.
+    pub fn retain_with<F>(&mut self, mut pred: F)
+    where
+        F: FnMut(validity::Validity) -> bool,
+    {
         let kept: Vec<CliqueRecord> = self
             .records
             .iter()
-            .filter(|rec| structure::is_valid_at(rec.validity, level, lineage))
+            .filter(|rec| pred(rec.validity))
             .cloned()
             .collect();
         *self = Self::new();
@@ -274,11 +282,19 @@ impl ImplicationGraph {
 
     /// Retains in place only implications valid at `level` and optional `lineage`.
     pub fn retain_valid(&mut self, level: model_level::Id, lineage: Option<&space_node::Lineage>) {
+        self.retain_with(|v| structure::is_valid_at(v, level, lineage));
+    }
+
+    /// Retains in place only implications whose [`validity::Validity`] satisfies `pred`.
+    pub fn retain_with<F>(&mut self, mut pred: F)
+    where
+        F: FnMut(validity::Validity) -> bool,
+    {
         let kept: Vec<ImplicationRecord> = self
             .records
             .iter()
             .copied()
-            .filter(|rec| structure::is_valid_at(rec.validity, level, lineage))
+            .filter(|rec| pred(rec.validity))
             .collect();
         *self = Self::new();
         for rec in kept {
@@ -373,7 +389,14 @@ impl ProbingResults {
 
     /// Retains in place only probing deductions valid at `level` and optional `lineage`.
     pub fn retain_valid(&mut self, level: model_level::Id, lineage: Option<&space_node::Lineage>) {
-        self.records
-            .retain(|rec| structure::is_valid_at(rec.validity, level, lineage));
+        self.retain_with(|v| structure::is_valid_at(v, level, lineage));
+    }
+
+    /// Retains in place only probing deductions whose [`validity::Validity`] satisfies `pred`.
+    pub fn retain_with<F>(&mut self, mut pred: F)
+    where
+        F: FnMut(validity::Validity) -> bool,
+    {
+        self.records.retain(|rec| pred(rec.validity));
     }
 }

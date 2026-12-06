@@ -69,6 +69,8 @@ const _: fn() = || {
     assert_send_sync::<candidate::EvaluationOutcome>();
     assert_send_sync::<search::SearchKernel>();
     assert_send_sync::<search::state::LevelContext>();
+    assert_send_sync::<search::state::IncumbentState>();
+    assert_send_sync::<search::state::WorkerEpochOutput>();
     assert_send_sync::<search::state::SharedState>();
     assert_send::<search::state::WorkerState>();
     assert_send_sync::<search::node_store::NodeStore>();
@@ -96,10 +98,18 @@ const _: fn() = || {
     assert_send_sync::<executive::SolveRequest<'static>>();
     assert_send_sync::<executive::ExecutiveError>();
     assert_send_sync::<executive::coordinator::EpochCoordinator>();
+    assert_send_sync::<executive::coordinator::CoordinatorSpec>();
+    assert_send_sync::<executive::epoch::EpochSharedInput>();
+    assert_send_sync::<executive::epoch::EpochWorkerResult>();
+    assert_send_sync::<executive::epoch::WorkerSlot>();
     assert_send_sync::<lex::LexOrchestrator>();
     assert_send_sync::<lex::SolveOptions>();
     assert_send_sync::<lex::SolveOutcome>();
     assert_send_sync::<lex::LexError>();
+    assert_send_sync::<lex::holds::HoldTable>();
+    assert_send_sync::<lex::component::WarmStartHandoff>();
+    assert_send_sync::<lex::component::ComponentInput>();
+    assert_send_sync::<lex::component::LevelOptions>();
 };
 
 #[cfg(feature = "vipr")]

@@ -4,7 +4,7 @@
 use num_bigint::BigInt;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
-use milp_core::model::{level, problem, row, value};
+use milp_core::model::{column, level, problem, row, value};
 use milp_core::space::{hold, node as space_node, validity};
 use milp_exact::number;
 
@@ -226,6 +226,37 @@ impl HoldTable {
         }
     }
 
+    /// Marks `level_idx` as explicitly [`HoldKind::Drop`] when advancing past an unsettled level.
+    pub fn mark_dropped(&mut self, level_idx: usize) {
+        if let Some(rec) = self.records.get_mut(level_idx) {
+            rec.kind = HoldKind::Drop;
+            for lim in &mut rec.limits {
+                *lim = number::Rational::zero();
+            }
+        }
+    }
+
+    /// Returns the base [`validity::Validity`] for entering `current_level` (`AllLevels` at level
+    /// `0`, `After(prev)` when all earlier holds are `Exact`/`Relative`, or `Level(current_level)`
+    /// if any earlier hold was `Drop` or `None`).
+    #[must_use]
+    pub fn level_entry_validity(&self, current_level: level::Id) -> validity::Validity {
+        let slot = current_level.slot();
+        if slot == 0 {
+            return validity::Validity::below(space_node::NodeId::new(0, 0)).unscoped();
+        }
+        let all_held = (0..slot).all(|h| {
+            self.records
+                .get(h)
+                .is_some_and(|r| matches!(r.kind, HoldKind::Exact | HoldKind::Relative))
+        });
+        if all_held && let Some(prev) = self.records.get(slot - 1) {
+            level::View::new(prev.level, level::Position::Earlier).after()
+        } else {
+            level::View::new(current_level, level::Position::Earlier).at_cutoff()
+        }
+    }
+
     /// Returns active [`hold::Hold`] limits for `component_idx` up to `current_level` (strictly
     /// excluding `Drop` and `None` holds).
     #[must_use]
@@ -309,6 +340,68 @@ pub fn apply_holds_to_problem(
         if obj.terms().is_empty() {
             continue;
         }
+        if let Some(whole) = h.limit().integral() {
+            let Some(rhs_i128) = whole.checked_sub(listed.offset()) else {
+                return Err(lex::LexError::HoldOverflow);
+            };
+            let rhs_i64 = i64::try_from(rhs_i128).map_err(|_| lex::LexError::HoldOverflow)?;
+
+            if let Some(row_id) = listed.row()
+                && let Some(existing) = rows.get_mut(row_id.slot())
+            {
+                let (cur_lo, cur_hi) = existing.bounds();
+                let new_hi = cur_hi.map_or(rhs_i64, |u| u.min(rhs_i64));
+                let updated = match cur_lo {
+                    Some(lo) => {
+                        if lo > new_hi {
+                            return Err(lex::LexError::HoldInfeasible);
+                        }
+                        row::Row::between(existing.terms().to_vec(), lo, new_hi, existing.origin())
+                            .map_err(|_| lex::LexError::HoldOverflow)?
+                    }
+                    None => row::Row::at_most(existing.terms().to_vec(), new_hi, existing.origin()),
+                };
+                *existing = updated;
+            } else {
+                rows.push(row::Row::at_most(
+                    obj.terms().to_vec(),
+                    rhs_i64,
+                    row::Origin::Level(h.level()),
+                ));
+            }
+            continue;
+        }
+
+        // Exact fractional hold `c^T x + offset <= p / q` scales cleanly to `(q * c)^T x <= p - q * offset`
+        // whenever all scaled terms and RHS fit in `i64`; otherwise fall back to `ceil` relaxation.
+        let p = h.limit().numerator();
+        let q = h.limit().denominator();
+        let scaled_row = q
+            .checked_mul(listed.offset())
+            .and_then(|q_off| p.checked_sub(q_off))
+            .and_then(|rhs_128| i64::try_from(rhs_128).ok())
+            .and_then(|rhs_64| {
+                let terms: Option<Vec<(column::Id, i64)>> = obj
+                    .terms()
+                    .iter()
+                    .map(|&(col, coeff)| {
+                        i128::from(coeff)
+                            .checked_mul(q)
+                            .and_then(|v| i64::try_from(v).ok())
+                            .map(|c64| (col, c64))
+                    })
+                    .collect();
+                terms.map(|t| (t, rhs_64))
+            });
+        if let Some((scaled_terms, scaled_rhs)) = scaled_row {
+            rows.push(row::Row::at_most(
+                scaled_terms,
+                scaled_rhs,
+                row::Origin::Level(h.level()),
+            ));
+            continue;
+        }
+
         let limit_i128 = h.limit().ceil();
         let Some(rhs_i128) = limit_i128.checked_sub(listed.offset()) else {
             return Err(lex::LexError::HoldOverflow);

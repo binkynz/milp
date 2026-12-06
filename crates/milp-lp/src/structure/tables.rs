@@ -105,8 +105,16 @@ impl VubMap {
 
     /// Retains in place only entries valid at `level` and optional `lineage`.
     pub fn retain_valid(&mut self, level: model_level::Id, lineage: Option<&space_node::Lineage>) {
+        self.retain_with(|v| structure::is_valid_at(v, level, lineage));
+    }
+
+    /// Retains in place only entries whose [`validity::Validity`] satisfies `pred`.
+    pub fn retain_with<F>(&mut self, mut pred: F)
+    where
+        F: FnMut(validity::Validity) -> bool,
+    {
         for list in self.entries.values_mut() {
-            list.retain(|e| structure::is_valid_at(e.validity, level, lineage));
+            list.retain(|e| pred(e.validity));
         }
         self.entries.retain(|_, list| !list.is_empty());
     }
@@ -238,8 +246,15 @@ impl RowClasses {
 
     /// Retains in place only records valid at `level` and optional `lineage`.
     pub fn retain_valid(&mut self, level: model_level::Id, lineage: Option<&space_node::Lineage>) {
-        self.records
-            .retain(|rec| structure::is_valid_at(rec.validity, level, lineage));
+        self.retain_with(|v| structure::is_valid_at(v, level, lineage));
+    }
+
+    /// Retains in place only records whose [`validity::Validity`] satisfies `pred`.
+    pub fn retain_with<F>(&mut self, mut pred: F)
+    where
+        F: FnMut(validity::Validity) -> bool,
+    {
+        self.records.retain(|rec| pred(rec.validity));
     }
 }
 
@@ -388,8 +403,16 @@ impl Locks {
 
     /// Retains in place only lock entries valid at `level` and optional `lineage`.
     pub fn retain_valid(&mut self, level: model_level::Id, lineage: Option<&space_node::Lineage>) {
+        self.retain_with(|v| structure::is_valid_at(v, level, lineage));
+    }
+
+    /// Retains in place only lock entries whose [`validity::Validity`] satisfies `pred`.
+    pub fn retain_with<F>(&mut self, mut pred: F)
+    where
+        F: FnMut(validity::Validity) -> bool,
+    {
         for list in self.entries.values_mut() {
-            list.retain(|e| structure::is_valid_at(e.validity, level, lineage));
+            list.retain(|e| pred(e.validity));
         }
         self.entries.retain(|_, list| !list.is_empty());
     }

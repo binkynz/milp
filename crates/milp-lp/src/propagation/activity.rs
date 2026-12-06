@@ -8,6 +8,7 @@
 //!   Berlin. Published by Cuvillier, Göttingen, 2009.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use milp_core::model::{column as model_col, problem, row as model_row};
 use milp_core::{clock, domain};
@@ -37,10 +38,52 @@ enum RowSide {
     AtLeast,
 }
 
+/// Bound tightening event produced by [`ActivityPropagator::propagate`] with its causing row.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PropagatedBound {
+    /// Tightened column identifier.
+    pub column: model_col::Id,
+    /// Tightened bound side.
+    pub side: domain::Side,
+    /// Tightened exact integer bound value.
+    pub value: i64,
+    /// Problem row that implied this tightening.
+    pub row: model_row::Id,
+}
+
+impl PropagatedBound {
+    /// Creates a [`PropagatedBound`] record.
+    #[must_use]
+    pub const fn new(
+        column: model_col::Id,
+        side: domain::Side,
+        value: i64,
+        row: model_row::Id,
+    ) -> Self {
+        Self {
+            column,
+            side,
+            value,
+            row,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct TrailEntry {
     slot: usize,
     previous: row_activity::ColBox,
+    event: Option<PropagatedBound>,
+}
+
+#[derive(Clone, Debug)]
+struct ActivityState {
+    watch: lists::WatchLists<(usize, i64)>,
+    boxes: Vec<row_activity::ColBox>,
+    activities: Vec<row_activity::RowActivity>,
+    queue: BTreeSet<usize>,
+    trail: Vec<TrailEntry>,
 }
 
 /// Deterministic `i128` activity propagator with variable-indexed watch lists over
@@ -49,24 +92,87 @@ struct TrailEntry {
 #[derive(Clone, Debug)]
 pub struct ActivityPropagator<'p> {
     problem: &'p problem::MipProblem,
-    watch: lists::WatchLists<(usize, i64)>,
-    boxes: Vec<row_activity::ColBox>,
-    activities: Vec<row_activity::RowActivity>,
-    queue: BTreeSet<usize>,
-    trail: Vec<TrailEntry>,
+    state: ActivityState,
+}
+
+/// Owned reusable `i128` activity propagator holding an `Arc` handle to [`problem::MipProblem`].
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct OwnedActivityPropagator {
+    problem: Arc<problem::MipProblem>,
+    state: ActivityState,
+}
+
+impl OwnedActivityPropagator {
+    /// Initializes an [`OwnedActivityPropagator`] over `problem` with an empty propagation queue.
+    #[must_use]
+    pub fn from_problem(problem: Arc<problem::MipProblem>) -> Self {
+        let mut state =
+            ActivityState::assemble(&problem, ActivityState::boxes_from_problem(&problem));
+        state.queue.clear();
+
+        Self { problem, state }
+    }
+
+    /// Schedules all rows in `problem` for an initial root fixpoint propagation sweep.
+    pub fn enqueue_all(&mut self) {
+        self.state.queue.extend(0..self.problem.rows().len());
+    }
+
+    /// Returns the currently active `(lower, upper)` endpoints for `column`.
+    #[must_use]
+    pub fn bounds(&self, column: model_col::Id) -> Option<(domain::Endpoint, domain::Endpoint)> {
+        self.state.bounds(column)
+    }
+
+    /// Returns all row-justified bound tightenings recorded since the last `mark` / `undo`.
+    #[must_use]
+    pub fn propagated_bounds(&self) -> Vec<PropagatedBound> {
+        self.state.propagated_bounds()
+    }
+
+    /// Captures a reversible [`ActivityMark`] on the bound trail.
+    #[must_use]
+    pub fn mark(&self) -> ActivityMark {
+        self.state.mark()
+    }
+
+    /// Rewinds all bound tightenings made since `mark` and restores exact row activities.
+    pub fn undo(&mut self, mark: ActivityMark) {
+        self.state.undo(&self.problem, mark);
+    }
+
+    /// Tightens one side of `column` to `value` and schedules incident rows for propagation.
+    pub fn tighten(
+        &mut self,
+        column: model_col::Id,
+        side: domain::Side,
+        value: i64,
+    ) -> PropagationVerdict {
+        self.state
+            .tighten_with_reason(&self.problem, column, side, value, None)
+    }
+
+    /// Runs deterministic fixpoint activity propagation up to `max_entries` scanned nonzeros.
+    pub fn propagate(
+        &mut self,
+        max_entries: u64,
+        clock: &mut clock::WorkClock,
+    ) -> PropagationVerdict {
+        self.state.propagate(&self.problem, max_entries, clock)
+    }
 }
 
 impl<'p> ActivityPropagator<'p> {
     /// Initializes an [`ActivityPropagator`] over `problem`'s column bounds and rows.
     #[must_use]
     pub fn new(problem: &'p problem::MipProblem) -> Self {
-        let boxes: Vec<row_activity::ColBox> = problem
-            .columns()
-            .iter()
-            .map(|(_, col)| row_activity::ColBox::from_column(col))
-            .collect();
+        let boxes = ActivityState::boxes_from_problem(problem);
 
-        Self::assemble(problem, boxes)
+        Self {
+            problem,
+            state: ActivityState::assemble(problem, boxes),
+        }
     }
 
     /// Initializes an [`ActivityPropagator`] over `problem` using explicit initial `bounds`.
@@ -84,10 +190,80 @@ impl<'p> ActivityPropagator<'p> {
             })
             .collect();
 
-        Self::assemble(problem, boxes)
+        Self {
+            problem,
+            state: ActivityState::assemble(problem, boxes),
+        }
     }
 
-    fn assemble(problem: &'p problem::MipProblem, boxes: Vec<row_activity::ColBox>) -> Self {
+    /// Returns the variable-indexed watch lists mapping column slots to `(row_slot, coeff)`.
+    #[must_use]
+    pub const fn watch_lists(&self) -> &lists::WatchLists<(usize, i64)> {
+        &self.state.watch
+    }
+
+    /// Returns the current [`row_activity::RowActivity`] for row `row_slot`, if in range.
+    #[must_use]
+    pub fn row_activity(&self, row_slot: usize) -> Option<row_activity::RowActivity> {
+        self.state.activities.get(row_slot).copied()
+    }
+
+    /// Returns the currently active `(lower, upper)` endpoints for `column`.
+    #[must_use]
+    pub fn bounds(&self, column: model_col::Id) -> Option<(domain::Endpoint, domain::Endpoint)> {
+        self.state.bounds(column)
+    }
+
+    /// Returns all row-justified bound tightenings recorded since initialization or the last `undo`,
+    /// in chronological propagation order.
+    #[must_use]
+    pub fn propagated_bounds(&self) -> Vec<PropagatedBound> {
+        self.state.propagated_bounds()
+    }
+
+    /// Captures a reversible [`ActivityMark`] on the bound trail.
+    #[must_use]
+    pub fn mark(&self) -> ActivityMark {
+        self.state.mark()
+    }
+
+    /// Rewinds all bound tightenings made since `mark` and restores exact row activities.
+    pub fn undo(&mut self, mark: ActivityMark) {
+        self.state.undo(self.problem, mark);
+    }
+
+    /// Tightens one side of `column` to `value` and schedules incident rows for propagation.
+    pub fn tighten(
+        &mut self,
+        column: model_col::Id,
+        side: domain::Side,
+        value: i64,
+    ) -> PropagationVerdict {
+        self.state
+            .tighten_with_reason(self.problem, column, side, value, None)
+    }
+
+    /// Runs deterministic fixpoint activity propagation up to `max_entries` scanned nonzeros,
+    /// recording work into `clock`.
+    pub fn propagate(
+        &mut self,
+        max_entries: u64,
+        clock: &mut clock::WorkClock,
+    ) -> PropagationVerdict {
+        self.state.propagate(self.problem, max_entries, clock)
+    }
+}
+
+impl ActivityState {
+    fn boxes_from_problem(problem: &problem::MipProblem) -> Vec<row_activity::ColBox> {
+        problem
+            .columns()
+            .iter()
+            .map(|(_, col)| row_activity::ColBox::from_column(col))
+            .collect()
+    }
+
+    fn assemble(problem: &problem::MipProblem, boxes: Vec<row_activity::ColBox>) -> Self {
         let watch = lists::WatchLists::build(problem.columns().len(), || {
             problem.rows().iter().flat_map(|(r_id, row)| {
                 row.terms()
@@ -103,7 +279,6 @@ impl<'p> ActivityPropagator<'p> {
         let queue: BTreeSet<usize> = (0..problem.rows().len()).collect();
 
         Self {
-            problem,
             watch,
             boxes,
             activities,
@@ -112,49 +287,37 @@ impl<'p> ActivityPropagator<'p> {
         }
     }
 
-    /// Returns the variable-indexed watch lists mapping column slots to `(row_slot, coeff)`.
-    #[must_use]
-    pub const fn watch_lists(&self) -> &lists::WatchLists<(usize, i64)> {
-        &self.watch
-    }
-
-    /// Returns the current [`row_activity::RowActivity`] for row `row_slot`, if in range.
-    #[must_use]
-    pub fn row_activity(&self, row_slot: usize) -> Option<row_activity::RowActivity> {
-        self.activities.get(row_slot).copied()
-    }
-
-    /// Returns the currently active `(lower, upper)` endpoints for `column`.
-    #[must_use]
-    pub fn bounds(&self, column: model_col::Id) -> Option<(domain::Endpoint, domain::Endpoint)> {
+    fn bounds(&self, column: model_col::Id) -> Option<(domain::Endpoint, domain::Endpoint)> {
         self.boxes.get(column.slot()).map(|b| (b.lower, b.upper))
     }
 
-    /// Captures a reversible [`ActivityMark`] on the bound trail.
-    #[must_use]
-    pub fn mark(&self) -> ActivityMark {
+    fn propagated_bounds(&self) -> Vec<PropagatedBound> {
+        self.trail.iter().filter_map(|e| e.event).collect()
+    }
+
+    fn mark(&self) -> ActivityMark {
         ActivityMark {
             trail_len: self.trail.len(),
         }
     }
 
-    /// Rewinds all bound tightenings made since `mark` and restores exact row activities.
-    pub fn undo(&mut self, mark: ActivityMark) {
+    fn undo(&mut self, problem: &problem::MipProblem, mark: ActivityMark) {
         while self.trail.len() > mark.trail_len {
             let Some(entry) = self.trail.pop() else {
                 break;
             };
-            self.set_box(entry.slot, entry.previous);
+            self.set_box(problem, entry.slot, entry.previous);
         }
         self.queue.clear();
     }
 
-    /// Tightens one side of `column` to `value` and schedules incident rows for propagation.
-    pub fn tighten(
+    fn tighten_with_reason(
         &mut self,
+        problem: &problem::MipProblem,
         column: model_col::Id,
         side: domain::Side,
         value: i64,
+        reason: Option<model_row::Id>,
     ) -> PropagationVerdict {
         let Some(current) = self.boxes.get(column.slot()).copied() else {
             return PropagationVerdict::Holds;
@@ -189,11 +352,13 @@ impl<'p> ActivityPropagator<'p> {
             }
         };
 
+        let event = reason.map(|row| PropagatedBound::new(column, side, value, row));
         self.trail.push(TrailEntry {
             slot: column.slot(),
             previous: current,
+            event,
         });
-        self.set_box(column.slot(), next);
+        self.set_box(problem, column.slot(), next);
         for &(row_slot, _) in self.watch.get(column.slot()) {
             self.queue.insert(row_slot);
         }
@@ -201,10 +366,9 @@ impl<'p> ActivityPropagator<'p> {
         PropagationVerdict::Holds
     }
 
-    /// Runs deterministic fixpoint activity propagation up to `max_entries` scanned nonzeros,
-    /// recording work into `clock`.
-    pub fn propagate(
+    fn propagate(
         &mut self,
+        problem: &problem::MipProblem,
         max_entries: u64,
         clock: &mut clock::WorkClock,
     ) -> PropagationVerdict {
@@ -216,7 +380,7 @@ impl<'p> ActivityPropagator<'p> {
             let Some(row_id) = u32::try_from(row_slot).ok().map(model_row::Id::new) else {
                 continue;
             };
-            let Some(row) = self.problem.rows().get(row_id) else {
+            let Some(row) = problem.rows().get(row_id) else {
                 continue;
             };
             let Some(act) = self.activities.get(row_slot).copied() else {
@@ -259,8 +423,14 @@ impl<'p> ActivityPropagator<'p> {
                     };
                     if let Some(rm) = rest_min
                         && let Some(slack) = i128::from(hi).checked_sub(rm)
-                        && self.apply_implied(col, coeff, slack, RowSide::AtMost, cbox.integrality)
-                            == PropagationVerdict::Empty
+                        && self.apply_implied(
+                            problem,
+                            col,
+                            coeff,
+                            (slack, RowSide::AtMost),
+                            cbox.integrality,
+                            row_id,
+                        ) == PropagationVerdict::Empty
                     {
                         return PropagationVerdict::Empty;
                     }
@@ -273,8 +443,14 @@ impl<'p> ActivityPropagator<'p> {
                     };
                     if let Some(rm) = rest_max
                         && let Some(slack) = i128::from(lo).checked_sub(rm)
-                        && self.apply_implied(col, coeff, slack, RowSide::AtLeast, cbox.integrality)
-                            == PropagationVerdict::Empty
+                        && self.apply_implied(
+                            problem,
+                            col,
+                            coeff,
+                            (slack, RowSide::AtLeast),
+                            cbox.integrality,
+                            row_id,
+                        ) == PropagationVerdict::Empty
                     {
                         return PropagationVerdict::Empty;
                     }
@@ -287,13 +463,14 @@ impl<'p> ActivityPropagator<'p> {
 
     fn apply_implied(
         &mut self,
+        problem: &problem::MipProblem,
         col: model_col::Id,
         coeff: i64,
-        rhs: i128,
-        row_side: RowSide,
+        slack: (i128, RowSide),
         integrality: model_col::Integrality,
+        row_id: model_row::Id,
     ) -> PropagationVerdict {
-        // Upper row: coeff * x <= rhs; Lower row: coeff * x >= rhs.
+        let (rhs, row_side) = slack;
         let a = i128::from(coeff);
         let tighten_upper = match row_side {
             RowSide::AtMost => a > 0,
@@ -309,8 +486,6 @@ impl<'p> ActivityPropagator<'p> {
         let Ok(d) = i128::try_from(abs_a) else {
             return PropagationVerdict::Holds;
         };
-        // Integer columns round inward to shrink the lattice; continuous columns must round
-        // outward so no feasible non-integer value is ever cut off by integer `domain::Bounds`.
         let round_up = tighten_upper ^ (integrality == model_col::Integrality::Integer);
         let q = num.div_euclid(d);
         let r = num.rem_euclid(d);
@@ -333,21 +508,31 @@ impl<'p> ActivityPropagator<'p> {
             domain::Side::Lower
         };
 
-        self.tighten(col, side, bound)
+        self.tighten_with_reason(problem, col, side, bound, Some(row_id))
     }
 
-    fn set_box(&mut self, slot: usize, next: row_activity::ColBox) {
+    fn set_box(&mut self, problem: &problem::MipProblem, slot: usize, next: row_activity::ColBox) {
         let Some(prev) = self.boxes.get(slot).copied() else {
             return;
         };
         if let Some(dst) = self.boxes.get_mut(slot) {
             *dst = next;
         }
+        self.update_activities(problem, slot, prev, next);
+    }
+
+    fn update_activities(
+        &mut self,
+        problem: &problem::MipProblem,
+        slot: usize,
+        prev: row_activity::ColBox,
+        next: row_activity::ColBox,
+    ) {
         for &(row_slot, coeff) in self.watch.get(slot) {
             if let Some(act) = self.activities.get_mut(row_slot)
                 && !act.update_term(coeff, prev, next)
                 && let Some(row_id) = u32::try_from(row_slot).ok().map(model_row::Id::new)
-                && let Some(row) = self.problem.rows().get(row_id)
+                && let Some(row) = problem.rows().get(row_id)
             {
                 *act = row_activity::RowActivity::compute(row.terms(), &self.boxes);
             }

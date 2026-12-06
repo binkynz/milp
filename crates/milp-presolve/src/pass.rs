@@ -64,7 +64,11 @@ impl Clean {
             let orig_terms = listed.terms().to_vec();
             let orig_lower = listed.lower();
             let orig_upper = listed.upper();
+            let term_work = u64::try_from(orig_terms.len() / 8 + 1).unwrap_or(1);
             working.charge(u64::try_from(orig_terms.len()).unwrap_or(u64::MAX));
+            if !scheduler.record_work(term_work).is_running() {
+                return Ok(false);
+            }
 
             let mut fixed_sum = 0_i128;
             let mut live_terms: Vec<(u32, i64)> = Vec::with_capacity(orig_terms.len());
@@ -230,7 +234,11 @@ impl Activity {
             let terms = listed.terms().to_vec();
             let lower = listed.lower();
             let upper = listed.upper();
+            let term_work = u64::try_from(terms.len() / 8 + 1).unwrap_or(1);
             working.charge(u64::try_from(terms.len()).unwrap_or(u64::MAX));
+            if !scheduler.record_work(term_work).is_running() {
+                return Ok(false);
+            }
 
             let Some(span) =
                 working_row::Span::over(&terms, &working.columns.boxes, &working.columns.opens)
@@ -288,6 +296,9 @@ impl Activity {
                 continue;
             };
             let cur_sides = (updated_row.lower(), updated_row.upper());
+            let mut fresh_span = span;
+            let mut span_dirty = false;
+            let mut recomputes = 0_u32;
             for &(col_slot, coeff) in &terms {
                 if coeff == 0 {
                     continue;
@@ -302,11 +313,21 @@ impl Activity {
                 ) else {
                     continue;
                 };
-                let Some(fresh_span) =
-                    working_row::Span::over(&terms, &working.columns.boxes, &working.columns.opens)
-                else {
-                    continue;
-                };
+                if span_dirty {
+                    if recomputes >= 16 {
+                        break;
+                    }
+                    recomputes = recomputes.saturating_add(1);
+                    let Some(recomputed) = working_row::Span::over(
+                        &terms,
+                        &working.columns.boxes,
+                        &working.columns.opens,
+                    ) else {
+                        break;
+                    };
+                    fresh_span = recomputed;
+                    span_dirty = false;
+                }
                 let ded = implied::Implied::of(
                     &fresh_span,
                     cur_sides,
@@ -328,6 +349,7 @@ impl Activity {
                     match working.apply_bound(col_slot, side, val, Some(rec), Some(row_id)) {
                         rewrite::BoundUpdate::Updated => {
                             scheduler.record_yield(scheduler::ReductionYield::Bound, 1);
+                            span_dirty = true;
                         }
                         rewrite::BoundUpdate::Infeasible => {
                             return Err(working
@@ -463,7 +485,11 @@ impl Gcd {
             let terms = listed.terms().to_vec();
             let lower = listed.lower();
             let upper = listed.upper();
+            let term_work = u64::try_from(terms.len() / 8 + 1).unwrap_or(1);
             working.charge(u64::try_from(terms.len()).unwrap_or(u64::MAX));
+            if !scheduler.record_work(term_work).is_running() {
+                return Ok(false);
+            }
             match strengthen::RowMath::scale_row(&terms, lower, upper, working.column_view()) {
                 strengthen::ScaleResult::Unchanged | strengthen::ScaleResult::Invalid => {}
                 strengthen::ScaleResult::Infeasible => {

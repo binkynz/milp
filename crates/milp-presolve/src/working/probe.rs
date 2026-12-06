@@ -21,6 +21,41 @@ pub(crate) enum BranchOutcome {
     Interrupted,
 }
 
+/// Reusable domain scratchpad buffers shared across repeated probe branch checks.
+pub(crate) struct ProbeScratch {
+    boxes: Vec<domain::Bounds>,
+    opens: Vec<working_row::Open>,
+}
+
+impl ProbeScratch {
+    pub(crate) fn from_base(
+        base_boxes: &[domain::Bounds],
+        base_opens: &[working_row::Open],
+    ) -> Self {
+        Self {
+            boxes: base_boxes.to_vec(),
+            opens: base_opens.to_vec(),
+        }
+    }
+
+    pub(crate) fn sync_column(
+        &mut self,
+        col_slot: u32,
+        base_boxes: &[domain::Bounds],
+        base_opens: &[working_row::Open],
+    ) {
+        let Ok(idx) = usize::try_from(col_slot) else {
+            return;
+        };
+        if let (Some(dst), Some(&src)) = (self.boxes.get_mut(idx), base_boxes.get(idx)) {
+            *dst = src;
+        }
+        if let (Some(dst), Some(&src)) = (self.opens.get_mut(idx), base_opens.get(idx)) {
+            *dst = src;
+        }
+    }
+}
+
 /// Lightweight domain propagation scratchpad for probing without mutating the matrix.
 pub(crate) struct ProbeEngine<'a> {
     rows: &'a [working_row::Row],
@@ -55,6 +90,20 @@ impl<'a> ProbeEngine<'a> {
         scheduler: &mut scheduler::PresolveScheduler<'_>,
         cancel: Option<&AtomicBool>,
     ) -> BranchOutcome {
+        let mut scratch = ProbeScratch::from_base(self.base_boxes, self.base_opens);
+
+        self.probe_branch_with_scratch(&mut scratch, target, value, step_cap, scheduler, cancel)
+    }
+
+    pub(crate) fn probe_branch_with_scratch(
+        &self,
+        scratch: &mut ProbeScratch,
+        target: u32,
+        value: i64,
+        step_cap: u64,
+        scheduler: &mut scheduler::PresolveScheduler<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> BranchOutcome {
         let Ok(target_idx) = usize::try_from(target) else {
             return BranchOutcome::Feasible {
                 changes: Vec::new(),
@@ -74,14 +123,12 @@ impl<'a> ProbeEngine<'a> {
             return BranchOutcome::Infeasible { witness_row: None };
         };
 
-        let mut boxes = self.base_boxes.to_vec();
-        let mut opens = self.base_opens.to_vec();
         let mut changed_set = BTreeSet::new();
         let mut dirty_rows = BTreeSet::new();
-        if let Some(b) = boxes.get_mut(target_idx) {
+        if let Some(b) = scratch.boxes.get_mut(target_idx) {
             *b = fixed_bounds;
         }
-        if let Some(o) = opens.get_mut(target_idx) {
+        if let Some(o) = scratch.opens.get_mut(target_idx) {
             o.close(domain::Side::Lower);
             o.close(domain::Side::Upper);
         }
@@ -93,11 +140,13 @@ impl<'a> ProbeEngine<'a> {
         }
 
         let mut steps = 0_u64;
+        let mut early_outcome: Option<BranchOutcome> = None;
         while let Some(row_slot) = dirty_rows.pop_first() {
             if scheduler::PresolveScheduler::flag_cancelled(cancel)
                 || !scheduler.record_work(1).is_running()
             {
-                return BranchOutcome::Interrupted;
+                early_outcome = Some(BranchOutcome::Interrupted);
+                break;
             }
             if steps >= step_cap {
                 break;
@@ -111,10 +160,18 @@ impl<'a> ProbeEngine<'a> {
             };
             if listed.liveness() != working_row::Liveness::Live
                 || listed.guard() == working_row::Guard::Protected
+                || listed.terms().len() > 1_024
             {
                 continue;
             }
-            let Some(span) = working_row::Span::over(listed.terms(), &boxes, &opens) else {
+            let row_work = u64::try_from(listed.terms().len() / 8 + 1).unwrap_or(1);
+            if !scheduler.record_work(row_work).is_running() {
+                early_outcome = Some(BranchOutcome::Interrupted);
+                break;
+            }
+            let Some(span) =
+                working_row::Span::over(listed.terms(), &scratch.boxes, &scratch.opens)
+            else {
                 continue;
             };
             let (open_least, open_most) = span.open();
@@ -122,17 +179,19 @@ impl<'a> ProbeEngine<'a> {
                 && open_most == 0
                 && span.most() < lo
             {
-                return BranchOutcome::Infeasible {
+                early_outcome = Some(BranchOutcome::Infeasible {
                     witness_row: Some(row::Id::new(row_slot)),
-                };
+                });
+                break;
             }
             if let Some(hi) = listed.upper()
                 && open_least == 0
                 && span.least() > hi
             {
-                return BranchOutcome::Infeasible {
+                early_outcome = Some(BranchOutcome::Infeasible {
                     witness_row: Some(row::Id::new(row_slot)),
-                };
+                });
+                break;
             }
             for &(col_slot, coeff) in listed.terms() {
                 if coeff == 0 {
@@ -142,8 +201,8 @@ impl<'a> ProbeEngine<'a> {
                     continue;
                 };
                 let (Some(&col_bounds), Some(&col_open), Some(&col_kind)) = (
-                    boxes.get(col_idx),
-                    opens.get(col_idx),
+                    scratch.boxes.get(col_idx),
+                    scratch.opens.get(col_idx),
                     self.kinds.get(col_idx),
                 ) else {
                     continue;
@@ -168,9 +227,10 @@ impl<'a> ProbeEngine<'a> {
                     match side {
                         domain::Side::Lower => {
                             if v > domain::Bounds::LIMIT {
-                                return BranchOutcome::Infeasible {
+                                early_outcome = Some(BranchOutcome::Infeasible {
                                     witness_row: Some(row::Id::new(row_slot)),
-                                };
+                                });
+                                break;
                             }
                             if lo_open || v > lo {
                                 lo = lo.max(v);
@@ -180,9 +240,10 @@ impl<'a> ProbeEngine<'a> {
                         }
                         domain::Side::Upper => {
                             if v < -domain::Bounds::LIMIT {
-                                return BranchOutcome::Infeasible {
+                                early_outcome = Some(BranchOutcome::Infeasible {
                                     witness_row: Some(row::Id::new(row_slot)),
-                                };
+                                });
+                                break;
                             }
                             if hi_open || v < hi {
                                 hi = hi.min(v);
@@ -192,21 +253,26 @@ impl<'a> ProbeEngine<'a> {
                         }
                     }
                 }
+                if early_outcome.is_some() {
+                    break;
+                }
                 if updated {
                     if lo > hi {
-                        return BranchOutcome::Infeasible {
+                        early_outcome = Some(BranchOutcome::Infeasible {
                             witness_row: Some(row::Id::new(row_slot)),
-                        };
+                        });
+                        break;
                     }
                     let Ok(new_bounds) = domain::Bounds::new(lo, hi) else {
-                        return BranchOutcome::Infeasible {
+                        early_outcome = Some(BranchOutcome::Infeasible {
                             witness_row: Some(row::Id::new(row_slot)),
-                        };
+                        });
+                        break;
                     };
-                    if let Some(b) = boxes.get_mut(col_idx) {
+                    if let Some(b) = scratch.boxes.get_mut(col_idx) {
                         *b = new_bounds;
                     }
-                    if let Some(o) = opens.get_mut(col_idx) {
+                    if let Some(o) = scratch.opens.get_mut(col_idx) {
                         *o = working_row::Open::new(lo_open, hi_open);
                     }
                     changed_set.insert(col_slot);
@@ -219,25 +285,40 @@ impl<'a> ProbeEngine<'a> {
                     }
                 }
             }
+            if early_outcome.is_some() {
+                break;
+            }
         }
 
-        let changes = changed_set
-            .into_iter()
-            .filter_map(|slot| {
-                let idx = usize::try_from(slot).ok()?;
-                let new_b = *boxes.get(idx)?;
-                let new_o = *opens.get(idx)?;
-                let orig_b = *self.base_boxes.get(idx)?;
-                let orig_o = *self.base_opens.get(idx)?;
-                (new_b != orig_b || new_o != orig_o || slot == target)
-                    .then_some((slot, new_b, new_o))
-            })
-            .collect();
+        let outcome = match early_outcome {
+            Some(early) => early,
+            None => {
+                let changes = changed_set
+                    .iter()
+                    .copied()
+                    .filter_map(|slot| {
+                        let idx = usize::try_from(slot).ok()?;
+                        let new_b = *scratch.boxes.get(idx)?;
+                        let new_o = *scratch.opens.get(idx)?;
+                        let orig_b = *self.base_boxes.get(idx)?;
+                        let orig_o = *self.base_opens.get(idx)?;
+                        (new_b != orig_b || new_o != orig_o || slot == target)
+                            .then_some((slot, new_b, new_o))
+                    })
+                    .collect();
 
-        BranchOutcome::Feasible {
-            changes,
-            propagated_rows: steps,
+                BranchOutcome::Feasible {
+                    changes,
+                    propagated_rows: steps,
+                }
+            }
+        };
+
+        for slot in changed_set {
+            scratch.sync_column(slot, self.base_boxes, self.base_opens);
         }
+
+        outcome
     }
 }
 

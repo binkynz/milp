@@ -61,6 +61,9 @@ impl Dominated {
             if working.matrix.objectives.len() > 1 {
                 continue;
             }
+            if pairs_checked >= 65_536 {
+                return Ok(true);
+            }
             // Collect candidate partner columns sharing at least one live row with `c_i`.
             let mut partners = BTreeSet::new();
             if let Some(inc_i) = working.matrix.by_column.get(c_i) {
@@ -80,7 +83,13 @@ impl Dominated {
                     for &(col_j, coeff_j) in listed.terms() {
                         if col_j != col_i && coeff_j != 0 {
                             partners.insert(col_j);
+                            if partners.len() >= 256 {
+                                break;
+                            }
                         }
+                    }
+                    if partners.len() >= 256 {
+                        break;
                     }
                 }
             }

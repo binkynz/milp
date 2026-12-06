@@ -113,6 +113,26 @@ pub struct AcceptedCandidate {
     pub optimality: proof::Optimality,
 }
 
+impl AcceptedCandidate {
+    /// Creates an [`AcceptedCandidate`] record.
+    #[must_use]
+    pub fn new(
+        values: Vec<number::Rational>,
+        level_values: Vec<number::Rational>,
+        active_value: number::Rational,
+        optimality: proof::Optimality,
+    ) -> Self {
+        Self {
+            values,
+            raw_values: None,
+            level_values,
+            raw_objectives: None,
+            active_value,
+            optimality,
+        }
+    }
+}
+
 /// Result returned by [`CandidateEvaluator::evaluate`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -638,7 +658,9 @@ fn enforce_lazy_families(
             return Err(RejectionReason::LazyViolated);
         }
 
-        // For any family whose support and owned columns are integral, still invoke `check`.
+        // For families whose support and owned columns are integral, invoke `check`, attempt
+        // `complete` on any rejecting families, and re-verify before accepting. Any `IntegralOnly`
+        // family whose support/owned columns are non-integral fails closed.
         let mut int_ready = vec![0_i64; values.len()];
         for (slot, val) in values.iter().enumerate() {
             if let Some(whole) = val.as_i128().and_then(|v| i64::try_from(v).ok())
@@ -647,8 +669,13 @@ fn enforce_lazy_families(
                 *dst = whole;
             }
         }
-        let int_pt = point::Point::new(int_ready);
+        let mut cur_point = point::Point::new(int_ready);
+        let mut integral_families = Vec::new();
+        let mut rejecting_indices = Vec::new();
         for family in ctx.problem.families().iter() {
+            if is_cancelled(ctx.cancel) {
+                return Err(RejectionReason::Cancelled);
+            }
             let support_owned_integral =
                 family
                     .support()
@@ -662,20 +689,66 @@ fn enforce_lazy_families(
                             .is_some()
                     });
             if !support_owned_integral {
+                if family.capabilities() == lazy::Capabilities::IntegralOnly {
+                    return Err(RejectionReason::LazyViolated);
+                }
                 continue;
             }
+            let fam_idx = integral_families.len();
+            integral_families.push(family);
             let mut meter = work::Meter::default();
-            if let lazy::Verdict::Violated { rows } = family.check(&int_pt, &mut meter) {
+            let verdict = family.check(&cur_point, &mut meter);
+            charge_meter(clock, &meter, 1);
+            if let lazy::Verdict::Violated { rows } = verdict {
+                for r in rows {
+                    separated_out.push((family.id(), r));
+                }
+                rejecting_indices.push(fam_idx);
+            }
+        }
+        if rejecting_indices.is_empty() {
+            return Ok(false);
+        }
+
+        for idx in rejecting_indices {
+            let Some(family) = integral_families.get(idx) else {
+                return Err(RejectionReason::LazyViolated);
+            };
+            let mut meter = work::Meter::default();
+            let Some(next_point) = family.complete(&cur_point, &mut meter) else {
                 charge_meter(clock, &meter, 1);
+                return Err(RejectionReason::LazyViolated);
+            };
+            charge_meter(clock, &meter, 1);
+            cur_point = next_point;
+        }
+        for family in &integral_families {
+            let mut meter = work::Meter::default();
+            let verdict = family.check(&cur_point, &mut meter);
+            charge_meter(clock, &meter, 1);
+            if let lazy::Verdict::Violated { rows } = verdict {
                 for r in rows {
                     separated_out.push((family.id(), r));
                 }
                 return Err(RejectionReason::LazyViolated);
             }
-            charge_meter(clock, &meter, 1);
+        }
+        for (_, cut_row) in separated_out.iter() {
+            if !row_holds_i64(cut_row, &cur_point) {
+                return Err(RejectionReason::LazyViolated);
+            }
+        }
+        for family in &integral_families {
+            for &col in family.owned() {
+                if let Some(v) = cur_point.value(col)
+                    && let Some(dst) = values.get_mut(col.slot())
+                {
+                    *dst = number::Rational::from(v);
+                }
+            }
         }
 
-        return Ok(false);
+        return Ok(true);
     }
 
     let mut cur_point = point::Point::new(integral_vec);
@@ -764,8 +837,8 @@ mod tests {
     use std::sync::Arc;
 
     use milp_core::control::work;
-    use milp_core::model::{builder, column, level, row, value};
-    use milp_core::space::{hold, lazy, point};
+    use milp_core::model::{builder, column, level, problem, row, value};
+    use milp_core::space::{acceptor, hold, lazy, point};
     use milp_core::{clock, domain, raw, scale};
     use milp_exact::{decimal, number};
     use milp_presolve::{postsolve, primal, settings};
@@ -906,17 +979,17 @@ mod tests {
         let scaled = scale::ExactScaler::default()
             .scale(&raw_model, None)
             .unwrap();
-        let problem = milp_core::model::problem::MipProblem::from_scaled_spec(&scaled).unwrap();
+        let prob = problem::MipProblem::from_scaled_spec(&scaled).unwrap();
         let outcome = primal::Presolve::run(
-            &problem,
+            &prob,
             settings::Settings::off(),
             &primal::NoHold::new(),
-            milp_core::space::acceptor::Acceptance::Every,
+            acceptor::Acceptance::Every,
         );
         let _ = outcome;
         let ps = postsolve::Postsolve::identity();
         let held = [hold::Hold::new(level::Id::new(0), value::Value::from(1))];
-        let ctx = candidate::EvaluationContext::new(&problem, &ps, level::Id::new(1))
+        let ctx = candidate::EvaluationContext::new(&prob, &ps, level::Id::new(1))
             .with_raw(&raw_model, &scaled.rescale)
             .with_held(&held);
         let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());

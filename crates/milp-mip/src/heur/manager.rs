@@ -19,6 +19,7 @@ use crate::config;
 use crate::telemetry;
 
 const PPM_SCALE: u64 = 1_000_000;
+const DEFAULT_LEDGER: HeuristicLedger = HeuristicLedger::with_prior(1, 2);
 
 /// Identifiers of all primal heuristics managed by [`HeuristicManager`].
 #[non_exhaustive]
@@ -245,7 +246,15 @@ impl HeuristicLedger {
         self.total_work_raw = self.total_work_raw.saturating_add(other.total_work_raw);
         self.failed_work_raw = self.failed_work_raw.saturating_add(other.failed_work_raw);
         self.last_lp_raw = self.last_lp_raw.max(other.last_lp_raw);
-        self.consecutive_misses = self.consecutive_misses.max(other.consecutive_misses);
+        if other.calls > 0 {
+            if other.consecutive_misses == 0 {
+                self.consecutive_misses = 0;
+            } else {
+                self.consecutive_misses = self
+                    .consecutive_misses
+                    .saturating_add(other.consecutive_misses);
+            }
+        }
     }
 }
 
@@ -308,7 +317,10 @@ impl HeuristicManager {
     /// Returns the ledger entry for `id`.
     #[must_use]
     pub fn ledger(&self, id: HeuristicId) -> &HeuristicLedger {
-        self.ledgers.get(id.index()).unwrap_or(&self.ledgers[0])
+        self.ledgers
+            .get(id.index())
+            .or_else(|| self.ledgers.first())
+            .unwrap_or(&DEFAULT_LEDGER)
     }
 
     /// Computes the effective cooldown in raw LP work units for `id`, combining base cooldown,
@@ -345,6 +357,14 @@ impl HeuristicManager {
             cooldown = (cooldown.saturating_mul(3) / 4).max(1);
         }
 
+        // Failed-cost proportional cooldown: never let repeated failed calls consume
+        // multiple times the node LP budget since the last miss.
+        if ledger.calls > 0 && ledger.successes == 0 && ledger.failed_work_raw > 0 {
+            let avg_fail = ledger.failed_work_raw / ledger.calls;
+            let mult = 1_u64 << ledger.consecutive_misses.min(4);
+            cooldown = cooldown.max(avg_fail.saturating_mul(mult).min(16_000_000));
+        }
+
         cooldown
     }
 
@@ -367,8 +387,11 @@ impl HeuristicManager {
         if id == HeuristicId::CutoffJump && !has_incumbent {
             return false;
         }
+        if id == HeuristicId::Rens && has_incumbent {
+            return false;
+        }
         if ledger.calls == 0 {
-            return lp_raw >= base / 4 || telemetry.stall_epochs() > 0;
+            return id == HeuristicId::Rens || lp_raw >= base / 4 || telemetry.stall_epochs() > 0;
         }
 
         let cooldown = self.effective_cooldown(id, telemetry, has_incumbent, cfg);
@@ -401,8 +424,15 @@ impl HeuristicManager {
                     .min(grain_raw.saturating_mul(cfg.submip_max_grains))
             }
             HeuristicId::RootSprint => grain_raw.saturating_mul(16),
-            HeuristicId::FeasibilityPump => grain_raw.saturating_mul(16),
-            HeuristicId::Diving => grain_raw.saturating_mul(4),
+            HeuristicId::FeasibilityPump => lp_context
+                .saturating_mul(2)
+                .saturating_add(grain_raw.saturating_mul(8))
+                .clamp(grain_raw.saturating_mul(16), 4_194_304),
+            HeuristicId::FeasibilityJump | HeuristicId::CutoffJump => {
+                grain_raw.saturating_mul(128).min(1_048_576)
+            }
+            HeuristicId::ShiftPropagate => grain_raw.saturating_mul(32).min(262_144),
+            HeuristicId::Diving => grain_raw.saturating_mul(16),
             _ => grain_raw.saturating_mul(4),
         };
         let boosted = u128::from(base)
@@ -434,9 +464,20 @@ impl HeuristicManager {
     }
 
     /// Resets miss backoff across all heuristics when global primal or dual progress occurs.
-    pub fn record_progress(&mut self, _signal: ProgressSignal) {
-        for ledger in &mut self.ledgers {
-            ledger.consecutive_misses = 0;
+    pub fn record_progress(&mut self, signal: ProgressSignal) {
+        match signal {
+            ProgressSignal::IncumbentFound => {
+                for ledger in &mut self.ledgers {
+                    ledger.consecutive_misses = 0;
+                }
+            }
+            ProgressSignal::DualBoundImproved => {
+                for ledger in &mut self.ledgers {
+                    if ledger.successes > 0 || ledger.failed_work_raw <= 100_000 {
+                        ledger.consecutive_misses = 0;
+                    }
+                }
+            }
         }
     }
 

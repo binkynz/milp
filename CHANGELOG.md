@@ -8,6 +8,24 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
+- `feat(mip,lp,cuts,presolve)`: hardened executive concurrency/conservation invariants and expanded
+  root/tree separation and primal heuristics:
+  - Conserved global lower bounds across `NodeStore::take_paused`/`resume_paused` and
+    `SharedState::commit_epoch_barrier`, prevented silent drops of unsolved/budget/cancelled nodes
+    or empty strong-branching reductions, preserved strict `ClockStackPrefix` invariance across
+    `Dedicated`/`Pool`/`Inline` dispatch and pure-LP chunking, enforced single shallow strong
+    branching per epoch and full frontier restoration/state clearing on `CleanFrontier`/`RestartRoot`,
+    and enforced full `HoldTable`/`After(k)` validity checks across lexicographic components,
+    `WarmStartHandoff`, `LevelContext`, and conflict-clause premise strengthening.
+  - Added exact reduced-cost collection (`CollectReducedCosts`, `SafeReducedCostTable`) for
+    safe domain fixing, dimension-gated root `StrongCg`/`Implied` separation, `PopStrategy::PlungeUp`
+    and periodic best-bound interleaving, deferred heavy root heuristics (`Pump`/`Sprint`),
+    expanded LP-free rounding/lock-fixing/propagation/sweep/jump heuristics (`Rounding`,
+    `lock_fixing_detailed`, `ShiftPropagate`), shallow tree `ShiftPropagate`, post-root subtree
+    `Rens` retries, and early `stop_on_first` completion in `SubMipSession::step`.
+  - Added `Send + Sync` compile-time assertions for public executive/lex types, checked conversions,
+    and deterministic `Dedicated(4)` strict-prefix and restart/lex coverage in `tests/determinism.rs`.
+
 - `feat(mip)`: completed `milp-mip` with the deterministic epoch-synchronized branch-and-cut
   executive (`executive` with `EpochCoordinator`, inline fast-path, pure-LP direct dispatch,
   parallel root heuristics and shallow strong branching, intra-epoch chunking with lower-bound

@@ -16,6 +16,8 @@
 use std::cmp::Ordering;
 use std::sync::atomic::AtomicBool;
 
+use num_traits::ToPrimitive as _;
+
 use milp_core::model::{column, level, priority, problem};
 use milp_core::space::node as space_node;
 use milp_core::{clock, domain};
@@ -460,10 +462,13 @@ impl BranchCandidate {
         let below = if !floored.is_finite() || floored.abs() >= 9.0e15 {
             bounds.lower()
         } else {
-            (floored as i64).clamp(bounds.lower(), upper_minus_one)
+            floored
+                .to_i64()
+                .unwrap_or(bounds.lower())
+                .clamp(bounds.lower(), upper_minus_one)
         };
-        let dist_down = (lp_value - (below as f64)).max(SCORE_FLOOR);
-        let dist_up = (((below + 1) as f64) - lp_value).max(SCORE_FLOOR);
+        let dist_down = (lp_value - below.to_f64().unwrap_or(0.0)).max(SCORE_FLOOR);
+        let dist_up = (below.saturating_add(1).to_f64().unwrap_or(0.0) - lp_value).max(SCORE_FLOOR);
 
         Some(Self {
             column,
@@ -485,6 +490,18 @@ pub struct BoundFix {
     pub side: domain::Side,
     /// Exact integer bound value.
     pub value: i64,
+}
+
+impl BoundFix {
+    /// Creates a [`BoundFix`].
+    #[must_use]
+    pub const fn new(column: column::Id, side: domain::Side, value: i64) -> Self {
+        Self {
+            column,
+            side,
+            value,
+        }
+    }
 }
 
 /// Terminal branching decision returned by [`BranchScheduler`].
@@ -562,9 +579,25 @@ pub struct ProbeBatchResult {
     pub up: SideProbeOutcome,
 }
 
+impl ProbeBatchResult {
+    /// Creates a [`ProbeBatchResult`].
+    #[must_use]
+    pub const fn new(
+        candidate: BranchCandidate,
+        down: SideProbeOutcome,
+        up: SideProbeOutcome,
+    ) -> Self {
+        Self {
+            candidate,
+            down,
+            up,
+        }
+    }
+}
+
 /// Adaptive strong-branching effort parameters computed for one node depth.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BranchBudget {
     /// Effective lookahead consecutive-fail limit.
     pub lookahead: u32,
@@ -572,6 +605,18 @@ pub struct BranchBudget {
     pub max_probes: u32,
     /// Simplex pivot limit per child probe.
     pub probe_pivots: u32,
+}
+
+impl BranchBudget {
+    /// Creates a [`BranchBudget`].
+    #[must_use]
+    pub const fn new(lookahead: u32, max_probes: u32, probe_pivots: u32) -> Self {
+        Self {
+            lookahead,
+            max_probes,
+            probe_pivots,
+        }
+    }
 }
 
 /// Context passed to [`BranchScheduler::probe_candidate`] and [`BranchScheduler::select_branch`].
@@ -660,7 +705,10 @@ impl BranchScheduler {
         effective_lp_ticks: u64,
     ) -> BranchBudget {
         let base_lookahead = cfg.lookahead.get();
-        if base_lookahead == 0 || cfg.strong_pivots.get() == 0 {
+        if base_lookahead == 0
+            || cfg.strong_pivots.get() == 0
+            || (depth >= 2 && sb_ticks.saturating_mul(3) > effective_lp_ticks)
+        {
             return BranchBudget {
                 lookahead: 0,
                 max_probes: 0,
@@ -680,7 +728,8 @@ impl BranchScheduler {
 
         let half = u64::from(cfg.depth_half_life.max(1));
         let depth_ppm = PPM_SCALE.saturating_mul(half) / half.saturating_add(u64::from(depth));
-        let actual_sb_ppm = sb_ticks.saturating_mul(PPM_SCALE) / effective_lp_ticks.max(1);
+        let target_lp = (effective_lp_ticks / 4).max(1);
+        let actual_sb_ppm = sb_ticks.saturating_mul(PPM_SCALE) / target_lp;
         let min_scale = u64::from(cfg.min_sb_scale_ppm.get());
         let share_ppm = if actual_sb_ppm <= PPM_SCALE {
             PPM_SCALE
@@ -694,9 +743,18 @@ impl BranchScheduler {
                 .clamp(u128::from(min_scale), u128::from(PPM_SCALE));
         let combined_u64 = u64::try_from(combined_ppm).unwrap_or(PPM_SCALE);
 
-        let lookahead_ppm = (combined_u64.saturating_mul(3) + PPM_SCALE) / 4;
+        let lookahead_ppm = if depth <= 1 {
+            (combined_u64.saturating_mul(3) + PPM_SCALE) / 4
+        } else {
+            combined_u64
+        };
         let eff_lookahead = scale_nonzero(scheduled_lookahead, lookahead_ppm);
-        let base_max_probes = eff_lookahead.saturating_mul(16);
+        let probe_mult = if depth <= 1 {
+            16_u32
+        } else {
+            cfg.base_node_probes.clamp(2, 8)
+        };
+        let base_max_probes = eff_lookahead.saturating_mul(probe_mult);
         let max_probes = scale_nonzero(base_max_probes, combined_u64);
         let probe_pivots = cfg
             .strong_pivots
@@ -819,14 +877,41 @@ impl BranchScheduler {
         req: &BranchRequest<'_>,
         clock: &mut clock::WorkClock,
     ) -> ProbeBatchResult {
-        let down = self.probe_one_side(lp, candidate, BranchDirection::Down, req, clock);
-        let up = self.probe_one_side(lp, candidate, BranchDirection::Up, req, clock);
-
-        ProbeBatchResult {
-            candidate,
-            down,
-            up,
+        if let Some(snap) = req.parent_basis {
+            let _ = lp.load_basis(snap);
         }
+        let (res, _) = self.probe_candidate_warm(lp, candidate, req, clock, false);
+
+        res
+    }
+
+    pub(crate) fn probe_candidate_warm(
+        &self,
+        lp: &mut lp_node::NodeLp,
+        candidate: BranchCandidate,
+        req: &BranchRequest<'_>,
+        clock: &mut clock::WorkClock,
+        reload_before: bool,
+    ) -> (ProbeBatchResult, bool) {
+        let (down, dirty_d) = self.probe_side_with_reload(
+            lp,
+            candidate,
+            BranchDirection::Down,
+            req,
+            clock,
+            reload_before,
+        );
+        let (up, dirty_u) =
+            self.probe_side_with_reload(lp, candidate, BranchDirection::Up, req, clock, dirty_d);
+
+        (
+            ProbeBatchResult {
+                candidate,
+                down,
+                up,
+            },
+            dirty_u,
+        )
     }
 
     /// Applies precomputed `(Down, Up)` strong-branching probe results in canonical order,
@@ -947,24 +1032,46 @@ impl BranchScheduler {
         pseudocosts: &mut PseudocostTable,
         clock: &mut clock::WorkClock,
     ) -> Option<BranchChoice> {
+        self.select_branch_counted(lp, candidates, req, pseudocosts, clock)
+            .0
+    }
+
+    /// Runs sequential reliability + strong-branching selection and returns `(choice, probes_done)`.
+    pub(crate) fn select_branch_counted(
+        &self,
+        lp: &mut lp_node::NodeLp,
+        candidates: &[BranchCandidate],
+        req: &BranchRequest<'_>,
+        pseudocosts: &mut PseudocostTable,
+        clock: &mut clock::WorkClock,
+    ) -> (Option<BranchChoice>, u64) {
         let ordered = self.order_candidates(candidates, pseudocosts, req.cfg.hybrid);
         if ordered.is_empty() {
-            return None;
+            return (None, 0);
         }
         if ordered.len() == 1 || req.budget.lookahead == 0 || req.budget.max_probes == 0 {
-            let (cand, _) = ordered.first().copied()?;
-            return Some(BranchChoice::Branch {
-                candidate: cand,
-                down_bound: None,
-                up_bound: None,
-            });
+            let Some((cand, _)) = ordered.first().copied() else {
+                return (None, 0);
+            };
+            return (
+                Some(BranchChoice::Branch {
+                    candidate: cand,
+                    down_bound: None,
+                    up_bound: None,
+                }),
+                0,
+            );
         }
 
+        if let Some(snap) = req.parent_basis {
+            let _ = lp.load_basis(snap);
+        }
         let mut frame = clock.push_frame(req.cfg.probe_budget.get());
         let mut results: Vec<ProbeBatchResult> = Vec::new();
         let mut fails = 0_u32;
         let mut probes_done = 0_u32;
         let mut best_score = -1.0_f64;
+        let mut reload_needed = false;
 
         for &(cand, _) in &ordered {
             if frame.is_expired()
@@ -979,7 +1086,9 @@ impl BranchScheduler {
             if pseudocosts.is_reliable(cand.column, req.cfg.reliability.get()) {
                 continue;
             }
-            let res = self.probe_candidate(lp, cand, req, frame.clock_mut());
+            let (res, next_reload) =
+                self.probe_candidate_warm(lp, cand, req, frame.clock_mut(), reload_needed);
+            reload_needed = next_reload;
             probes_done = probes_done.saturating_add(1);
 
             let both_closed = res.down.is_closed() && res.up.is_closed();
@@ -1013,17 +1122,21 @@ impl BranchScheduler {
         }
         let _elapsed = frame.finish();
 
-        self.reduce_probe_results(&ordered, &results, req.parent_obj, pseudocosts)
+        (
+            self.reduce_probe_results(&ordered, &results, req.parent_obj, pseudocosts),
+            u64::from(probes_done),
+        )
     }
 
-    fn probe_one_side(
+    fn probe_side_with_reload(
         &self,
         lp: &mut lp_node::NodeLp,
         candidate: BranchCandidate,
         dir: BranchDirection,
         req_ctx: &BranchRequest<'_>,
         clock: &mut clock::WorkClock,
-    ) -> SideProbeOutcome {
+        reload_basis: bool,
+    ) -> (SideProbeOutcome, bool) {
         let mark = lp.mark();
         let tighten_res = match dir {
             BranchDirection::Down => {
@@ -1031,24 +1144,32 @@ impl BranchScheduler {
             }
             BranchDirection::Up => match candidate.below.checked_add(1) {
                 Some(v) => lp.tighten(candidate.column, domain::Side::Lower, v),
-                None => return SideProbeOutcome::Unfinished { exact_bound: None },
+                None => {
+                    return (
+                        SideProbeOutcome::Unfinished { exact_bound: None },
+                        reload_basis,
+                    );
+                }
             },
         };
         match tighten_res {
             Ok(solver::Tightened::Empty) => {
                 let _ = lp.undo(mark);
-                return SideProbeOutcome::Closed {
-                    learned_columns: Vec::new(),
-                };
+                return (
+                    SideProbeOutcome::Closed {
+                        learned_columns: Vec::new(),
+                    },
+                    reload_basis,
+                );
             }
             Err(_) => {
                 let _ = lp.undo(mark);
-                return SideProbeOutcome::Unfinished { exact_bound: None };
+                return (SideProbeOutcome::Unfinished { exact_bound: None }, true);
             }
             Ok(_) => {}
         }
 
-        if let Some(snap) = req_ctx.parent_basis {
+        if reload_basis && let Some(snap) = req_ctx.parent_basis {
             let _ = lp.load_basis(snap);
         }
 
@@ -1058,16 +1179,19 @@ impl BranchScheduler {
         req.bound_policy = lp_node::BoundEvaluationPolicy::OnDemand;
 
         let problem_arc = std::sync::Arc::clone(lp.problem());
-        let outcome = match lp.solve_with_cancel(req, clock, req_ctx.cancel) {
+        let (outcome, next_reload) = match lp.solve_with_cancel(req, clock, req_ctx.cancel) {
             Ok(out) => match out {
                 lp_node::NodeOutcome::Optimal {
                     objective_approx,
                     safe_bound,
                     ..
-                } => SideProbeOutcome::Solved {
-                    objective: objective_approx,
-                    exact_bound: safe_bound,
-                },
+                } => (
+                    SideProbeOutcome::Solved {
+                        objective: objective_approx,
+                        exact_bound: safe_bound,
+                    },
+                    false,
+                ),
                 lp_node::NodeOutcome::Infeasible { farkas } => {
                     let learned_columns = conflict::ConflictAnalyzer::analyze_farkas(
                         &farkas,
@@ -1077,25 +1201,30 @@ impl BranchScheduler {
                         128,
                     )
                     .map_or_else(Vec::new, |(_, cols)| cols);
-                    SideProbeOutcome::Closed { learned_columns }
+                    (SideProbeOutcome::Closed { learned_columns }, false)
                 }
-                lp_node::NodeOutcome::Cutoff { .. } => SideProbeOutcome::Closed {
-                    learned_columns: Vec::new(),
-                },
-                lp_node::NodeOutcome::Unsolved { safe_bound, .. } => SideProbeOutcome::Unfinished {
-                    exact_bound: safe_bound,
-                },
-                _ => SideProbeOutcome::Unfinished { exact_bound: None },
+                lp_node::NodeOutcome::Cutoff { .. } => (
+                    SideProbeOutcome::Closed {
+                        learned_columns: Vec::new(),
+                    },
+                    false,
+                ),
+                lp_node::NodeOutcome::Unsolved {
+                    cause, safe_bound, ..
+                } => (
+                    SideProbeOutcome::Unfinished {
+                        exact_bound: safe_bound,
+                    },
+                    cause == lp_node::NodeUnsolvedCause::Numerical,
+                ),
+                _ => (SideProbeOutcome::Unfinished { exact_bound: None }, true),
             },
-            Err(_) => SideProbeOutcome::Unfinished { exact_bound: None },
+            Err(_) => (SideProbeOutcome::Unfinished { exact_bound: None }, true),
         };
 
         let _ = lp.undo(mark);
-        if let Some(snap) = req_ctx.parent_basis {
-            let _ = lp.load_basis(snap);
-        }
 
-        outcome
+        (outcome, next_reload)
     }
 
     fn find_violated_indicator(

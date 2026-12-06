@@ -19,6 +19,7 @@ pub mod state;
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 
+use num_traits::ToPrimitive as _;
 use thiserror::Error;
 
 use milp_core::model::{column, level, problem};
@@ -147,8 +148,7 @@ impl SearchKernel {
         let cfg = dispatch.cfg;
         let cancel = dispatch.cancel;
 
-        let frame = worker.clock.push_frame(cfg.work.epoch_slice.get());
-        let start_spent = frame.view().spent_raw();
+        let mut frame = worker.clock.push_frame(cfg.work.epoch_slice.get());
 
         for delta in &node.deltas {
             if worker.trail.tighten(
@@ -190,11 +190,23 @@ impl SearchKernel {
                 });
             }
         }
-        drop(frame);
 
-        if worker.propagate_activity(ctx, 65_536, node.depth)
-            == propagation::activity::PropagationVerdict::Empty
+        if state::propagate_activity_on(
+            &mut worker.trail,
+            &mut worker.node_lp,
+            frame.clock_mut(),
+            ctx,
+            if node.depth == 0 {
+                65_536
+            } else if node.depth <= 12 {
+                4_096
+            } else {
+                1_024
+            },
+            node.depth,
+        ) == propagation::activity::PropagationVerdict::Empty
         {
+            let _ = frame.finish();
             worker.pending_telemetry.nodes_processed =
                 worker.pending_telemetry.nodes_processed.saturating_add(1);
             worker.pending_telemetry.nodes_pruned =
@@ -205,26 +217,23 @@ impl SearchKernel {
             });
         }
 
-        if cfg.conflict.clauses.is_on()
-            && matches!(
-                clauses.propagate(
-                    &mut worker.trail,
-                    ctx.active_level,
-                    Some(&node.lineage),
-                    node.depth,
-                    cfg.conflict.sweep_cap,
-                ),
-                conflict::ClausePropagationOutcome::Conflict { clause, .. }
-                    if self.learn_from_clause(
-                        ctx,
-                        worker,
-                        node.depth,
-                        clause,
-                        clauses,
-                        pseudocosts,
-                    )
-            )
-        {
+        let clause_conflict = if cfg.conflict.clauses.is_on() {
+            match clauses.propagate(
+                &mut worker.trail,
+                ctx.active_level,
+                Some(&node.lineage),
+                node.depth,
+                cfg.conflict.sweep_cap,
+            ) {
+                conflict::ClausePropagationOutcome::Conflict { clause, .. } => Some(clause),
+                conflict::ClausePropagationOutcome::Holds { .. } => None,
+            }
+        } else {
+            None
+        };
+        if let Some(clause) = clause_conflict {
+            let _ = frame.finish();
+            self.learn_from_clause(ctx, worker, node.depth, clause, clauses, pseudocosts);
             worker.pending_telemetry.nodes_processed =
                 worker.pending_telemetry.nodes_processed.saturating_add(1);
             worker.pending_telemetry.nodes_pruned =
@@ -245,14 +254,13 @@ impl SearchKernel {
         req.cutoff = cutoff;
         req.bound_policy = lp_node::BoundEvaluationPolicy::Each;
 
-        let lp_before = worker.clock.spent_raw();
+        let lp_before = frame.view().spent_raw();
         let outcome = worker
             .node_lp
-            .solve_with_cancel(req, &mut worker.clock, cancel)?;
-        let lp_spent = worker.clock.spent_raw().saturating_sub(lp_before);
+            .solve_with_cancel(req, frame.clock_mut(), cancel)?;
+        let lp_spent = frame.view().spent_raw().saturating_sub(lp_before);
+        let _ = frame.finish();
         worker.pending_telemetry.record_node_lp(lp_spent);
-
-        let _ = start_spent;
         match outcome {
             lp_node::NodeOutcome::Infeasible { farkas } => {
                 if let Some((_row, cols)) = conflict::ConflictAnalyzer::analyze_farkas(
@@ -285,16 +293,23 @@ impl SearchKernel {
                     worker.pending_telemetry.nodes_processed.saturating_add(1);
                 worker.pending_telemetry.nodes_pruned =
                     worker.pending_telemetry.nodes_pruned.saturating_add(1);
+                let tightened = ctx.cutoff_config.bound_from_safe(&safe_bound);
 
                 Ok(NodeProcessOutcome::Fathomed {
                     incumbent: None,
-                    dual_bound: Some(safe_bound),
+                    dual_bound: Some(tightened),
                 })
             }
             lp_node::NodeOutcome::Unsolved {
                 cause, safe_bound, ..
             } => {
-                let lb = safe_bound.unwrap_or_else(|| node.lower_bound.clone());
+                let lb = safe_bound
+                    .map(|b| {
+                        ctx.cutoff_config
+                            .bound_from_safe(&b)
+                            .max(node.lower_bound.clone())
+                    })
+                    .unwrap_or_else(|| node.lower_bound.clone());
                 if cause == lp_node::NodeUnsolvedCause::Cancelled {
                     return Ok(NodeProcessOutcome::Paused(node_store::PausedTask::new(
                         worker.worker_id,
@@ -305,12 +320,31 @@ impl SearchKernel {
                         node_store::PausedTaskKind::NodeLp,
                     )));
                 }
-                worker.pending_telemetry.nodes_processed =
-                    worker.pending_telemetry.nodes_processed.saturating_add(1);
-                Ok(NodeProcessOutcome::Fathomed {
-                    incumbent: None,
-                    dual_bound: Some(lb),
-                })
+                if let Some(children) = fallback_branch_children(
+                    &ctx.problem,
+                    &worker.trail,
+                    node,
+                    &lb,
+                    &mut worker.node_allocator,
+                ) {
+                    worker.pending_telemetry.nodes_processed =
+                        worker.pending_telemetry.nodes_processed.saturating_add(1);
+                    worker.pending_telemetry.nodes_branched =
+                        worker.pending_telemetry.nodes_branched.saturating_add(1);
+                    return Ok(NodeProcessOutcome::Branched {
+                        children,
+                        incumbent: None,
+                        dual_bound: lb,
+                    });
+                }
+                Ok(NodeProcessOutcome::Paused(node_store::PausedTask::new(
+                    worker.worker_id,
+                    node.id,
+                    lb,
+                    node.depth,
+                    node.generation,
+                    node_store::PausedTaskKind::NodeLp,
+                )))
             }
             lp_node::NodeOutcome::Optimal {
                 objective_approx,
@@ -319,8 +353,12 @@ impl SearchKernel {
                 ..
             } => {
                 let node_lb = safe_bound
-                    .unwrap_or_else(|| node.lower_bound.clone())
-                    .max(node.lower_bound.clone());
+                    .map(|b| {
+                        ctx.cutoff_config
+                            .bound_from_safe(&b)
+                            .max(node.lower_bound.clone())
+                    })
+                    .unwrap_or_else(|| node.lower_bound.clone());
                 if let Some(inc_ub) = incumbent_bound {
                     let dominated = match ctx.cutoff_config.position {
                         level::Position::Earlier => node_lb >= *inc_ub,
@@ -342,17 +380,44 @@ impl SearchKernel {
                 }
 
                 let cands = {
-                    let Some(iter) = worker.node_lp.iterate() else {
-                        return Ok(NodeProcessOutcome::Fathomed {
-                            incumbent: None,
-                            dual_bound: Some(node_lb),
-                        });
-                    };
                     let frac_ppm = compute_fractionality_ppm(&ctx.problem, &primals_approx);
                     worker.pending_telemetry.record_fractionality_ppm(frac_ppm);
-                    worker
-                        .branch_scheduler
-                        .collect_candidates(&ctx.problem, &iter, &worker.trail)
+                    if let Some(iter) = worker.node_lp.iterate() {
+                        Some(worker.branch_scheduler.collect_candidates(
+                            &ctx.problem,
+                            &iter,
+                            &worker.trail,
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                let Some(cands) = cands else {
+                    if let Some(children) = fallback_branch_children(
+                        &ctx.problem,
+                        &worker.trail,
+                        node,
+                        &node_lb,
+                        &mut worker.node_allocator,
+                    ) {
+                        worker.pending_telemetry.nodes_processed =
+                            worker.pending_telemetry.nodes_processed.saturating_add(1);
+                        worker.pending_telemetry.nodes_branched =
+                            worker.pending_telemetry.nodes_branched.saturating_add(1);
+                        return Ok(NodeProcessOutcome::Branched {
+                            children,
+                            incumbent: None,
+                            dual_bound: node_lb,
+                        });
+                    }
+                    return Ok(NodeProcessOutcome::Paused(node_store::PausedTask::new(
+                        worker.worker_id,
+                        node.id,
+                        node_lb,
+                        node.depth,
+                        node.generation,
+                        node_store::PausedTaskKind::NodeLp,
+                    )));
                 };
 
                 if cands.is_empty() {
@@ -363,7 +428,7 @@ impl SearchKernel {
                         .map(|(col_id, col_def)| {
                             let raw_val = primals_approx.get(col_id.slot()).copied().unwrap_or(0.0);
                             if col_def.integrality() == column::Integrality::Integer {
-                                raw_val.round() as i64
+                                round_clamped_i64(raw_val)
                             } else {
                                 0
                             }
@@ -380,11 +445,26 @@ impl SearchKernel {
                     if let (Some(rm), Some(rs)) = (&ctx.raw_model, &ctx.rescale) {
                         eval_ctx = eval_ctx.with_raw(rm, rs);
                     }
-                    let acc = match ev.evaluate(
+                    let eval_out = ev.evaluate(
                         &eval_ctx,
                         candidate::CandidatePoint::ReducedIntegral(point::Point::new(int_vals)),
                         &mut worker.clock,
-                    ) {
+                    );
+                    if let candidate::EvaluationOutcome::Rejected {
+                        reason: candidate::RejectionReason::Cancelled,
+                        ..
+                    } = eval_out
+                    {
+                        return Ok(NodeProcessOutcome::Paused(node_store::PausedTask::new(
+                            worker.worker_id,
+                            node.id,
+                            node_lb,
+                            node.depth,
+                            node.generation,
+                            node_store::PausedTaskKind::NodeLp,
+                        )));
+                    }
+                    let acc = match eval_out {
                         candidate::EvaluationOutcome::Accepted { candidate, .. } => Some(
                             state::IncumbentState::from_accepted(&ctx.original_problem, candidate),
                         ),
@@ -409,7 +489,10 @@ impl SearchKernel {
                     .get(telemetry::Phase::StrongBranching.index())
                     .copied()
                     .unwrap_or(0);
-                let eff_lp = worker.clock.spent_raw().saturating_add(cfg.heur.lp_floor);
+                let eff_lp = worker
+                    .pending_telemetry
+                    .node_lp_raw
+                    .saturating_add(cfg.heur.lp_floor);
                 let budget = worker.branch_scheduler.budget_for_depth(
                     &cfg.branch,
                     node.depth,
@@ -427,7 +510,7 @@ impl SearchKernel {
                 )
                 .with_parent_basis(Some(&parent_basis))
                 .with_cutoff_and_cancel(cutoff, cancel);
-                let choice = worker.branch_scheduler.select_branch(
+                let (choice, probes) = worker.branch_scheduler.select_branch_counted(
                     &mut worker.node_lp,
                     &cands,
                     &branch_req,
@@ -438,6 +521,10 @@ impl SearchKernel {
                 worker
                     .pending_telemetry
                     .record_phase(telemetry::Phase::StrongBranching, sb_spent);
+                worker.pending_telemetry.strong_probes = worker
+                    .pending_telemetry
+                    .strong_probes
+                    .saturating_add(probes);
 
                 worker.pending_telemetry.nodes_processed =
                     worker.pending_telemetry.nodes_processed.saturating_add(1);
@@ -488,7 +575,7 @@ impl SearchKernel {
                         let next_depth = node.depth.saturating_add(1);
 
                         let down_lb = down_bound
-                            .map(|b| b.max(node_lb.clone()))
+                            .map(|b| ctx.cutoff_config.bound_from_safe(&b).max(node_lb.clone()))
                             .unwrap_or_else(|| node_lb.clone());
                         let mut down_deltas = node.deltas.clone();
                         down_deltas.push(node_store::NodeBoundDelta::new(
@@ -521,7 +608,7 @@ impl SearchKernel {
 
                         if let Some(up_val) = candidate.below.checked_add(1) {
                             let up_lb = up_bound
-                                .map(|b| b.max(node_lb.clone()))
+                                .map(|b| ctx.cutoff_config.bound_from_safe(&b).max(node_lb.clone()))
                                 .unwrap_or_else(|| node_lb.clone());
                             let mut up_deltas = node.deltas.clone();
                             up_deltas.push(node_store::NodeBoundDelta::new(
@@ -564,10 +651,34 @@ impl SearchKernel {
                     }
                 }
             }
-            _ => Ok(NodeProcessOutcome::Fathomed {
-                incumbent: None,
-                dual_bound: None,
-            }),
+            _ => {
+                if let Some(children) = fallback_branch_children(
+                    &ctx.problem,
+                    &worker.trail,
+                    node,
+                    &node.lower_bound,
+                    &mut worker.node_allocator,
+                ) {
+                    worker.pending_telemetry.nodes_processed =
+                        worker.pending_telemetry.nodes_processed.saturating_add(1);
+                    worker.pending_telemetry.nodes_branched =
+                        worker.pending_telemetry.nodes_branched.saturating_add(1);
+                    Ok(NodeProcessOutcome::Branched {
+                        children,
+                        incumbent: None,
+                        dual_bound: node.lower_bound.clone(),
+                    })
+                } else {
+                    Ok(NodeProcessOutcome::Paused(node_store::PausedTask::new(
+                        worker.worker_id,
+                        node.id,
+                        node.lower_bound.clone(),
+                        node.depth,
+                        node.generation,
+                        node_store::PausedTaskKind::NodeLp,
+                    )))
+                }
+            }
         }
     }
 
@@ -579,7 +690,7 @@ impl SearchKernel {
         clause_id: conflict::ClauseId,
         clauses: &mut conflict::ConflictClauseStore,
         pseudocosts: &mut branch::PseudocostTable,
-    ) -> bool {
+    ) {
         let res = conflict::ConflictAnalyzer::resolve_1uip(
             &ctx.problem,
             &worker.trail,
@@ -597,9 +708,93 @@ impl SearchKernel {
             worker.pending_telemetry.conflicts_learned =
                 worker.pending_telemetry.conflicts_learned.saturating_add(1);
         }
-
-        true
     }
+}
+
+fn round_clamped_i64(val: f64) -> i64 {
+    if !val.is_finite() {
+        return 0;
+    }
+    val.round().to_i64().unwrap_or_else(|| {
+        if val.is_sign_negative() {
+            i64::MIN
+        } else {
+            i64::MAX
+        }
+    })
+}
+
+fn fallback_branch_children(
+    problem: &problem::MipProblem,
+    trail: &conflict::DomainTrail,
+    node: &node_store::NodeRecord,
+    node_lb: &number::Rational,
+    allocator: &mut node_store::WorkerNodeAllocator,
+) -> Option<Vec<node_store::NodeRecord>> {
+    for (col_id, col_def) in problem.columns().iter() {
+        if col_def.integrality() != column::Integrality::Integer {
+            continue;
+        }
+        let Some(b) = trail.bounds(col_id) else {
+            continue;
+        };
+        if b.is_fixed() {
+            continue;
+        }
+        let sum = i128::from(b.lower()).saturating_add(i128::from(b.upper()));
+        let mid_i128 = sum.div_euclid(2);
+        let below = i64::try_from(mid_i128)
+            .unwrap_or(b.lower())
+            .clamp(b.lower(), b.upper().saturating_sub(1));
+        let next_depth = node.depth.saturating_add(1);
+        let mut children = Vec::with_capacity(2);
+
+        let mut down_deltas = node.deltas.clone();
+        down_deltas.push(node_store::NodeBoundDelta::new(
+            col_id,
+            domain::Side::Upper,
+            below,
+        ));
+        let down_id = allocator.next_id();
+        let down_lin = node
+            .lineage
+            .child(down_id.to_space_node_id(u32::from(node.generation)));
+        children.push(node_store::NodeRecord::new(
+            down_id,
+            node_lb.clone(),
+            node.estimate,
+            next_depth,
+            node.generation,
+            down_lin,
+            down_deltas,
+        ));
+
+        if let Some(up_val) = below.checked_add(1) {
+            let mut up_deltas = node.deltas.clone();
+            up_deltas.push(node_store::NodeBoundDelta::new(
+                col_id,
+                domain::Side::Lower,
+                up_val,
+            ));
+            let up_id = allocator.next_id();
+            let up_lin = node
+                .lineage
+                .child(up_id.to_space_node_id(u32::from(node.generation)));
+            children.push(node_store::NodeRecord::new(
+                up_id,
+                node_lb.clone(),
+                node.estimate,
+                next_depth,
+                node.generation,
+                up_lin,
+                up_deltas,
+            ));
+        }
+
+        return Some(children);
+    }
+
+    None
 }
 
 fn compute_fractionality_ppm(problem: &problem::MipProblem, primals: &[f64]) -> u64 {

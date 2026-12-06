@@ -55,6 +55,39 @@ pub enum CutAppended {
     Refused,
 }
 
+/// Whether [`NodeLp::solve_with_cancel`] should also capture exact safe reduced costs on
+/// unfixed integer columns at an optimal relaxation solution.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CollectReducedCosts {
+    /// Skip reduced-cost extraction (fast default for tree nodes).
+    #[default]
+    No,
+    /// Extract exact safe reduced costs on unfixed anchored integer columns.
+    Yes,
+}
+
+/// Exact safe dual reduced cost captured for one integer column at a root/node optimum.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SafeReducedCost {
+    /// Problem column identifier.
+    pub column: model_col::Id,
+    /// Exact rational reduced cost `d_j` in minimized scaled objective units.
+    pub reduced_cost: number::Rational,
+}
+
+impl SafeReducedCost {
+    /// Creates a [`SafeReducedCost`] entry.
+    #[must_use]
+    pub const fn new(column: model_col::Id, reduced_cost: number::Rational) -> Self {
+        Self {
+            column,
+            reduced_cost,
+        }
+    }
+}
+
 /// Request parameters for a single [`NodeLp::solve_with_cancel`] invocation.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +99,8 @@ pub struct NodeSolveRequest {
     pub cutoff: Option<i64>,
     /// Whether to evaluate the exact safe dual bound automatically on [`NodeOutcome::Unsolved`].
     pub bound_policy: BoundEvaluationPolicy,
+    /// Whether to collect exact safe reduced costs on [`NodeOutcome::Optimal`].
+    pub collect_reduced_costs: CollectReducedCosts,
 }
 
 impl Default for NodeSolveRequest {
@@ -74,6 +109,7 @@ impl Default for NodeSolveRequest {
             pivot_limit: solver::PivotLimit::new(50_000),
             cutoff: None,
             bound_policy: BoundEvaluationPolicy::Each,
+            collect_reduced_costs: CollectReducedCosts::No,
         }
     }
 }
@@ -126,6 +162,8 @@ pub enum NodeOutcome {
         safe_value: Option<model_value::Value>,
         /// Floating-point primal column values in problem column order (steering only).
         primals_approx: Vec<f64>,
+        /// Optional exact safe reduced costs captured when requested at optimal termination.
+        reduced_costs: Vec<SafeReducedCost>,
     },
     /// Node LP proven infeasible with an exact [`NodeFarkas`] certificate.
     Infeasible {

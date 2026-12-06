@@ -168,6 +168,12 @@ impl CutTable {
         }
     }
 
+    pub(crate) fn remove(&mut self, row_ref: row_origin::RowRef) {
+        if let Some(rec) = self.by_ref.remove(&row_ref) {
+            self.by_engine.remove(&rec.engine_row.simplex_id());
+        }
+    }
+
     pub(crate) fn rescope(&mut self, row_ref: row_origin::RowRef, validity: validity::Validity) {
         if let Some(rec) = self.by_ref.get_mut(&row_ref) {
             rec.validity = validity;

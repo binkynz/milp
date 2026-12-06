@@ -1,7 +1,7 @@
 //! Incremental bound tightening, row appending, undo trail, and warm-start basis operations on
 //! [`solver::LpSolver`].
 
-use milp_core::{domain, invariant as core_invariant};
+use milp_core::{domain, invariant as core_invariant, raw};
 use milp_exact::number;
 use milp_simplex::{
     bound as simplex_bound, column as simplex_column, cut as simplex_cut, term as simplex_term,
@@ -58,6 +58,17 @@ impl solver::LpSolver {
     #[must_use]
     pub fn bounds(&self, var: solver::Var) -> Option<(domain::Endpoint, domain::Endpoint)> {
         self.user_bounds.get(var.index()).copied()
+    }
+
+    /// Replaces the linear objective (resetting offset to zero) and rebuilds the underlying simplex
+    /// engine while preserving all active bounds, constraints, and warm-starting from the previous
+    /// basis statuses.
+    pub fn set_objective(
+        &mut self,
+        sense: raw::RawSense,
+        terms: impl IntoIterator<Item = (solver::Var, i64)>,
+    ) -> Result<(), solver::LpError> {
+        self.replace_objective_warm(sense, terms)
     }
 
     /// Captures an opaque basis snapshot of the current basis.

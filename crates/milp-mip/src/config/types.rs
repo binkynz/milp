@@ -7,6 +7,8 @@ use std::fmt;
 
 use thiserror::Error;
 
+use milp_core::exec;
+
 /// Errors returned when constructing validated configuration primitives in [`crate::config`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -605,17 +607,17 @@ pub enum ExecutionMode {
 }
 
 impl ExecutionMode {
-    /// Converts this serializable mode into a [`milp_core::exec::Execution`] policy.
+    /// Converts this serializable mode into a [`exec::Execution`] policy.
     ///
     /// Returns [`ConfigError::InvalidWorkerCount`] only if the underlying count fails core validation.
-    pub fn to_core_execution(self) -> Result<milp_core::exec::Execution, ConfigError> {
+    pub fn to_core_execution(self) -> Result<exec::Execution, ConfigError> {
         match self {
-            Self::Inline => Ok(milp_core::exec::Execution::Inline),
+            Self::Inline => Ok(exec::Execution::Inline),
             Self::Dedicated(count) => {
-                let core_count = milp_core::exec::WorkerCount::new(count.get())
+                let core_count = exec::WorkerCount::new(count.get())
                     .map_err(|_| ConfigError::InvalidWorkerCount { count: count.get() })?;
 
-                Ok(milp_core::exec::Execution::Dedicated(core_count))
+                Ok(exec::Execution::Dedicated(core_count))
             }
         }
     }

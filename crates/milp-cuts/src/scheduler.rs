@@ -504,6 +504,16 @@ impl CutScheduler {
         self
     }
 
+    /// Seeds the scheduler's opening relaxation LP work before the first cutting-plane round so
+    /// large models start with proportional per-family separation budgets.
+    pub fn seed_opening_lp(&mut self, lp_work: u64) {
+        if lp_work > self.last_lp_work {
+            self.last_lp_work = lp_work;
+            self.initial_lp_work = self.initial_lp_work.max(lp_work);
+            self.rolling_lp_work = self.rolling_lp_work.max(lp_work);
+        }
+    }
+
     /// Mutable counterpart to [`CutScheduler::with_node_entered`].
     pub fn enter_node(&mut self, mode: ContextMode) {
         self.mode = mode;
@@ -763,6 +773,7 @@ impl CutScheduler {
 
         let min_share = (round_budget / active_count).min(Self::MIN_FAMILY_FLOOR_WORK);
         let exploration = self.rounds_completed < Self::EXPLORATION_ROUNDS;
+        let equal_share = (round_budget / active_count.max(1)).max(1);
         for (idx, &w) in weights.iter().enumerate() {
             if w == 0 {
                 continue;
@@ -773,7 +784,7 @@ impl CutScheduler {
                 .unwrap_or(round_budget)
                 .max(min_share);
             let budget = if exploration {
-                raw.max(round_budget / 3)
+                raw.max(equal_share)
             } else {
                 raw
             }

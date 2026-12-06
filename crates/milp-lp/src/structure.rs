@@ -63,12 +63,32 @@ impl Structure {
         level: model_level::Id,
         lineage: Option<&space_node::Lineage>,
     ) {
-        self.cliques.retain_valid(level, lineage);
-        self.implications.retain_valid(level, lineage);
-        self.vubs.retain_valid(level, lineage);
-        self.row_classes.retain_valid(level, lineage);
-        self.locks.retain_valid(level, lineage);
-        self.probing.retain_valid(level, lineage);
+        self.retain_with(|v| is_valid_at(v, level, lineage));
+    }
+
+    /// Returns a cloned [`Structure`] retaining only entries satisfying `pred`.
+    #[must_use]
+    pub fn filter_with<F>(&self, mut pred: F) -> Self
+    where
+        F: FnMut(validity::Validity) -> bool,
+    {
+        let mut out = self.clone();
+        out.retain_with(&mut pred);
+
+        out
+    }
+
+    /// Retains in place only entries whose [`validity::Validity`] satisfies `pred`.
+    pub fn retain_with<F>(&mut self, mut pred: F)
+    where
+        F: FnMut(validity::Validity) -> bool,
+    {
+        self.cliques.retain_with(&mut pred);
+        self.implications.retain_with(&mut pred);
+        self.vubs.retain_with(&mut pred);
+        self.row_classes.retain_with(&mut pred);
+        self.locks.retain_with(&mut pred);
+        self.probing.retain_with(&mut pred);
     }
 }
 

@@ -21,7 +21,7 @@ use milp_exact::number;
 use milp_format::mps as format_mps;
 use milp_lp::mps as lp_mps;
 use milp_mip::config::types;
-use milp_mip::{config, executive};
+use milp_mip::{config, executive, telemetry};
 
 const TIER2_PANEL: [&str; 60] = [
     "30n20b8",
@@ -690,6 +690,31 @@ fn run_one(
         "open".to_owned()
     };
 
+    if env::var("MILP_GATE_VERBOSE_PHASES").is_ok_and(|v| v == "1") {
+        let phase_summary: Vec<String> = telemetry::Phase::ALL
+            .iter()
+            .filter_map(|&p| {
+                let raw = outcome.telemetry.phase_raw(p);
+                (raw > 0).then(|| format!("{}={raw}", p.name()))
+            })
+            .collect();
+        eprintln!(
+            "PHASES {}: ms={} total_raw={} nodes={} pruned={} branched={} sb={} cuts={}/{} verdict={:?} stop={:?} [{}]",
+            entry.name,
+            started.elapsed().as_millis(),
+            outcome.telemetry.total_raw(),
+            outcome.telemetry.nodes_processed(),
+            outcome.telemetry.nodes_pruned(),
+            outcome.telemetry.nodes_branched(),
+            outcome.telemetry.strong_probes(),
+            outcome.telemetry.cuts_applied(),
+            outcome.telemetry.cuts_generated(),
+            outcome.verdict,
+            outcome.stop_reason,
+            phase_summary.join(" ")
+        );
+    }
+
     InstanceRow {
         name: entry.name.clone(),
         perm,
@@ -713,10 +738,11 @@ fn run_one(
 
 fn select_tasks(manifest: &[ManifestEntry], mode: GateMode) -> Vec<(ManifestEntry, u32)> {
     let tier2_set: BTreeSet<&str> = TIER2_PANEL.iter().copied().collect();
+    let quick_panel = env::var("MILP_GATE_PANEL").ok().as_deref() == Some("quick");
     match mode {
         GateMode::Tier1 | GateMode::Parallel4 => manifest
             .iter()
-            .filter(|e| matches!(e.panel.as_deref(), Some("proven" | "tight-gap")))
+            .filter(|e| !quick_panel || matches!(e.panel.as_deref(), Some("proven" | "tight-gap")))
             .map(|e| (e.clone(), 0_u32))
             .collect(),
         GateMode::Tier2 => manifest
@@ -726,10 +752,13 @@ fn select_tasks(manifest: &[ManifestEntry], mode: GateMode) -> Vec<(ManifestEntr
             .collect(),
         GateMode::Perm3 => {
             let mut out = Vec::new();
-            for e in manifest
-                .iter()
-                .filter(|e| matches!(e.panel.as_deref(), Some("proven" | "tight-gap")))
-            {
+            for e in manifest.iter().filter(|e| {
+                if quick_panel {
+                    matches!(e.panel.as_deref(), Some("proven" | "tight-gap"))
+                } else {
+                    tier2_set.contains(e.name.as_str())
+                }
+            }) {
                 for seed in 0..3_u32 {
                     out.push((e.clone(), seed));
                 }
@@ -773,7 +802,13 @@ fn miplib_gate() {
         .max(1);
 
     let manifest = load_manifest();
-    let tasks = select_tasks(&manifest, mode);
+    let mut tasks = select_tasks(&manifest, mode);
+    if let Ok(filter) = env::var("MILP_GATE_FILTER")
+        && !filter.is_empty()
+    {
+        let keep: BTreeSet<&str> = filter.split(',').collect();
+        tasks.retain(|(e, _)| keep.contains(e.name.as_str()));
+    }
     assert!(
         !tasks.is_empty(),
         "manifest selection for {mode:?} produced zero instances"

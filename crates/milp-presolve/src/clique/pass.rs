@@ -16,6 +16,8 @@ use crate::working;
 use crate::working::{probe, row as working_row, strengthen, substitute};
 
 const MAX_CLIQUE_TIGHTEN_LEN: usize = 256;
+const MAX_CLIQUE_TIGHTEN_WORK: u64 = 128_000;
+const MAX_SUBSUME_SCAN: usize = 64;
 
 /// Applies clique-table subsumption removal, clique-partitioned bound/coefficient tightening, and
 /// 2-SAT implication harvesting inside [`working::Working`].
@@ -80,6 +82,7 @@ impl CliquePass {
                 cliques
                     .by_literal(*first)
                     .iter()
+                    .take(MAX_SUBSUME_SCAN)
                     .filter_map(|&c_idx| cliques.get(c_idx))
                     .find(|c| {
                         c.row.get() != row_slot
@@ -152,8 +155,12 @@ impl CliquePass {
             })
             .collect();
         ordered_rows.sort_unstable();
+        let mut clique_work = 0_u64;
 
         for (_, _, row_idx) in ordered_rows {
+            if clique_work >= MAX_CLIQUE_TIGHTEN_WORK {
+                break;
+            }
             if scheduler::PresolveScheduler::flag_cancelled(cancel)
                 || !scheduler.poll().is_continue()
             {
@@ -174,8 +181,10 @@ impl CliquePass {
             let lower = listed.lower();
             let upper = listed.upper();
             let entries = listed.entries();
+            let row_clique_cost = entries.saturating_mul(4).max(1);
+            clique_work = clique_work.saturating_add(row_clique_cost);
             working.charge(entries);
-            if !scheduler.record_work(entries.max(1)).is_running() {
+            if !scheduler.record_work(row_clique_cost).is_running() {
                 return Ok(false);
             }
             let row_id = row::Id::new(row_slot);
@@ -262,75 +271,90 @@ impl CliquePass {
             };
             let cur_lower = cur_row.lower();
             let cur_upper = cur_row.upper();
-            for &(col_slot, coeff) in &terms {
-                if coeff == 0 {
-                    continue;
-                }
-                let Ok(col_idx) = usize::try_from(col_slot) else {
-                    continue;
-                };
-                let (Some(&col_bounds), Some(&col_open), Some(&col_kind)) = (
-                    working.columns.boxes.get(col_idx),
-                    working.columns.opens.get(col_idx),
-                    working.columns.kinds.get(col_idx),
-                ) else {
-                    continue;
-                };
-                if col_open.both_bounded() && col_bounds.is_fixed() {
-                    continue;
-                }
-                let rows_ref = &working.matrix.rows;
-                let allow_c = |_c_idx: usize, witness_row: u32| -> bool {
-                    witness_row != row_slot
-                        && usize::try_from(witness_row)
-                            .ok()
-                            .and_then(|idx| rows_ref.get(idx))
-                            .is_some_and(|r| r.liveness() == working_row::Liveness::Live)
-                };
-                let (rest_least, rest_most, r_lo_wit, r_hi_wit) =
-                    bounds::row_clique_bounds_filtered(
-                        cliques,
-                        &terms,
-                        working.column_view(),
-                        bounds::EvalColumnMode::Excluding(col_slot),
-                        &allow_c,
+            let term_cost = u64::try_from(terms.len()).unwrap_or(1).max(1);
+            if terms.len() <= 64 && clique_work < MAX_CLIQUE_TIGHTEN_WORK {
+                for &(col_slot, coeff) in &terms {
+                    if clique_work >= MAX_CLIQUE_TIGHTEN_WORK
+                        || scheduler::PresolveScheduler::flag_cancelled(cancel)
+                    {
+                        break;
+                    }
+                    if coeff == 0 {
+                        continue;
+                    }
+                    let Ok(col_idx) = usize::try_from(col_slot) else {
+                        continue;
+                    };
+                    let (Some(&col_bounds), Some(&col_open), Some(&col_kind)) = (
+                        working.columns.boxes.get(col_idx),
+                        working.columns.opens.get(col_idx),
+                        working.columns.kinds.get(col_idx),
+                    ) else {
+                        continue;
+                    };
+                    if col_open.both_bounded() && col_bounds.is_fixed() {
+                        continue;
+                    }
+                    clique_work = clique_work.saturating_add(term_cost);
+                    if !scheduler.record_work(term_cost).is_running() {
+                        return Ok(false);
+                    }
+                    let rows_ref = &working.matrix.rows;
+                    let allow_c = |_c_idx: usize, witness_row: u32| -> bool {
+                        witness_row != row_slot
+                            && usize::try_from(witness_row)
+                                .ok()
+                                .and_then(|idx| rows_ref.get(idx))
+                                .is_some_and(|r| r.liveness() == working_row::Liveness::Live)
+                    };
+                    let (rest_least, rest_most, r_lo_wit, r_hi_wit) =
+                        bounds::row_clique_bounds_filtered(
+                            cliques,
+                            &terms,
+                            working.column_view(),
+                            bounds::EvalColumnMode::Excluding(col_slot),
+                            &allow_c,
+                        );
+                    let ded = implied::Implied::from_rest(
+                        (rest_least, rest_most),
+                        (cur_lower, cur_upper),
+                        coeff,
+                        col_kind,
                     );
-                let ded = implied::Implied::from_rest(
-                    (rest_least, rest_most),
-                    (cur_lower, cur_upper),
-                    coeff,
-                    col_kind,
-                );
-                for (slot_idx, item) in ded.into_iter().enumerate() {
-                    let Some((side, bound_val)) = item else {
-                        continue;
-                    };
-                    let Ok(val) = i64::try_from(bound_val) else {
-                        continue;
-                    };
-                    let wit = if slot_idx == 0 { r_lo_wit } else { r_hi_wit };
-                    let rec = record::Record::CliqueTightened {
-                        column: column::Id::new(col_slot),
-                        side,
-                        value: val,
-                        row: row_id,
-                        witness: wit.single_row(),
-                    };
-                    match working.apply_bound(col_slot, side, val, Some(rec), Some(row_id)) {
-                        crate::working::rewrite::BoundUpdate::Updated => {
-                            scheduler.record_yield(scheduler::ReductionYield::Bound, 1);
+                    for (slot_idx, item) in ded.into_iter().enumerate() {
+                        let Some((side, bound_val)) = item else {
+                            continue;
+                        };
+                        let Ok(val) = i64::try_from(bound_val) else {
+                            continue;
+                        };
+                        let wit = if slot_idx == 0 { r_lo_wit } else { r_hi_wit };
+                        let rec = record::Record::CliqueTightened {
+                            column: column::Id::new(col_slot),
+                            side,
+                            value: val,
+                            row: row_id,
+                            witness: wit.single_row(),
+                        };
+                        match working.apply_bound(col_slot, side, val, Some(rec), Some(row_id)) {
+                            crate::working::rewrite::BoundUpdate::Updated => {
+                                scheduler.record_yield(scheduler::ReductionYield::Bound, 1);
+                            }
+                            crate::working::rewrite::BoundUpdate::Infeasible => {
+                                return Err(working
+                                    .journal
+                                    .contradiction
+                                    .unwrap_or(outcome::Contradiction::Row(row_id)));
+                            }
+                            crate::working::rewrite::BoundUpdate::Unchanged => {}
                         }
-                        crate::working::rewrite::BoundUpdate::Infeasible => {
-                            return Err(working
-                                .journal
-                                .contradiction
-                                .unwrap_or(outcome::Contradiction::Row(row_id)));
-                        }
-                        crate::working::rewrite::BoundUpdate::Unchanged => {}
                     }
                 }
+                if clique_work < MAX_CLIQUE_TIGHTEN_WORK {
+                    Self::tighten_row_coefficients(working, cliques, row_id, scheduler, cancel);
+                    clique_work = clique_work.saturating_add(term_cost);
+                }
             }
-            Self::tighten_row_coefficients(working, cliques, row_id, scheduler, cancel);
         }
 
         Ok(true)
@@ -361,9 +385,13 @@ impl CliquePass {
             }
             let terms = cur.terms().to_vec();
             let mut applied = false;
+            let row_w = u64::try_from(terms.len()).unwrap_or(1).max(1);
             for &(col_slot, a) in &terms {
                 if a.unsigned_abs() <= 1 {
                     continue;
+                }
+                if !scheduler.record_work(row_w).is_running() {
+                    return;
                 }
                 let Some(slack_val) = strengthen::RowMath::unit_span_slack_value(
                     &terms,

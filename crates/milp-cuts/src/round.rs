@@ -230,7 +230,19 @@ impl CutRound {
         let mut slot_eff_milli = [0_u64; cut::SEPARATOR_COUNT];
         let mut round_work_spent = 0_u64;
 
-        for slot in cut::SeparatorSlot::ALL {
+        const SEPARATION_ORDER: [cut::SeparatorSlot; cut::SEPARATOR_COUNT] = [
+            cut::SeparatorSlot::Gomory,
+            cut::SeparatorSlot::Knapsack,
+            cut::SeparatorSlot::Mir,
+            cut::SeparatorSlot::Clique,
+            cut::SeparatorSlot::ZeroHalf,
+            cut::SeparatorSlot::Flow,
+            cut::SeparatorSlot::StrongCg,
+            cut::SeparatorSlot::Implied,
+            cut::SeparatorSlot::Cglp,
+        ];
+
+        for slot in SEPARATION_ORDER {
             if request
                 .cancel
                 .is_some_and(|flag| flag.load(Ordering::Relaxed))
@@ -250,7 +262,12 @@ impl CutRound {
             if fam_budget == 0 {
                 continue;
             }
-            let remaining_round = allocation.round_budget().saturating_sub(round_work_spent);
+            let cap_round = if allocation.round_budget() > 16_384 {
+                allocation.round_budget().saturating_mul(5) / 4
+            } else {
+                allocation.round_budget()
+            };
+            let remaining_round = cap_round.saturating_sub(round_work_spent);
             if remaining_round == 0 {
                 break;
             }

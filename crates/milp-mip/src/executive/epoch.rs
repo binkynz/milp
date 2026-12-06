@@ -9,13 +9,16 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
-use milp_core::model::{column, problem, row};
+use num_traits::ToPrimitive as _;
+
+use milp_core::model::{column, level, problem, row};
 use milp_core::space::{lazy, node as space_node, point, validity};
-use milp_core::{clock, domain, row_origin};
+use milp_core::{clock, domain, invariant, row_origin};
 use milp_cuts::{cut, pool, round, scheduler, settings as cut_settings};
 use milp_exact::number;
-use milp_lp::{basis, node as lp_node};
+use milp_lp::{basis, node as lp_node, propagation, solver as lp_solver};
 
+use crate::config::types;
 use crate::heur::{diving, lp_free, manager, submip};
 use crate::search::{branch, conflict, node_store, state};
 use crate::{candidate, config, executive, telemetry};
@@ -32,6 +35,10 @@ pub enum RootHeurRole {
     Dive(diving::DiveStrategy),
     /// LP-free constructive shift-propagate, feasibility jump, and rounding passes.
     LpFreeWalk,
+    /// Relaxation-enforced neighborhood search (RENS) sub-MIP at the root relaxation.
+    Rens,
+    /// LP-relaxation rounding with propagation.
+    Rounding,
 }
 
 /// Specification of a single-worker chunked sub-MIP task assigned to an idle worker.
@@ -48,11 +55,26 @@ pub struct SubMipTaskSpec {
     pub budget_raw: u64,
 }
 
+impl SubMipTaskSpec {
+    /// Creates a [`SubMipTaskSpec`] for `kind` and `budget_raw`.
+    #[must_use]
+    pub const fn new(kind: submip::SubMipKind, budget_raw: u64) -> Self {
+        Self {
+            kind,
+            relaxed: None,
+            incumbent: None,
+            budget_raw,
+        }
+    }
+}
+
 /// Request returned by a shallow node when `frontier_len < workers` and parallel strong
 /// branching should scatter unreliable candidates across workers in the next epoch.
 #[non_exhaustive]
 #[derive(Clone)]
 pub struct PendingStrongBranch {
+    /// Worker holding this paused strong-branching task.
+    pub worker: clock::WorkerId,
     /// Parent node record whose branching was deferred for parallel probing.
     pub node: node_store::NodeRecord,
     /// Ordered candidate list with heuristic pseudocost fallback scores.
@@ -69,6 +91,43 @@ pub struct PendingStrongBranch {
     pub budget: branch::BranchBudget,
 }
 
+impl PendingStrongBranch {
+    /// Creates a [`PendingStrongBranch`] batch deferred by `worker`.
+    #[must_use]
+    pub fn new(
+        worker: clock::WorkerId,
+        node: node_store::NodeRecord,
+        batch: Vec<branch::BranchCandidate>,
+        parent_basis: basis::BasisSnapshot,
+        dual_bound: number::Rational,
+        budget: branch::BranchBudget,
+    ) -> Self {
+        Self {
+            worker,
+            node,
+            ordered: Vec::new(),
+            batch,
+            parent_basis,
+            parent_obj: 0.0,
+            dual_bound,
+            budget,
+        }
+    }
+
+    /// Attaches fallback candidate ordering and parent LP objective to this pending batch.
+    #[must_use]
+    pub fn with_ordered(
+        mut self,
+        ordered: Vec<(branch::BranchCandidate, f64)>,
+        parent_obj: f64,
+    ) -> Self {
+        self.ordered = ordered;
+        self.parent_obj = parent_obj;
+
+        self
+    }
+}
+
 /// Unit of work assigned to one logical worker for a single epoch.
 #[non_exhaustive]
 #[derive(Clone)]
@@ -77,12 +136,14 @@ pub enum EpochTask {
     ProcessNode {
         /// Node record to evaluate.
         node: node_store::NodeRecord,
-        /// `true` when resuming a paused task already removed from `node_store::paused`.
+        /// `true` when resuming a paused task moved from `node_store::paused` to `active`.
         resumed: bool,
         /// Whether shallow tree-node cut separation should run if LP solves to fractional optimum.
         run_tree_cuts: bool,
         /// Optional tree heuristic to run if node LP settles fractional.
         tree_heur: Option<manager::HeuristicId>,
+        /// Whether this task may defer to multi-worker parallel strong branching.
+        allow_shallow_sb: bool,
     },
     /// Probe a slice of strong-branching candidates for a shallow node.
     StrongBranchProbe {
@@ -134,23 +195,29 @@ pub struct EpochSharedInput {
     /// Current telemetry snapshot (read-only).
     pub telemetry: telemetry::SearchTelemetry,
     /// Current pseudocost table snapshot (read-only).
-    pub pseudocosts: branch::PseudocostTable,
+    pub pseudocosts: Arc<branch::PseudocostTable>,
     /// Current conflict clause store snapshot (read-only).
-    pub conflict_clauses: conflict::ConflictClauseStore,
+    pub conflict_clauses: Arc<conflict::ConflictClauseStore>,
     /// Current global cut pool snapshot (read-only).
-    pub cut_pool: pool::CutPool,
+    pub cut_pool: Arc<pool::CutPool>,
     /// Current global cut scheduler snapshot (read-only).
     pub cut_scheduler: scheduler::CutScheduler,
+    /// Current heuristic portfolio manager snapshot (read-only).
+    pub heur_mgr: manager::HeuristicManager,
+    /// Selected diving strategy from the coordinator's [`diving::DiveBanditLedger`].
+    pub dive_strategy: diving::DiveStrategy,
     /// Current global bound fixings valid at the active level.
-    pub global_fixings: Vec<state::GlobalFixing>,
+    pub global_fixings: Arc<Vec<state::GlobalFixing>>,
     /// Valid cuts extracted from `cut_pool` at epoch start.
-    pub shared_cuts: Vec<(row_origin::RowRef, cut::Cut)>,
+    pub shared_cuts: Arc<Vec<(row_origin::RowRef, cut::Cut)>>,
+    /// Monotonic revision of global pool cuts across this generation.
+    pub cuts_rev: u64,
     /// Current best incumbent objective value at active level, if any.
     pub incumbent_bound: Option<number::Rational>,
     /// Current best incumbent integer values in working coordinates, if any.
-    pub incumbent_values: Option<Vec<i64>>,
+    pub incumbent_values: Option<Arc<Vec<i64>>>,
     /// Root LP primal vector if available (for `Linesearch` diving).
-    pub root_primals: Option<Vec<f64>>,
+    pub root_primals: Option<Arc<Vec<f64>>>,
     /// Live tree bytes at epoch start for distributed `TreeMemoryLimit` guard.
     pub committed_mem_bytes: u64,
     /// Per-worker task assignments indexed by `worker_id.index()`.
@@ -161,6 +228,41 @@ pub struct EpochSharedInput {
     pub cancel: Option<clock::CancelToken>,
 }
 
+impl EpochSharedInput {
+    /// Creates an [`EpochSharedInput`] from immutable level context, configuration, and state
+    /// snapshots.
+    #[must_use]
+    pub fn new(
+        ctx: Arc<state::LevelContext>,
+        cfg: Arc<config::EngineConfig>,
+        shared: &state::SharedState,
+        heur_mgr: manager::HeuristicManager,
+        dive_strategy: diving::DiveStrategy,
+    ) -> Self {
+        Self {
+            ctx,
+            cfg,
+            telemetry: shared.telemetry.clone(),
+            pseudocosts: Arc::new(shared.pseudocosts.clone()),
+            conflict_clauses: Arc::new(shared.conflict_clauses.clone()),
+            cut_pool: Arc::new(shared.cut_pool.clone()),
+            cut_scheduler: shared.cut_scheduler.clone(),
+            heur_mgr,
+            dive_strategy,
+            global_fixings: Arc::new(shared.global_fixings.clone()),
+            shared_cuts: Arc::new(Vec::new()),
+            cuts_rev: 0,
+            incumbent_bound: shared.incumbent_objective().cloned(),
+            incumbent_values: None,
+            root_primals: None,
+            committed_mem_bytes: shared.node_store.tree_bytes(),
+            tasks: Vec::new(),
+            allow_shallow_sb: false,
+            cancel: None,
+        }
+    }
+}
+
 /// Persistent worker slot holding lock-free worker state and any locally minted pool cut refs.
 #[non_exhaustive]
 pub struct WorkerSlot {
@@ -168,6 +270,8 @@ pub struct WorkerSlot {
     pub state: state::WorkerState,
     /// `RowRef`s minted locally during tree cut rounds that are not yet in `shared.cut_pool`.
     pub local_cut_refs: BTreeSet<row_origin::RowRef>,
+    /// Last synchronized `EpochSharedInput::cuts_rev` applied to `state.node_lp`.
+    pub synced_cuts_rev: u64,
     /// Active chunked sub-MIP session carried across epochs on this worker, if any.
     pub submip_session: Option<submip::SubMipSession>,
     /// Active heuristics manager copy on this worker.
@@ -182,6 +286,7 @@ impl WorkerSlot {
         Self {
             state: worker_state,
             local_cut_refs: BTreeSet::new(),
+            synced_cuts_rev: 0,
             submip_session: None,
             heur_delta: manager::HeuristicDelta::new(wid),
         }
@@ -207,6 +312,22 @@ pub struct EpochWorkerResult {
     pub paused_submip: bool,
 }
 
+impl EpochWorkerResult {
+    /// Creates an empty [`EpochWorkerResult`] wrapping `output` and `heur_delta`.
+    #[must_use]
+    pub fn empty(output: state::WorkerEpochOutput, heur_delta: manager::HeuristicDelta) -> Self {
+        Self {
+            output,
+            probe_results: Vec::new(),
+            pending_sb: None,
+            heur_delta,
+            dive_outcomes: Vec::new(),
+            paused_node: None,
+            paused_submip: false,
+        }
+    }
+}
+
 /// Executes `worker_id`'s assigned task inside `slots[worker_id.index()]`.
 pub fn execute_worker_task(
     worker_id: clock::WorkerId,
@@ -214,7 +335,7 @@ pub fn execute_worker_task(
     slots: &[Arc<Mutex<WorkerSlot>>],
 ) -> Result<EpochWorkerResult, executive::ExecutiveError> {
     let slot_arc = slots.get(worker_id.index()).ok_or_else(|| {
-        executive::ExecutiveError::Invariant(milp_core::invariant::Error::new(
+        executive::ExecutiveError::Invariant(invariant::Error::new(
             &"executive::epoch::worker_slot",
         ))
     })?;
@@ -258,7 +379,7 @@ fn run_task_on_slot(
                     slot.state
                         .node_lp
                         .tighten(delta.column, delta.side, delta.value),
-                    Err(_) | Ok(milp_lp::solver::Tightened::Empty)
+                    Err(_) | Ok(lp_solver::Tightened::Empty)
                 ) {
                     tighten_ok = false;
                     break;
@@ -279,16 +400,19 @@ fn run_task_on_slot(
                 .with_cutoff_and_cancel(cutoff, cancel_atomic);
 
                 let sb_before = slot.state.clock.spent_raw();
+                let mut reload_needed = false;
                 for cand in candidates {
                     if cancel_atomic.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
                         break;
                     }
-                    let res = slot.state.branch_scheduler.probe_candidate(
+                    let (res, next_reload) = slot.state.branch_scheduler.probe_candidate_warm(
                         &mut slot.state.node_lp,
                         cand,
                         &req,
                         &mut slot.state.clock,
+                        reload_needed,
                     );
+                    reload_needed = next_reload;
                     results.push(res);
                 }
                 let sb_spent = slot.state.clock.spent_raw().saturating_sub(sb_before);
@@ -323,7 +447,7 @@ fn run_task_on_slot(
             let mut dive_outcomes = Vec::new();
             let mut found_incumbent = None;
             let bounds = default_bounds(&shared.ctx.problem);
-            let mut local_heur_mgr = manager::HeuristicManager::new();
+            let mut local_heur_mgr = shared.heur_mgr.clone();
             let lp_raw = shared.telemetry.node_lp_raw();
 
             match role {
@@ -348,15 +472,38 @@ fn run_task_on_slot(
                     slot.state
                         .pending_telemetry
                         .record_heur_lp(telemetry::Phase::RootHeuristics, spent);
+                    let produced = matches!(sprint_out, diving::DiveOutcome::Candidate(_));
+                    let mut eval_spent = 0_u64;
                     if let diving::DiveOutcome::Candidate(cand) = sprint_out {
-                        found_incumbent =
-                            evaluate_candidate(shared, cand, &mut slot.state.clock, cancel_atomic);
+                        let (inc, ev) = evaluate_heuristic_candidate(
+                            slot,
+                            shared,
+                            telemetry::Phase::RootHeuristics,
+                            cand,
+                            cancel_atomic,
+                        );
+                        found_incumbent = inc;
+                        eval_spent = ev;
+                    }
+                    let outcome = if found_incumbent.is_some() {
+                        manager::HeuristicOutcome::FoundIncumbent
+                    } else if produced {
+                        manager::HeuristicOutcome::ProducedCandidate
+                    } else {
+                        manager::HeuristicOutcome::NoProgress
+                    };
+                    if let Some(dst) = slot
+                        .heur_delta
+                        .ledgers
+                        .get_mut(manager::HeuristicId::RootSprint.index())
+                    {
+                        dst.record(spent.saturating_add(eval_spent), lp_raw, outcome);
                     }
                 }
                 RootHeurRole::Pump => {
                     let mut dive_cfg = shared.cfg.dive;
-                    if dive_cfg.pump_mode == crate::config::types::PumpMode::Off {
-                        dive_cfg.pump_mode = crate::config::types::PumpMode::Feasibility;
+                    if dive_cfg.pump_mode == types::PumpMode::Off {
+                        dive_cfg.pump_mode = types::PumpMode::Feasibility;
                     }
                     let preq = diving::PumpRequest::new(
                         &shared.ctx.problem,
@@ -366,38 +513,45 @@ fn run_task_on_slot(
                     )
                     .with_seed(Some(&relaxed))
                     .with_cancel(cancel_atomic);
-                    let budget = local_heur_mgr.budget_cap(
+                    let budget = shared.heur_mgr.budget_cap(
                         manager::HeuristicId::FeasibilityPump,
                         &shared.telemetry,
                         shared.cfg.work.grain.get(),
                         &shared.cfg.heur,
                     );
-                    let (spent, _, pump_out) = local_heur_mgr.execute_metered(
-                        manager::HeuristicId::FeasibilityPump,
-                        &mut slot.state.clock,
-                        budget,
-                        lp_raw,
-                        |frame| {
-                            let res = diving::FeasibilityPump::new().run(
-                                &preq,
-                                &mut slot.state.rng,
-                                frame,
-                            );
-                            let h_out = match &res {
-                                diving::DiveOutcome::Candidate(_) => {
-                                    manager::HeuristicOutcome::ProducedCandidate
-                                }
-                                _ => manager::HeuristicOutcome::NoProgress,
-                            };
-                            (h_out, res)
-                        },
-                    );
+                    let mut frame = slot.state.clock.push_frame(budget);
+                    let pump_out =
+                        diving::FeasibilityPump::new().run(&preq, &mut slot.state.rng, &mut frame);
+                    let spent = frame.finish();
                     slot.state
                         .pending_telemetry
                         .record_heur_lp(telemetry::Phase::RootHeuristics, spent);
+                    let produced = matches!(pump_out, diving::DiveOutcome::Candidate(_));
+                    let mut eval_spent = 0_u64;
                     if let diving::DiveOutcome::Candidate(cand) = pump_out {
-                        found_incumbent =
-                            evaluate_candidate(shared, cand, &mut slot.state.clock, cancel_atomic);
+                        let (inc, ev) = evaluate_heuristic_candidate(
+                            slot,
+                            shared,
+                            telemetry::Phase::RootHeuristics,
+                            cand,
+                            cancel_atomic,
+                        );
+                        found_incumbent = inc;
+                        eval_spent = ev;
+                    }
+                    let outcome = if found_incumbent.is_some() {
+                        manager::HeuristicOutcome::FoundIncumbent
+                    } else if produced {
+                        manager::HeuristicOutcome::ProducedCandidate
+                    } else {
+                        manager::HeuristicOutcome::NoProgress
+                    };
+                    if let Some(dst) = slot
+                        .heur_delta
+                        .ledgers
+                        .get_mut(manager::HeuristicId::FeasibilityPump.index())
+                    {
+                        dst.record(spent.saturating_add(eval_spent), lp_raw, outcome);
                     }
                 }
                 RootHeurRole::Dive(strategy) => {
@@ -411,42 +565,61 @@ fn run_task_on_slot(
                     )
                     .with_guidance(
                         Some(&relaxed),
-                        shared.incumbent_values.as_deref(),
+                        shared.incumbent_values.as_deref().map(Vec::as_slice),
                         Some(&shared.pseudocosts),
                     )
                     .with_cutoff_and_cancel(cutoff, cancel_atomic);
-                    let budget = shared.cfg.dive.budget.max(shared.cfg.work.grain.get());
-                    let (spent, _, dive_out) = local_heur_mgr.execute_metered(
-                        manager::HeuristicId::Diving,
-                        &mut slot.state.clock,
-                        budget,
-                        lp_raw,
-                        |frame| {
-                            let res = diving::DivingDriver::new().run(
-                                &dreq,
-                                &mut slot.state.node_lp,
-                                Some(&parent_basis),
-                                frame,
-                            );
-                            let h_out = match &res {
-                                diving::DiveOutcome::Candidate(_) => {
-                                    manager::HeuristicOutcome::ProducedCandidate
-                                }
-                                _ => manager::HeuristicOutcome::NoProgress,
-                            };
-                            (h_out, res)
-                        },
+                    let budget = shared
+                        .heur_mgr
+                        .budget_cap(
+                            manager::HeuristicId::Diving,
+                            &shared.telemetry,
+                            shared.cfg.work.grain.get(),
+                            &shared.cfg.heur,
+                        )
+                        .max(shared.cfg.dive.budget)
+                        .max(lp_raw.min(524_288));
+                    let mut frame = slot.state.clock.push_frame(budget);
+                    let dive_out = diving::DivingDriver::new().run(
+                        &dreq,
+                        &mut slot.state.node_lp,
+                        Some(&parent_basis),
+                        &mut frame,
                     );
+                    let spent = frame.finish();
                     slot.state
                         .pending_telemetry
                         .record_heur_lp(telemetry::Phase::RootHeuristics, spent);
+                    let produced = matches!(dive_out, diving::DiveOutcome::Candidate(_));
                     let mut succeeded = false;
+                    let mut eval_spent = 0_u64;
                     if let diving::DiveOutcome::Candidate(cand) = dive_out {
-                        found_incumbent =
-                            evaluate_candidate(shared, cand, &mut slot.state.clock, cancel_atomic);
+                        let (inc, ev) = evaluate_heuristic_candidate(
+                            slot,
+                            shared,
+                            telemetry::Phase::RootHeuristics,
+                            cand,
+                            cancel_atomic,
+                        );
+                        found_incumbent = inc;
+                        eval_spent = ev;
                         succeeded = found_incumbent.is_some();
                     }
-                    dive_outcomes.push((strategy, spent, succeeded));
+                    let outcome = if succeeded {
+                        manager::HeuristicOutcome::FoundIncumbent
+                    } else if produced {
+                        manager::HeuristicOutcome::ProducedCandidate
+                    } else {
+                        manager::HeuristicOutcome::NoProgress
+                    };
+                    if let Some(dst) = slot
+                        .heur_delta
+                        .ledgers
+                        .get_mut(manager::HeuristicId::Diving.index())
+                    {
+                        dst.record(spent.saturating_add(eval_spent), lp_raw, outcome);
+                    }
+                    dive_outcomes.push((strategy, spent.saturating_add(eval_spent), succeeded));
                 }
                 RootHeurRole::LpFreeWalk => {
                     let sreq = lp_free::ShiftRequest::new(
@@ -458,88 +631,398 @@ fn run_task_on_slot(
                         shared.cfg.dive.rapid_starts,
                     )
                     .with_cancel(cancel_atomic);
-                    let budget = shared.cfg.work.grain.get().saturating_mul(8);
-                    let (spent_s, _, shift_out) = local_heur_mgr.execute_metered(
-                        manager::HeuristicId::ShiftPropagate,
-                        &mut slot.state.clock,
-                        budget,
-                        lp_raw,
-                        |frame| {
-                            let res = lp_free::ShiftPropagate::new().run(&sreq, frame);
-                            let h_out = match &res {
-                                lp_free::LpFreeOutcome::Candidate(_) => {
-                                    manager::HeuristicOutcome::ProducedCandidate
-                                }
-                                _ => manager::HeuristicOutcome::NoProgress,
-                            };
-                            (h_out, res)
-                        },
-                    );
+                    let budget = shared
+                        .heur_mgr
+                        .budget_cap(
+                            manager::HeuristicId::ShiftPropagate,
+                            &shared.telemetry,
+                            shared.cfg.work.grain.get(),
+                            &shared.cfg.heur,
+                        )
+                        .max(shared.cfg.work.grain.get().saturating_mul(32));
+                    let mut frame_s = slot.state.clock.push_frame(budget);
+                    let shift_out = lp_free::ShiftPropagate::new().run(&sreq, &mut frame_s);
+                    let spent_s = frame_s.finish();
                     slot.state
                         .pending_telemetry
                         .record_phase(telemetry::Phase::RootHeuristics, spent_s);
+                    let shift_produced = matches!(shift_out, lp_free::LpFreeOutcome::Candidate(_));
+                    let mut eval_s = 0_u64;
                     if let lp_free::LpFreeOutcome::Candidate(cand) = shift_out {
-                        found_incumbent =
-                            evaluate_candidate(shared, cand, &mut slot.state.clock, cancel_atomic);
+                        let (inc, ev) = evaluate_heuristic_candidate(
+                            slot,
+                            shared,
+                            telemetry::Phase::RootHeuristics,
+                            cand,
+                            cancel_atomic,
+                        );
+                        found_incumbent = inc;
+                        eval_s = ev;
+                    }
+                    let shift_outcome = if found_incumbent.is_some() {
+                        manager::HeuristicOutcome::FoundIncumbent
+                    } else if shift_produced {
+                        manager::HeuristicOutcome::ProducedCandidate
+                    } else {
+                        manager::HeuristicOutcome::NoProgress
+                    };
+                    if let Some(dst) = slot
+                        .heur_delta
+                        .ledgers
+                        .get_mut(manager::HeuristicId::ShiftPropagate.index())
+                    {
+                        dst.record(spent_s.saturating_add(eval_s), lp_raw, shift_outcome);
                     }
                     if found_incumbent.is_none() {
+                        let nnz: u64 = shared
+                            .ctx
+                            .problem
+                            .rows()
+                            .iter()
+                            .map(|(_, row)| u64::try_from(row.terms().len()).unwrap_or(0))
+                            .sum::<u64>()
+                            .max(1);
+                        let fix_budget = nnz.saturating_mul(4).clamp(16_384, 131_072);
+                        let mut fix_frame = slot.state.clock.push_frame(fix_budget);
+                        let fix_out = lp_free::lock_fixing_detailed(
+                            &shared.ctx.problem,
+                            &shared.ctx.structure,
+                            shared.ctx.active_level,
+                            &bounds,
+                            &mut fix_frame,
+                            cancel_atomic,
+                        );
+                        let fix_spent = fix_frame.finish();
+                        slot.state
+                            .pending_telemetry
+                            .record_phase(telemetry::Phase::RootHeuristics, fix_spent);
+                        let mut seed_override: Option<Vec<i64>> = None;
+                        match fix_out {
+                            lp_free::LockFixingOutcome::Candidate(cand) => {
+                                let (inc, _) = evaluate_heuristic_candidate(
+                                    slot,
+                                    shared,
+                                    telemetry::Phase::RootHeuristics,
+                                    cand,
+                                    cancel_atomic,
+                                );
+                                found_incumbent = inc;
+                            }
+                            lp_free::LockFixingOutcome::Partial { seed, .. } => {
+                                seed_override = Some(seed);
+                            }
+                        }
+                        if found_incumbent.is_none() {
+                            let lp_seed: Vec<i64> = bounds
+                                .iter()
+                                .enumerate()
+                                .map(|(i, b)| {
+                                    let rv = relaxed.get(i).copied().unwrap_or(0.0);
+                                    round_clamped_i64(rv).clamp(b.lower(), b.upper())
+                                })
+                                .collect();
+                            let seed_ints: Vec<i64> = match seed_override {
+                                Some(lock_seed) => {
+                                    let lp_sc = lp_free::projected_violation_score(
+                                        &shared.ctx.problem,
+                                        &lp_seed,
+                                    );
+                                    let lk_sc = lp_free::projected_violation_score(
+                                        &shared.ctx.problem,
+                                        &lock_seed,
+                                    );
+                                    if lk_sc < lp_sc { lock_seed } else { lp_seed }
+                                }
+                                None => lp_seed,
+                            };
+                            let jump_cfg = lp_free::JumpConfig {
+                                idle_limit: nnz.saturating_mul(64).clamp(256_000, 2_097_152),
+                                sample: 25,
+                                ..lp_free::JumpConfig::default()
+                            };
+                            let freq = lp_free::JumpRequest::new(
+                                &shared.ctx.problem,
+                                shared.ctx.active_level,
+                                &bounds,
+                                &seed_ints,
+                                jump_cfg,
+                            )
+                            .with_cancel(cancel_atomic);
+                            let jump_budget = shared
+                                .heur_mgr
+                                .budget_cap(
+                                    manager::HeuristicId::FeasibilityJump,
+                                    &shared.telemetry,
+                                    shared.cfg.work.grain.get(),
+                                    &shared.cfg.heur,
+                                )
+                                .max(shared.cfg.work.grain.get().saturating_mul(128))
+                                .max(nnz.saturating_mul(16))
+                                .min(2_097_152);
+                            let mut frame_f = slot.state.clock.push_frame(jump_budget);
+                            let jump_out = lp_free::FeasibilityJump::new().run(
+                                &freq,
+                                &mut slot.state.rng,
+                                &mut frame_f,
+                            );
+                            let spent_f = frame_f.finish();
+                            slot.state
+                                .pending_telemetry
+                                .record_phase(telemetry::Phase::RootHeuristics, spent_f);
+                            let jump_produced =
+                                matches!(jump_out, lp_free::LpFreeOutcome::Candidate(_));
+                            let mut eval_f = 0_u64;
+                            if let lp_free::LpFreeOutcome::Candidate(cand) = jump_out {
+                                let (inc, ev) = evaluate_heuristic_candidate(
+                                    slot,
+                                    shared,
+                                    telemetry::Phase::RootHeuristics,
+                                    cand,
+                                    cancel_atomic,
+                                );
+                                found_incumbent = inc;
+                                eval_f = ev;
+                            }
+                            let jump_outcome = if found_incumbent.is_some() {
+                                manager::HeuristicOutcome::FoundIncumbent
+                            } else if jump_produced {
+                                manager::HeuristicOutcome::ProducedCandidate
+                            } else {
+                                manager::HeuristicOutcome::NoProgress
+                            };
+                            if let Some(dst) = slot
+                                .heur_delta
+                                .ledgers
+                                .get_mut(manager::HeuristicId::FeasibilityJump.index())
+                            {
+                                dst.record(spent_f.saturating_add(eval_f), lp_raw, jump_outcome);
+                            }
+                            if found_incumbent.is_none() && shared.cfg.heur.breakout_enabled.is_on()
+                            {
+                                let breq = lp_free::BreakoutRequest::new(
+                                    &shared.ctx.problem,
+                                    shared.ctx.active_level,
+                                    &bounds,
+                                    &seed_ints,
+                                )
+                                .with_cancel(cancel_atomic);
+                                let breakout_budget =
+                                    shared.cfg.work.grain.get().saturating_mul(32).min(131_072);
+                                let mut frame_b = slot.state.clock.push_frame(breakout_budget);
+                                let bout = lp_free::Breakout::new().run(
+                                    &breq,
+                                    &mut slot.state.rng,
+                                    &mut frame_b,
+                                );
+                                let spent_b = frame_b.finish();
+                                slot.state
+                                    .pending_telemetry
+                                    .record_phase(telemetry::Phase::RootHeuristics, spent_b);
+                                let b_prod = matches!(bout, lp_free::LpFreeOutcome::Candidate(_));
+                                let mut eval_b = 0_u64;
+                                if let lp_free::LpFreeOutcome::Candidate(cand) = bout {
+                                    let (inc, ev) = evaluate_heuristic_candidate(
+                                        slot,
+                                        shared,
+                                        telemetry::Phase::RootHeuristics,
+                                        cand,
+                                        cancel_atomic,
+                                    );
+                                    found_incumbent = inc;
+                                    eval_b = ev;
+                                }
+                                let b_out = if found_incumbent.is_some() {
+                                    manager::HeuristicOutcome::FoundIncumbent
+                                } else if b_prod {
+                                    manager::HeuristicOutcome::ProducedCandidate
+                                } else {
+                                    manager::HeuristicOutcome::NoProgress
+                                };
+                                if let Some(dst) = slot
+                                    .heur_delta
+                                    .ledgers
+                                    .get_mut(manager::HeuristicId::Breakout.index())
+                                {
+                                    dst.record(spent_b.saturating_add(eval_b), lp_raw, b_out);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ref cur_inc) = found_incumbent
+                        && let Some(new_cutoff) = shared
+                            .ctx
+                            .cutoff_config
+                            .safe_lp_cutoff(&cur_inc.candidate.active_value)
+                        && !cancel_atomic
+                            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+                    {
                         let seed_ints: Vec<i64> = bounds
                             .iter()
                             .enumerate()
                             .map(|(i, b)| {
-                                let rv = relaxed.get(i).copied().unwrap_or(0.0).round();
-                                let rounded = if rv.is_finite() { rv as i64 } else { b.lower() };
-                                rounded.clamp(b.lower(), b.upper())
+                                let rv = cur_inc.candidate.values.get(i).map_or(0.0, |r| {
+                                    let br = r.to_big_rational();
+                                    use num_traits::ToPrimitive as _;
+                                    br.numer().to_f64().unwrap_or(0.0)
+                                        / br.denom().to_f64().unwrap_or(1.0)
+                                });
+                                round_clamped_i64(rv).clamp(b.lower(), b.upper())
                             })
                             .collect();
-                        let freq = lp_free::JumpRequest::new(
+                        let cj_cfg = lp_free::JumpConfig {
+                            idle_limit: 131_072,
+                            ..lp_free::JumpConfig::default()
+                        };
+                        let cj_req = lp_free::JumpRequest::new(
                             &shared.ctx.problem,
                             shared.ctx.active_level,
                             &bounds,
                             &seed_ints,
-                            lp_free::JumpConfig::default(),
+                            cj_cfg,
                         )
+                        .with_cutoff(i128::from(new_cutoff))
                         .with_cancel(cancel_atomic);
-                        let (spent_f, _, jump_out) = local_heur_mgr.execute_metered(
-                            manager::HeuristicId::FeasibilityJump,
-                            &mut slot.state.clock,
-                            budget,
-                            lp_raw,
-                            |frame| {
-                                let res = lp_free::FeasibilityJump::new().run(
-                                    &freq,
-                                    &mut slot.state.rng,
-                                    frame,
-                                );
-                                let h_out = match &res {
-                                    lp_free::LpFreeOutcome::Candidate(_) => {
-                                        manager::HeuristicOutcome::ProducedCandidate
-                                    }
-                                    _ => manager::HeuristicOutcome::NoProgress,
-                                };
-                                (h_out, res)
-                            },
+                        let cj_budget = shared.cfg.work.grain.get().saturating_mul(64).min(131_072);
+                        let mut frame_c = slot.state.clock.push_frame(cj_budget);
+                        let cj_out = lp_free::CutoffJump::new().run(
+                            &cj_req,
+                            &mut slot.state.rng,
+                            &mut frame_c,
                         );
+                        let spent_c = frame_c.finish();
                         slot.state
                             .pending_telemetry
-                            .record_phase(telemetry::Phase::RootHeuristics, spent_f);
-                        if let lp_free::LpFreeOutcome::Candidate(cand) = jump_out {
-                            found_incumbent = evaluate_candidate(
+                            .record_phase(telemetry::Phase::RootHeuristics, spent_c);
+                        if let lp_free::LpFreeOutcome::Candidate(cand) = cj_out {
+                            let (inc, _) = evaluate_heuristic_candidate(
+                                slot,
                                 shared,
+                                telemetry::Phase::RootHeuristics,
                                 cand,
-                                &mut slot.state.clock,
                                 cancel_atomic,
                             );
+                            if let Some(better) = inc {
+                                found_incumbent = Some(better);
+                            }
                         }
+                    }
+                }
+                RootHeurRole::Rens => {
+                    let rens_budget = lp_raw
+                        .saturating_mul(3)
+                        .clamp(shared.cfg.work.grain.get().saturating_mul(64), 786_432);
+                    let nspec = submip::NeighborhoodSpec::new(
+                        &shared.ctx.problem,
+                        shared.ctx.active_level,
+                        &bounds,
+                        submip::SubMipKind::Rens,
+                    )
+                    .with_references(
+                        Some(&relaxed),
+                        shared.incumbent_values.as_deref().map(Vec::as_slice),
+                    )
+                    .with_params(
+                        shared.cfg.heur.rins_floor_per_mille,
+                        shared.cfg.heur.local_branching_radius,
+                        cutoff,
+                    );
+                    let runner = submip::SubMipRunner::new();
+                    let step_out = runner.run_inline(
+                        &nspec,
+                        &shared.cfg,
+                        rens_budget,
+                        &mut slot.state.clock,
+                        cancel_atomic,
+                    );
+                    let spent = match step_out {
+                        submip::SubMipStepOutcome::Found { spent_raw, .. }
+                        | submip::SubMipStepOutcome::Infeasible { spent_raw }
+                        | submip::SubMipStepOutcome::Exhausted { spent_raw }
+                        | submip::SubMipStepOutcome::Cancelled { spent_raw }
+                        | submip::SubMipStepOutcome::Yielded { spent_raw } => spent_raw,
+                    };
+                    slot.state
+                        .pending_telemetry
+                        .record_heur_lp(telemetry::Phase::SubMip, spent);
+                    let mut eval_spent = 0_u64;
+                    if let submip::SubMipStepOutcome::Found { point: pt, .. } = step_out {
+                        let (inc, ev) = evaluate_heuristic_candidate(
+                            slot,
+                            shared,
+                            telemetry::Phase::RootHeuristics,
+                            candidate::CandidatePoint::ReducedIntegral(pt),
+                            cancel_atomic,
+                        );
+                        found_incumbent = inc;
+                        eval_spent = ev;
+                    }
+                    let outcome = if found_incumbent.is_some() {
+                        manager::HeuristicOutcome::FoundIncumbent
+                    } else {
+                        manager::HeuristicOutcome::NoProgress
+                    };
+                    if let Some(dst) = slot
+                        .heur_delta
+                        .ledgers
+                        .get_mut(manager::HeuristicId::Rens.index())
+                    {
+                        dst.record(spent.saturating_add(eval_spent), lp_raw, outcome);
+                    }
+                }
+                RootHeurRole::Rounding => {
+                    let rreq = lp_free::RoundingRequest::new(
+                        &shared.ctx.problem,
+                        &shared.ctx.structure,
+                        shared.ctx.active_level,
+                        &bounds,
+                        &relaxed,
+                    )
+                    .with_cancel(cancel_atomic);
+                    let budget = shared
+                        .heur_mgr
+                        .budget_cap(
+                            manager::HeuristicId::Rounding,
+                            &shared.telemetry,
+                            shared.cfg.work.grain.get(),
+                            &shared.cfg.heur,
+                        )
+                        .min(65_536);
+                    let mut frame = slot.state.clock.push_frame(budget);
+                    let out = lp_free::Rounding::new().run(&rreq, &mut frame);
+                    let spent = frame.finish();
+                    slot.state
+                        .pending_telemetry
+                        .record_phase(telemetry::Phase::RootHeuristics, spent);
+                    let produced = matches!(out, lp_free::LpFreeOutcome::Candidate(_));
+                    let mut eval_spent = 0_u64;
+                    if let lp_free::LpFreeOutcome::Candidate(cand) = out {
+                        let (inc, ev) = evaluate_heuristic_candidate(
+                            slot,
+                            shared,
+                            telemetry::Phase::RootHeuristics,
+                            cand,
+                            cancel_atomic,
+                        );
+                        found_incumbent = inc;
+                        eval_spent = ev;
+                    }
+                    let outcome = if found_incumbent.is_some() {
+                        manager::HeuristicOutcome::FoundIncumbent
+                    } else if produced {
+                        manager::HeuristicOutcome::ProducedCandidate
+                    } else {
+                        manager::HeuristicOutcome::NoProgress
+                    };
+                    if let Some(dst) = slot
+                        .heur_delta
+                        .ledgers
+                        .get_mut(manager::HeuristicId::Rounding.index())
+                    {
+                        dst.record(spent.saturating_add(eval_spent), lp_raw, outcome);
                     }
                 }
             }
 
-            for id in manager::HeuristicId::ALL {
-                if let Some(dst) = slot.heur_delta.ledgers.get_mut(id.index()) {
-                    *dst = *local_heur_mgr.ledger(id);
-                }
-            }
             let mut out = slot.state.flush_epoch_output();
             out.incumbent = found_incumbent;
             Ok(EpochWorkerResult {
@@ -569,8 +1052,12 @@ fn run_task_on_slot(
                 );
                 let _ = &mut nspec;
                 let total_budget = spec.budget_raw.max(shared.cfg.work.epoch_slice.get());
-                slot.submip_session =
-                    submip::SubMipRunner::new().start_session(&nspec, &shared.cfg, total_budget);
+                slot.submip_session = submip::SubMipRunner::new().start_session_with_cancel(
+                    &nspec,
+                    &shared.cfg,
+                    total_budget,
+                    cancel_atomic,
+                );
             }
 
             let mut found_incumbent = None;
@@ -591,19 +1078,25 @@ fn run_task_on_slot(
                         slot.state
                             .pending_telemetry
                             .record_heur_lp(telemetry::Phase::SubMip, spent_raw);
-                        found_incumbent = evaluate_candidate(
+                        let (inc, ev) = evaluate_heuristic_candidate(
+                            slot,
                             shared,
+                            telemetry::Phase::SubMip,
                             candidate::CandidatePoint::ReducedIntegral(point),
-                            &mut slot.state.clock,
                             cancel_atomic,
                         );
+                        found_incumbent = inc;
                         let outcome = if found_incumbent.is_some() {
                             manager::HeuristicOutcome::FoundIncumbent
                         } else {
-                            manager::HeuristicOutcome::ProducedCandidate
+                            manager::HeuristicOutcome::NoProgress
                         };
                         if let Some(slot_l) = slot.heur_delta.ledgers.get_mut(hid.index()) {
-                            slot_l.record(session.total_spent_raw(), lp_raw, outcome);
+                            slot_l.record(
+                                session.total_spent_raw().saturating_add(ev),
+                                lp_raw,
+                                outcome,
+                            );
                         }
                     }
                     submip::SubMipStepOutcome::Infeasible { spent_raw }
@@ -627,6 +1120,19 @@ fn run_task_on_slot(
                         paused_submip = true;
                     }
                 }
+            } else {
+                let hid = submip_kind_to_heur_id(spec.kind);
+                let lp_raw = shared.telemetry.node_lp_raw();
+                let fail_cost = shared.cfg.work.grain.get().max(4_096);
+                slot.state
+                    .clock
+                    .record(clock::CounterFamily::Scan, fail_cost);
+                slot.state
+                    .pending_telemetry
+                    .record_phase(telemetry::Phase::SubMip, fail_cost);
+                if let Some(slot_l) = slot.heur_delta.ledgers.get_mut(hid.index()) {
+                    slot_l.record(fail_cost, lp_raw, manager::HeuristicOutcome::NoProgress);
+                }
             }
 
             let mut out = slot.state.flush_epoch_output();
@@ -646,16 +1152,26 @@ fn run_task_on_slot(
             resumed,
             run_tree_cuts,
             tree_heur,
-        } => process_node_in_epoch(slot, node, resumed, run_tree_cuts, tree_heur, shared),
+            allow_shallow_sb,
+        } => process_node_in_epoch(
+            slot,
+            node,
+            resumed,
+            run_tree_cuts,
+            tree_heur,
+            allow_shallow_sb,
+            shared,
+        ),
     }
 }
 
 fn process_node_in_epoch(
     slot: &mut WorkerSlot,
     mut node: node_store::NodeRecord,
-    resumed: bool,
+    _resumed: bool,
     run_tree_cuts: bool,
     tree_heur: Option<manager::HeuristicId>,
+    allow_shallow_sb: bool,
     shared: &EpochSharedInput,
 ) -> Result<EpochWorkerResult, executive::ExecutiveError> {
     let cancel_atomic = shared.cancel.as_ref().map(clock::CancelToken::as_atomic);
@@ -685,8 +1201,10 @@ fn process_node_in_epoch(
         });
     }
 
-    let mut local_clauses = shared.conflict_clauses.clone();
-    let mut local_pseudocosts = shared.pseudocosts.clone();
+    let mut local_clauses =
+        (!shared.conflict_clauses.is_empty()).then(|| (*shared.conflict_clauses).clone());
+    let mut local_pseudocosts: std::borrow::Cow<'_, branch::PseudocostTable> =
+        std::borrow::Cow::Borrowed(&*shared.pseudocosts);
     let mut dive_outcomes = Vec::new();
     let mut emitted_cuts: Vec<cut::Cut> = Vec::new();
     let mut pending_sb = None;
@@ -700,7 +1218,7 @@ fn process_node_in_epoch(
 
     // Apply path branch deltas and imported global fixings onto trail & node_lp.
     let mut domain_empty = false;
-    for fixing in &shared.global_fixings {
+    for fixing in shared.global_fixings.iter() {
         if !fixing.validity.reach().holds_at(shared.ctx.active_level)
             || fixing.validity.region() != validity::Region::Global
         {
@@ -718,7 +1236,7 @@ fn process_node_in_epoch(
                 slot.state
                     .node_lp
                     .tighten(fixing.column, fixing.side, fixing.value),
-                Ok(milp_lp::solver::Tightened::Empty)
+                Ok(lp_solver::Tightened::Empty)
             )
         {
             domain_empty = true;
@@ -740,7 +1258,7 @@ fn process_node_in_epoch(
                     slot.state
                         .node_lp
                         .tighten(delta.column, delta.side, delta.value),
-                    Ok(milp_lp::solver::Tightened::Empty)
+                    Ok(lp_solver::Tightened::Empty)
                 )
             {
                 domain_empty = true;
@@ -750,18 +1268,29 @@ fn process_node_in_epoch(
     }
 
     if !domain_empty
-        && slot
-            .state
-            .propagate_activity(&shared.ctx, 65_536, node.depth)
-            == milp_lp::propagation::activity::PropagationVerdict::Empty
+        && !shared.cfg.certified.is_on()
+        && slot.state.propagate_activity_deltas(
+            &shared.ctx,
+            &shared.global_fixings,
+            &node.deltas,
+            if node.depth == 0 {
+                65_536
+            } else if node.depth <= 12 {
+                4_096
+            } else {
+                1_024
+            },
+            node.depth,
+        ) == propagation::activity::PropagationVerdict::Empty
     {
         domain_empty = true;
     }
 
     if !domain_empty
         && shared.cfg.conflict.clauses.is_on()
+        && let Some(ref mut clauses) = local_clauses
         && matches!(
-            local_clauses.propagate(
+            clauses.propagate(
                 &mut slot.state.trail,
                 shared.ctx.active_level,
                 Some(&node.lineage),
@@ -785,9 +1314,7 @@ fn process_node_in_epoch(
         slot.state.pending_telemetry.nodes_pruned =
             slot.state.pending_telemetry.nodes_pruned.saturating_add(1);
         let mut out = slot.state.flush_epoch_output();
-        if !resumed {
-            out.completed_nodes.push(node.id);
-        }
+        out.completed_nodes.push(node.id);
         return Ok(EpochWorkerResult {
             output: out,
             probe_results: Vec::new(),
@@ -814,7 +1341,7 @@ fn process_node_in_epoch(
     } else {
         shared.cfg.lp.max_node_pivots.get()
     };
-    req.pivot_limit = milp_lp::solver::PivotLimit::new(chunk_pivots);
+    req.pivot_limit = lp_solver::PivotLimit::new(chunk_pivots);
     req.cutoff = cutoff;
     req.bound_policy = lp_node::BoundEvaluationPolicy::Each;
 
@@ -833,11 +1360,17 @@ fn process_node_in_epoch(
         && !shared.cfg.certified.is_on()
         && slot.state.clock.spent_raw().saturating_sub(epoch_start_raw) < slice_cap
     {
-        let mut local_pool = shared.cut_pool.clone();
+        let mut local_pool = (*shared.cut_pool).clone();
         let existing_len = shared.cut_pool.get(row_origin::PoolRef::new(0));
         let _ = existing_len;
         let round_driver = round::CutRound::new();
         let mut cut_settings = shared.cfg.cuts.to_cut_settings();
+        if shared.ctx.problem.rows().len() <= 128 {
+            cut_settings.families = cut_settings
+                .families
+                .with(cut::SeparatorSlot::StrongCg)
+                .with(cut::SeparatorSlot::Implied);
+        }
         if shared.tasks.len() > 1 {
             // Keep tree-node CGLP bounded cleanly within the worker's slice budget.
             cut_settings.cglp.stall_limit = cut_settings::Count::new(1);
@@ -939,11 +1472,19 @@ fn process_node_in_epoch(
             cause, safe_bound, ..
         } => {
             let lb = safe_bound
-                .map(|b| b.max(node.lower_bound.clone()))
+                .map(|b| {
+                    shared
+                        .ctx
+                        .cutoff_config
+                        .bound_from_safe(&b)
+                        .max(node.lower_bound.clone())
+                })
                 .unwrap_or_else(|| node.lower_bound.clone());
             let elapsed_slice = slot.state.clock.spent_raw().saturating_sub(epoch_start_raw);
             let should_pause = cause == lp_node::NodeUnsolvedCause::Cancelled
-                || (cause == lp_node::NodeUnsolvedCause::Budget && elapsed_slice >= slice_cap);
+                || (cause == lp_node::NodeUnsolvedCause::Budget
+                    && (elapsed_slice >= slice_cap
+                        || chunk_pivots < shared.cfg.lp.max_node_pivots.get()));
             if should_pause {
                 node.lower_bound = lb.clone();
                 node.basis = Some(slot.state.node_lp.save_basis(basis::WeightRetention::Keep));
@@ -957,11 +1498,35 @@ fn process_node_in_epoch(
                 ));
                 paused_node = Some(node.clone());
             } else {
-                slot.state.pending_telemetry.nodes_processed = slot
-                    .state
-                    .pending_telemetry
-                    .nodes_processed
-                    .saturating_add(1);
+                // Full-node pivot budget or numerical stop: preserve openness by branching
+                // on any unfixed integer variable or pausing back cleanly.
+                let fallback =
+                    fallback_branch_children(&shared.ctx.problem, &node, &lb, &mut slot.state);
+                if !fallback.is_empty() {
+                    spawned_nodes = fallback;
+                    slot.state.pending_telemetry.nodes_processed = slot
+                        .state
+                        .pending_telemetry
+                        .nodes_processed
+                        .saturating_add(1);
+                    slot.state.pending_telemetry.nodes_branched = slot
+                        .state
+                        .pending_telemetry
+                        .nodes_branched
+                        .saturating_add(1);
+                } else {
+                    node.lower_bound = lb.clone();
+                    node.basis = Some(slot.state.node_lp.save_basis(basis::WeightRetention::Keep));
+                    paused_task = Some(node_store::PausedTask::new(
+                        slot.state.worker_id,
+                        node.id,
+                        lb,
+                        node.depth,
+                        node.generation,
+                        node_store::PausedTaskKind::NodeLp,
+                    ));
+                    paused_node = Some(node.clone());
+                }
             }
         }
         lp_node::NodeOutcome::Optimal {
@@ -971,13 +1536,19 @@ fn process_node_in_epoch(
             ..
         } => {
             let node_lb = safe_bound
-                .map(|b| b.max(node.lower_bound.clone()))
+                .map(|b| {
+                    shared
+                        .ctx
+                        .cutoff_config
+                        .bound_from_safe(&b)
+                        .max(node.lower_bound.clone())
+                })
                 .unwrap_or_else(|| node.lower_bound.clone());
 
             let dominated = shared.incumbent_bound.as_ref().is_some_and(|inc| {
                 match shared.ctx.cutoff_config.position {
-                    milp_core::model::level::Position::Earlier => node_lb >= *inc,
-                    milp_core::model::level::Position::Last => {
+                    level::Position::Earlier => node_lb >= *inc,
+                    level::Position::Last => {
                         node_lb > *inc
                             || (node_lb == *inc && shared.ctx.problem.tie().entries().is_empty())
                     }
@@ -993,33 +1564,69 @@ fn process_node_in_epoch(
                 slot.state.pending_telemetry.nodes_pruned =
                     slot.state.pending_telemetry.nodes_pruned.saturating_add(1);
             } else {
-                let cands = {
-                    let Some(iter) = slot.state.node_lp.iterate() else {
-                        slot.state.trail.undo(trail_mark);
-                        let _ = slot.state.node_lp.undo(lp_mark);
-                        let mut out = slot.state.flush_epoch_output();
-                        if !resumed {
-                            out.completed_nodes.push(node.id);
-                        }
-                        return Ok(EpochWorkerResult {
-                            output: out,
-                            probe_results: Vec::new(),
-                            pending_sb: None,
-                            heur_delta: slot.heur_delta,
-                            dive_outcomes,
-                            paused_node: None,
-                            paused_submip: false,
-                        });
-                    };
-                    let frac_ppm = compute_fractionality_ppm(&shared.ctx.problem, &primals_approx);
-                    slot.state
-                        .pending_telemetry
-                        .record_fractionality_ppm(frac_ppm);
-                    slot.state.branch_scheduler.collect_candidates(
+                let cands_opt = {
+                    slot.state.node_lp.iterate().map(|iter| {
+                        let frac_ppm =
+                            compute_fractionality_ppm(&shared.ctx.problem, &primals_approx);
+                        slot.state
+                            .pending_telemetry
+                            .record_fractionality_ppm(frac_ppm);
+                        slot.state.branch_scheduler.collect_candidates(
+                            &shared.ctx.problem,
+                            &iter,
+                            &slot.state.trail,
+                        )
+                    })
+                };
+
+                let Some(cands) = cands_opt else {
+                    let fallback = fallback_branch_children(
                         &shared.ctx.problem,
-                        &iter,
-                        &slot.state.trail,
-                    )
+                        &node,
+                        &node_lb,
+                        &mut slot.state,
+                    );
+                    if !fallback.is_empty() {
+                        spawned_nodes = fallback;
+                        slot.state.pending_telemetry.nodes_processed = slot
+                            .state
+                            .pending_telemetry
+                            .nodes_processed
+                            .saturating_add(1);
+                        slot.state.pending_telemetry.nodes_branched = slot
+                            .state
+                            .pending_telemetry
+                            .nodes_branched
+                            .saturating_add(1);
+                    } else {
+                        node.lower_bound = node_lb.clone();
+                        paused_task = Some(node_store::PausedTask::new(
+                            slot.state.worker_id,
+                            node.id,
+                            node_lb,
+                            node.depth,
+                            node.generation,
+                            node_store::PausedTaskKind::NodeLp,
+                        ));
+                        paused_node = Some(node.clone());
+                    }
+                    slot.state.trail.undo(trail_mark);
+                    let _ = slot.state.node_lp.undo(lp_mark);
+                    let mut out = slot.state.flush_epoch_output();
+                    out.spawned_nodes = spawned_nodes;
+                    out.paused_task = paused_task;
+                    if out.paused_task.is_none() {
+                        out.completed_nodes.push(node.id);
+                    }
+                    return Ok(EpochWorkerResult {
+                        output: out,
+                        probe_results: Vec::new(),
+                        pending_sb: None,
+                        heur_delta: slot.heur_delta,
+                        dive_outcomes,
+                        paused_node,
+                        paused_submip: false,
+                    });
                 };
 
                 if cands.is_empty() {
@@ -1037,7 +1644,7 @@ fn process_node_in_epoch(
                             }
                         })
                         .collect();
-                    let (inc_opt, lazy_rows) = evaluate_candidate_with_lazy(
+                    let (inc_opt, lazy_rows, reject_reason) = evaluate_candidate_detailed(
                         shared,
                         candidate::CandidatePoint::ReducedIntegral(point::Point::new(int_vals)),
                         &mut slot.state.clock,
@@ -1079,6 +1686,17 @@ fn process_node_in_epoch(
                             .pending_telemetry
                             .nodes_processed
                             .saturating_add(1);
+                    } else if matches!(reject_reason, Some(candidate::RejectionReason::Cancelled)) {
+                        node.lower_bound = node_lb.clone();
+                        paused_task = Some(node_store::PausedTask::new(
+                            slot.state.worker_id,
+                            node.id,
+                            node_lb,
+                            node.depth,
+                            node.generation,
+                            node_store::PausedTaskKind::NodeLp,
+                        ));
+                        paused_node = Some(node.clone());
                     } else {
                         slot.state.pending_telemetry.nodes_processed = slot
                             .state
@@ -1093,7 +1711,6 @@ fn process_node_in_epoch(
                     // Optional tree heuristic at fractional node before branching.
                     if let Some(hid) = tree_heur
                         && !shared.cfg.certified.is_on()
-                        && slot.state.clock.spent_raw().saturating_sub(epoch_start_raw) < slice_cap
                         && let Some(inc) = run_tree_heuristic(
                             slot,
                             hid,
@@ -1130,7 +1747,7 @@ fn process_node_in_epoch(
                         &local_pseudocosts,
                         shared.cfg.branch.hybrid,
                     );
-                    let sb_batch = if shared.allow_shallow_sb {
+                    let sb_batch = if allow_shallow_sb || shared.allow_shallow_sb {
                         slot.state.branch_scheduler.prepare_probe_batch(
                             &shared.cfg.branch,
                             &ordered,
@@ -1142,7 +1759,7 @@ fn process_node_in_epoch(
                         Vec::new()
                     };
 
-                    if !sb_batch.is_empty() && shared.tasks.len() > 1 {
+                    if !sb_batch.is_empty() && shared.tasks.len() > 1 && allow_shallow_sb {
                         // Yield to coordinator for multi-worker parallel strong-branching epoch!
                         node.lower_bound = node_lb.clone();
                         node.basis = Some(parent_basis.clone());
@@ -1156,6 +1773,7 @@ fn process_node_in_epoch(
                         ));
                         paused_node = Some(node.clone());
                         pending_sb = Some(PendingStrongBranch {
+                            worker: slot.state.worker_id,
                             node: node.clone(),
                             ordered,
                             batch: sb_batch,
@@ -1175,23 +1793,56 @@ fn process_node_in_epoch(
                         )
                         .with_parent_basis(Some(&parent_basis))
                         .with_cutoff_and_cancel(cutoff, cancel_atomic);
-                        let choice = slot.state.branch_scheduler.select_branch(
-                            &mut slot.state.node_lp,
-                            &cands,
-                            &branch_req,
-                            &mut local_pseudocosts,
-                            &mut slot.state.clock,
-                        );
+                        let (mut choice, probes) = if cands.len() <= 1
+                            || budget.lookahead == 0
+                            || budget.max_probes == 0
+                        {
+                            (
+                                ordered.first().copied().map(|(cand, _)| {
+                                    branch::BranchChoice::Branch {
+                                        candidate: cand,
+                                        down_bound: None,
+                                        up_bound: None,
+                                    }
+                                }),
+                                0_u64,
+                            )
+                        } else {
+                            slot.state.branch_scheduler.select_branch_counted(
+                                &mut slot.state.node_lp,
+                                &cands,
+                                &branch_req,
+                                local_pseudocosts.to_mut(),
+                                &mut slot.state.clock,
+                            )
+                        };
+                        if shared.cfg.certified.is_on()
+                            && let Some(branch::BranchChoice::Fix(ref fixes)) = choice
+                            && fixes.len() > 1
+                            && let Some(first_cand) = cands.first().copied()
+                        {
+                            choice = Some(branch::BranchChoice::Branch {
+                                candidate: first_cand,
+                                down_bound: None,
+                                up_bound: None,
+                            });
+                        }
                         let sb_spent = slot.state.clock.spent_raw().saturating_sub(sb_before);
                         slot.state
                             .pending_telemetry
                             .record_phase(telemetry::Phase::StrongBranching, sb_spent);
+                        slot.state.pending_telemetry.strong_probes = slot
+                            .state
+                            .pending_telemetry
+                            .strong_probes
+                            .saturating_add(probes);
                         slot.state.pending_telemetry.nodes_processed = slot
                             .state
                             .pending_telemetry
                             .nodes_processed
                             .saturating_add(1);
 
+                        let choice = tighten_branch_choice(&shared.ctx.cutoff_config, choice);
                         spawn_from_choice(
                             choice,
                             SpawnParent {
@@ -1200,7 +1851,7 @@ fn process_node_in_epoch(
                                 parent_obj: objective_approx,
                                 parent_basis,
                             },
-                            &local_pseudocosts,
+                            local_pseudocosts.as_ref(),
                             &mut slot.state,
                             &mut spawned_nodes,
                         );
@@ -1209,11 +1860,32 @@ fn process_node_in_epoch(
             }
         }
         _ => {
-            slot.state.pending_telemetry.nodes_processed = slot
-                .state
-                .pending_telemetry
-                .nodes_processed
-                .saturating_add(1);
+            let lb = node.lower_bound.clone();
+            let fallback =
+                fallback_branch_children(&shared.ctx.problem, &node, &lb, &mut slot.state);
+            if !fallback.is_empty() {
+                spawned_nodes = fallback;
+                slot.state.pending_telemetry.nodes_processed = slot
+                    .state
+                    .pending_telemetry
+                    .nodes_processed
+                    .saturating_add(1);
+                slot.state.pending_telemetry.nodes_branched = slot
+                    .state
+                    .pending_telemetry
+                    .nodes_branched
+                    .saturating_add(1);
+            } else {
+                paused_task = Some(node_store::PausedTask::new(
+                    slot.state.worker_id,
+                    node.id,
+                    lb,
+                    node.depth,
+                    node.generation,
+                    node_store::PausedTaskKind::NodeLp,
+                ));
+                paused_node = Some(node.clone());
+            }
         }
     }
 
@@ -1225,7 +1897,7 @@ fn process_node_in_epoch(
     out.spawned_nodes = spawned_nodes;
     out.cuts = emitted_cuts;
     out.paused_task = paused_task;
-    if out.paused_task.is_none() && !resumed {
+    if out.paused_task.is_none() {
         out.completed_nodes.push(node.id);
     }
 
@@ -1268,6 +1940,27 @@ impl<'a> SpawnParent<'a> {
             parent_obj,
             parent_basis,
         }
+    }
+}
+
+/// Tightens child exact lower bounds from strong branching onto the level objective offset and
+/// integer grid step.
+#[must_use]
+pub fn tighten_branch_choice(
+    cutoff: &state::LevelCutoffConfig,
+    choice: Option<branch::BranchChoice>,
+) -> Option<branch::BranchChoice> {
+    match choice {
+        Some(branch::BranchChoice::Branch {
+            candidate,
+            down_bound,
+            up_bound,
+        }) => Some(branch::BranchChoice::Branch {
+            candidate,
+            down_bound: down_bound.map(|b| cutoff.bound_from_safe(&b)),
+            up_bound: up_bound.map(|b| cutoff.bound_from_safe(&b)),
+        }),
+        other => other,
     }
 }
 
@@ -1395,29 +2088,22 @@ fn sync_worker_cuts(
     shared: &EpochSharedInput,
     lineage: &space_node::Lineage,
 ) -> Result<(), executive::ExecutiveError> {
-    let mut needs_rebuild = false;
-    for &(rref, _) in &shared.shared_cuts {
-        if slot.local_cut_refs.contains(&rref) {
-            needs_rebuild = true;
-            break;
-        }
-    }
-    if needs_rebuild {
-        let lp_opts = shared.cfg.lp.to_lp_options();
-        slot.state.node_lp = lp_node::NodeLp::new(Arc::clone(&shared.ctx.problem), lp_opts)?;
+    if !slot.local_cut_refs.is_empty() {
+        let local_refs: Vec<row_origin::RowRef> = slot.local_cut_refs.iter().copied().collect();
+        let _ = slot.state.node_lp.forget_deactivated_cuts(&local_refs);
         slot.local_cut_refs.clear();
+    }
+    if shared.cuts_rev != 0 && slot.synced_cuts_rev == shared.cuts_rev {
+        return Ok(());
     }
 
     let mut to_deactivate = Vec::new();
-    let mut active_set = BTreeSet::new();
     for ac in slot.state.node_lp.active_cuts_list() {
         let keep = !slot.local_cut_refs.contains(&ac.row_ref)
             && ac.validity.reach().holds_at(shared.ctx.active_level)
             && ac.validity.holds_along(lineage);
         if !keep {
             to_deactivate.push(ac.row_ref);
-        } else {
-            active_set.insert(ac.row_ref);
         }
     }
     if !to_deactivate.is_empty() {
@@ -1425,7 +2111,7 @@ fn sync_worker_cuts(
     }
 
     let mut to_reactivate = Vec::new();
-    for (rref, cut) in &shared.shared_cuts {
+    for (rref, cut) in shared.shared_cuts.iter() {
         if !cut.validity().reach().holds_at(shared.ctx.active_level)
             || !cut.validity().holds_along(lineage)
         {
@@ -1445,8 +2131,61 @@ fn sync_worker_cuts(
     if !to_reactivate.is_empty() {
         let _ = slot.state.node_lp.reactivate_cuts(&to_reactivate);
     }
+    slot.synced_cuts_rev = shared.cuts_rev;
 
     Ok(())
+}
+
+fn evaluate_heuristic_candidate(
+    slot: &mut WorkerSlot,
+    shared: &EpochSharedInput,
+    phase: telemetry::Phase,
+    cand: candidate::CandidatePoint,
+    cancel_atomic: Option<&std::sync::atomic::AtomicBool>,
+) -> (Option<state::IncumbentState>, u64) {
+    let before = slot.state.clock.spent_raw();
+    let inc = evaluate_candidate(shared, cand, &mut slot.state.clock, cancel_atomic);
+    let eval_spent = slot.state.clock.spent_raw().saturating_sub(before);
+    slot.state
+        .pending_telemetry
+        .record_heur_lp(phase, eval_spent);
+
+    (inc, eval_spent)
+}
+
+fn finish_lp_free_tree_heuristic(
+    slot: &mut WorkerSlot,
+    shared: &EpochSharedInput,
+    hid: manager::HeuristicId,
+    (out, spent, lp_raw): (lp_free::LpFreeOutcome, u64, u64),
+    cancel_atomic: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<state::IncumbentState> {
+    slot.state
+        .pending_telemetry
+        .record_phase(telemetry::Phase::TreeHeuristics, spent);
+    let mut eval_spent = 0_u64;
+    let mut found = None;
+    if let lp_free::LpFreeOutcome::Candidate(cand) = out {
+        let (inc, ev) = evaluate_heuristic_candidate(
+            slot,
+            shared,
+            telemetry::Phase::TreeHeuristics,
+            cand,
+            cancel_atomic,
+        );
+        found = inc;
+        eval_spent = ev;
+    }
+    let h_out = if found.is_some() {
+        manager::HeuristicOutcome::FoundIncumbent
+    } else {
+        manager::HeuristicOutcome::NoProgress
+    };
+    if let Some(dst) = slot.heur_delta.ledgers.get_mut(hid.index()) {
+        dst.record(spent.saturating_add(eval_spent), lp_raw, h_out);
+    }
+
+    found
 }
 
 fn run_tree_heuristic(
@@ -1460,9 +2199,8 @@ fn run_tree_heuristic(
 ) -> Option<state::IncumbentState> {
     let cancel_atomic = shared.cancel.as_ref().map(clock::CancelToken::as_atomic);
     let bounds = slot.state.trail.all_bounds().to_vec();
-    let mut local_mgr = manager::HeuristicManager::new();
     let lp_raw = shared.telemetry.node_lp_raw();
-    let budget = local_mgr.budget_cap(
+    let budget = shared.heur_mgr.budget_cap(
         hid,
         &shared.telemetry,
         shared.cfg.work.grain.get(),
@@ -1480,26 +2218,40 @@ fn run_tree_heuristic(
                 relaxed,
             )
             .with_cancel(cancel_atomic);
-            let (spent, _, out) =
-                local_mgr.execute_metered(hid, &mut slot.state.clock, budget, lp_raw, |frame| {
-                    let res = lp_free::Rounding::new().run(&rreq, frame);
-                    let h = match &res {
-                        lp_free::LpFreeOutcome::Candidate(_) => {
-                            manager::HeuristicOutcome::ProducedCandidate
-                        }
-                        _ => manager::HeuristicOutcome::NoProgress,
-                    };
-                    (h, res)
-                });
-            slot.state
-                .pending_telemetry
-                .record_phase(telemetry::Phase::TreeHeuristics, spent);
-            if let lp_free::LpFreeOutcome::Candidate(cand) = out {
-                found = evaluate_candidate(shared, cand, &mut slot.state.clock, cancel_atomic);
-            }
+            let mut frame = slot.state.clock.push_frame(budget);
+            let out = lp_free::Rounding::new().run(&rreq, &mut frame);
+            let spent = frame.finish();
+            found = finish_lp_free_tree_heuristic(
+                slot,
+                shared,
+                hid,
+                (out, spent, lp_raw),
+                cancel_atomic,
+            );
+        }
+        manager::HeuristicId::ShiftPropagate => {
+            let sreq = lp_free::ShiftRequest::new(
+                &shared.ctx.problem,
+                &shared.ctx.structure,
+                shared.ctx.active_level,
+                &bounds,
+                relaxed,
+                shared.cfg.dive.rapid_starts,
+            )
+            .with_cancel(cancel_atomic);
+            let mut frame = slot.state.clock.push_frame(budget.min(65_536));
+            let out = lp_free::ShiftPropagate::new().run(&sreq, &mut frame);
+            let spent = frame.finish();
+            found = finish_lp_free_tree_heuristic(
+                slot,
+                shared,
+                hid,
+                (out, spent, lp_raw),
+                cancel_atomic,
+            );
         }
         manager::HeuristicId::Diving => {
-            let strategy = diving::DiveStrategy::Fractional;
+            let strategy = shared.dive_strategy;
             let dreq = diving::DiveRequest::new(
                 &shared.ctx.problem,
                 &shared.ctx.structure,
@@ -1509,55 +2261,184 @@ fn run_tree_heuristic(
                 &shared.cfg.dive,
             )
             .with_guidance(
-                shared.root_primals.as_deref(),
-                shared.incumbent_values.as_deref(),
+                shared.root_primals.as_deref().map(Vec::as_slice),
+                shared.incumbent_values.as_deref().map(Vec::as_slice),
                 Some(&shared.pseudocosts),
             )
             .with_cutoff_and_cancel(cutoff, cancel_atomic);
-            let (spent, _, out) =
-                local_mgr.execute_metered(hid, &mut slot.state.clock, budget, lp_raw, |frame| {
-                    let res = diving::DivingDriver::new().run(
-                        &dreq,
-                        &mut slot.state.node_lp,
-                        Some(parent_basis),
-                        frame,
-                    );
-                    let h = match &res {
-                        diving::DiveOutcome::Candidate(_) => {
-                            manager::HeuristicOutcome::ProducedCandidate
-                        }
-                        _ => manager::HeuristicOutcome::NoProgress,
-                    };
-                    (h, res)
-                });
+            let mut frame = slot.state.clock.push_frame(budget);
+            let out = diving::DivingDriver::new().run(
+                &dreq,
+                &mut slot.state.node_lp,
+                Some(parent_basis),
+                &mut frame,
+            );
+            let spent = frame.finish();
             slot.state
                 .pending_telemetry
                 .record_heur_lp(telemetry::Phase::TreeHeuristics, spent);
             let mut ok = false;
+            let mut eval_spent = 0_u64;
             if let diving::DiveOutcome::Candidate(cand) = out {
-                found = evaluate_candidate(shared, cand, &mut slot.state.clock, cancel_atomic);
+                let (inc, ev) = evaluate_heuristic_candidate(
+                    slot,
+                    shared,
+                    telemetry::Phase::TreeHeuristics,
+                    cand,
+                    cancel_atomic,
+                );
+                found = inc;
+                eval_spent = ev;
                 ok = found.is_some();
             }
-            dive_outcomes.push((strategy, spent, ok));
+            let total_spent = spent.saturating_add(eval_spent);
+            let h_out = if ok {
+                manager::HeuristicOutcome::FoundIncumbent
+            } else {
+                manager::HeuristicOutcome::NoProgress
+            };
+            if let Some(dst) = slot.heur_delta.ledgers.get_mut(hid.index()) {
+                dst.record(total_spent, lp_raw, h_out);
+            }
+            dive_outcomes.push((strategy, total_spent, ok));
+        }
+        manager::HeuristicId::CutoffJump => {
+            let inc_vals = shared.incumbent_values.as_deref()?;
+            let seed: Vec<i64> = bounds
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    inc_vals
+                        .get(i)
+                        .copied()
+                        .unwrap_or(b.lower())
+                        .clamp(b.lower(), b.upper())
+                })
+                .collect();
+            let jcfg = lp_free::JumpConfig::default();
+            let mut jreq = lp_free::JumpRequest::new(
+                &shared.ctx.problem,
+                shared.ctx.active_level,
+                &bounds,
+                &seed,
+                jcfg,
+            )
+            .with_cancel(cancel_atomic);
+            if let Some(c) = cutoff {
+                jreq = jreq.with_cutoff(i128::from(c));
+            }
+            let mut frame = slot.state.clock.push_frame(budget);
+            let out = lp_free::CutoffJump::new().run(&jreq, &mut slot.state.rng, &mut frame);
+            let spent = frame.finish();
+            found = finish_lp_free_tree_heuristic(
+                slot,
+                shared,
+                hid,
+                (out, spent, lp_raw),
+                cancel_atomic,
+            );
+        }
+        manager::HeuristicId::FeasibilityJump => {
+            let seed: Vec<i64> = bounds
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    let rv = relaxed.get(i).copied().unwrap_or(0.0);
+                    round_clamped_i64(rv).clamp(b.lower(), b.upper())
+                })
+                .collect();
+            let nnz: u64 = shared
+                .ctx
+                .problem
+                .rows()
+                .iter()
+                .map(|(_, row)| u64::try_from(row.terms().len()).unwrap_or(0))
+                .sum::<u64>()
+                .max(1);
+            let jcfg = lp_free::JumpConfig {
+                idle_limit: nnz.saturating_mul(32).clamp(131_072, 1_048_576),
+                sample: 25,
+                ..lp_free::JumpConfig::default()
+            };
+            let jreq = lp_free::JumpRequest::new(
+                &shared.ctx.problem,
+                shared.ctx.active_level,
+                &bounds,
+                &seed,
+                jcfg,
+            )
+            .with_cancel(cancel_atomic);
+            let jump_cap = budget
+                .max(shared.cfg.work.grain.get().saturating_mul(64))
+                .min(1_048_576);
+            let mut frame = slot.state.clock.push_frame(jump_cap);
+            let out = lp_free::FeasibilityJump::new().run(&jreq, &mut slot.state.rng, &mut frame);
+            let spent = frame.finish();
+            found = finish_lp_free_tree_heuristic(
+                slot,
+                shared,
+                hid,
+                (out, spent, lp_raw),
+                cancel_atomic,
+            );
+        }
+        manager::HeuristicId::Breakout => {
+            let seed: Vec<i64> = bounds
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    let rv = relaxed.get(i).copied().unwrap_or(0.0);
+                    round_clamped_i64(rv).clamp(b.lower(), b.upper())
+                })
+                .collect();
+            let breq = lp_free::BreakoutRequest::new(
+                &shared.ctx.problem,
+                shared.ctx.active_level,
+                &bounds,
+                &seed,
+            )
+            .with_cancel(cancel_atomic);
+            let mut frame = slot.state.clock.push_frame(budget);
+            let out = lp_free::Breakout::new().run(&breq, &mut slot.state.rng, &mut frame);
+            let spent = frame.finish();
+            found = finish_lp_free_tree_heuristic(
+                slot,
+                shared,
+                hid,
+                (out, spent, lp_raw),
+                cancel_atomic,
+            );
         }
         _ => {}
-    }
-
-    if let Some(dst) = slot.heur_delta.ledgers.get_mut(hid.index()) {
-        *dst = *local_mgr.ledger(hid);
     }
 
     found
 }
 
-/// Evaluates a candidate through [`candidate::CandidateEvaluator`] and returns both any
-/// accepted [`state::IncumbentState`] and any globally valid lazy rows separated during evaluation.
-pub fn evaluate_candidate_with_lazy(
+fn evaluate_candidate_detailed(
     shared: &EpochSharedInput,
     cand: candidate::CandidatePoint,
     work_clock: &mut clock::WorkClock,
     cancel_atomic: Option<&std::sync::atomic::AtomicBool>,
-) -> (Option<state::IncumbentState>, Vec<(lazy::Id, row::Row)>) {
+) -> (
+    Option<state::IncumbentState>,
+    Vec<(lazy::Id, row::Row)>,
+    Option<candidate::RejectionReason>,
+) {
+    evaluate_candidate_with_limit(shared, cand, None, work_clock, cancel_atomic)
+}
+
+fn evaluate_candidate_with_limit(
+    shared: &EpochSharedInput,
+    cand: candidate::CandidatePoint,
+    pivot_limit: Option<lp_solver::PivotLimit>,
+    work_clock: &mut clock::WorkClock,
+    cancel_atomic: Option<&std::sync::atomic::AtomicBool>,
+) -> (
+    Option<state::IncumbentState>,
+    Vec<(lazy::Id, row::Row)>,
+    Option<candidate::RejectionReason>,
+) {
     let mut eval_ctx = candidate::EvaluationContext::new(
         &shared.ctx.original_problem,
         &shared.ctx.postsolve,
@@ -1565,15 +2446,12 @@ pub fn evaluate_candidate_with_lazy(
     )
     .with_held(&shared.ctx.held_limits)
     .with_cancel(cancel_atomic);
+    eval_ctx.pivot_limit = pivot_limit;
     if let (Some(rm), Some(rs)) = (&shared.ctx.raw_model, &shared.ctx.rescale) {
         eval_ctx = eval_ctx.with_raw(rm, rs);
     }
     if let Some(inc) = &shared.incumbent_bound {
-        let rule = match shared.ctx.cutoff_config.position {
-            milp_core::model::level::Position::Earlier => candidate::CutoffRule::AtMost,
-            milp_core::model::level::Position::Last => candidate::CutoffRule::AtMost,
-        };
-        eval_ctx = eval_ctx.with_cutoff(inc.clone(), rule);
+        eval_ctx = eval_ctx.with_cutoff(inc.clone(), candidate::CutoffRule::AtMost);
     }
     match candidate::CandidateEvaluator::new().evaluate(&eval_ctx, cand, work_clock) {
         candidate::EvaluationOutcome::Accepted {
@@ -1585,11 +2463,25 @@ pub fn evaluate_candidate_with_lazy(
                 acc,
             )),
             separated_lazy_rows,
+            None,
         ),
         candidate::EvaluationOutcome::Rejected {
-            violated_lazy_rows, ..
-        } => (None, violated_lazy_rows),
+            reason,
+            violated_lazy_rows,
+        } => (None, violated_lazy_rows, Some(reason)),
     }
+}
+
+/// Evaluates a candidate through [`candidate::CandidateEvaluator`] and returns both any
+/// accepted [`state::IncumbentState`] and any globally valid lazy rows separated during evaluation.
+pub fn evaluate_candidate_with_lazy(
+    shared: &EpochSharedInput,
+    cand: candidate::CandidatePoint,
+    work_clock: &mut clock::WorkClock,
+    cancel_atomic: Option<&std::sync::atomic::AtomicBool>,
+) -> (Option<state::IncumbentState>, Vec<(lazy::Id, row::Row)>) {
+    let (inc, rows, _) = evaluate_candidate_detailed(shared, cand, work_clock, cancel_atomic);
+    (inc, rows)
 }
 
 /// Evaluates a candidate through [`candidate::CandidateEvaluator`] and builds [`state::IncumbentState`]
@@ -1726,24 +2618,95 @@ fn compute_fractionality_ppm(problem: &problem::MipProblem, primals: &[f64]) -> 
     frac.saturating_mul(telemetry::PPM_SCALE) / total
 }
 
+fn fallback_branch_children(
+    problem: &problem::MipProblem,
+    node: &node_store::NodeRecord,
+    node_lb: &number::Rational,
+    worker: &mut state::WorkerState,
+) -> Vec<node_store::NodeRecord> {
+    for (col_id, col_def) in problem.columns().iter() {
+        if col_def.integrality() != column::Integrality::Integer {
+            continue;
+        }
+        let Some(b) = worker.trail.bounds(col_id) else {
+            continue;
+        };
+        if b.is_fixed() {
+            continue;
+        }
+        let sum = i128::from(b.lower()).saturating_add(i128::from(b.upper()));
+        let mid_i128 = sum.div_euclid(2);
+        let below = i64::try_from(mid_i128)
+            .unwrap_or(b.lower())
+            .clamp(b.lower(), b.upper().saturating_sub(1));
+        let next_depth = node.depth.saturating_add(1);
+        let mut children = Vec::with_capacity(2);
+
+        let mut down_deltas = node.deltas.clone();
+        down_deltas.push(node_store::NodeBoundDelta::new(
+            col_id,
+            domain::Side::Upper,
+            below,
+        ));
+        let down_id = worker.node_allocator.next_id();
+        let down_lin = node
+            .lineage
+            .child(down_id.to_space_node_id(u32::from(node.generation)));
+        children.push(node_store::NodeRecord::new(
+            down_id,
+            node_lb.clone(),
+            node.estimate,
+            next_depth,
+            node.generation,
+            down_lin,
+            down_deltas,
+        ));
+
+        if let Some(up_val) = below.checked_add(1) {
+            let mut up_deltas = node.deltas.clone();
+            up_deltas.push(node_store::NodeBoundDelta::new(
+                col_id,
+                domain::Side::Lower,
+                up_val,
+            ));
+            let up_id = worker.node_allocator.next_id();
+            let up_lin = node
+                .lineage
+                .child(up_id.to_space_node_id(u32::from(node.generation)));
+            children.push(node_store::NodeRecord::new(
+                up_id,
+                node_lb.clone(),
+                node.estimate,
+                next_depth,
+                node.generation,
+                up_lin,
+                up_deltas,
+            ));
+        }
+
+        return children;
+    }
+
+    Vec::new()
+}
+
 fn round_clamped_i64(val: f64) -> i64 {
     if !val.is_finite() {
         return 0;
     }
-    let r = val.round();
-    if r <= (i64::MIN as f64) {
-        i64::MIN
-    } else if r >= (i64::MAX as f64) {
-        i64::MAX
-    } else {
-        r as i64
-    }
+    val.round().to_i64().unwrap_or_else(|| {
+        if val.is_sign_negative() {
+            i64::MIN
+        } else {
+            i64::MAX
+        }
+    })
 }
 
 const fn submip_kind_to_heur_id(kind: submip::SubMipKind) -> manager::HeuristicId {
     match kind {
         submip::SubMipKind::Rins => manager::HeuristicId::Rins,
-        submip::SubMipKind::Rens => manager::HeuristicId::Rens,
+        submip::SubMipKind::Rens | submip::SubMipKind::Fixing => manager::HeuristicId::Rens,
         submip::SubMipKind::LocalBranching => manager::HeuristicId::LocalBranching,
         submip::SubMipKind::Proximity => manager::HeuristicId::Proximity,
     }

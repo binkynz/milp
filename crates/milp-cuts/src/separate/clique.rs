@@ -246,6 +246,9 @@ pub fn separate(
         let mut sum = separate::literal_value(u, env.point) + separate::literal_value(v, env.point);
 
         for &(cand, cand_val) in &candidates {
+            if env.is_cancelled() || work >= env.budget {
+                break;
+            }
             if cand == u || cand == v {
                 continue;
             }

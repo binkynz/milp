@@ -3,10 +3,10 @@
 use std::sync::atomic::AtomicBool;
 
 use num_bigint::BigInt;
-use num_traits::One as _;
+use num_traits::{One as _, Signed as _};
 
 use milp_core::certificate::proof;
-use milp_core::model::value as model_value;
+use milp_core::model::{column as model_col, value as model_value};
 use milp_core::space::validity;
 use milp_core::{clock, invariant as core_invariant};
 use milp_exact::number;
@@ -53,11 +53,14 @@ impl node::NodeLp {
                 &self.lineage,
                 &self.engine_to_problem_row,
                 raw,
+                request.collect_reduced_costs,
             )
         };
         let after = self.engine.counters();
         solver::record_counters(clock, before, after);
-        self.loaded_basis = None;
+        if after.pivots != before.pivots {
+            self.loaded_basis = None;
+        }
 
         classified
     }
@@ -70,6 +73,7 @@ fn classify_outcome_parts(
     lineage: &milp_core::space::node::Lineage,
     engine_to_problem_row: &std::collections::BTreeMap<simplex_row::Id, milp_core::model::row::Id>,
     raw: simplex_outcome::Outcome<'_>,
+    collect_rc: node::CollectReducedCosts,
 ) -> Result<node::NodeOutcome, node::NodeError> {
     match raw {
         simplex_outcome::Outcome::Optimal(view) => {
@@ -84,12 +88,38 @@ fn classify_outcome_parts(
                 .iter()
                 .map(|&col_id| view.value(col_id).unwrap_or(0.0))
                 .collect();
+            let mut reduced_costs = Vec::new();
+            if collect_rc == node::CollectReducedCosts::Yes && safe_bound.is_some() {
+                for (col_id, col_def) in problem.columns().iter() {
+                    if col_def.integrality() != model_col::Integrality::Integer {
+                        continue;
+                    }
+                    let Some(eng_col) = ids.column(col_id) else {
+                        continue;
+                    };
+                    if let Ok(Some(red)) = view.safe_reduced_cost(eng_col) {
+                        let rc = number::Rational::from_value(red.value());
+                        let br = rc.to_big_rational();
+                        let anchored = if br.is_positive() {
+                            col_def.lower().finite().is_some()
+                        } else if br.is_negative() {
+                            col_def.upper().finite().is_some()
+                        } else {
+                            false
+                        };
+                        if anchored {
+                            reduced_costs.push(node::SafeReducedCost::new(col_id, rc));
+                        }
+                    }
+                }
+            }
 
             Ok(node::NodeOutcome::Optimal {
                 objective_approx,
                 safe_bound,
                 safe_value,
                 primals_approx,
+                reduced_costs,
             })
         }
         simplex_outcome::Outcome::Infeasible(farkas) => {

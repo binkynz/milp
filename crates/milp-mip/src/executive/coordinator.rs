@@ -7,21 +7,23 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use milp_core::certificate::proof;
-use milp_core::model::{column, level, problem};
-use milp_core::space::{acceptor, hold as hold_alias, lazy, node as space_node, point};
-use milp_core::{clock, domain, exec, invariant, raw, row_origin, scale};
-use milp_cuts::{cut, round};
-use milp_exact::number;
-use milp_lp::{basis, node as lp_node, solver as lp_solver};
-use milp_presolve::{outcome as presolve_outcome, postsolve, primal, scheduler as presolve_sched};
 use num_bigint::BigInt;
 use num_traits::{One as _, ToPrimitive as _, Zero as _};
 
+use milp_core::certificate::proof;
+use milp_core::model::{column, level, problem};
+use milp_core::space::{acceptor, hold as hold_alias, lazy, node as space_node, point, solution};
+use milp_core::{clock, domain, exec, invariant, raw, row_origin, scale};
+use milp_cuts::{cut, pool, round, scheduler};
+use milp_exact::number;
+use milp_lp::{basis, node as lp_node, propagation, solver as lp_solver, structure};
+use milp_presolve::{outcome as presolve_outcome, postsolve, primal, scheduler as presolve_sched};
+
 use crate::config::types;
 use crate::executive::{epoch, pure_lp, restart};
-use crate::heur::{diving, manager, submip};
-use crate::search::{branch, node_store, state};
+use crate::heur::{diving, lp_free, manager, submip};
+use crate::lex::holds;
+use crate::search::{branch, conflict, node_store, state};
 use crate::{candidate, config, executive, telemetry};
 
 #[cfg(feature = "vipr")]
@@ -50,6 +52,8 @@ pub struct CoordinatorSpec {
     pub initial_basis: Option<basis::BasisSnapshot>,
     /// Optional warm-start crossover snapshot from an earlier level.
     pub initial_crossover: Option<basis::CrossoverSnapshot>,
+    /// Optional outer lexicographic [`holds::HoldTable`] for `After(k)` validity filtering.
+    pub hold_table: Option<holds::HoldTable>,
 }
 
 impl CoordinatorSpec {
@@ -72,7 +76,15 @@ impl CoordinatorSpec {
             solve_id,
             initial_basis: req.initial_basis.clone(),
             initial_crossover: req.initial_crossover,
+            hold_table: None,
         }
+    }
+
+    /// Attaches an outer lexicographic [`holds::HoldTable`] for `After(k)` validity filtering.
+    #[must_use]
+    pub fn with_hold_table(mut self, hold_table: holds::HoldTable) -> Self {
+        self.hold_table = Some(hold_table);
+        self
     }
 }
 
@@ -92,6 +104,74 @@ impl<'a> CoordinatorRuntime<'a> {
     }
 }
 
+struct SharedArcCache {
+    root_primals: Option<Arc<Vec<f64>>>,
+    incumbent_rank: Option<solution::Rank>,
+    incumbent_values: Option<Arc<Vec<i64>>>,
+    global_fixings: Arc<Vec<state::GlobalFixing>>,
+    shared_cuts: Arc<Vec<(row_origin::RowRef, cut::Cut)>>,
+    cut_pool: Arc<pool::CutPool>,
+    conflict_clauses: Arc<conflict::ConflictClauseStore>,
+    pseudocosts: Arc<branch::PseudocostTable>,
+    cuts_rev: u64,
+}
+
+impl SharedArcCache {
+    fn new(shared: &state::SharedState) -> Self {
+        Self {
+            root_primals: None,
+            incumbent_rank: None,
+            incumbent_values: None,
+            global_fixings: Arc::new(shared.global_fixings.clone()),
+            shared_cuts: Arc::new(Vec::new()),
+            cut_pool: Arc::new(shared.cut_pool.clone()),
+            conflict_clauses: Arc::new(shared.conflict_clauses.clone()),
+            pseudocosts: Arc::new(shared.pseudocosts.clone()),
+            cuts_rev: 1,
+        }
+    }
+
+    fn refresh_cuts(&mut self, shared: &state::SharedState, active_level: level::Id) {
+        let cuts: Vec<(row_origin::RowRef, cut::Cut)> = shared
+            .cut_pool
+            .cuts_valid_at(active_level, None)
+            .into_iter()
+            .map(|(rref, c)| (rref, c.clone()))
+            .collect();
+        self.shared_cuts = Arc::new(cuts);
+        self.cut_pool = Arc::new(shared.cut_pool.clone());
+        self.cuts_rev = self.cuts_rev.saturating_add(1);
+    }
+
+    fn refresh_clauses(&mut self, shared: &state::SharedState) {
+        self.conflict_clauses = Arc::new(shared.conflict_clauses.clone());
+    }
+
+    fn refresh_pseudocosts(&mut self, shared: &state::SharedState) {
+        self.pseudocosts = Arc::new(shared.pseudocosts.clone());
+    }
+
+    fn refresh_fixings(&mut self, shared: &state::SharedState) {
+        self.global_fixings = Arc::new(shared.global_fixings.clone());
+    }
+
+    fn clear_on_root_restart(&mut self, shared: &state::SharedState, active_level: level::Id) {
+        self.root_primals = None;
+        self.incumbent_rank = None;
+        self.incumbent_values = None;
+        self.refresh_fixings(shared);
+        self.refresh_cuts(shared, active_level);
+        self.refresh_clauses(shared);
+        self.refresh_pseudocosts(shared);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeferredRootStage {
+    Pending,
+    Done,
+}
+
 struct CoordinatorState {
     ctx: Arc<state::LevelContext>,
     shared: state::SharedState,
@@ -102,6 +182,8 @@ struct CoordinatorState {
     root_primals: Option<Vec<f64>>,
     root_basis: Option<basis::BasisSnapshot>,
     root_crossover: Option<basis::CrossoverSnapshot>,
+    root_reduced_costs: Option<state::SafeReducedCostTable>,
+    arc_cache: SharedArcCache,
     paused_nodes: BTreeMap<clock::WorkerId, node_store::NodeRecord>,
     pending_sb: Option<epoch::PendingStrongBranch>,
     verified_ray: Option<proof::Ray>,
@@ -110,6 +192,7 @@ struct CoordinatorState {
     restarts_done: u16,
     last_restart_nodes: u64,
     next_heur_idx: usize,
+    deferred_root: DeferredRootStage,
     #[cfg(feature = "vipr")]
     vipr_recorder: Option<vipr::ViprRecorder>,
     #[cfg(feature = "vipr")]
@@ -217,6 +300,9 @@ impl EpochCoordinator {
             spec.active_level,
             spec.held_limits.clone(),
         );
+        if let Some(ref ht) = spec.hold_table {
+            ctx = ctx.with_holds(&structure_store, ht);
+        }
         if let (Some(rm), Some(rs)) = (&spec.raw_model, &spec.rescale) {
             ctx = ctx.with_raw(Arc::clone(rm), Arc::clone(rs));
         }
@@ -233,6 +319,7 @@ impl EpochCoordinator {
 
         let slots = build_worker_slots(&ctx_arc, num_workers, 0, &spec.cfg)?;
 
+        let arc_cache = SharedArcCache::new(&shared);
         let mut coord_state = CoordinatorState {
             ctx: ctx_arc,
             shared,
@@ -243,6 +330,8 @@ impl EpochCoordinator {
             root_primals: None,
             root_basis: None,
             root_crossover: None,
+            root_reduced_costs: None,
+            arc_cache,
             paused_nodes: BTreeMap::new(),
             pending_sb: None,
             verified_ray: None,
@@ -251,6 +340,7 @@ impl EpochCoordinator {
             restarts_done: 0,
             last_restart_nodes: 0,
             next_heur_idx: 0,
+            deferred_root: DeferredRootStage::Pending,
             #[cfg(feature = "vipr")]
             vipr_recorder,
             #[cfg(feature = "vipr")]
@@ -286,6 +376,20 @@ impl EpochCoordinator {
             Vec::new(),
         );
 
+        let pre_lp_inc = if !spec.cfg.certified.is_on()
+            && !is_cancelled_atomic(cancel_atomic)
+            && is_large_mip(&st.ctx.problem)
+            && (spec.cfg.dive.rapid.is_on() || spec.cfg.dive.lp_jump.is_on())
+        {
+            self.run_pre_lp_first_point(spec, st, cancel_atomic)?
+        } else {
+            None
+        };
+        if let Some(inc) = pre_lp_inc {
+            st.shared.offer_incumbent(inc);
+            refresh_after_incumbent(spec, st);
+        }
+
         let root_lp_result = {
             let slot_arc = st.slots.first().ok_or_else(|| {
                 executive::ExecutiveError::Invariant(invariant::Error::new(
@@ -304,7 +408,7 @@ impl EpochCoordinator {
 
             if !spec.cfg.certified.is_on()
                 && slot.state.propagate_activity(&st.ctx, 65_536, 0)
-                    == milp_lp::propagation::activity::PropagationVerdict::Empty
+                    == propagation::activity::PropagationVerdict::Empty
             {
                 let out = slot.state.flush_epoch_output();
                 st.shared
@@ -316,15 +420,48 @@ impl EpochCoordinator {
                 )));
             }
 
-            let mut req = lp_node::NodeSolveRequest::default();
-            req.pivot_limit = milp_lp::solver::PivotLimit::new(spec.cfg.lp.max_node_pivots.get());
-            req.bound_policy = lp_node::BoundEvaluationPolicy::Each;
+            const ROOT_LP_CHUNK_PIVOTS: u32 = 256;
+            let lp_cutoff = st
+                .shared
+                .incumbent_objective()
+                .and_then(|inc| st.ctx.cutoff_config.safe_lp_cutoff(inc));
             let lp_before = slot.state.clock.spent_raw();
-            let outcome = {
-                let s = &mut slot.state;
-                s.node_lp
-                    .solve_with_cancel(req, &mut s.clock, cancel_atomic)?
+            let mut pivots_rem = spec.cfg.lp.max_node_pivots.get();
+            let mut outcome = loop {
+                let step_pivots = pivots_rem.min(ROOT_LP_CHUNK_PIVOTS);
+                let mut req = lp_node::NodeSolveRequest::default();
+                req.pivot_limit = lp_solver::PivotLimit::new(step_pivots);
+                req.cutoff = lp_cutoff;
+                req.bound_policy = lp_node::BoundEvaluationPolicy::Each;
+                if spec.cfg.cuts.root_fixing.is_on() && !spec.cfg.certified.is_on() {
+                    req.collect_reduced_costs = lp_node::CollectReducedCosts::Yes;
+                }
+                let step_out = {
+                    let s = &mut slot.state;
+                    s.node_lp
+                        .solve_with_cancel(req, &mut s.clock, cancel_atomic)?
+                };
+                pivots_rem = pivots_rem.saturating_sub(step_pivots);
+                let spent_total = st
+                    .shared
+                    .telemetry
+                    .total_raw()
+                    .saturating_add(slot.state.clock.spent_raw());
+                let stop_now = pivots_rem == 0
+                    || is_cancelled_atomic(cancel_atomic)
+                    || spec.cfg.work.work_limit.is_some_and(|l| spent_total >= l);
+                if !matches!(
+                    step_out,
+                    lp_node::NodeOutcome::Unsolved {
+                        cause: lp_node::NodeUnsolvedCause::Budget,
+                        ..
+                    }
+                ) || stop_now
+                {
+                    break step_out;
+                }
             };
+            let _ = &mut outcome;
             let lp_spent = slot.state.clock.spent_raw().saturating_sub(lp_before);
             slot.state
                 .pending_telemetry
@@ -373,12 +510,19 @@ impl EpochCoordinator {
             }
             lp_node::NodeOutcome::Optimal {
                 objective_approx,
-                mut safe_bound,
+                safe_bound,
                 primals_approx,
+                reduced_costs,
                 ..
             } => {
-                st.root_primals = Some(primals_approx.clone());
-                if let Some(ref sb) = safe_bound {
+                let mut tightened_sb = safe_bound
+                    .as_ref()
+                    .map(|sb| st.ctx.cutoff_config.bound_from_safe(sb));
+                set_root_primals(st, Some(primals_approx.clone()));
+                if spec.cfg.cuts.root_fixing.is_on() && !spec.cfg.certified.is_on() {
+                    record_root_reduced_costs(spec, st, safe_bound.as_ref(), &reduced_costs);
+                }
+                if let Some(ref sb) = tightened_sb {
                     st.shared.telemetry.set_root_dual_bound(sb.clone());
                     root_node.lower_bound = sb.clone();
                 } else {
@@ -391,6 +535,16 @@ impl EpochCoordinator {
                     )? {
                         match ray_check {
                             RootRayCheck::Infeasible => {
+                                #[cfg(feature = "vipr")]
+                                if let Some(rec) = &mut st.vipr_recorder {
+                                    record_exact_leaf_vipr(
+                                        rec,
+                                        &st.ctx.problem,
+                                        st.ctx.active_level,
+                                        node_store::NodeId::ROOT,
+                                        &[],
+                                    )?;
+                                }
                                 let out = flush_main_slot(&st.slots);
                                 st.shared
                                     .commit_epoch_barrier(vec![out], &st.ctx, &spec.cfg);
@@ -410,7 +564,7 @@ impl EpochCoordinator {
 
                 #[cfg(feature = "vipr")]
                 if let Some(rec) = &mut st.vipr_recorder
-                    && safe_bound.is_some()
+                    && tightened_sb.is_some()
                 {
                     let claim = record_exact_leaf_vipr(
                         rec,
@@ -455,8 +609,7 @@ impl EpochCoordinator {
                         clock::WorkerId::MAIN,
                         spec.cfg.work.family_weights(),
                     );
-                    let shared_snap =
-                        make_shared_input(spec, st, Vec::new(), false, runtime.cancel);
+                    let shared_snap = make_shared_input(spec, st, false, runtime.cancel);
                     let (inc_opt, lazy_rows) = epoch::evaluate_candidate_with_lazy(
                         &shared_snap,
                         candidate::CandidatePoint::ReducedIntegral(point::Point::new(int_vals)),
@@ -472,6 +625,7 @@ impl EpochCoordinator {
                             }
                         }
                         st.shared.offer_incumbent(inc);
+                        refresh_after_incumbent(spec, st);
                         if st.verified_ray.is_some() {
                             let out = flush_main_slot(&st.slots);
                             st.shared
@@ -487,7 +641,7 @@ impl EpochCoordinator {
                             res.crossover = st.root_crossover;
                             return Ok(Some(res));
                         }
-                        if safe_bound.is_some() {
+                        if tightened_sb.is_some() {
                             let out = flush_main_slot(&st.slots);
                             st.shared
                                 .commit_epoch_barrier(vec![out], &st.ctx, &spec.cfg);
@@ -497,7 +651,7 @@ impl EpochCoordinator {
                                 st.shared.telemetry.clone(),
                             );
                             res.incumbent = st.shared.incumbent.clone();
-                            res.dual_bound = safe_bound;
+                            res.dual_bound = tightened_sb;
                             res.basis = st.root_basis.clone();
                             res.crossover = st.root_crossover;
                             return Ok(Some(res));
@@ -529,9 +683,11 @@ impl EpochCoordinator {
                         }
                     }
                     let mut req = lp_node::NodeSolveRequest::default();
-                    req.pivot_limit =
-                        milp_lp::solver::PivotLimit::new(spec.cfg.lp.max_node_pivots.get());
+                    req.pivot_limit = lp_solver::PivotLimit::new(spec.cfg.lp.max_node_pivots.get());
                     req.bound_policy = lp_node::BoundEvaluationPolicy::Each;
+                    if spec.cfg.cuts.root_fixing.is_on() && !spec.cfg.certified.is_on() {
+                        req.collect_reduced_costs = lp_node::CollectReducedCosts::Yes;
+                    }
                     let re_out = {
                         let s = &mut slot.state;
                         s.node_lp
@@ -553,26 +709,41 @@ impl EpochCoordinator {
                             safe_bound: next_sb,
                             primals_approx: next_p,
                             objective_approx: next_obj,
+                            reduced_costs,
                             ..
                         } => {
-                            cur_primals = next_p.clone();
-                            st.root_primals = Some(next_p);
-                            if let Some(sb) = &next_sb {
-                                safe_bound = Some(sb.clone());
-                                root_node.lower_bound = sb.clone();
-                                st.shared.telemetry.set_root_dual_bound(sb.clone());
-                            }
-                            root_node.estimate = next_obj;
-                            st.root_basis =
+                            let next_basis =
                                 Some(slot.state.node_lp.save_basis(basis::WeightRetention::Keep));
-                            st.root_crossover = Some(slot.state.node_lp.crossover_snapshot());
-                            root_cands = slot.state.node_lp.iterate().map(|it| {
+                            let next_xover = Some(slot.state.node_lp.crossover_snapshot());
+                            let next_cands = slot.state.node_lp.iterate().map(|it| {
                                 slot.state.branch_scheduler.collect_candidates(
                                     &st.ctx.problem,
                                     &it,
                                     &slot.state.trail,
                                 )
                             });
+                            drop(slot);
+                            st.arc_cache.refresh_cuts(&st.shared, st.ctx.active_level);
+                            cur_primals = next_p.clone();
+                            set_root_primals(st, Some(next_p));
+                            if spec.cfg.cuts.root_fixing.is_on() && !spec.cfg.certified.is_on() {
+                                record_root_reduced_costs(
+                                    spec,
+                                    st,
+                                    next_sb.as_ref(),
+                                    &reduced_costs,
+                                );
+                            }
+                            if let Some(sb) = &next_sb {
+                                let tightened = st.ctx.cutoff_config.bound_from_safe(sb);
+                                root_node.lower_bound = tightened.clone();
+                                st.shared.telemetry.set_root_dual_bound(tightened.clone());
+                                tightened_sb = Some(tightened);
+                            }
+                            root_node.estimate = next_obj;
+                            st.root_basis = next_basis;
+                            st.root_crossover = next_xover;
+                            root_cands = next_cands;
                         }
                         _ => {
                             break;
@@ -583,13 +754,24 @@ impl EpochCoordinator {
                 // Root cutting-plane rounds (skipped in certified mode or unbounded relaxation).
                 if spec.cfg.cuts.enabled.is_on()
                     && !spec.cfg.certified.is_on()
-                    && safe_bound.is_some()
+                    && tightened_sb.is_some()
                     && !root_cands.as_ref().is_some_and(Vec::is_empty)
                     && let Some(cut_early) =
                         self.run_root_cuts(spec, st, &mut root_node, cancel_atomic)?
                 {
                     return Ok(Some(cut_early));
                 }
+                st.arc_cache.refresh_cuts(&st.shared, st.ctx.active_level);
+
+                // Push root node into node_store BEFORE flushing barrier and running root
+                // heuristics so an empty frontier never latches dual_bound = incumbent.
+                if let Some(ref sb) = st.shared.telemetry.dual_bound().cloned() {
+                    root_node.lower_bound = sb.clone();
+                }
+                root_node.basis = st.root_basis.clone();
+                st.shared
+                    .node_store
+                    .push_frontier(root_node, &spec.cfg.memory);
 
                 // Flush root LP/cut telemetry before root heuristics.
                 let root_out = flush_main_slot(&st.slots);
@@ -628,8 +810,51 @@ impl EpochCoordinator {
                         return Ok(Some(res));
                     }
                 }
+                return Ok(None);
             }
-            _ => {}
+            lp_node::NodeOutcome::Cutoff { safe_bound, .. } => {
+                let lb = st.ctx.cutoff_config.bound_from_safe(&safe_bound);
+                st.shared.telemetry.set_root_dual_bound(lb.clone());
+                root_node.lower_bound = lb.clone();
+                if st.shared.incumbent.is_some() {
+                    let out = flush_main_slot(&st.slots);
+                    st.shared
+                        .commit_epoch_barrier(vec![out], &st.ctx, &spec.cfg);
+                    let mut res = executive::LevelResult::new(
+                        executive::LevelVerdict::Optimal,
+                        executive::StopReason::Completed,
+                        st.shared.telemetry.clone(),
+                    );
+                    res.incumbent = st.shared.incumbent.clone();
+                    res.dual_bound = Some(lb);
+                    return Ok(Some(res));
+                }
+            }
+            lp_node::NodeOutcome::Unsolved {
+                safe_bound: Some(lb),
+                ..
+            } => {
+                let lb = st.ctx.cutoff_config.bound_from_safe(&lb);
+                st.shared.telemetry.set_root_dual_bound(lb.clone());
+                root_node.lower_bound = lb;
+                if let Some(slot_arc) = st.slots.first() {
+                    let mut slot = slot_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st.root_basis =
+                        Some(slot.state.node_lp.save_basis(basis::WeightRetention::Keep));
+                    st.root_primals = Some(
+                        slot.state
+                            .node_lp
+                            .iterate()
+                            .map(|it| it.col_values())
+                            .unwrap_or_else(|| vec![0.0; st.ctx.problem.columns().len()]),
+                    );
+                }
+            }
+            _ => {
+                st.unbounded_relaxation = true;
+            }
         }
 
         if let Some(ref sb) = st.shared.telemetry.dual_bound().cloned() {
@@ -640,7 +865,180 @@ impl EpochCoordinator {
             .node_store
             .push_frontier(root_node, &spec.cfg.memory);
 
+        let root_out = flush_main_slot(&st.slots);
+        st.shared
+            .commit_epoch_barrier(vec![root_out], &st.ctx, &spec.cfg);
+
+        if !st.unbounded_relaxation
+            && !spec.cfg.certified.is_on()
+            && !is_gap_closed(st)
+            && !work_limit_reached(spec, st)
+            && !is_cancelled(runtime.cancel)
+        {
+            self.run_root_heuristics(spec, st, runtime)?;
+            if is_gap_closed(st) {
+                let mut res = executive::LevelResult::new(
+                    executive::LevelVerdict::Optimal,
+                    executive::StopReason::Completed,
+                    st.shared.telemetry.clone(),
+                );
+                res.incumbent = st.shared.incumbent.clone();
+                res.dual_bound = st.shared.telemetry.dual_bound().cloned();
+                res.basis = st.root_basis.clone();
+                res.crossover = st.root_crossover;
+                return Ok(Some(res));
+            }
+        }
+
         Ok(None)
+    }
+
+    fn run_pre_lp_first_point(
+        &self,
+        spec: &CoordinatorSpec,
+        st: &mut CoordinatorState,
+        cancel_atomic: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<state::IncumbentState>, executive::ExecutiveError> {
+        let slot_arc = st.slots.first().ok_or_else(|| {
+            executive::ExecutiveError::Invariant(invariant::Error::new(&"executive::pre_lp::slot"))
+        })?;
+        let mut slot = slot_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bounds: Vec<domain::Bounds> = st
+            .ctx
+            .problem
+            .columns()
+            .iter()
+            .map(|(_, col)| col.domain_bounds())
+            .collect();
+        let nnz: u64 = st
+            .ctx
+            .problem
+            .rows()
+            .iter()
+            .map(|(_, row)| u64::try_from(row.terms().len()).unwrap_or(0))
+            .sum::<u64>()
+            .max(1);
+        let lock_budget = nnz.saturating_mul(4).clamp(32_768, 262_144);
+        let (lock_res, lock_spent) = {
+            let s = &mut slot.state;
+            let mut frame = s.clock.push_frame(lock_budget);
+            let res = lp_free::lock_fixing_detailed(
+                &st.ctx.problem,
+                &st.ctx.structure,
+                st.ctx.active_level,
+                &bounds,
+                &mut frame,
+                cancel_atomic,
+            );
+            let sp = frame.finish();
+            (res, sp)
+        };
+        slot.state
+            .pending_telemetry
+            .record_phase(telemetry::Phase::RootHeuristics, lock_spent);
+        let (jump_out, spent) = match lock_res {
+            lp_free::LockFixingOutcome::Candidate(cand) => {
+                (lp_free::LpFreeOutcome::Candidate(cand), 0_u64)
+            }
+            lp_free::LockFixingOutcome::Partial {
+                seed: seed_vals,
+                fixed,
+                free_integers,
+            } => {
+                let mut sub_found = None;
+                if free_integers > 0
+                    && fixed.len().saturating_mul(2) >= free_integers
+                    && !fixed.is_empty()
+                {
+                    let keep = fixed.len().min(free_integers.div_ceil(2));
+                    if let Some(prefix) = fixed.get(..keep) {
+                        let fspec = submip::NeighborhoodSpec::new(
+                            &st.ctx.problem,
+                            st.ctx.active_level,
+                            &bounds,
+                            submip::SubMipKind::Fixing,
+                        )
+                        .with_fixed_assignments(Some(prefix));
+                        let child_budget = nnz.saturating_mul(8).clamp(65_536, 524_288);
+                        let sub_out = submip::SubMipRunner::new().run_inline(
+                            &fspec,
+                            &spec.cfg,
+                            child_budget,
+                            &mut slot.state.clock,
+                            cancel_atomic,
+                        );
+                        let sub_spent = match sub_out {
+                            submip::SubMipStepOutcome::Found {
+                                point: pt,
+                                spent_raw,
+                            } => {
+                                sub_found = Some(candidate::CandidatePoint::ReducedIntegral(pt));
+                                spent_raw
+                            }
+                            submip::SubMipStepOutcome::Yielded { spent_raw }
+                            | submip::SubMipStepOutcome::Infeasible { spent_raw }
+                            | submip::SubMipStepOutcome::Exhausted { spent_raw }
+                            | submip::SubMipStepOutcome::Cancelled { spent_raw } => spent_raw,
+                        };
+                        slot.state
+                            .pending_telemetry
+                            .record_heur_lp(telemetry::Phase::SubMip, sub_spent);
+                    }
+                }
+                if let Some(cand) = sub_found {
+                    (lp_free::LpFreeOutcome::Candidate(cand), 0_u64)
+                } else {
+                    let jump_cfg = lp_free::JumpConfig {
+                        idle_limit: nnz.saturating_mul(64).clamp(128_000, 1_048_576),
+                        sample: 25,
+                        ..lp_free::JumpConfig::default()
+                    };
+                    let freq = lp_free::JumpRequest::new(
+                        &st.ctx.problem,
+                        st.ctx.active_level,
+                        &bounds,
+                        &seed_vals,
+                        jump_cfg,
+                    )
+                    .with_cancel(cancel_atomic);
+                    let budget = spec
+                        .cfg
+                        .work
+                        .grain
+                        .get()
+                        .saturating_mul(64)
+                        .max(nnz.saturating_mul(16))
+                        .min(1_048_576);
+                    let s = &mut slot.state;
+                    let mut frame = s.clock.push_frame(budget);
+                    let out = lp_free::FeasibilityJump::new().run(&freq, &mut s.rng, &mut frame);
+                    let sp = frame.finish();
+                    (out, sp)
+                }
+            }
+        };
+        slot.state
+            .pending_telemetry
+            .record_phase(telemetry::Phase::RootHeuristics, spent);
+        let mut found = None;
+        if let lp_free::LpFreeOutcome::Candidate(cand) = jump_out {
+            let shared_snap = make_shared_input(spec, st, false, None);
+            let eval_before = slot.state.clock.spent_raw();
+            found =
+                epoch::evaluate_candidate(&shared_snap, cand, &mut slot.state.clock, cancel_atomic);
+            let eval_spent = slot.state.clock.spent_raw().saturating_sub(eval_before);
+            slot.state
+                .pending_telemetry
+                .record_heur_lp(telemetry::Phase::RootHeuristics, eval_spent);
+        }
+        drop(slot);
+        let pre_out = flush_main_slot(&st.slots);
+        st.shared
+            .commit_epoch_barrier(vec![pre_out], &st.ctx, &spec.cfg);
+
+        Ok(found)
     }
 
     fn run_root_cuts(
@@ -654,11 +1052,41 @@ impl EpochCoordinator {
         if max_rounds == 0 {
             return Ok(None);
         }
-        let cut_settings = spec.cfg.cuts.to_cut_settings();
+        let pending_lp = st
+            .slots
+            .first()
+            .map(|slot_arc| {
+                slot_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .state
+                    .pending_telemetry
+                    .node_lp_raw
+            })
+            .unwrap_or(0);
+        let root_lp_raw = st.shared.telemetry.node_lp_raw().saturating_add(pending_lp);
+        let seeded_lp = root_lp_raw.clamp(spec.cfg.heur.lp_floor, 524_288);
+        st.shared
+            .cut_scheduler
+            .enter_node(scheduler::ContextMode::Root);
+        st.shared.cut_scheduler.seed_opening_lp(seeded_lp);
+        let root_cut_cap = u64::from(spec.cfg.cuts.work_cap_multiple)
+            .saturating_mul(root_lp_raw)
+            .max(spec.cfg.cuts.work_cap_floor);
+        let mut root_cuts_spent = 0_u64;
+        let mut cut_settings = spec.cfg.cuts.to_cut_settings();
+        if st.ctx.problem.rows().len() <= 128 {
+            cut_settings.families = cut_settings
+                .families
+                .with(cut::SeparatorSlot::StrongCg)
+                .with(cut::SeparatorSlot::Implied);
+        } else if st.ctx.problem.columns().len() >= 10_000 && st.ctx.problem.rows().len() <= 2_000 {
+            cut_settings.families = cut_settings.families.with(cut::SeparatorSlot::StrongCg);
+        }
         let round_driver = round::CutRound::new();
 
         for _round_idx in 0..max_rounds {
-            if is_cancelled_atomic(cancel_atomic) {
+            if is_cancelled_atomic(cancel_atomic) || root_cuts_spent >= root_cut_cap {
                 break;
             }
             let work_so_far = st.shared.telemetry.total_raw();
@@ -698,6 +1126,7 @@ impl EpochCoordinator {
                     )?
                 };
                 let cut_spent = slot.state.clock.spent_raw().saturating_sub(cut_before);
+                root_cuts_spent = root_cuts_spent.saturating_add(cut_spent);
                 slot.state
                     .pending_telemetry
                     .record_phase(telemetry::Phase::RootCuts, cut_spent);
@@ -711,14 +1140,22 @@ impl EpochCoordinator {
                     .pending_telemetry
                     .cuts_applied
                     .saturating_add(r_out.stats.total_applied());
+                for rref in &r_out.applied_refs {
+                    if matches!(rref, row_origin::RowRef::Local(_)) {
+                        slot.local_cut_refs.insert(*rref);
+                    }
+                }
 
                 if r_out.applied_refs.is_empty() {
                     (r_out, None, None, None)
                 } else {
                     let mut lp_req = lp_node::NodeSolveRequest::default();
                     lp_req.pivot_limit =
-                        milp_lp::solver::PivotLimit::new(spec.cfg.lp.max_node_pivots.get());
+                        lp_solver::PivotLimit::new(spec.cfg.lp.max_node_pivots.get());
                     lp_req.bound_policy = lp_node::BoundEvaluationPolicy::Each;
+                    if spec.cfg.cuts.root_fixing.is_on() && !spec.cfg.certified.is_on() {
+                        lp_req.collect_reduced_costs = lp_node::CollectReducedCosts::Yes;
+                    }
                     let lp_before = slot.state.clock.spent_raw();
                     let lo = {
                         let s = &mut slot.state;
@@ -739,7 +1176,7 @@ impl EpochCoordinator {
                 break;
             }
             if let Some(prims) = cur_primals {
-                st.root_primals = Some(prims);
+                set_root_primals(st, Some(prims));
             }
             if let Some(bas) = cur_basis {
                 st.root_basis = Some(bas);
@@ -759,8 +1196,13 @@ impl EpochCoordinator {
                     safe_bound: Some(sb),
                     objective_approx,
                     primals_approx,
+                    reduced_costs,
                     ..
                 }) => {
+                    if spec.cfg.cuts.root_fixing.is_on() && !spec.cfg.certified.is_on() {
+                        record_root_reduced_costs(spec, st, Some(&sb), &reduced_costs);
+                    }
+                    let sb = st.ctx.cutoff_config.bound_from_safe(&sb);
                     root_node.lower_bound = root_node.lower_bound.clone().max(sb.clone());
                     root_node.estimate = objective_approx;
                     st.shared.telemetry.update_bounds(Some(sb.clone()), None);
@@ -772,9 +1214,9 @@ impl EpochCoordinator {
                             .slots
                             .first()
                             .ok_or_else(|| {
-                                executive::ExecutiveError::Invariant(
-                                    milp_core::invariant::Error::new(&"executive::root_cuts::slot"),
-                                )
+                                executive::ExecutiveError::Invariant(invariant::Error::new(
+                                    &"executive::root_cuts::slot",
+                                ))
                             })?
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -791,7 +1233,7 @@ impl EpochCoordinator {
                             clock::WorkerId::MAIN,
                             spec.cfg.work.family_weights(),
                         );
-                        let shared_snap = make_shared_input(spec, st, Vec::new(), false, None);
+                        let shared_snap = make_shared_input(spec, st, false, None);
                         if let Some(inc) = epoch::evaluate_candidate(
                             &shared_snap,
                             candidate::CandidatePoint::ReducedIntegral(point::Point::new(int_vals)),
@@ -799,6 +1241,7 @@ impl EpochCoordinator {
                             cancel_atomic,
                         ) {
                             st.shared.offer_incumbent(inc);
+                            refresh_after_incumbent(spec, st);
                             let out = flush_main_slot(&st.slots);
                             st.shared
                                 .commit_epoch_barrier(vec![out], &st.ctx, &spec.cfg);
@@ -836,6 +1279,8 @@ impl EpochCoordinator {
         if spec.cfg.dive.root_sprint.is_off()
             && spec.cfg.dive.pump_mode == types::PumpMode::Off
             && spec.cfg.dive.rapid.is_off()
+            && spec.cfg.dive.period == 0
+            && spec.cfg.heur.rins_enabled.is_off()
         {
             return Ok(());
         }
@@ -845,6 +1290,40 @@ impl EpochCoordinator {
             .incumbent_objective()
             .and_then(|inc| st.ctx.cutoff_config.safe_lp_cutoff(inc));
         let num_workers = st.effective_execution.workers().as_usize();
+        if num_workers == 1 {
+            let had_pre_lp_inc = st.shared.incumbent.is_some();
+            let mut single_roles = vec![epoch::RootHeurRole::Rounding];
+            if had_pre_lp_inc && spec.cfg.heur.rins_enabled.is_on() {
+                single_roles.push(epoch::RootHeurRole::Rens);
+            }
+            if spec.cfg.dive.rapid.is_on() {
+                single_roles.push(epoch::RootHeurRole::LpFreeWalk);
+            }
+            if !had_pre_lp_inc && spec.cfg.heur.rins_enabled.is_on() {
+                single_roles.push(epoch::RootHeurRole::Rens);
+            }
+            if spec.cfg.dive.period > 0 {
+                single_roles.push(epoch::RootHeurRole::Dive(diving::DiveStrategy::Fractional));
+                single_roles.push(epoch::RootHeurRole::Dive(diving::DiveStrategy::Coefficient));
+                single_roles.push(epoch::RootHeurRole::Dive(
+                    diving::DiveStrategy::VectorLength,
+                ));
+            }
+            let pre_inc = if had_pre_lp_inc {
+                PreLpIncumbentStatus::Present
+            } else {
+                PreLpIncumbentStatus::None
+            };
+            dispatch_single_root_roles(
+                spec,
+                st,
+                &single_roles,
+                (&parent_basis, &relaxed, pre_inc),
+                runtime.cancel,
+            )?;
+            return Ok(());
+        }
+
         let mut tasks = Vec::with_capacity(num_workers);
 
         let strategies = [
@@ -873,9 +1352,16 @@ impl EpochCoordinator {
                     }
                 }
                 2 => epoch::RootHeurRole::LpFreeWalk,
+                3 => {
+                    if spec.cfg.heur.rins_enabled.is_on() {
+                        epoch::RootHeurRole::Rens
+                    } else {
+                        epoch::RootHeurRole::Dive(diving::DiveStrategy::Fractional)
+                    }
+                }
                 idx => {
                     let strat = strategies
-                        .get((idx - 3) % strategies.len())
+                        .get((idx - 4) % strategies.len())
                         .copied()
                         .unwrap_or(diving::DiveStrategy::Fractional);
                     epoch::RootHeurRole::Dive(strat)
@@ -889,7 +1375,7 @@ impl EpochCoordinator {
             });
         }
 
-        let results = run_epoch_dispatch(spec, st, tasks, false, runtime.cancel)?;
+        let results = run_epoch_dispatch(spec, st, &tasks, false, runtime.cancel)?;
         commit_worker_results(spec, st, results, runtime.cancel)?;
 
         Ok(())
@@ -923,6 +1409,35 @@ impl EpochCoordinator {
                 return Ok(executive::StopReason::Completed);
             }
 
+            if num_workers == 1
+                && st.deferred_root == DeferredRootStage::Pending
+                && st.shared.telemetry.nodes_processed() >= 16
+            {
+                st.deferred_root = DeferredRootStage::Done;
+                if st.shared.incumbent.is_none()
+                    && let (Some(relaxed), Some(parent_basis)) =
+                        (st.root_primals.clone(), st.root_basis.clone())
+                {
+                    let mut deferred_roles = Vec::new();
+                    if spec.cfg.dive.pump_mode != types::PumpMode::Off {
+                        deferred_roles.push(epoch::RootHeurRole::Pump);
+                    }
+                    if spec.cfg.dive.root_sprint.is_on() {
+                        deferred_roles.push(epoch::RootHeurRole::Sprint);
+                    }
+                    if !deferred_roles.is_empty() {
+                        dispatch_single_root_roles(
+                            spec,
+                            st,
+                            &deferred_roles,
+                            (&parent_basis, &relaxed, PreLpIncumbentStatus::None),
+                            runtime.cancel,
+                        )?;
+                        continue;
+                    }
+                }
+            }
+
             // If a shallow node requested multi-worker parallel strong branching, execute it now.
             if let Some(pending) = st.pending_sb.take() {
                 let mut tasks = Vec::with_capacity(num_workers);
@@ -953,7 +1468,15 @@ impl EpochCoordinator {
                     }
                 }
 
-                let results = run_epoch_dispatch(spec, st, tasks, false, runtime.cancel)?;
+                let results = run_epoch_dispatch(spec, st, &tasks, false, runtime.cancel)?;
+                if is_cancelled(runtime.cancel) {
+                    if !results.is_empty() {
+                        commit_worker_results(spec, st, results, runtime.cancel)?;
+                    }
+                    st.pending_sb = Some(pending);
+                    return Ok(executive::StopReason::Cancelled);
+                }
+
                 let mut all_probes = Vec::new();
                 for res in &results {
                     all_probes.extend(res.probe_results.iter().cloned());
@@ -965,7 +1488,7 @@ impl EpochCoordinator {
                         .slots
                         .first()
                         .ok_or_else(|| {
-                            executive::ExecutiveError::Invariant(milp_core::invariant::Error::new(
+                            executive::ExecutiveError::Invariant(invariant::Error::new(
                                 &"executive::sb::slot",
                             ))
                         })?
@@ -978,9 +1501,13 @@ impl EpochCoordinator {
                         &mut st.shared.pseudocosts,
                     )
                 };
-                // Remove the paused StrongBranching task from node_store and spawn children.
-                let _ = st.shared.node_store.take_paused(clock::WorkerId::MAIN);
-                st.paused_nodes.remove(&clock::WorkerId::MAIN);
+                // Move the paused StrongBranching task to active before committing children/completion
+                // so `published_global_lb` never advances over surviving child lower bounds.
+                let _ = st
+                    .shared
+                    .node_store
+                    .resume_paused(pending.worker, pending.node.clone());
+                st.paused_nodes.remove(&pending.worker);
 
                 let mut spawned = Vec::new();
                 {
@@ -988,12 +1515,13 @@ impl EpochCoordinator {
                         .slots
                         .first()
                         .ok_or_else(|| {
-                            executive::ExecutiveError::Invariant(milp_core::invariant::Error::new(
+                            executive::ExecutiveError::Invariant(invariant::Error::new(
                                 &"executive::sb::slot",
                             ))
                         })?
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let choice = epoch::tighten_branch_choice(&st.ctx.cutoff_config, choice);
                     epoch::spawn_from_choice(
                         choice,
                         epoch::SpawnParent {
@@ -1009,6 +1537,7 @@ impl EpochCoordinator {
                     let mut d = slot.state.flush_epoch_output();
                     d.telemetry.nodes_processed = d.telemetry.nodes_processed.saturating_add(1);
                     d.spawned_nodes = spawned;
+                    d.completed_nodes.push(pending.node.id);
                     st.shared.commit_epoch_barrier(vec![d], &st.ctx, &spec.cfg);
                 }
                 continue;
@@ -1018,18 +1547,24 @@ impl EpochCoordinator {
             let allow_shallow_sb = num_workers > 1
                 && st.paused_nodes.is_empty()
                 && st.shared.node_store.frontier_len() < num_workers;
+            let mut sb_assigned = false;
 
             let mut tasks = Vec::with_capacity(num_workers);
             for w in 0..num_workers {
                 let wid = clock::WorkerId::new(u16::try_from(w).unwrap_or(0));
                 if let Some(paused_rec) = st.paused_nodes.remove(&wid) {
-                    let _ = st.shared.node_store.take_paused(wid);
+                    let _ = st.shared.node_store.resume_paused(wid, paused_rec.clone());
                     let run_cuts = should_run_tree_cuts(spec, st, paused_rec.depth);
+                    let give_sb = allow_shallow_sb && !sb_assigned;
+                    if give_sb {
+                        sb_assigned = true;
+                    }
                     tasks.push(epoch::EpochTask::ProcessNode {
                         node: paused_rec,
                         resumed: true,
                         run_tree_cuts: run_cuts,
                         tree_heur: None,
+                        allow_shallow_sb: give_sb,
                     });
                     continue;
                 }
@@ -1053,17 +1588,62 @@ impl EpochCoordinator {
                     continue;
                 }
 
-                if let Some(node) = st.shared.node_store.pop_next(&spec.cfg.memory) {
+                let scheduled_submip = if num_workers == 1
+                    && !spec.cfg.certified.is_on()
+                    && st.shared.telemetry.epochs() >= 1
+                    && st.shared.node_store.frontier_len() > 0
+                    && (st.shared.incumbent.is_some() || st.root_primals.is_some())
+                {
+                    maybe_make_submip_task(spec, st)
+                } else {
+                    None
+                };
+                let pop_strategy = if st.shared.incumbent.is_none() {
+                    let epoch_idx = st.shared.telemetry.epochs();
+                    let work_block =
+                        st.shared.telemetry.phase_raw(telemetry::Phase::NodeLp) / 4_194_304;
+                    let use_policy = if st.ctx.problem.columns().len() <= 1_000 {
+                        epoch_idx.is_multiple_of(2)
+                    } else {
+                        epoch_idx.is_multiple_of(16) || work_block % 4 == 3
+                    };
+                    if use_policy {
+                        node_store::PopStrategy::Policy
+                    } else if work_block.is_multiple_of(2) {
+                        node_store::PopStrategy::Plunge
+                    } else {
+                        node_store::PopStrategy::PlungeUp
+                    }
+                } else if !st.shared.telemetry.epochs().is_multiple_of(4) {
+                    node_store::PopStrategy::Plunge
+                } else {
+                    node_store::PopStrategy::Policy
+                };
+                if let Some(submip_task) = scheduled_submip {
+                    tasks.push(submip_task);
+                } else if let Some(node) = st
+                    .shared
+                    .node_store
+                    .pop_next_with(&spec.cfg.memory, pop_strategy)
+                {
                     let run_cuts = should_run_tree_cuts(spec, st, node.depth);
                     let tree_heur = pick_due_tree_heuristic(spec, st);
+                    let give_sb = allow_shallow_sb && !sb_assigned;
+                    if give_sb {
+                        sb_assigned = true;
+                    }
                     tasks.push(epoch::EpochTask::ProcessNode {
                         node,
                         resumed: false,
                         run_tree_cuts: run_cuts,
                         tree_heur,
+                        allow_shallow_sb: give_sb,
                     });
-                } else if !spec.cfg.certified.is_on() && st.shared.incumbent.is_some() && w > 0 {
-                    // Idle worker can contribute a chunked RINS/LocalBranching sub-MIP pass.
+                } else if !spec.cfg.certified.is_on()
+                    && (st.shared.incumbent.is_some() || st.root_primals.is_some())
+                    && w > 0
+                {
+                    // Idle worker can contribute a chunked RINS/RENS/LocalBranching/Proximity sub-MIP pass.
                     if let Some(submip_task) = maybe_make_submip_task(spec, st) {
                         tasks.push(submip_task);
                     } else {
@@ -1074,7 +1654,18 @@ impl EpochCoordinator {
                 }
             }
 
-            let results = run_epoch_dispatch(spec, st, tasks, allow_shallow_sb, runtime.cancel)?;
+            let results = run_epoch_dispatch(spec, st, &tasks, allow_shallow_sb, runtime.cancel)?;
+            if is_cancelled(runtime.cancel) && results.is_empty() {
+                for task in tasks {
+                    if let epoch::EpochTask::ProcessNode { node, .. } = task {
+                        let _ = st
+                            .shared
+                            .node_store
+                            .return_active(node.id, &spec.cfg.memory);
+                    }
+                }
+                return Ok(executive::StopReason::Cancelled);
+            }
 
             // In certified VIPR single-worker mode, extract exact leaf & branch records.
             #[cfg(feature = "vipr")]
@@ -1082,7 +1673,15 @@ impl EpochCoordinator {
                 record_certified_epoch_events(st, &results)?;
             }
 
-            commit_worker_results(spec, st, results, runtime.cancel)?;
+            let pruned_ids = commit_worker_results(spec, st, results, runtime.cancel)?;
+            #[cfg(feature = "vipr")]
+            if let Some(rec) = &mut st.vipr_recorder {
+                for pid in pruned_ids {
+                    record_exact_leaf_vipr(rec, &st.ctx.problem, st.ctx.active_level, pid, &[])?;
+                }
+            }
+            #[cfg(not(feature = "vipr"))]
+            let _ = pruned_ids;
 
             // Check memory limit immediately after committing incumbents at the barrier.
             if st.shared.node_store.is_over_hard_limit(&spec.cfg.memory) {
@@ -1099,6 +1698,16 @@ impl EpochCoordinator {
             ) {
                 restart::RestartDecision::None => {}
                 restart::RestartDecision::Apply(scope) => {
+                    if scope == types::RestartScope::CleanFrontier {
+                        for (wid, rec) in std::mem::take(&mut st.paused_nodes) {
+                            let _ = st.shared.node_store.return_paused_to_frontier(
+                                wid,
+                                rec,
+                                &spec.cfg.memory,
+                            );
+                        }
+                        st.pending_sb = None;
+                    }
                     let r_out = restart::execute_restart(
                         scope,
                         &spec.cfg,
@@ -1116,14 +1725,24 @@ impl EpochCoordinator {
                             return Ok(executive::StopReason::Completed);
                         }
                         restart::RestartOutcome::Restarted {
-                            new_ctx,
+                            mut new_ctx,
                             presolve_raw,
                         } => {
+                            if let Some(ref ht) = spec.hold_table {
+                                let base_struct = new_ctx.structure.clone();
+                                new_ctx = Arc::new((*new_ctx).clone().with_holds(&base_struct, ht));
+                            }
                             st.ctx = new_ctx;
                             st.generation = st.shared.node_store.generation();
                             if scope == types::RestartScope::RestartRoot {
                                 st.paused_nodes.clear();
                                 st.pending_sb = None;
+                                st.root_primals = None;
+                                st.root_basis = None;
+                                st.root_crossover = None;
+                                st.root_reduced_costs = None;
+                                st.arc_cache
+                                    .clear_on_root_restart(&st.shared, st.ctx.active_level);
                                 st.slots = build_worker_slots(
                                     &st.ctx,
                                     num_workers,
@@ -1145,20 +1764,12 @@ impl EpochCoordinator {
 fn run_epoch_dispatch(
     spec: &CoordinatorSpec,
     st: &mut CoordinatorState,
-    tasks: Vec<epoch::EpochTask>,
+    tasks: &[epoch::EpochTask],
     allow_shallow_sb: bool,
     cancel: Option<&clock::CancelToken>,
 ) -> Result<Vec<epoch::EpochWorkerResult>, executive::ExecutiveError> {
-    let shared_cuts: Vec<(row_origin::RowRef, cut::Cut)> = st
-        .shared
-        .cut_pool
-        .cuts_valid_at(st.ctx.active_level, None)
-        .into_iter()
-        .map(|(rref, c)| (rref, c.clone()))
-        .collect();
-
-    let mut shared_input = make_shared_input(spec, st, shared_cuts, allow_shallow_sb, cancel);
-    shared_input.tasks = tasks;
+    let mut shared_input = make_shared_input(spec, st, allow_shallow_sb, cancel);
+    shared_input.tasks = tasks.to_vec();
     let shared_arc = Arc::new(shared_input);
 
     if st.effective_execution.workers().get() == 1 {
@@ -1187,13 +1798,22 @@ fn commit_worker_results(
     st: &mut CoordinatorState,
     results: Vec<epoch::EpochWorkerResult>,
     _cancel: Option<&clock::CancelToken>,
-) -> Result<(), executive::ExecutiveError> {
+) -> Result<Vec<node_store::NodeId>, executive::ExecutiveError> {
     let mut outputs = Vec::with_capacity(results.len());
     let mut heur_deltas = Vec::with_capacity(results.len());
     let mut sb_candidate: Option<epoch::PendingStrongBranch> = None;
 
     let prev_inc = st.shared.incumbent_objective().cloned();
     let prev_lb = st.shared.telemetry.dual_bound().cloned();
+    let had_cuts = results.iter().any(|r| !r.output.cuts.is_empty());
+    let had_clauses = results.iter().any(|r| !r.output.learned_clauses.is_empty());
+    let had_fixings = results.iter().any(|r| !r.output.global_fixings.is_empty());
+    let had_pseudocosts = results.iter().any(|r| {
+        !r.output.pseudocosts.observations.is_empty()
+            || !r.output.pseudocosts.conflict_bumps.is_empty()
+            || !r.output.pseudocosts.closures.is_empty()
+            || !r.output.pseudocosts.inferences.is_empty()
+    });
 
     for res in results {
         if let Some(pnode) = res.paused_node {
@@ -1213,13 +1833,28 @@ fn commit_worker_results(
 
     st.pending_sb = sb_candidate;
     st.heur_mgr.merge_deltas(heur_deltas);
-    st.shared.commit_epoch_barrier(outputs, &st.ctx, &spec.cfg);
+    let pruned_ids = st
+        .shared
+        .commit_epoch_barrier_collecting(outputs, &st.ctx, &spec.cfg);
 
     let new_inc = st.shared.incumbent_objective().cloned();
     let new_lb = st.shared.telemetry.dual_bound().cloned();
+    if had_cuts {
+        st.arc_cache.refresh_cuts(&st.shared, st.ctx.active_level);
+    }
+    if had_clauses {
+        st.arc_cache.refresh_clauses(&st.shared);
+    }
+    if had_pseudocosts {
+        st.arc_cache.refresh_pseudocosts(&st.shared);
+    }
+    if had_fixings {
+        st.arc_cache.refresh_fixings(&st.shared);
+    }
     if new_inc != prev_inc {
         st.heur_mgr
             .record_progress(manager::ProgressSignal::IncumbentFound);
+        refresh_after_incumbent(spec, st);
     } else if new_lb != prev_lb {
         st.heur_mgr
             .record_progress(manager::ProgressSignal::DualBoundImproved);
@@ -1229,7 +1864,7 @@ fn commit_worker_results(
         st.shared.telemetry.update_bounds(None, new_inc);
     }
 
-    Ok(())
+    Ok(pruned_ids)
 }
 
 #[cfg(feature = "vipr")]
@@ -1244,9 +1879,6 @@ fn record_certified_epoch_events(
     let active_level = st.ctx.active_level;
 
     for res in results {
-        for child in &res.output.spawned_nodes {
-            let _ = child;
-        }
         if res.output.spawned_nodes.len() == 2
             && let (Some(c0), Some(c1)) = (
                 res.output.spawned_nodes.first(),
@@ -1269,21 +1901,36 @@ fn record_certified_epoch_events(
             && let Some(parent_id) = res.output.completed_nodes.first().copied()
             && let Some(last_delta) = c0.deltas.last()
         {
-            rec.record_unary_branch(
-                parent_id,
-                last_delta.column,
-                last_delta.side,
-                last_delta.value,
-                c0.id,
-            )?;
-        } else if res.output.spawned_nodes.is_empty()
-            && res.output.paused_task.is_none()
-            && let Some(leaf_id) = res.output.completed_nodes.first().copied()
-        {
-            let deltas: Vec<node_store::NodeBoundDelta> = Vec::new();
-            let _ = deltas;
-            let claim = record_exact_leaf_vipr(rec, problem, active_level, leaf_id, &[])?;
-            rec.record_leaf(leaf_id, claim)?;
+            let closed_id = st
+                .slots
+                .first()
+                .map(|s| {
+                    s.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .state
+                        .node_allocator
+                        .next_id()
+                })
+                .ok_or_else(|| {
+                    executive::ExecutiveError::Invariant(invariant::Error::new(
+                        &"executive::vipr::slot",
+                    ))
+                })?;
+            let below = match last_delta.side {
+                domain::Side::Upper => last_delta.value,
+                domain::Side::Lower => last_delta.value.saturating_sub(1),
+            };
+            let (down_id, up_id) = match last_delta.side {
+                domain::Side::Upper => (c0.id, closed_id),
+                domain::Side::Lower => (closed_id, c0.id),
+            };
+            rec.record_branch(parent_id, last_delta.column, below, down_id, up_id)?;
+            let _ = record_exact_leaf_vipr(rec, problem, active_level, closed_id, &[])?;
+        } else if res.output.spawned_nodes.is_empty() && res.output.paused_task.is_none() {
+            for &leaf_id in &res.output.completed_nodes {
+                let claim = record_exact_leaf_vipr(rec, problem, active_level, leaf_id, &[])?;
+                rec.record_leaf(leaf_id, claim)?;
+            }
         }
     }
 
@@ -1361,7 +2008,19 @@ fn record_exact_leaf_vipr(
                 }
             }
         }
-        vars.push(builder.add_var(lo, hi)?);
+        match builder.add_var(lo, hi) {
+            Ok(v) => vars.push(v),
+            Err(err) => {
+                if let Ok(claim) = rec
+                    .dag_mut()
+                    .derive_crossed_bound_leaf(&active_bounds, col_id.slot())
+                {
+                    rec.record_leaf(node_id, claim.clone())?;
+                    return Ok(claim);
+                }
+                return Err(err.into());
+            }
+        }
     }
 
     let mut row_map = Vec::with_capacity(problem.rows().len());
@@ -1375,8 +2034,17 @@ fn record_exact_leaf_vipr(
         if terms.is_empty() {
             continue;
         }
-        let r = builder.add_row(terms, row_def.domain_range())?;
-        row_map.push((r, row_id));
+        match builder.add_row(terms, row_def.domain_range()) {
+            Ok(r) => row_map.push((r, row_id)),
+            Err(lp_solver::LpError::UnreachableRow | lp_solver::LpError::CrossedRange) => {
+                let claim =
+                    rec.dag_mut()
+                        .derive_unreachable_row_leaf(problem, &active_bounds, row_id)?;
+                rec.record_leaf(node_id, claim.clone())?;
+                return Ok(claim);
+            }
+            Err(err) => return Err(err.into()),
+        }
     }
 
     let obj_terms: Vec<(lp_solver::Var, i64)> = obj
@@ -1390,7 +2058,22 @@ fn record_exact_leaf_vipr(
     let opts = lp_solver::LpOptions::new()
         .with_presolve(lp_solver::PresolveMode::Off)
         .with_polish(lp_solver::PolishMode::Auto);
-    let mut lp = builder.build_with_options(opts)?;
+    let mut lp = match builder.build_with_options(opts) {
+        Ok(lp) => lp,
+        Err(lp_solver::LpError::UnreachableRow | lp_solver::LpError::CrossedRange) => {
+            for &(_, row_id) in &row_map {
+                if let Ok(claim) =
+                    rec.dag_mut()
+                        .derive_unreachable_row_leaf(problem, &active_bounds, row_id)
+                {
+                    rec.record_leaf(node_id, claim.clone())?;
+                    return Ok(claim);
+                }
+            }
+            return Err(lp_solver::LpError::UnreachableRow.into());
+        }
+        Err(err) => return Err(err.into()),
+    };
     let lp_out = lp.solve()?;
 
     match lp_out.verdict() {
@@ -1433,45 +2116,119 @@ fn record_exact_leaf_vipr(
     }
 }
 
+fn set_root_primals(st: &mut CoordinatorState, primals: Option<Vec<f64>>) {
+    st.arc_cache.root_primals = primals.as_ref().map(|p| Arc::new(p.clone()));
+    st.root_primals = primals;
+}
+
+fn record_root_reduced_costs(
+    spec: &CoordinatorSpec,
+    st: &mut CoordinatorState,
+    safe_bound: Option<&number::Rational>,
+    reduced_costs: &[lp_node::SafeReducedCost],
+) {
+    if spec.cfg.cuts.root_fixing.is_off() || spec.cfg.certified.is_on() {
+        return;
+    }
+    let Some(sb) = safe_bound else {
+        return;
+    };
+    let Some(table) = state::SafeReducedCostTable::from_root_outcome(
+        st.ctx.active_level,
+        &st.ctx.problem,
+        st.ctx.cutoff_config,
+        st.ctx.base_validity,
+        sb,
+        reduced_costs,
+        &st.shared.global_fixings,
+    ) else {
+        return;
+    };
+    let should_replace = st
+        .root_reduced_costs
+        .as_ref()
+        .is_none_or(|cur| table.raw_lp_lb() >= cur.raw_lp_lb());
+    if should_replace {
+        st.root_reduced_costs = Some(table);
+        apply_root_reduced_cost_fixings(spec, st);
+    }
+}
+
+fn apply_root_reduced_cost_fixings(spec: &CoordinatorSpec, st: &mut CoordinatorState) {
+    if spec.cfg.cuts.root_fixing.is_off() || spec.cfg.certified.is_on() {
+        return;
+    }
+    let Some(inc_obj) = st.shared.incumbent_objective().cloned() else {
+        return;
+    };
+    let Some(table) = st.root_reduced_costs.as_mut() else {
+        return;
+    };
+    let new_fixings = table.derive_fixings(&inc_obj);
+    if !new_fixings.is_empty() {
+        st.shared.global_fixings.extend(new_fixings);
+        st.arc_cache.refresh_fixings(&st.shared);
+    }
+}
+
+fn refresh_after_incumbent(spec: &CoordinatorSpec, st: &mut CoordinatorState) {
+    apply_root_reduced_cost_fixings(spec, st);
+    if let Some(inc) = st.shared.incumbent.as_ref() {
+        if st.arc_cache.incumbent_rank.as_ref() != Some(&inc.rank) {
+            let vals = st
+                .ctx
+                .problem
+                .columns()
+                .iter()
+                .map(|(cid, _)| {
+                    st.ctx
+                        .postsolve
+                        .original(cid)
+                        .and_then(|orig_c| inc.candidate.values.get(orig_c.slot()))
+                        .and_then(number::Rational::as_i128)
+                        .map_or(0, |v| {
+                            i64::try_from(v.clamp(i128::from(i64::MIN), i128::from(i64::MAX)))
+                                .unwrap_or(0)
+                        })
+                })
+                .collect();
+            st.arc_cache.incumbent_rank = Some(inc.rank.clone());
+            st.arc_cache.incumbent_values = Some(Arc::new(vals));
+        }
+    } else {
+        st.arc_cache.incumbent_rank = None;
+        st.arc_cache.incumbent_values = None;
+    }
+}
+
 fn make_shared_input(
     spec: &CoordinatorSpec,
     st: &CoordinatorState,
-    shared_cuts: Vec<(row_origin::RowRef, milp_cuts::cut::Cut)>,
     allow_shallow_sb: bool,
     cancel: Option<&clock::CancelToken>,
 ) -> epoch::EpochSharedInput {
-    let inc_vals = st.shared.incumbent.as_ref().map(|inc| {
-        st.ctx
-            .problem
-            .columns()
-            .iter()
-            .map(|(cid, _)| {
-                st.ctx
-                    .postsolve
-                    .original(cid)
-                    .and_then(|orig_c| inc.candidate.values.get(orig_c.slot()))
-                    .and_then(number::Rational::as_i128)
-                    .map_or(0, |v| {
-                        i64::try_from(v.clamp(i128::from(i64::MIN), i128::from(i64::MAX)))
-                            .unwrap_or(0)
-                    })
-            })
-            .collect()
-    });
+    let dive_strategy = st.dive_bandit.select(
+        st.root_primals.is_some(),
+        st.shared.telemetry.nodes_processed(),
+        st.shared.incumbent.is_some(),
+    );
 
     epoch::EpochSharedInput {
         ctx: Arc::clone(&st.ctx),
         cfg: Arc::clone(&spec.cfg),
         telemetry: st.shared.telemetry.clone(),
-        pseudocosts: st.shared.pseudocosts.clone(),
-        conflict_clauses: st.shared.conflict_clauses.clone(),
-        cut_pool: st.shared.cut_pool.clone(),
+        pseudocosts: Arc::clone(&st.arc_cache.pseudocosts),
+        conflict_clauses: Arc::clone(&st.arc_cache.conflict_clauses),
+        cut_pool: Arc::clone(&st.arc_cache.cut_pool),
         cut_scheduler: st.shared.cut_scheduler.clone(),
-        global_fixings: st.shared.global_fixings.clone(),
-        shared_cuts,
+        heur_mgr: st.heur_mgr.clone(),
+        dive_strategy,
+        global_fixings: Arc::clone(&st.arc_cache.global_fixings),
+        shared_cuts: Arc::clone(&st.arc_cache.shared_cuts),
+        cuts_rev: st.arc_cache.cuts_rev,
         incumbent_bound: st.shared.incumbent_objective().cloned(),
-        incumbent_values: inc_vals,
-        root_primals: st.root_primals.clone(),
+        incumbent_values: st.arc_cache.incumbent_values.clone(),
+        root_primals: st.arc_cache.root_primals.clone(),
         committed_mem_bytes: st.shared.node_store.tree_bytes(),
         tasks: Vec::new(),
         allow_shallow_sb,
@@ -1567,13 +2324,8 @@ fn select_effective_execution(spec: &CoordinatorSpec) -> exec::Execution {
     let tiny_model = spec.original_problem.columns().len() <= 2
         && spec.original_problem.rows().len() <= 2
         && spec.original_problem.families().is_empty();
-    let tiny_budget = spec
-        .cfg
-        .work
-        .work_limit
-        .is_some_and(|w| w <= spec.cfg.work.grain.get() / 2);
 
-    if tiny_model || tiny_budget {
+    if tiny_model {
         exec::Execution::Inline
     } else {
         spec.execution.clone()
@@ -1588,7 +2340,7 @@ fn run_initial_presolve(
     (
         Arc<problem::MipProblem>,
         Arc<postsolve::Postsolve>,
-        milp_lp::structure::Structure,
+        structure::Structure,
         bool,
     ),
     executive::ExecutiveError,
@@ -1597,7 +2349,7 @@ fn run_initial_presolve(
         return Ok((
             Arc::clone(&spec.original_problem),
             Arc::new(postsolve::Postsolve::identity()),
-            milp_lp::structure::Structure::new(),
+            structure::Structure::new(),
             false,
         ));
     }
@@ -1621,7 +2373,7 @@ fn run_initial_presolve(
         presolve_outcome::Outcome::Infeasible(_) => Ok((
             Arc::clone(&spec.original_problem),
             Arc::new(postsolve::Postsolve::identity()),
-            milp_lp::structure::Structure::new(),
+            structure::Structure::new(),
             true,
         )),
         presolve_outcome::Outcome::Reduced(reduced) => Ok((
@@ -1634,7 +2386,7 @@ fn run_initial_presolve(
             Ok((
                 Arc::clone(&spec.original_problem),
                 Arc::new(postsolve::Postsolve::identity()),
-                milp_lp::structure::Structure::new(),
+                structure::Structure::new(),
                 false,
             ))
         }
@@ -1668,6 +2420,64 @@ fn flush_main_slot(slots: &[Arc<Mutex<epoch::WorkerSlot>>]) -> state::WorkerEpoc
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreLpIncumbentStatus {
+    None,
+    Present,
+}
+
+fn dispatch_single_root_roles(
+    spec: &CoordinatorSpec,
+    st: &mut CoordinatorState,
+    roles: &[epoch::RootHeurRole],
+    (parent_basis, relaxed, pre_inc): (&basis::BasisSnapshot, &[f64], PreLpIncumbentStatus),
+    cancel: Option<&clock::CancelToken>,
+) -> Result<(), executive::ExecutiveError> {
+    let had_pre_lp_inc = pre_inc == PreLpIncumbentStatus::Present;
+    let mut post_lp_improved = false;
+    for &role in roles {
+        if is_gap_closed(st)
+            || (!had_pre_lp_inc && st.shared.incumbent.is_some())
+            || post_lp_improved
+            || work_limit_reached(spec, st)
+            || is_cancelled(cancel)
+        {
+            break;
+        }
+        let before_obj = st.shared.incumbent_objective().cloned();
+        let step_cutoff = st
+            .shared
+            .incumbent_objective()
+            .and_then(|inc| st.ctx.cutoff_config.safe_lp_cutoff(inc));
+        let task = epoch::EpochTask::RootHeuristic {
+            role,
+            parent_basis: parent_basis.clone(),
+            relaxed: relaxed.to_vec(),
+            cutoff: step_cutoff,
+        };
+        let results = run_epoch_dispatch(spec, st, &[task], false, cancel)?;
+        commit_worker_results(spec, st, results, cancel)?;
+        if st.shared.incumbent_objective() != before_obj.as_ref() {
+            post_lp_improved = true;
+        }
+    }
+
+    Ok(())
+}
+
+fn is_large_mip(problem: &problem::MipProblem) -> bool {
+    if problem.columns().len() >= 1_000 {
+        return true;
+    }
+    let nnz: usize = problem
+        .rows()
+        .iter()
+        .map(|(_, row)| row.terms().len())
+        .sum();
+
+    nnz >= 10_000
+}
+
 fn should_run_tree_cuts(spec: &CoordinatorSpec, st: &CoordinatorState, depth: u32) -> bool {
     spec.cfg.cuts.enabled.is_on()
         && !spec.cfg.certified.is_on()
@@ -1682,8 +2492,47 @@ fn pick_due_tree_heuristic(
     if spec.cfg.certified.is_on() {
         return None;
     }
-    let candidates = [manager::HeuristicId::Rounding, manager::HeuristicId::Diving];
+    let tree_heur_raw = st
+        .shared
+        .telemetry
+        .phase_raw(telemetry::Phase::TreeHeuristics);
+    let lp_ref = st
+        .shared
+        .telemetry
+        .node_lp_raw()
+        .max(spec.cfg.heur.lp_floor);
     let has_inc = st.shared.incumbent.is_some();
+    let max_heur = if has_inc {
+        lp_ref / 4 + 65_536
+    } else {
+        lp_ref / 2 + 131_072
+    };
+    if tree_heur_raw > max_heur {
+        return None;
+    }
+    let candidates: &[manager::HeuristicId] = if has_inc {
+        &[
+            manager::HeuristicId::Rounding,
+            manager::HeuristicId::Diving,
+            manager::HeuristicId::CutoffJump,
+            manager::HeuristicId::Breakout,
+        ]
+    } else if st.shared.telemetry.nodes_processed() <= 64 {
+        &[
+            manager::HeuristicId::Rounding,
+            manager::HeuristicId::FeasibilityJump,
+            manager::HeuristicId::Diving,
+            manager::HeuristicId::Breakout,
+            manager::HeuristicId::ShiftPropagate,
+        ]
+    } else {
+        &[
+            manager::HeuristicId::Rounding,
+            manager::HeuristicId::FeasibilityJump,
+            manager::HeuristicId::Diving,
+            manager::HeuristicId::Breakout,
+        ]
+    };
     for offset in 0..candidates.len() {
         let idx = (st.next_heur_idx + offset) % candidates.len();
         let Some(&hid) = candidates.get(idx) else {
@@ -1705,8 +2554,21 @@ fn maybe_make_submip_task(
     spec: &CoordinatorSpec,
     st: &CoordinatorState,
 ) -> Option<epoch::EpochTask> {
+    let submip_raw = st.shared.telemetry.phase_raw(telemetry::Phase::SubMip);
+    let lp_ref = st
+        .shared
+        .telemetry
+        .node_lp_raw()
+        .max(spec.cfg.heur.lp_floor);
+    let max_submip = lp_ref.saturating_mul(u64::from(spec.cfg.heur.submip_share_per_mille.get()))
+        / 1_000
+        + 131_072;
+    if submip_raw >= max_submip {
+        return None;
+    }
     let has_inc = st.shared.incumbent.is_some();
-    let kind = if spec.cfg.heur.rins_enabled.is_on()
+    let kind = if has_inc
+        && spec.cfg.heur.rins_enabled.is_on()
         && st.heur_mgr.is_due(
             manager::HeuristicId::Rins,
             &st.shared.telemetry,
@@ -1714,13 +2576,37 @@ fn maybe_make_submip_task(
             &spec.cfg.heur,
         ) {
         submip::SubMipKind::Rins
-    } else if st.heur_mgr.is_due(
-        manager::HeuristicId::LocalBranching,
-        &st.shared.telemetry,
-        has_inc,
-        &spec.cfg.heur,
-    ) {
+    } else if !has_inc
+        && st.root_primals.is_some()
+        && (st.heur_mgr.ledger(manager::HeuristicId::Rens).calls == 0
+            || (st.heur_mgr.ledger(manager::HeuristicId::Rens).calls == 1
+                && st.shared.telemetry.total_raw() >= 7_340_032))
+        && st.heur_mgr.is_due(
+            manager::HeuristicId::Rens,
+            &st.shared.telemetry,
+            has_inc,
+            &spec.cfg.heur,
+        )
+    {
+        submip::SubMipKind::Rens
+    } else if has_inc
+        && st.heur_mgr.is_due(
+            manager::HeuristicId::LocalBranching,
+            &st.shared.telemetry,
+            has_inc,
+            &spec.cfg.heur,
+        )
+    {
         submip::SubMipKind::LocalBranching
+    } else if has_inc
+        && st.heur_mgr.is_due(
+            manager::HeuristicId::Proximity,
+            &st.shared.telemetry,
+            has_inc,
+            &spec.cfg.heur,
+        )
+    {
+        submip::SubMipKind::Proximity
     } else {
         return None;
     };
@@ -1745,7 +2631,9 @@ fn maybe_make_submip_task(
     });
     let hid = match kind {
         submip::SubMipKind::Rins => manager::HeuristicId::Rins,
-        _ => manager::HeuristicId::LocalBranching,
+        submip::SubMipKind::Rens | submip::SubMipKind::Fixing => manager::HeuristicId::Rens,
+        submip::SubMipKind::LocalBranching => manager::HeuristicId::LocalBranching,
+        submip::SubMipKind::Proximity => manager::HeuristicId::Proximity,
     };
     let budget_raw = st.heur_mgr.budget_cap(
         hid,
@@ -1817,14 +2705,13 @@ fn extract_rounded_integers(problem: &problem::MipProblem, primals: &[f64]) -> V
                 if !raw_val.is_finite() {
                     0
                 } else {
-                    let r = raw_val.round();
-                    if r <= (i64::MIN as f64) {
-                        i64::MIN
-                    } else if r >= (i64::MAX as f64) {
-                        i64::MAX
-                    } else {
-                        r as i64
-                    }
+                    raw_val.round().to_i64().unwrap_or_else(|| {
+                        if raw_val.is_sign_negative() {
+                            i64::MIN
+                        } else {
+                            i64::MAX
+                        }
+                    })
                 }
             } else {
                 0

@@ -88,7 +88,7 @@ pub fn separate(
     let elim_budget = if env.budget == u64::MAX {
         u64::MAX
     } else {
-        (env.budget / 2).max(MIN_ELIM_BUDGET)
+        (env.budget / 2).max(MIN_ELIM_BUDGET.min(env.budget))
     };
     let mut selected_bases: Vec<(&separate::BaseInequality, f64)> = Vec::new();
     let mut active_odd: BTreeSet<model_col::Id> = BTreeSet::new();
@@ -217,6 +217,9 @@ pub fn separate(
         };
         let pivot = active_rows.swap_remove(pivot_pos);
         for row in &mut active_rows {
+            if env.is_cancelled() || work >= env.budget {
+                break;
+            }
             if !row.cols.contains(&col_slot) {
                 continue;
             }
