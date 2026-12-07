@@ -1,7 +1,7 @@
 //! Resolve terms against column boxes and clip row ranges to exact activity ranges with steering-side saturation, so every row logical is boxed.
 
-use crate::model::builder;
-use crate::{column, index, model, row, slot, term};
+use crate::model::{self, builder, column, row, term};
+use crate::{index, slot};
 
 // Terms resolved against a set of column boxes, with their activity range.
 #[derive(Clone, Debug, PartialEq, Eq)]

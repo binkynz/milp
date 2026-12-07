@@ -1,9 +1,9 @@
 use crate::dual::{self, basis, iteration, pivot, ratio, recovery};
-use crate::engine::settings;
+use crate::engine::{settings, tolerance};
 use crate::index::Key as _;
 use crate::model::{builder, fixture};
-use crate::state::partition;
-use crate::{counter, scale, slot, solve, state, tolerance};
+use crate::state::{self, partition};
+use crate::{counter, scale, slot, solve};
 
 // One row x1 + … + x11 in [0, 11] over unit boxes at zero cost, on the slack basis: every basis
 // that holds one of the twelve variables at the row's position is optimal at x = 0, so a pivot

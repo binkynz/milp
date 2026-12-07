@@ -3,8 +3,8 @@
 use milp_exact::{integer, wide};
 
 use crate::bound::{effort, kernel, peeling_system as system};
-use crate::index::Key as _;
-use crate::{index, model, slot};
+use crate::index::{self, Key as _};
+use crate::{model, slot};
 
 // One equation Σ_i a_ij δ_i = R_j per column j of the system, in the unknowns δ_i of the rows
 // those columns meet that may move. An equation left with one live unknown fixes it from the
@@ -432,9 +432,8 @@ mod tests {
     use milp_exact::{vast, wide};
 
     use crate::bound::{effort, peeling};
-    use crate::model::fixture;
-    use crate::model::{self, builder};
-    use crate::{column, index, slot};
+    use crate::model::{self, builder, column, fixture};
+    use crate::{index, slot};
 
     const BOUND: i64 = column::Bounds::LIMIT;
 

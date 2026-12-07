@@ -14,10 +14,11 @@ use crate::counter::diagnostics as counter_diag;
 use crate::dual::{
     inverse, iteration, pricing, pricing_devex as devex, pricing_tally as tally, workspace,
 };
-use crate::index::Key as _;
+use crate::engine::{self, basis, tolerance};
+use crate::index::{self, Key as _};
+use crate::slot;
 use crate::sparse::scattered;
 use crate::state::partition;
-use crate::{basis, index, invariant, slot, tolerance};
 
 // Dual steepest-edge weights per basis position, which depend on B alone, so bound changes
 // leave them exact; whether pivots update them as steepest-edge or Devex weights and the
@@ -54,11 +55,11 @@ impl Weights {
         self.values.values()
     }
 
-    pub(crate) fn get(&self, position: slot::Position) -> Result<f64, invariant::Error> {
+    pub(crate) fn get(&self, position: slot::Position) -> Result<f64, engine::InvariantError> {
         self.values
             .get(position)
             .copied()
-            .ok_or(invariant::Error { at: "weights::get" })
+            .ok_or(engine::InvariantError { at: "weights::get" })
     }
 
     pub(crate) fn count(&self) -> u32 {
@@ -118,7 +119,7 @@ impl Weights {
         partition: &partition::Partition,
         row: &scattered::Scattered<slot::Var>,
         factor: f64,
-    ) -> Result<u64, invariant::Error> {
+    ) -> Result<u64, engine::InvariantError> {
         if self.mode() != pricing::Mode::Devex {
             return Ok(0);
         }
@@ -161,10 +162,14 @@ impl Weights {
         position: slot::Position,
         rho: &scattered::Scattered<slot::Row>,
         tolerances: tolerance::Pricing,
-    ) -> Result<(Refresh, WeightDrift), invariant::Error> {
-        let carried = self.values.get(position).copied().ok_or(invariant::Error {
-            at: "weights::refresh",
-        })?;
+    ) -> Result<(Refresh, WeightDrift), engine::InvariantError> {
+        let carried = self
+            .values
+            .get(position)
+            .copied()
+            .ok_or(engine::InvariantError {
+                at: "weights::refresh",
+            })?;
         let exact = Weights::norm_squared(rho);
         let estimate = tally::Estimate::of(carried, exact, tolerances);
         self.tally.refreshed(carried, exact, rho.count(), estimate);
@@ -175,9 +180,12 @@ impl Weights {
         if self.mode() == pricing::Mode::Dse {
             let refreshed =
                 tally::Clamp::new(tolerances.dse_weight_floor).weight(exact, &mut self.tally);
-            *self.values.get_mut(position).ok_or(invariant::Error {
-                at: "weights::refresh",
-            })? = refreshed;
+            *self
+                .values
+                .get_mut(position)
+                .ok_or(engine::InvariantError {
+                    at: "weights::refresh",
+                })? = refreshed;
             if exact.is_finite()
                 && carried < tolerance::WEIGHT_REPICK_RATIO * exact
                 && refreshed > carried
@@ -195,7 +203,7 @@ impl Weights {
         inverse: &mut inverse::Inverse,
         workspace: &mut workspace::Workspace,
         tolerances: tolerance::Pricing,
-    ) -> Result<iteration::Work, invariant::Error> {
+    ) -> Result<iteration::Work, engine::InvariantError> {
         if std::mem::take(&mut self.pending) == Pending::Reweigh {
             return self.reweigh(
                 0..self.count(),
@@ -212,16 +220,19 @@ impl Weights {
         &mut self,
         leaving: slot::Var,
         entering: slot::Var,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.devex.exchanged(leaving, entering)
     }
 
     // A repaired factor's position; the basis changed other than by a pivot.
-    pub(crate) fn reset(&mut self, position: slot::Position) -> Result<(), invariant::Error> {
+    pub(crate) fn reset(&mut self, position: slot::Position) -> Result<(), engine::InvariantError> {
         self.devex.lose();
-        *self.values.get_mut(position).ok_or(invariant::Error {
-            at: "weights::reset",
-        })? = 1.0;
+        *self
+            .values
+            .get_mut(position)
+            .ok_or(engine::InvariantError {
+                at: "weights::reset",
+            })? = 1.0;
         Ok(())
     }
 
@@ -268,7 +279,7 @@ impl Weights {
         inverse: &mut inverse::Inverse,
         workspace: &mut workspace::Workspace,
         floor: f64,
-    ) -> Result<iteration::Work, invariant::Error> {
+    ) -> Result<iteration::Work, engine::InvariantError> {
         let work = iteration::Work::reweigh(slots.end.saturating_sub(slots.start));
         self.keys = Keys::Outdated;
         if slots.start == 0 && slots.end == self.count() {
@@ -290,7 +301,7 @@ impl Weights {
         inverse: &mut inverse::Inverse,
         workspace: &mut workspace::Workspace,
         floor: f64,
-    ) -> Result<iteration::Work, invariant::Error> {
+    ) -> Result<iteration::Work, engine::InvariantError> {
         let work = iteration::Work::reweigh(u32::try_from(positions.len()).unwrap_or(u32::MAX));
         self.keys = Keys::Outdated;
 
@@ -305,9 +316,9 @@ impl Weights {
     pub(crate) fn restore(
         &mut self,
         (weights, provenance): (&[f64], Provenance),
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         if weights.len() != self.values().len() {
-            return Err(invariant::Error {
+            return Err(engine::InvariantError {
                 at: "weights::restore",
             });
         }
@@ -330,7 +341,7 @@ impl Weights {
         column: &scattered::Scattered<slot::Position>,
         tau: &scattered::Scattered<slot::Position>,
         tolerances: tolerance::Pricing,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         let clamp = tally::Clamp::new(tolerances.dse_weight_floor);
         if self.mode() == pricing::Mode::Devex {
             self.provenance = Provenance::Reference;
@@ -350,14 +361,17 @@ impl Weights {
         inverse: &mut inverse::Inverse,
         workspace: &mut workspace::Workspace,
         floor: f64,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         workspace.btran_unit(inverse, position)?;
 
         let weight = Weights::norm_squared(workspace.rho());
         let clamped = tally::Clamp::new(floor).weight(weight, &mut self.tally);
-        *self.values.get_mut(position).ok_or(invariant::Error {
-            at: "weights::reweigh",
-        })? = clamped;
+        *self
+            .values
+            .get_mut(position)
+            .ok_or(engine::InvariantError {
+                at: "weights::reweigh",
+            })? = clamped;
         Ok(())
     }
 }
@@ -410,8 +424,8 @@ impl Update {
         tau: &scattered::Scattered<slot::Position>,
         clamp: tally::Clamp,
         tally: &mut tally::Tally,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "update::carried",
         };
         let row = *weights.get(self.leaving).ok_or(missing)?;
@@ -444,8 +458,8 @@ impl Update {
         column: &scattered::Scattered<slot::Position>,
         clamp: tally::Clamp,
         tally: &mut tally::Tally,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "update::devex",
         };
         let row = *weights.get(self.leaving).ok_or(missing)?;
@@ -529,9 +543,10 @@ enum Keys {
 mod tests {
     use crate::counter::diagnostics as counter_diag;
     use crate::dual::{pricing, pricing_tally as tally, pricing_weight as weight};
+    use crate::engine::{basis, tolerance};
     use crate::index::Key as _;
+    use crate::slot;
     use crate::sparse::scattered;
-    use crate::{basis, slot, tolerance};
 
     fn column(entries: &[(u32, f64)]) -> scattered::Scattered<slot::Position> {
         let mut column = scattered::Scattered::new(4);

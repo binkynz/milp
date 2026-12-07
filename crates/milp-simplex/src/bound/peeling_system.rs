@@ -3,8 +3,8 @@
 use milp_exact::integer;
 
 use crate::bound::effort;
-use crate::index::Key as _;
-use crate::{index, slot};
+use crate::index::{self, Key as _};
+use crate::slot;
 
 // Typed index of an unknown row delta inside a peeling system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

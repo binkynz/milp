@@ -9,11 +9,10 @@ use milp_core::model::{column as model_col, value as model_value};
 use milp_core::space::{node as space_node, validity};
 use milp_core::{clock, invariant as core_invariant};
 use milp_exact::number;
+use milp_simplex::bound::{self as simplex_bound, certificate as simplex_cert};
 use milp_simplex::engine::settings as simplex_settings;
-use milp_simplex::{
-    bound as simplex_bound, certificate as simplex_cert, outcome as simplex_outcome,
-    row as simplex_row, solve as simplex_solve,
-};
+use milp_simplex::model::row as simplex_row;
+use milp_simplex::solve as simplex_solve;
 
 use crate::node::{cuts, manage};
 use crate::{node, solver};
@@ -66,14 +65,14 @@ fn classify_outcome_parts(
     model: &manage::NodeModel,
     cuts: &cuts::CutTable,
     lineage: &space_node::Lineage,
-    raw: simplex_outcome::Outcome<'_>,
+    raw: simplex_solve::Outcome<'_>,
     collect_rc: node::CollectReducedCosts,
 ) -> Result<node::NodeOutcome, node::NodeError> {
     let problem = &model.problem;
     let ids = &model.ids;
     let engine_to_problem_row = &model.engine_to_problem_row;
     match raw {
-        simplex_outcome::Outcome::Optimal(view) => {
+        simplex_solve::Outcome::Optimal(view) => {
             let objective_approx = view.objective();
             let safe_opt = view.safe().map_err(|_| {
                 node::NodeError::Invariant(core_invariant::Error::new(&"milp_lp::node::safe"))
@@ -119,7 +118,7 @@ fn classify_outcome_parts(
                 reduced_costs,
             })
         }
-        simplex_outcome::Outcome::Infeasible(farkas) => {
+        simplex_solve::Outcome::Infeasible(farkas) => {
             let joined =
                 joined_farkas_validity(problem, cuts, lineage, &farkas).ok_or_else(|| {
                     node::NodeError::Invariant(core_invariant::Error::new(
@@ -146,7 +145,7 @@ fn classify_outcome_parts(
                 },
             })
         }
-        simplex_outcome::Outcome::Cutoff(safe) => {
+        simplex_solve::Outcome::Cutoff(safe) => {
             let safe_bound = number::Rational::from_value(safe.value());
             let safe_value = rational_to_core_value(&safe_bound);
 
@@ -155,11 +154,11 @@ fn classify_outcome_parts(
                 safe_value,
             })
         }
-        simplex_outcome::Outcome::Unsolved(u) => {
+        simplex_solve::Outcome::Unsolved(u) => {
             let cause = match u.cause {
-                simplex_outcome::Cause::Budget => node::NodeUnsolvedCause::Budget,
-                simplex_outcome::Cause::Cancelled => node::NodeUnsolvedCause::Cancelled,
-                simplex_outcome::Cause::Numerical(_) | _ => node::NodeUnsolvedCause::Numerical,
+                simplex_solve::Cause::Budget => node::NodeUnsolvedCause::Budget,
+                simplex_solve::Cause::Cancelled => node::NodeUnsolvedCause::Cancelled,
+                simplex_solve::Cause::Numerical(_) | _ => node::NodeUnsolvedCause::Numerical,
             };
             let safe_bound = u.bound.map(|s| number::Rational::from_value(s.value()));
             let safe_value = safe_bound.as_ref().and_then(rational_to_core_value);

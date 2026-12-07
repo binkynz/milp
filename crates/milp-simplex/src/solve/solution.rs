@@ -1,7 +1,10 @@
-//! Read-only view of a verified optimal LP solution.
+//! Read-only views of solved or budget-stopped LP iterates.
 
-use crate::bound::{self, correction, deferred, listing, proof};
-use crate::{basis, certificate, column, engine, invariant, ray, row, scale, slot, trail};
+use crate::bound::{self, certificate, correction, deferred, listing, proof};
+use crate::engine::{self, basis, trail};
+use crate::model::{column, row};
+use crate::solve::ray;
+use crate::{scale, slot};
 
 /// Slice of `(row, multiplier)` pairs backing a [`View::safe_multipliers`] query.
 pub type RowMultipliers<'e> = &'e [(row::Id, bound::Multiplier)];
@@ -42,8 +45,8 @@ impl<'e> View<'e> {
     /// Evaluates (and caches for this optimum) the exact safe dual lower bound.
     ///
     /// Returns `Ok(None)` if exact evaluation overflows 384-bit arithmetic or cannot avoid a
-    /// steering stand-in side. Fails with [`invariant::Error`] only on an internal invariant fault.
-    pub fn safe(&self) -> Result<Option<bound::Safe>, invariant::Error> {
+    /// steering stand-in side. Fails with [`engine::InvariantError`] only on an internal invariant fault.
+    pub fn safe(&self) -> Result<Option<bound::Safe>, engine::InvariantError> {
         let binding = self.engine.binding();
 
         Ok(self
@@ -57,7 +60,7 @@ impl<'e> View<'e> {
     ///
     /// Evaluating the returned token later via [`engine::Engine::evaluate_deferred`] once the
     /// engine stands at `since` again reproduces [`View::safe`] bit for bit.
-    pub fn defer(&self, since: trail::Mark) -> Result<deferred::Deferred, invariant::Error> {
+    pub fn defer(&self, since: trail::Mark) -> Result<deferred::Deferred, engine::InvariantError> {
         self.engine.deferred(since)
     }
 
@@ -69,7 +72,7 @@ impl<'e> View<'e> {
     pub fn safe_reduced_cost(
         &self,
         column: column::Id,
-    ) -> Result<Option<bound::Reduced>, invariant::Error> {
+    ) -> Result<Option<bound::Reduced>, engine::InvariantError> {
         if column.get() >= self.engine.model().columns() {
             return Ok(None);
         }
@@ -89,7 +92,8 @@ impl<'e> View<'e> {
     /// [`View::safe_wide_correction`]).
     pub fn safe_correction(
         &self,
-    ) -> Result<Option<(certificate::Binding, &'e correction::Correction)>, invariant::Error> {
+    ) -> Result<Option<(certificate::Binding, &'e correction::Correction)>, engine::InvariantError>
+    {
         let binding = self.engine.binding();
 
         Ok(self
@@ -105,7 +109,7 @@ impl<'e> View<'e> {
     /// bound, the returned listing proves the exact value lying at or above the floored bound.
     pub fn safe_wide_correction(
         &self,
-    ) -> Result<Option<(certificate::Binding, listing::Listing)>, invariant::Error> {
+    ) -> Result<Option<(certificate::Binding, listing::Listing)>, engine::InvariantError> {
         let binding = self.engine.binding();
 
         Ok(self
@@ -119,7 +123,7 @@ impl<'e> View<'e> {
     /// [`certificate::Binding`], or `Ok(None)` if no finite uncorrected bound was produced.
     pub fn safe_multipliers(
         &self,
-    ) -> Result<Option<(certificate::Binding, RowMultipliers<'e>)>, invariant::Error> {
+    ) -> Result<Option<(certificate::Binding, RowMultipliers<'e>)>, engine::InvariantError> {
         let binding = self.engine.binding();
 
         Ok(self
@@ -248,7 +252,7 @@ impl<'e> View<'e> {
         Some(value * scale::Scaling::power(scaling.exponent(row)?))
     }
 
-    fn proven(&self) -> Result<Option<&'e proof::Evaluated>, invariant::Error> {
+    fn proven(&self) -> Result<Option<&'e proof::Evaluated>, engine::InvariantError> {
         let engine = self.engine;
 
         engine
@@ -270,5 +274,50 @@ impl<'e> View<'e> {
             .status(var)
             .ok()
             .map(basis::Status::from)
+    }
+}
+
+/// Read-only view of the primal values, row activities, and basis statuses at the end of the
+/// most recent optimal or budget-stopped solve.
+///
+/// Returned by [`engine::Engine::iterate`] while no state-mutating call has intervened. Values
+/// are floating-point and for steering only (and need not be primal feasible after a budget stop);
+/// reading through this view never alters solver state or continuation.
+#[must_use]
+#[derive(Clone, Copy, Debug)]
+pub struct Iterate<'e> {
+    view: View<'e>,
+}
+
+impl<'e> Iterate<'e> {
+    pub(crate) fn new(engine: &'e engine::Engine) -> Iterate<'e> {
+        Iterate {
+            view: View::new(engine),
+        }
+    }
+
+    /// Returns the basis [`basis::Status`] of structural `column`, or `None` if unknown.
+    pub fn status(&self, column: column::Id) -> Option<basis::Status> {
+        self.view.status(column)
+    }
+
+    /// Returns the basis [`basis::Status`] of `row`'s logical variable, or `None` if unknown.
+    pub fn row_status(&self, row: row::Id) -> Option<basis::Status> {
+        self.view.row_status(row)
+    }
+
+    /// Returns the floating-point primal value of `column` in model units, or `None` if unknown.
+    pub fn value(&self, column: column::Id) -> Option<f64> {
+        self.view.value(column)
+    }
+
+    /// Iterates over all structural columns and their floating-point primal values in model units.
+    pub fn values(&self) -> impl Iterator<Item = (column::Id, f64)> + '_ {
+        self.view.values()
+    }
+
+    /// Returns the floating-point activity `a^T x` of `row` in model units, or `None` if unknown.
+    pub fn activity(&self, row: row::Id) -> Option<f64> {
+        self.view.activity(row)
     }
 }

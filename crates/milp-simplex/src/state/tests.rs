@@ -1,9 +1,13 @@
+use crate::engine::tolerance;
 use crate::index::Key as _;
-use crate::model::{builder, fixture};
-use crate::slot;
+use crate::model::{
+    self, {builder, fixture},
+};
 use crate::sparse::scattered;
-use crate::state::{cost, domain, partition, primal};
-use crate::{model, scale, state, tolerance};
+use crate::state::{
+    self, {cost, domain, partition, primal},
+};
+use crate::{scale, slot};
 
 // Two unit columns in one row x0 + x1 in [0, 2], costs 3 and −4.
 fn model() -> model::Model {

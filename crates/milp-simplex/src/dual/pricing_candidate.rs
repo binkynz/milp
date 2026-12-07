@@ -7,9 +7,9 @@
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 
 use crate::dual::{pivot, pricing_ranking as ranking};
-use crate::index::Key as _;
+use crate::index::{self, Key as _};
 use crate::sparse::scattered;
-use crate::{index, invariant, slot};
+use crate::{engine, slot};
 
 // The basis positions that may be primal infeasible: every infeasible one is listed. A pivot
 // moves x_B only where α_q and the flips' column have entries, so those positions are listed
@@ -57,7 +57,7 @@ impl Candidates {
     }
 
     // The weight of `position` changed.
-    pub(crate) fn mark(&mut self, position: slot::Position) -> Result<(), invariant::Error> {
+    pub(crate) fn mark(&mut self, position: slot::Position) -> Result<(), engine::InvariantError> {
         self.ranking.mark(position)
     }
 
@@ -65,7 +65,7 @@ impl Candidates {
     pub(crate) fn touch(
         &mut self,
         moved: &[&scattered::Scattered<slot::Position>],
-    ) -> Result<u64, invariant::Error> {
+    ) -> Result<u64, engine::InvariantError> {
         if self.freshness == Freshness::Stale {
             return Ok(0);
         }
@@ -84,7 +84,7 @@ impl Candidates {
     pub(crate) fn touch_position(
         &mut self,
         position: slot::Position,
-    ) -> Result<u64, invariant::Error> {
+    ) -> Result<u64, engine::InvariantError> {
         if self.freshness == Freshness::Stale {
             return Ok(0);
         }
@@ -122,8 +122,8 @@ impl Candidates {
     // stops asking once it fails.
     pub(crate) fn retain(
         &mut self,
-        mut keep: impl FnMut(slot::Position) -> Result<bool, invariant::Error>,
-    ) -> Result<(), invariant::Error> {
+        mut keep: impl FnMut(slot::Position) -> Result<bool, engine::InvariantError>,
+    ) -> Result<(), engine::InvariantError> {
         self.compact(|_, position| keep(position))
     }
 
@@ -132,8 +132,8 @@ impl Candidates {
     // that ordered a rebuilt heap.
     pub(crate) fn rank(
         &mut self,
-        evaluate: impl FnMut(slot::Position) -> Result<Option<ranking::Entry>, invariant::Error>,
-    ) -> Result<(u64, u64), invariant::Error> {
+        evaluate: impl FnMut(slot::Position) -> Result<Option<ranking::Entry>, engine::InvariantError>,
+    ) -> Result<(u64, u64), engine::InvariantError> {
         let ranked = self.keyed(evaluate);
         // A heap left part built or part keyed would steer a later CHUZR as if it held every
         // listed row's key: on a failure it is built again at the next.
@@ -162,8 +162,8 @@ impl Candidates {
     // or a removal fails, the rest are kept without asking, and the first failure is returned.
     fn compact(
         &mut self,
-        mut keep: impl FnMut(&mut Candidates, slot::Position) -> Result<bool, invariant::Error>,
-    ) -> Result<(), invariant::Error> {
+        mut keep: impl FnMut(&mut Candidates, slot::Position) -> Result<bool, engine::InvariantError>,
+    ) -> Result<(), engine::InvariantError> {
         let mut list = std::mem::take(&mut self.list);
         let mut failure = Ok(());
         let mut kept: u32 = 0;
@@ -199,8 +199,10 @@ impl Candidates {
 
     fn keyed(
         &mut self,
-        mut evaluate: impl FnMut(slot::Position) -> Result<Option<ranking::Entry>, invariant::Error>,
-    ) -> Result<(u64, u64), invariant::Error> {
+        mut evaluate: impl FnMut(
+            slot::Position,
+        ) -> Result<Option<ranking::Entry>, engine::InvariantError>,
+    ) -> Result<(u64, u64), engine::InvariantError> {
         let mut work: u64 = 0;
         let mut built: u64 = 0;
         if self.ranking.is_kept() {
@@ -233,8 +235,10 @@ impl Candidates {
     // does; returns the rows looked at.
     fn restage(
         &mut self,
-        mut evaluate: impl FnMut(slot::Position) -> Result<Option<ranking::Entry>, invariant::Error>,
-    ) -> Result<u64, invariant::Error> {
+        mut evaluate: impl FnMut(
+            slot::Position,
+        ) -> Result<Option<ranking::Entry>, engine::InvariantError>,
+    ) -> Result<u64, engine::InvariantError> {
         self.ranking.clear();
         let mut looked: u64 = 0;
         self.compact(|candidates, position| {
@@ -253,18 +257,20 @@ impl Candidates {
         })
     }
 
-    fn list(&mut self, position: slot::Position) -> Result<(), invariant::Error> {
-        let listing = self.listing.get_mut(position).ok_or(invariant::Error {
-            at: "candidates::list",
-        })?;
+    fn list(&mut self, position: slot::Position) -> Result<(), engine::InvariantError> {
+        let listing = self
+            .listing
+            .get_mut(position)
+            .ok_or(engine::InvariantError {
+                at: "candidates::list",
+            })?;
 
         if *listing == Listing::Unlisted {
-            *listing =
-                Listing::Listed(
-                    u32::try_from(self.list.len()).map_err(|_| invariant::Error {
-                        at: "candidates::list",
-                    })?,
-                );
+            *listing = Listing::Listed(u32::try_from(self.list.len()).map_err(|_| {
+                engine::InvariantError {
+                    at: "candidates::list",
+                }
+            })?);
             self.list.push(position);
             self.listed = self.listed.saturating_add(1);
         }
@@ -272,10 +278,13 @@ impl Candidates {
     }
 
     // Returns the work of taking its entry out of the heap.
-    fn unlist(&mut self, position: slot::Position) -> Result<u64, invariant::Error> {
-        let listing = self.listing.get_mut(position).ok_or(invariant::Error {
-            at: "candidates::unlist",
-        })?;
+    fn unlist(&mut self, position: slot::Position) -> Result<u64, engine::InvariantError> {
+        let listing = self
+            .listing
+            .get_mut(position)
+            .ok_or(engine::InvariantError {
+                at: "candidates::unlist",
+            })?;
         if *listing != Listing::Unlisted {
             *listing = Listing::Unlisted;
             self.listed = self.listed.saturating_sub(1);
@@ -323,9 +332,12 @@ enum Freshness {
 
 #[cfg(test)]
 mod tests {
-    use crate::dual::pivot;
     use crate::dual::{
-        pricing_candidate as candidate, pricing_ranking as ranking, pricing_selection as selection,
+        pivot,
+        {
+            pricing_candidate as candidate, pricing_ranking as ranking,
+            pricing_selection as selection,
+        },
     };
     use crate::index::Key as _;
     use crate::slot;
@@ -496,7 +508,7 @@ mod tests {
             let rows = rows.to_vec();
             move |position: slot::Position| {
                 if position.slot() == at {
-                    return Err(crate::invariant::Error { at: "test" });
+                    return Err(crate::engine::InvariantError { at: "test" });
                 }
                 Ok(entry(&rows, position))
             }

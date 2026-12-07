@@ -1,9 +1,15 @@
-//! Stateful dual simplex [`Engine`], engine [`settings`], and [`rebuilt`] engine results.
+//! Stateful dual simplex [`Engine`], settings, basis/trail state, cuts, tolerances, and crossover.
 //!
 //! Assemble the stateful dual simplex Engine around its model, scaling, iterate, dual solver, proofs, history, and deterministic counters, because keeping lifecycle state and cross-cutting accessors in one root module lets private submodules share invariants cleanly.
 
+pub mod basis;
+pub mod crossover;
+pub mod cut;
+pub mod hold;
 pub mod rebuilt;
 pub mod settings;
+pub mod tolerance;
+pub mod trail;
 
 mod bound;
 mod checkpoint;
@@ -15,13 +21,29 @@ mod solve;
 
 use std::sync::Arc;
 
-use crate::bound::proof;
-use crate::counter::diagnostics as counter_diag;
-use crate::cut;
-use crate::hot;
-use crate::{
-    basis, certificate, counter, crossover, dual, invariant, model, row, scale, slot, state, trail,
-};
+use crate::bound::{certificate, proof};
+use crate::counter::{self, diagnostics as counter_diag};
+use crate::model::{self, row};
+use crate::{dual, scale, slot, state};
+
+/// Indicates that an internal engine invariant was violated.
+///
+/// Numerical trouble is never reported as an invariant error (it surfaces as
+/// [`crate::solve::Outcome::Unsolved`]). After an operation fails with an invariant error,
+/// the engine's iterate is unspecified; call [`Engine::renew`] to restore a sound state.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("internal invariant broken at {at}")]
+pub struct InvariantError {
+    pub(crate) at: &'static str,
+}
+
+impl InvariantError {
+    /// Returns the static location label where the violated invariant was detected.
+    pub fn at(&self) -> &'static str {
+        self.at
+    }
+}
 
 /// Bounded-variable dual simplex LP engine holding active boxes, basis, factorization, undo trail,
 /// hot-start slot, and deterministic work counters.
@@ -49,7 +71,7 @@ pub enum RebuildError {
     UnknownRow(row::Id),
     /// An internal engine invariant failed while compacting the basis.
     #[error(transparent)]
-    Invariant(#[from] invariant::Error),
+    Invariant(#[from] InvariantError),
 }
 
 /// Failure while restoring an engine to a sound state after an error via [`Engine::renew`].
@@ -64,7 +86,7 @@ pub enum RenewError {
     Basis(#[from] basis::Error),
     /// An internal engine invariant failed while renewing the engine.
     #[error(transparent)]
-    Invariant(#[from] invariant::Error),
+    Invariant(#[from] InvariantError),
 }
 
 impl Engine {
@@ -82,7 +104,7 @@ impl Engine {
     /// Returns a snapshot of the engine's deterministic work and event [`counter::Counters`].
     ///
     /// Reflects any overflow, unbounded bound, or correction work already triggered by reading an
-    /// optimum's [`solution::View::safe`](crate::solution::View::safe).
+    /// optimum's [`solution::View::safe`](crate::solve::solution::View::safe).
     pub fn counters(&self) -> counter::Counters {
         let mut counters = self.stats.counters;
         if let Some((reading, effort)) = self.proofs.proof.uncounted() {
@@ -204,7 +226,7 @@ impl Engine {
             dual,
             history: History {
                 trail: trail::Trail::new(identity),
-                hot: hot::Slot::new(),
+                hot: hold::Slot::new(),
                 continuation: run::Continuation::Fresh,
                 version: row::Version::new(identity),
             },
@@ -253,7 +275,7 @@ struct Proofs {
 #[derive(Debug)]
 struct History {
     trail: trail::Trail,
-    hot: hot::Slot,
+    hot: hold::Slot,
     continuation: run::Continuation,
     version: row::Version,
 }
@@ -352,3 +374,22 @@ mod tests_rebuilt;
 mod tests_warm;
 #[cfg(test)]
 mod tests_whole_weights;
+
+#[cfg(test)]
+mod invariant_tests {
+    use crate::engine;
+
+    #[test]
+    fn invariant_error_reports_static_site_and_size() {
+        let err = engine::InvariantError {
+            at: "simplex::test::site",
+        };
+
+        assert_eq!(err.at(), "simplex::test::site");
+        assert_eq!(
+            err.to_string(),
+            "internal invariant broken at simplex::test::site"
+        );
+        assert_eq!(size_of::<engine::InvariantError>(), 2 * size_of::<usize>());
+    }
+}

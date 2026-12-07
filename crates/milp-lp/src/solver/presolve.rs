@@ -8,9 +8,9 @@ use num_traits::{One as _, Zero as _};
 
 use milp_core::{clock, scale};
 use milp_exact::number;
+use milp_simplex::model::{row as simplex_row, term as simplex_coeff};
 use milp_simplex::{
-    coefficient as simplex_coeff, engine as simplex_engine, outcome as simplex_outcome,
-    presolve as simplex_presolve, row as simplex_row, solve as simplex_solve,
+    engine as simplex_engine, presolve as simplex_presolve, solve as simplex_solve,
 };
 
 use crate::solver;
@@ -125,13 +125,11 @@ pub(crate) fn try_solve_presolved(
 
     let stop = match red_eng.solve_with_cancel(req, cancel) {
         Err(_) => PresolvedStop::Fallback,
-        Ok(simplex_outcome::Outcome::Infeasible(_)) => PresolvedStop::Infeasible,
-        Ok(simplex_outcome::Outcome::Unsolved(u))
-            if u.cause == simplex_outcome::Cause::Cancelled =>
-        {
+        Ok(simplex_solve::Outcome::Infeasible(_)) => PresolvedStop::Infeasible,
+        Ok(simplex_solve::Outcome::Unsolved(u)) if u.cause == simplex_solve::Cause::Cancelled => {
             PresolvedStop::Cancelled
         }
-        Ok(simplex_outcome::Outcome::Optimal(view)) => {
+        Ok(simplex_solve::Outcome::Optimal(view)) => {
             PresolvedStop::Optimal(verify::evaluate_basis(
                 &view,
                 &red_cols,

@@ -2,9 +2,12 @@
 //!
 //! Validate every row in a cut batch before mutating state and optionally charge batched appends as individual rows, so callers get atomic refusal and stable counter-based paths.
 
+use crate::engine::{self, cut};
 use crate::index::Key as _;
-use crate::model::{activity, builder};
-use crate::{column, cut, invariant, model, row, slot, term};
+use crate::model::{
+    self, column, row, term, {activity, builder},
+};
+use crate::slot;
 
 /// Controls how [`crate::engine::Engine::append_rows`] charges deterministic work counters and
 /// advances the row-set version.
@@ -58,7 +61,7 @@ pub enum Error {
     },
     /// An internal engine invariant failed while appending the cut.
     #[error(transparent)]
-    Invariant(#[from] invariant::Error),
+    Invariant(#[from] engine::InvariantError),
 }
 
 // A cut goes through the builder's own row checks; the errors only a whole model can raise
@@ -87,7 +90,7 @@ impl From<builder::Error> for Error {
             },
             builder::Error::TooMany { quantity } => Error::TooMany { quantity },
             builder::Error::ObjectiveNotRepresentable { .. } | builder::Error::NoObjective => {
-                Error::Invariant(invariant::Error {
+                Error::Invariant(engine::InvariantError {
                     at: "cut from builder",
                 })
             }
@@ -112,7 +115,7 @@ pub enum BatchError {
     },
     /// An internal engine invariant failed while applying the validated batch.
     #[error(transparent)]
-    Invariant(#[from] invariant::Error),
+    Invariant(#[from] engine::InvariantError),
 }
 
 // A batch of rows each checked as `Builder::row` checks one, against the model with the

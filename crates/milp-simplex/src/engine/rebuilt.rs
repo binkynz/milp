@@ -4,11 +4,14 @@
 
 use std::sync::Arc;
 
-use crate::dual::pricing_weight as weight;
-use crate::dual::{inverse, workspace};
+use crate::dual::{
+    pricing_weight as weight, {inverse, workspace},
+};
+use crate::engine::{self, basis};
 use crate::index::Key as _;
+use crate::model::row;
 use crate::state::partition;
-use crate::{basis, counter, engine, invariant, row, slot};
+use crate::{counter, slot};
 
 /// Result of [`engine::Engine::rebuild`], bundling the compacted engine, old-to-new row
 /// [`row::Renumbering`], and how the basis was initialized ([`Start`]).
@@ -209,7 +212,7 @@ impl Rebuilt {
         let provenance = match (weights.provenance(), weights.pending()) {
             (weight::Provenance::Exact, weight::Pending::Nothing) => weight::Provenance::Exact,
             _ if old.dual.inverse().factor_nonzeros()
-                <= crate::tolerance::REWEIGH_FACTOR_NNZ_BUDGET =>
+                <= crate::engine::tolerance::REWEIGH_FACTOR_NNZ_BUDGET =>
             {
                 return None;
             }
@@ -238,7 +241,7 @@ impl Rebuilt {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Start {
-    /// No rows were dropped under [`crate::basis::Weights::Keep`]; the entire iterate,
+    /// No rows were dropped under [`crate::engine::basis::Weights::Keep`]; the entire iterate,
     /// factorization, active boxes, objective, and continuation were carried over unchanged.
     Whole,
     /// Every dropped row had a basic logical; the remaining basis carried directly.
@@ -288,7 +291,7 @@ impl Repair {
         old: &engine::Engine,
         dropped: &impl Fn(slot::Var) -> bool,
         counters: &mut counter::Counters,
-    ) -> Result<Option<Repair>, invariant::Error> {
+    ) -> Result<Option<Repair>, engine::InvariantError> {
         let source = old.dual.inverse();
         if source.status() != inverse::Status::Factored {
             return Ok(None);
@@ -305,8 +308,8 @@ impl Repair {
         old: &engine::Engine,
         dropped: &impl Fn(slot::Var) -> bool,
         inverse: &mut inverse::Inverse,
-    ) -> Result<Option<Repair>, invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<Option<Repair>, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "repair: a position outside the basis",
         };
         let (scaling, state) = (old.scaling(), old.state());
@@ -331,7 +334,7 @@ impl Repair {
                 .map_err(|_| missing)
                 .and_then(|slot| partition.basic_at(slot::Position::from_slot(slot)))
         };
-        let distance = |row: usize| -> Result<Option<f64>, invariant::Error> {
+        let distance = |row: usize| -> Result<Option<f64>, engine::InvariantError> {
             if blocked.get(row).copied().unwrap_or(true) {
                 return Ok(None);
             }
@@ -401,7 +404,7 @@ struct Elimination {
 }
 
 impl Elimination {
-    const MISSING: invariant::Error = invariant::Error {
+    const MISSING: engine::InvariantError = engine::InvariantError {
         at: "elimination: a row outside the basis",
     };
 
@@ -422,8 +425,8 @@ impl Elimination {
         &mut self,
         column: impl Iterator<Item = (usize, f64)>,
         tolerance: f64,
-        distance: impl Fn(usize) -> Result<Option<f64>, invariant::Error>,
-    ) -> Result<Option<usize>, invariant::Error> {
+        distance: impl Fn(usize) -> Result<Option<f64>, engine::InvariantError>,
+    ) -> Result<Option<usize>, engine::InvariantError> {
         for (row, value) in column {
             self.add(row, value)?;
         }
@@ -481,11 +484,11 @@ impl Elimination {
         Ok(best)
     }
 
-    fn entry(&self, row: usize) -> Result<f64, invariant::Error> {
+    fn entry(&self, row: usize) -> Result<f64, engine::InvariantError> {
         self.dense.get(row).copied().ok_or(Elimination::MISSING)
     }
 
-    fn add(&mut self, row: usize, value: f64) -> Result<(), invariant::Error> {
+    fn add(&mut self, row: usize, value: f64) -> Result<(), engine::InvariantError> {
         let marked = self.marked.get_mut(row).ok_or(Elimination::MISSING)?;
         if !*marked {
             *marked = true;
@@ -495,7 +498,7 @@ impl Elimination {
         Ok(())
     }
 
-    fn clear(&mut self) -> Result<(), invariant::Error> {
+    fn clear(&mut self) -> Result<(), engine::InvariantError> {
         for row in self.listed.drain(..) {
             *self.dense.get_mut(row).ok_or(Elimination::MISSING)? = 0.0;
             *self.marked.get_mut(row).ok_or(Elimination::MISSING)? = false;
@@ -506,9 +509,9 @@ impl Elimination {
 
 #[cfg(test)]
 mod tests {
-    use crate::invariant;
+    use crate::engine;
 
-    fn everywhere(_: usize) -> Result<Option<f64>, invariant::Error> {
+    fn everywhere(_: usize) -> Result<Option<f64>, engine::InvariantError> {
         Ok(Some(0.0))
     }
 

@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::invariant;
+use crate::engine;
 
 /// Identifier of a linear minimization objective stored in a [`crate::model::Model`].
 ///
@@ -43,14 +43,15 @@ pub enum Error {
     Unknown(Id),
     /// An internal engine invariant failed while switching objectives.
     #[error(transparent)]
-    Invariant(#[from] invariant::Error),
+    Invariant(#[from] engine::InvariantError),
 }
 
 #[cfg(test)]
 mod tests {
     use std::fmt;
 
-    use crate::{invariant, objective};
+    use crate::engine;
+    use crate::model::objective;
 
     fn assert_clone_eq<T: Clone + PartialEq + fmt::Debug>(value: &T, expected: &T) {
         assert_eq!(value.clone(), *expected);
@@ -66,7 +67,7 @@ mod tests {
         assert_eq!(unknown, copied);
         assert_clone_eq(&unknown, &copied);
 
-        let fault = objective::Error::Invariant(invariant::Error { at: "test" });
+        let fault = objective::Error::Invariant(engine::InvariantError { at: "test" });
         let fault_copy = fault;
         assert_eq!(fault, fault_copy);
         assert_clone_eq(&fault, &fault_copy);

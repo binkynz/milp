@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use milp_core::model::{column as model_col, level as model_level, row as model_row};
 use milp_core::{domain, row_origin, space::validity};
-use milp_simplex::row as simplex_row;
+use milp_simplex::model::row as simplex_row;
 
 /// Generation-tagged engine row handle preventing stale references across engine rebuilds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

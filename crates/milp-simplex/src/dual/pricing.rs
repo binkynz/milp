@@ -2,7 +2,7 @@
 //!
 //! Every weight write goes through one owner so heap keys stay fresh; deterministic total order on
 //! ties; DSE/Devex pricing mode and CHUZR linear-scan/heap selection are steered by
-//! [`crate::crossover::Crossover`] controllers, transitioning pricing mode solely at
+//! [`crate::engine::crossover::Crossover`] controllers, transitioning pricing mode solely at
 //! refactorisation boundaries.
 //!
 //! # References
@@ -19,10 +19,12 @@ use crate::dual::{
     inverse, iteration, pivot, pricing_account as account, pricing_regime,
     pricing_selection as selection, pricing_weight as weight, workspace,
 };
-use crate::engine::settings;
+use crate::engine::{self, basis, settings, tolerance};
+use crate::slot;
 use crate::sparse::scattered;
-use crate::state::{domain, partition};
-use crate::{basis, invariant, slot, state, tolerance};
+use crate::state::{
+    self, {domain, partition},
+};
 
 /// Snapshot of the pricing-mode and CHUZR regime crossover controllers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,11 +163,14 @@ impl Pricing {
     pub(crate) fn touch(
         &mut self,
         moved: &[&scattered::Scattered<slot::Position>],
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.selection.touch(moved)
     }
 
-    pub(crate) fn touch_moved(&mut self, state: &state::State) -> Result<(), invariant::Error> {
+    pub(crate) fn touch_moved(
+        &mut self,
+        state: &state::State,
+    ) -> Result<(), engine::InvariantError> {
         self.selection.touch_moved(state)
     }
 
@@ -201,7 +206,7 @@ impl Pricing {
         rho: &scattered::Scattered<slot::Row>,
         btran_touched: u64,
         tolerances: tolerance::Pricing,
-    ) -> Result<weight::Refresh, invariant::Error> {
+    ) -> Result<weight::Refresh, engine::InvariantError> {
         let (refresh, drift) = self.weights.refresh(position, rho, tolerances)?;
         let drift = if self.weights.provenance() == weight::Provenance::Exact {
             weight::WeightDrift::Close
@@ -222,7 +227,7 @@ impl Pricing {
         partition: &partition::Partition,
         row: &scattered::Scattered<slot::Var>,
         factor: f64,
-    ) -> Result<u64, invariant::Error> {
+    ) -> Result<u64, engine::InvariantError> {
         let reset_work = self.weights.check(position, partition, row, factor)?;
         self.rewritten();
         Ok(reset_work)
@@ -233,7 +238,7 @@ impl Pricing {
         inverse: &mut inverse::Inverse,
         workspace: &mut workspace::Workspace,
         tolerances: tolerance::Pricing,
-    ) -> Result<iteration::Work, invariant::Error> {
+    ) -> Result<iteration::Work, engine::InvariantError> {
         let work = self.weights.renew(inverse, workspace, tolerances)?;
         self.rewritten();
         Ok(work)
@@ -247,7 +252,7 @@ impl Pricing {
         column: &scattered::Scattered<slot::Position>,
         tau: &scattered::Scattered<slot::Position>,
         tolerances: tolerance::Pricing,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.weights.update(update, column, tau, tolerances)
     }
 
@@ -255,11 +260,11 @@ impl Pricing {
         &mut self,
         leaving: slot::Var,
         entering: slot::Var,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.weights.exchanged(leaving, entering)
     }
 
-    pub(crate) fn reset(&mut self, position: slot::Position) -> Result<(), invariant::Error> {
+    pub(crate) fn reset(&mut self, position: slot::Position) -> Result<(), engine::InvariantError> {
         self.weights.reset(position)?;
         self.selection.mark(position)
     }
@@ -280,7 +285,7 @@ impl Pricing {
         inverse: &mut inverse::Inverse,
         workspace: &mut workspace::Workspace,
         floor: f64,
-    ) -> Result<iteration::Work, invariant::Error> {
+    ) -> Result<iteration::Work, engine::InvariantError> {
         let work = self.weights.reweigh(slots, inverse, workspace, floor)?;
         self.rewritten();
         Ok(work)
@@ -292,7 +297,7 @@ impl Pricing {
         inverse: &mut inverse::Inverse,
         workspace: &mut workspace::Workspace,
         floor: f64,
-    ) -> Result<iteration::Work, invariant::Error> {
+    ) -> Result<iteration::Work, engine::InvariantError> {
         let work = self
             .weights
             .reweigh_listed(positions, inverse, workspace, floor)?;
@@ -303,7 +308,7 @@ impl Pricing {
     pub(crate) fn restore(
         &mut self,
         saved: (&[f64], weight::Provenance),
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.weights.restore(saved)?;
         self.rewritten();
         Ok(())
@@ -314,7 +319,7 @@ impl Pricing {
         state: &state::State,
         position: slot::Position,
         allowance: domain::Allowance,
-    ) -> Result<Option<pivot::Leaving>, invariant::Error> {
+    ) -> Result<Option<pivot::Leaving>, engine::InvariantError> {
         let var = state.partition().basic_at(position)?;
         let infeasibility = state.infeasibility(var, allowance)?;
 
@@ -334,7 +339,7 @@ impl Pricing {
         state: &state::State,
         allowance: domain::Allowance,
         excluded: impl Fn(slot::Position) -> bool,
-    ) -> Result<Option<pivot::Leaving>, invariant::Error> {
+    ) -> Result<Option<pivot::Leaving>, engine::InvariantError> {
         let before = self.selection.examined_total();
         let chosen = self
             .selection

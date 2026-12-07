@@ -1,9 +1,8 @@
 //! Clamp every pricing weight to one finite range (resetting non-finite weights to 1) and tally weight accuracy and Devex events for diagnostics, because no numerical update may poison row selection and every weight event must remain observable.
 
-use crate::counter;
-use crate::counter::diagnostics as counter_diag;
+use crate::counter::{self, diagnostics as counter_diag};
 use crate::dual::pricing;
-use crate::tolerance;
+use crate::engine::tolerance;
 
 // The one range every weight write writes its weights in, from the floor to 2^1000. A finite
 // value outside it is moved to its nearer end; a non-finite one becomes 1, the slack basis's

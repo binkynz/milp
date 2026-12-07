@@ -10,7 +10,8 @@
 use std::collections::BTreeSet;
 
 use crate::index::Key as _;
-use crate::{model, objective, scale, slot};
+use crate::model::{self, objective};
+use crate::{scale, slot};
 
 // Pivot acceptance thresholds on the scaled matrix, ensuring the triangular diagonal stays
 // bounded away from zero and avoiding huge multipliers during initial LU factorisation.
@@ -318,13 +319,10 @@ impl<'a> Profile<'a> {
 mod tests {
     use std::sync::Arc;
 
-    use crate::{
-        column,
-        dual::pricing_weight as weight,
-        engine::{self, settings},
-        model::{builder, fixture},
-        outcome, row, scale, slot, solve, state,
-    };
+    use crate::dual::pricing_weight as weight;
+    use crate::engine::{self, settings};
+    use crate::model::{builder, column, fixture, row};
+    use crate::{scale, slot, solve, state};
 
     #[test]
     fn crash_prefers_free_and_skips_fixed_steered_columns() {
@@ -418,7 +416,7 @@ mod tests {
         let off_out = off_engine.solve(request).unwrap();
         let tri_out = tri_engine.solve(request).unwrap();
         match (off_out, tri_out) {
-            (outcome::Outcome::Optimal(a), outcome::Outcome::Optimal(b)) => {
+            (solve::Outcome::Optimal(a), solve::Outcome::Optimal(b)) => {
                 let a_safe = a.safe().unwrap().unwrap().value().approximate();
                 let b_safe = b.safe().unwrap().unwrap().value().approximate();
                 assert!((a_safe - b_safe).abs() < 1e-9, "{a_safe} vs {b_safe}");
@@ -483,7 +481,7 @@ mod tests {
                 bound: solve::Bound::Each,
             })
             .unwrap();
-        assert!(matches!(out, outcome::Outcome::Optimal(_)));
+        assert!(matches!(out, solve::Outcome::Optimal(_)));
         assert_eq!(
             engine.dual().pricing().weights().provenance(),
             weight::Provenance::Exact
@@ -558,7 +556,7 @@ mod tests {
             crashed.solve(request).unwrap(),
             baseline.solve(request).unwrap(),
         ) {
-            (outcome::Outcome::Optimal(a), outcome::Outcome::Optimal(b)) => {
+            (solve::Outcome::Optimal(a), solve::Outcome::Optimal(b)) => {
                 let a_val = a.safe().unwrap().unwrap().value().approximate();
                 let b_val = b.safe().unwrap().unwrap().value().approximate();
                 assert!((a_val - b_val).abs() < 1e-9, "{a_val} vs {b_val}");

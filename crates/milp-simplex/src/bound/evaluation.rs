@@ -10,8 +10,9 @@
 use milp_exact::{value, wide};
 
 use crate::bound::{correction, effort, listing, multiplier};
-use crate::index::Key as _;
-use crate::{column, index, model, slot, state};
+use crate::index::{self, Key as _};
+use crate::model::{self, column};
+use crate::{slot, state};
 
 pub(crate) struct CoarserGrid {
     pub(crate) scaled: index::Vec<slot::Row, i128>,

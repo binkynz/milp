@@ -394,7 +394,7 @@ fn beats(cand_ewma: u64, inc_ewma: u64, cand_slot: usize, inc_slot: usize, spec:
 
 #[cfg(test)]
 mod tests {
-    use crate::crossover;
+    use crate::engine::crossover;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     enum TestArm {

@@ -1,10 +1,9 @@
 //! CHUZR linear-scan vs. candidate-heap crossover controller.
 //!
-//! Uses [`crate::crossover::Crossover`] over exact comparison and heap work units without
+//! Uses [`crate::engine::crossover::Crossover`] over exact comparison and heap work units without
 //! changing the row picked.
 
-use crate::crossover;
-use crate::engine::settings;
+use crate::engine::{crossover, settings};
 
 const CHUZR_SPEC: crossover::Spec = crossover::Spec {
     probe_steps: 8,

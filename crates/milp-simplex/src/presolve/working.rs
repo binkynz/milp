@@ -6,9 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use milp_exact::{value, wide};
 
 use crate::index::Key as _;
-use crate::model::builder;
-use crate::presolve;
-use crate::{coefficient, column, model, objective, row, slot, term};
+use crate::model::{self, builder, column, objective, row, term};
+use crate::{presolve, slot};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CancelState {
@@ -312,7 +311,7 @@ impl Working {
             let cost = i64::try_from(col.cost).ok()?;
             let checked_cost = match cost {
                 0 => None,
-                nz => Some(coefficient::Coefficient::try_from(nz).ok()?),
+                nz => Some(term::Coefficient::try_from(nz).ok()?),
             };
             *col_map.get_mut(c_idx)? = Some(id);
             *col_ids.get_mut(c_idx)? = Some(id);
@@ -333,7 +332,7 @@ impl Working {
             let mut red_terms = Vec::with_capacity(row_state.entries.len());
             for &(c_u32, coeff) in &row_state.entries {
                 if let Some(id) = col_ids.get(c_u32 as usize).copied().flatten() {
-                    let checked_coeff = coefficient::Coefficient::try_from(coeff).ok()?;
+                    let checked_coeff = term::Coefficient::try_from(coeff).ok()?;
                     pairs.push((id, coeff));
                     red_terms.push((id, checked_coeff));
                 }

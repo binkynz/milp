@@ -7,8 +7,8 @@ use std::error::Error;
 use std::sync::Arc;
 
 use milp_simplex::engine::{self, settings};
-use milp_simplex::model::builder;
-use milp_simplex::{bound, column, outcome, row, solve, term};
+use milp_simplex::model::{builder, column, row, term};
+use milp_simplex::{bound, solve};
 
 const WEIGHTS: [i64; 5] = [4, 3, 5, 2, 6];
 const COSTS: [i64; 5] = [7, 5, 9, 3, 10];
@@ -33,7 +33,7 @@ impl Search {
         self.nodes += 1;
         let request = self.request();
         let values: Vec<f64> = match self.engine.solve(request)? {
-            outcome::Outcome::Optimal(view) => {
+            solve::Outcome::Optimal(view) => {
                 let proven = view.safe()?.and_then(|safe| safe.value().ceil());
                 let beaten = self.incumbent.as_ref().map(|(best, _)| i128::from(*best));
                 if let (Some(proven), Some(best)) = (proven, beaten)
@@ -47,11 +47,11 @@ impl Search {
                     .map(|&item| view.value(item).unwrap_or(0.0))
                     .collect()
             }
-            outcome::Outcome::Infeasible(_) | outcome::Outcome::Cutoff(_) => {
+            solve::Outcome::Infeasible(_) | solve::Outcome::Cutoff(_) => {
                 self.pruned += 1;
                 return Ok(());
             }
-            outcome::Outcome::Unsolved(unsolved) => {
+            solve::Outcome::Unsolved(unsolved) => {
                 return Err(format!("node left open: {:?}", unsolved.cause).into());
             }
             other => {

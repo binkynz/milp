@@ -6,8 +6,7 @@
 //!
 //! - Vašek Chvátal (1983). Linear Programming. W. H. Freeman, New York.
 
-use crate::engine::settings;
-use crate::tolerance;
+use crate::engine::{settings, tolerance};
 
 // When the factor should be rebuilt and how strictly it pivots: the LU threshold of the next
 // factorisation and the one the solve's routine refactorisations return to, the update count

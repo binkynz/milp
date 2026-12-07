@@ -4,10 +4,12 @@
 
 use std::marker::PhantomData;
 
-use crate::counter;
 use crate::dual::workspace;
+use crate::engine::{self, basis};
 use crate::index::Key as _;
-use crate::{basis, column, engine, invariant, row, scale, slot, solution};
+use crate::model::{column, row};
+use crate::solve::solution;
+use crate::{counter, scale, slot};
 
 /// Read-only view of the optimal basis, factor inverse rows, and priced tableau rows.
 ///
@@ -105,17 +107,17 @@ impl<'e> Tableau<'e> {
     /// Writes row `position` of `B^{-1}` in model units into `out`, sorted by [`row::Id`] with
     /// exact zeros omitted.
     ///
-    /// Charges the BTRAN work to the engine's counters. Fails with [`invariant::Error`] if
+    /// Charges the BTRAN work to the engine's counters. Fails with [`engine::InvariantError`] if
     /// `position` came from a different engine's view or an internal invariant fails.
     pub fn inverse_row(
         &mut self,
         position: &Position<'e>,
         out: &mut Vec<(row::Id, f64)>,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         out.clear();
         let factor = self.solve(position)?;
         let scaling = self.engine.scaling();
-        let missing = invariant::Error {
+        let missing = engine::InvariantError {
             at: "tableau::inverse_row",
         };
 
@@ -134,17 +136,17 @@ impl<'e> Tableau<'e> {
     /// `out`, sorted by [`column::Id`] with exact zeros omitted.
     ///
     /// Logical entries are the negation of [`Tableau::inverse_row`] and are omitted here. Charges
-    /// BTRAN and pricing work to the engine's counters. Fails with [`invariant::Error`] if
+    /// BTRAN and pricing work to the engine's counters. Fails with [`engine::InvariantError`] if
     /// `position` came from a different engine's view or an internal invariant fails.
     pub fn priced_row(
         &mut self,
         position: &Position<'e>,
         out: &mut Vec<(column::Id, f64)>,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         out.clear();
         let factor = self.solve(position)?;
         let (scaling, state, _, counters) = self.engine.factored();
-        let missing = invariant::Error {
+        let missing = engine::InvariantError {
             at: "tableau::priced_row",
         };
 
@@ -168,9 +170,9 @@ impl<'e> Tableau<'e> {
     // ρ̃_p = B̃⁻ᵀe_p into the view's own workspace, and the factor that takes position p back to
     // model units. The scaled basis is R·B·D with R the row scales and D the basic variables'
     // scales, so row p of B⁻¹ is d_p times row p of B̃⁻¹ times R.
-    fn solve(&mut self, position: &Position<'e>) -> Result<f64, invariant::Error> {
+    fn solve(&mut self, position: &Position<'e>) -> Result<f64, engine::InvariantError> {
         if position.engine() != self.identity {
-            return Err(invariant::Error {
+            return Err(engine::InvariantError {
                 at: "tableau::solve: a position of another engine's view",
             });
         }
@@ -181,12 +183,14 @@ impl<'e> Tableau<'e> {
         self.workspace.btran_tableau(dual.inverse_mut(), position)?;
         counters.touched.absorb(dual.take_touched());
         match scaling.logical(var) {
-            Some(row) => scaling
-                .exponent(row)
-                .map(scale::Scaling::power)
-                .ok_or(invariant::Error {
-                    at: "tableau::solve",
-                }),
+            Some(row) => {
+                scaling
+                    .exponent(row)
+                    .map(scale::Scaling::power)
+                    .ok_or(engine::InvariantError {
+                        at: "tableau::solve",
+                    })
+            }
             None => Ok(scaling.column_factor(var)),
         }
     }
@@ -227,11 +231,13 @@ mod tests {
     use std::hash::{DefaultHasher, Hash, Hasher};
     use std::sync::Arc;
 
-    use crate::bound;
-    use crate::engine::{self, settings};
+    use crate::engine::{self, basis, settings};
     use crate::index::Key as _;
-    use crate::model::{builder, fixture};
-    use crate::{basis, column, objective, outcome, row, slot, solve, tableau};
+    use crate::model::{
+        column, objective, row, {builder, fixture},
+    };
+    use crate::solve::{self, tableau};
+    use crate::{bound, slot};
 
     const TOLERANCE: f64 = 1e-9;
 
@@ -287,7 +293,7 @@ mod tests {
 
     fn optimal(engine: &mut engine::Engine) {
         match engine.solve(request(1_000)).unwrap() {
-            outcome::Outcome::Optimal(_) => {}
+            solve::Outcome::Optimal(_) => {}
             other => panic!("{other:?}"),
         }
     }
@@ -437,7 +443,7 @@ mod tests {
 
         assert!(matches!(
             engine.solve(request(0)).unwrap(),
-            outcome::Outcome::Unsolved(_)
+            solve::Outcome::Unsolved(_)
         ));
         assert!(engine.tableau().is_none());
         optimal(&mut engine);

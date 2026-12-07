@@ -11,7 +11,9 @@ use std::fmt;
 
 use milp_exact::value;
 
-use crate::{bound, invariant, row, trail};
+use crate::bound;
+use crate::engine::{self, trail};
+use crate::model::row;
 
 /// An exact Farkas proof that the active LP has no feasible point.
 ///
@@ -115,5 +117,5 @@ pub enum ConfirmationError {
     Stale,
     /// An internal engine invariant failed while re-verifying the proof.
     #[error(transparent)]
-    Invariant(#[from] invariant::Error),
+    Invariant(#[from] engine::InvariantError),
 }

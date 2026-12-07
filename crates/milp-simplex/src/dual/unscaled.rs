@@ -3,8 +3,8 @@
 use crate::counter::diagnostics as counter_diag;
 use crate::dual::acceptance;
 use crate::index::Key as _;
-use crate::state::partition;
-use crate::{invariant, scale, slot, state};
+use crate::state::{self, partition};
+use crate::{engine, scale, slot};
 
 // The model-unit dual check at each accepted optimum whose vertex passed. With the active
 // objective scaled by 2^-s and every variable's box by 2^-p, its model-unit reduced cost is
@@ -33,7 +33,7 @@ impl Unscaled {
         tolerance: f64,
         branch: acceptance::Branch,
         retry_pass: RetryPass,
-    ) -> Result<Ruling, invariant::Error> {
+    ) -> Result<Ruling, engine::InvariantError> {
         let add = |total: &mut u64| *total = total.saturating_add(1);
         let (exponent, least) = (state.costs().exponent(), scaling.least());
         let measured = &mut self.measured;
@@ -196,7 +196,7 @@ impl Finding {
         exponent: i32,
         tolerance: f64,
         (wide, floor): (f64, f64),
-    ) -> Result<Finding, invariant::Error> {
+    ) -> Result<Finding, engine::InvariantError> {
         let (partition, domain, price) = (state.partition(), state.domain(), state.price());
         let power = scale::Scaling::power(exponent);
         let mut finding = Finding {
@@ -255,12 +255,12 @@ impl Finding {
         state: &state::State,
         scaling: &scale::Scaling,
         var: slot::Var,
-    ) -> Result<(f64, u64), invariant::Error> {
+    ) -> Result<(f64, u64), engine::InvariantError> {
         let price = state.price();
         let mut magnitude = state.costs().working(var)?.abs();
         let mut read = 0_u64;
         for (row, value) in scaling.entries(var)? {
-            let y = price.dual(row).ok_or(invariant::Error {
+            let y = price.dual(row).ok_or(engine::InvariantError {
                 at: "finding::rounding",
             })?;
             magnitude += (value * y).abs();
@@ -315,8 +315,7 @@ mod tests {
     use crate::dual::{acceptance, unscaled};
     use crate::index::Key as _;
     use crate::model::{builder, fixture};
-    use crate::slot;
-    use crate::{scale, state};
+    use crate::{scale, slot, state};
 
     const TOLERANCE: f64 = 1e-7;
 

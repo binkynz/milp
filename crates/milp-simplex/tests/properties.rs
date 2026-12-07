@@ -3,9 +3,7 @@
 use proptest::prelude::*;
 use proptest::test_runner::{Config, FileFailurePersistence, RngSeed};
 
-use milp_simplex::coefficient;
-use milp_simplex::model::builder;
-use milp_simplex::{column, objective, row, term};
+use milp_simplex::model::{builder, column, objective, row, term};
 
 const SEED: u64 = 0x5EED_0000_0000_0001;
 
@@ -36,7 +34,7 @@ enum Operation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Failure {
     Bounds(column::BoundsError),
-    Coefficient(coefficient::Error),
+    Coefficient(term::CoefficientError),
     Terms(term::Error),
     Range(row::BetweenError),
     Builder(builder::Error),
@@ -167,11 +165,13 @@ impl Reference {
     fn terms(terms: &[(usize, i64)]) -> Result<(), Failure> {
         for &(_, value) in terms {
             if value == 0 {
-                return Err(Failure::Coefficient(coefficient::Error::ZeroCoefficient));
+                return Err(Failure::Coefficient(
+                    term::CoefficientError::ZeroCoefficient,
+                ));
             }
             if value.unsigned_abs() > Reference::COEFFICIENT {
                 return Err(Failure::Coefficient(
-                    coefficient::Error::CoefficientOutOfRange { value },
+                    term::CoefficientError::CoefficientOutOfRange { value },
                 ));
             }
         }
@@ -286,9 +286,8 @@ impl Reference {
     fn objective_id(count: u32) -> objective::Id {
         let mut builder = builder::Builder::new();
         let column = builder.column(column::Bounds::new(0, 0).unwrap()).unwrap();
-        let unit = || {
-            term::Terms::new([(column, coefficient::Coefficient::try_from(1).unwrap())]).unwrap()
-        };
+        let unit =
+            || term::Terms::new([(column, term::Coefficient::try_from(1).unwrap())]).unwrap();
         let (mut builder, mut id) = builder.objective(unit()).unwrap();
         for _ in 0..count {
             id = builder.objective(unit()).unwrap();
@@ -307,7 +306,7 @@ fn values(
         .map(|&(slot, value)| {
             Ok((
                 pick(slot),
-                coefficient::Coefficient::try_from(value).map_err(Failure::Coefficient)?,
+                term::Coefficient::try_from(value).map_err(Failure::Coefficient)?,
             ))
         })
         .collect::<Result<Vec<_>, Failure>>()?;

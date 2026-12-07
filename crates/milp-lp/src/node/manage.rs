@@ -9,10 +9,10 @@ use milp_core::model::{
 };
 use milp_core::space::{node as space_node, validity};
 use milp_core::{domain, invariant as core_invariant, row_origin};
-use milp_simplex::model as simplex_model;
-use milp_simplex::model::builder as simplex_builder;
-use milp_simplex::{
-    bound as simplex_bound, column as simplex_column, cut as simplex_cut, engine as simplex_engine,
+use milp_simplex::bound as simplex_bound;
+use milp_simplex::engine::{self as simplex_engine, cut as simplex_cut};
+use milp_simplex::model::{
+    self as simplex_model, builder as simplex_builder, column as simplex_column,
     objective as simplex_obj, row as simplex_row, term as simplex_term,
 };
 
@@ -599,7 +599,8 @@ impl node::NodeLp {
 mod tests {
     use milp_core::domain;
     use milp_core::model::{builder, column, key, level, problem, row};
-    use milp_simplex::{bound as simplex_bound, column as simplex_column};
+    use milp_simplex::bound as simplex_bound;
+    use milp_simplex::model::column as simplex_column;
 
     use crate::node::manage;
 

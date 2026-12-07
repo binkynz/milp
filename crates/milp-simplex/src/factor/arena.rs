@@ -1,6 +1,6 @@
 //! Growable per-line entry arena with spare slots and automatic compaction, because factorisation and updates reuse line storage across pivots.
 
-use crate::{index, invariant};
+use crate::{engine, index};
 
 const MINIMUM_CAPACITY: u32 = 4;
 
@@ -63,18 +63,18 @@ impl<I: index::Key, E: Copy> Arena<I, E> {
         self.spans.get(line).map(|span| span.length)
     }
 
-    pub(crate) fn clear(&mut self, line: I) -> Result<(), invariant::Error> {
+    pub(crate) fn clear(&mut self, line: I) -> Result<(), engine::InvariantError> {
         let span = self
             .spans
             .get_mut(line)
-            .ok_or(invariant::Error { at: "arena::clear" })?;
+            .ok_or(engine::InvariantError { at: "arena::clear" })?;
 
         span.length = 0;
         Ok(())
     }
 
-    pub(crate) fn push(&mut self, line: I, entry: E) -> Result<(), invariant::Error> {
-        let missing = invariant::Error { at: "arena::push" };
+    pub(crate) fn push(&mut self, line: I, entry: E) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError { at: "arena::push" };
         let span = *self.spans.get(line).ok_or(missing)?;
 
         if span.length == span.capacity {
@@ -90,8 +90,8 @@ impl<I: index::Key, E: Copy> Arena<I, E> {
     }
 
     // Swaps the entry in `slot` with the line's last entry and drops it.
-    pub(crate) fn remove_at(&mut self, line: I, slot: u32) -> Result<E, invariant::Error> {
-        let missing = invariant::Error {
+    pub(crate) fn remove_at(&mut self, line: I, slot: u32) -> Result<E, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "arena::remove",
         };
         let span = self.spans.get_mut(line).ok_or(missing)?;
@@ -112,8 +112,8 @@ impl<I: index::Key, E: Copy> Arena<I, E> {
         line_bounds(&self.spans, line)
     }
 
-    fn relocate(&mut self, line: I, filler: E) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    fn relocate(&mut self, line: I, filler: E) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "arena::relocate",
         };
         let old = self.spans.get(line).ok_or(missing)?.capacity;
@@ -139,8 +139,8 @@ impl<I: index::Key, E: Copy> Arena<I, E> {
         Ok(())
     }
 
-    fn compact(&mut self, filler: E) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    fn compact(&mut self, filler: E) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "arena::compact",
         };
 
@@ -239,11 +239,11 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         self.spans.get(line).map(|span| span.length)
     }
 
-    pub(crate) fn clear(&mut self, line: I) -> Result<(), invariant::Error> {
+    pub(crate) fn clear(&mut self, line: I) -> Result<(), engine::InvariantError> {
         let span = self
             .spans
             .get_mut(line)
-            .ok_or(invariant::Error { at: "arena::clear" })?;
+            .ok_or(engine::InvariantError { at: "arena::clear" })?;
 
         span.length = 0;
         Ok(())
@@ -265,8 +265,8 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         line: I,
         slot: u32,
         twin: u32,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "arena::set_twin_at",
         };
         let span = self.spans.get(line).ok_or(missing)?;
@@ -284,8 +284,8 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         key: K,
         value: V,
         twin: u32,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error { at: "arena::push" };
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError { at: "arena::push" };
         let span = *self.spans.get(line).ok_or(missing)?;
 
         if span.length == span.capacity {
@@ -306,8 +306,8 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         &mut self,
         line: I,
         slot: u32,
-    ) -> Result<Option<(K, u32)>, invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<Option<(K, u32)>, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "arena::remove",
         };
         let span = self.spans.get_mut(line).ok_or(missing)?;
@@ -339,8 +339,8 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         Ok(Some((moved_key, moved_twin)))
     }
 
-    fn relocate(&mut self, line: I, filler: (K, V)) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    fn relocate(&mut self, line: I, filler: (K, V)) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "arena::relocate",
         };
         let old = self.spans.get(line).ok_or(missing)?.capacity;
@@ -370,8 +370,8 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         Ok(())
     }
 
-    fn compact(&mut self, filler: (K, V)) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    fn compact(&mut self, filler: (K, V)) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "arena::compact",
         };
 
@@ -416,8 +416,8 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         order: impl Iterator<Item = I>,
         filler: (K, V),
         spare: u32,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "arena::compact_ordered",
         };
         self.scratch_keys.clear();

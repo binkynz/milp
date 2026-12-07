@@ -3,6 +3,10 @@
 //! Hold the immutable integer model by row and column beside its shared cut lineage, so bases taken between appends share one lineage buffer and only load onto extending models.
 
 pub mod builder;
+pub mod column;
+pub mod objective;
+pub mod row;
+pub mod term;
 
 pub(crate) mod activity;
 #[cfg(test)]
@@ -14,9 +18,9 @@ mod tests;
 
 use std::{fmt, sync};
 
-use crate::cut;
-use crate::index::Key as _;
-use crate::{bound, column, counter, index, objective, row, slot, sparse};
+use crate::engine::cut;
+use crate::index::{self, Key as _};
+use crate::{bound, counter, slot, sparse};
 
 /// Whether a model admits additional lexicographic objectives or is locked to one LP objective.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -30,7 +34,7 @@ pub(crate) enum ObjectiveMode {
 ///
 /// Constructed through [`builder::Builder`]. Every structural column and row logical has finite
 /// integer bounds within [`column::Bounds::LIMIT`], and every coefficient is a validated
-/// [`crate::coefficient::Coefficient`].
+/// [`term::Coefficient`].
 #[must_use]
 #[derive(Clone, PartialEq, Eq)]
 pub struct Model {

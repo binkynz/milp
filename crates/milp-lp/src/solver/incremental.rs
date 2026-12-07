@@ -3,9 +3,9 @@
 
 use milp_core::{domain, invariant as core_invariant, raw};
 use milp_exact::number;
-use milp_simplex::{
-    bound as simplex_bound, column as simplex_column, cut as simplex_cut, term as simplex_term,
-};
+use milp_simplex::bound as simplex_bound;
+use milp_simplex::engine::cut as simplex_cut;
+use milp_simplex::model::{column as simplex_column, term as simplex_term};
 
 use crate::solver::{builder, direct, rebuild, row_scale};
 use crate::{basis, solver};

@@ -7,9 +7,10 @@
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 //! - Robert E. Bixby (2002). Solving real-world linear programs: a decade and more of progress. Operations Research 50(1):3-15.
 
+use crate::engine::{self, tolerance};
 use crate::index::Key as _;
 use crate::state::partition;
-use crate::{invariant, slot, sparse, tolerance};
+use crate::{slot, sparse};
 
 // The long rows of the scaled matrix over the nonbasic structurals alone, which PRICE reads
 // instead of every entry of such a row and discarding the basic ones. Only rows of at least
@@ -217,7 +218,7 @@ impl Nonbasic {
     pub(crate) fn refill(
         &mut self,
         partition: &partition::Partition,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         if self.mode == ActivityMode::Empty {
             return Ok(());
         }
@@ -241,7 +242,7 @@ impl Nonbasic {
         &mut self,
         entering: slot::Var,
         leaving: slot::Var,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         if self.mode == ActivityMode::Empty {
             return Ok(());
         }
@@ -301,8 +302,8 @@ impl Nonbasic {
         row: slot::Row,
         by_row: &sparse::Lines<slot::Var, f64>,
         partition: &partition::Partition,
-    ) -> Result<bool, invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<bool, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "nonbasic::agrees",
         };
         let line = u32::try_from(row.slot()).map_err(|_| missing)?;
@@ -359,8 +360,8 @@ impl Nonbasic {
         u32::try_from(self.columns.start.len().saturating_sub(1)).unwrap_or(u32::MAX)
     }
 
-    fn insert(&mut self, var: slot::Var) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    fn insert(&mut self, var: slot::Var) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "nonbasic::insert",
         };
         let (begin, end) = Nonbasic::span(&self.columns.start, var).ok_or(missing)?;
@@ -385,8 +386,8 @@ impl Nonbasic {
         Ok(())
     }
 
-    fn remove(&mut self, var: slot::Var) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    fn remove(&mut self, var: slot::Var) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "nonbasic::remove",
         };
         let (begin, end) = Nonbasic::span(&self.columns.start, var).ok_or(missing)?;
@@ -491,9 +492,8 @@ impl Clone for Nonbasic {
 #[cfg(test)]
 mod tests {
     use crate::index::Key as _;
-    use crate::slot;
-    use crate::sparse;
     use crate::state::{nonbasic, partition};
+    use crate::{slot, sparse};
 
     struct Rng(u64);
 

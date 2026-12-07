@@ -3,8 +3,10 @@
 //! Store 2-bit basis statuses with optional DSE weights, dropping reference weights and taking given weights as unweighed, so a reload never trusts inexact weights.
 
 use crate::dual::{pricing, pricing_weight as weight};
+use crate::engine::{self, tolerance};
+use crate::model::{self, column, row};
+use crate::slot;
 use crate::state::partition;
-use crate::{column, invariant, model, row, slot, tolerance};
 
 /// Partition status of a structural column or a row's logical variable in a basis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,7 +76,7 @@ pub enum Error {
     },
     /// An internal engine invariant failed while restoring the basis.
     #[error(transparent)]
-    Invariant(#[from] invariant::Error),
+    Invariant(#[from] engine::InvariantError),
 }
 
 /// Selects whether dual steepest-edge pricing weights are carried alongside basis statuses.
@@ -371,7 +373,7 @@ impl Packed {
 
 #[cfg(test)]
 mod tests {
-    use crate::basis;
+    use crate::engine::basis;
 
     #[test]
     fn statuses_round_trip_across_byte_boundaries() {

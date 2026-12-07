@@ -10,10 +10,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::index::Key as _;
+use crate::index::{self, Key as _};
 use crate::sparse::scattered;
 use crate::state::{cost, partition};
-use crate::{index, invariant, slot};
+use crate::{engine, slot};
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Primal {
@@ -67,17 +67,17 @@ impl Primal {
         self.x.push(0.0);
     }
 
-    pub(crate) fn value(&self, var: slot::Var) -> Result<f64, invariant::Error> {
-        self.x.get(var).copied().ok_or(invariant::Error {
+    pub(crate) fn value(&self, var: slot::Var) -> Result<f64, engine::InvariantError> {
+        self.x.get(var).copied().ok_or(engine::InvariantError {
             at: "primal::value",
         })
     }
 
-    pub(crate) fn set(&mut self, var: slot::Var, value: f64) -> Result<(), invariant::Error> {
+    pub(crate) fn set(&mut self, var: slot::Var, value: f64) -> Result<(), engine::InvariantError> {
         let slot = self
             .x
             .get_mut(var)
-            .ok_or(invariant::Error { at: "primal::set" })?;
+            .ok_or(engine::InvariantError { at: "primal::set" })?;
 
         *slot = value;
         if !value.is_finite() {
@@ -86,11 +86,11 @@ impl Primal {
         Ok(())
     }
 
-    pub(crate) fn add(&mut self, var: slot::Var, delta: f64) -> Result<(), invariant::Error> {
+    pub(crate) fn add(&mut self, var: slot::Var, delta: f64) -> Result<(), engine::InvariantError> {
         let slot = self
             .x
             .get_mut(var)
-            .ok_or(invariant::Error { at: "primal::add" })?;
+            .ok_or(engine::InvariantError { at: "primal::add" })?;
 
         *slot += delta;
         if !slot.is_finite() {
@@ -122,8 +122,8 @@ impl Primal {
         &self,
         costs: &[f64],
         support: &cost::Support,
-    ) -> Result<f64, invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<f64, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "primal::dot_over",
         };
         let x_values = self.x.values();
@@ -165,12 +165,12 @@ impl Primal {
         &mut self,
         solved: &scattered::Scattered<slot::Position>,
         partition: &partition::Partition,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         for slot in 0..partition.rows() {
             let position = slot::Position::from_slot(slot);
             let value = solved
                 .value(position)
-                .ok_or(invariant::Error { at: "primal::load" })?;
+                .ok_or(engine::InvariantError { at: "primal::load" })?;
 
             self.set(partition.basic_at(position)?, value)?;
         }

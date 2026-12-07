@@ -3,10 +3,12 @@ use std::sync::Arc;
 use milp_exact::value;
 
 use crate::dual::{basis as dual_basis, trust};
-use crate::engine::{self, settings, tests, tests_faults as faults};
-use crate::model::{builder, fixture};
+use crate::engine::{self, basis, hold, settings, tests, tests_faults as faults, tolerance, trail};
+use crate::model::{
+    column, objective, row, {builder, fixture},
+};
 use crate::state::{partition, primal};
-use crate::{basis, bound, column, hot, objective, outcome, row, slot, solve, tolerance, trail};
+use crate::{bound, slot, solve};
 
 // x0 + x1 + x2 ≥ 1 over unit boxes at costs 2, 1 and 3: the optimum takes x1, with y = 1.
 
@@ -30,7 +32,7 @@ fn cheapest_of_three() -> (engine::Engine, [column::Id; 3]) {
 
 fn objective(engine: &mut engine::Engine) -> f64 {
     match engine.solve(tests::request(None)).unwrap() {
-        outcome::Outcome::Optimal(view) => view.objective(),
+        solve::Outcome::Optimal(view) => view.objective(),
         other => panic!("{other:?}"),
     }
 }
@@ -181,7 +183,7 @@ fn marks_and_holds_of_another_engine_are_foreign() {
     let hold = theirs.hold();
 
     assert_eq!(mine.undo(mark), Err(trail::Error::Foreign { mark }));
-    assert_eq!(mine.resume(&hold), Err(hot::Error::Foreign));
+    assert_eq!(mine.resume(&hold), Err(hold::Error::Foreign));
 }
 
 #[test]
@@ -225,13 +227,13 @@ fn a_hold_goes_stale_when_the_trail_moves_or_a_newer_hold_replaces_it() {
     let _ = engine
         .tighten(column::Id::new(0), bound::Side::Upper, 0)
         .unwrap();
-    assert_eq!(engine.resume(&first), Err(hot::Error::Stale));
+    assert_eq!(engine.resume(&first), Err(hold::Error::Stale));
 
     engine.undo(mark).unwrap();
     assert_eq!(engine.resume(&first), Ok(()));
 
     let second = engine.hold();
-    assert_eq!(engine.resume(&first), Err(hot::Error::Stale));
+    assert_eq!(engine.resume(&first), Err(hold::Error::Stale));
     assert_eq!(engine.resume(&second), Ok(()));
 }
 
@@ -249,7 +251,7 @@ fn a_hold_taken_in_a_popped_branch_is_stale_at_the_same_depth() {
         .tighten(column::Id::new(1), bound::Side::Upper, 0)
         .unwrap();
 
-    assert_eq!(engine.resume(&hold), Err(hot::Error::Stale));
+    assert_eq!(engine.resume(&hold), Err(hold::Error::Stale));
 }
 
 #[test]
@@ -293,22 +295,22 @@ fn a_load_is_charged_to_the_next_solve() {
 
     assert!(matches!(
         engine.solve(budget(2)).unwrap(),
-        outcome::Outcome::Optimal(_)
+        solve::Outcome::Optimal(_)
     ));
     engine.load(&snapshot).unwrap();
     let pivots = engine.counters().pivots;
 
     assert!(matches!(
         engine.solve(budget(2)).unwrap(),
-        outcome::Outcome::Unsolved(outcome::Unsolved {
-            cause: outcome::Cause::Budget,
+        solve::Outcome::Unsolved(solve::Unsolved {
+            cause: solve::Cause::Budget,
             ..
         })
     ));
     assert_eq!(engine.counters().pivots, pivots);
     assert!(matches!(
         engine.solve(budget(2)).unwrap(),
-        outcome::Outcome::Optimal(_)
+        solve::Outcome::Optimal(_)
     ));
 }
 
@@ -346,17 +348,17 @@ pub(super) enum Exact {
 
 pub(super) fn exact_outcome(engine: &mut engine::Engine, req: solve::Request) -> Exact {
     match engine.solve(req).unwrap() {
-        outcome::Outcome::Optimal(view) => {
+        solve::Outcome::Optimal(view) => {
             let safe = view.safe().unwrap().unwrap().value();
             Exact::Optimal(safe.floor().unwrap(), safe.ceil().unwrap())
         }
-        outcome::Outcome::Infeasible(farkas) => {
+        solve::Outcome::Infeasible(farkas) => {
             assert!(engine.verify(&farkas).unwrap());
             Exact::Infeasible(farkas.margin())
         }
-        outcome::Outcome::Cutoff(bound) => Exact::Cutoff(bound.value()),
-        outcome::Outcome::Unsolved(outcome::Unsolved {
-            cause: outcome::Cause::Budget,
+        solve::Outcome::Cutoff(bound) => Exact::Cutoff(bound.value()),
+        solve::Outcome::Unsolved(solve::Unsolved {
+            cause: solve::Cause::Budget,
             ..
         }) => Exact::Budget,
         other => panic!("unexpected outcome: {other:?}"),
@@ -389,7 +391,7 @@ pub(super) fn cold_exact(
         }
     }
     for slot in 0..engine.model().rows() {
-        let row = crate::row::Id::new(slot);
+        let row = crate::model::row::Id::new(slot);
         let model = fresh.bounds(bound::Target::Row(row)).unwrap();
         let current = engine.bounds(bound::Target::Row(row)).unwrap();
         if current.lower() > model.lower() {
@@ -1048,7 +1050,7 @@ impl Levels {
     // The proven bound, rounded up, and the vertex's values.
     fn solve(&mut self) -> (i64, Vec<f64>) {
         match self.engine.solve(tests::request(None)).unwrap() {
-            outcome::Outcome::Optimal(view) => (
+            solve::Outcome::Optimal(view) => (
                 i64::try_from(view.safe().unwrap().unwrap().value().ceil().unwrap()).unwrap(),
                 self.columns
                     .iter()
@@ -1130,7 +1132,7 @@ fn a_level_bound_below_its_incumbent_restricts_to_the_incumbent() {
         .unwrap();
     assert!(matches!(
         levels.engine.solve(tests::request(None)).unwrap(),
-        outcome::Outcome::Infeasible(_)
+        solve::Outcome::Infeasible(_)
     ));
     levels.engine.undo(root).unwrap();
 
@@ -1175,7 +1177,7 @@ fn a_hold_goes_stale_across_a_level_switch_and_resumes_once_it_is_undone() {
     let hold = levels.engine.hold();
 
     levels.engine.activate(levels.cost).unwrap();
-    assert_eq!(levels.engine.resume(&hold), Err(hot::Error::Stale));
+    assert_eq!(levels.engine.resume(&hold), Err(hold::Error::Stale));
     levels.solve();
 
     levels.engine.undo(root).unwrap();
@@ -1197,8 +1199,8 @@ fn a_cutoff_is_judged_in_the_active_objective() {
         .unwrap();
 
     match levels.engine.solve(tests::request(Some(-5))).unwrap() {
-        outcome::Outcome::Cutoff(bound) => assert!(bound.exceeds(-5) && !bound.exceeds(3)),
-        outcome::Outcome::Optimal(view) => {
+        solve::Outcome::Cutoff(bound) => assert!(bound.exceeds(-5) && !bound.exceeds(3)),
+        solve::Outcome::Optimal(view) => {
             assert_eq!(view.objective(), 3.0);
             assert!(view.safe().unwrap().unwrap().exceeds(-5));
         }
@@ -1207,7 +1209,7 @@ fn a_cutoff_is_judged_in_the_active_objective() {
 
     levels.engine.activate(levels.quality).unwrap();
     match levels.engine.solve(tests::request(Some(-5))).unwrap() {
-        outcome::Outcome::Optimal(view) => assert!(!view.safe().unwrap().unwrap().exceeds(-5)),
+        solve::Outcome::Optimal(view) => assert!(!view.safe().unwrap().unwrap().exceeds(-5)),
         other => panic!("{other:?}"),
     }
 }

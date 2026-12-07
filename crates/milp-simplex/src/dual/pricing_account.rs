@@ -5,10 +5,8 @@
 //! at refactorisation boundaries when at least one pivot occurred, and triggers exact DSE
 //! weight recomputation from the drift-vs-FTRAN cost ratio.
 
-use crate::crossover;
 use crate::dual::{pricing, pricing_weight};
-use crate::engine::settings;
-use crate::tolerance;
+use crate::engine::{crossover, settings, tolerance};
 
 const PRICING_SPEC: crossover::Spec = crossover::Spec {
     probe_steps: 2,

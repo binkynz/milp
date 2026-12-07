@@ -4,8 +4,8 @@ use std::num::NonZeroU64;
 
 use milp_exact::integer;
 
+use crate::model::{column, term};
 use crate::presolve::{self, doubletons, working};
-use crate::{coefficient, column};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FixOutcome {
@@ -109,7 +109,7 @@ impl working::Working {
         let Ok(g_i128) = i128::try_from(g) else {
             return;
         };
-        let coeff_limit = i128::from(coefficient::Coefficient::LIMIT);
+        let coeff_limit = i128::from(term::Coefficient::LIMIT);
         let all_fit = self.cols.iter().all(|c| {
             !c.status.is_alive() || {
                 let q = c.cost / g_i128;

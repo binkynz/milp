@@ -6,6 +6,7 @@
 //!
 //! - George L. Nemhauser, Laurence A. Wolsey (1988). Integer and Combinatorial Optimization. Wiley, New York.
 
+pub mod certificate;
 pub mod correction;
 pub mod deferred;
 pub(crate) mod effort;
@@ -25,7 +26,8 @@ use std::fmt;
 use milp_core::domain;
 use milp_exact::value;
 
-use crate::{certificate, column, invariant, model, row, scale, slot};
+use crate::model::{self, column, row};
+use crate::{engine, scale, slot};
 
 /// Errors returned when tightening, restricting, or relaxing bounds on an engine.
 #[non_exhaustive]
@@ -72,7 +74,7 @@ pub enum Error {
     Deactivated(row::Id),
     /// An internal engine invariant failed while updating bounds.
     #[error(transparent)]
-    Invariant(#[from] invariant::Error),
+    Invariant(#[from] engine::InvariantError),
 }
 
 /// An exact lower bound on the active minimization LP, verified by weak duality against the

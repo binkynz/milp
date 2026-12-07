@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 
 use milp_core::{clock, domain, invariant as core_invariant, raw, scale};
 use milp_exact::number;
-use milp_simplex::{engine as simplex_engine, outcome as simplex_outcome, solve as simplex_solve};
+use milp_simplex::{engine as simplex_engine, solve as simplex_solve};
 
 use crate::solver;
 use crate::solver::{direct, outcome, polish, rebuild, verify};
@@ -131,8 +131,8 @@ impl solver::LpSolver {
                 Err(_) => Err(solver::LpError::Invariant(core_invariant::Error::new(
                     &"milp_lp::solver::solve_steered",
                 ))),
-                Ok(simplex_outcome::Outcome::Infeasible(_)) => Ok(None),
-                Ok(simplex_outcome::Outcome::Optimal(view)) => {
+                Ok(simplex_solve::Outcome::Infeasible(_)) => Ok(None),
+                Ok(simplex_solve::Outcome::Optimal(view)) => {
                     let mut primals = Vec::with_capacity(self.engine.cols.len());
                     for meta in &self.engine.cols {
                         primals.push(view.value(meta.id).unwrap_or(0.0));
@@ -211,10 +211,10 @@ impl solver::LpSolver {
                         &"milp_lp::solver::solve",
                     )));
                 }
-                Ok(simplex_outcome::Outcome::Infeasible(farkas)) => {
+                Ok(simplex_solve::Outcome::Infeasible(farkas)) => {
                     SolveStep::Infeasible(polish::farkas_from_simplex(&farkas))
                 }
-                Ok(simplex_outcome::Outcome::Optimal(view)) => {
+                Ok(simplex_solve::Outcome::Optimal(view)) => {
                     let row_views = self
                         .engine
                         .rows
@@ -232,14 +232,14 @@ impl solver::LpSolver {
                         cancel,
                     ))
                 }
-                Ok(simplex_outcome::Outcome::Unsolved(u)) => {
+                Ok(simplex_solve::Outcome::Unsolved(u)) => {
                     let verdict = match u.cause {
-                        simplex_outcome::Cause::Cancelled => solver::LpVerdict::Cancelled,
-                        simplex_outcome::Cause::Budget => solver::LpVerdict::PivotLimit,
-                        simplex_outcome::Cause::Numerical(_) | _ => solver::LpVerdict::Unsolved,
+                        simplex_solve::Cause::Cancelled => solver::LpVerdict::Cancelled,
+                        simplex_solve::Cause::Budget => solver::LpVerdict::PivotLimit,
+                        simplex_solve::Cause::Numerical(_) | _ => solver::LpVerdict::Unsolved,
                     };
                     let cause = if u.cause
-                        == simplex_outcome::Cause::Numerical(simplex_outcome::Trouble::Certificate)
+                        == simplex_solve::Cause::Numerical(simplex_solve::Trouble::Certificate)
                     {
                         UnsolvedCause::CertificateTrouble
                     } else {
@@ -252,7 +252,7 @@ impl solver::LpSolver {
                         cause,
                     }
                 }
-                Ok(simplex_outcome::Outcome::Cutoff(_)) => SolveStep::Cutoff,
+                Ok(simplex_solve::Outcome::Cutoff(_)) => SolveStep::Cutoff,
                 Ok(_) => SolveStep::Unsolved {
                     verdict: solver::LpVerdict::Unsolved,
                     scaled_bound: None,

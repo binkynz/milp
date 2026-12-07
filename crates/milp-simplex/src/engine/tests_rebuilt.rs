@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
-use crate::dual::iteration;
-use crate::dual::pricing_weight as weight;
-use crate::engine::{self, rebuilt, settings, tests};
+use crate::dual::{iteration, pricing_weight as weight};
+use crate::engine::{self, basis, rebuilt, settings, tests, tolerance};
 use crate::index::Key as _;
-use crate::model::{builder, fixture, generator};
-use crate::{basis, column, outcome, row, slot, solve, tolerance};
+use crate::model::{
+    column, row, {builder, fixture, generator},
+};
+use crate::{slot, solve};
 
 // Unit checks of the weighted rebuild and of given snapshot weights, because only the crate sees the weights and their provenance.
 
@@ -30,7 +31,7 @@ pub(super) fn solved(
     };
     assert!(matches!(
         engine.solve(request).unwrap(),
-        outcome::Outcome::Optimal(_)
+        solve::Outcome::Optimal(_)
     ));
     engine
 }
@@ -112,7 +113,7 @@ pub(super) fn owed(works: impl IntoIterator<Item = iteration::Work>) -> iteratio
 
 fn objective(engine: &mut engine::Engine) -> f64 {
     match engine.solve(tests::request(None)).unwrap() {
-        outcome::Outcome::Optimal(view) => view.objective(),
+        solve::Outcome::Optimal(view) => view.objective(),
         other => panic!("{other:?}"),
     }
 }
@@ -378,7 +379,7 @@ fn statuses(rebuilt: &mut rebuilt::Rebuilt) -> Vec<basis::Status> {
 
 fn solve(engine: &mut engine::Engine) -> (f64, u64) {
     match engine.solve(tests::request(None)).unwrap() {
-        outcome::Outcome::Optimal(view) => (view.objective(), engine.counters().pivots),
+        solve::Outcome::Optimal(view) => (view.objective(), engine.counters().pivots),
         other => panic!("{other:?}"),
     }
 }

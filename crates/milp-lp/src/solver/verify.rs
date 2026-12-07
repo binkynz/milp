@@ -9,10 +9,9 @@ use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_core::{domain, raw};
 use milp_exact::{linear, number, rational};
-use milp_simplex::{
-    basis as simplex_basis, column as simplex_column, row as simplex_row,
-    solution as simplex_solution,
-};
+use milp_simplex::engine::basis as simplex_basis;
+use milp_simplex::model::{column as simplex_column, row as simplex_row};
+use milp_simplex::solve::solution as simplex_solution;
 
 use crate::solver::verify_basis;
 

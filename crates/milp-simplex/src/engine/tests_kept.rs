@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
 use crate::dual::fault;
-use crate::engine::{self, settings, tests_faults as faults};
+use crate::engine::{self, basis, settings, tests_faults as faults};
 use crate::index::Key as _;
-use crate::model::{fixture, generator};
+use crate::model::{
+    column, row, {fixture, generator},
+};
 use crate::state::nonbasic;
-use crate::{basis, bound, column, counter, outcome, row, slot, solve};
+use crate::{bound, counter, slot, solve};
 
 const BUDGET: solve::Budget = solve::Budget {
     pivots: solve::Pivots::new(100_000),
@@ -18,7 +20,7 @@ fn optimum(engine: &mut engine::Engine) -> f64 {
         bound: solve::Bound::Each,
     };
     match engine.solve(request).unwrap() {
-        outcome::Outcome::Optimal(view) => view.objective(),
+        solve::Outcome::Optimal(view) => view.objective(),
         other => panic!("{other:?}"),
     }
 }
@@ -55,7 +57,7 @@ fn bought(engine: &mut engine::Engine, columns: &[column::Id]) -> Vec<column::Id
         bound: solve::Bound::Each,
     };
     match engine.solve(request).unwrap() {
-        outcome::Outcome::Optimal(view) => columns
+        solve::Outcome::Optimal(view) => columns
             .iter()
             .copied()
             .filter(|&column| view.value(column).unwrap() > 0.5)
@@ -200,7 +202,7 @@ fn probes(reading: Reading, pivots: u32) -> Vec<Read> {
     let mut engine = engine();
     assert!(matches!(
         engine.solve(request(u32::MAX)).unwrap(),
-        outcome::Outcome::Optimal(_)
+        solve::Outcome::Optimal(_)
     ));
     let anchor = engine.mark();
     let hold = engine.hold();
@@ -213,15 +215,15 @@ fn probes(reading: Reading, pivots: u32) -> Vec<Read> {
                 bound::Tightened::Applied
             ));
             let deferred = match engine.solve(request(pivots)).unwrap() {
-                outcome::Outcome::Optimal(view) => match reading {
+                solve::Outcome::Optimal(view) => match reading {
                     Reading::Eager => Err(view.safe().unwrap()),
                     Reading::Deferred => Ok(Some(view.defer(anchor).unwrap())),
                 },
-                outcome::Outcome::Unsolved(_) => match reading {
+                solve::Outcome::Unsolved(_) => match reading {
                     Reading::Eager => Err(engine.bound().unwrap()),
                     Reading::Deferred => Ok(engine.defer_bound(anchor).unwrap()),
                 },
-                outcome::Outcome::Infeasible(_) | outcome::Outcome::Cutoff(_) => Err(None),
+                solve::Outcome::Infeasible(_) | solve::Outcome::Cutoff(_) => Err(None),
             };
             let counters = engine.counters();
             engine.undo(anchor).unwrap();
@@ -265,7 +267,7 @@ fn a_deferred_bound_off_its_anchor_or_rows_is_refused() {
     let mut engine = engine();
     assert!(matches!(
         engine.solve(request(u32::MAX)).unwrap(),
-        outcome::Outcome::Optimal(_)
+        solve::Outcome::Optimal(_)
     ));
     let anchor = engine.mark();
     let (column, lower, _) = *open(&engine).first().unwrap();
@@ -274,7 +276,7 @@ fn a_deferred_bound_off_its_anchor_or_rows_is_refused() {
         bound::Tightened::Applied
     ));
     let deferred = match engine.solve(request(u32::MAX)).unwrap() {
-        outcome::Outcome::Optimal(view) => view.defer(anchor).unwrap(),
+        solve::Outcome::Optimal(view) => view.defer(anchor).unwrap(),
         other => panic!("{other:?}"),
     };
 
@@ -294,7 +296,7 @@ fn a_bound_is_deferred_only_where_a_solve_stopped_short() {
     let mut engine = engine();
     assert!(matches!(
         engine.solve(request(u32::MAX)).unwrap(),
-        outcome::Outcome::Optimal(_)
+        solve::Outcome::Optimal(_)
     ));
     let anchor = engine.mark();
     let before = engine.counters();

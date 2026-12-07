@@ -1,8 +1,9 @@
 //! Contiguous row-major dense trailing-block LU elimination workspace.
 
+use crate::engine::{self, tolerance};
 use crate::factor::{active, elimination, eta, upper};
 use crate::index::Key as _;
-use crate::{invariant, slot, tolerance};
+use crate::slot;
 
 // Reusable contiguous row-major trailing-block LU elimination workspace.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -21,8 +22,8 @@ impl DenseBump {
         upper: &mut upper::Upper,
         lower: &mut eta::Etas,
         cancel: &mut elimination::Cancel<'_>,
-    ) -> Result<(elimination::Completion, u64), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(elimination::Completion, u64), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "dense_bump::run",
         };
         let k = active.remaining() as usize;
@@ -90,8 +91,8 @@ impl DenseBump {
         &mut self,
         k: usize,
         active: &active::Active,
-        missing: invariant::Error,
-    ) -> Result<(), invariant::Error> {
+        missing: engine::InvariantError,
+    ) -> Result<(), engine::InvariantError> {
         for (r_idx, &row_id) in self.row_ids.iter().enumerate() {
             let entries = active.row(row_id).ok_or(missing)?;
             let row_slice = self
@@ -119,8 +120,8 @@ impl DenseBump {
         step: usize,
         k: usize,
         threshold: f64,
-        missing: invariant::Error,
-    ) -> Result<(Option<(usize, usize)>, u64), invariant::Error> {
+        missing: engine::InvariantError,
+    ) -> Result<(Option<(usize, usize)>, u64), engine::InvariantError> {
         let mut scanned = 0_u64;
         let mut fallback: Option<(f64, slot::Row, slot::Position, usize, usize)> = None;
         for c in step..k {
@@ -188,8 +189,8 @@ impl DenseBump {
         best_r: usize,
         best_c: usize,
         k: usize,
-        missing: invariant::Error,
-    ) -> Result<(), invariant::Error> {
+        missing: engine::InvariantError,
+    ) -> Result<(), engine::InvariantError> {
         if best_r != step {
             let (lo, hi) = if step < best_r {
                 (step, best_r)
@@ -237,8 +238,8 @@ impl DenseBump {
         k: usize,
         piv_row_id: slot::Row,
         upper: &mut upper::Upper,
-        missing: invariant::Error,
-    ) -> Result<(), invariant::Error> {
+        missing: engine::InvariantError,
+    ) -> Result<(), engine::InvariantError> {
         let piv_slice = self
             .matrix
             .get(step * k + step + 1..step * k + k)
@@ -260,8 +261,8 @@ impl DenseBump {
         piv_row_id: slot::Row,
         piv_val: f64,
         lower: &mut eta::Etas,
-        missing: invariant::Error,
-    ) -> Result<(), invariant::Error> {
+        missing: engine::InvariantError,
+    ) -> Result<(), engine::InvariantError> {
         let tail_start = (step + 1) * k;
         let (piv_block, rest_rows) = self.matrix.split_at_mut(tail_start);
         let piv_tail = piv_block

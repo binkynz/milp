@@ -2,14 +2,13 @@
 
 use std::sync::atomic::AtomicBool;
 
-use crate::counter;
-use crate::counter::diagnostics as counter_diag;
+use crate::counter::{self, diagnostics as counter_diag};
 #[cfg(test)]
 use crate::dual::{fault, recompute};
-use crate::engine::settings;
+use crate::engine::{self, settings, tolerance};
 use crate::factor::{self, policy, route};
 use crate::sparse::scattered;
-use crate::{invariant, scale, slot, state, tolerance};
+use crate::{scale, slot, state};
 
 // The factored basis and how strictly the iterations trust it: the LU threshold inside the
 // factor, and the pivot mismatches that raised it and the ratio test's pivot tolerance.
@@ -121,7 +120,7 @@ impl Inverse {
         state: &mut state::State,
         scaling: &scale::Scaling,
         cancel: Option<&AtomicBool>,
-    ) -> Result<factor::Factorised, invariant::Error> {
+    ) -> Result<factor::Factorised, engine::InvariantError> {
         #[cfg(test)]
         if let Some(matrix) = self.fault.matrix(state, scaling.by_column()) {
             let factorised = state.factorise(&mut self.factor, &matrix, cancel)?;
@@ -152,7 +151,7 @@ impl Inverse {
     pub(crate) fn update(
         &mut self,
         position: slot::Position,
-    ) -> Result<Option<policy::Reason>, invariant::Error> {
+    ) -> Result<Option<policy::Reason>, engine::InvariantError> {
         self.tested = Tested::Untested;
         self.factor.update(position)
     }
@@ -228,7 +227,7 @@ impl Inverse {
     }
 
     #[cfg(test)]
-    pub(crate) fn corrupt(&mut self, times: f64) -> Result<(), invariant::Error> {
+    pub(crate) fn corrupt(&mut self, times: f64) -> Result<(), engine::InvariantError> {
         self.tested = Tested::Untested;
         self.fault.corruption = fault::Corruption::Injected;
         self.factor.corrupt(times)
@@ -297,7 +296,7 @@ impl Inverse {
         rhs: &scattered::Scattered<slot::Row>,
         result: &mut scattered::Scattered<slot::Position>,
         purpose: route::Purpose,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.factor.ftran(rhs, result, purpose)
     }
 
@@ -306,7 +305,7 @@ impl Inverse {
         rhs: &scattered::Scattered<slot::Position>,
         result: &mut scattered::Scattered<slot::Row>,
         purpose: route::Purpose,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.factor.btran(rhs, result, purpose)
     }
 }

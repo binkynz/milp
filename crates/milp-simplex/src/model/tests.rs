@@ -1,8 +1,10 @@
 use std::sync;
 
 use crate::index::Key as _;
-use crate::model::{builder, fixture};
-use crate::{column, model, objective, row, slot};
+use crate::model::{
+    self, column, objective, row, {builder, fixture},
+};
+use crate::slot;
 
 const BOUND: i64 = column::Bounds::LIMIT;
 

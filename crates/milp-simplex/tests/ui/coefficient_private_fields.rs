@@ -1,5 +1,5 @@
-use milp_simplex::coefficient;
+use milp_simplex::model::term;
 
 fn main() {
-    let _coeff = coefficient::Coefficient(0);
+    let _coeff = term::Coefficient(0);
 }

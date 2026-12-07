@@ -27,10 +27,9 @@ use milp_core::model::{
 use milp_core::space::{node as space_node, validity};
 use milp_core::{clock, domain, invariant as core_invariant, row_origin};
 use milp_exact::number;
-use milp_simplex::{
-    bound as simplex_bound, certificate as simplex_cert, column as simplex_column,
-    hot as simplex_hot, trail as simplex_trail,
-};
+use milp_simplex::bound::{self as simplex_bound, certificate as simplex_cert};
+use milp_simplex::engine::{hold as simplex_hold, trail as simplex_trail};
+use milp_simplex::model::column as simplex_column;
 
 use crate::{basis, solver};
 
@@ -47,19 +46,19 @@ pub struct NodeMark {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NodeHold {
-    simplex_hold: simplex_hot::Hold,
+    simplex_hold: simplex_hold::Hold,
     generation: u32,
 }
 
 impl NodeHold {
-    pub(crate) const fn new(simplex_hold: simplex_hot::Hold, generation: u32) -> Self {
+    pub(crate) const fn new(simplex_hold: simplex_hold::Hold, generation: u32) -> Self {
         Self {
             simplex_hold,
             generation,
         }
     }
 
-    pub(crate) const fn as_simplex(&self) -> &simplex_hot::Hold {
+    pub(crate) const fn as_simplex(&self) -> &simplex_hold::Hold {
         &self.simplex_hold
     }
 

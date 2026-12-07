@@ -7,10 +7,13 @@
 //! - John J. Forrest, Donald Goldfarb (1992). Steepest-edge simplex algorithms for linear programming. Mathematical Programming 57(1-3):341-374.
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 
-use crate::dual::{basis_fallback as fallback, inverse, iteration, pivot, trust, workspace};
-use crate::dual::{pricing, pricing_weight as weight};
+use crate::dual::{
+    {basis_fallback as fallback, inverse, iteration, pivot, trust, workspace},
+    {pricing, pricing_weight as weight},
+};
+use crate::engine::{self, tolerance};
 use crate::factor::policy;
-use crate::{invariant, scale, slot, state, tolerance};
+use crate::{scale, slot, state};
 
 // One pivot's work on the factored basis: the pivot row, the entering column, the columns the
 // weight update and the flips need, and the exchange that ends it.
@@ -47,7 +50,7 @@ impl<'b> Pivoting<'b> {
     pub(crate) fn btran(
         self,
         position: slot::Position,
-    ) -> Result<weight::Refresh, invariant::Error> {
+    ) -> Result<weight::Refresh, engine::InvariantError> {
         self.workspace.btran_unit(self.inverse, position)?;
         let touched = self.inverse.last_touched();
         self.pricing
@@ -62,7 +65,7 @@ impl<'b> Pivoting<'b> {
         scaling: &scale::Scaling,
         state: &state::State,
         position: slot::Position,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.workspace.price(scaling, state)?;
         if self.pricing.mode() == pricing::Mode::Devex {
             let _ = self.pricing.check(
@@ -83,7 +86,7 @@ impl<'b> Pivoting<'b> {
         scaling: &scale::Scaling,
         state: &state::State,
         position: slot::Position,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         let before = self.workspace.priced_total();
         let reset_work = if self.pricing.mode() == pricing::Mode::Devex {
             self.workspace.price(scaling, state)?;
@@ -105,7 +108,7 @@ impl<'b> Pivoting<'b> {
 
     // Weighs every position afresh where a recall left it due, before CHUZR reads the weights,
     // while the factor is current.
-    pub(crate) fn renew(self) -> Result<iteration::Work, invariant::Error> {
+    pub(crate) fn renew(self) -> Result<iteration::Work, engine::InvariantError> {
         if self.inverse.status() != inverse::Status::Factored {
             return Ok(iteration::Work::NONE);
         }
@@ -119,7 +122,7 @@ impl<'b> Pivoting<'b> {
         scaling: &scale::Scaling,
         position: slot::Position,
         entering: slot::Var,
-    ) -> Result<f64, invariant::Error> {
+    ) -> Result<f64, engine::InvariantError> {
         self.workspace
             .ftran_entering(self.inverse, scaling, entering)?;
         self.pricing.record_entering(self.inverse.last_touched());
@@ -127,7 +130,7 @@ impl<'b> Pivoting<'b> {
         self.workspace
             .column()
             .value(position)
-            .ok_or(invariant::Error {
+            .ok_or(engine::InvariantError {
                 at: "pivoting::column",
             })
     }
@@ -139,7 +142,7 @@ impl<'b> Pivoting<'b> {
         scaling: &scale::Scaling,
         state: &state::State,
         flips: &[slot::Var],
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         let (tau_work, tau_nnz) = if self.pricing.mode() == pricing::Mode::Dse {
             self.workspace.ftran_tau(self.inverse)?;
             (
@@ -171,14 +174,14 @@ impl<'b> Pivoting<'b> {
         position: slot::Position,
         leaving: slot::Var,
         (entering, gain): (slot::Var, f64),
-    ) -> Result<Option<policy::Reason>, invariant::Error> {
+    ) -> Result<Option<policy::Reason>, engine::InvariantError> {
         self.fallback
             .changed(pivot::Change::new(position, entering));
         let alpha = self
             .workspace
             .column()
             .value(position)
-            .ok_or(invariant::Error {
+            .ok_or(engine::InvariantError {
                 at: "pivoting::exchange",
             })?;
 

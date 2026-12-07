@@ -7,10 +7,10 @@
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 
 use crate::counter::{self, diagnostics as counter_diag};
-use crate::engine::settings;
+use crate::engine::{self, settings, tolerance};
 use crate::index::Key as _;
-use crate::state::partition;
-use crate::{invariant, scale, slot, state, tolerance};
+use crate::state::{self, partition};
+use crate::{scale, slot};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Perturbation {
@@ -74,7 +74,7 @@ impl Perturbation {
         state: &mut state::State,
         scaling: &scale::Scaling,
         tolerances: tolerance::Perturbation,
-    ) -> Result<counter::Pass, invariant::Error> {
+    ) -> Result<counter::Pass, engine::InvariantError> {
         if self.mode == Mode::Stopped {
             return Ok(counter::Pass::NONE);
         }
@@ -128,7 +128,7 @@ impl Perturbation {
         state: &mut state::State,
         scaling: &scale::Scaling,
         tolerances: tolerance::Perturbation,
-    ) -> Result<Response, invariant::Error> {
+    ) -> Result<Response, engine::InvariantError> {
         match self.mode {
             Mode::Stopped => Ok(Response::Unchanged),
             Mode::Active if self.raise.spent() => Ok(Response::Unchanged),
@@ -168,7 +168,7 @@ impl Tally {
         &mut self,
         state: &state::State,
         tolerance: f64,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         let pass = state
             .price()
             .ensure_feasible(state.partition(), state.domain(), tolerance)?;
@@ -182,7 +182,7 @@ impl Tally {
         &mut self,
         _state: &state::State,
         _tolerance: f64,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         Ok(())
     }
 

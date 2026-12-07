@@ -7,9 +7,9 @@
 //! - John R. Gilbert, Tim Peierls (1988). Sparse partial pivoting in time proportional to arithmetic operations. SIAM Journal on Scientific and Statistical Computing 9(5):862-874.
 //! - J. A. J. Hall, K. I. M. McKinnon (2005). Hyper-sparsity in the revised simplex method and how to exploit it. Computational Optimization and Applications 32(3):259-283.
 
-use crate::index::Key as _;
+use crate::index::{self, Key as _};
 use crate::sparse::bitmap;
-use crate::{index, invariant, slot};
+use crate::{engine, slot};
 
 // The pivots a sparse right-hand side reaches through a factor's dependency graph, found by a
 // breadth-first search, then put in the order the solve must visit them, each by its
@@ -107,11 +107,11 @@ impl Reach {
 
     // Marks `row` in the current exploration without enqueuing; false if already marked.
     #[inline]
-    pub(crate) fn mark_row(&mut self, row: slot::Row) -> Result<bool, invariant::Error> {
+    pub(crate) fn mark_row(&mut self, row: slot::Row) -> Result<bool, engine::InvariantError> {
         let mark = self
             .mark
             .get_mut(row)
-            .ok_or(invariant::Error { at: "reach::visit" })?;
+            .ok_or(engine::InvariantError { at: "reach::visit" })?;
         if *mark == self.generation {
             return Ok(false);
         }
@@ -121,7 +121,7 @@ impl Reach {
 
     // Marks `row` in the current exploration and enqueues it if not yet seen.
     #[inline]
-    pub(crate) fn try_mark(&mut self, row: slot::Row) -> Result<bool, invariant::Error> {
+    pub(crate) fn try_mark(&mut self, row: slot::Row) -> Result<bool, engine::InvariantError> {
         if !self.mark_row(row)? {
             return Ok(false);
         }
@@ -169,9 +169,9 @@ impl Reach {
     pub(crate) fn explore(
         &mut self,
         starts: impl Iterator<Item = slot::Row>,
-        neighbour: impl Fn(slot::Row, usize) -> Result<Option<slot::Row>, invariant::Error>,
-        place: impl Fn(slot::Row) -> Result<Option<u32>, invariant::Error>,
-    ) -> Result<u64, invariant::Error> {
+        neighbour: impl Fn(slot::Row, usize) -> Result<Option<slot::Row>, engine::InvariantError>,
+        place: impl Fn(slot::Row) -> Result<Option<u32>, engine::InvariantError>,
+    ) -> Result<u64, engine::InvariantError> {
         self.begin();
         self.found.clear();
         let mut visited: u64 = 0;
@@ -208,7 +208,7 @@ impl Reach {
         &mut self,
         direction: Direction,
         places: u32,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         if self.found.is_empty() {
             return Ok(());
         }
@@ -240,7 +240,7 @@ impl Reach {
         if placed {
             Ok(())
         } else {
-            Err(invariant::Error { at: "reach::sort" })
+            Err(engine::InvariantError { at: "reach::sort" })
         }
     }
 
@@ -253,12 +253,12 @@ impl Reach {
     fn visit(
         &mut self,
         row: slot::Row,
-        place: &impl Fn(slot::Row) -> Result<Option<u32>, invariant::Error>,
-    ) -> Result<bool, invariant::Error> {
+        place: &impl Fn(slot::Row) -> Result<Option<u32>, engine::InvariantError>,
+    ) -> Result<bool, engine::InvariantError> {
         let mark = self
             .mark
             .get_mut(row)
-            .ok_or(invariant::Error { at: "reach::visit" })?;
+            .ok_or(engine::InvariantError { at: "reach::visit" })?;
         if *mark == self.generation {
             return Ok(false);
         }
@@ -357,8 +357,8 @@ impl Queue {
     }
 
     #[inline]
-    pub(crate) fn insert_forward(&mut self, slot: u32) -> Result<(), invariant::Error> {
-        let misplaced = invariant::Error {
+    pub(crate) fn insert_forward(&mut self, slot: u32) -> Result<(), engine::InvariantError> {
+        let misplaced = engine::InvariantError {
             at: "queue::insert",
         };
         if self.last.is_some_and(|last| slot <= last) {
@@ -380,8 +380,8 @@ impl Queue {
     }
 
     #[inline]
-    pub(crate) fn insert_backward(&mut self, slot: u32) -> Result<(), invariant::Error> {
-        let misplaced = invariant::Error {
+    pub(crate) fn insert_backward(&mut self, slot: u32) -> Result<(), engine::InvariantError> {
+        let misplaced = engine::InvariantError {
             at: "queue::insert",
         };
         if self.last.is_some_and(|last| slot >= last) {
@@ -459,7 +459,7 @@ impl Queue {
     }
 
     #[cfg(test)]
-    pub(crate) fn insert(&mut self, slot: u32) -> Result<(), invariant::Error> {
+    pub(crate) fn insert(&mut self, slot: u32) -> Result<(), engine::InvariantError> {
         match self.direction {
             Direction::Forward => self.insert_forward(slot),
             Direction::Backward => self.insert_backward(slot),
@@ -501,7 +501,7 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use crate::index::Key as _;
-    use crate::{invariant, slot};
+    use crate::{engine, slot};
 
     // A chain of rows, each reaching the next, and every row placed at its slot reversed but
     // those `unplaced` holds.
@@ -512,7 +512,7 @@ mod tests {
                 starts.iter().map(|&slot| slot::Row::from_slot(slot)),
                 |row, next| {
                     let slot = u32::try_from(row.slot()).unwrap();
-                    Ok::<_, invariant::Error>(
+                    Ok::<_, engine::InvariantError>(
                         (next == 0 && slot % 3 == 0 && slot + 1 < rows)
                             .then(|| slot::Row::from_slot(slot + 1)),
                     )

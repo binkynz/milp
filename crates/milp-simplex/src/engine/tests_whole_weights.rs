@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
 use crate::dual::{iteration, pricing, pricing_weight as weight};
-use crate::engine::{self, run, settings, tests, tests_rebuilt as rebuilt};
+use crate::engine::{self, basis, run, settings, tests, tests_rebuilt as rebuilt, tolerance};
 use crate::index::Key as _;
-use crate::model::{builder, fixture, generator};
-use crate::{basis, bound, column, outcome, row, solve, tolerance};
+use crate::model::{
+    column, row, {builder, fixture, generator},
+};
+use crate::{bound, solve};
 
 // Unit checks that a weighted rebuild keeping every row takes the old engine's pivots, and that a weighted rebuild dropping rows keeps the old factor's schedule, because only the crate sees the whole iterate, dual and factor policy to compare.
 
@@ -77,20 +79,20 @@ fn chunk(engine: &mut engine::Engine) -> String {
         ..tests::request(None)
     };
     match engine.solve(request).unwrap() {
-        outcome::Outcome::Optimal(view) => format!("optimal {:x}", view.objective().to_bits()),
-        outcome::Outcome::Unsolved(unsolved) => format!(
+        solve::Outcome::Optimal(view) => format!("optimal {:x}", view.objective().to_bits()),
+        solve::Outcome::Unsolved(unsolved) => format!(
             "{:?} {:?}",
             unsolved.cause,
             unsolved.bound.map(|bound| bound.value())
         ),
-        outcome::Outcome::Infeasible(_) => "infeasible".to_owned(),
-        outcome::Outcome::Cutoff(_) => "cutoff".to_owned(),
+        solve::Outcome::Infeasible(_) => "infeasible".to_owned(),
+        solve::Outcome::Cutoff(_) => "cutoff".to_owned(),
     }
 }
 
 fn ended(engine: &mut engine::Engine) -> String {
     match engine.solve(tests::request(None)).unwrap() {
-        outcome::Outcome::Optimal(view) => format!("optimal {:x}", view.objective().to_bits()),
+        solve::Outcome::Optimal(view) => format!("optimal {:x}", view.objective().to_bits()),
         other => format!("{other:?}"),
     }
 }
@@ -281,14 +283,14 @@ fn a_weighted_rebuild_that_drops_rows_keeps_the_factor_schedule() {
     }
 }
 
-fn outcome_summary(outcome: outcome::Outcome<'_>) -> (bool, String) {
+fn outcome_summary(outcome: solve::Outcome<'_>) -> (bool, String) {
     match outcome {
-        outcome::Outcome::Optimal(view) => {
+        solve::Outcome::Optimal(view) => {
             (false, format!("optimal {:x}", view.objective().to_bits()))
         }
-        outcome::Outcome::Unsolved(unsolved) => (true, format!("unsolved {:?}", unsolved.cause)),
-        outcome::Outcome::Infeasible(_) => (false, "infeasible".to_owned()),
-        outcome::Outcome::Cutoff(_) => (false, "cutoff".to_owned()),
+        solve::Outcome::Unsolved(unsolved) => (true, format!("unsolved {:?}", unsolved.cause)),
+        solve::Outcome::Infeasible(_) => (false, "infeasible".to_owned()),
+        solve::Outcome::Cutoff(_) => (false, "cutoff".to_owned()),
     }
 }
 
@@ -393,7 +395,7 @@ fn solved(name: &str) -> engine::Engine {
     );
     assert!(matches!(
         engine.solve(tests::request(None)).unwrap(),
-        outcome::Outcome::Optimal(_)
+        solve::Outcome::Optimal(_)
     ));
     engine
 }
@@ -520,7 +522,7 @@ fn a_large_basis_without_carried_weights_starts_from_the_slack_basis_weights() {
     };
     assert!(matches!(
         engine.solve(request).unwrap(),
-        outcome::Outcome::Optimal(_)
+        solve::Outcome::Optimal(_)
     ));
 
     engine.load(&engine.basis(basis::Weights::Keep)).unwrap();
@@ -548,7 +550,7 @@ fn a_snapshot_of_devex_weights_loads_with_no_coverage() {
     let mut engine = engine::Engine::new(Arc::clone(&model), devex);
     assert!(matches!(
         engine.solve(tests::request(None)).unwrap(),
-        outcome::Outcome::Optimal(_)
+        solve::Outcome::Optimal(_)
     ));
     assert_eq!(
         engine.dual.pricing().weights().provenance(),
@@ -590,7 +592,7 @@ fn a_refreshed_weight_is_the_reweighed_weight_bit_for_bit() {
         let mut engine = engine::Engine::new(Arc::new(fixture::model(&instance)), settings);
         assert!(matches!(
             engine.solve(tests::request(None)).unwrap(),
-            outcome::Outcome::Optimal(_)
+            solve::Outcome::Optimal(_)
         ));
 
         let basis = engine.dual.basis_mut();

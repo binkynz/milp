@@ -1,8 +1,8 @@
 //! Save and restore basis snapshots, a single hot-start slot, and post-error engine renewal, because branch-and-bound tree navigation needs basis jumps, factor reuse, and sound recovery without losing engine identity or trail marks.
 
 use crate::bound::proof;
-use crate::engine::{self, run};
-use crate::{basis, dual, hot, state, trail};
+use crate::engine::{self, basis, hold, run, trail};
+use crate::{dual, state};
 
 impl engine::Engine {
     /// Captures a 2-bit-per-variable [`basis::Snapshot`] of the current basis, optionally
@@ -68,8 +68,8 @@ impl engine::Engine {
     }
 
     /// Saves the current basis, factorization, pricing weights, and state into the engine's single
-    /// hot-start slot, invalidating any earlier [`hot::Hold`].
-    pub fn hold(&mut self) -> hot::Hold {
+    /// hot-start slot, invalidating any earlier [`hold::Hold`].
+    pub fn hold(&mut self) -> hold::Hold {
         self.history
             .hot
             .hold(self.history.trail.mark(), &self.state, &self.dual)
@@ -77,11 +77,11 @@ impl engine::Engine {
 
     /// Restores the state saved in `hold`, avoiding refactorization when returning to a held node.
     ///
-    /// Fails with [`hot::Error::Foreign`] if `hold` came from another engine, or
-    /// [`hot::Error::Stale`] if the hold was overwritten or cleared (by another hold,
+    /// Fails with [`hold::Error::Foreign`] if `hold` came from another engine, or
+    /// [`hold::Error::Stale`] if the hold was overwritten or cleared (by another hold,
     /// [`Engine::renew`](engine::Engine::renew), or a row-set change) or if the engine's trail is
     /// not currently standing at the hold's mark.
-    pub fn resume(&mut self, hold: &hot::Hold) -> Result<(), hot::Error> {
+    pub fn resume(&mut self, hold: &hold::Hold) -> Result<(), hold::Error> {
         let saved = self.history.hot.resume(*hold, &self.history.trail)?;
 
         self.history.continuation = run::Continuation::Fresh;

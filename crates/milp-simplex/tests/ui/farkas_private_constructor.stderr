@@ -4,7 +4,7 @@ error[E0624]: associated function `new` is private
 6 |       let _farkas: certificate::Farkas = certificate::Farkas::new(Vec::new(), todo!(), todo!());
   |                                                               ^^^ private associated function
   |
- ::: src/certificate.rs
+ ::: src/bound/certificate.rs
   |
   | /     pub(crate) fn new(
   | |         multipliers: Vec<(row::Id, bound::Multiplier)>,

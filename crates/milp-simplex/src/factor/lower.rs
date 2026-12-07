@@ -8,9 +8,9 @@
 //! - John R. Gilbert, Tim Peierls (1988). Sparse partial pivoting in time proportional to arithmetic operations. SIAM Journal on Scientific and Statistical Computing 9(5):862-874.
 
 use crate::factor::{eta, reach, route};
-use crate::index::Key as _;
+use crate::index::{self, Key as _};
 use crate::sparse::scattered;
-use crate::{index, invariant, slot};
+use crate::{engine, slot};
 
 // L as the column etas factorising produced, with the links that let a sparse right-hand side
 // find the etas it reaches and the search that follows them. The links always describe the etas:
@@ -41,8 +41,8 @@ impl Lower {
     pub(crate) fn rebuild<T>(
         &mut self,
         rows: u32,
-        fill: impl FnOnce(&mut eta::Etas) -> Result<T, invariant::Error>,
-    ) -> Result<T, invariant::Error> {
+        fill: impl FnOnce(&mut eta::Etas) -> Result<T, engine::InvariantError>,
+    ) -> Result<T, engine::InvariantError> {
         self.etas.clear();
         let filled = fill(&mut self.etas);
         if filled.is_err() {
@@ -55,7 +55,7 @@ impl Lower {
         filled
     }
 
-    pub(crate) fn clear(&mut self) -> Result<(), invariant::Error> {
+    pub(crate) fn clear(&mut self) -> Result<(), engine::InvariantError> {
         self.etas.clear();
         self.rows = 0;
         self.links.build(&self.etas, 0)?;
@@ -73,7 +73,7 @@ impl Lower {
         x: &mut scattered::Scattered<slot::Row>,
         route: route::Route,
         queue: &mut reach::Queue,
-    ) -> Result<u64, invariant::Error> {
+    ) -> Result<u64, engine::InvariantError> {
         match route {
             route::Route::Reach => {}
             route::Route::Walk if x.tracking() == scattered::Index::Exact => {
@@ -84,7 +84,7 @@ impl Lower {
             }
         }
 
-        let missing = invariant::Error { at: "lower::ftran" };
+        let missing = engine::InvariantError { at: "lower::ftran" };
         self.reach.start_explore();
         let mut searched: u64 = 0;
         for &row in x.keys_slice() {
@@ -132,7 +132,7 @@ impl Lower {
         &self,
         x: &mut scattered::Scattered<slot::Row>,
         queue: &mut reach::Queue,
-    ) -> Result<u64, invariant::Error> {
+    ) -> Result<u64, engine::InvariantError> {
         let count = self.etas.count();
         if count == 0 {
             return Ok(0);
@@ -141,7 +141,7 @@ impl Lower {
         if (x.count() as u64).saturating_add(words) >= u64::from(count) / 2 {
             return self.etas.ftran_column(x, scattered::Mode::Sparse);
         }
-        let missing = invariant::Error {
+        let missing = engine::InvariantError {
             at: "lower::ftran_walked",
         };
         queue.open(count, reach::Direction::Forward);
@@ -187,7 +187,7 @@ impl Lower {
         route: route::Route,
         queue: &mut reach::Queue,
         rows: u32,
-    ) -> Result<u64, invariant::Error> {
+    ) -> Result<u64, engine::InvariantError> {
         match route {
             route::Route::Reach => {}
             route::Route::Walk if x.tracking() == scattered::Index::Exact => {
@@ -198,7 +198,7 @@ impl Lower {
             }
         }
 
-        let missing = invariant::Error { at: "lower::btran" };
+        let missing = engine::InvariantError { at: "lower::btran" };
         self.reach.start_explore();
         for &row in x.keys_slice() {
             if self.reach.try_mark(row)?
@@ -238,7 +238,7 @@ impl Lower {
         x: &mut scattered::Scattered<slot::Row>,
         queue: &mut reach::Queue,
         rows: u32,
-    ) -> Result<u64, invariant::Error> {
+    ) -> Result<u64, engine::InvariantError> {
         const LINK_VS_SWEEP_RATIO: u64 = 8;
 
         if self.etas.count() == 0 {
@@ -267,7 +267,7 @@ impl Lower {
         for row in x.keys() {
             Lower::enqueue(&self.links, row, queue)?;
         }
-        let missing = invariant::Error {
+        let missing = engine::InvariantError {
             at: "lower::btran_walked",
         };
         let mut overflow_slot = None;
@@ -323,13 +323,13 @@ impl Lower {
         links: &Links,
         row: slot::Row,
         queue: &mut reach::Queue,
-    ) -> Result<u64, invariant::Error> {
-        let containing = links.containing(row).ok_or(invariant::Error {
+    ) -> Result<u64, engine::InvariantError> {
+        let containing = links.containing(row).ok_or(engine::InvariantError {
             at: "lower::enqueue",
         })?;
 
         for &(eta, _) in containing {
-            let slot = u32::try_from(eta.slot()).map_err(|_| invariant::Error {
+            let slot = u32::try_from(eta.slot()).map_err(|_| engine::InvariantError {
                 at: "lower::enqueue",
             })?;
             queue.insert_backward(slot)?;
@@ -385,8 +385,8 @@ impl Links {
         }
     }
 
-    fn build(&mut self, lower: &eta::Etas, rows: u32) -> Result<(), invariant::Error> {
-        let missing = invariant::Error { at: "links::build" };
+    fn build(&mut self, lower: &eta::Etas, rows: u32) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError { at: "links::build" };
 
         self.by_pivot.fill(rows, Links::NONE);
         self.cursor.clear();
@@ -461,8 +461,9 @@ impl Clone for Links {
 
 #[cfg(test)]
 mod tests {
-    use crate::factor::lower as factor_lower;
-    use crate::factor::{reach, route};
+    use crate::factor::{
+        lower as factor_lower, {reach, route},
+    };
     use crate::index::Key as _;
     use crate::slot;
     use crate::sparse::scattered;

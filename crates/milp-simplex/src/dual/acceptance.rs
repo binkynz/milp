@@ -10,8 +10,8 @@ use std::sync::atomic::AtomicBool;
 
 use crate::dual::{basis, iteration, perturbation, ratio, recompute, trust};
 use crate::factor::policy;
-use crate::state::domain;
-use crate::{counter, invariant, outcome, scale, state};
+use crate::state::{self, domain};
+use crate::{counter, engine, scale, solve};
 
 // How many times a solve has gone back to the dual simplex after dropping the perturbation and
 // shifts broke primal feasibility.
@@ -67,7 +67,7 @@ impl Acceptance {
         (state, scaling, counters): (&mut state::State, &scale::Scaling, &mut counter::Counters),
         allowance: domain::Allowance,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Verdict, invariant::Error> {
+    ) -> Result<Verdict, engine::InvariantError> {
         if basis.trust().accept() == trust::Accept::Carry {
             if basis.test_factor(state, scaling)? == recompute::Residual::Within {
                 return self.carry(
@@ -129,7 +129,7 @@ impl Acceptance {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         allowance: domain::Allowance,
-    ) -> Result<Verdict, invariant::Error> {
+    ) -> Result<Verdict, engine::InvariantError> {
         counters.carried();
         let crossed = state.crossed(basis.tolerances().feasibility.dual)?;
         let altered = state.costs().altered();
@@ -172,7 +172,7 @@ impl Acceptance {
         self.rounds = self.rounds.saturating_add(1);
 
         if self.rounds > self.limit {
-            Verdict::Trouble(outcome::Trouble::Cleanup)
+            Verdict::Trouble(solve::Trouble::Cleanup)
         } else {
             Verdict::Continue
         }
@@ -197,7 +197,7 @@ pub(crate) enum Verdict {
     Optimal,
     Continue,
     Cancelled,
-    Trouble(outcome::Trouble),
+    Trouble(solve::Trouble),
 }
 
 impl Verdict {
@@ -226,7 +226,7 @@ impl Verdict {
 #[cfg(test)]
 mod tests {
     use crate::dual::{acceptance, ratio};
-    use crate::outcome;
+    use crate::solve;
 
     #[test]
     fn a_solve_drops_the_relaxation_after_its_second_round_until_the_next_begins() {
@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(acceptance.relaxation(), ratio::Relaxation::Textbook);
         assert_eq!(
             acceptance.cleanup(),
-            acceptance::Verdict::Trouble(outcome::Trouble::Cleanup)
+            acceptance::Verdict::Trouble(solve::Trouble::Cleanup)
         );
 
         acceptance.begin();

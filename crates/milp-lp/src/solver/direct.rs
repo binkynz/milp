@@ -5,13 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use milp_core::{clock, invariant as core_invariant, scale};
 use milp_exact::number;
-use milp_simplex::engine::settings as simplex_settings;
-use milp_simplex::model as simplex_model;
-use milp_simplex::model::builder as simplex_builder;
-use milp_simplex::{
-    bound as simplex_bound, column as simplex_column, engine as simplex_engine,
-    outcome as simplex_outcome, row as simplex_row, solve as simplex_solve, term as simplex_term,
+use milp_simplex::engine::{self as simplex_engine, settings as simplex_settings};
+use milp_simplex::model::{
+    self as simplex_model, builder as simplex_builder, column as simplex_column,
+    row as simplex_row, term as simplex_term,
 };
+use milp_simplex::{bound as simplex_bound, solve as simplex_solve};
 
 use crate::solver;
 use crate::solver::{outcome, polish, presolve, row_scale, verify};
@@ -213,10 +212,10 @@ pub(crate) fn solve_scaled_impl(
                 &"milp_lp::solver::solve_scaled",
             )));
         }
-        Ok(simplex_outcome::Outcome::Infeasible(farkas)) => {
+        Ok(simplex_solve::Outcome::Infeasible(farkas)) => {
             DirectStop::Infeasible(polish::farkas_from_simplex(&farkas))
         }
-        Ok(simplex_outcome::Outcome::Optimal(view)) => DirectStop::Optimal(verify::evaluate_basis(
+        Ok(simplex_solve::Outcome::Optimal(view)) => DirectStop::Optimal(verify::evaluate_basis(
             &view,
             &lowered.cols,
             &row_views,
@@ -225,11 +224,11 @@ pub(crate) fn solve_scaled_impl(
             need_duals,
             cancel,
         )),
-        Ok(simplex_outcome::Outcome::Unsolved(u)) => {
+        Ok(simplex_solve::Outcome::Unsolved(u)) => {
             let verdict = match u.cause {
-                simplex_outcome::Cause::Cancelled => solver::LpVerdict::Cancelled,
-                simplex_outcome::Cause::Budget => solver::LpVerdict::PivotLimit,
-                simplex_outcome::Cause::Numerical(_) | _ => solver::LpVerdict::Unsolved,
+                simplex_solve::Cause::Cancelled => solver::LpVerdict::Cancelled,
+                simplex_solve::Cause::Budget => solver::LpVerdict::PivotLimit,
+                simplex_solve::Cause::Numerical(_) | _ => solver::LpVerdict::Unsolved,
             };
             let scaled_bound = u.bound.map(|b| number::Rational::from_value(b.value()));
             DirectStop::Unsolved {
@@ -237,7 +236,7 @@ pub(crate) fn solve_scaled_impl(
                 scaled_bound,
             }
         }
-        Ok(simplex_outcome::Outcome::Cutoff(_)) => DirectStop::Cutoff,
+        Ok(simplex_solve::Outcome::Cutoff(_)) => DirectStop::Cutoff,
         Ok(_) => DirectStop::Unsolved {
             verdict: solver::LpVerdict::Unsolved,
             scaled_bound: None,

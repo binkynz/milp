@@ -11,9 +11,10 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::engine::{self, tolerance};
 use crate::factor::{active, elimination_dense, eta, submatrix, upper};
-use crate::index::Key as _;
-use crate::{index, invariant, slot, sparse, tolerance};
+use crate::index::{self, Key as _};
+use crate::{slot, sparse};
 
 #[inline]
 fn cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -160,7 +161,7 @@ impl Elimination {
         threshold: f64,
         (upper, lower): (&mut upper::Upper, &mut eta::Etas),
         cancel: Option<&AtomicBool>,
-    ) -> Result<Completion, invariant::Error> {
+    ) -> Result<Completion, engine::InvariantError> {
         #[cfg(test)]
         if self.trip.poll(cancel) {
             return Ok(Completion::Cancelled);
@@ -169,7 +170,7 @@ impl Elimination {
         if cancelled(cancel) {
             return Ok(Completion::Cancelled);
         }
-        let missing = invariant::Error {
+        let missing = engine::InvariantError {
             at: "elimination::run",
         };
 
@@ -181,7 +182,7 @@ impl Elimination {
             if let Some(row) = self.logical(var) {
                 let placed = self.placement.get_mut(row).ok_or(missing)?;
                 if *placed == Placement::Logical {
-                    return Err(invariant::Error {
+                    return Err(engine::InvariantError {
                         at: "elimination::run duplicate logical",
                     });
                 }
@@ -245,8 +246,8 @@ impl Elimination {
         &self,
         basic: &mut index::Vec<slot::Position, slot::Var>,
         replacements: &mut Vec<(slot::Position, slot::Var)>,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "elimination::repair",
         };
 
@@ -303,7 +304,7 @@ impl Prepass {
         (upper, lower): (&mut upper::Upper, &mut eta::Etas),
         workspace: &mut submatrix::Workspace,
         cancel: &mut Cancel<'_>,
-    ) -> Result<Completion, invariant::Error> {
+    ) -> Result<Completion, engine::InvariantError> {
         if self.column_singletons(basic, active, (upper, lower), workspace, cancel)?
             == Completion::Cancelled
         {
@@ -319,8 +320,8 @@ impl Prepass {
         (upper, lower): (&mut upper::Upper, &mut eta::Etas),
         workspace: &mut submatrix::Workspace,
         cancel: &mut Cancel<'_>,
-    ) -> Result<Completion, invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<Completion, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "prepass::column_singletons",
         };
 
@@ -371,7 +372,7 @@ impl Prepass {
         (upper, lower): (&mut upper::Upper, &mut eta::Etas),
         workspace: &mut submatrix::Workspace,
         cancel: &mut Cancel<'_>,
-    ) -> Result<Completion, invariant::Error> {
+    ) -> Result<Completion, engine::InvariantError> {
         self.rows.clear();
         self.rows.extend(
             active
@@ -463,7 +464,7 @@ impl Kernel {
         (upper, lower): (&mut upper::Upper, &mut eta::Etas),
         workspace: &mut submatrix::Workspace,
         cancel: &mut Cancel<'_>,
-    ) -> Result<Completion, invariant::Error> {
+    ) -> Result<Completion, engine::InvariantError> {
         let mut steps = 0_u32;
         while active.remaining() > 0 {
             if (steps & 63) == 0 && cancel.poll() {
@@ -493,7 +494,7 @@ impl Kernel {
         &mut self,
         threshold: f64,
         active: &mut active::Active,
-    ) -> Result<Option<Candidate>, invariant::Error> {
+    ) -> Result<Option<Candidate>, engine::InvariantError> {
         let mut best: Option<Candidate> = None;
         self.searched = 0;
 
@@ -550,8 +551,8 @@ impl Kernel {
         active: &mut active::Active,
         position: slot::Position,
         count: u32,
-    ) -> Result<Option<Candidate>, invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<Option<Candidate>, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "kernel::in_column",
         };
         let max = active.maximum(position)?;
@@ -583,7 +584,7 @@ impl Kernel {
         active: &mut active::Active,
         row: slot::Row,
         count: u32,
-    ) -> Result<Option<Candidate>, invariant::Error> {
+    ) -> Result<Option<Candidate>, engine::InvariantError> {
         active.know_maxima(row)?;
         let entries = active.row(row).unwrap_or_default();
         self.scanned = self.scanned.saturating_add(1 + entries.len() as u64);

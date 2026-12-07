@@ -5,10 +5,8 @@ use std::collections::BTreeMap;
 
 use milp_core::model::{column as model_col, row as model_row};
 use milp_core::{domain, invariant as core_invariant, row_origin};
-use milp_simplex::{
-    column as simplex_column, iterate as simplex_iterate, row as simplex_row,
-    tableau as simplex_tableau,
-};
+use milp_simplex::model::{column as simplex_column, row as simplex_row};
+use milp_simplex::solve::{solution as simplex_solution, tableau as simplex_tableau};
 
 use crate::node::{cuts, manage};
 use crate::{basis, node};
@@ -115,14 +113,14 @@ impl TableauHeaderEntry {
 /// All numeric values are for steering only; exact bounds and cut derivations come from exact
 /// problem/trail arithmetic.
 pub struct NodeIterate<'e> {
-    iterate: simplex_iterate::Iterate<'e>,
+    iterate: simplex_solution::Iterate<'e>,
     ids: &'e manage::EngineIds,
     cuts: &'e cuts::CutTable,
 }
 
 impl<'e> NodeIterate<'e> {
     pub(crate) fn new(
-        iterate: simplex_iterate::Iterate<'e>,
+        iterate: simplex_solution::Iterate<'e>,
         ids: &'e manage::EngineIds,
         cuts: &'e cuts::CutTable,
     ) -> Self {

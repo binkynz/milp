@@ -1,21 +1,25 @@
-//! Solve request parameters, deterministic pivot budgets, and solve errors.
+//! Solve request parameters, deterministic pivot budgets, solve outcomes, and solution views.
+
+pub mod ray;
+pub mod solution;
+pub mod tableau;
 
 use std::fmt;
 
-use crate::invariant;
+use crate::bound::{self, certificate};
+use crate::engine;
 
-/// Parameters controlling a single call to [`crate::engine::Engine::solve`].
+/// Parameters controlling a single call to [`engine::Engine::solve`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
     /// Deterministic pivot budget for this solve call.
     pub budget: Budget,
     /// Optional integer objective cutoff; if the exact safe dual bound proves the objective
-    /// strictly exceeds this value, the solve terminates early with
-    /// [`crate::outcome::Outcome::Cutoff`].
+    /// strictly exceeds this value, the solve terminates early with [`Outcome::Cutoff`].
     pub cutoff: Option<i64>,
     /// Policy controlling whether an exact dual bound is evaluated automatically when a solve
-    /// ends as [`crate::outcome::Outcome::Unsolved`].
+    /// ends as [`Outcome::Unsolved`].
     pub bound: Bound,
 }
 
@@ -59,8 +63,7 @@ impl Budget {
     }
 }
 
-/// Maximum number of dual simplex pivots permitted in a single [`crate::engine::Engine::solve`]
-/// call.
+/// Maximum number of dual simplex pivots permitted in a single [`engine::Engine::solve`] call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Pivots(u32);
 
@@ -88,32 +91,100 @@ impl From<Pivots> for u32 {
     }
 }
 
-/// Controls when an exact safe dual bound is computed for an
-/// [`crate::outcome::Outcome::Unsolved`] solve ending.
+/// Controls when an exact safe dual bound is computed for an [`Outcome::Unsolved`] solve ending.
 ///
 /// Neither choice alters which pivots are taken.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bound {
-    /// Evaluate the exact safe dual bound before returning and populate
-    /// [`crate::outcome::Unsolved::bound`].
+    /// Evaluate the exact safe dual bound before returning and populate [`Unsolved::bound`].
     Each,
-    /// Leave [`crate::outcome::Unsolved::bound`] as `None`; callers may evaluate it on demand via
-    /// [`crate::engine::Engine::bound`] or defer it via [`crate::engine::Engine::defer_bound`].
+    /// Leave [`Unsolved::bound`] as `None`; callers may evaluate it on demand via
+    /// [`engine::Engine::bound`] or defer it via [`engine::Engine::defer_bound`].
     Asked,
 }
 
-/// Errors returned by [`crate::engine::Engine::solve`].
+/// Result of a single [`engine::Engine::solve`] call.
 ///
-/// Numerical issues are reported as [`crate::outcome::Outcome::Unsolved`], never as `Err`.
+/// Every pruning claim (`Infeasible`, `Cutoff`) and every safe bound attached to `Optimal` or
+/// `Unsolved` is verified in exact arithmetic. Numerical issues appear as [`Outcome::Unsolved`],
+/// never as an `Err`.
+#[non_exhaustive]
+#[must_use]
+#[derive(Debug)]
+pub enum Outcome<'e> {
+    /// The active LP solved to optimality under true costs; borrow [`solution::View`] to inspect
+    /// the primal/dual iterate and obtain its exact safe dual bound.
+    Optimal(solution::View<'e>),
+    /// The active LP is proven infeasible by an exact [`certificate::Farkas`] certificate.
+    Infeasible(certificate::Farkas),
+    /// The exact safe dual bound proved the active LP's objective strictly exceeds the requested
+    /// [`Request::cutoff`].
+    Cutoff(bound::Safe),
+    /// The solve stopped before proving optimality, infeasibility, or cutoff.
+    Unsolved(Unsolved),
+}
+
+/// Details of a solve that stopped before reaching optimality, infeasibility, or cutoff.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unsolved {
+    /// Why the solve stopped.
+    pub cause: Cause,
+    /// Exact safe dual bound at the stopped iterate when [`Bound::Each`]
+    /// was requested and a finite exact bound could be proved; otherwise `None`.
+    pub bound: Option<bound::Safe>,
+}
+
+/// Reason a solve ended as [`Outcome::Unsolved`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// The requested pivot budget was exhausted; calling [`engine::Engine::solve`] again
+    /// with no intervening state mutations continues from where the solve stopped.
+    Budget,
+    /// Cooperative cancellation was requested via the caller-supplied flag passed to
+    /// [`engine::Engine::solve_with_cancel`]; calling [`engine::Engine::solve`]
+    /// afterwards starts fresh from the engine's current basis without corrupting state.
+    Cancelled,
+    /// Numerical difficulty prevented certifying an optimum or infeasibility certificate.
+    Numerical(Trouble),
+}
+
+/// Specific numerical condition that caused [`Cause::Numerical`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// Basis refactorization could not recover a non-singular basis.
+    Singular,
+    /// Repeated pivot instability prevented further reliable updates.
+    PivotInstability,
+    /// Primal or dual residuals remained above acceptance thresholds after refactorization.
+    Residual,
+    /// Post-perturbation cleanup could not restore a verified optimal iterate.
+    Cleanup,
+    /// Dual ray failed exact Farkas certificate verification (for example, when infeasibility
+    /// depended on a steering stand-in side).
+    Certificate,
+    /// Exact vertex verification (on scaled/wide-box LPs or after a lowered-exponent retry)
+    /// rejected the candidate optimum twice.
+    Vertex,
+    /// Candidate optimum failed the model-unit reduced-cost check and retrying at lower objective
+    /// exponents exhausted its retry allowance or available exponents.
+    Dual,
+}
+
+/// Errors returned by [`engine::Engine::solve`].
+///
+/// Numerical issues are reported as [`Outcome::Unsolved`], never as `Err`.
 /// Receiving `Err(Error::Invariant(_))` means an internal invariant broke and the engine's
-/// iterate is unspecified until restored via [`crate::engine::Engine::renew`].
+/// iterate is unspecified until restored via [`engine::Engine::renew`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// An internal engine invariant was violated during the solve.
     #[error(transparent)]
-    Invariant(#[from] invariant::Error),
+    Invariant(#[from] engine::InvariantError),
 }
 
 #[cfg(test)]

@@ -7,9 +7,9 @@
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 
 use crate::bound::proof;
-use crate::cut;
-use crate::engine::{self, rebuilt, run};
-use crate::{basis, column, dual, invariant, row, slot, term};
+use crate::engine::{self, basis, cut, rebuilt, run};
+use crate::model::{column, row, term};
+use crate::{dual, slot};
 
 impl engine::Engine {
     /// Appends one global cut row (`terms ∈ range`) valid across the entire search, advancing the
@@ -51,7 +51,7 @@ impl engine::Engine {
         }
         let bounds: Vec<column::Bounds> = accepted.bounds().collect();
         let nonzeros = accepted.nonzeros();
-        let count = u32::try_from(accepted.len()).map_err(|_| invariant::Error {
+        let count = u32::try_from(accepted.len()).map_err(|_| engine::InvariantError {
             at: "engine::append_rows",
         })?;
         self.history.continuation = run::Continuation::Fresh;
@@ -122,7 +122,7 @@ impl engine::Engine {
     }
 
     /// Builds a compacted engine containing only active rows not listed in `drop`, returning the
-    /// new engine, row [`crate::row::Renumbering`], and basis start status.
+    /// new engine, row [`crate::model::row::Renumbering`], and basis start status.
     ///
     /// Carries the basis (repairing dropped nonbasic logicals when possible) and optionally
     /// preserves pricing weights per `weights`. Fails with
@@ -138,7 +138,7 @@ impl engine::Engine {
 
     // A checked row appended: the model and the state grow by it and its new logical is basic,
     // its refactorisation and weight owed to the next solve.
-    fn append_checked(&mut self, checked: cut::Checked) -> Result<row::Id, invariant::Error> {
+    fn append_checked(&mut self, checked: cut::Checked) -> Result<row::Id, engine::InvariantError> {
         let bounds = checked.bounds();
         self.history.continuation = run::Continuation::Fresh;
         self.dual.conclude(dual::Optimum::Lost);

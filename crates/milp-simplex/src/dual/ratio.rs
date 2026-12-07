@@ -10,11 +10,11 @@
 
 use std::ops::Range;
 
-use crate::counter;
-use crate::counter::diagnostics as counter_diag;
+use crate::counter::{self, diagnostics as counter_diag};
 use crate::dual::{pivot, ratio_breakpoint as breakpoint, recovery};
+use crate::engine::{self, tolerance};
 use crate::sparse::scattered;
-use crate::{invariant, scale, slot, state, tolerance};
+use crate::{scale, slot, state};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FlipWindow(u8);
@@ -102,7 +102,7 @@ impl Ratio {
         state: &state::State,
         scaling: &scale::Scaling,
         excluded: impl Fn(slot::Var) -> bool,
-    ) -> Result<Choice, invariant::Error> {
+    ) -> Result<Choice, engine::InvariantError> {
         let params = Params {
             direction: request.direction,
             slope: request.slope,
@@ -125,7 +125,7 @@ impl Ratio {
         state: &state::State,
         scaling: &scale::Scaling,
         excluded: impl Fn(slot::Var) -> bool,
-    ) -> Result<Choice, invariant::Error> {
+    ) -> Result<Choice, engine::InvariantError> {
         let window_slope =
             (self.flip_window.is_active() && row.values().len() >= 4096).then_some(params.slope);
         let scan = self.breakpoints.collect_bounded_mut(
@@ -152,7 +152,7 @@ impl Ratio {
         state: &state::State,
         scaling: &scale::Scaling,
         excluded: impl Fn(slot::Var) -> bool,
-    ) -> Result<Choice, invariant::Error> {
+    ) -> Result<Choice, engine::InvariantError> {
         self.flips.clear();
         self.group.clear();
         self.gain = 0.0;
@@ -685,11 +685,13 @@ impl Tally {
 mod tests {
     use proptest::prelude::*;
 
-    use crate::dual::recovery;
-    use crate::dual::{ratio, ratio_breakpoint as breakpoint};
+    use crate::dual::{
+        recovery, {ratio, ratio_breakpoint as breakpoint},
+    };
+    use crate::engine::tolerance;
     use crate::index::Key as _;
     use crate::model::{builder, fixture};
-    use crate::{scale, slot, tolerance};
+    use crate::{scale, slot};
 
     // Any scaling serves: it only says whether a candidate's box is wide, which both walks ask alike.
     fn scaling() -> scale::Scaling {

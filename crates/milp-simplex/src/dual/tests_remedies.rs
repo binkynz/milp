@@ -1,10 +1,13 @@
-use crate::dual::tests as core;
-use crate::dual::{self, iteration, perturbation, pricing, pricing_weight as weight, retry};
-use crate::engine::settings;
+use crate::dual::{
+    self, iteration, perturbation, pricing, pricing_weight as weight, retry, tests as core,
+};
+use crate::engine::{settings, tolerance};
 use crate::index::Key as _;
-use crate::model::{builder, fixture};
-use crate::state::partition;
-use crate::{bound, column, counter, outcome, row, scale, slot, solve, state, tolerance};
+use crate::model::{
+    column, row, {builder, fixture},
+};
+use crate::state::{self, partition};
+use crate::{bound, counter, scale, slot, solve};
 
 fn started() -> perturbation::Perturbation {
     ruled(settings::Raise::default())
@@ -401,7 +404,7 @@ fn unconfirmed_retreats_steering_nonbasics_once_when_strict_check_fails() {
     assert_eq!(
         dual.unconfirmed(&model, &mut state, &scaling, &mut counters, None)
             .unwrap(),
-        Some(outcome::Cause::Numerical(outcome::Trouble::Vertex))
+        Some(solve::Cause::Numerical(solve::Trouble::Vertex))
     );
 
     // If the bound was narrowed away from the built steering bound, it is not retreated.
@@ -430,7 +433,7 @@ fn unconfirmed_retreats_steering_nonbasics_once_when_strict_check_fails() {
         dual2
             .unconfirmed(&model, &mut narrowed, &scaling, &mut counters, None)
             .unwrap(),
-        Some(outcome::Cause::Numerical(outcome::Trouble::Vertex))
+        Some(solve::Cause::Numerical(solve::Trouble::Vertex))
     );
 }
 
@@ -598,7 +601,9 @@ fn severely_underestimated_dse_weight_repicks_leaving_row_up_to_cap() {
         .restore((&[0.001, 1.0, 1.0, 1.0], weight::Provenance::Exact))
         .unwrap();
     let allowance = crate::state::domain::Allowance::Loose(
-        crate::tolerance::Tolerances::default().feasibility.primal,
+        crate::engine::tolerance::Tolerances::default()
+            .feasibility
+            .primal,
     );
     let initial = dual
         .basis

@@ -2,7 +2,8 @@
 //!
 //! Record bound and objective changes on a trail with never-reused stamps, so a popped sibling's mark goes stale instead of aliasing.
 
-use crate::{column, invariant, objective, slot};
+use crate::model::{column, objective};
+use crate::{engine, slot};
 
 /// Errors returned when unwinding or referencing an engine's undo trail.
 #[non_exhaustive]
@@ -22,7 +23,7 @@ pub enum Error {
     },
     /// An internal engine invariant failed while unwinding the trail.
     #[error(transparent)]
-    Invariant(#[from] invariant::Error),
+    Invariant(#[from] engine::InvariantError),
 }
 
 /// A copyable handle to a point in one [`crate::engine::Engine`]'s undo trail.
@@ -103,7 +104,7 @@ impl Trail {
     pub(crate) fn unwind(
         &mut self,
         mark: Mark,
-        mut undo: impl FnMut(Entry) -> Result<(), invariant::Error>,
+        mut undo: impl FnMut(Entry) -> Result<(), engine::InvariantError>,
     ) -> Result<(), Error> {
         let length = self.length(mark)?;
 
@@ -215,8 +216,10 @@ impl Top {
 
 #[cfg(test)]
 mod tests {
+    use crate::engine::{self, trail};
     use crate::index::Key as _;
-    use crate::{column, invariant, slot, trail};
+    use crate::model::column;
+    use crate::slot;
 
     fn entry(slot: u32) -> trail::Entry {
         trail::Entry::Box {
@@ -269,7 +272,7 @@ mod tests {
 
         let failing = trail.unwind(root, |entry| {
             if entry == self::entry(2) {
-                Err(invariant::Error { at: "test" })
+                Err(engine::InvariantError { at: "test" })
             } else {
                 Ok(())
             }

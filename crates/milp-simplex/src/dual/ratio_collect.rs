@@ -8,10 +8,11 @@
 //! - István Maros (2003). A generalized dual phase-2 simplex algorithm. European Journal of Operational Research 149(1):1-16.
 
 use crate::dual::{ratio, ratio_breakpoint as breakpoint};
+use crate::engine::{self, tolerance};
 use crate::index::Key as _;
+use crate::slot;
 use crate::sparse::{bitmap, scattered};
-use crate::state::domain;
-use crate::{invariant, slot, state, tolerance};
+use crate::state::{self, domain};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ThresholdMode {
@@ -70,7 +71,7 @@ impl breakpoint::Breakpoints {
         state: &state::State,
         direction: f64,
         limits: ratio::Limits,
-    ) -> Result<f64, invariant::Error> {
+    ) -> Result<f64, engine::InvariantError> {
         self.clear();
         let mut filter = Filter::new();
         self.scan::<false>(row, state, (direction, limits), &mut filter)?;
@@ -86,7 +87,7 @@ impl breakpoint::Breakpoints {
         state: &state::State,
         direction: f64,
         limits: ratio::Limits,
-    ) -> Result<breakpoint::Scan, invariant::Error> {
+    ) -> Result<breakpoint::Scan, engine::InvariantError> {
         self.clear();
         let mut filter = Filter::new();
         let bounded = row.is_dense_tidy()
@@ -111,7 +112,7 @@ impl breakpoint::Breakpoints {
         direction: f64,
         limits: ratio::Limits,
         rem_slope: f64,
-    ) -> Result<breakpoint::Scan, invariant::Error> {
+    ) -> Result<breakpoint::Scan, engine::InvariantError> {
         self.clear();
         let mut filter = Filter::new();
         let (inner, outer) =
@@ -262,7 +263,7 @@ impl breakpoint::Breakpoints {
         direction: f64,
         limits: ratio::Limits,
         window_slope: Option<f64>,
-    ) -> Result<breakpoint::Scan, invariant::Error> {
+    ) -> Result<breakpoint::Scan, engine::InvariantError> {
         self.clear();
         let mut filter = Filter::new();
         if let Some(slope) = window_slope {
@@ -398,8 +399,8 @@ impl breakpoint::Breakpoints {
         state: &state::State,
         (direction, limits): (f64, ratio::Limits),
         filter: &mut Filter,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "breakpoint::collect",
         };
         let sides = state.partition().side_slice();
@@ -581,8 +582,8 @@ impl breakpoint::Breakpoints {
         (direction, limits): (f64, ratio::Limits),
         fixed: (&bitmap::Bitmap, u32),
         filter: &mut Filter,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "breakpoint::collect",
         };
         let dual_tol = limits.dual();
@@ -657,8 +658,8 @@ impl breakpoint::Breakpoints {
         limits: ratio::Limits,
         (fixed, fixed_count): (&bitmap::Bitmap, u32),
         filter: &mut Filter,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "breakpoint::collect",
         };
         let dual_tol = limits.dual();
@@ -725,13 +726,13 @@ impl breakpoint::Breakpoints {
             (&bitmap::Bitmap, u32),
         ),
         filter: &mut Filter,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         let directed = direction * alpha;
         let side = f64::from(side);
         if side * directed <= 0.0 {
             return Ok(());
         }
-        let missing = invariant::Error {
+        let missing = engine::InvariantError {
             at: "breakpoint::collect",
         };
         let slot = var.slot();

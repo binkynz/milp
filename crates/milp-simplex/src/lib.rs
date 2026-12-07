@@ -11,36 +11,30 @@
 //! - **Floating point steers, exact arithmetic proves.** Primal values, duals, reduced costs, and
 //!   tableau rows are `f64` for steering only. Every safe dual lower bound ([`bound::Safe`]),
 //!   exact reduced cost ([`bound::Reduced`]), cutoff termination
-//!   ([`outcome::Outcome::Cutoff`]), and Farkas infeasibility certificate
-//!   ([`certificate::Farkas`]) is verified in exact multi-precision integer arithmetic
+//!   ([`solve::Outcome::Cutoff`]), and Farkas infeasibility certificate
+//!   ([`bound::certificate::Farkas`]) is verified in exact multi-precision integer arithmetic
 //!   ([`milp_exact::value::Value`]).
-//! - **State-bound proofs.** Every proof carries a [`certificate::Binding`] pairing the
-//!   trail [`trail::Mark`] and row-set [`row::Version`] it holds for. Confirming a
+//! - **State-bound proofs.** Every proof carries a [`bound::certificate::Binding`] pairing the
+//!   trail [`engine::trail::Mark`] and row-set [`model::row::Version`] it holds for. Confirming a
 //!   stale binding via [`engine::Engine::confirm`] returns an error rather than accepting a stale
 //!   bound or certificate.
 //! - **Deterministic pivot budgets.** Solves are budgeted strictly in dual simplex pivots
 //!   ([`solve::Pivots`]), never wall-clock time. Identical models, settings, and call
 //!   sequences produce identical pivot trajectories, counters, and outcomes.
 //! - **Numerical trouble is an outcome, not an error.** Numerical issues surface as
-//!   [`outcome::Outcome::Unsolved`]; `Err(solve::Error::Invariant(_))` signals an internal
+//!   [`solve::Outcome::Unsolved`]; `Err(solve::Error::Invariant(_))` signals an internal
 //!   invariant violation, after which [`engine::Engine::renew`] restores a sound engine state.
 //!
 //! # Module Tour
 //!
 //! | Module | Purpose |
 //! |---|---|
-//! | [`model`] | Typestate [`model::builder::Builder`] and immutable `Arc`-shared [`model::Model`] |
-//! | [`column`](mod@column), [`row`], [`coefficient`], [`term`], [`objective`] | Validated model primitives (`Bounds`, `Steering`, `Range`, `Coefficient`, `Terms`, ids) |
-//! | [`engine`] | Stateful [`engine::Engine`], [`engine::settings::Settings`], and [`engine::rebuilt::Rebuilt`] |
-//! | [`solve`] | [`solve::Request`], deterministic [`solve::Budget`] / [`solve::Pivots`], and [`solve::Bound`] |
-//! | [`outcome`] | [`outcome::Outcome`] (`Optimal`, `Infeasible`, `Cutoff`, `Unsolved`) and [`outcome::Cause`] / [`outcome::Trouble`] |
+//! | [`model`] | [`model::Model`], typestate [`model::builder::Builder`], and primitives ([`model::column`], [`model::row`], [`model::term`], [`model::objective`]) |
+//! | [`engine`] | [`engine::Engine`], [`engine::settings`], [`engine::tolerance`], [`engine::basis`], [`engine::trail`], [`engine::hold`], [`engine::cut`], [`engine::crossover`], [`engine::rebuilt`], and [`engine::InvariantError`] |
+//! | [`solve`] | [`solve::Request`], [`solve::Budget`], [`solve::Outcome`], [`solve::solution`], [`solve::tableau`], and [`solve::ray`] |
+//! | [`bound`] | [`bound::Safe`], [`bound::Reduced`], [`bound::certificate`], [`bound::correction`], [`bound::listing`], [`bound::deferred`], and mutation enums |
 //! | [`presolve`] | Exact `i128` LP presolve reductions and primal postsolve reconstruction |
-//! | [`solution`], [`iterate`], [`tableau`], [`ray`] | Optimal [`solution::View`], stopped [`iterate::Iterate`], cut-separation [`tableau::Tableau`], and exact [`ray::Ray`] edges |
-//! | [`bound`] | Exact [`bound::Safe`] bounds, [`bound::Reduced`] costs, [`bound::correction::Correction`], [`bound::listing::Listing`], [`bound::deferred::Deferred`], and mutation enums |
-//! | [`certificate`] | Exact [`certificate::Farkas`] infeasibility proofs, [`certificate::Binding`], and confirmation errors |
-//! | [`milp_exact`] | 384-bit rational [`milp_exact::value::Value`] with exact rounding (`ceil`, `floor`, `exceeds`, `steps_within`) |
-//! | [`basis`], [`hot`], [`trail`], [`cut`] | 2-bit [`basis::Snapshot`], single-slot [`hot::Hold`], undo [`trail::Mark`], and cut batch accounting |
-//! | [`tolerance`], [`counter`], [`crossover`], [`invariant`] | Scaled-space [`tolerance::Tolerances`], deterministic [`counter::Counters`] & [`counter::diagnostics::Diagnostics`], opaque [`crossover::EngineSnapshot`], and [`invariant::Error`] |
+//! | [`counter`] | Deterministic [`counter::Counters`] and non-steering [`counter::diagnostics::Diagnostics`] |
 //!
 //! # Quick Start
 //!
@@ -48,8 +42,8 @@
 //! use std::sync::Arc;
 //!
 //! use milp_simplex::engine::{self, settings};
-//! use milp_simplex::model::builder;
-//! use milp_simplex::{bound, column, outcome, row, solve, term};
+//! use milp_simplex::model::{builder, column, row, term};
+//! use milp_simplex::{bound, solve};
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     // min 3x + 2y subject to x + y >= 4, with x, y in [0, 10]
@@ -66,7 +60,7 @@
 //!     let request = solve::Request::new(solve::Budget::new(solve::Pivots::new(1_000)));
 //!
 //!     match engine.solve(request)? {
-//!         outcome::Outcome::Optimal(view) => {
+//!         solve::Outcome::Optimal(view) => {
 //!             let proven = view.safe()?.and_then(|safe| safe.value().ceil());
 //!             assert_eq!(proven, Some(8));
 //!         }
@@ -80,7 +74,7 @@
 //!         bound::Tightened::Applied
 //!     );
 //!     match engine.solve(request)? {
-//!         outcome::Outcome::Optimal(view) => {
+//!         solve::Outcome::Optimal(view) => {
 //!             let proven = view.safe()?.and_then(|safe| safe.value().ceil());
 //!             assert_eq!(proven, Some(11));
 //!         }
@@ -94,31 +88,14 @@
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-pub mod basis;
 pub mod bound;
-pub mod certificate;
-pub mod coefficient;
-pub mod column;
 pub mod counter;
-pub mod crossover;
-pub mod cut;
 pub mod engine;
-pub mod hot;
-pub(crate) use milp_core::index;
-pub mod invariant;
-pub mod iterate;
 pub mod model;
-pub mod objective;
-pub mod outcome;
 pub mod presolve;
-pub mod ray;
-pub mod row;
-pub mod solution;
 pub mod solve;
-pub mod tableau;
-pub mod term;
-pub mod tolerance;
-pub mod trail;
+
+pub(crate) use milp_core::index;
 
 pub(crate) mod dual;
 pub(crate) mod factor;

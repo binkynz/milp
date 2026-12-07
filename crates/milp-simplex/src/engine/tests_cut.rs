@@ -2,16 +2,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::dual::{self, fault, inverse};
-use crate::engine::{self, run, settings, tests};
+use crate::engine::{self, basis, cut, hold, run, settings, tests};
 use crate::index::Key as _;
-use crate::model::{builder, fixture, generator};
-use crate::{
-    basis, bound, column, counter, cut, factor, hot, objective, outcome, row, slot, solve,
+use crate::model::{
+    column, objective, row, {builder, fixture, generator},
 };
+use crate::{bound, counter, factor, slot, solve};
 
 fn objective(engine: &mut engine::Engine) -> f64 {
     match engine.solve(tests::request(None)).unwrap() {
-        outcome::Outcome::Optimal(view) => view.objective(),
+        solve::Outcome::Optimal(view) => view.objective(),
         other => panic!("{other:?}"),
     }
 }
@@ -201,7 +201,7 @@ fn a_hold_taken_before_a_cut_is_stale() {
 
     cut(&mut engine);
 
-    assert_eq!(engine.resume(&hold), Err(hot::Error::Stale));
+    assert_eq!(engine.resume(&hold), Err(hold::Error::Stale));
     assert_eq!(objective(&mut engine), 8.0);
 }
 
@@ -223,8 +223,8 @@ fn a_cut_is_charged_to_the_next_solve() {
     assert!(
         matches!(
             outcome,
-            outcome::Outcome::Unsolved(outcome::Unsolved {
-                cause: outcome::Cause::Budget,
+            solve::Outcome::Unsolved(solve::Unsolved {
+                cause: solve::Cause::Budget,
                 ..
             })
         ),
@@ -265,14 +265,14 @@ fn wide_with_cut(sign: i64) -> engine::Engine {
 #[test]
 fn a_cut_on_a_wide_lp_holds_its_vertex_to_the_strict_tolerance() {
     match wide_with_cut(1).solve(tests::request(None)).unwrap() {
-        outcome::Outcome::Optimal(view) => {
+        solve::Outcome::Optimal(view) => {
             assert_eq!(view.value(column::Id::new(2)), Some(1.0 / 256.0));
         }
         other => panic!("{other:?}"),
     }
     assert!(matches!(
         wide_with_cut(-1).solve(tests::request(None)).unwrap(),
-        outcome::Outcome::Infeasible(_)
+        solve::Outcome::Infeasible(_)
     ));
 }
 
@@ -321,9 +321,9 @@ fn request(pivots: u32) -> solve::Request {
     }
 }
 
-fn unsolved(outcome: outcome::Outcome<'_>) -> outcome::Unsolved {
+fn unsolved(outcome: solve::Outcome<'_>) -> solve::Unsolved {
     match outcome {
-        outcome::Outcome::Unsolved(unsolved) => unsolved,
+        solve::Outcome::Unsolved(unsolved) => unsolved,
         other => panic!("{other:?}"),
     }
 }
@@ -338,7 +338,7 @@ fn a_capped_retry_keeps_the_rejected_optimums_bound_when_it_is_the_larger() {
     let mut engine = steered();
     let mark = engine.mark();
     let first = unsolved(engine.solve(request(2)).unwrap());
-    assert_eq!(first.cause, outcome::Cause::Budget);
+    assert_eq!(first.cause, solve::Cause::Budget);
     assert!(engine.dual.retrying());
     let rejected = engine.dual.held(engine.binding()).unwrap();
     assert_eq!(rejected.approximate(), -80.0);
@@ -352,10 +352,7 @@ fn a_capped_retry_keeps_the_rejected_optimums_bound_when_it_is_the_larger() {
         .set_dual(slot::Row::from_slot(0), -1.0)
         .unwrap();
     let capped = unsolved(engine.solve(request(u32::MAX)).unwrap());
-    assert_eq!(
-        capped.cause,
-        outcome::Cause::Numerical(outcome::Trouble::Dual)
-    );
+    assert_eq!(capped.cause, solve::Cause::Numerical(solve::Trouble::Dual));
     assert_eq!(capped.bound.map(|safe| safe.value()), Some(rejected));
     assert!(engine.multipliers().is_none());
     assert!(engine.correction().is_none());
@@ -455,7 +452,7 @@ fn ended(
 
     loop {
         match engine.solve(chunk(pivots, cutoff(unsolved))).unwrap() {
-            outcome::Outcome::Optimal(view) => {
+            solve::Outcome::Optimal(view) => {
                 let bits = view
                     .values()
                     .map(|(_, value)| value.to_bits())
@@ -463,11 +460,11 @@ fn ended(
                     .collect();
                 return (Ended::Optimal(bits), engine.counters(), unsolved);
             }
-            outcome::Outcome::Cutoff(bound) => {
+            solve::Outcome::Cutoff(bound) => {
                 return (Ended::Cutoff(bound), engine.counters(), unsolved);
             }
-            outcome::Outcome::Unsolved(outcome::Unsolved {
-                cause: outcome::Cause::Budget,
+            solve::Outcome::Unsolved(solve::Unsolved {
+                cause: solve::Cause::Budget,
                 ..
             }) => {
                 assert_eq!(engine.continuation(), run::Continuation::Continuing);
@@ -489,7 +486,7 @@ fn unchunked(mut counters: counter::Counters, unsolved: u64, pass: u64) -> count
 // The optimum's objective under the price.
 fn optimum() -> f64 {
     match engine().solve(chunk(u32::MAX, None)).unwrap() {
-        outcome::Outcome::Optimal(view) => view.objective(),
+        solve::Outcome::Optimal(view) => view.objective(),
         other => panic!("{other:?}"),
     }
 }
@@ -563,7 +560,7 @@ fn stopped() -> engine::Engine {
 
     assert!(matches!(
         engine.solve(chunk(4, None)).unwrap(),
-        outcome::Outcome::Unsolved(_)
+        solve::Outcome::Unsolved(_)
     ));
     assert_eq!(engine.continuation(), run::Continuation::Continuing);
     engine
@@ -605,7 +602,10 @@ fn the_continuation_ends_with_any_change() {
         },
         |engine, column| {
             engine
-                .append_row(fixture::terms([(column, 1)]), crate::row::Range::AtMost(1))
+                .append_row(
+                    fixture::terms([(column, 1)]),
+                    crate::model::row::Range::AtMost(1),
+                )
                 .unwrap();
         },
     ];
@@ -629,7 +629,7 @@ fn a_solve_stopped_under_one_objective_finishes_under_the_next() {
     fresh.activate(objective::Id::new(1)).unwrap();
 
     let objective = |engine: &mut engine::Engine| match engine.solve(chunk(u32::MAX, None)) {
-        Ok(outcome::Outcome::Optimal(view)) => view.objective(),
+        Ok(solve::Outcome::Optimal(view)) => view.objective(),
         other => panic!("{other:?}"),
     };
     let (ours, theirs) = (objective(&mut switched), objective(&mut fresh));
@@ -645,7 +645,7 @@ fn an_optimum_leaves_nothing_to_continue() {
 
     assert!(matches!(
         engine.solve(chunk(u32::MAX, None)).unwrap(),
-        outcome::Outcome::Optimal(_)
+        solve::Outcome::Optimal(_)
     ));
 
     assert_eq!(engine.continuation(), run::Continuation::Fresh);
@@ -671,7 +671,7 @@ fn pre_cancelled_solve_leaves_basis_intact_and_recovers_exact_optimum() {
 
     let mut reference = engine::Engine::new(Arc::clone(&model), settings::Settings::default());
     let expected_value = match reference.solve(full_request()).unwrap() {
-        outcome::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
+        solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
         other => panic!("expected optimal reference, got {other:?}"),
     };
 
@@ -684,8 +684,8 @@ fn pre_cancelled_solve_leaves_basis_intact_and_recovers_exact_optimum() {
         .unwrap();
     assert!(matches!(
         outcome,
-        outcome::Outcome::Unsolved(outcome::Unsolved {
-            cause: outcome::Cause::Cancelled,
+        solve::Outcome::Unsolved(solve::Unsolved {
+            cause: solve::Cause::Cancelled,
             bound: None,
         })
     ));
@@ -698,7 +698,7 @@ fn pre_cancelled_solve_leaves_basis_intact_and_recovers_exact_optimum() {
 
     flag.store(false, Ordering::Relaxed);
     let recovered = match engine.solve(full_request()).unwrap() {
-        outcome::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
+        solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
         other => panic!("expected optimal after clearing cancel, got {other:?}"),
     };
     assert_eq!(recovered, expected_value);
@@ -715,8 +715,8 @@ fn pre_cancelled_solve_leaves_basis_intact_and_recovers_exact_optimum() {
     let stopped = chunked.solve(budget_req).unwrap();
     assert!(matches!(
         stopped,
-        outcome::Outcome::Unsolved(outcome::Unsolved {
-            cause: outcome::Cause::Budget,
+        solve::Outcome::Unsolved(solve::Unsolved {
+            cause: solve::Cause::Budget,
             ..
         })
     ));
@@ -727,8 +727,8 @@ fn pre_cancelled_solve_leaves_basis_intact_and_recovers_exact_optimum() {
         .unwrap();
     assert!(matches!(
         cancelled,
-        outcome::Outcome::Unsolved(outcome::Unsolved {
-            cause: outcome::Cause::Cancelled,
+        solve::Outcome::Unsolved(solve::Unsolved {
+            cause: solve::Cause::Cancelled,
             bound: None,
         })
     ));
@@ -738,7 +738,7 @@ fn pre_cancelled_solve_leaves_basis_intact_and_recovers_exact_optimum() {
 
     flag.store(false, Ordering::Relaxed);
     let recovered_chunked = match chunked.solve(full_request()).unwrap() {
-        outcome::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
+        solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
         other => panic!("expected optimal after chunked cancel, got {other:?}"),
     };
     assert_eq!(recovered_chunked, expected_value);
@@ -754,7 +754,7 @@ fn mid_factorisation_cancellation_invalidates_lu_and_recovers_on_next_solve() {
 
     let mut reference = engine::Engine::new(Arc::clone(&model), settings::Settings::default());
     let expected_value = match reference.solve(full_request()).unwrap() {
-        outcome::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
+        solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
         other => panic!("expected optimal reference, got {other:?}"),
     };
 
@@ -806,7 +806,7 @@ fn mid_factorisation_cancellation_invalidates_lu_and_recovers_on_next_solve() {
     // Subsequent solve must detect Status::Unfactored, refactorize from state.basic(), and
     // converge to the exact optimum.
     let recovered = match engine.solve(full_request()).unwrap() {
-        outcome::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
+        solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
         other => panic!("expected optimal after LU invalidation, got {other:?}"),
     };
     assert_eq!(engine.dual().inverse().status(), inverse::Status::Factored);
@@ -822,7 +822,7 @@ fn mid_solve_cancellation_in_dual_iterate_and_crashed_zero_pivot_cancel_recover(
             let mut reference =
                 engine::Engine::new(Arc::clone(&model), settings::Settings::default());
             let val = match reference.solve(full_request()).unwrap() {
-                outcome::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
+                solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
                 _ => return None,
             };
             (reference.counters().pivots >= 80).then_some((model, val))
@@ -839,8 +839,8 @@ fn mid_solve_cancellation_in_dual_iterate_and_crashed_zero_pivot_cancel_recover(
         .unwrap();
     assert!(matches!(
         outcome,
-        outcome::Outcome::Unsolved(outcome::Unsolved {
-            cause: outcome::Cause::Cancelled,
+        solve::Outcome::Unsolved(solve::Unsolved {
+            cause: solve::Cause::Cancelled,
             bound: None,
         })
     ));
@@ -851,7 +851,7 @@ fn mid_solve_cancellation_in_dual_iterate_and_crashed_zero_pivot_cancel_recover(
 
     flag.store(false, Ordering::Relaxed);
     let recovered = match engine.solve(full_request()).unwrap() {
-        outcome::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
+        solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
         other => panic!("expected optimal after mid-solve cancel, got {other:?}"),
     };
     assert_eq!(recovered, expected_value);
@@ -873,8 +873,8 @@ fn mid_solve_cancellation_in_dual_iterate_and_crashed_zero_pivot_cancel_recover(
         .unwrap();
     assert!(matches!(
         pre,
-        outcome::Outcome::Unsolved(outcome::Unsolved {
-            cause: outcome::Cause::Cancelled,
+        solve::Outcome::Unsolved(solve::Unsolved {
+            cause: solve::Cause::Cancelled,
             bound: None,
         })
     ));
@@ -893,7 +893,7 @@ fn mid_solve_cancellation_in_dual_iterate_and_crashed_zero_pivot_cancel_recover(
         .fault_mut()
         .singular = fault::Singular { after: 0, count: 1 };
     let recovered_crashed = match crashed.solve(full_request()).unwrap() {
-        outcome::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
+        solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
         other => panic!("expected slack fallback optimal, got {other:?}"),
     };
     assert_eq!(recovered_crashed, expected_value);

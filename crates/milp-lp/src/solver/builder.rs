@@ -5,7 +5,7 @@ use std::fmt;
 
 use milp_core::{domain, raw};
 use milp_exact::{decimal, number};
-use milp_simplex::row as simplex_row;
+use milp_simplex::model::row as simplex_row;
 
 use crate::solver;
 use crate::solver::{rebuild, row_scale};

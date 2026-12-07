@@ -7,10 +7,10 @@
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 //! - István Maros (2003). Computational Techniques of the Simplex Method. International Series in Operations Research & Management Science 61. Kluwer, Boston.
 
-use crate::index::Key as _;
+use crate::index::{self, Key as _};
 use crate::sparse::scattered;
 use crate::state::{cost, domain, partition};
-use crate::{counter, index, invariant, scale, slot};
+use crate::{counter, engine, scale, slot};
 
 // Row duals y and reduced costs d, both under the working costs. An entry of a pivot row below
 // the pivot tolerance is no ratio-test candidate, yet the dual step still moves its d_j, by as much
@@ -68,8 +68,8 @@ impl Price {
         self.d.values()
     }
 
-    pub(crate) fn reduced(&self, var: slot::Var) -> Result<f64, invariant::Error> {
-        self.d.get(var).copied().ok_or(invariant::Error {
+    pub(crate) fn reduced(&self, var: slot::Var) -> Result<f64, engine::InvariantError> {
+        self.d.get(var).copied().ok_or(engine::InvariantError {
             at: "price::reduced",
         })
     }
@@ -78,8 +78,8 @@ impl Price {
         &mut self,
         var: slot::Var,
         value: f64,
-    ) -> Result<(), invariant::Error> {
-        *self.d.get_mut(var).ok_or(invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        *self.d.get_mut(var).ok_or(engine::InvariantError {
             at: "price::set_reduced",
         })? = value;
         Ok(())
@@ -87,8 +87,12 @@ impl Price {
 
     // A dual set apart from the factor, for a test that needs an iterate of a given bound.
     #[cfg(test)]
-    pub(crate) fn set_dual(&mut self, row: slot::Row, value: f64) -> Result<(), invariant::Error> {
-        *self.y.get_mut(row).ok_or(invariant::Error {
+    pub(crate) fn set_dual(
+        &mut self,
+        row: slot::Row,
+        value: f64,
+    ) -> Result<(), engine::InvariantError> {
+        *self.y.get_mut(row).ok_or(engine::InvariantError {
             at: "price::set_dual",
         })? = value;
         Ok(())
@@ -98,8 +102,8 @@ impl Price {
         &mut self,
         var: slot::Var,
         delta: f64,
-    ) -> Result<(), invariant::Error> {
-        *self.d.get_mut(var).ok_or(invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        *self.d.get_mut(var).ok_or(engine::InvariantError {
             at: "price::add_reduced",
         })? += delta;
         Ok(())
@@ -114,8 +118,8 @@ impl Price {
         scaling: &scale::Scaling,
         costs: &cost::Costs,
         partition: &partition::Partition,
-    ) -> Result<f64, invariant::Error> {
-        let missing = invariant::Error { at: "price::load" };
+    ) -> Result<f64, engine::InvariantError> {
+        let missing = engine::InvariantError { at: "price::load" };
         self.crossed.clear();
 
         let solved_values = solved.values();
@@ -195,8 +199,8 @@ impl Price {
         leaving: slot::Var,
         partition: &partition::Partition,
         tolerance: f64,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error { at: "price::step" };
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError { at: "price::step" };
         if theta == 0.0 {
             return self.set_reduced(leaving, -theta);
         }
@@ -457,7 +461,7 @@ impl Price {
         &self,
         var: slot::Var,
         partition: &partition::Partition,
-    ) -> Result<bool, invariant::Error> {
+    ) -> Result<bool, engine::InvariantError> {
         let d = self.reduced(var)?;
 
         Ok(match partition.status(var)? {
@@ -475,7 +479,7 @@ impl Price {
         partition: &partition::Partition,
         domain: &domain::Domain,
         tolerance: f64,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         if self.crossed.is_empty() {
             return Ok(());
         }
@@ -505,7 +509,7 @@ impl Price {
         partition: &partition::Partition,
         domain: &domain::Domain,
         tolerance: f64,
-    ) -> Result<bool, invariant::Error> {
+    ) -> Result<bool, engine::InvariantError> {
         for &var in &self.crossed {
             if self.beyond(var, partition, domain, tolerance)? {
                 return Ok(true);
@@ -522,11 +526,11 @@ impl Price {
         partition: &partition::Partition,
         domain: &domain::Domain,
         tolerance: f64,
-    ) -> Result<counter::Pass, invariant::Error> {
+    ) -> Result<counter::Pass, engine::InvariantError> {
         for slot in 0..partition.vars() {
             let var = slot::Var::from_slot(slot);
             if self.beyond(var, partition, domain, tolerance)? && !self.crossed.contains(&var) {
-                return Err(invariant::Error {
+                return Err(engine::InvariantError {
                     at: "price::ensure_feasible",
                 });
             }
@@ -541,7 +545,7 @@ impl Price {
         partition: &partition::Partition,
         domain: &domain::Domain,
         tolerance: f64,
-    ) -> Result<bool, invariant::Error> {
+    ) -> Result<bool, engine::InvariantError> {
         let infeasible = match partition.status(var)? {
             partition::Status::Lower => self.reduced(var)? < -tolerance,
             partition::Status::Upper => self.reduced(var)? > tolerance,

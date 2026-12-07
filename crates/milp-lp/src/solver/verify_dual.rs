@@ -4,7 +4,7 @@ use num_bigint::BigInt;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_exact::number;
-use milp_simplex::basis as simplex_basis;
+use milp_simplex::engine::basis as simplex_basis;
 
 use crate::solver::verify;
 

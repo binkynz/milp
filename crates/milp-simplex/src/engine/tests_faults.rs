@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
 use crate::dual::{fault, inverse};
-use crate::engine::{self, settings, tests};
-use crate::model::{builder, fixture, generator};
-use crate::{bound, column, counter, cut, model, outcome, row, solve, term, tolerance};
+use crate::engine::{self, cut, settings, tests, tolerance};
+use crate::model::{
+    self, column, row, term, {builder, fixture, generator},
+};
+use crate::{bound, counter, solve};
 
 const BUDGET: solve::Budget = solve::Budget {
     pivots: solve::Pivots::new(100_000),
@@ -71,7 +73,7 @@ fn engine(model: &Arc<model::Model>) -> engine::Engine {
     engine::Engine::new(Arc::clone(model), settings::Settings::default())
 }
 
-fn solve(engine: &mut engine::Engine) -> outcome::Outcome<'_> {
+fn solve(engine: &mut engine::Engine) -> solve::Outcome<'_> {
     engine
         .solve(solve::Request {
             budget: BUDGET,
@@ -83,7 +85,7 @@ fn solve(engine: &mut engine::Engine) -> outcome::Outcome<'_> {
 
 fn optimum(engine: &mut engine::Engine) -> f64 {
     match solve(engine) {
-        outcome::Outcome::Optimal(view) => view.objective(),
+        solve::Outcome::Optimal(view) => view.objective(),
         other => panic!("{other:?}"),
     }
 }
@@ -91,7 +93,7 @@ fn optimum(engine: &mut engine::Engine) -> f64 {
 // The columns the optimum buys, each closed to zero, so the next solve must pivot.
 fn close_bought(engine: &mut engine::Engine, columns: &[column::Id]) {
     let bought: Vec<column::Id> = match solve(engine) {
-        outcome::Outcome::Optimal(view) => columns
+        solve::Outcome::Optimal(view) => columns
             .iter()
             .copied()
             .filter(|&column| view.value(column).unwrap() > 0.5)
@@ -238,8 +240,8 @@ fn singular_refactorisations_that_keep_coming_end_the_solve_as_singular() {
     assert!(
         matches!(
             outcome,
-            outcome::Outcome::Unsolved(outcome::Unsolved {
-                cause: outcome::Cause::Numerical(outcome::Trouble::Singular),
+            solve::Outcome::Unsolved(solve::Unsolved {
+                cause: solve::Cause::Numerical(solve::Trouble::Singular),
                 ..
             })
         ),
@@ -277,8 +279,8 @@ fn a_pivot_mismatch_at_the_last_lu_threshold_ends_the_solve_as_pivot_instability
     assert!(
         matches!(
             outcome,
-            outcome::Outcome::Unsolved(outcome::Unsolved {
-                cause: outcome::Cause::Numerical(outcome::Trouble::PivotInstability),
+            solve::Outcome::Unsolved(solve::Unsolved {
+                cause: solve::Cause::Numerical(solve::Trouble::PivotInstability),
                 ..
             })
         ),
@@ -296,11 +298,11 @@ fn a_pivot_mismatch_at_the_last_lu_threshold_ends_the_solve_as_pivot_instability
     );
 }
 
-fn ends(outcome: &outcome::Outcome<'_>, trouble: outcome::Trouble) -> bool {
+fn ends(outcome: &solve::Outcome<'_>, trouble: solve::Trouble) -> bool {
     matches!(
         outcome,
-        outcome::Outcome::Unsolved(outcome::Unsolved {
-            cause: outcome::Cause::Numerical(found),
+        solve::Outcome::Unsolved(solve::Unsolved {
+            cause: solve::Cause::Numerical(found),
             ..
         }) if *found == trouble
     )
@@ -331,7 +333,7 @@ fn every_solve_climbs_the_lu_thresholds_from_the_first() {
         let before = ours.counters().search.rejected_pivots;
         let outcome = solve(&mut ours);
         assert!(
-            ends(&outcome, outcome::Trouble::PivotInstability),
+            ends(&outcome, solve::Trouble::PivotInstability),
             "{outcome:?}"
         );
         rejected.push(ours.counters().search.rejected_pivots - before);
@@ -391,7 +393,7 @@ fn solve_errors_leave_the_mismatch_budget_whole() {
     let outcome = solve(&mut ours);
 
     assert!(
-        ends(&outcome, outcome::Trouble::PivotInstability),
+        ends(&outcome, solve::Trouble::PivotInstability),
         "{outcome:?}"
     );
     let counters = ours.counters();
@@ -416,7 +418,7 @@ fn residuals_failing_at_the_last_lu_threshold_end_the_solve_as_residual() {
     });
     let outcome = solve(&mut ours);
 
-    assert!(ends(&outcome, outcome::Trouble::Residual), "{outcome:?}");
+    assert!(ends(&outcome, solve::Trouble::Residual), "{outcome:?}");
     let (threshold, _, _) = inverse(&mut ours).ladder();
     let counters = ours.counters();
     assert_eq!(threshold, last_threshold(), "{}", report(&counters));
@@ -474,7 +476,7 @@ fn appended(mut counters: crate::counter::Counters) -> crate::counter::Counters 
     counters
 }
 
-fn following(version: crate::row::Version, count: u32) -> crate::row::Version {
+fn following(version: crate::model::row::Version, count: u32) -> crate::model::row::Version {
     (0..count).fold(version, |version, _| version.following())
 }
 
@@ -490,18 +492,14 @@ fn bits(engine: &engine::Engine) -> Vec<u64> {
 }
 
 // What an outcome says, its objective's bits and its bounds, and whether the budget stopped it.
-fn summary(outcome: outcome::Outcome<'_>) -> (String, bool) {
+fn summary(outcome: solve::Outcome<'_>) -> (String, bool) {
     match outcome {
-        outcome::Outcome::Optimal(view) => {
-            (format!("optimal {}", view.objective().to_bits()), false)
-        }
-        outcome::Outcome::Infeasible(farkas) => {
-            (format!("infeasible {:?}", farkas.margin()), false)
-        }
-        outcome::Outcome::Cutoff(safe) => (format!("cutoff {safe:?}"), false),
-        outcome::Outcome::Unsolved(unsolved) => (
+        solve::Outcome::Optimal(view) => (format!("optimal {}", view.objective().to_bits()), false),
+        solve::Outcome::Infeasible(farkas) => (format!("infeasible {:?}", farkas.margin()), false),
+        solve::Outcome::Cutoff(safe) => (format!("cutoff {safe:?}"), false),
+        solve::Outcome::Unsolved(unsolved) => (
             format!("unsolved {unsolved:?}"),
-            unsolved.cause == outcome::Cause::Budget,
+            unsolved.cause == solve::Cause::Budget,
         ),
     }
 }
@@ -638,7 +636,7 @@ fn a_batch_charged_as_rows_counts_a_refactorisation_a_row() {
     let mut engine = tests::choose_three();
     assert!(matches!(
         engine.solve(chunk(1_000)).unwrap(),
-        outcome::Outcome::Optimal(_)
+        solve::Outcome::Optimal(_)
     ));
     let (version, cuts) = (engine.version(), engine.counters().rebuilds.routine.cut);
     let [first, second, third] = [0, 1, 2].map(column::Id::new);

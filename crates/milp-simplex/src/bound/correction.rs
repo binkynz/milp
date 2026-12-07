@@ -9,13 +9,14 @@
 use milp_exact::{integer, value, vast, wide};
 
 use crate::bound::{effort, evaluation, kernel, listing, peeling};
-use crate::index::Key as _;
-use crate::{column, index, model, row, slot, state};
+use crate::index::{self, Key as _};
+use crate::model::{self, column, row};
+use crate::{slot, state};
 
 /// Exact non-zero row multipliers in model units behind a corrected or shifted safe dual bound.
 ///
 /// Each [`value::Value`] is individually reduced to lowest terms. Returned by
-/// [`crate::solution::View::safe_correction`], [`crate::engine::Engine::correction`],
+/// [`crate::solve::solution::View::safe_correction`], [`crate::engine::Engine::correction`],
 /// [`crate::engine::Engine::safe_bound_corrected`], and [`crate::engine::Engine::root_multipliers`].
 #[must_use]
 #[derive(Clone, Debug, PartialEq, Eq)]

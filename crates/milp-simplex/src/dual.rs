@@ -42,10 +42,10 @@ pub(crate) mod workspace;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::counter::diagnostics as counter_diag;
-use crate::engine::settings;
+use crate::counter::{self, diagnostics as counter_diag};
+use crate::engine::{self, cut, settings};
 use crate::sparse::scattered;
-use crate::{counter, cut, invariant, outcome, scale, slot, solve, state};
+use crate::{scale, slot, solve, state};
 
 #[inline]
 fn cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -190,11 +190,14 @@ impl Dual {
         self.session.debt.owe(owed.settle());
     }
 
-    pub(crate) fn crossover_snapshot(&self) -> crate::crossover::EngineSnapshot {
+    pub(crate) fn crossover_snapshot(&self) -> crate::engine::crossover::EngineSnapshot {
         self.basis.crossover_snapshot()
     }
 
-    pub(crate) fn restore_crossover(&mut self, snapshot: &crate::crossover::EngineSnapshot) {
+    pub(crate) fn restore_crossover(
+        &mut self,
+        snapshot: &crate::engine::crossover::EngineSnapshot,
+    ) {
         self.basis.restore_crossover(snapshot);
     }
 
@@ -275,7 +278,7 @@ impl Dual {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         cancel: Option<&AtomicBool>,
-    ) -> Result<StartOutcome, invariant::Error> {
+    ) -> Result<StartOutcome, engine::InvariantError> {
         if cancelled(cancel) {
             return Ok(StartOutcome::Cancelled);
         }
@@ -352,8 +355,8 @@ impl Dual {
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
-        carried: Option<&crate::basis::Carried>,
-    ) -> Result<(), invariant::Error> {
+        carried: Option<&crate::engine::basis::Carried>,
+    ) -> Result<(), engine::InvariantError> {
         self.session.start_basis = session::StartBasis::Slack;
         self.session
             .debt
@@ -367,7 +370,7 @@ impl Dual {
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.session
             .debt
             .owe(self.basis.append(state, scaling, counters)?);
@@ -385,7 +388,7 @@ impl Dual {
         counters: &mut counter::Counters,
         (count, nonzeros): (u32, u64),
         charge: cut::Charge,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.session.debt.owe(self.basis.extend(
             state,
             scaling,
@@ -404,7 +407,7 @@ impl Dual {
         &mut self,
         state: &mut state::State,
         scaling: &scale::Scaling,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.basis.distrust();
         if self.basis.inverse().status() == inverse::Status::Unfactored {
             return Ok(());
@@ -457,7 +460,7 @@ impl Dual {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         cancel: Option<&AtomicBool>,
-    ) -> Result<iteration::Exit, invariant::Error> {
+    ) -> Result<iteration::Exit, engine::InvariantError> {
         let before = counters.pivots;
         let exit = self.pivots(state, scaling, counters, before, cancel)?;
         self.session.retry = self
@@ -486,7 +489,7 @@ impl Dual {
         counters: &mut counter::Counters,
         before: u64,
         cancel: Option<&AtomicBool>,
-    ) -> Result<iteration::Exit, invariant::Error> {
+    ) -> Result<iteration::Exit, engine::InvariantError> {
         let allowance = self
             .session
             .strictness
@@ -519,7 +522,7 @@ impl Dual {
                 .retry
                 .capped(counters.pivots.saturating_sub(before))
             {
-                return Ok(iteration::Exit::Trouble(outcome::Trouble::Dual));
+                return Ok(iteration::Exit::Trouble(solve::Trouble::Dual));
             }
             let renewed = self.basis.pivoting().renew()?;
             self.step.budget.charge(renewed);
@@ -545,7 +548,7 @@ impl Dual {
 
             // Only a non-finite x_B has a non-finite violation, and no pivot can repair it.
             if !leaving.infeasibility.is_finite() {
-                return Ok(iteration::Exit::Trouble(outcome::Trouble::Residual));
+                return Ok(iteration::Exit::Trouble(solve::Trouble::Residual));
             }
 
             let exit = self

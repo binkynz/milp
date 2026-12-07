@@ -1,10 +1,10 @@
 //! Store exact integer and scaled variable boxes beside per-variable strict primal allowances and deactivate rows by widening their logical's box to the activity range so rows leave without renumbering.
 
-use crate::index::Key as _;
-use crate::model::activity;
+use crate::index::{self, Key as _};
+use crate::model::{self, activity, column, row};
 use crate::sparse::bitmap;
 use crate::state::partition;
-use crate::{column, index, invariant, model, row, scale, slot};
+use crate::{engine, scale, slot};
 
 // Each variable's box in model units, and the same box in the scaled units the iterations use.
 #[derive(Clone, Debug, PartialEq)]
@@ -110,15 +110,15 @@ impl Domain {
         self.strict.values()
     }
 
-    pub(crate) fn get(&self, var: slot::Var) -> Result<(f64, f64), invariant::Error> {
+    pub(crate) fn get(&self, var: slot::Var) -> Result<(f64, f64), engine::InvariantError> {
         self.scaled
             .get(var)
             .map(|scaled| (scaled.lower, scaled.upper))
-            .ok_or(invariant::Error { at: "domain::get" })
+            .ok_or(engine::InvariantError { at: "domain::get" })
     }
 
-    pub(crate) fn bounds(&self, var: slot::Var) -> Result<column::Bounds, invariant::Error> {
-        self.boxes.get(var).copied().ok_or(invariant::Error {
+    pub(crate) fn bounds(&self, var: slot::Var) -> Result<column::Bounds, engine::InvariantError> {
+        self.boxes.get(var).copied().ok_or(engine::InvariantError {
             at: "domain::bounds",
         })
     }
@@ -130,8 +130,8 @@ impl Domain {
         var: slot::Var,
         bounds: column::Bounds,
         factor: f64,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error { at: "domain::set" };
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError { at: "domain::set" };
         let (low, high) = (bounds.lower(), bounds.upper());
 
         *self.boxes.get_mut(var).ok_or(missing)? = bounds;
@@ -175,7 +175,7 @@ impl Domain {
         var
     }
 
-    pub(crate) fn fixed(&self, var: slot::Var) -> Result<bool, invariant::Error> {
+    pub(crate) fn fixed(&self, var: slot::Var) -> Result<bool, engine::InvariantError> {
         let (lower, upper) = self.get(var)?;
 
         Ok(lower == upper)
@@ -186,7 +186,7 @@ impl Domain {
         &self,
         var: slot::Var,
         status: partition::Status,
-    ) -> Result<Option<f64>, invariant::Error> {
+    ) -> Result<Option<f64>, engine::InvariantError> {
         let (lower, upper) = self.get(var)?;
 
         Ok(match status {
@@ -215,18 +215,22 @@ impl Domain {
         var: slot::Var,
         value: f64,
         allowance: Allowance,
-    ) -> Result<f64, invariant::Error> {
+    ) -> Result<f64, engine::InvariantError> {
         let &bounds = self
             .scaled
             .get(var)
-            .ok_or(invariant::Error { at: "domain::get" })?;
+            .ok_or(engine::InvariantError { at: "domain::get" })?;
         let tolerance = match allowance {
             Allowance::Loose(tolerance) => tolerance,
             Allowance::Strict(tolerance) => {
                 tolerance
-                    * self.strict.get(var).copied().ok_or(invariant::Error {
-                        at: "domain::violation",
-                    })?
+                    * self
+                        .strict
+                        .get(var)
+                        .copied()
+                        .ok_or(engine::InvariantError {
+                            at: "domain::violation",
+                        })?
             }
         };
 
@@ -238,13 +242,13 @@ impl Domain {
         &self,
         var: slot::Var,
         status: partition::Status,
-    ) -> Result<f64, invariant::Error> {
+    ) -> Result<f64, engine::InvariantError> {
         let (lower, upper) = self.get(var)?;
 
         match status {
             partition::Status::Lower => Ok(upper - lower),
             partition::Status::Upper => Ok(lower - upper),
-            partition::Status::Basic(_) => Err(invariant::Error {
+            partition::Status::Basic(_) => Err(engine::InvariantError {
                 at: "domain::flip on a basic",
             }),
         }
@@ -255,7 +259,7 @@ impl Domain {
         &self,
         var: slot::Var,
         value: f64,
-    ) -> Result<partition::Status, invariant::Error> {
+    ) -> Result<partition::Status, engine::InvariantError> {
         let (lower, upper) = self.get(var)?;
 
         Ok(if (value - lower).abs() <= (upper - value).abs() {
@@ -349,7 +353,7 @@ impl Rows {
                     .map(|&bounds| (value, bounds, model.steering_of(var)))
             })
             .collect::<Option<Vec<_>>>()
-            .ok_or(invariant::Error {
+            .ok_or(engine::InvariantError {
                 at: "rows::activity",
             })?;
         let activity = activity::Activity::of(terms);
@@ -367,8 +371,8 @@ impl Rows {
         &mut self,
         row: slot::Row,
         bounds: column::Bounds,
-    ) -> Result<(), invariant::Error> {
-        let saved = self.saved.get_mut(row).ok_or(invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let saved = self.saved.get_mut(row).ok_or(engine::InvariantError {
             at: "rows::deactivate",
         })?;
         if saved.replace(bounds).is_none() {
@@ -381,8 +385,8 @@ impl Rows {
     pub(crate) fn reactivate(
         &mut self,
         row: slot::Row,
-    ) -> Result<Option<column::Bounds>, invariant::Error> {
-        let saved = self.saved.get_mut(row).ok_or(invariant::Error {
+    ) -> Result<Option<column::Bounds>, engine::InvariantError> {
+        let saved = self.saved.get_mut(row).ok_or(engine::InvariantError {
             at: "rows::reactivate",
         })?;
         let bounds = saved.take();
@@ -397,8 +401,8 @@ impl Rows {
         &mut self,
         var: slot::Var,
         bounds: column::Bounds,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error { at: "rows::keep" };
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError { at: "rows::keep" };
         let row = self.row(var).ok_or(missing)?;
         let saved = self.saved.get_mut(row).ok_or(missing)?;
         if saved.is_none() {

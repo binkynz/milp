@@ -2,18 +2,21 @@
 
 use std::cmp::Ordering;
 
-use crate::counter;
-use crate::counter::diagnostics as counter_diag;
-use crate::dual::pivot;
+use crate::counter::{self, diagnostics as counter_diag};
 use crate::dual::{
-    pricing_candidate as candidate, pricing_ranking as ranking, pricing_regime as regime,
-    pricing_weight as weight,
+    pivot,
+    {
+        pricing_candidate as candidate, pricing_ranking as ranking, pricing_regime as regime,
+        pricing_weight as weight,
+    },
 };
-use crate::engine::settings;
-use crate::index::Key as _;
+use crate::engine::{self, settings};
+use crate::index::{self, Key as _};
+use crate::slot;
 use crate::sparse::scattered;
-use crate::state::{domain, partition, primal};
-use crate::{index, invariant, slot, state};
+use crate::state::{
+    self, {domain, partition, primal},
+};
 
 #[derive(Clone, Debug, PartialEq)]
 struct Shortlist {
@@ -177,7 +180,7 @@ impl Selection {
     }
 
     // The weight of `position` was written.
-    pub(crate) fn mark(&mut self, position: slot::Position) -> Result<(), invariant::Error> {
+    pub(crate) fn mark(&mut self, position: slot::Position) -> Result<(), engine::InvariantError> {
         self.shortlist.mark(position);
         self.candidates.mark(position)
     }
@@ -186,7 +189,7 @@ impl Selection {
     pub(crate) fn touch(
         &mut self,
         moved: &[&scattered::Scattered<slot::Position>],
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.shortlist.touch(moved);
         let _ = self.candidates.touch(moved)?;
         Ok(())
@@ -194,7 +197,10 @@ impl Selection {
 
     // Between solves x_B moved where the moved columns' solve has entries, which `touch` lists;
     // a basic whose box changed may be infeasible without having moved.
-    pub(crate) fn touch_moved(&mut self, state: &state::State) -> Result<(), invariant::Error> {
+    pub(crate) fn touch_moved(
+        &mut self,
+        state: &state::State,
+    ) -> Result<(), engine::InvariantError> {
         if state.moved().tracking() != primal::Tracking::Tracked {
             return Ok(());
         }
@@ -230,7 +236,7 @@ impl Selection {
         weights: &weight::Weights,
         allowance: domain::Allowance,
         excluded: impl Fn(slot::Position) -> bool,
-    ) -> Result<Option<pivot::Leaving>, invariant::Error> {
+    ) -> Result<Option<pivot::Leaving>, engine::InvariantError> {
         if self.allowance != Some(allowance) {
             self.allowance = Some(allowance);
             self.candidates.rekey();
@@ -267,7 +273,7 @@ impl Selection {
                     .best_choice(state, weights, allowance, &excluded)?
                     .map(Choice::leaving)
         {
-            return Err(invariant::Error {
+            return Err(engine::InvariantError {
                 at: "pricing::choose list",
             });
         }
@@ -278,7 +284,7 @@ impl Selection {
         &mut self,
         rows: &Rows<'_>,
         excluded: &impl Fn(slot::Position) -> bool,
-    ) -> Result<Option<Choice>, invariant::Error> {
+    ) -> Result<Option<Choice>, engine::InvariantError> {
         let Some(floor) = self.shortlist.floor else {
             return Ok(None);
         };
@@ -385,7 +391,7 @@ impl Selection {
         weights: &weight::Weights,
         allowance: domain::Allowance,
         excluded: impl Fn(slot::Position) -> bool,
-    ) -> Result<Option<pivot::Leaving>, invariant::Error> {
+    ) -> Result<Option<pivot::Leaving>, engine::InvariantError> {
         let rows = Rows::new(state, weights, allowance, "pricing::listed");
         let examined = self.candidates.listed();
         if self.shortlist.is_active(examined)
@@ -524,7 +530,7 @@ impl Selection {
         weights: &weight::Weights,
         allowance: domain::Allowance,
         excluded: impl Fn(slot::Position) -> bool,
-    ) -> Result<Option<pivot::Leaving>, invariant::Error> {
+    ) -> Result<Option<pivot::Leaving>, engine::InvariantError> {
         let rows = Rows::new(state, weights, allowance, "pricing::ranked");
         let (work, _built) = self.candidates.rank(|position| {
             let (var, infeasibility) = rows.row_infeasibility(position)?;
@@ -559,7 +565,7 @@ impl Selection {
         weights: &weight::Weights,
         allowance: domain::Allowance,
         excluded: impl Fn(slot::Position) -> bool,
-    ) -> Result<Option<pivot::Leaving>, invariant::Error> {
+    ) -> Result<Option<pivot::Leaving>, engine::InvariantError> {
         self.examined = self.examined.saturating_add(u64::from(weights.count()));
 
         let best = self.best_choice(state, weights, allowance, excluded)?;
@@ -574,7 +580,7 @@ impl Selection {
         weights: &weight::Weights,
         allowance: domain::Allowance,
         excluded: impl Fn(slot::Position) -> bool,
-    ) -> Result<Option<Choice>, invariant::Error> {
+    ) -> Result<Option<Choice>, engine::InvariantError> {
         let mut best: Option<Choice> = None;
         let rows = Rows::new(state, weights, allowance, "pricing::best_choice");
 
@@ -600,7 +606,7 @@ struct Rows<'a> {
     strict: &'a [f64],
     weights: &'a [f64],
     allowance: domain::Allowance,
-    missing: invariant::Error,
+    missing: engine::InvariantError,
 }
 
 impl<'a> Rows<'a> {
@@ -617,7 +623,7 @@ impl<'a> Rows<'a> {
             strict: state.domain().strict_slice(),
             weights: weights.values(),
             allowance,
-            missing: invariant::Error { at },
+            missing: engine::InvariantError { at },
         }
     }
 
@@ -625,14 +631,14 @@ impl<'a> Rows<'a> {
     fn row_infeasibility(
         &self,
         position: slot::Position,
-    ) -> Result<(slot::Var, f64), invariant::Error> {
+    ) -> Result<(slot::Var, f64), engine::InvariantError> {
         let var = *self.basics.get(position.slot()).ok_or(self.missing)?;
         let infeasibility = self.var_infeasibility(var)?;
         Ok((var, infeasibility))
     }
 
     #[inline]
-    fn var_infeasibility(&self, var: slot::Var) -> Result<f64, invariant::Error> {
+    fn var_infeasibility(&self, var: slot::Var) -> Result<f64, engine::InvariantError> {
         let slot = var.slot();
         let value = *self.primal.get(slot).ok_or(self.missing)?;
         let bounds = *self.scaled.get(slot).ok_or(self.missing)?;
@@ -646,7 +652,7 @@ impl<'a> Rows<'a> {
     }
 
     #[inline]
-    fn weight(&self, position: slot::Position) -> Result<f64, invariant::Error> {
+    fn weight(&self, position: slot::Position) -> Result<f64, engine::InvariantError> {
         self.weights
             .get(position.slot())
             .copied()
@@ -812,7 +818,7 @@ mod tests {
 
     #[test]
     fn subnormal_score_never_skips_tying_smaller_var() {
-        let weight = crate::tolerance::WEIGHT_CEILING;
+        let weight = crate::engine::tolerance::WEIGHT_CEILING;
         // Choose tiny infeasibility (~2^-18) so score = sq / weight < 2^-1034 (subnormal f64).
         let infeas = f64::from_bits(0x3ED0_0000_0000_0001);
         let sq = infeas * infeas;

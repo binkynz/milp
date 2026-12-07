@@ -1,9 +1,11 @@
 //! Anti-cycling by a basis-fingerprint window plus tabu pairs, because a deterministic engine would otherwise repeat a cycle exactly.
 
 use crate::dual::{basis, iteration, pivot};
-use crate::engine::settings;
-use crate::state::{domain, partition};
-use crate::{invariant, outcome, slot, state, tolerance};
+use crate::engine::{self, settings, tolerance};
+use crate::state::{
+    self, {domain, partition},
+};
+use crate::{slot, solve};
 
 // What one solve has learnt to avoid: pivots that went wrong or led back to a recent basis, the
 // rows they block, and leaving rows whose rays failed certification.
@@ -100,11 +102,11 @@ impl Recovery {
 
     // An infeasible row nothing resolved: every entering choice it had was tabu, or its rays
     // kept failing certification.
-    pub(crate) fn trouble(&self) -> outcome::Trouble {
+    pub(crate) fn trouble(&self) -> solve::Trouble {
         if self.blocked() || !self.forbidden() {
-            outcome::Trouble::PivotInstability
+            solve::Trouble::PivotInstability
         } else {
-            outcome::Trouble::Certificate
+            solve::Trouble::Certificate
         }
     }
 
@@ -116,7 +118,7 @@ impl Recovery {
         basis: &mut basis::Basis,
         state: &state::State,
         allowance: domain::Allowance,
-    ) -> Result<Next, invariant::Error> {
+    ) -> Result<Next, engine::InvariantError> {
         let retried = match self.certificates.take_retry() {
             Some(position) => basis.pricing().at(state, position, allowance)?,
             None => None,
@@ -145,7 +147,7 @@ impl Recovery {
         basis: &mut basis::Basis,
         state: &state::State,
         allowance: domain::Allowance,
-    ) -> Result<Option<pivot::Leaving>, invariant::Error> {
+    ) -> Result<Option<pivot::Leaving>, engine::InvariantError> {
         // A deactivated row's logical stays listed but never leaves: its box is implied by the
         // column boxes, so it can only look infeasible by drift.
         basis.leaving(state, allowance, |position| {

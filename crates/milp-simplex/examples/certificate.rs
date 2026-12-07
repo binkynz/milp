@@ -4,9 +4,10 @@
 use std::error::Error;
 use std::sync::Arc;
 
+use milp_simplex::bound::{self, certificate};
 use milp_simplex::engine::{self, settings};
-use milp_simplex::model::builder;
-use milp_simplex::{bound, certificate, column, outcome, row, solve, term};
+use milp_simplex::model::{builder, column, row, term};
+use milp_simplex::solve;
 
 fn main() -> Result<(), Box<dyn Error>> {
     // min x + y subject to x + y ≤ 6, with x and y in [0, 10]
@@ -28,7 +29,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let _ = engine.tighten(y, bound::Side::Lower, 4)?;
 
     let farkas = match engine.solve(request)? {
-        outcome::Outcome::Infeasible(farkas) => farkas,
+        solve::Outcome::Infeasible(farkas) => farkas,
         other => return Err(format!("expected infeasible, got {other:?}").into()),
     };
     println!("infeasible; the certificate weighs the rows:");
@@ -52,7 +53,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         other => return Err(format!("expected stale, got {other:?}").into()),
     }
 
-    if let outcome::Outcome::Optimal(view) = engine.solve(request)? {
+    if let solve::Outcome::Optimal(view) = engine.solve(request)? {
         println!("back at the root: optimal {}", view.objective());
     }
     Ok(())

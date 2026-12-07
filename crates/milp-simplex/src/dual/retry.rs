@@ -4,7 +4,9 @@ use std::cmp::Ordering;
 
 use milp_exact::value;
 
-use crate::{certificate, counter, scale, state, tolerance};
+use crate::bound::certificate;
+use crate::engine::tolerance;
+use crate::{counter, scale, state};
 
 // Whether this solve pivots at a lowered objective exponent. Every solve starts idle, counting
 // its pivots across its continuations; the first optimum whose reduced costs fail in model units
@@ -193,7 +195,7 @@ mod tests {
     use milp_exact::{value, wide};
 
     use crate::dual::retry;
-    use crate::tolerance;
+    use crate::engine::tolerance;
 
     #[test]
     fn an_idle_retry_lowers_nothing_and_is_never_capped() {

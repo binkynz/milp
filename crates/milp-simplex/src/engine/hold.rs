@@ -1,6 +1,7 @@
 //! Single-slot hot-start holds and resume errors.
 
-use crate::{dual, hot, invariant, state, trail};
+use crate::engine::{self, trail};
+use crate::{dual, state};
 
 /// Receipt for the single hot-start slot saved by [`crate::engine::Engine::hold`].
 ///
@@ -43,7 +44,7 @@ pub enum Error {
     Foreign,
     /// An internal engine invariant failed while restoring the held state.
     #[error(transparent)]
-    Invariant(#[from] invariant::Error),
+    Invariant(#[from] engine::InvariantError),
 }
 
 // The iterate and the factored basis with its weights, as they stood at a hold.
@@ -100,11 +101,11 @@ impl Slot {
         mark: trail::Mark,
         state: &state::State,
         dual: &dual::Dual,
-    ) -> hot::Hold {
+    ) -> Hold {
         self.sequence = self.sequence.following();
         self.saved = Some(Saved::new(state.clone(), dual.clone()));
 
-        hot::Hold::new(mark, self.sequence)
+        Hold::new(mark, self.sequence)
     }
 
     // Once the model grows, no saved basis fits it.
@@ -113,18 +114,14 @@ impl Slot {
         self.saved = None;
     }
 
-    pub(crate) fn resume(
-        &self,
-        hold: hot::Hold,
-        trail: &trail::Trail,
-    ) -> Result<&Saved, hot::Error> {
+    pub(crate) fn resume(&self, hold: Hold, trail: &trail::Trail) -> Result<&Saved, Error> {
         if !trail.owns(hold.mark()) {
-            return Err(hot::Error::Foreign);
+            return Err(Error::Foreign);
         }
 
         self.saved
             .as_ref()
             .filter(|_| hold.sequence() == self.sequence && trail.at(hold.mark()))
-            .ok_or(hot::Error::Stale)
+            .ok_or(Error::Stale)
     }
 }

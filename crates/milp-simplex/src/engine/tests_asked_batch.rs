@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
 use crate::dual::{iteration, pricing, pricing_account as account};
-use crate::engine::{self, settings, tests};
+use crate::engine::{self, basis, cut, settings, tests};
 use crate::index::Key as _;
-use crate::model::{fixture, generator};
-use crate::{basis, bound, column, cut, objective, outcome, row, solve, term};
+use crate::model::{
+    column, objective, row, term, {fixture, generator},
+};
+use crate::{bound, solve};
 
 fn engine() -> engine::Engine {
     let instance = generator::Job {
@@ -40,7 +42,7 @@ fn stop(engine: &mut engine::Engine) -> bound::Safe {
         ..chunk(solve::Bound::Asked)
     };
     match engine.solve(request).unwrap() {
-        outcome::Outcome::Unsolved(outcome::Unsolved { bound: None, .. }) => {}
+        solve::Outcome::Unsolved(solve::Unsolved { bound: None, .. }) => {}
         other => panic!("{other:?}"),
     }
     assert!(engine.multipliers().is_none());
@@ -81,15 +83,15 @@ fn a_bound_left_to_asking_is_the_one_each_chunk_reports() {
 
     loop {
         let reported = match eager.solve(chunk(solve::Bound::Each)).unwrap() {
-            outcome::Outcome::Unsolved(outcome::Unsolved {
-                cause: outcome::Cause::Budget,
+            solve::Outcome::Unsolved(solve::Unsolved {
+                cause: solve::Cause::Budget,
                 bound,
             }) => bound,
-            outcome::Outcome::Optimal(view) => {
+            solve::Outcome::Optimal(view) => {
                 let objective = view.objective();
                 for engine in [&mut asked, &mut unasked] {
                     match engine.solve(chunk(solve::Bound::Asked)).unwrap() {
-                        outcome::Outcome::Optimal(view) => {
+                        solve::Outcome::Optimal(view) => {
                             assert_eq!(view.objective().to_bits(), objective.to_bits());
                         }
                         other => panic!("{other:?}"),
@@ -104,8 +106,8 @@ fn a_bound_left_to_asking_is_the_one_each_chunk_reports() {
 
         for engine in [&mut asked, &mut unasked] {
             match engine.solve(chunk(solve::Bound::Asked)).unwrap() {
-                outcome::Outcome::Unsolved(outcome::Unsolved {
-                    cause: outcome::Cause::Budget,
+                solve::Outcome::Unsolved(solve::Unsolved {
+                    cause: solve::Cause::Budget,
                     bound: None,
                 }) => {}
                 other => panic!("{other:?}"),
@@ -140,7 +142,7 @@ fn a_change_after_the_solve_leaves_no_bound_to_ask() {
     let mut engine = engine();
     assert!(matches!(
         engine.solve(chunk(solve::Bound::Asked)).unwrap(),
-        outcome::Outcome::Unsolved(_)
+        solve::Outcome::Unsolved(_)
     ));
     let mark = engine.mark();
     assert!(engine.bound().unwrap().is_some());
@@ -217,7 +219,7 @@ fn every_change_that_applies_leaves_no_bound_to_ask() {
         |engine| {
             assert!(matches!(
                 engine.solve(cut_off(solve::Bound::Asked)).unwrap(),
-                outcome::Outcome::Cutoff(_)
+                solve::Outcome::Cutoff(_)
             ));
         },
     ];
@@ -283,11 +285,11 @@ fn a_cutoff_checked_chunk_leaves_its_bound_to_the_asking() {
     };
 
     let reported = match eager.solve(request(solve::Bound::Each)).unwrap() {
-        outcome::Outcome::Unsolved(unsolved) => unsolved.bound,
+        solve::Outcome::Unsolved(unsolved) => unsolved.bound,
         other => panic!("{other:?}"),
     };
     match asked.solve(request(solve::Bound::Asked)).unwrap() {
-        outcome::Outcome::Unsolved(outcome::Unsolved { bound: None, .. }) => {}
+        solve::Outcome::Unsolved(solve::Unsolved { bound: None, .. }) => {}
         other => panic!("{other:?}"),
     }
     assert!(asked.multipliers().is_none());
@@ -301,7 +303,7 @@ fn a_cutoff_checked_chunk_leaves_its_bound_to_the_asking() {
     let mut checked = engine();
     assert!(matches!(
         checked.solve(cut_off(solve::Bound::Each)).unwrap(),
-        outcome::Outcome::Cutoff(_)
+        solve::Outcome::Cutoff(_)
     ));
     assert!(checked.multipliers().is_some());
     let _ = stop(&mut checked);
@@ -324,7 +326,7 @@ fn a_resume_restores_the_held_ending() {
     };
     assert!(matches!(
         engine.solve(request).unwrap(),
-        outcome::Outcome::Optimal(_)
+        solve::Outcome::Optimal(_)
     ));
     assert_eq!(engine.bound().unwrap(), None);
 
@@ -347,14 +349,14 @@ fn solved(name: &str, settings: settings::Settings) -> engine::Engine {
     let mut engine = engine::Engine::new(Arc::new(fixture::model(&instance)), settings);
     assert!(matches!(
         engine.solve(tests::request(None)).unwrap(),
-        outcome::Outcome::Optimal(_)
+        solve::Outcome::Optimal(_)
     ));
     engine
 }
 
 fn objective(engine: &mut engine::Engine) -> f64 {
     match engine.solve(tests::request(None)).unwrap() {
-        outcome::Outcome::Optimal(view) => view.objective(),
+        solve::Outcome::Optimal(view) => view.objective(),
         other => panic!("{other:?}"),
     }
 }
@@ -362,8 +364,8 @@ fn objective(engine: &mut engine::Engine) -> f64 {
 // The optimum's objective, or a certificate the engine proves again.
 fn ending(engine: &mut engine::Engine) -> Option<f64> {
     match engine.solve(tests::request(None)).unwrap() {
-        outcome::Outcome::Optimal(view) => Some(view.objective()),
-        outcome::Outcome::Infeasible(farkas) => {
+        solve::Outcome::Optimal(view) => Some(view.objective()),
+        solve::Outcome::Infeasible(farkas) => {
             assert_eq!(engine.verify(&farkas), Ok(true));
             None
         }
@@ -424,7 +426,7 @@ fn a_batch_is_one_refactorisation_and_its_rows_exact_weights() {
             let cuts = batch.counters().rebuilds.routine.cut;
 
             let ids = batch
-                .append_rows(packing(&batch, count), crate::cut::Charge::Batch)
+                .append_rows(packing(&batch, count), crate::engine::cut::Charge::Batch)
                 .unwrap();
             let singles: Vec<row::Id> = packing(&single, count)
                 .into_iter()
@@ -493,7 +495,7 @@ fn a_refused_batch_names_its_row_and_changes_nothing() {
             ),
             (fixture::terms([(first, 1)]), row::Range::AtLeast(2)),
         ],
-        crate::cut::Charge::Batch,
+        crate::engine::cut::Charge::Batch,
     );
 
     assert_eq!(
@@ -535,7 +537,7 @@ fn an_empty_batch_changes_nothing() {
     let version = engine.version();
 
     assert_eq!(
-        engine.append_rows([], crate::cut::Charge::Batch),
+        engine.append_rows([], crate::engine::cut::Charge::Batch),
         Ok(Vec::new())
     );
 
@@ -562,7 +564,7 @@ fn a_batch_on_a_fresh_engine_waits_for_the_first_solve_to_factorise() {
                     row::Range::AtMost(1),
                 ),
             ],
-            crate::cut::Charge::Batch,
+            crate::engine::cut::Charge::Batch,
         )
         .unwrap();
 
@@ -596,8 +598,8 @@ fn the_iterate_is_read_at_a_stop_and_gone_after_a_change() {
     };
     assert!(matches!(
         engine.solve(chunk).unwrap(),
-        outcome::Outcome::Unsolved(outcome::Unsolved {
-            cause: outcome::Cause::Budget,
+        solve::Outcome::Unsolved(solve::Unsolved {
+            cause: solve::Cause::Budget,
             ..
         })
     ));
@@ -634,7 +636,7 @@ fn the_iterate_is_read_at_a_stop_and_gone_after_a_change() {
         .tighten(column::Id::new(0), bound::Side::Upper, 0)
         .unwrap();
     assert!(engine.iterate().is_none());
-    let outcome::Outcome::Optimal(view) = engine.solve(tests::request(None)).unwrap() else {
+    let solve::Outcome::Optimal(view) = engine.solve(tests::request(None)).unwrap() else {
         panic!("not optimal");
     };
     let values: Vec<(column::Id, u64)> = view
@@ -650,7 +652,7 @@ fn the_iterate_is_read_at_a_stop_and_gone_after_a_change() {
         values
     );
     let _ = engine
-        .append_rows(packing(&engine, 2), crate::cut::Charge::Batch)
+        .append_rows(packing(&engine, 2), crate::engine::cut::Charge::Batch)
         .unwrap();
     assert!(engine.iterate().is_none());
 }
@@ -669,7 +671,7 @@ fn statuses_alone_make_the_snapshot_a_capture_without_weights_makes() {
     let mut engine = tests::choose_three();
     assert!(matches!(
         engine.solve(tests::request(None)).unwrap(),
-        outcome::Outcome::Optimal(_)
+        solve::Outcome::Optimal(_)
     ));
 
     let given = basis::Snapshot::from_statuses(engine.model(), &statuses(&engine)).unwrap();
@@ -682,7 +684,7 @@ fn an_optimum_loaded_from_its_statuses_needs_no_pivot() {
     let mut solved = tests::choose_three();
     assert!(matches!(
         solved.solve(tests::request(None)).unwrap(),
-        outcome::Outcome::Optimal(_)
+        solve::Outcome::Optimal(_)
     ));
     let mut fresh = tests::choose_three();
     let given = basis::Snapshot::from_statuses(fresh.model(), &statuses(&solved)).unwrap();
@@ -692,7 +694,7 @@ fn an_optimum_loaded_from_its_statuses_needs_no_pivot() {
 
     assert!(matches!(
         fresh.solve(tests::request(None)).unwrap(),
-        outcome::Outcome::Optimal(_)
+        solve::Outcome::Optimal(_)
     ));
     assert_eq!(fresh.counters().pivots, before);
 }
@@ -725,7 +727,7 @@ fn the_counters_carry_the_factorisations_and_updates_the_diagnostics_measured() 
             settings::Settings::default(),
         );
         let solved = engine.solve(tests::request(None)).unwrap();
-        let optimal = matches!(solved, outcome::Outcome::Optimal(_));
+        let optimal = matches!(solved, solve::Outcome::Optimal(_));
         let (touched, diagnostics) = (engine.counters().touched, engine.diagnostics());
 
         assert_eq!(
@@ -837,13 +839,13 @@ fn snapshot_and_restore_preserve_crossover_arms_and_statistics() {
     };
     assert!(matches!(
         target.solve(full).unwrap(),
-        outcome::Outcome::Optimal(_)
+        solve::Outcome::Optimal(_)
     ));
 
     // Solving further alters crossover state; restoring returns it identically.
     assert!(matches!(
         engine.solve(full).unwrap(),
-        outcome::Outcome::Optimal(_)
+        solve::Outcome::Optimal(_)
     ));
     let after_full = engine.crossover_snapshot();
     assert_ne!(after_full, after_partial);
@@ -869,7 +871,7 @@ fn snapshot_and_restore_preserve_crossover_arms_and_statistics() {
     assert_eq!(devex_source.dual().pricing().mode(), pricing::Mode::Devex);
     assert!(matches!(
         devex_source.solve(full).unwrap(),
-        outcome::Outcome::Optimal(_)
+        solve::Outcome::Optimal(_)
     ));
 
     devex_source.restore_crossover(&fresh_snapshot);
@@ -877,7 +879,7 @@ fn snapshot_and_restore_preserve_crossover_arms_and_statistics() {
     assert_eq!(devex_source.dual().pricing().mode(), pricing::Mode::Dse);
     assert!(matches!(
         devex_source.solve(full).unwrap(),
-        outcome::Outcome::Optimal(_)
+        solve::Outcome::Optimal(_)
     ));
 
     // Non-adaptive settings (`Devex::Off`, `Devex::Always`, `Chuzr::Ranked`,

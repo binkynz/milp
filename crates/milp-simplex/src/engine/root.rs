@@ -10,15 +10,14 @@ use std::sync::Arc;
 
 use milp_exact::value;
 
-use crate::bound::{correction, effort, evaluation, proof, shift};
-use crate::counter::diagnostics as counter_diag;
-use crate::engine::settings;
-use crate::index::Key as _;
-use crate::model::builder;
-use crate::{
-    certificate, column, counter, engine, invariant, model, objective, outcome, row, scale, slot,
-    solve, state, term,
+use crate::bound::{
+    certificate, {correction, effort, evaluation, proof, shift},
 };
+use crate::counter::{self, diagnostics as counter_diag};
+use crate::engine::{self, settings};
+use crate::index::Key as _;
+use crate::model::{self, builder, column, objective, row, term};
+use crate::{scale, slot, solve, state};
 
 // A caller's request for a root or relaxation reading the correction refused: where it refused
 // for the kernel's size, Hadamard's bound or a contradiction, the reading's multipliers, with
@@ -52,7 +51,7 @@ impl Root {
         (model, scaling, state): (&model::Model, &scale::Scaling, &state::State),
         (cap, binding): (solve::Pivots, certificate::Binding),
         (counters, diagnostics): (&mut counter::Counters, &mut counter_diag::Diagnostics),
-    ) -> Result<Option<value::Value>, invariant::Error> {
+    ) -> Result<Option<value::Value>, engine::InvariantError> {
         self.forget();
         let shifts = evaluated
             .effort()
@@ -277,7 +276,7 @@ impl Auxiliary {
             });
             let ending = Ending::of(&solved);
             let found = match solved {
-                Ok(outcome::Outcome::Optimal(view)) => {
+                Ok(solve::Outcome::Optimal(view)) => {
                     let unit = (2.0_f64).powi((exponent - Auxiliary::GRID).max(0));
                     let duals: Vec<f64> = built
                         .duals
@@ -483,22 +482,22 @@ enum Ending {
 }
 
 impl Ending {
-    fn of(solved: &Result<outcome::Outcome<'_>, solve::Error>) -> Ending {
+    fn of(solved: &Result<solve::Outcome<'_>, solve::Error>) -> Ending {
         match solved {
-            Ok(outcome::Outcome::Optimal(_)) => Ending::Found,
-            Ok(outcome::Outcome::Infeasible(_)) => Ending::Infeasible,
-            Ok(outcome::Outcome::Unsolved(outcome::Unsolved {
-                cause: outcome::Cause::Budget,
+            Ok(solve::Outcome::Optimal(_)) => Ending::Found,
+            Ok(solve::Outcome::Infeasible(_)) => Ending::Infeasible,
+            Ok(solve::Outcome::Unsolved(solve::Unsolved {
+                cause: solve::Cause::Budget,
                 ..
             })) => Ending::Capped,
-            Ok(outcome::Outcome::Unsolved(outcome::Unsolved {
-                cause: outcome::Cause::Numerical(_),
+            Ok(solve::Outcome::Unsolved(solve::Unsolved {
+                cause: solve::Cause::Numerical(_),
                 ..
             })) => Ending::Numerical,
             Ok(
-                outcome::Outcome::Cutoff(_)
-                | outcome::Outcome::Unsolved(outcome::Unsolved {
-                    cause: outcome::Cause::Cancelled,
+                solve::Outcome::Cutoff(_)
+                | solve::Outcome::Unsolved(solve::Unsolved {
+                    cause: solve::Cause::Cancelled,
                     ..
                 }),
             )
@@ -515,10 +514,10 @@ impl Ending {
 
 #[cfg(test)]
 mod tests {
-    use crate::{invariant, outcome, solve};
+    use crate::{engine, solve};
 
-    fn unsolved(cause: outcome::Cause) -> Result<outcome::Outcome<'static>, solve::Error> {
-        Ok(outcome::Outcome::Unsolved(outcome::Unsolved {
+    fn unsolved(cause: solve::Cause) -> Result<solve::Outcome<'static>, solve::Error> {
+        Ok(solve::Outcome::Unsolved(solve::Unsolved {
             cause,
             bound: None,
         }))
@@ -529,24 +528,24 @@ mod tests {
     #[test]
     fn a_numerical_end_stops_the_tries_and_a_capped_one_does_not() {
         for trouble in [
-            outcome::Trouble::Singular,
-            outcome::Trouble::PivotInstability,
-            outcome::Trouble::Residual,
-            outcome::Trouble::Cleanup,
-            outcome::Trouble::Certificate,
-            outcome::Trouble::Vertex,
-            outcome::Trouble::Dual,
+            solve::Trouble::Singular,
+            solve::Trouble::PivotInstability,
+            solve::Trouble::Residual,
+            solve::Trouble::Cleanup,
+            solve::Trouble::Certificate,
+            solve::Trouble::Vertex,
+            solve::Trouble::Dual,
         ] {
-            let ending = super::Ending::of(&unsolved(outcome::Cause::Numerical(trouble)));
+            let ending = super::Ending::of(&unsolved(solve::Cause::Numerical(trouble)));
             assert_eq!(ending, super::Ending::Numerical);
             assert!(!ending.retries());
         }
 
-        let capped = super::Ending::of(&unsolved(outcome::Cause::Budget));
+        let capped = super::Ending::of(&unsolved(solve::Cause::Budget));
         assert_eq!(capped, super::Ending::Capped);
         assert!(capped.retries());
 
-        let failed = super::Ending::of(&Err(solve::Error::Invariant(invariant::Error {
+        let failed = super::Ending::of(&Err(solve::Error::Invariant(engine::InvariantError {
             at: "test",
         })));
         assert_eq!(failed, super::Ending::Failed);

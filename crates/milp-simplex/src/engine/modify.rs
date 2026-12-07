@@ -5,8 +5,9 @@
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 //! - Christian Schulte (1999). Comparing trailing and copying for constraint programming. In Proc. ICLP '99, MIT Press, pp. 275-289.
 
-use crate::engine::{self, run, settings};
-use crate::{bound, column, dual, invariant, objective, row, slot, trail};
+use crate::engine::{self, run, settings, trail};
+use crate::model::{column, objective, row};
+use crate::{bound, dual, slot};
 
 impl engine::Engine {
     /// Returns the currently active finite [`column::Bounds`] of `target`, or `None` if `target`
@@ -70,7 +71,7 @@ impl engine::Engine {
         value: i64,
     ) -> Result<bound::Relaxed, bound::Error> {
         let var = self.open(target)?;
-        let model = self.model().bounds(var).ok_or(invariant::Error {
+        let model = self.model().bounds(var).ok_or(engine::InvariantError {
             at: "engine::relax",
         })?;
         let current = self.state.domain().bounds(var)?;
@@ -124,7 +125,7 @@ impl engine::Engine {
             }
             trail::Entry::Objective { previous } => {
                 if !state.activate(problem.model(), problem.scaling(), previous) {
-                    return Err(invariant::Error {
+                    return Err(engine::InvariantError {
                         at: "engine::undo objective",
                     });
                 }

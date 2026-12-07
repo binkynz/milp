@@ -5,12 +5,14 @@
 //! - Arnold Neumaier, Oleg Shcherbina (2004). Safe bounds in linear and mixed-integer linear programming. Mathematical Programming 99(2):283-296.
 //! - Daniel E. Steffy, Kati Wolter (2013). Valid linear programming bounds for exact mixed-integer programming. INFORMS Journal on Computing 25(2):271-284.
 
-use crate::bound::{self, correction, deferred, listing, proof};
-use crate::{certificate, dual, engine, invariant, row, solve, trail};
+use crate::bound::{self, certificate, correction, deferred, listing, proof};
+use crate::engine::{self, trail};
+use crate::model::row;
+use crate::{dual, solve};
 
 impl engine::Engine {
     /// Evaluates the exact safe dual lower bound at the stopped iterate of the most recent
-    /// [`outcome::Outcome::Unsolved`](crate::outcome::Outcome::Unsolved) solve while unchanged.
+    /// [`solve::Outcome::Unsolved`] solve while unchanged.
     ///
     /// Returns `Ok(None)` if the last solve did not stop short of an optimum, if state changed
     /// since, or if exact evaluation overflows or cannot avoid a steering side. Charges its pass
@@ -81,7 +83,7 @@ impl engine::Engine {
     }
 
     /// Captures the exact bound inputs of the most recent
-    /// [`outcome::Outcome::Unsolved`](crate::outcome::Outcome::Unsolved) iterate relative to
+    /// [`solve::Outcome::Unsolved`] iterate relative to
     /// anchor mark `since` for later evaluation by
     /// [`Engine::evaluate_deferred`](engine::Engine::evaluate_deferred).
     ///
@@ -106,7 +108,7 @@ impl engine::Engine {
     }
 
     /// Evaluates a [`deferred::Deferred`] bound captured by
-    /// [`solution::View::defer`](crate::solution::View::defer) or
+    /// [`solution::View::defer`](crate::solve::solution::View::defer) or
     /// [`Engine::defer_bound`](engine::Engine::defer_bound), reproducing eager exact evaluation
     /// bit for bit.
     ///
@@ -198,7 +200,7 @@ impl engine::Engine {
     pub(crate) fn deferred(
         &self,
         since: trail::Mark,
-    ) -> Result<deferred::Deferred, invariant::Error> {
+    ) -> Result<deferred::Deferred, engine::InvariantError> {
         let binding = self.binding();
         let held = match self.dual.optimum() {
             dual::Optimum::Stopped | dual::Optimum::Troubled => self.dual.held(binding),

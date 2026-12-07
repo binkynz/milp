@@ -4,13 +4,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use milp_core::model::column as model_col;
-use milp_simplex::engine::settings as simplex_settings;
-use milp_simplex::model::builder as simplex_builder;
-use milp_simplex::{
-    coefficient as simplex_coeff, column as simplex_col, engine as simplex_engine,
-    model as simplex_model, outcome as simplex_outcome, row as simplex_row, solve as simplex_solve,
-    term as simplex_term,
+use milp_simplex::engine::{self as simplex_engine, settings as simplex_settings};
+use milp_simplex::model::{
+    self as simplex_model, builder as simplex_builder, column as simplex_col, row as simplex_row,
+    term as simplex_coeff, term as simplex_term,
 };
+use milp_simplex::solve as simplex_solve;
 
 use crate::separate::{cglp, cglp_strengthen};
 use crate::{cut, separate};
@@ -337,10 +336,8 @@ pub(super) fn solve_disjunction(
         .with_bound(simplex_solve::Bound::Asked),
         env.control.cancel,
     ) {
-        Ok(simplex_outcome::Outcome::Optimal(view)) => Some(view.values().collect()),
-        Ok(simplex_outcome::Outcome::Unsolved(u))
-            if u.cause == simplex_outcome::Cause::Cancelled =>
-        {
+        Ok(simplex_solve::Outcome::Optimal(view)) => Some(view.values().collect()),
+        Ok(simplex_solve::Outcome::Unsolved(u)) if u.cause == simplex_solve::Cause::Cancelled => {
             cancelled = true;
             None
         }

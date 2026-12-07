@@ -375,7 +375,7 @@ impl Rebuilds {
 pub struct Btran {
     /// Leaving-row solves (`B^{-T} e_r`) and exact steepest-edge reweighing solves.
     pub unit: u64,
-    /// Rows computed through [`crate::tableau::Tableau`].
+    /// Rows computed through [`crate::solve::tableau::Tableau`].
     pub tableau: u64,
     /// From-scratch dual vector `y` computations.
     pub dual: u64,

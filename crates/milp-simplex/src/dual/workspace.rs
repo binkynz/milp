@@ -8,11 +8,11 @@
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 
 use crate::dual::inverse;
-use crate::factor;
+use crate::engine::{self, tolerance};
 use crate::index::Key as _;
 use crate::sparse::scattered;
-use crate::state::partition;
-use crate::{invariant, scale, slot, state, tolerance};
+use crate::state::{self, partition};
+use crate::{factor, scale, slot};
 
 // The scattered vectors one iteration solves into, allocated once per engine.
 #[derive(Clone, Debug, PartialEq)]
@@ -92,7 +92,7 @@ impl Workspace {
         &mut self,
         inverse: &mut inverse::Inverse,
         position: slot::Position,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.basis.unit.clear();
         self.basis
             .unit
@@ -109,7 +109,7 @@ impl Workspace {
         &mut self,
         inverse: &mut inverse::Inverse,
         position: slot::Position,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.basis.unit.clear();
         self.basis
             .unit
@@ -130,7 +130,7 @@ impl Workspace {
         &mut self,
         scaling: &scale::Scaling,
         state: &state::State,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.price_inner(scaling, state, PriceFinish::TidyDense)
     }
 
@@ -140,7 +140,7 @@ impl Workspace {
         &mut self,
         scaling: &scale::Scaling,
         state: &state::State,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.price_inner(scaling, state, PriceFinish::DeferDenseTidy)
     }
 
@@ -149,7 +149,7 @@ impl Workspace {
         &mut self,
         scaling: &scale::Scaling,
         state: &state::State,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.price_inner(scaling, state, PriceFinish::TidyExact)
     }
 
@@ -158,7 +158,7 @@ impl Workspace {
         scaling: &scale::Scaling,
         state: &state::State,
         finish: PriceFinish,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         let estimated_entries = || -> usize {
             self.tableau
                 .rho
@@ -225,7 +225,7 @@ impl Workspace {
         inverse: &mut inverse::Inverse,
         scaling: &scale::Scaling,
         entering: slot::Var,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.basis.rhs.clear();
         scaling.add_column(entering, 1.0, &mut self.basis.rhs)?;
         self.basis.rhs.tidy();
@@ -239,7 +239,7 @@ impl Workspace {
     pub(crate) fn ftran_tau(
         &mut self,
         inverse: &mut inverse::Inverse,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         inverse.ftran(
             &self.tableau.rho,
             &mut self.tableau.tau,
@@ -254,7 +254,7 @@ impl Workspace {
         inverse: &mut inverse::Inverse,
         scaling: &scale::Scaling,
         state: &state::State,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.basis.rhs.clear();
         for (var, delta) in state.moved().nonbasics() {
             if delta != 0.0 {
@@ -281,7 +281,7 @@ impl Workspace {
         scaling: &scale::Scaling,
         state: &state::State,
         flips: &[slot::Var],
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.basis.rhs.clear();
         for &var in flips {
             scaling.add_column(var, state.flip_delta(var)?, &mut self.basis.rhs)?;
@@ -305,8 +305,8 @@ impl Workspace {
         state: &state::State,
         estimated_entries: usize,
         aspect: MatrixAspect,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "workspace::price_rows",
         };
         let partition = state.partition();
@@ -330,7 +330,7 @@ impl Workspace {
                 if state.nonbasic().keeps(row) {
                     #[cfg(debug_assertions)]
                     if !state.nonbasic().agrees(row, scaling.by_row(), partition)? {
-                        return Err(invariant::Error {
+                        return Err(engine::InvariantError {
                             at: "workspace::price_rows: the nonbasic rows left the partition",
                         });
                     }
@@ -369,7 +369,7 @@ impl Workspace {
                 if state.nonbasic().keeps(row) {
                     #[cfg(debug_assertions)]
                     if !state.nonbasic().agrees(row, scaling.by_row(), partition)? {
-                        return Err(invariant::Error {
+                        return Err(engine::InvariantError {
                             at: "workspace::price_rows: the nonbasic rows left the partition",
                         });
                     }
@@ -410,8 +410,8 @@ impl Workspace {
         scaling: &scale::Scaling,
         partition: &partition::Partition,
         output: ColumnOutput,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "workspace::price_columns",
         };
         let structurals = scaling.structurals() as usize;

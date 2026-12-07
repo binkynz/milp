@@ -8,10 +8,10 @@ pub(crate) mod partition;
 pub(crate) mod price;
 pub(crate) mod primal;
 
-use crate::sparse::scattered;
-use crate::{
-    bound, column, counter, cut, factor, invariant, model, objective, row, scale, slot, sparse,
-};
+use crate::engine::{self, cut};
+use crate::model::{self, column, objective, row};
+use crate::sparse::{self, scattered};
+use crate::{bound, counter, factor, scale, slot};
 
 // The engine's iterate. Each part keeps its own invariants; the methods here are the operations
 // that must change several parts together, such as a nonbasic's status and its value.
@@ -97,13 +97,13 @@ impl State {
         model: &model::Model,
         scaling: &scale::Scaling,
         old: &State,
-    ) -> Result<State, invariant::Error> {
+    ) -> Result<State, engine::InvariantError> {
         let mut state = State {
             rows: old.rows.clone(),
             ..State::slack(model, scaling)
         };
         if !state.activate(model, scaling, old.costs.objective()) {
-            return Err(invariant::Error {
+            return Err(engine::InvariantError {
                 at: "state::renewed objective",
             });
         }
@@ -165,10 +165,10 @@ impl State {
 
     // Back to a held iterate, into the buffers already here. The trail stands where it stood at
     // the hold, so the boxes and the active objective are the held ones and are not copied.
-    pub(crate) fn resume(&mut self, held: &State) -> Result<(), invariant::Error> {
+    pub(crate) fn resume(&mut self, held: &State) -> Result<(), engine::InvariantError> {
         #[cfg(debug_assertions)]
         if self.domain != held.domain || self.costs.objective() != held.costs.objective() {
-            return Err(invariant::Error {
+            return Err(engine::InvariantError {
                 at: "state::resume off the hold's mark",
             });
         }
@@ -213,7 +213,7 @@ impl State {
         factor: f64,
         strict: f64,
         scaling: &scale::Scaling,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.domain.append(bounds, factor, strict);
         self.partition.append();
         self.primal.append();
@@ -234,7 +234,7 @@ impl State {
         logicals: &[(column::Bounds, f64, f64)],
         scaling: &scale::Scaling,
         charge: cut::Charge,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         let first = self.partition.rows() as usize;
         for &(bounds, factor, strict) in logicals {
             self.domain.append(bounds, factor, strict);
@@ -317,7 +317,7 @@ impl State {
         var: slot::Var,
         previous: column::Bounds,
         scaling: &scale::Scaling,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         if self.rows.saved(var).is_some() {
             return self.rows.keep(var, previous);
         }
@@ -341,7 +341,7 @@ impl State {
     // cᵀx under the working costs: a pass over the variables whose working cost may be nonzero
     // while every value of x is finite, otherwise over every variable. Both give the same value
     // up to the sign of a zero.
-    pub(crate) fn working_objective(&self) -> Result<(f64, counter::Pass), invariant::Error> {
+    pub(crate) fn working_objective(&self) -> Result<(f64, counter::Pass), engine::InvariantError> {
         let costs = self.costs.working_values();
 
         Ok(match self.primal.finiteness() {
@@ -360,7 +360,7 @@ impl State {
         &self,
         var: slot::Var,
         allowance: domain::Allowance,
-    ) -> Result<f64, invariant::Error> {
+    ) -> Result<f64, engine::InvariantError> {
         self.domain
             .violation(var, self.primal.value(var)?, allowance)
     }
@@ -370,7 +370,7 @@ impl State {
         factor: &mut factor::Factor,
         matrix: &sparse::Lines<slot::Row, f64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<factor::Factorised, invariant::Error> {
+    ) -> Result<factor::Factorised, engine::InvariantError> {
         let factorised = self.partition.factorise(factor, matrix, cancel)?;
 
         if let factor::Factorised::Repaired { replacements } = &factorised {
@@ -391,7 +391,7 @@ impl State {
     pub(crate) fn load_basics(
         &mut self,
         solved: &scattered::Scattered<slot::Position>,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.primal.load(solved, &self.partition)
     }
 
@@ -400,7 +400,7 @@ impl State {
         &mut self,
         solved: &scattered::Scattered<slot::Row>,
         scaling: &scale::Scaling,
-    ) -> Result<f64, invariant::Error> {
+    ) -> Result<f64, engine::InvariantError> {
         self.price
             .load(solved, scaling, &self.costs, &self.partition)
     }
@@ -409,11 +409,15 @@ impl State {
         &mut self,
         var: slot::Var,
         value: f64,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.price.set_reduced(var, value)
     }
 
-    pub(crate) fn perturb(&mut self, var: slot::Var, value: f64) -> Result<(), invariant::Error> {
+    pub(crate) fn perturb(
+        &mut self,
+        var: slot::Var,
+        value: f64,
+    ) -> Result<(), engine::InvariantError> {
         let delta = self.costs.perturb(var, value)?;
 
         self.price.add_reduced(var, delta)
@@ -425,24 +429,24 @@ impl State {
         rho: &scattered::Scattered<slot::Row>,
         row: &scattered::Scattered<slot::Var>,
         (leaving, tolerance): (slot::Var, f64),
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.price
             .step(theta, (rho, row), leaving, &self.partition, tolerance)
     }
 
     // After a pivot's flips, shifts and exchange: the nonbasics its step left beyond the dual
     // tolerance that no ratio test bounded stay listed.
-    pub(crate) fn settle_crossed(&mut self, tolerance: f64) -> Result<(), invariant::Error> {
+    pub(crate) fn settle_crossed(&mut self, tolerance: f64) -> Result<(), engine::InvariantError> {
         self.price.settle(&self.partition, &self.domain, tolerance)
     }
 
     // Whether the carried d holds a nonbasic a step left beyond the dual tolerance.
-    pub(crate) fn crossed(&self, tolerance: f64) -> Result<bool, invariant::Error> {
+    pub(crate) fn crossed(&self, tolerance: f64) -> Result<bool, engine::InvariantError> {
         self.price.crossed(&self.partition, &self.domain, tolerance)
     }
 
     // Shifts the working cost so that d_j is exactly zero; returns the d_j it removed.
-    pub(crate) fn shift_to_zero(&mut self, var: slot::Var) -> Result<f64, invariant::Error> {
+    pub(crate) fn shift_to_zero(&mut self, var: slot::Var) -> Result<f64, engine::InvariantError> {
         let d = self.price.reduced(var)?;
 
         if d != 0.0 {
@@ -452,16 +456,20 @@ impl State {
         Ok(d)
     }
 
-    pub(crate) fn wrong_signed(&self, var: slot::Var) -> Result<bool, invariant::Error> {
+    pub(crate) fn wrong_signed(&self, var: slot::Var) -> Result<bool, engine::InvariantError> {
         self.price.wrong_signed(var, &self.partition)
     }
 
-    pub(crate) fn flip_delta(&self, var: slot::Var) -> Result<f64, invariant::Error> {
+    pub(crate) fn flip_delta(&self, var: slot::Var) -> Result<f64, engine::InvariantError> {
         self.domain.flip(var, self.partition.status(var)?)
     }
 
     #[cfg(test)]
-    pub(crate) fn set_dual(&mut self, row: slot::Row, value: f64) -> Result<(), invariant::Error> {
+    pub(crate) fn set_dual(
+        &mut self,
+        row: slot::Row,
+        value: f64,
+    ) -> Result<(), engine::InvariantError> {
         self.price.set_dual(row, value)
     }
 

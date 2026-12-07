@@ -1,7 +1,6 @@
 //! Lightweight test-fixture instance builder converting synthetic descriptions into canonical `Model`s.
 
-use crate::model::builder;
-use crate::{column, model, row, term};
+use crate::model::{self, builder, column, row, term};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {

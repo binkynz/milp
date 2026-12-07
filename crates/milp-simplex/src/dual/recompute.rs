@@ -9,10 +9,11 @@
 //! - István Maros (2003). Computational Techniques of the Simplex Method. International Series in Operations Research & Management Science 61. Kluwer, Boston.
 
 use crate::dual::{basis, inverse};
+use crate::engine::{self, tolerance};
 use crate::factor::route;
 use crate::index::Key as _;
 use crate::sparse::scattered;
-use crate::{counter, invariant, scale, slot, state, tolerance};
+use crate::{counter, scale, slot, state};
 
 // Recomputes x, y and d from scratch on the factored basis and measures how far the result is
 // from solving the system it claims to. Every check folds with a comparison that a NaN fails, so
@@ -71,8 +72,8 @@ impl Recompute {
         state: &mut state::State,
         scaling: &scale::Scaling,
         tolerance: f64,
-    ) -> Result<basis::Restored, invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<basis::Restored, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "restoration::apply",
         };
         let count = state.costs().altered_count();
@@ -113,8 +114,8 @@ impl Recompute {
         inverse: &mut inverse::Inverse,
         scaling: &scale::Scaling,
         state: &mut state::State,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "recompute::primal",
         };
         state.placement().settle_nonbasics()?;
@@ -170,7 +171,7 @@ impl Recompute {
         scaling: &scale::Scaling,
         state: &mut state::State,
         tolerance: f64,
-    ) -> Result<Residual, invariant::Error> {
+    ) -> Result<Residual, engine::InvariantError> {
         self.pass_over(scaling, state);
         self.positions.clear();
         let mut largest: f64 = 0.0;
@@ -197,7 +198,7 @@ impl Recompute {
         scaling: &scale::Scaling,
         state: &mut state::State,
         tolerances: &tolerance::Tolerances,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.duals(inverse, scaling, state, tolerances.acceptance.residual)?;
         self.flip_infeasible(state, tolerances)?;
         Ok(())
@@ -209,8 +210,8 @@ impl Recompute {
         scaling: &scale::Scaling,
         state: &state::State,
         tolerance: f64,
-    ) -> Result<Residual, invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<Residual, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "recompute::primal_residual",
         };
         self.pass_over(scaling, state);
@@ -261,7 +262,7 @@ impl Recompute {
         scaling: &scale::Scaling,
         state: &mut state::State,
         tolerances: &tolerance::Tolerances,
-    ) -> Result<Health, invariant::Error> {
+    ) -> Result<Health, engine::InvariantError> {
         self.primal(inverse, scaling, state)?;
         let dual = self.duals(inverse, scaling, state, tolerances.acceptance.residual)?;
         if self.flip_infeasible(state, tolerances)? > 0 {
@@ -282,7 +283,7 @@ impl Recompute {
         scaling: &scale::Scaling,
         state: &mut state::State,
         tolerances: &tolerance::Tolerances,
-    ) -> Result<(Health, u32), invariant::Error> {
+    ) -> Result<(Health, u32), engine::InvariantError> {
         let dual = self.duals(inverse, scaling, state, tolerances.acceptance.residual)?;
         let flipped = self.flip_infeasible(state, tolerances)?;
         let primal = if flipped > 0 {
@@ -305,11 +306,11 @@ impl Recompute {
         scaling: &scale::Scaling,
         state: &state::State,
         tolerance: f64,
-    ) -> Result<Residual, invariant::Error> {
+    ) -> Result<Residual, engine::InvariantError> {
         if inverse.tested() {
             return Ok(Residual::Within);
         }
-        let missing = invariant::Error {
+        let missing = engine::InvariantError {
             at: "recompute::solve_error",
         };
         let rows = state.partition().rows();
@@ -374,7 +375,7 @@ impl Recompute {
         &mut self,
         state: &mut state::State,
         tolerances: &tolerance::Tolerances,
-    ) -> Result<u32, invariant::Error> {
+    ) -> Result<u32, engine::InvariantError> {
         self.charge(counter::Pass::over(u64::from(state.partition().vars())));
 
         state

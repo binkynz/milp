@@ -7,8 +7,9 @@
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 //! - Philip E. Gill, Walter Murray, Michael A. Saunders, Margaret H. Wright (1989). A practical anti-cycling procedure for linearly constrained optimization. Mathematical Programming 45(1-3):437-474.
 
-use crate::index::Key as _;
-use crate::{counter, index, invariant, model, objective, scale, slot};
+use crate::index::{self, Key as _};
+use crate::model::{self, objective};
+use crate::{counter, engine, scale, slot};
 
 // The active objective's true costs in its scaled units, and the working costs the iterations
 // price with: true costs plus the perturbation plus the shifts, kept equal to their sum. The
@@ -213,12 +214,12 @@ impl Costs {
         self.vectors.working.values() != self.vectors.base.values()
     }
 
-    pub(crate) fn base(&self, var: slot::Var) -> Result<f64, invariant::Error> {
+    pub(crate) fn base(&self, var: slot::Var) -> Result<f64, engine::InvariantError> {
         self.vectors
             .base
             .get(var)
             .copied()
-            .ok_or(invariant::Error { at: "cost::base" })
+            .ok_or(engine::InvariantError { at: "cost::base" })
     }
 
     pub(crate) fn largest(&self) -> f64 {
@@ -233,12 +234,12 @@ impl Costs {
         self.vectors.working.values()
     }
 
-    pub(crate) fn working(&self, var: slot::Var) -> Result<f64, invariant::Error> {
+    pub(crate) fn working(&self, var: slot::Var) -> Result<f64, engine::InvariantError> {
         self.vectors
             .working
             .get(var)
             .copied()
-            .ok_or(invariant::Error {
+            .ok_or(engine::InvariantError {
                 at: "cost::working",
             })
     }
@@ -251,8 +252,12 @@ impl Costs {
         &self.tracking.support
     }
 
-    pub(crate) fn shift(&mut self, var: slot::Var, delta: f64) -> Result<(), invariant::Error> {
-        let missing = invariant::Error { at: "cost::shift" };
+    pub(crate) fn shift(
+        &mut self,
+        var: slot::Var,
+        delta: f64,
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError { at: "cost::shift" };
         if delta != 0.0 {
             self.alter(var)?;
         }
@@ -263,8 +268,12 @@ impl Costs {
     }
 
     // Replaces the variable's perturbation and returns how far its working cost moved.
-    pub(crate) fn perturb(&mut self, var: slot::Var, value: f64) -> Result<f64, invariant::Error> {
-        let missing = invariant::Error {
+    pub(crate) fn perturb(
+        &mut self,
+        var: slot::Var,
+        value: f64,
+    ) -> Result<f64, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "cost::perturb",
         };
         if value != 0.0 {
@@ -279,8 +288,8 @@ impl Costs {
     }
 
     // Lists the variable the first time its working cost leaves the true one.
-    fn alter(&mut self, var: slot::Var) -> Result<(), invariant::Error> {
-        let missing = invariant::Error { at: "cost::alter" };
+    fn alter(&mut self, var: slot::Var) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError { at: "cost::alter" };
         let listed = self.tracking.listed.get_mut(var).ok_or(missing)?;
 
         if *listed == Listed::No {
@@ -333,11 +342,11 @@ impl Support {
             }));
     }
 
-    fn insert(&mut self, var: slot::Var) -> Result<(), invariant::Error> {
+    fn insert(&mut self, var: slot::Var) -> Result<(), engine::InvariantError> {
         let word = self
             .words
             .get_mut(var.slot() / Support::BITS as usize)
-            .ok_or(invariant::Error {
+            .ok_or(engine::InvariantError {
                 at: "support::insert",
             })?;
         *word |= Support::bit(var);

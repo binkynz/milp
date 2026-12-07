@@ -10,13 +10,14 @@
 
 use std::sync::atomic::AtomicBool;
 
-use crate::counter::diagnostics as counter_diag;
+use crate::counter::{self, diagnostics as counter_diag};
 use crate::dual::{
     basis, inverse, perturbation, pivot, pricing_weight as weight, ratio, recovery, trace, unscaled,
 };
+use crate::engine::{self, tolerance};
 use crate::factor::policy;
-use crate::state::domain;
-use crate::{counter, invariant, outcome, scale, slot, solve, state, tolerance};
+use crate::state::{self, domain};
+use crate::{scale, slot, solve};
 
 // Mutable per-iteration stepping state owned by `Dual`.
 #[derive(Clone, Debug, PartialEq)]
@@ -73,10 +74,10 @@ impl<'d> Iteration<'d> {
         leaving: pivot::Leaving,
         attempt: recovery::Attempt,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Option<Exit>, invariant::Error> {
+    ) -> Result<Option<Exit>, engine::InvariantError> {
         let leaving = self.btran_with_repick(state, leaving, attempt)?;
         if !leaving.infeasibility.is_finite() {
-            return Ok(Some(Exit::Trouble(outcome::Trouble::Residual)));
+            return Ok(Some(Exit::Trouble(solve::Trouble::Residual)));
         }
         let position = leaving.position;
         self.basis
@@ -127,7 +128,7 @@ impl<'d> Iteration<'d> {
         state: &state::State,
         mut leaving: pivot::Leaving,
         attempt: recovery::Attempt,
-    ) -> Result<pivot::Leaving, invariant::Error> {
+    ) -> Result<pivot::Leaving, engine::InvariantError> {
         for repick in 0..=tolerance::DSE_MAX_REPICKS {
             let refresh = self.basis.pivoting().btran(leaving.position)?;
             if attempt != recovery::Attempt::First
@@ -162,7 +163,7 @@ impl<'d> Iteration<'d> {
         counters: &mut counter::Counters,
         pivot: pivot::Pivot,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Option<Exit>, invariant::Error> {
+    ) -> Result<Option<Exit>, engine::InvariantError> {
         let position = pivot.position();
         let alpha = self
             .basis
@@ -252,7 +253,7 @@ impl<'d> Iteration<'d> {
         counters: &mut counter::Counters,
         position: slot::Position,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Option<Exit>, invariant::Error> {
+    ) -> Result<Option<Exit>, engine::InvariantError> {
         if !self.basis.inverse().stale() {
             self.step.recovery.block(position);
             return Ok(None);
@@ -280,7 +281,7 @@ impl<'d> Iteration<'d> {
         position: slot::Position,
         entering: slot::Var,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Option<Exit>, invariant::Error> {
+    ) -> Result<Option<Exit>, engine::InvariantError> {
         let reason = policy::Reason::PivotMismatch;
         counters.rejected();
         self.step.budget.charge(Work::PIVOT);
@@ -289,7 +290,7 @@ impl<'d> Iteration<'d> {
             .forbid(pivot::Change::new(position, entering));
 
         if self.basis.mismatched() == inverse::Escalation::Exhausted {
-            return Ok(Some(Exit::Trouble(outcome::Trouble::PivotInstability)));
+            return Ok(Some(Exit::Trouble(solve::Trouble::PivotInstability)));
         }
 
         let verified = self.basis.rebuild(
@@ -346,8 +347,8 @@ impl Progress {
     // alone decides the cutoff. The objective is computed only when a check is due.
     pub(crate) fn cutoff_due(
         &mut self,
-        objective: impl FnOnce() -> Result<f64, invariant::Error>,
-    ) -> Result<bool, invariant::Error> {
+        objective: impl FnOnce() -> Result<f64, engine::InvariantError>,
+    ) -> Result<bool, engine::InvariantError> {
         let Some(cutoff) = self.cutoff else {
             return Ok(false);
         };
@@ -386,7 +387,7 @@ impl Progress {
         counters: &mut counter::Counters,
         tolerances: tolerance::Tolerances,
         step: f64,
-    ) -> Result<Option<Exit>, invariant::Error> {
+    ) -> Result<Option<Exit>, engine::InvariantError> {
         let spread = tolerances.perturbation;
         let stalled = match perturbation.stall(spread) {
             perturbation::Stall::Steps(limit) => self.degenerate(step > 0.0, limit),
@@ -442,7 +443,7 @@ impl Progress {
     fn objective(
         state: &state::State,
         counters: &mut counter::Counters,
-    ) -> Result<f64, invariant::Error> {
+    ) -> Result<f64, engine::InvariantError> {
         let (objective, pass) = state.working_objective()?;
 
         counters.passed_objective(pass);
@@ -532,5 +533,5 @@ pub(crate) enum Exit {
     Cutoff,
     Budget,
     Cancelled,
-    Trouble(outcome::Trouble),
+    Trouble(solve::Trouble),
 }

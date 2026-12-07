@@ -21,8 +21,8 @@ use rand::{Rng as _, SeedableRng as _};
 use rand_chacha::ChaCha8Rng;
 
 use milp_simplex::engine::{self, settings};
-use milp_simplex::model::builder;
-use milp_simplex::{bound, column, outcome, row, solve, term};
+use milp_simplex::model::{builder, column, row, term};
+use milp_simplex::{bound, solve};
 
 struct BuiltLp {
     model: Arc<milp_simplex::model::Model>,
@@ -102,7 +102,7 @@ fn bench_cold_solve(c: &mut Criterion) {
                 |mut eng| {
                     let res = eng.solve(default_request(solve::Bound::Each));
                     let safe = match res {
-                        Ok(outcome::Outcome::Optimal(view)) => {
+                        Ok(solve::Outcome::Optimal(view)) => {
                             view.safe().ok().flatten().map(|s| s.value().ceil())
                         }
                         _ => None,
@@ -148,7 +148,7 @@ fn bench_warm_branch_and_undo(c: &mut Criterion) {
             let _ = eng.tighten(col, bound::Side::Upper, black_box(split));
             let res = eng.solve(req);
             let pivots = match res {
-                Ok(outcome::Outcome::Optimal(view)) => {
+                Ok(solve::Outcome::Optimal(view)) => {
                     let _ = black_box(view.safe().ok().flatten());
                     eng.counters().pivots
                 }
@@ -191,7 +191,7 @@ fn bench_cut_append_and_resolve(c: &mut Criterion) {
                 let res = eng.solve(req);
                 let ok = matches!(
                     res,
-                    Ok(outcome::Outcome::Optimal(_) | outcome::Outcome::Infeasible(_))
+                    Ok(solve::Outcome::Optimal(_) | solve::Outcome::Infeasible(_))
                 );
                 black_box(ok)
             },

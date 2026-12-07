@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use milp_simplex::engine::{self, settings};
-use milp_simplex::model::builder;
-use milp_simplex::{bound, column, outcome, row, solve, term};
+use milp_simplex::model::{builder, column, row, term};
+use milp_simplex::{bound, solve};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // min 3x + 2y subject to x + y ≥ 4, with x and y in [0, 10]
@@ -20,7 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut engine = engine::Engine::new(Arc::new(builder.build()), settings::Settings::default());
     let request = solve::Request::new(solve::Budget::new(solve::Pivots::new(1_000)));
 
-    if let outcome::Outcome::Optimal(view) = engine.solve(request)? {
+    if let solve::Outcome::Optimal(view) = engine.solve(request)? {
         let proven = view.safe()?.and_then(|safe| safe.value().ceil());
         println!(
             "root: {} (proven ≥ {proven:?}), y = {:?}",
@@ -35,9 +35,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("pruned: the box is empty");
     } else {
         match engine.solve(request)? {
-            outcome::Outcome::Optimal(view) => println!("child: {}", view.objective()),
-            outcome::Outcome::Infeasible(_) | outcome::Outcome::Cutoff(_) => println!("pruned"),
-            outcome::Outcome::Unsolved(unsolved) => println!("open: {:?}", unsolved.cause),
+            solve::Outcome::Optimal(view) => println!("child: {}", view.objective()),
+            solve::Outcome::Infeasible(_) | solve::Outcome::Cutoff(_) => println!("pruned"),
+            solve::Outcome::Unsolved(unsolved) => println!("open: {:?}", unsolved.cause),
             other => println!("other: {other:?}"),
         }
     }

@@ -1,7 +1,7 @@
 //! Lazy row-to-eta transpose index and active-eta bitset workspace for row etas.
 
 use crate::index::Key as _;
-use crate::{invariant, slot};
+use crate::{engine, slot};
 
 // Singly-linked node in the lazy row-eta transpose index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,8 +48,8 @@ impl RowIndex {
         pivot: &[slot::Row],
         start: &[u32],
         index: &[slot::Row],
-        missing: invariant::Error,
-    ) -> Result<(), invariant::Error> {
+        missing: engine::InvariantError,
+    ) -> Result<(), engine::InvariantError> {
         if self.row_head.len() < rows_len {
             self.row_head.resize(rows_len, LINK_NONE);
         }

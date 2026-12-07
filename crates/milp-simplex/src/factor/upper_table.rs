@@ -6,8 +6,8 @@
 //! - J. J. H. Forrest, J. A. Tomlin (1972). Updated triangular factors of the basis to maintain sparsity in the product form simplex method. Mathematical Programming 2(1):263-278.
 
 use crate::factor::arena;
-use crate::index::Key as _;
-use crate::{index, invariant, slot};
+use crate::index::{self, Key as _};
+use crate::{engine, slot};
 
 // U's off-diagonal entries, by row and by position, and how many there are.
 #[derive(Debug, PartialEq)]
@@ -59,7 +59,7 @@ impl Entries {
     pub(super) fn pack_columns(
         &mut self,
         order: impl Iterator<Item = slot::Position>,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.columns
             .compact_ordered(order, (slot::Row::from_slot(0), 0.0), 2)
     }
@@ -67,7 +67,7 @@ impl Entries {
     pub(super) fn pack_rows(
         &mut self,
         order: impl Iterator<Item = slot::Row>,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.rows
             .compact_ordered(order, (slot::Position::from_slot(0), 0.0), 2)
     }
@@ -77,8 +77,8 @@ impl Entries {
         row: slot::Row,
         position: slot::Position,
         value: f64,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "entries::push",
         };
         let row_slot = self.rows.length(row).ok_or(missing)?;
@@ -93,8 +93,8 @@ impl Entries {
     pub(super) fn remove_column(
         &mut self,
         position: slot::Position,
-    ) -> Result<u64, invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<u64, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "entries::remove_column",
         };
 
@@ -111,8 +111,8 @@ impl Entries {
         Ok(u64::try_from(len).unwrap_or(u64::MAX))
     }
 
-    pub(super) fn remove_row(&mut self, row: slot::Row) -> Result<u64, invariant::Error> {
-        let missing = invariant::Error {
+    pub(super) fn remove_row(&mut self, row: slot::Row) -> Result<u64, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "entries::remove_row",
         };
 
@@ -173,8 +173,8 @@ impl Pivots {
         row: slot::Row,
         position: slot::Position,
         rank: u32,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error { at: "pivots::set" };
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError { at: "pivots::set" };
 
         *self.by_row.get_mut(row).ok_or(missing)? = (position, rank);
         *self.by_position.get_mut(position).ok_or(missing)? = (row, rank);
@@ -186,8 +186,8 @@ impl Pivots {
         row: slot::Row,
         position: slot::Position,
         rank: u32,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "pivots::set_rank",
         };
         self.by_row.get_mut(row).ok_or(missing)?.1 = rank;
@@ -344,8 +344,8 @@ impl Order {
         row: slot::Row,
         position: slot::Position,
         diagonal: f64,
-    ) -> Result<u32, invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<u32, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "order::append",
         };
         let rank = u32::try_from(self.sequence.len()).map_err(|_| missing)?;
@@ -365,8 +365,8 @@ impl Order {
         row: slot::Row,
         position: slot::Position,
         diagonal: f64,
-    ) -> Result<u32, invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<u32, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "order::move_to_end",
         };
         let rank = self.rank(row).ok_or(missing)? as usize;
@@ -382,8 +382,8 @@ impl Order {
         &mut self,
         row: slot::Row,
         diagonal: f64,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "order::set_diagonal",
         };
         let rank = self.rank(row).ok_or(missing)? as usize;

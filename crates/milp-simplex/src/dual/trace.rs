@@ -1,22 +1,21 @@
 //! Test degenerate pivots against an objective anchored once and advanced by each pivot's gain, measure weight error at hash-picked positions so sampling is unbiased, and hold carried iterates in debug builds to a from-scratch audit.
 
-use crate::counter;
-use crate::counter::diagnostics as counter_diag;
+use crate::counter::{self, diagnostics as counter_diag};
 #[cfg(test)]
 use crate::dual::fault;
 use crate::dual::inverse;
 #[cfg(any(test, debug_assertions))]
 use crate::dual::recompute;
-use crate::engine::settings;
+use crate::engine::{self, settings, tolerance};
 use crate::factor::route;
 #[cfg(any(test, debug_assertions))]
 use crate::index;
 use crate::index::Key as _;
 #[cfg(any(test, debug_assertions))]
 use crate::scale;
+use crate::slot;
 use crate::sparse::scattered;
-use crate::state::partition;
-use crate::{invariant, slot, state, tolerance};
+use crate::state::{self, partition};
 
 // Diagnostics of the pivots themselves: the work of the x_B and d updates, a digest of the path,
 // and how many pivots barely moved the dual objective. The objective that test compares with is
@@ -61,7 +60,7 @@ impl Trace {
         (position, leaving, entering): (slot::Position, slot::Var, slot::Var),
         step: f64,
         gain: f64,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         for value in [
             position.slot() as u64,
             leaving.slot() as u64,
@@ -147,7 +146,7 @@ impl Sample {
         inverse: &mut inverse::Inverse,
         weights: &[f64],
         pivots: u64,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         let (Some(vectors), Some(interval)) = (&mut self.vectors, self.sampling.interval()) else {
             return Ok(());
         };
@@ -171,7 +170,7 @@ impl Sample {
             let carried = weights
                 .get(position.slot())
                 .copied()
-                .ok_or(invariant::Error {
+                .ok_or(engine::InvariantError {
                     at: "sample::measure",
                 })?;
 
@@ -225,7 +224,7 @@ impl Audit {
         scaling: &scale::Scaling,
         state: &state::State,
         tolerances: &tolerance::Tolerances,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         #[cfg(test)]
         if inverse.corruption() == fault::Corruption::Injected {
             return Ok(());
@@ -238,7 +237,7 @@ impl Audit {
         })?;
         let dual = Audit::dual_residual(scaling, state, tolerances.acceptance.residual)?;
         if primal.and(dual) != recompute::Residual::Within {
-            return Err(invariant::Error {
+            return Err(engine::InvariantError {
                 at: "audit::carried residual",
             });
         }
@@ -261,8 +260,8 @@ impl Audit {
         scaling: &scale::Scaling,
         state: &state::State,
         tolerance: f64,
-    ) -> Result<(), invariant::Error> {
-        let drifted = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let drifted = engine::InvariantError {
             at: "audit::primal",
         };
 
@@ -304,8 +303,8 @@ impl Audit {
         scaling: &scale::Scaling,
         state: &state::State,
         tolerance: f64,
-    ) -> Result<(), invariant::Error> {
-        let drifted = invariant::Error { at: "audit::duals" };
+    ) -> Result<(), engine::InvariantError> {
+        let drifted = engine::InvariantError { at: "audit::duals" };
 
         self.positions.clear();
         let mut largest_cost: f64 = 0.0;
@@ -364,7 +363,7 @@ impl Audit {
         scaling: &scale::Scaling,
         state: &state::State,
         tolerance: f64,
-    ) -> Result<recompute::Residual, invariant::Error> {
+    ) -> Result<recompute::Residual, engine::InvariantError> {
         let mut residual: f64 = 0.0;
         let mut largest: f64 = 0.0;
 
@@ -393,11 +392,13 @@ mod tests {
     use std::sync::Arc;
 
     use crate::dual::{inverse, recompute, trace};
-    use crate::engine::{self, settings};
+    use crate::engine::{self, settings, tolerance};
     use crate::index::Key as _;
-    use crate::model::{builder, fixture};
+    use crate::model::{
+        row, {builder, fixture},
+    };
     use crate::sparse::scattered;
-    use crate::{bound, outcome, row, slot, solve, tolerance};
+    use crate::{bound, slot, solve};
 
     // ±2^40 coefficients cancelling down to O(1) leave O(2^40 * eps) rounding difference between
     // a carried iterate and a fresh solve: Audit::carried must allow for the cancelled magnitude
@@ -443,7 +444,7 @@ mod tests {
         };
         assert!(matches!(
             engine.solve(request).unwrap(),
-            outcome::Outcome::Optimal(_)
+            solve::Outcome::Optimal(_)
         ));
 
         let _ = engine.tighten(y, bound::Side::Lower, 1).unwrap();
@@ -451,7 +452,7 @@ mod tests {
         let before = engine.counters();
         assert!(matches!(
             engine.solve(request).unwrap(),
-            outcome::Outcome::Optimal(_)
+            solve::Outcome::Optimal(_)
         ));
         assert!(engine.counters().search.carried_acceptances > before.search.carried_acceptances);
 
@@ -514,7 +515,7 @@ mod tests {
         state.set_reduced(u_var, fresh_u_d + 5e-4).unwrap();
         assert_eq!(
             audit.carried(&mut inverse, &mut recompute, scaling, &state, &tolerances),
-            Err(crate::invariant::Error { at: "audit::duals" })
+            Err(crate::engine::InvariantError { at: "audit::duals" })
         );
 
         // Drift past the primal cancellation bound (2.69e-4) must still be rejected.
@@ -522,7 +523,7 @@ mod tests {
         load_x(&mut state, 1e-3);
         assert_eq!(
             audit.carried(&mut inverse, &mut recompute, scaling, &state, &tolerances),
-            Err(crate::invariant::Error {
+            Err(crate::engine::InvariantError {
                 at: "audit::primal"
             })
         );

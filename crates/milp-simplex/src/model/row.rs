@@ -4,7 +4,8 @@ use std::fmt;
 
 use milp_core::domain;
 
-use crate::{column, invariant, slot};
+use crate::model::column;
+use crate::{engine, slot};
 
 /// Identifier of a linear constraint row in a [`crate::model::Model`].
 ///
@@ -69,7 +70,7 @@ pub enum DeactivationError {
     /// The specified row does not exist in the engine's model.
     #[error("{0} is not in the model")]
     UnknownRow(Id),
-    /// The row's implied activity range exceeds [`crate::column::Bounds::LIMIT`];
+    /// The row's implied activity range exceeds [`crate::model::column::Bounds::LIMIT`];
     /// remove it with [`crate::engine::Engine::rebuild`] instead of deactivating it.
     #[error("{row}'s activity range is beyond the model's magnitude limit; drop it by rebuild")]
     Unrepresentable {
@@ -78,7 +79,7 @@ pub enum DeactivationError {
     },
     /// An internal engine invariant failed while updating row activation state.
     #[error(transparent)]
-    Invariant(#[from] invariant::Error),
+    Invariant(#[from] engine::InvariantError),
 }
 
 /// Maps each row identifier from a source engine to its identifier in a rebuilt engine.
@@ -222,7 +223,7 @@ impl fmt::Debug for Clipped {
 
 #[cfg(test)]
 mod tests {
-    use crate::row;
+    use crate::model::row;
 
     #[test]
     fn empty_range() {

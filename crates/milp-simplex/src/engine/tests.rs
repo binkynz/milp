@@ -1,10 +1,8 @@
 use std::sync::Arc;
 
 use crate::engine::{self, settings};
-use crate::model::builder;
-use crate::model::fixture;
-use crate::row;
-use crate::{column, outcome, solve};
+use crate::model::{builder, column, fixture, row};
+use crate::solve;
 
 pub(super) const BUDGET: solve::Budget = solve::Budget {
     pivots: solve::Pivots::new(1_000),
@@ -70,7 +68,7 @@ fn a_ray_whose_candidates_are_narrower_than_the_infeasibility_is_certified() {
 
     let outcome = engine.solve(request(None)).unwrap();
 
-    let outcome::Outcome::Infeasible(farkas) = outcome else {
+    let solve::Outcome::Infeasible(farkas) = outcome else {
         panic!("{outcome:?}");
     };
     assert_eq!(farkas.margin().sign(), std::cmp::Ordering::Greater);
@@ -89,7 +87,7 @@ fn a_cutoff_at_or_above_the_optimum_never_prunes() {
         let mut engine = choose_three();
 
         match engine.solve(request(Some(cutoff))).unwrap() {
-            outcome::Outcome::Optimal(view) => assert_eq!(view.objective(), 6.0),
+            solve::Outcome::Optimal(view) => assert_eq!(view.objective(), 6.0),
             other => panic!("{cutoff}: {other:?}"),
         }
     }

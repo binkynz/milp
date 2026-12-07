@@ -44,11 +44,13 @@ dependency order (`milp-lp` and `milp-mip` dev-depend on `milp-format`):
   checking (`check`), search-node domain state (`space`), and derivation certificates
   (`certificate`). Never depends on `milp-simplex` or `milp-format`.
 - **`milp-simplex`**: Bounded-variable dual simplex LP engine over [`milp_core::domain`] and
-  [`milp_core::index`] types. Maintains a sparse LU basis factorization (`factor`), dual
-  steepest-edge pricing (`dual`), trailed bound tightening (`trail`), equilibration scaling
-  (`scale`), cooperative cancellation, opaque crossover snapshots (`crossover`), and exact
-  primal/dual/Farkas/ray verification (`bound`, `certificate`, `ray`, `solution`). Never depends
-  on `num-bigint` or `milp-format`.
+  [`milp_core::index`] types, organized into six cohesive public subsystems (`model`, `engine`,
+  `solve`, `bound`, `presolve`, `counter`). Maintains sparse LU basis factorization (`factor`),
+  dual steepest-edge pricing (`dual`), trailed bound tightening (`engine::trail`), single-slot hot
+  holds (`engine::hold`), equilibration scaling (`scale`), cooperative cancellation, opaque
+  crossover snapshots (`engine::crossover`), exact primal/dual/Farkas/ray verification (`bound`,
+  `bound::certificate`, `solve::ray`, `solve::solution`), and LP presolve (`presolve`). Never
+  depends on `num-bigint` or `milp-format`.
 - **`milp-format`**: Fixed-field and free-format `.mps` / `.mps.gz` parsing, writing, deterministic
   permutation, and [`milp_core::raw::RawModel`] conversion (`mps`), exact `.sol`/`.sol.gz`/`.json`
   codecs (`sol`), and optional VIPR 1.0 certificate formatting and independent verification

@@ -4,9 +4,8 @@
 
 use std::fmt;
 
-use crate::model::activity;
-use crate::row;
-use crate::{column, index, model, objective, slot, sparse, term};
+use crate::model::{self, activity, column, objective, row, term};
+use crate::{index, slot, sparse};
 
 /// Typestate builder for a [`model::Model`].
 ///

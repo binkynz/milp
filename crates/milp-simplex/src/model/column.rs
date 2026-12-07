@@ -211,7 +211,8 @@ impl Steering {
 
 #[cfg(test)]
 mod tests {
-    use crate::{bound, column};
+    use crate::bound;
+    use crate::model::column;
 
     const LIMIT: i64 = column::Bounds::LIMIT;
 

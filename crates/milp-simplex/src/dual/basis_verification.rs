@@ -13,9 +13,10 @@ use crate::dual::{
     basis, basis_fallback as fallback, inverse, iteration, pivot, pricing, recompute, trust,
     workspace,
 };
+use crate::engine::{self, tolerance};
 use crate::factor::{self, policy, route};
 use crate::index::Key as _;
-use crate::{counter, invariant, outcome, scale, slot, state, tolerance};
+use crate::{counter, scale, slot, solve, state};
 
 // Rebuilding the factored basis and deciding whether the iterate on it can be trusted: the
 // refactorisation, the checks after it, the way back from a singular basis, and the
@@ -58,7 +59,7 @@ impl<'b> Verification<'b> {
         counters: &mut counter::Counters,
         reason: Option<policy::Reason>,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Option<iteration::Work>, invariant::Error> {
+    ) -> Result<Option<iteration::Work>, engine::InvariantError> {
         self.pricing.invalidate();
         self.inverse.settle();
 
@@ -78,7 +79,7 @@ impl<'b> Verification<'b> {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Option<iteration::Work>, invariant::Error> {
+    ) -> Result<Option<iteration::Work>, engine::InvariantError> {
         let coverage = self.pricing.load(None);
         let Some(refactored) = self.refactor(state, scaling, counters, None, cancel)? else {
             return Ok(None);
@@ -109,13 +110,13 @@ impl<'b> Verification<'b> {
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
-        carried: Option<&crate::basis::Carried>,
-    ) -> Result<iteration::Work, invariant::Error> {
+        carried: Option<&crate::engine::basis::Carried>,
+    ) -> Result<iteration::Work, engine::InvariantError> {
         let coverage = self.pricing.load(carried);
         let Some(refactored) =
             self.refactor(state, scaling, counters, Some(policy::Reason::Load), None)?
         else {
-            return Err(invariant::Error {
+            return Err(engine::InvariantError {
                 at: "verification::load",
             });
         };
@@ -134,7 +135,7 @@ impl<'b> Verification<'b> {
             self.workspace,
             self.tolerances.pricing.dse_weight_floor,
         )?;
-        let stale = carried.map_or(&[][..], crate::basis::Carried::stale);
+        let stale = carried.map_or(&[][..], crate::engine::basis::Carried::stale);
         if stale.is_empty() {
             return Ok(refactored.plus(reweighed));
         }
@@ -155,15 +156,15 @@ impl<'b> Verification<'b> {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         position: slot::Position,
-    ) -> Result<iteration::Work, invariant::Error> {
+    ) -> Result<iteration::Work, engine::InvariantError> {
         let Some(refactored) =
             self.refactor(state, scaling, counters, Some(policy::Reason::Cut), None)?
         else {
-            return Err(invariant::Error {
+            return Err(engine::InvariantError {
                 at: "verification::cut",
             });
         };
-        let slot = u32::try_from(position.slot()).map_err(|_| invariant::Error {
+        let slot = u32::try_from(position.slot()).map_err(|_| engine::InvariantError {
             at: "verification::cut",
         })?;
 
@@ -185,15 +186,15 @@ impl<'b> Verification<'b> {
         counters: &mut counter::Counters,
         first: slot::Position,
         count: u32,
-    ) -> Result<iteration::Work, invariant::Error> {
+    ) -> Result<iteration::Work, engine::InvariantError> {
         let Some(refactored) =
             self.refactor(state, scaling, counters, Some(policy::Reason::Cut), None)?
         else {
-            return Err(invariant::Error {
+            return Err(engine::InvariantError {
                 at: "verification::cuts",
             });
         };
-        let slot = u32::try_from(first.slot()).map_err(|_| invariant::Error {
+        let slot = u32::try_from(first.slot()).map_err(|_| engine::InvariantError {
             at: "verification::cuts",
         })?;
 
@@ -214,7 +215,7 @@ impl<'b> Verification<'b> {
         counters: &mut counter::Counters,
         first: slot::Position,
         count: u32,
-    ) -> Result<iteration::Work, invariant::Error> {
+    ) -> Result<iteration::Work, engine::InvariantError> {
         Rowwise::new(self).cuts(state, scaling, counters, first, count)
     }
 
@@ -232,7 +233,7 @@ impl<'b> Verification<'b> {
         budget: &mut iteration::Budget,
         reason: policy::Reason,
         cancel: Option<&AtomicBool>,
-    ) -> Result<basis::Verified, invariant::Error> {
+    ) -> Result<basis::Verified, engine::InvariantError> {
         let verified = self.run(
             Attempt::first(reason, self.check),
             state,
@@ -257,7 +258,7 @@ impl<'b> Verification<'b> {
         budget: &mut iteration::Budget,
         reason: policy::Reason,
         cancel: Option<&AtomicBool>,
-    ) -> Result<basis::Verified, invariant::Error> {
+    ) -> Result<basis::Verified, engine::InvariantError> {
         self.run(
             Attempt::CurrentDual(reason),
             state,
@@ -278,7 +279,7 @@ impl<'b> Verification<'b> {
         counters: &mut counter::Counters,
         reason: Option<policy::Reason>,
         cancel: Option<&AtomicBool>,
-    ) -> Result<factor::Factorised, invariant::Error> {
+    ) -> Result<factor::Factorised, engine::InvariantError> {
         let factorised = self.inverse.refactor(state, scaling, cancel)?;
         if factorised == factor::Factorised::Cancelled {
             return Ok(factor::Factorised::Cancelled);
@@ -308,7 +309,7 @@ impl<'b> Verification<'b> {
         counters: &mut counter::Counters,
         budget: &mut iteration::Budget,
         cancel: Option<&AtomicBool>,
-    ) -> Result<basis::Verified, invariant::Error> {
+    ) -> Result<basis::Verified, engine::InvariantError> {
         let mut moved = basis::Moved::Kept;
         self.inverse.settle();
 
@@ -326,7 +327,7 @@ impl<'b> Verification<'b> {
                 };
                 moved = moved.then(match singular {
                     Some(Singular::Exhausted) => {
-                        return Ok(basis::Verified::Trouble(outcome::Trouble::Singular));
+                        return Ok(basis::Verified::Trouble(solve::Trouble::Singular));
                     }
                     Some(Singular::Cancelled) => return Ok(basis::Verified::Cancelled),
                     Some(Singular::Backtracked(change)) => basis::Moved::Backtracked(change),
@@ -359,7 +360,7 @@ impl<'b> Verification<'b> {
                         }
                         return Ok(match health {
                             recompute::Health::Residual => {
-                                basis::Verified::Trouble(outcome::Trouble::Residual)
+                                basis::Verified::Trouble(solve::Trouble::Residual)
                             }
                             recompute::Health::Clean | recompute::Health::SolveError => {
                                 basis::Verified::Trusted(moved)
@@ -380,7 +381,7 @@ impl<'b> Verification<'b> {
         attempt: Attempt,
         state: &mut state::State,
         scaling: &scale::Scaling,
-    ) -> Result<(recompute::Health, u32), invariant::Error> {
+    ) -> Result<(recompute::Health, u32), engine::InvariantError> {
         let (health, flipped) = match attempt {
             Attempt::Carried(_) => {
                 let solve = self.recompute.solve_error(
@@ -418,7 +419,7 @@ impl<'b> Verification<'b> {
         counters: &mut counter::Counters,
         budget: &mut iteration::Budget,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Singular, invariant::Error> {
+    ) -> Result<Singular, engine::InvariantError> {
         if self.inverse.halve_limit() == policy::Limit::Minimum {
             return Ok(Singular::Exhausted);
         }
@@ -576,8 +577,8 @@ impl<'v, 'b> Rowwise<'v, 'b> {
         counters: &mut counter::Counters,
         first: slot::Position,
         count: u32,
-    ) -> Result<iteration::Work, invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<iteration::Work, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "rowwise::cuts",
         };
         let slot = u32::try_from(first.slot()).map_err(|_| missing)?;

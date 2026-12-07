@@ -5,12 +5,9 @@ use std::sync::atomic::AtomicBool;
 
 use milp_core::clock;
 use milp_exact::number;
-use milp_simplex::engine::settings as simplex_settings;
-use milp_simplex::model as simplex_model;
-use milp_simplex::{
-    column as simplex_column, engine as simplex_engine, outcome as simplex_outcome,
-    row as simplex_row, solve as simplex_solve,
-};
+use milp_simplex::engine::{self as simplex_engine, settings as simplex_settings};
+use milp_simplex::model::{self as simplex_model, column as simplex_column, row as simplex_row};
+use milp_simplex::solve as simplex_solve;
 
 use crate::completion::{certify, reduce};
 use crate::{completion, solver};
@@ -155,8 +152,8 @@ enum SimplexStop {
     Infeasible,
     Cancelled,
     Optimal {
-        col_statuses: Vec<milp_simplex::basis::Status>,
-        row_statuses: Vec<milp_simplex::basis::Status>,
+        col_statuses: Vec<milp_simplex::engine::basis::Status>,
+        row_statuses: Vec<milp_simplex::engine::basis::Status>,
     },
     Retry,
     Other,
@@ -198,20 +195,18 @@ fn run_simplex_attempt(
         }
         let chunk_out = match eng.solve_with_cancel(req_solve, cancel) {
             Err(_) => ChunkOutcome::Done(SimplexStop::Other),
-            Ok(simplex_outcome::Outcome::Infeasible(_)) => {
+            Ok(simplex_solve::Outcome::Infeasible(_)) => {
                 ChunkOutcome::Done(SimplexStop::Infeasible)
             }
-            Ok(simplex_outcome::Outcome::Unsolved(u))
-                if u.cause == simplex_outcome::Cause::Cancelled =>
+            Ok(simplex_solve::Outcome::Unsolved(u))
+                if u.cause == simplex_solve::Cause::Cancelled =>
             {
                 ChunkOutcome::Done(SimplexStop::Cancelled)
             }
-            Ok(simplex_outcome::Outcome::Unsolved(u))
-                if u.cause == simplex_outcome::Cause::Budget =>
-            {
+            Ok(simplex_solve::Outcome::Unsolved(u)) if u.cause == simplex_solve::Cause::Budget => {
                 ChunkOutcome::BudgetMore
             }
-            Ok(simplex_outcome::Outcome::Optimal(view)) => {
+            Ok(simplex_solve::Outcome::Optimal(view)) => {
                 let cols_ok = sim_cols
                     .iter()
                     .map(|&id| view.status(id))

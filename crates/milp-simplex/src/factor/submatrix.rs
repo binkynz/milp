@@ -7,9 +7,10 @@
 //! - I. S. Duff, A. M. Erisman, J. K. Reid (1986). Direct Methods for Sparse Matrices. Oxford University Press (Clarendon Press), Oxford.
 //! - Uwe H. Suhl, Leena M. Suhl (1990). Computing sparse LU factorizations for large-scale linear programming bases. ORSA Journal on Computing 2(4):325-335.
 
+use crate::engine::{self, tolerance};
 use crate::factor::{arena, eta, upper};
-use crate::index::Key as _;
-use crate::{index, invariant, slot, tolerance};
+use crate::index::{self, Key as _};
+use crate::slot;
 
 // The active entries, stored by row with their values and by position as a pattern. Each entry
 // records the slot of its twin in the other line, so a position's values are read through its
@@ -85,8 +86,8 @@ impl Submatrix {
         row: slot::Row,
         position: slot::Position,
         value: f64,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "submatrix::insert",
         };
         let in_row = self.rows.length(row).ok_or(missing)?;
@@ -193,8 +194,8 @@ impl Submatrix {
         &mut self,
         row: slot::Row,
         position: slot::Position,
-    ) -> Result<(f64, u32, u64), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(f64, u32, u64), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "submatrix::unlink_row",
         };
         let slot = self
@@ -214,8 +215,8 @@ impl Submatrix {
         row: slot::Row,
         slot: u32,
         position: slot::Position,
-    ) -> Result<(f64, u32), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(f64, u32), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "submatrix::unlink_row",
         };
         let &(owner, _, _) = self
@@ -246,8 +247,8 @@ impl Submatrix {
         position: slot::Position,
         slot: u32,
         row: slot::Row,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "submatrix::unlink_column",
         };
         let &(owner, _) = self
@@ -273,7 +274,11 @@ impl Submatrix {
         Ok(())
     }
 
-    fn clear(&mut self, row: slot::Row, position: slot::Position) -> Result<(), invariant::Error> {
+    fn clear(
+        &mut self,
+        row: slot::Row,
+        position: slot::Position,
+    ) -> Result<(), engine::InvariantError> {
         let dropped = u64::from(self.rows.length(row).unwrap_or(0));
         self.nonzeros = self.nonzeros.saturating_sub(dropped);
         self.rows.clear(row)?;
@@ -298,8 +303,8 @@ impl Maxima {
         &mut self,
         position: slot::Position,
         matrix: &Submatrix,
-    ) -> Result<f64, invariant::Error> {
-        let missing = invariant::Error { at: "maxima::know" };
+    ) -> Result<f64, engine::InvariantError> {
+        let missing = engine::InvariantError { at: "maxima::know" };
         let maximum = self.columns.get_mut(position).ok_or(missing)?;
 
         if let Maximum::Known(value) = *maximum {
@@ -332,10 +337,13 @@ impl Maxima {
         position: slot::Position,
         old: f64,
         new: f64,
-    ) -> Result<(), invariant::Error> {
-        let maximum = self.columns.get_mut(position).ok_or(invariant::Error {
-            at: "maxima::change",
-        })?;
+    ) -> Result<(), engine::InvariantError> {
+        let maximum = self
+            .columns
+            .get_mut(position)
+            .ok_or(engine::InvariantError {
+                at: "maxima::change",
+            })?;
         let Maximum::Known(value) = *maximum else {
             return Ok(());
         };
@@ -399,10 +407,10 @@ impl Step {
         pivot_cell: Pivot,
         factors: Factors<'_>,
         workspace: &mut Workspace,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         let Pivot { row, position } = pivot_cell;
         let Factors { upper, lower } = factors;
-        let missing = invariant::Error { at: "step::run" };
+        let missing = engine::InvariantError { at: "step::run" };
         let pivot = matrix.value(row, position).ok_or(missing)?;
 
         self.touched_rows.clear();
@@ -456,8 +464,8 @@ impl Step {
         below: slot::Row,
         multiplier: f64,
         workspace: &mut Workspace,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error { at: "step::update" };
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError { at: "step::update" };
         // A pivot row with no entry beyond the pivot changes no row below it; most of a nearly
         // slack basis's rows pivot so, and their rows below can be long.
         if self.pivot_row.is_empty() {
@@ -572,14 +580,14 @@ enum Maximum {
 #[cfg(test)]
 mod tests {
     use crate::index::Key as _;
-    use crate::{invariant, slot};
+    use crate::{engine, slot};
 
     fn unlink_column(
         matrix: &mut super::Submatrix,
         position: slot::Position,
         row: slot::Row,
-    ) -> Result<u64, invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<u64, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "submatrix::unlink_column",
         };
         let slot = matrix

@@ -6,7 +6,8 @@ use num_bigint::BigInt;
 use num_traits::One as _;
 
 use milp_exact::{linear, number};
-use milp_simplex::{basis as simplex_basis, solution as simplex_solution};
+use milp_simplex::engine::basis as simplex_basis;
+use milp_simplex::solve::solution as simplex_solution;
 
 use crate::solver::{verify, verify_dual, verify_primal};
 

@@ -8,9 +8,10 @@
 
 use milp_exact::wide;
 
+use crate::engine::{self, tolerance};
 use crate::index::Key as _;
-use crate::state::partition;
-use crate::{invariant, model, scale, slot, state, tolerance};
+use crate::state::{self, partition};
+use crate::{model, scale, slot};
 
 // The exact check of an optimum's vertex. Every structural's value x_j = x̃_j·2^k_j is a dyadic
 // f64, so it and every row's activity Σ a_ij·x_j are evaluated exactly on a grid of 2^-GRID,
@@ -56,8 +57,8 @@ impl Vertex {
         model: &model::Model,
         scaling: &scale::Scaling,
         state: &state::State,
-    ) -> Result<Fit, invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<Fit, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "vertex::check",
         };
 
@@ -95,7 +96,7 @@ impl Vertex {
     fn activity(
         &self,
         line: impl Iterator<Item = (slot::Var, i64)>,
-    ) -> Result<Option<Interval>, invariant::Error> {
+    ) -> Result<Option<Interval>, engine::InvariantError> {
         let mut low = wide::Wide::ZERO;
         let mut high = wide::Wide::ZERO;
 
@@ -104,7 +105,7 @@ impl Vertex {
                 .columns
                 .get(var.slot())
                 .copied()
-                .ok_or(invariant::Error {
+                .ok_or(engine::InvariantError {
                     at: "vertex::activity",
                 })?;
             if interval.lower == wide::Wide::ZERO && interval.upper == wide::Wide::ZERO {
@@ -139,7 +140,7 @@ impl Vertex {
         state: &state::State,
         var: slot::Var,
         interval: Interval,
-    ) -> Result<Fit, invariant::Error> {
+    ) -> Result<Fit, engine::InvariantError> {
         let bounds = state.domain().bounds(var)?;
         let (lower, upper) = match state.partition().status(var)? {
             partition::Status::Basic(_) => (bounds.lower(), bounds.upper()),

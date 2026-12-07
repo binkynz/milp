@@ -23,11 +23,10 @@ mod upper_table;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::counter;
-use crate::counter::diagnostics as counter_diag;
-use crate::engine::settings;
-use crate::sparse::scattered;
-use crate::{index, invariant, slot, sparse};
+use crate::counter::{self, diagnostics as counter_diag};
+use crate::engine::{self, settings};
+use crate::sparse::{self, scattered};
+use crate::{index, slot};
 
 #[inline]
 fn cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -131,7 +130,7 @@ impl Factor {
         &mut self,
         basic: &mut index::Vec<slot::Position, slot::Var>,
         matrix: &sparse::Lines<slot::Row, f64>,
-    ) -> Result<Factorised, invariant::Error> {
+    ) -> Result<Factorised, engine::InvariantError> {
         self.factorise_with_cancel(basic, matrix, None)
     }
 
@@ -140,9 +139,9 @@ impl Factor {
         basic: &mut index::Vec<slot::Position, slot::Var>,
         matrix: &sparse::Lines<slot::Row, f64>,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Factorised, invariant::Error> {
+    ) -> Result<Factorised, engine::InvariantError> {
         if !self.workspace.elimination.fits(basic, matrix) {
-            return Err(invariant::Error {
+            return Err(engine::InvariantError {
                 at: "factor::factorise",
             });
         }
@@ -181,7 +180,7 @@ impl Factor {
                 .repair(basic, &mut replacements)?;
         }
 
-        Err(invariant::Error {
+        Err(engine::InvariantError {
             at: "factor::factorise repeated repair",
         })
     }
@@ -189,8 +188,8 @@ impl Factor {
     fn rollback(
         basic: &mut index::Vec<slot::Position, slot::Var>,
         replacements: &[(slot::Position, slot::Var)],
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "factor::rollback",
         };
         for &(position, displaced) in replacements.iter().rev() {
@@ -204,7 +203,7 @@ impl Factor {
         rhs: &scattered::Scattered<slot::Row>,
         result: &mut scattered::Scattered<slot::Position>,
         purpose: route::Purpose,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         let route = self.schedule.density.route(purpose);
 
         self.workspace
@@ -264,7 +263,7 @@ impl Factor {
         rhs: &scattered::Scattered<slot::Position>,
         result: &mut scattered::Scattered<slot::Row>,
         purpose: route::Purpose,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         let route = self.schedule.density.route(purpose);
         let all = self.workspace.elimination.rows();
         let rows = self.schedule.extent.rows(all);
@@ -420,7 +419,7 @@ impl Factor {
     pub(crate) fn update(
         &mut self,
         position: slot::Position,
-    ) -> Result<Option<policy::Reason>, invariant::Error> {
+    ) -> Result<Option<policy::Reason>, engine::InvariantError> {
         let spike = self.workspace.scratch.take_spike()?;
         let replaced = self.factors.upper.replace(
             position,
@@ -489,7 +488,7 @@ impl Factor {
 
     // Scales one pivot of U, so solves with the factor go wrong until the next refactorisation.
     #[cfg(test)]
-    pub(crate) fn corrupt(&mut self, times: f64) -> Result<(), invariant::Error> {
+    pub(crate) fn corrupt(&mut self, times: f64) -> Result<(), engine::InvariantError> {
         self.factors.upper.corrupt(times)
     }
 
@@ -513,7 +512,7 @@ impl Factor {
         basic: &index::Vec<slot::Position, slot::Var>,
         matrix: &sparse::Lines<slot::Row, f64>,
         cancel: Option<&AtomicBool>,
-    ) -> Result<elimination::Completion, invariant::Error> {
+    ) -> Result<elimination::Completion, engine::InvariantError> {
         self.factors.update.clear();
         self.workspace.scratch.discard_spike();
 
@@ -638,7 +637,7 @@ impl Scratch {
     }
 
     // Only the latest FTRAN's spike may be used, and only once.
-    fn keep_spike(&mut self) -> Result<(), invariant::Error> {
+    fn keep_spike(&mut self) -> Result<(), engine::InvariantError> {
         self.rows.tidy();
         self.rows.copy_entries_into(&mut self.spike)?;
         self.held = Held::Spike;
@@ -649,9 +648,9 @@ impl Scratch {
         self.held = Held::Nothing;
     }
 
-    fn take_spike(&mut self) -> Result<Spike<'_>, invariant::Error> {
+    fn take_spike(&mut self) -> Result<Spike<'_>, engine::InvariantError> {
         if self.held != Held::Spike {
-            return Err(invariant::Error {
+            return Err(engine::InvariantError {
                 at: "scratch::take_spike without a kept spike",
             });
         }

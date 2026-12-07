@@ -12,8 +12,9 @@ use milp_exact::integer::Integer as _;
 use milp_exact::{integer, value, vast, wide};
 
 use crate::bound::{correction, effort, evaluation, kernel, multiplier, peeling};
-use crate::index::Key as _;
-use crate::{column, index, invariant, model, scale, slot, state};
+use crate::index::{self, Key as _};
+use crate::model::{self, column};
+use crate::{engine, scale, slot, state};
 
 // The bound of y = (1 − λ) y′ + λ y* for a reading's multipliers y′, with every column free on
 // both sides projected, and an interior point y*, with the least λ in [0, 1] that leaves no
@@ -273,7 +274,7 @@ impl Interior {
         (duals, strict): (&[f64], bool),
         objective: &[(slot::Var, i64)],
         (effort, projected): (&mut effort::Effort, &mut effort::Effort),
-    ) -> Result<Result<Interior, Declined>, invariant::Error> {
+    ) -> Result<Result<Interior, Declined>, engine::InvariantError> {
         let failed = if strict {
             Declined::Unverified
         } else {
@@ -283,7 +284,7 @@ impl Interior {
         let mut scaled = Vec::new();
         for (row, &dual) in (0_u32..).zip(duals) {
             let row = slot::Row::from_slot(row);
-            let power = scaling.exponent(row).ok_or(invariant::Error {
+            let power = scaling.exponent(row).ok_or(engine::InvariantError {
                 at: "interior::verify",
             })?;
             scaled.push(dual * scale::Scaling::power(power - exponent));
@@ -472,8 +473,10 @@ mod tests {
 
     use crate::bound::{correction, effort, shift};
     use crate::engine::{self, settings};
-    use crate::model::{builder, fixture};
-    use crate::{column, index, model, slot, state};
+    use crate::model::{
+        self, column, {builder, fixture},
+    };
+    use crate::{index, slot, state};
 
     type Fraction = integer::Fraction<vast::Vast>;
 

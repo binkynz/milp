@@ -1,7 +1,9 @@
 //! Round duals to dyadic multipliers in scaled space, coarsening the grid rather than clamping, so the safe bound stays exact in integers.
 
-use crate::index::Key as _;
-use crate::{bound, index, invariant, model, row, scale, slot, tolerance};
+use crate::engine::{self, tolerance};
+use crate::index::{self, Key as _};
+use crate::model::{self, row};
+use crate::{bound, scale, slot};
 
 // Row multipliers rounded for an exact bound. Each ỹ_i is rounded in scaled space, where the
 // duals are O(1), on a 2^-SAFE_SHIFT grid: that grid is the f64 roundoff of such a dual, so
@@ -39,8 +41,8 @@ impl Multipliers {
     pub(crate) fn from_listed(
         rows: u32,
         listed: &[(row::Id, bound::Multiplier)],
-    ) -> Result<Multipliers, invariant::Error> {
-        let unknown = invariant::Error {
+    ) -> Result<Multipliers, engine::InvariantError> {
+        let unknown = engine::InvariantError {
             at: "multiplier::from_listed",
         };
         let mut multipliers = Multipliers::new(rows);
@@ -74,7 +76,7 @@ impl Multipliers {
         scaling: &scale::Scaling,
         objective_exponent: i32,
         duals: impl Iterator<Item = f64> + Clone,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         let coarsening = Multipliers::coarsening(duals.clone())?;
         let shift = tolerance::SAFE_SHIFT - coarsening;
         let grid = scale::Scaling::power(shift);
@@ -88,9 +90,10 @@ impl Multipliers {
             .enumerate()
             .zip(self.exponents.values_mut())
         {
-            let row = slot::Row::from_slot(u32::try_from(row).map_err(|_| invariant::Error {
-                at: "multiplier::round",
-            })?);
+            let row =
+                slot::Row::from_slot(u32::try_from(row).map_err(|_| engine::InvariantError {
+                    at: "multiplier::round",
+                })?);
             let dual = duals.next().unwrap_or(0.0);
             let clamped = if dual.is_nan() {
                 0.0
@@ -100,7 +103,7 @@ impl Multipliers {
 
             *rounded = (clamped * grid).round_ties_even() as i64;
             *exponent = shift
-                + scaling.exponent(row).ok_or(invariant::Error {
+                + scaling.exponent(row).ok_or(engine::InvariantError {
                     at: "multiplier::round",
                 })?
                 - objective_exponent;
@@ -115,7 +118,7 @@ impl Multipliers {
         &mut self,
         scaling: &scale::Scaling,
         ray: impl Iterator<Item = f64> + Clone,
-    ) -> Result<bool, invariant::Error> {
+    ) -> Result<bool, engine::InvariantError> {
         let largest = ray
             .clone()
             .fold(0.0, |largest: f64, value| largest.max(value.abs()));
@@ -123,10 +126,11 @@ impl Multipliers {
             return Ok(false);
         }
 
-        let biased =
-            i32::try_from((largest.to_bits() >> 52) & 0x7ff).map_err(|_| invariant::Error {
+        let biased = i32::try_from((largest.to_bits() >> 52) & 0x7ff).map_err(|_| {
+            engine::InvariantError {
                 at: "multiplier::round_ray",
-            })?;
+            }
+        })?;
         let factor = scale::Scaling::power(Multipliers::RAY_EXPONENT - (biased - 1023));
         self.round(scaling, 0, ray.map(|value| value * factor))?;
         Ok(true)
@@ -136,7 +140,7 @@ impl Multipliers {
     // the lower side and a negative one the upper, so neither the bound nor the multipliers
     // handed out rest on it. Any multipliers give a valid bound, so this only weakens it. A
     // model with no steering side is left as it was, listing included.
-    pub(crate) fn clamp(&mut self, model: &model::Model) -> Result<(), invariant::Error> {
+    pub(crate) fn clamp(&mut self, model: &model::Model) -> Result<(), engine::InvariantError> {
         if !model.steered() {
             return Ok(());
         }
@@ -165,7 +169,7 @@ impl Multipliers {
             .any(|(rounded, range)| range.steering().picked(rounded.cmp(&0)))
     }
 
-    pub(crate) fn negate(&mut self) -> Result<(), invariant::Error> {
+    pub(crate) fn negate(&mut self) -> Result<(), engine::InvariantError> {
         for rounded in self.rounded.values_mut() {
             *rounded = -*rounded;
         }
@@ -175,7 +179,7 @@ impl Multipliers {
 
     // How many powers of two the largest finite dual lies beyond the limit: halving every dual
     // that many times leaves the largest in [limit / 2, limit). Zero when it is within the limit.
-    fn coarsening(duals: impl Iterator<Item = f64>) -> Result<i32, invariant::Error> {
+    fn coarsening(duals: impl Iterator<Item = f64>) -> Result<i32, engine::InvariantError> {
         let largest = duals
             .filter(|dual| dual.is_finite())
             .fold(0.0, |largest: f64, dual| largest.max(dual.abs()));
@@ -189,16 +193,16 @@ impl Multipliers {
     }
 
     // ⌊log2 |value|⌋ of a normal value, from its exponent bits.
-    fn binary_exponent(value: f64) -> Result<i32, invariant::Error> {
+    fn binary_exponent(value: f64) -> Result<i32, engine::InvariantError> {
         let biased =
-            i32::try_from((value.to_bits() >> 52) & 0x7ff).map_err(|_| invariant::Error {
+            i32::try_from((value.to_bits() >> 52) & 0x7ff).map_err(|_| engine::InvariantError {
                 at: "multiplier::binary_exponent",
             })?;
         Ok(biased - 1023)
     }
 
-    fn list(&mut self) -> Result<(), invariant::Error> {
-        let narrow = invariant::Error {
+    fn list(&mut self) -> Result<(), engine::InvariantError> {
+        let narrow = engine::InvariantError {
             at: "multiplier::list",
         };
 
@@ -225,13 +229,16 @@ mod tests {
     use milp_exact::{integer, value, vast};
 
     use crate::bound::{evaluation, multiplier};
-    use crate::index::Key as _;
-    use crate::model::{builder, fixture};
-    use crate::{coefficient, column, index, model, scale, slot, state, tolerance};
+    use crate::engine::tolerance;
+    use crate::index::{self, Key as _};
+    use crate::model::{
+        self, column, term, {builder, fixture},
+    };
+    use crate::{scale, slot, state};
 
     type Fraction = integer::Fraction<vast::Vast>;
 
-    const COEFFICIENT: i64 = coefficient::Coefficient::LIMIT;
+    const COEFFICIENT: i64 = term::Coefficient::LIMIT;
     const BOUND: i64 = column::Bounds::LIMIT;
 
     fn vast_from_limbs(limbs: [u64; 6]) -> vast::Vast {

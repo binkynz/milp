@@ -7,11 +7,14 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use milp_exact::value;
 
-use crate::bound::{self, correction, effort, evaluation, listing, multiplier, vertex};
-use crate::counter::diagnostics as counter_diag;
-use crate::index::Key as _;
+use crate::bound::{
+    self, certificate, correction, effort, evaluation, listing, multiplier, vertex,
+};
+use crate::counter::{self, diagnostics as counter_diag};
+use crate::index::{self, Key as _};
+use crate::model::{self, column, row};
 use crate::sparse::scattered;
-use crate::{certificate, column, counter, index, invariant, model, row, scale, slot, state};
+use crate::{engine, scale, slot, state};
 
 // The exact multipliers behind the engine's safe bounds and certificates. A cutoff check or a
 // candidate ray needs its evaluation at once, on scratch of its own; an optimum's waits for a
@@ -36,7 +39,7 @@ pub(crate) struct Proof {
 #[derive(Debug)]
 struct Optimum {
     // None while no optimum stands; empty until the first request for its bound.
-    settled: Option<OnceLock<Result<Evaluated, invariant::Error>>>,
+    settled: Option<OnceLock<Result<Evaluated, engine::InvariantError>>>,
     // The buffers of the last evaluation, kept for the next.
     spare: Mutex<Option<Evaluated>>,
 }
@@ -84,7 +87,7 @@ impl Optimum {
         model: &model::Model,
         scaling: &scale::Scaling,
         state: &state::State,
-    ) -> Result<Option<&Evaluated>, invariant::Error> {
+    ) -> Result<Option<&Evaluated>, engine::InvariantError> {
         let Some(settled) = &self.settled else {
             return Ok(None);
         };
@@ -174,7 +177,7 @@ impl Proof {
         state: &state::State,
         counters: &mut counter::Counters,
         scope: vertex::Scope,
-    ) -> Result<vertex::Fit, invariant::Error> {
+    ) -> Result<vertex::Fit, engine::InvariantError> {
         match (scope, scaling.width()) {
             (vertex::Scope::ByWidth, scale::Width::Narrow) => Ok(vertex::Fit::Within),
             (vertex::Scope::Always, _)
@@ -190,7 +193,7 @@ impl Proof {
         model: &model::Model,
         scaling: &scale::Scaling,
         state: &state::State,
-    ) -> Result<Option<&Evaluated>, invariant::Error> {
+    ) -> Result<Option<&Evaluated>, engine::InvariantError> {
         self.optimum.get(model, scaling, state)
     }
 
@@ -208,7 +211,7 @@ impl Proof {
         state: &state::State,
         binding: certificate::Binding,
         counters: &mut counter::Counters,
-    ) -> Result<Option<value::Value>, invariant::Error> {
+    ) -> Result<Option<value::Value>, engine::InvariantError> {
         let scratch = self
             .scratch
             .get_or_insert_with(|| Evaluated::new(model.rows(), model.columns()));
@@ -234,7 +237,7 @@ impl Proof {
         scaling: &scale::Scaling,
         state: &state::State,
         counters: &mut counter::Counters,
-    ) -> Result<Option<value::Value>, invariant::Error> {
+    ) -> Result<Option<value::Value>, engine::InvariantError> {
         let mut evaluated = self
             .leaving_scratch
             .lock()
@@ -325,7 +328,7 @@ impl Proof {
         state: &state::State,
         ray: Ray<'_>,
         counters: &mut counter::Counters,
-    ) -> Result<Option<certificate::Farkas>, invariant::Error> {
+    ) -> Result<Option<certificate::Farkas>, engine::InvariantError> {
         let scratch = self
             .scratch
             .get_or_insert_with(|| Evaluated::new(model.rows(), model.columns()));
@@ -411,7 +414,7 @@ impl Evaluated {
         model: &model::Model,
         scaling: &scale::Scaling,
         state: &state::State,
-    ) -> Result<evaluation::Reading, invariant::Error> {
+    ) -> Result<evaluation::Reading, engine::InvariantError> {
         let objective = model
             .objective(state.costs().objective())
             .unwrap_or_default();
@@ -441,7 +444,7 @@ impl Evaluated {
         (exponent, duals): (i32, impl Iterator<Item = f64> + Clone),
         (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
         objective: &[(slot::Var, i64)],
-    ) -> Result<evaluation::Reading, invariant::Error> {
+    ) -> Result<evaluation::Reading, engine::InvariantError> {
         self.reading = None;
         self.multipliers.round(scaling, exponent, duals)?;
         self.multipliers.clamp(model)?;
@@ -465,7 +468,7 @@ impl Evaluated {
         state: &state::State,
         rho: &scattered::Scattered<slot::Row>,
         direction: f64,
-    ) -> Result<(Option<value::Value>, u64), invariant::Error> {
+    ) -> Result<(Option<value::Value>, u64), engine::InvariantError> {
         self.reading = None;
         let ray = (0..model.rows())
             .map(|row| direction * rho.value(slot::Row::from_slot(row)).unwrap_or(0.0));
@@ -562,7 +565,7 @@ impl Verification {
         model: &model::Model,
         state: &state::State,
         multipliers: &[(row::Id, bound::Multiplier)],
-    ) -> Result<bool, invariant::Error> {
+    ) -> Result<bool, engine::InvariantError> {
         if multipliers
             .iter()
             .any(|&(row, _)| state.rows().deactivated(slot::Row::from(row)))

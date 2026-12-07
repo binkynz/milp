@@ -10,10 +10,11 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+use crate::engine::{self, tolerance};
 use crate::factor::{eta, reach, route, upper_table as table};
 use crate::index::Key as _;
+use crate::slot;
 use crate::sparse::scattered;
-use crate::{invariant, slot, tolerance};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PackState {
@@ -68,7 +69,7 @@ impl Upper {
         self.rows_packed = PackState::Unpacked;
     }
 
-    fn pack_columns_if_needed(&mut self) -> Result<(), invariant::Error> {
+    fn pack_columns_if_needed(&mut self) -> Result<(), engine::InvariantError> {
         if self.columns_packed == PackState::Unpacked && self.entries.nonzeros() >= 256 {
             self.order.ensure_dense();
             self.entries
@@ -78,7 +79,7 @@ impl Upper {
         Ok(())
     }
 
-    fn pack_rows_if_needed(&mut self) -> Result<(), invariant::Error> {
+    fn pack_rows_if_needed(&mut self) -> Result<(), engine::InvariantError> {
         if self.rows_packed == PackState::Unpacked && self.entries.nonzeros() >= 256 {
             self.order.ensure_dense();
             self.entries
@@ -100,8 +101,8 @@ impl Upper {
 
     // Scales the last row's pivot, so solves through it come out wrong.
     #[cfg(test)]
-    pub(crate) fn corrupt(&mut self, times: f64) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    pub(crate) fn corrupt(&mut self, times: f64) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "upper::corrupt",
         };
         let pivot = self.order.pivots().next_back().ok_or(missing)?;
@@ -118,7 +119,7 @@ impl Upper {
         row: slot::Row,
         position: slot::Position,
         diagonal: f64,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         let rank = self.order.append(row, position, diagonal)?;
         self.pivots.set(row, position, rank)
     }
@@ -128,7 +129,7 @@ impl Upper {
         row: slot::Row,
         position: slot::Position,
         value: f64,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.entries.push(row, position, value)
     }
 
@@ -143,8 +144,8 @@ impl Upper {
         x: &mut scattered::Scattered<slot::Position>,
         route: route::Route,
         queue: &mut reach::Queue,
-    ) -> Result<u64, invariant::Error> {
-        let missing = invariant::Error { at: "upper::ftran" };
+    ) -> Result<u64, engine::InvariantError> {
+        let missing = engine::InvariantError { at: "upper::ftran" };
         let mut touched: u64 = 0;
         self.pack_columns_if_needed()?;
 
@@ -315,8 +316,8 @@ impl Upper {
         z: &mut scattered::Scattered<slot::Row>,
         route: route::Route,
         queue: &mut reach::Queue,
-    ) -> Result<u64, invariant::Error> {
-        let missing = invariant::Error { at: "upper::btran" };
+    ) -> Result<u64, engine::InvariantError> {
+        let missing = engine::InvariantError { at: "upper::btran" };
         let mut touched: u64 = 0;
         self.pack_rows_if_needed()?;
 
@@ -468,8 +469,8 @@ impl Upper {
         spike: &[(slot::Row, f64)],
         work: &mut scattered::Scattered<slot::Position>,
         etas: &mut eta::Etas,
-    ) -> Result<Replaced, invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<Replaced, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "upper::replace",
         };
         let leaving = self.pivots.row(position).ok_or(missing)?;
@@ -624,8 +625,8 @@ impl Upper {
         &mut self,
         y: &mut scattered::Scattered<slot::Row>,
         x: &mut scattered::Scattered<slot::Position>,
-    ) -> Result<u64, invariant::Error> {
-        let missing = invariant::Error { at: "upper::ftran" };
+    ) -> Result<u64, engine::InvariantError> {
+        let missing = engine::InvariantError { at: "upper::ftran" };
         let mut touched: u64 = 0;
         self.order.ensure_dense();
         let y_values = y.values_mut();
@@ -667,8 +668,8 @@ impl Upper {
         &mut self,
         w: &mut scattered::Scattered<slot::Position>,
         z: &mut scattered::Scattered<slot::Row>,
-    ) -> Result<u64, invariant::Error> {
-        let missing = invariant::Error { at: "upper::btran" };
+    ) -> Result<u64, engine::InvariantError> {
+        let missing = engine::InvariantError { at: "upper::btran" };
         let mut touched: u64 = 0;
         self.order.ensure_dense();
         let w_values = w.values_mut();

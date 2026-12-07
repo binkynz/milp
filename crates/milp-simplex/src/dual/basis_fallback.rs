@@ -2,10 +2,11 @@
 
 use std::sync::Arc;
 
-use crate::dual::pivot;
-use crate::dual::{pricing, pricing_weight as weight};
-use crate::state::partition;
-use crate::{invariant, state};
+use crate::dual::{
+    pivot, {pricing, pricing_weight as weight},
+};
+use crate::engine;
+use crate::state::{self, partition};
 
 // The basis of the last refactorisation that needed no repair, and the first basis change made
 // after it. A singular refactorisation goes back to it with that change forbidden: the
@@ -81,7 +82,7 @@ impl Saved {
         self,
         state: &mut state::State,
         pricing: &mut pricing::Pricing,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         state.placement().restore(self.partition)?;
         pricing.restore((&self.weights, self.provenance))
     }
@@ -91,9 +92,9 @@ impl Saved {
 mod tests {
     use std::sync::Arc;
 
-    use crate::dual::basis_fallback as fallback;
-    use crate::dual::pivot;
-    use crate::dual::{pricing, pricing_weight as weight};
+    use crate::dual::{
+        basis_fallback as fallback, pivot, {pricing, pricing_weight as weight},
+    };
     use crate::index::Key as _;
     use crate::slot;
     use crate::state::partition;

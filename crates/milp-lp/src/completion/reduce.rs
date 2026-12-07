@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 
 use milp_core::model::column as model_col;
 use milp_exact::number;
-use milp_simplex::model as simplex_model;
-use milp_simplex::model::builder as simplex_builder;
-use milp_simplex::{column as simplex_column, row as simplex_row, term as simplex_term};
+use milp_simplex::model::{
+    self as simplex_model, builder as simplex_builder, column as simplex_column,
+    row as simplex_row, term as simplex_term,
+};
 
 use crate::{completion, solver};
 

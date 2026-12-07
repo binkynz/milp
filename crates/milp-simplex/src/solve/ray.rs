@@ -5,12 +5,14 @@
 use milp_exact::{integer, wide};
 
 use crate::bound::{effort, kernel};
+use crate::engine::{self, basis};
 use crate::index::Key as _;
-use crate::{basis, column, engine, slot};
+use crate::model::column;
+use crate::slot;
 
 /// An exact integral direction over structural columns in model units, reduced to lowest terms.
 ///
-/// Returned by [`crate::solution::View::ray`] for a nonbasic column leaving its side: every
+/// Returned by [`crate::solve::solution::View::ray`] for a nonbasic column leaving its side: every
 /// row whose logical is nonbasic keeps its activity constant along this direction, every other
 /// nonbasic structural column stays fixed, and the basic structural columns move according to
 /// the basis equations.

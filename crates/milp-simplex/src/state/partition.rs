@@ -8,10 +8,12 @@
 //! - Achim Koberstein, Uwe H. Suhl (2007). Progress in the dual simplex method for large scale LP problems: practical dual phase I algorithms. Computational Optimization and Applications 37(1):49-65.
 //! - Albert L. Zobrist (1970). A new hashing method with application for game playing. Technical Report 88, Computer Sciences Department, University of Wisconsin, Madison.
 
-use crate::index::Key as _;
-use crate::sparse::scattered;
+use crate::engine::{self, basis};
+use crate::index::{self, Key as _};
+use crate::model::column;
+use crate::sparse::{self, scattered};
 use crate::state::{domain, nonbasic, price, primal};
-use crate::{basis, column, factor, index, invariant, scale, slot, sparse};
+use crate::{factor, scale, slot};
 
 pub(crate) struct SplitMix;
 
@@ -123,8 +125,8 @@ impl Partition {
         statuses: &basis::Packed,
         vars: u32,
         rows: u32,
-    ) -> Result<Partition, invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<Partition, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "partition::restored",
         };
         let mut status = index::Vec::new();
@@ -195,13 +197,13 @@ impl Partition {
         self.upper_structurals
     }
 
-    pub(crate) fn status(&self, var: slot::Var) -> Result<Status, invariant::Error> {
-        self.status.get(var).copied().ok_or(invariant::Error {
+    pub(crate) fn status(&self, var: slot::Var) -> Result<Status, engine::InvariantError> {
+        self.status.get(var).copied().ok_or(engine::InvariantError {
             at: "partition::status",
         })
     }
 
-    pub(crate) fn is_basic(&self, var: slot::Var) -> Result<bool, invariant::Error> {
+    pub(crate) fn is_basic(&self, var: slot::Var) -> Result<bool, engine::InvariantError> {
         Ok(matches!(self.status(var)?, Status::Basic(_)))
     }
 
@@ -209,10 +211,16 @@ impl Partition {
         self.basic.values()
     }
 
-    pub(crate) fn basic_at(&self, position: slot::Position) -> Result<slot::Var, invariant::Error> {
-        self.basic.get(position).copied().ok_or(invariant::Error {
-            at: "partition::basic_at",
-        })
+    pub(crate) fn basic_at(
+        &self,
+        position: slot::Position,
+    ) -> Result<slot::Var, engine::InvariantError> {
+        self.basic
+            .get(position)
+            .copied()
+            .ok_or(engine::InvariantError {
+                at: "partition::basic_at",
+            })
     }
 
     pub(crate) fn vars(&self) -> u32 {
@@ -232,18 +240,22 @@ impl Partition {
     }
 
     // Moves a nonbasic to the other side; a basic variable changes only through `exchange`.
-    pub(crate) fn rest(&mut self, var: slot::Var, side: Status) -> Result<(), invariant::Error> {
-        let status = self.status.get_mut(var).ok_or(invariant::Error {
+    pub(crate) fn rest(
+        &mut self,
+        var: slot::Var,
+        side: Status,
+    ) -> Result<(), engine::InvariantError> {
+        let status = self.status.get_mut(var).ok_or(engine::InvariantError {
             at: "partition::rest",
         })?;
 
         match (*status, side) {
-            (Status::Basic(_), _) | (_, Status::Basic(_)) => Err(invariant::Error {
+            (Status::Basic(_), _) | (_, Status::Basic(_)) => Err(engine::InvariantError {
                 at: "partition::rest on a basic",
             }),
             (old, new) => {
                 *status = new;
-                *self.side.get_mut(var).ok_or(invariant::Error {
+                *self.side.get_mut(var).ok_or(engine::InvariantError {
                     at: "partition::rest",
                 })? = new.side_tag();
                 self.adjust_upper(var, old, new);
@@ -257,8 +269,8 @@ impl Partition {
         position: slot::Position,
         entering: slot::Var,
         side: Status,
-    ) -> Result<slot::Var, invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<slot::Var, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "partition::exchange",
         };
         if matches!(side, Status::Basic(_)) || self.is_basic(entering)? {
@@ -285,7 +297,7 @@ impl Partition {
         factor: &mut factor::Factor,
         matrix: &sparse::Lines<slot::Row, f64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<factor::Factorised, invariant::Error> {
+    ) -> Result<factor::Factorised, engine::InvariantError> {
         factor.factorise_with_cancel(&mut self.basic, matrix, cancel)
     }
 
@@ -294,8 +306,8 @@ impl Partition {
         position: slot::Position,
         displaced: slot::Var,
         side: Status,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "partition::displace",
         };
         let logical = self.basic_at(position)?;
@@ -393,7 +405,7 @@ impl<'s> Placement<'s> {
         var: slot::Var,
         bounds: column::Bounds,
         scaling: &scale::Scaling,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         let was_fixed = self.domain.fixed(var)?;
         self.domain.set(var, bounds, scaling.box_factor(var))?;
 
@@ -417,14 +429,14 @@ impl<'s> Placement<'s> {
     }
 
     // A whole new basis, as a snapshot describes it; the factor is the caller's to rebuild.
-    pub(crate) fn restore(&mut self, partition: Partition) -> Result<(), invariant::Error> {
+    pub(crate) fn restore(&mut self, partition: Partition) -> Result<(), engine::InvariantError> {
         *self.partition = partition;
         self.nonbasic.refill(self.partition)?;
         self.moved.lose();
         self.settle_nonbasics()
     }
 
-    pub(crate) fn settle_nonbasics(&mut self) -> Result<(), invariant::Error> {
+    pub(crate) fn settle_nonbasics(&mut self) -> Result<(), engine::InvariantError> {
         for slot in 0..self.partition.vars() {
             self.settle(slot::Var::from_slot(slot))?;
         }
@@ -434,7 +446,10 @@ impl<'s> Placement<'s> {
     // Moves every non-fixed nonbasic whose d_j has the wrong sign beyond the tolerance to the
     // bound its sign selects; with every variable boxed this always restores dual feasibility.
     // x_B follows the recorded moves at the next update.
-    pub(crate) fn flip_infeasible(&mut self, tolerance: f64) -> Result<u32, invariant::Error> {
+    pub(crate) fn flip_infeasible(
+        &mut self,
+        tolerance: f64,
+    ) -> Result<u32, engine::InvariantError> {
         let mut flipped: u32 = 0;
 
         for slot in 0..self.partition.vars() {
@@ -451,7 +466,7 @@ impl<'s> Placement<'s> {
         &mut self,
         var: slot::Var,
         tolerance: f64,
-    ) -> Result<bool, invariant::Error> {
+    ) -> Result<bool, engine::InvariantError> {
         if self.domain.fixed(var)? {
             return Ok(false);
         }
@@ -474,13 +489,13 @@ impl<'s> Placement<'s> {
         &mut self,
         vars: &[slot::Var],
         column: &scattered::Scattered<slot::Position>,
-    ) -> Result<u32, invariant::Error> {
+    ) -> Result<u32, engine::InvariantError> {
         for &var in vars {
             let side = match self.partition.status(var)? {
                 Status::Lower => Status::Upper,
                 Status::Upper => Status::Lower,
                 Status::Basic(_) => {
-                    return Err(invariant::Error {
+                    return Err(engine::InvariantError {
                         at: "state::flip on a basic",
                     });
                 }
@@ -491,7 +506,7 @@ impl<'s> Placement<'s> {
         }
 
         self.move_basics(column, 1.0)?;
-        u32::try_from(vars.len()).map_err(|_| invariant::Error { at: "state::flip" })
+        u32::try_from(vars.len()).map_err(|_| engine::InvariantError { at: "state::flip" })
     }
 
     // The primal step of a basis change: with α_q = `column`, the basic at `position` moves
@@ -503,8 +518,8 @@ impl<'s> Placement<'s> {
         entering: slot::Var,
         column: &scattered::Scattered<slot::Position>,
         side: Status,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error { at: "state::pivot" };
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError { at: "state::pivot" };
         if self.partition.is_basic(entering)? {
             return Err(missing);
         }
@@ -525,18 +540,22 @@ impl<'s> Placement<'s> {
     pub(crate) fn follow(
         &mut self,
         column: &scattered::Scattered<slot::Position>,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.move_basics(column, 1.0)
     }
 
-    pub(crate) fn settle(&mut self, var: slot::Var) -> Result<(), invariant::Error> {
+    pub(crate) fn settle(&mut self, var: slot::Var) -> Result<(), engine::InvariantError> {
         match self.domain.rest(var, self.partition.status(var)?)? {
             Some(value) => self.primal.set(var, value),
             None => Ok(()),
         }
     }
 
-    pub(crate) fn rest(&mut self, var: slot::Var, side: Status) -> Result<(), invariant::Error> {
+    pub(crate) fn rest(
+        &mut self,
+        var: slot::Var,
+        side: Status,
+    ) -> Result<(), engine::InvariantError> {
         self.partition.rest(var, side)?;
         let (before, after) = self.settle_moving(var)?;
         self.moved.record_nonbasic(var, before, after);
@@ -548,7 +567,7 @@ impl<'s> Placement<'s> {
         &mut self,
         column: &scattered::Scattered<slot::Position>,
         times: f64,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         for (position, value) in column.entries() {
             self.primal
                 .add(self.partition.basic_at(position)?, -times * value)?;
@@ -557,7 +576,7 @@ impl<'s> Placement<'s> {
     }
 
     // Settles the variable and returns its value before and after.
-    fn settle_moving(&mut self, var: slot::Var) -> Result<(f64, f64), invariant::Error> {
+    fn settle_moving(&mut self, var: slot::Var) -> Result<(f64, f64), engine::InvariantError> {
         let before = self.primal.value(var)?;
 
         self.settle(var)?;

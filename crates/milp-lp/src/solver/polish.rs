@@ -8,14 +8,15 @@ use num_traits::One as _;
 
 use milp_core::clock;
 use milp_exact::number;
-use milp_simplex::engine::settings as simplex_settings;
-use milp_simplex::model as simplex_model;
-use milp_simplex::model::builder as simplex_builder;
-use milp_simplex::{
-    basis as simplex_basis, certificate as simplex_cert, column as simplex_column,
-    counter as simplex_counter, engine as simplex_engine, outcome as simplex_outcome,
-    solve as simplex_solve, term as simplex_term,
+use milp_simplex::bound::certificate as simplex_cert;
+use milp_simplex::engine::{
+    self as simplex_engine, basis as simplex_basis, settings as simplex_settings,
 };
+use milp_simplex::model::{
+    self as simplex_model, builder as simplex_builder, column as simplex_column,
+    term as simplex_term,
+};
+use milp_simplex::{counter as simplex_counter, solve as simplex_solve};
 
 use crate::solver;
 use crate::solver::verify;
@@ -267,7 +268,7 @@ fn run_polish_pass(
     )));
     let res = polish_eng.solve_with_cancel(req, cancel);
     let (check, cancelled) = match res {
-        Ok(simplex_outcome::Outcome::Optimal(view)) => {
+        Ok(simplex_solve::Outcome::Optimal(view)) => {
             let check = verify::evaluate_basis(
                 &view,
                 ctx.cols,
@@ -288,9 +289,7 @@ fn run_polish_pass(
                 },
             )
         }
-        Ok(simplex_outcome::Outcome::Unsolved(u))
-            if u.cause == simplex_outcome::Cause::Cancelled =>
-        {
+        Ok(simplex_solve::Outcome::Unsolved(u)) if u.cause == simplex_solve::Cause::Cancelled => {
             (verify::BasisCheck::InvalidBasis, PolishCancel::Cancelled)
         }
         _ => (
@@ -474,7 +473,7 @@ pub(crate) fn check_zero_objective_feasibility(
     )))
     .with_bound(simplex_solve::Bound::Asked);
     let check = match eng.solve_with_cancel(req, cancel) {
-        Ok(simplex_outcome::Outcome::Optimal(view)) => {
+        Ok(simplex_solve::Outcome::Optimal(view)) => {
             match verify::reconstruct_primals(
                 &view,
                 &new_cols,
@@ -492,12 +491,10 @@ pub(crate) fn check_zero_objective_feasibility(
                 None => ZeroObjCheck::Unknown,
             }
         }
-        Ok(simplex_outcome::Outcome::Infeasible(farkas)) => {
+        Ok(simplex_solve::Outcome::Infeasible(farkas)) => {
             ZeroObjCheck::Infeasible(farkas_from_simplex(&farkas))
         }
-        Ok(simplex_outcome::Outcome::Unsolved(u))
-            if u.cause == simplex_outcome::Cause::Cancelled =>
-        {
+        Ok(simplex_solve::Outcome::Unsolved(u)) if u.cause == simplex_solve::Cause::Cancelled => {
             ZeroObjCheck::Cancelled
         }
         _ if clock::CancelToken::flag_cancelled(cancel) => ZeroObjCheck::Cancelled,

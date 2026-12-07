@@ -8,9 +8,10 @@
 //! - István Maros (2003). Computational Techniques of the Simplex Method. International Series in Operations Research & Management Science 61. Kluwer, Boston.
 
 use crate::dual::{basis, iteration, ratio, workspace};
+use crate::engine::{self, tolerance};
 use crate::factor::policy;
-use crate::state::partition;
-use crate::{counter, invariant, scale, slot, state, tolerance};
+use crate::state::{self, partition};
+use crate::{counter, scale, slot};
 
 // One basis change as the ratio test chose it: the leaving row, the entering variable, the dual
 // step length and the pivot element α_rq as the pivot row priced it.
@@ -62,7 +63,7 @@ impl Pivot {
         basis: &mut basis::Basis,
         ratio: &ratio::Ratio,
         counters: &mut counter::Counters,
-    ) -> Result<Option<policy::Reason>, invariant::Error> {
+    ) -> Result<Option<policy::Reason>, engine::InvariantError> {
         basis
             .pivoting()
             .update_columns(scaling, state, ratio.flips())?;
@@ -94,7 +95,7 @@ impl Pivot {
         (workspace, tolerance): (&workspace::Workspace, f64),
         group: &[slot::Var],
         counters: &mut counter::Counters,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         let theta = self.leaving.direction() * self.step;
 
         state.step_duals(
@@ -125,7 +126,7 @@ impl Pivot {
         workspace: &workspace::Workspace,
         flips: &[slot::Var],
         counters: &mut counter::Counters,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         let side = if self.leaving.direction() > 0.0 {
             partition::Status::Upper
         } else {

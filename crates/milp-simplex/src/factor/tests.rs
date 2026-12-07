@@ -1,11 +1,13 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::engine::settings;
+use crate::engine::{settings, tolerance};
 use crate::factor::{self, policy, route};
-use crate::index::Key as _;
-use crate::model::{builder, fixture, generator};
+use crate::index::{self, Key as _};
+use crate::model::{
+    self, column, row, {builder, fixture, generator},
+};
+use crate::slot;
 use crate::sparse::{self, scattered};
-use crate::{column, index, model, row, slot, tolerance};
 
 struct ProductEta {
     leaving: usize,

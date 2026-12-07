@@ -2,9 +2,10 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::bound::proof;
+use crate::bound::{certificate, proof};
 use crate::engine::{self, run};
-use crate::{certificate, dual, iterate, outcome, solution, solve, state, tableau};
+use crate::solve::{self, solution, tableau};
+use crate::{dual, state};
 
 impl engine::Engine {
     /// Confirms that `binding` matches this engine's current trail position and row-set version.
@@ -47,20 +48,20 @@ impl engine::Engine {
     /// Solves the active LP under `request` (pivot budget, optional exact cutoff, and unsolved
     /// bound policy).
     ///
-    /// If the previous call stopped with [`outcome::Cause::Budget`] and no state-mutating method
+    /// If the previous call stopped with [`solve::Cause::Budget`] and no state-mutating method
     /// ran in between, the solve continues from where it stopped. Numerical difficulty returns
-    /// `Ok(outcome::Outcome::Unsolved(_))`; `Err(solve::Error)` indicates an internal invariant
+    /// `Ok(solve::Outcome::Unsolved(_))`; `Err(solve::Error)` indicates an internal invariant
     /// violation, after which only [`Engine::renew`](engine::Engine::renew) restores a sound
     /// iterate.
-    pub fn solve(&mut self, request: solve::Request) -> Result<outcome::Outcome<'_>, solve::Error> {
+    pub fn solve(&mut self, request: solve::Request) -> Result<solve::Outcome<'_>, solve::Error> {
         self.solve_with_cancel(request, None)
     }
 
     /// Solves the active LP under `request` while cooperatively polling `cancel`.
     ///
     /// When `cancel` is observed as `true` (with relaxed ordering) before or during factorization
-    /// or pivoting, the solve stops promptly with [`outcome::Outcome::Unsolved`] carrying
-    /// [`outcome::Cause::Cancelled`] and `bound: None`. Any partial LU factorization is marked
+    /// or pivoting, the solve stops promptly with [`solve::Outcome::Unsolved`] carrying
+    /// [`solve::Cause::Cancelled`] and `bound: None`. Any partial LU factorization is marked
     /// unfactored and continuation is reset to fresh so a subsequent uncancelled
     /// [`Engine::solve`](engine::Engine::solve) refactorizes from the current basis and converges
     /// cleanly.
@@ -68,13 +69,13 @@ impl engine::Engine {
         &mut self,
         request: solve::Request,
         cancel: Option<&AtomicBool>,
-    ) -> Result<outcome::Outcome<'_>, solve::Error> {
+    ) -> Result<solve::Outcome<'_>, solve::Error> {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             self.history.continuation = run::Continuation::Fresh;
             self.dual.conclude(dual::Optimum::Lost);
             self.proofs.proof.unbind();
-            return Ok(outcome::Outcome::Unsolved(outcome::Unsolved {
-                cause: outcome::Cause::Cancelled,
+            return Ok(solve::Outcome::Unsolved(solve::Unsolved {
+                cause: solve::Cause::Cancelled,
                 bound: None,
             }));
         }
@@ -86,8 +87,8 @@ impl engine::Engine {
         let cancelled_pre_pivot = self.stats.counters.pivots == before_pivots
             && matches!(
                 ended,
-                Ok(run::Ended::Unsolved(outcome::Unsolved {
-                    cause: outcome::Cause::Cancelled,
+                Ok(run::Ended::Unsolved(solve::Unsolved {
+                    cause: solve::Cause::Cancelled,
                     ..
                 }))
             );
@@ -102,9 +103,9 @@ impl engine::Engine {
             && self.stats.counters.pivots == before_pivots
             && matches!(
                 ended,
-                Ok(run::Ended::Unsolved(outcome::Unsolved {
-                    cause: outcome::Cause::Numerical(
-                        outcome::Trouble::Singular | outcome::Trouble::Residual
+                Ok(run::Ended::Unsolved(solve::Unsolved {
+                    cause: solve::Cause::Numerical(
+                        solve::Trouble::Singular | solve::Trouble::Residual
                     ),
                     ..
                 }))
@@ -130,12 +131,12 @@ impl engine::Engine {
             .map_or(run::Continuation::Fresh, run::Continuation::after);
         self.dual.conclude(match ended {
             Ok(run::Ended::Optimal) => dual::Optimum::Factored,
-            Ok(run::Ended::Unsolved(outcome::Unsolved {
-                cause: outcome::Cause::Budget,
+            Ok(run::Ended::Unsolved(solve::Unsolved {
+                cause: solve::Cause::Budget,
                 ..
             })) => dual::Optimum::Stopped,
-            Ok(run::Ended::Unsolved(outcome::Unsolved {
-                cause: outcome::Cause::Cancelled,
+            Ok(run::Ended::Unsolved(solve::Unsolved {
+                cause: solve::Cause::Cancelled,
                 ..
             })) => dual::Optimum::Lost,
             Ok(run::Ended::Unsolved(_)) => dual::Optimum::Troubled,
@@ -145,10 +146,10 @@ impl engine::Engine {
         self.tally();
 
         Ok(match ended {
-            run::Ended::Optimal => outcome::Outcome::Optimal(solution::View::new(self)),
-            run::Ended::Infeasible(farkas) => outcome::Outcome::Infeasible(farkas),
-            run::Ended::Cutoff(bound) => outcome::Outcome::Cutoff(bound),
-            run::Ended::Unsolved(unsolved) => outcome::Outcome::Unsolved(unsolved),
+            run::Ended::Optimal => solve::Outcome::Optimal(solution::View::new(self)),
+            run::Ended::Infeasible(farkas) => solve::Outcome::Infeasible(farkas),
+            run::Ended::Cutoff(bound) => solve::Outcome::Cutoff(bound),
+            run::Ended::Unsolved(unsolved) => solve::Outcome::Unsolved(unsolved),
         })
     }
 
@@ -178,15 +179,15 @@ impl engine::Engine {
             .then(|| tableau::Tableau::new(identity, self))
     }
 
-    /// Borrows a read-only floating-point [`iterate::Iterate`] over the last optimal or
+    /// Borrows a read-only floating-point [`solution::Iterate`] over the last optimal or
     /// budget-stopped solve's iterate while unchanged, or returns `None` otherwise.
     ///
     /// Reading through the returned view charges no work and does not disturb continuation.
-    pub fn iterate(&self) -> Option<iterate::Iterate<'_>> {
+    pub fn iterate(&self) -> Option<solution::Iterate<'_>> {
         matches!(
             self.dual.optimum(),
             dual::Optimum::Factored | dual::Optimum::Stopped
         )
-        .then(|| iterate::Iterate::new(self))
+        .then(|| solution::Iterate::new(self))
     }
 }

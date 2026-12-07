@@ -9,10 +9,10 @@
 //! - John J. Forrest, Donald Goldfarb (1992). Steepest-edge simplex algorithms for linear programming. Mathematical Programming 57(1-3):341-374.
 
 use crate::dual::{pricing, pricing_weight as weight};
-use crate::index::Key as _;
+use crate::index::{self, Key as _};
 use crate::sparse::scattered;
 use crate::state::partition;
-use crate::{index, invariant, slot};
+use crate::{engine, slot};
 
 // Which kind of weight pivots keep, and, for Devex weights, the framework they are measured in.
 // Exact steepest-edge weights are Devex weights over the logicals; any others are measured in a
@@ -70,7 +70,7 @@ impl Devex {
         partition: &partition::Partition,
         row: &scattered::Scattered<slot::Var>,
         (factor, rows): (f64, u32),
-    ) -> Result<Check, invariant::Error> {
+    ) -> Result<Check, engine::InvariantError> {
         let read = if self.framework.is_stale() {
             0
         } else {
@@ -92,7 +92,7 @@ impl Devex {
         &mut self,
         leaving: slot::Var,
         entering: slot::Var,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         if self.mode != pricing::Mode::Devex {
             return Ok(());
         }
@@ -205,14 +205,14 @@ impl Framework {
         &mut self,
         partition: &partition::Partition,
         variables: u32,
-    ) -> Result<u64, invariant::Error> {
+    ) -> Result<u64, engine::InvariantError> {
         if self.state == State::Started && self.members.count() == variables {
             let written = self.restart(partition)?;
             #[cfg(debug_assertions)]
             for (var, &member) in self.members.iter() {
                 let basic = partition.is_basic(var)?;
                 if (member == Membership::Basic) != basic || (member == Membership::Departed) {
-                    return Err(invariant::Error {
+                    return Err(engine::InvariantError {
                         at: "framework::start restarted",
                     });
                 }
@@ -224,7 +224,7 @@ impl Framework {
         self.entered.clear();
         let mut written = u64::from(variables);
         for (_, var) in partition.positions() {
-            *self.members.get_mut(var).ok_or(invariant::Error {
+            *self.members.get_mut(var).ok_or(engine::InvariantError {
                 at: "framework::start",
             })? = Membership::Basic;
             written = written.saturating_add(1);
@@ -233,8 +233,8 @@ impl Framework {
         Ok(written)
     }
 
-    fn restart(&mut self, partition: &partition::Partition) -> Result<u64, invariant::Error> {
-        let missing = invariant::Error {
+    fn restart(&mut self, partition: &partition::Partition) -> Result<u64, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "framework::restart",
         };
         let written = self.departed.len().saturating_add(self.entered.len());
@@ -253,11 +253,11 @@ impl Framework {
         &mut self,
         leaving: slot::Var,
         entering: slot::Var,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         if self.state == State::Stale {
             return Ok(());
         }
-        let missing = invariant::Error {
+        let missing = engine::InvariantError {
             at: "framework::exchange",
         };
         let member = self.members.get_mut(leaving).ok_or(missing)?;
@@ -288,11 +288,11 @@ impl Framework {
         &self,
         leaving: slot::Var,
         row: &scattered::Scattered<slot::Var>,
-    ) -> Result<(f64, usize), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(f64, usize), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "framework::reference",
         };
-        let outside = |var| -> Result<bool, invariant::Error> {
+        let outside = |var| -> Result<bool, engine::InvariantError> {
             Ok(*self.members.get(var).ok_or(missing)? == Membership::Outside)
         };
         let mut reference = if outside(leaving)? { 0.0 } else { 1.0 };

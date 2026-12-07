@@ -1,7 +1,7 @@
 //! Free column singleton and equality doubleton presolve substitutions.
 
+use crate::model::{column, term};
 use crate::presolve::{self, working};
-use crate::{coefficient, column};
 
 #[derive(Clone, Copy)]
 struct DoubletonOrder {
@@ -19,7 +19,7 @@ enum PartnerPresence {
 
 impl working::Working {
     pub(super) fn eliminate_free_col_singletons(&mut self) {
-        let coeff_limit = i128::from(coefficient::Coefficient::LIMIT);
+        let coeff_limit = i128::from(term::Coefficient::LIMIT);
         for c_idx in 0..self.cols.len() {
             let Some(col) = self.cols.get(c_idx).copied() else {
                 continue;
@@ -184,7 +184,7 @@ impl working::Working {
                 if !k_col.status.is_alive() {
                     continue;
                 }
-                let Ok(coeff_k) = coefficient::Coefficient::try_from(a_k) else {
+                let Ok(coeff_k) = term::Coefficient::try_from(a_k) else {
                     ok = false;
                     break;
                 };
@@ -379,7 +379,7 @@ impl working::Working {
             -1 => presolve::UnitSign::Minus,
             _ => return working::SingletonOutcome::Kept,
         };
-        let Ok(coeff_k) = coefficient::Coefficient::try_from(a_k) else {
+        let Ok(coeff_k) = term::Coefficient::try_from(a_k) else {
             return working::SingletonOutcome::Kept;
         };
         let Some(col_e) = self.cols.get(e_u32 as usize).copied() else {
@@ -428,7 +428,7 @@ impl working::Working {
             _ => return working::SingletonOutcome::Kept,
         };
 
-        let coeff_limit = i128::from(coefficient::Coefficient::LIMIT);
+        let coeff_limit = i128::from(term::Coefficient::LIMIT);
         let Some(scale) = col_e.cost.checked_mul(s) else {
             return working::SingletonOutcome::Kept;
         };

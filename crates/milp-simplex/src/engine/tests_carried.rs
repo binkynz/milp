@@ -1,15 +1,17 @@
 use std::sync::Arc;
 
 use crate::dual::trust;
-use crate::engine::{self, run, settings, tests_faults as faults};
-use crate::model::{builder, fixture};
-use crate::{bound, column, counter, objective, outcome, row, solve, tolerance};
+use crate::engine::{self, run, settings, tests_faults as faults, tolerance};
+use crate::model::{
+    column, objective, row, {builder, fixture},
+};
+use crate::{bound, counter, solve};
 
 const BUDGET: solve::Budget = solve::Budget {
     pivots: solve::Pivots::new(100_000),
 };
 
-fn solve(engine: &mut engine::Engine, cutoff: Option<i64>) -> outcome::Outcome<'_> {
+fn solve(engine: &mut engine::Engine, cutoff: Option<i64>) -> solve::Outcome<'_> {
     engine
         .solve(solve::Request {
             budget: BUDGET,
@@ -26,7 +28,7 @@ fn optimum(
     count: usize,
 ) -> (f64, Vec<column::Id>) {
     match solve(engine, None) {
-        outcome::Outcome::Optimal(view) => (
+        solve::Outcome::Optimal(view) => (
             view.objective(),
             columns
                 .iter()
@@ -48,7 +50,7 @@ fn cold(closed: &[column::Id]) -> f64 {
     }
 
     match solve(&mut engine, None) {
-        outcome::Outcome::Optimal(view) => view.objective(),
+        solve::Outcome::Optimal(view) => view.objective(),
         other => panic!("{other:?}"),
     }
 }
@@ -130,7 +132,7 @@ fn the_carried_iterate_matches_a_recomputation_across_every_change() {
         .unwrap();
     let _ = engine.tighten(third, bound::Side::Lower, 2).unwrap();
     let _ = engine
-        .restrict(crate::row::Id::new(0), bound::Side::Upper, 2)
+        .restrict(crate::model::row::Id::new(0), bound::Side::Upper, 2)
         .unwrap();
     optimum(&mut engine, &columns, 0);
     audited(&mut engine);
@@ -145,7 +147,7 @@ fn the_carried_iterate_matches_a_recomputation_across_every_change() {
     let cutoff = root.floor() as i64;
     assert!(matches!(
         solve(&mut engine, Some(cutoff)),
-        outcome::Outcome::Cutoff(_) | outcome::Outcome::Optimal(_)
+        solve::Outcome::Cutoff(_) | solve::Outcome::Optimal(_)
     ));
     let _ = engine.tighten(fifth, bound::Side::Upper, 0).unwrap();
     optimum(&mut engine, &columns, 0);
@@ -293,7 +295,7 @@ fn chunked(pivots: u32) -> (Vec<u64>, counter::Counters, u64, u64) {
     let (mut unsolved, mut inside) = (0, 0);
     loop {
         match engine.solve(request(pivots, None)).unwrap() {
-            outcome::Outcome::Optimal(view) => {
+            solve::Outcome::Optimal(view) => {
                 let bits = view
                     .values()
                     .map(|(_, value)| value.to_bits())
@@ -301,8 +303,8 @@ fn chunked(pivots: u32) -> (Vec<u64>, counter::Counters, u64, u64) {
                     .collect();
                 return (bits, engine.counters(), unsolved, inside);
             }
-            outcome::Outcome::Unsolved(outcome::Unsolved {
-                cause: outcome::Cause::Budget,
+            solve::Outcome::Unsolved(solve::Unsolved {
+                cause: solve::Cause::Budget,
                 ..
             }) => {
                 assert_eq!(engine.continuation(), run::Continuation::Continuing);
@@ -319,7 +321,7 @@ fn chunked(pivots: u32) -> (Vec<u64>, counter::Counters, u64, u64) {
 #[test]
 fn a_hidden_reduced_cost_is_retried_to_the_optimum() {
     let (mut engine, _, _) = hiding(COST, settings::Settings::default());
-    let outcome::Outcome::Optimal(view) = engine.solve(request(u32::MAX, None)).unwrap() else {
+    let solve::Outcome::Optimal(view) = engine.solve(request(u32::MAX, None)).unwrap() else {
         panic!("not optimal");
     };
     assert_eq!(view.objective(), -20.0);
@@ -363,14 +365,13 @@ fn a_retry_keeps_the_cutoff_in_the_units_of_its_exponent() {
     let (mut engine, _, _) = hiding(COST, settings::Settings::default());
     assert!(matches!(
         engine.solve(request(u32::MAX, Some(1_000))).unwrap(),
-        outcome::Outcome::Optimal(_)
+        solve::Outcome::Optimal(_)
     ));
     assert!(engine.diagnostics().retried.summary.solves > 0);
     assert_eq!(engine.counters().proofs.cutoff_checks, 0);
 
     let (mut engine, _, _) = hiding(COST, settings::Settings::default());
-    let outcome::Outcome::Cutoff(bound) = engine.solve(request(u32::MAX, Some(-30))).unwrap()
-    else {
+    let solve::Outcome::Cutoff(bound) = engine.solve(request(u32::MAX, Some(-30))).unwrap() else {
         panic!("a cutoff of −30 below the optimum −20 is not met");
     };
     assert!(bound.value().exceeds(-30));
@@ -384,10 +385,10 @@ fn a_retry_keeps_the_cutoff_in_the_units_of_its_exponent() {
 fn a_retried_optimum_reads_as_the_same_basis_without_a_retry() {
     let (mut engine, columns, rows) = hiding(COST, settings::Settings::default());
     let mark = engine.mark();
-    let outcome::Outcome::Optimal(view) = engine.solve(request(u32::MAX, None)).unwrap() else {
+    let solve::Outcome::Optimal(view) = engine.solve(request(u32::MAX, None)).unwrap() else {
         panic!("not optimal");
     };
-    let read = |view: &crate::solution::View<'_>| {
+    let read = |view: &crate::solve::solution::View<'_>| {
         let duals: Vec<_> = rows
             .iter()
             .map(|&row| view.dual(row).map(f64::to_bits))
@@ -415,7 +416,7 @@ fn a_retried_optimum_reads_as_the_same_basis_without_a_retry() {
 
     // The same basis, solved again from the trusted iterate: no pivot and no retry.
     let pivots = engine.counters().pivots;
-    let outcome::Outcome::Optimal(view) = engine.solve(request(u32::MAX, None)).unwrap() else {
+    let solve::Outcome::Optimal(view) = engine.solve(request(u32::MAX, None)).unwrap() else {
         panic!("not optimal again");
     };
     assert_eq!(read(&view), retried);
@@ -441,7 +442,7 @@ fn the_check_reads_the_callers_dual_tolerance() {
     };
     for (settings, solves) in [(loose, 1), (settings::Settings::default(), 0)] {
         let (mut engine, _, _) = hiding(1 << 31, settings);
-        let outcome::Outcome::Optimal(view) = engine.solve(request(u32::MAX, None)).unwrap() else {
+        let solve::Outcome::Optimal(view) = engine.solve(request(u32::MAX, None)).unwrap() else {
             panic!("not optimal");
         };
         assert_eq!(view.objective(), -20.0);
@@ -475,7 +476,7 @@ fn equality_rows_raise_no_false_failure() {
         .objective(fixture::terms([(x0, -(1_i64 << 40)), (x1, 1)]))
         .unwrap();
     let mut engine = engine::Engine::new(Arc::new(builder.build()), settings::Settings::default());
-    let outcome::Outcome::Optimal(view) = engine.solve(request(u32::MAX, None)).unwrap() else {
+    let solve::Outcome::Optimal(view) = engine.solve(request(u32::MAX, None)).unwrap() else {
         panic!("not optimal");
     };
     assert_eq!(view.objective(), -3.0 * (1_u64 << 40) as f64);

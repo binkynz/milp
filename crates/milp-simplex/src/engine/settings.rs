@@ -2,7 +2,7 @@
 //!
 //! Group solver tolerances and dual-simplex rule switches under one Settings struct, keeping non-default rules for checks and measurements.
 
-use crate::tolerance;
+use crate::engine::tolerance;
 
 /// Configuration passed to [`crate::engine::Engine::new`].
 ///

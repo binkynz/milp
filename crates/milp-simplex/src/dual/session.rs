@@ -4,13 +4,15 @@ use std::sync::atomic::AtomicBool;
 
 use milp_exact::value;
 
-use crate::bound::vertex;
-use crate::counter::diagnostics as counter_diag;
+use crate::bound::{certificate, vertex};
+use crate::counter::{self, diagnostics as counter_diag};
 use crate::dual::{inverse, iteration, recovery, retry, unscaled};
 use crate::factor::policy;
 use crate::index::Key as _;
-use crate::state::{domain, partition};
-use crate::{certificate, counter, invariant, model, outcome, scale, slot, state};
+use crate::state::{
+    self, {domain, partition},
+};
+use crate::{engine, model, scale, slot, solve};
 
 // Whether the engine currently holds an un-solved crashed basis from construction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,7 +64,7 @@ impl super::Dual {
         &mut self,
         state: &state::State,
         scaling: &scale::Scaling,
-    ) -> Result<unscaled::Ruling, invariant::Error> {
+    ) -> Result<unscaled::Ruling, engine::InvariantError> {
         let tolerance = self.basis.tolerances().feasibility.dual;
         let retry_pass = if self.session.retry.exponent().is_some() {
             unscaled::RetryPass::Retrying
@@ -110,7 +112,7 @@ impl super::Dual {
         exponent: i32,
         cutoff: Option<i64>,
         cancel: Option<&AtomicBool>,
-    ) -> Result<super::StartOutcome, invariant::Error> {
+    ) -> Result<super::StartOutcome, engine::InvariantError> {
         let factor = scale::Scaling::power(state.costs().exponent().saturating_sub(exponent));
         let round = if self.session.retry.exponent().is_none() {
             counter_diag::RetryRound::First
@@ -172,7 +174,7 @@ impl super::Dual {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Option<outcome::Cause>, invariant::Error> {
+    ) -> Result<Option<solve::Cause>, engine::InvariantError> {
         let reason = policy::Reason::PossiblyInfeasible;
         counters.uncertified();
 
@@ -190,9 +192,9 @@ impl super::Dual {
                 Ok(
                     match self.step.recovery.rebuilt(verified, state.partition()) {
                         Some(iteration::Exit::Trouble(trouble)) => {
-                            Some(outcome::Cause::Numerical(trouble))
+                            Some(solve::Cause::Numerical(trouble))
                         }
-                        Some(iteration::Exit::Cancelled) => Some(outcome::Cause::Cancelled),
+                        Some(iteration::Exit::Cancelled) => Some(solve::Cause::Cancelled),
                         _ => None,
                     },
                 )
@@ -213,7 +215,7 @@ impl super::Dual {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Option<outcome::Cause>, invariant::Error> {
+    ) -> Result<Option<solve::Cause>, engine::InvariantError> {
         match self.session.strictness {
             Strictness::Loose => {
                 self.session.strictness = Strictness::Strict;
@@ -226,7 +228,7 @@ impl super::Dual {
                 let tolerance = self.basis.tolerances().feasibility.dual;
                 let retreated = Self::retreat_steering(model, state, tolerance)?;
                 if retreated == 0 {
-                    return Ok(Some(outcome::Cause::Numerical(outcome::Trouble::Vertex)));
+                    return Ok(Some(solve::Cause::Numerical(solve::Trouble::Vertex)));
                 }
 
                 self.session.strictness = Strictness::Retreated;
@@ -238,7 +240,7 @@ impl super::Dual {
                         .basis
                         .refactor(state, scaling, counters, None, cancel)?
                     else {
-                        return Ok(Some(outcome::Cause::Cancelled));
+                        return Ok(Some(solve::Cause::Cancelled));
                     };
                     self.step.budget.charge(work);
                 }
@@ -246,7 +248,7 @@ impl super::Dual {
                 self.basis.primal(state, scaling)?;
                 Ok(None)
             }
-            Strictness::Retreated => Ok(Some(outcome::Cause::Numerical(outcome::Trouble::Vertex))),
+            Strictness::Retreated => Ok(Some(solve::Cause::Numerical(solve::Trouble::Vertex))),
         }
     }
 
@@ -254,7 +256,7 @@ impl super::Dual {
         model: &model::Model,
         state: &mut state::State,
         dual_tolerance: f64,
-    ) -> Result<u32, invariant::Error> {
+    ) -> Result<u32, engine::InvariantError> {
         if !model.steered() {
             return Ok(0);
         }

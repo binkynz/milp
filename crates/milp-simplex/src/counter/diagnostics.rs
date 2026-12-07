@@ -454,11 +454,11 @@ pub struct RetrySummary {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RetryResolved {
-    /// Retried solves that finished [`crate::outcome::Outcome::Optimal`].
+    /// Retried solves that finished [`crate::solve::Outcome::Optimal`].
     pub optimal: u64,
-    /// Retried solves that finished [`crate::outcome::Outcome::Infeasible`].
+    /// Retried solves that finished [`crate::solve::Outcome::Infeasible`].
     pub infeasible: u64,
-    /// Retried solves that finished [`crate::outcome::Outcome::Cutoff`].
+    /// Retried solves that finished [`crate::solve::Outcome::Cutoff`].
     pub cutoff: u64,
 }
 
@@ -470,7 +470,7 @@ pub struct RetryStopped {
     pub capped: u64,
     /// Retried solves that had no lower objective exponent left to try.
     pub exhausted: u64,
-    /// Retried solves that ended in [`crate::outcome::Trouble::Vertex`].
+    /// Retried solves that ended in [`crate::solve::Trouble::Vertex`].
     pub vertex: u64,
     /// Retried solves that ended in another numerical trouble.
     pub troubled: u64,

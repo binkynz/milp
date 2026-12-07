@@ -33,7 +33,8 @@ use thiserror::Error;
 
 use milp_core::{domain, invariant as core_invariant, raw, scale};
 use milp_exact::number;
-use milp_simplex::{counter as simplex_counter, trail as simplex_trail};
+use milp_simplex::counter as simplex_counter;
+use milp_simplex::engine::trail as simplex_trail;
 
 use crate::basis;
 use crate::solver::polish as solver_polish;

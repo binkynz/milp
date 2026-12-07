@@ -8,9 +8,10 @@
 //! - Daniel Ruiz (2001). A scaling algorithm to equilibrate both rows and columns norms in matrices. Technical Report RAL-TR-2001-034, Rutherford Appleton Laboratory.
 //! - Ambros M. Gleixner, Daniel E. Steffy, Kati Wolter (2016). Iterative refinement for linear programming. INFORMS Journal on Computing 28(3):449-464.
 
-use crate::index::Key as _;
-use crate::sparse::scattered;
-use crate::{index, invariant, model, slot, sparse, tolerance};
+use crate::engine::{self, tolerance};
+use crate::index::{self, Key as _};
+use crate::sparse::{self, scattered};
+use crate::{model, slot};
 
 // Exact power-of-two scales: row i by 2^-e_i, structural j by 2^-k_j, so the matrix the
 // iterations see is ã_ij = 2^-e_i · a_ij · 2^k_j and a scaled value x̃_j is x_j · 2^-k_j.
@@ -469,7 +470,7 @@ impl Scaling {
     pub(crate) fn entries(
         &self,
         var: slot::Var,
-    ) -> Result<impl Iterator<Item = (slot::Row, f64)> + '_, invariant::Error> {
+    ) -> Result<impl Iterator<Item = (slot::Row, f64)> + '_, engine::InvariantError> {
         let logical = self.logical(var).map(|row| (row, -1.0));
         let structural = match logical {
             Some(_) => None,
@@ -477,7 +478,7 @@ impl Scaling {
                 u32::try_from(var.slot())
                     .ok()
                     .and_then(|column| self.matrix.by_column.line(column))
-                    .ok_or(invariant::Error {
+                    .ok_or(engine::InvariantError {
                         at: "scale::entries",
                     })?,
             ),
@@ -491,7 +492,7 @@ impl Scaling {
         var: slot::Var,
         times: f64,
         target: &mut scattered::Scattered<slot::Row>,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         for (row, value) in self.entries(var)? {
             target.add(row, value * times, scattered::Mode::Sparse)?;
         }
@@ -503,7 +504,7 @@ impl Scaling {
         &self,
         var: slot::Var,
         values: &index::Vec<slot::Row, f64>,
-    ) -> Result<f64, invariant::Error> {
+    ) -> Result<f64, engine::InvariantError> {
         self.dot_counted(var, values).map(|(total, _)| total)
     }
 
@@ -511,7 +512,7 @@ impl Scaling {
         &self,
         var: slot::Var,
         values: &index::Vec<slot::Row, f64>,
-    ) -> Result<(f64, u64), invariant::Error> {
+    ) -> Result<(f64, u64), engine::InvariantError> {
         let mut total = 0.0;
         let mut entries: u64 = 0;
         for (row, value) in self.entries(var)? {
@@ -519,7 +520,7 @@ impl Scaling {
                 * values
                     .get(row)
                     .copied()
-                    .ok_or(invariant::Error { at: "scale::dot" })?;
+                    .ok_or(engine::InvariantError { at: "scale::dot" })?;
             entries = entries.saturating_add(1);
         }
         Ok((total, entries))
@@ -677,14 +678,16 @@ impl Columns {
 mod tests {
     use std::sync::Arc;
 
-    use crate::engine::{self, settings};
+    use crate::engine::{self, basis, settings};
     use crate::index::Key as _;
-    use crate::model::{builder, fixture};
-    use crate::{basis, outcome, row, scale, slot, solve};
+    use crate::model::{
+        row, {builder, fixture},
+    };
+    use crate::{scale, slot, solve};
 
     // used ∈ [0, 1] and spend ∈ [0, 10^8] linked by spend − 10^8·used ≤ 0, with spend ≥ 3·10^7, at
     // cost 1 per used: the optimum is used = 0.3 with spend at its floor.
-    fn relief() -> (crate::model::Model, [crate::column::Id; 2]) {
+    fn relief() -> (crate::model::Model, [crate::model::column::Id; 2]) {
         let mut builder = builder::Builder::new();
         let used = builder.column(fixture::bounds(0, 1)).unwrap();
         let spend = builder.column(fixture::bounds(0, 100_000_000)).unwrap();
@@ -803,11 +806,11 @@ mod tests {
     // a steered LP whose boxes stay below 2^14 stays narrow, its scales within 2^10 either way.
     #[test]
     fn a_scaled_lp_with_a_steering_side_is_wide_whatever_its_width() {
-        let upper = crate::column::Steering::of(
-            crate::column::SideRole::Owned,
-            crate::column::SideRole::Steering,
+        let upper = crate::model::column::Steering::of(
+            crate::model::column::SideRole::Owned,
+            crate::model::column::SideRole::Steering,
         );
-        let scaling = |width: u32, steering: crate::column::Steering| {
+        let scaling = |width: u32, steering: crate::model::column::Steering| {
             let mut builder = builder::Builder::new();
             let narrow = builder.column(fixture::bounds(0, 1)).unwrap();
             let free = builder
@@ -847,7 +850,7 @@ mod tests {
             (scale::Width::Narrow, scale::Scaling::power(8), 13)
         );
         assert_eq!(
-            scaling(22, crate::column::Steering::NONE),
+            scaling(22, crate::model::column::Steering::NONE),
             (scale::Width::Scaled, scale::Scaling::power(19), 24)
         );
     }
@@ -867,14 +870,14 @@ mod tests {
             })
             .unwrap();
 
-        let outcome::Outcome::Optimal(view) = outcome else {
+        let solve::Outcome::Optimal(view) = outcome else {
             panic!("{outcome:?}");
         };
         assert_eq!(view.value(spend), Some(30_000_000.0));
         assert!((view.value(used).unwrap() - 0.3).abs() < 1e-12);
         assert!((view.objective() - 0.3).abs() < 1e-12);
         assert_eq!(view.reduced_cost(used), Some(0.0));
-        let dual = view.dual(crate::row::Id::new(1)).unwrap();
+        let dual = view.dual(crate::model::row::Id::new(1)).unwrap();
         assert!((dual - 1e-8).abs() < 1e-20, "{dual}");
     }
 
@@ -884,7 +887,7 @@ mod tests {
     #[test]
     fn the_scaling_grown_by_appended_rows_is_the_one_built_over_the_grown_model() {
         let mut builder = builder::Builder::new();
-        let columns: Vec<crate::column::Id> = [1, 7, 1 << 14, 1 << 20, 1 << 26, 3, 1 << 30]
+        let columns: Vec<crate::model::column::Id> = [1, 7, 1 << 14, 1 << 20, 1 << 26, 3, 1 << 30]
             .into_iter()
             .map(|upper| builder.column(fixture::bounds(-upper, upper)).unwrap())
             .collect();
@@ -941,7 +944,7 @@ mod tests {
             engine
                 .append_rows(
                     (0..count).map(|seed| (row(seed + 7), row::Range::AtMost(1 << 30))),
-                    crate::cut::Charge::Batch,
+                    crate::engine::cut::Charge::Batch,
                 )
                 .unwrap();
             same(&engine);
@@ -1060,7 +1063,7 @@ mod tests {
         assert!(
             matches!(
                 out,
-                outcome::Outcome::Infeasible(_) | outcome::Outcome::Unsolved(_)
+                solve::Outcome::Infeasible(_) | solve::Outcome::Unsolved(_)
             ),
             "unexpected {out:?}"
         );
@@ -1096,7 +1099,7 @@ mod tests {
                 bound: solve::Bound::Each,
             })
             .unwrap();
-        if let outcome::Outcome::Optimal(view) = opt {
+        if let solve::Outcome::Optimal(view) = opt {
             assert!(view.safe().unwrap().is_some());
         }
         let whole = spread_engine.rebuild(&[], basis::Weights::Keep).unwrap();

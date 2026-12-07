@@ -9,11 +9,11 @@ use milp_exact::integer::{self, Integer as _};
 use milp_exact::vast;
 
 use crate::bound::correction;
-use crate::row;
+use crate::model::row;
 
 /// Exact multi-limb row multipliers in model units from a wide-precision free-column correction.
 ///
-/// Returned by [`crate::solution::View::safe_wide_correction`] and
+/// Returned by [`crate::solve::solution::View::safe_wide_correction`] and
 /// [`crate::engine::Engine::wide_correction`] when a wide correction succeeded but its
 /// multipliers or exact bound exceeded 384-bit [`milp_exact::value::Value`] limits (for a floored
 /// bound, the listing proves the exact value lying at or above the floored value).

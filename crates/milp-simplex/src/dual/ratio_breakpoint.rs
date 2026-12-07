@@ -10,8 +10,9 @@
 use std::cmp::Ordering;
 use std::ops::Range;
 
+use crate::engine::tolerance;
 use crate::index::Key as _;
-use crate::{scale, slot, tolerance};
+use crate::{scale, slot};
 
 // The largest count·ε for which `Breakpoints::clear_of` takes γ_{count−1} as (count − 1)·ε/2.
 const CLEAR_COUNT_SHARE: f64 = 1.0 / 1_048_576.0;
@@ -472,13 +473,15 @@ mod tests {
 
     use proptest::prelude::*;
 
-    use crate::dual::ratio_breakpoint as breakpoint;
-    use crate::dual::{ratio, recovery};
+    use crate::dual::{
+        ratio_breakpoint as breakpoint, {ratio, recovery},
+    };
+    use crate::engine::tolerance;
     use crate::index::Key as _;
     use crate::model::{builder, fixture};
     use crate::sparse::scattered;
-    use crate::state::partition;
-    use crate::{scale, slot, state, tolerance};
+    use crate::state::{self, partition};
+    use crate::{scale, slot};
 
     // breakpoint::Candidates with many equal breakpoints, zeros of both signs among them, in no order.
     fn candidates() -> impl Strategy<Value = Vec<breakpoint::Candidate>> {

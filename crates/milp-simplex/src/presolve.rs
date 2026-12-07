@@ -18,7 +18,7 @@ use std::sync::atomic::AtomicBool;
 
 use milp_exact::value;
 
-use crate::{coefficient, column, model, row};
+use crate::model::{self, column, row, term};
 
 mod doubletons;
 mod passes;
@@ -47,7 +47,7 @@ pub struct ReducedColumn {
     /// Steering flags for free sides.
     pub steering: column::Steering,
     /// Reduced objective coefficient, or `None` when zero.
-    pub cost: Option<coefficient::Coefficient>,
+    pub cost: Option<term::Coefficient>,
 }
 
 /// Reduced constraint row metadata emitted alongside [`Presolved::model`].
@@ -57,7 +57,7 @@ pub struct ReducedRow {
     /// Row handle in the reduced model.
     pub id: row::Id,
     /// Sorted `(reduced_column, coeff)` terms.
-    pub terms: Vec<(column::Id, coefficient::Coefficient)>,
+    pub terms: Vec<(column::Id, term::Coefficient)>,
     /// Constraint range in the reduced model.
     pub range: row::Range,
 }
@@ -432,7 +432,7 @@ pub enum Reduction {
         /// Right-hand side of the equality row when eliminated.
         rhs: i64,
         /// Remaining `(col, coeff)` terms of the equality row when eliminated.
-        terms: Vec<(column::Id, coefficient::Coefficient)>,
+        terms: Vec<(column::Id, term::Coefficient)>,
     },
     /// Column fixed at a finite bound because a parallel partner dominates it.
     ParallelFixed {
@@ -534,8 +534,10 @@ mod tests {
 
     use milp_exact::value;
 
-    use crate::model::{builder, fixture};
-    use crate::{column, engine, outcome, presolve, row, solve};
+    use crate::model::{
+        column, row, {builder, fixture},
+    };
+    use crate::{engine, presolve, solve};
 
     #[test]
     fn row_and_objective_gcd_and_fixed_vars_preserve_exact_optimum() {
@@ -570,7 +572,7 @@ mod tests {
             engine::settings::Settings::default(),
         );
         let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(1000)));
-        let outcome::Outcome::Optimal(view) = eng.solve(req).unwrap() else {
+        let solve::Outcome::Optimal(view) = eng.solve(req).unwrap() else {
             panic!("expected optimal");
         };
         let red_vals: Vec<value::Value> = (0..presolved.model().columns())
@@ -789,7 +791,7 @@ mod tests {
             match presolve::presolve(&orig) {
                 presolve::Outcome::Infeasible => {
                     prop_assert!(
-                        !matches!(orig_out, outcome::Outcome::Optimal(_)),
+                        !matches!(orig_out, solve::Outcome::Optimal(_)),
                         "presolve reported infeasible while direct solve was {orig_out:?}"
                     );
                 }
@@ -798,8 +800,8 @@ mod tests {
                     let mut red_eng = engine::Engine::new(Arc::clone(&red), engine::settings::Settings::default());
                     let red_out = red_eng.solve(req).unwrap();
                     match (&orig_out, &red_out) {
-                        (outcome::Outcome::Infeasible(_), outcome::Outcome::Infeasible(_)) => {}
-                        (outcome::Outcome::Optimal(vo), outcome::Outcome::Optimal(vr)) => {
+                        (solve::Outcome::Infeasible(_), solve::Outcome::Infeasible(_)) => {}
+                        (solve::Outcome::Optimal(vo), solve::Outcome::Optimal(vr)) => {
                             let orig_safe = vo.safe().unwrap();
                             let red_safe = vr.safe().unwrap();
                             match (orig_safe, red_safe) {
@@ -823,7 +825,7 @@ mod tests {
                                 }
                             }
                         }
-                        (outcome::Outcome::Optimal(vo), outcome::Outcome::Unsolved(_)) => {
+                        (solve::Outcome::Optimal(vo), solve::Outcome::Unsolved(_)) => {
                             // Unbounded reduced model can happen if orig had a steered col that didn't trigger unboundedness, or vice-versa; only check if optimal
                             let _ = vo;
                         }
@@ -860,14 +862,14 @@ mod tests {
         let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(1000)));
         let mut orig_eng =
             engine::Engine::new(Arc::clone(&orig), engine::settings::Settings::default());
-        let outcome::Outcome::Optimal(vo) = orig_eng.solve(req).unwrap() else {
+        let solve::Outcome::Optimal(vo) = orig_eng.solve(req).unwrap() else {
             panic!("expected orig optimal");
         };
 
         let red = Arc::new(presolved.model().clone());
         let mut red_eng =
             engine::Engine::new(Arc::clone(&red), engine::settings::Settings::default());
-        let outcome::Outcome::Optimal(vr) = red_eng.solve(req).unwrap() else {
+        let solve::Outcome::Optimal(vr) = red_eng.solve(req).unwrap() else {
             panic!("expected red optimal");
         };
         let red_vals: Vec<value::Value> = (0..red.columns())
@@ -928,13 +930,13 @@ mod tests {
         let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(1000)));
         let mut orig_eng =
             engine::Engine::new(Arc::clone(&orig), engine::settings::Settings::default());
-        let outcome::Outcome::Optimal(vo) = orig_eng.solve(req).unwrap() else {
+        let solve::Outcome::Optimal(vo) = orig_eng.solve(req).unwrap() else {
             panic!("expected orig optimal");
         };
         let red = Arc::new(presolved.model().clone());
         let mut red_eng =
             engine::Engine::new(Arc::clone(&red), engine::settings::Settings::default());
-        let outcome::Outcome::Optimal(vr) = red_eng.solve(req).unwrap() else {
+        let solve::Outcome::Optimal(vr) = red_eng.solve(req).unwrap() else {
             panic!("expected red optimal");
         };
         let red_vals: Vec<value::Value> = (0..red.columns())

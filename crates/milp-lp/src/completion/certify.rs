@@ -8,7 +8,7 @@ use num_rational::BigRational;
 use num_traits::{Signed as _, Zero as _};
 
 use milp_exact::{linear, number};
-use milp_simplex::basis as simplex_basis;
+use milp_simplex::engine::basis as simplex_basis;
 
 use crate::completion::reduce;
 

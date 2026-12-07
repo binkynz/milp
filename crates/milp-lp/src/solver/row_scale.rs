@@ -7,8 +7,7 @@ use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_core::domain;
 use milp_exact::{number, rational};
-use milp_simplex::model::builder as simplex_builder;
-use milp_simplex::row as simplex_row;
+use milp_simplex::model::{builder as simplex_builder, row as simplex_row};
 
 use crate::solver;
 

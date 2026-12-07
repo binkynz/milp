@@ -6,14 +6,16 @@ use std::fmt;
 
 use milp_exact::value;
 
-use crate::bound::{effort, evaluation, proof};
-use crate::{
-    certificate, column, index, invariant, model, objective, row, scale, slot, state, trail,
+use crate::bound::{
+    certificate, {effort, evaluation, proof},
 };
+use crate::engine::{self, trail};
+use crate::model::{self, column, objective, row};
+use crate::{index, scale, slot, state};
 
 /// Captures the inputs of an exact safe dual bound without running the exact pass immediately.
 ///
-/// Created by [`crate::solution::View::defer`] or [`crate::engine::Engine::defer_bound`] relative
+/// Created by [`crate::solve::solution::View::defer`] or [`crate::engine::Engine::defer_bound`] relative
 /// to an ancestor anchor mark, and later evaluated via [`crate::engine::Engine::evaluate_deferred`]
 /// once the engine stands at that anchor mark again with the same row set and active objective.
 /// Evaluation reproduces eager exact bound evaluation bit for bit without reading basis or factor
@@ -37,8 +39,8 @@ impl Deferred {
         trail: &trail::Trail,
         anchor: trail::Mark,
         (binding, held): (certificate::Binding, Option<value::Value>),
-    ) -> Result<Deferred, invariant::Error> {
-        let stale = || invariant::Error {
+    ) -> Result<Deferred, engine::InvariantError> {
+        let stale = || engine::InvariantError {
             at: "deferred::capture",
         };
         let boxes = trail
@@ -54,7 +56,7 @@ impl Deferred {
                     bounds: state.domain().bounds(var)?,
                 })
             })
-            .collect::<Result<Vec<_>, invariant::Error>>()?;
+            .collect::<Result<Vec<_>, engine::InvariantError>>()?;
         #[cfg(debug_assertions)]
         let eager =
             proof::Evaluated::new(model.rows(), model.columns()).evaluate(model, scaling, state)?;
@@ -101,8 +103,8 @@ impl Deferred {
         state: &state::State,
         trail: &trail::Trail,
         version: row::Version,
-    ) -> Result<(evaluation::Reading, effort::Effort), invariant::Error> {
-        let stale = invariant::Error {
+    ) -> Result<(evaluation::Reading, effort::Effort), engine::InvariantError> {
+        let stale = engine::InvariantError {
             at: "deferred::evaluate stale",
         };
         if !trail.owns(self.scope.anchor)
@@ -131,7 +133,7 @@ impl Deferred {
 
         #[cfg(debug_assertions)]
         if bound != self.eager {
-            return Err(invariant::Error {
+            return Err(engine::InvariantError {
                 at: "deferred::evaluate differs from the eager bound",
             });
         }

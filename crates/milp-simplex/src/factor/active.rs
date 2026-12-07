@@ -7,8 +7,9 @@
 //! - I. S. Duff, A. M. Erisman, J. K. Reid (1986). Direct Methods for Sparse Matrices. Oxford University Press (Clarendon Press), Oxford.
 //! - Uwe H. Suhl, Leena M. Suhl (1990). Computing sparse LU factorizations for large-scale linear programming bases. ORSA Journal on Computing 2(4):325-335.
 
+use crate::engine::{self, tolerance};
 use crate::factor::{eta, submatrix, upper};
-use crate::{index, invariant, slot, tolerance};
+use crate::{index, slot};
 
 const NONE: u32 = u32::MAX;
 
@@ -73,10 +74,10 @@ impl<I: index::Key> Buckets<I> {
         self.largest = 0;
     }
 
-    fn set(&mut self, member: I, count: u32) -> Result<(), invariant::Error> {
+    fn set(&mut self, member: I, count: u32) -> Result<(), engine::InvariantError> {
         self.remove(member)?;
 
-        let missing = invariant::Error { at: "bucket::set" };
+        let missing = engine::InvariantError { at: "bucket::set" };
         let member_slot = u32::try_from(member.slot()).map_err(|_| missing)?;
         let head = self.head.get_mut(count as usize).ok_or(missing)?;
         let old = *head;
@@ -97,8 +98,8 @@ impl<I: index::Key> Buckets<I> {
         Ok(())
     }
 
-    fn remove(&mut self, member: I) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    fn remove(&mut self, member: I) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "bucket::remove",
         };
         let count_slot = self.count.get_mut(member).ok_or(missing)?;
@@ -161,7 +162,7 @@ impl Active {
         row: slot::Row,
         position: slot::Position,
         value: f64,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.matrix.insert(row, position, value)
     }
 
@@ -169,11 +170,11 @@ impl Active {
         &mut self,
         row: slot::Row,
         position: slot::Position,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.live.activate(row, position)
     }
 
-    pub(crate) fn sort(&mut self) -> Result<(), invariant::Error> {
+    pub(crate) fn sort(&mut self) -> Result<(), engine::InvariantError> {
         self.counts.sort(&self.live, &self.matrix)
     }
 
@@ -251,13 +252,16 @@ impl Active {
         self.matrix.value(row, position)
     }
 
-    pub(crate) fn maximum(&mut self, position: slot::Position) -> Result<f64, invariant::Error> {
+    pub(crate) fn maximum(
+        &mut self,
+        position: slot::Position,
+    ) -> Result<f64, engine::InvariantError> {
         self.maxima.know(position, &self.matrix)
     }
 
     // Makes the maximum of every position in the row known, for `known_maximum` to read.
-    pub(crate) fn know_maxima(&mut self, row: slot::Row) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    pub(crate) fn know_maxima(&mut self, row: slot::Row) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "active::know_maxima",
         };
 
@@ -282,11 +286,14 @@ impl Active {
     }
 
     // Takes a line the search found no acceptable pivot in out of its bucket.
-    pub(crate) fn park_row(&mut self, row: slot::Row) -> Result<(), invariant::Error> {
+    pub(crate) fn park_row(&mut self, row: slot::Row) -> Result<(), engine::InvariantError> {
         self.counts.park_row(row)
     }
 
-    pub(crate) fn park_column(&mut self, position: slot::Position) -> Result<(), invariant::Error> {
+    pub(crate) fn park_column(
+        &mut self,
+        position: slot::Position,
+    ) -> Result<(), engine::InvariantError> {
         self.counts.park_column(position)
     }
 
@@ -300,7 +307,7 @@ impl Active {
         &mut self,
         row: slot::Row,
         position: slot::Position,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.live.retire(row, position)?;
         self.counts.retire(row, position)
     }
@@ -313,7 +320,7 @@ impl Active {
         upper: &mut upper::Upper,
         lower: &mut eta::Etas,
         workspace: &mut submatrix::Workspace,
-    ) -> Result<u64, invariant::Error> {
+    ) -> Result<u64, engine::InvariantError> {
         self.step.run(
             &mut self.matrix,
             &mut self.maxima,
@@ -368,8 +375,12 @@ impl Counts {
         self.columns.advance_smallest(next);
     }
 
-    fn sort(&mut self, live: &Live, matrix: &submatrix::Submatrix) -> Result<(), invariant::Error> {
-        let missing = invariant::Error { at: "counts::sort" };
+    fn sort(
+        &mut self,
+        live: &Live,
+        matrix: &submatrix::Submatrix,
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError { at: "counts::sort" };
 
         for row in live.rows() {
             self.rows.set(row, matrix.row_length(row).ok_or(missing)?)?;
@@ -381,20 +392,24 @@ impl Counts {
         Ok(())
     }
 
-    fn retire(&mut self, row: slot::Row, position: slot::Position) -> Result<(), invariant::Error> {
+    fn retire(
+        &mut self,
+        row: slot::Row,
+        position: slot::Position,
+    ) -> Result<(), engine::InvariantError> {
         self.parked.release(row)?;
         self.rows.remove(row)?;
         self.columns.remove(position)
     }
 
-    fn park_row(&mut self, row: slot::Row) -> Result<(), invariant::Error> {
+    fn park_row(&mut self, row: slot::Row) -> Result<(), engine::InvariantError> {
         self.rows.remove(row)?;
         self.parked.park(row)
     }
 
     // A column's acceptable pivots depend on its own entries alone, so only a step that touches
     // it brings it back.
-    fn park_column(&mut self, position: slot::Position) -> Result<(), invariant::Error> {
+    fn park_column(&mut self, position: slot::Position) -> Result<(), engine::InvariantError> {
         self.columns.remove(position)
     }
 
@@ -405,8 +420,8 @@ impl Counts {
         step: &submatrix::Step,
         matrix: &submatrix::Submatrix,
         maxima: &submatrix::Maxima,
-    ) -> Result<u64, invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<u64, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "counts::refresh",
         };
 
@@ -468,18 +483,22 @@ impl Live {
         &mut self,
         row: slot::Row,
         position: slot::Position,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.mark(row, position, Liveness::Live)?;
         self.remaining += 1;
         Ok(())
     }
 
-    fn retire(&mut self, row: slot::Row, position: slot::Position) -> Result<(), invariant::Error> {
+    fn retire(
+        &mut self,
+        row: slot::Row,
+        position: slot::Position,
+    ) -> Result<(), engine::InvariantError> {
         self.mark(row, position, Liveness::Out)?;
         self.remaining = self
             .remaining
             .checked_sub(1)
-            .ok_or(invariant::Error { at: "live::retire" })?;
+            .ok_or(engine::InvariantError { at: "live::retire" })?;
         Ok(())
     }
 
@@ -519,8 +538,8 @@ impl Live {
         row: slot::Row,
         position: slot::Position,
         liveness: Liveness,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error { at: "live::mark" };
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError { at: "live::mark" };
 
         *self.rows.get_mut(row).ok_or(missing)? = liveness;
         *self.columns.get_mut(position).ok_or(missing)? = liveness;
@@ -560,11 +579,11 @@ impl Parked {
         self.count > 0
     }
 
-    fn park(&mut self, row: slot::Row) -> Result<(), invariant::Error> {
+    fn park(&mut self, row: slot::Row) -> Result<(), engine::InvariantError> {
         let parking = self
             .rows
             .get_mut(row)
-            .ok_or(invariant::Error { at: "parked::park" })?;
+            .ok_or(engine::InvariantError { at: "parked::park" })?;
 
         if *parking == Parking::Bucketed {
             *parking = Parking::Parked;
@@ -574,8 +593,8 @@ impl Parked {
     }
 
     // Returns where the row was.
-    fn release(&mut self, row: slot::Row) -> Result<Parking, invariant::Error> {
-        let parking = self.rows.get_mut(row).ok_or(invariant::Error {
+    fn release(&mut self, row: slot::Row) -> Result<Parking, engine::InvariantError> {
+        let parking = self.rows.get_mut(row).ok_or(engine::InvariantError {
             at: "parked::release",
         })?;
         let previous = std::mem::replace(parking, Parking::Bucketed);

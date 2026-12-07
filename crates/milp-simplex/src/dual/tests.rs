@@ -1,10 +1,12 @@
 use crate::dual::{self, iteration, perturbation, pivot, ratio, recovery};
-use crate::engine::settings;
+use crate::engine::{settings, tolerance};
 use crate::index::Key as _;
-use crate::model::{builder, fixture};
+use crate::model::{
+    column, row, {builder, fixture},
+};
 use crate::sparse::scattered;
-use crate::state::partition;
-use crate::{column, counter, row, scale, slot, state, tolerance};
+use crate::state::{self, partition};
+use crate::{counter, scale, slot};
 
 // One row x1 + x2 + x3 in [2, 3] over unit boxes, with costs 1, 2, 3, on the slack basis.
 pub(super) fn covering() -> (state::State, scale::Scaling) {

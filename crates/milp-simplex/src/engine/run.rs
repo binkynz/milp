@@ -2,9 +2,11 @@
 
 use std::sync::atomic::AtomicBool;
 
-use crate::bound::{self, proof, vertex};
-use crate::dual::{iteration, retry, unscaled};
-use crate::{certificate, counter, dual, outcome, solve, state};
+use crate::bound::{self, certificate, proof, vertex};
+use crate::dual::{
+    self, {iteration, retry, unscaled},
+};
+use crate::{counter, solve, state};
 
 // Whether the next solve picks up the iterations where the last one stopped. Only a solve that
 // ran out of its budget leaves them to pick up, and only until a box, row, objective or basis
@@ -22,7 +24,7 @@ pub(super) enum Ended {
     Optimal,
     Infeasible(certificate::Farkas),
     Cutoff(bound::Safe),
-    Unsolved(outcome::Unsolved),
+    Unsolved(solve::Unsolved),
 }
 
 // One solve on the engine's parts: the dual simplex's exits, each turned into the next step
@@ -39,8 +41,8 @@ pub(super) struct Run<'e> {
 impl Continuation {
     pub(super) fn after(ended: &Ended) -> Continuation {
         match ended {
-            Ended::Unsolved(outcome::Unsolved {
-                cause: outcome::Cause::Budget,
+            Ended::Unsolved(solve::Unsolved {
+                cause: solve::Cause::Budget,
                 ..
             }) => Continuation::Continuing,
             Ended::Unsolved(_) | Ended::Optimal | Ended::Infeasible(_) | Ended::Cutoff(_) => {
@@ -99,8 +101,8 @@ impl<'e> Run<'e> {
                 {
                     self.dual.leave(self.state, self.counters, None);
                     self.proof.unbind();
-                    return Ok(Ended::Unsolved(outcome::Unsolved {
-                        cause: outcome::Cause::Cancelled,
+                    return Ok(Ended::Unsolved(solve::Unsolved {
+                        cause: solve::Cause::Cancelled,
                         bound: None,
                     }));
                 }
@@ -116,10 +118,10 @@ impl<'e> Run<'e> {
             let step = self.step(exit, request.cutoff, cancel)?;
             let ending = match &step {
                 Step::Continue => continue,
-                Step::Stop(outcome::Cause::Budget | outcome::Cause::Cancelled) => None,
-                Step::Stop(outcome::Cause::Numerical(trouble)) => Some(match trouble {
-                    outcome::Trouble::Dual => counter::diagnostics::Ending::Exhausted,
-                    outcome::Trouble::Vertex => counter::diagnostics::Ending::Vertex,
+                Step::Stop(solve::Cause::Budget | solve::Cause::Cancelled) => None,
+                Step::Stop(solve::Cause::Numerical(trouble)) => Some(match trouble {
+                    solve::Trouble::Dual => counter::diagnostics::Ending::Exhausted,
+                    solve::Trouble::Vertex => counter::diagnostics::Ending::Vertex,
                     _ => counter::diagnostics::Ending::Troubled,
                 }),
                 Step::Optimal => Some(counter::diagnostics::Ending::Optimal),
@@ -139,9 +141,9 @@ impl<'e> Run<'e> {
             }
         };
 
-        if cause == outcome::Cause::Cancelled {
+        if cause == solve::Cause::Cancelled {
             self.proof.unbind();
-            return Ok(Ended::Unsolved(outcome::Unsolved { cause, bound: None }));
+            return Ok(Ended::Unsolved(solve::Unsolved { cause, bound: None }));
         }
 
         // A bound left to the caller's asking leaves no multipliers behind either, so none from an
@@ -164,7 +166,7 @@ impl<'e> Run<'e> {
                 None
             }
         };
-        Ok(Ended::Unsolved(outcome::Unsolved { cause, bound }))
+        Ok(Ended::Unsolved(solve::Unsolved { cause, bound }))
     }
 
     // A candidate ray proves infeasibility only once certified exactly, and a cutoff only once
@@ -216,14 +218,14 @@ impl<'e> Run<'e> {
                             )? {
                                 dual::StartOutcome::Started => Step::Continue,
                                 dual::StartOutcome::Cancelled => {
-                                    Step::Stop(outcome::Cause::Cancelled)
+                                    Step::Stop(solve::Cause::Cancelled)
                                 }
                             }
                         }
                         // Stopped here rather than in the dual simplex, so distrusted here.
                         unscaled::Ruling::Exhausted => {
                             self.dual.distrust();
-                            Step::Stop(outcome::Cause::Numerical(outcome::Trouble::Dual))
+                            Step::Stop(solve::Cause::Numerical(solve::Trouble::Dual))
                         }
                     },
                     vertex::Fit::Outside => self
@@ -232,9 +234,9 @@ impl<'e> Run<'e> {
                         .map_or(Step::Continue, Step::Stop),
                 }
             }
-            iteration::Exit::Budget => Step::Stop(outcome::Cause::Budget),
-            iteration::Exit::Cancelled => Step::Stop(outcome::Cause::Cancelled),
-            iteration::Exit::Trouble(trouble) => Step::Stop(outcome::Cause::Numerical(trouble)),
+            iteration::Exit::Budget => Step::Stop(solve::Cause::Budget),
+            iteration::Exit::Cancelled => Step::Stop(solve::Cause::Cancelled),
+            iteration::Exit::Trouble(trouble) => Step::Stop(solve::Cause::Numerical(trouble)),
             iteration::Exit::Cutoff => {
                 let Some(cutoff) = cutoff else {
                     return Ok(Step::Continue);
@@ -278,7 +280,7 @@ impl<'e> Run<'e> {
 // What the engine does after one exit of the dual simplex.
 enum Step {
     Continue,
-    Stop(outcome::Cause),
+    Stop(solve::Cause),
     Optimal,
     Infeasible(certificate::Farkas),
     Cutoff(bound::Safe),

@@ -9,7 +9,7 @@
 use std::cmp::Ordering;
 
 use crate::dual::pivot;
-use crate::{index, invariant, slot};
+use crate::{engine, index, slot};
 
 // The listed rows in a heap by score, for CHUZR on a large basis: the positions whose δ or
 // weight changed since they were keyed, to key again at the next CHUZR, and the listed positions
@@ -62,13 +62,16 @@ impl Ranking {
     }
 
     // The δ or the weight of `position` changed.
-    pub(crate) fn mark(&mut self, position: slot::Position) -> Result<(), invariant::Error> {
+    pub(crate) fn mark(&mut self, position: slot::Position) -> Result<(), engine::InvariantError> {
         if !self.is_kept() {
             return Ok(());
         }
-        let pending = self.pending.get_mut(position).ok_or(invariant::Error {
-            at: "ranking::mark",
-        })?;
+        let pending = self
+            .pending
+            .get_mut(position)
+            .ok_or(engine::InvariantError {
+                at: "ranking::mark",
+            })?;
         if !*pending {
             *pending = true;
             self.dirty.push(position);
@@ -94,7 +97,7 @@ impl Ranking {
     }
 
     // A listed row keyed afresh; returns the work.
-    pub(crate) fn key(&mut self, entry: Entry) -> Result<u64, invariant::Error> {
+    pub(crate) fn key(&mut self, entry: Entry) -> Result<u64, engine::InvariantError> {
         let position = entry.position();
         self.order(position, entry.is_ordered())?;
         if entry.is_ordered() {
@@ -105,7 +108,7 @@ impl Ranking {
     }
 
     // A listed row keyed afresh while the heap is rebuilt, ordered by the next `heapify`.
-    pub(crate) fn stage(&mut self, entry: Entry) -> Result<(), invariant::Error> {
+    pub(crate) fn stage(&mut self, entry: Entry) -> Result<(), engine::InvariantError> {
         self.order(entry.position(), entry.is_ordered())?;
         if entry.is_ordered() {
             self.heap.stage(entry)?;
@@ -113,12 +116,15 @@ impl Ranking {
         Ok(())
     }
 
-    pub(crate) fn heapify(&mut self) -> Result<u64, invariant::Error> {
+    pub(crate) fn heapify(&mut self) -> Result<u64, engine::InvariantError> {
         self.heap.heapify()
     }
 
     // A row taken off the list; returns the work.
-    pub(crate) fn unlist(&mut self, position: slot::Position) -> Result<u64, invariant::Error> {
+    pub(crate) fn unlist(
+        &mut self,
+        position: slot::Position,
+    ) -> Result<u64, engine::InvariantError> {
         self.order(position, true)?;
         self.heap.remove(position)
     }
@@ -216,10 +222,17 @@ impl Ranking {
     }
 
     // Records whether the score of `position` is a number.
-    fn order(&mut self, position: slot::Position, ordered: bool) -> Result<(), invariant::Error> {
-        let unordered = self.unordered.get_mut(position).ok_or(invariant::Error {
-            at: "ranking::order",
-        })?;
+    fn order(
+        &mut self,
+        position: slot::Position,
+        ordered: bool,
+    ) -> Result<(), engine::InvariantError> {
+        let unordered = self
+            .unordered
+            .get_mut(position)
+            .ok_or(engine::InvariantError {
+                at: "ranking::order",
+            })?;
         match (*unordered, ordered) {
             (true, true) => self.nans = self.nans.saturating_sub(1),
             (false, false) => self.nans = self.nans.saturating_add(1),
@@ -341,8 +354,8 @@ impl Heap {
     }
 
     // The entry of a position, in place of any it had.
-    fn set(&mut self, entry: Entry) -> Result<u64, invariant::Error> {
-        let missing = invariant::Error { at: "heap::set" };
+    fn set(&mut self, entry: Entry) -> Result<u64, engine::InvariantError> {
+        let missing = engine::InvariantError { at: "heap::set" };
         let position = entry.position();
         let slot = match *self.slots.get(position).ok_or(missing)? {
             Some(slot) => {
@@ -363,8 +376,8 @@ impl Heap {
     }
 
     // Takes a position's entry out, if it has one.
-    fn remove(&mut self, position: slot::Position) -> Result<u64, invariant::Error> {
-        let missing = invariant::Error { at: "heap::remove" };
+    fn remove(&mut self, position: slot::Position) -> Result<u64, engine::InvariantError> {
+        let missing = engine::InvariantError { at: "heap::remove" };
         let Some(slot) = self.slots.get_mut(position).ok_or(missing)?.take() else {
             return Ok(0);
         };
@@ -385,17 +398,17 @@ impl Heap {
     }
 
     // An entry put in place by the next `heapify`, in any order until then.
-    fn stage(&mut self, entry: Entry) -> Result<(), invariant::Error> {
+    fn stage(&mut self, entry: Entry) -> Result<(), engine::InvariantError> {
         let slot = Heap::index(self.entries.len())?;
         *self
             .slots
             .get_mut(entry.position())
-            .ok_or(invariant::Error { at: "heap::stage" })? = Some(slot);
+            .ok_or(engine::InvariantError { at: "heap::stage" })? = Some(slot);
         self.entries.push(entry);
         Ok(())
     }
 
-    fn heapify(&mut self) -> Result<u64, invariant::Error> {
+    fn heapify(&mut self) -> Result<u64, engine::InvariantError> {
         let mut steps: u64 = 0;
         for slot in (0..self.entries.len() / 2).rev() {
             let (_, down) = self.sift_down(slot)?;
@@ -404,12 +417,12 @@ impl Heap {
         Ok(steps)
     }
 
-    fn index(slot: usize) -> Result<u32, invariant::Error> {
-        u32::try_from(slot).map_err(|_| invariant::Error { at: "heap::index" })
+    fn index(slot: usize) -> Result<u32, engine::InvariantError> {
+        u32::try_from(slot).map_err(|_| engine::InvariantError { at: "heap::index" })
     }
 
-    fn sift_up(&mut self, mut slot: usize) -> Result<(usize, u64), invariant::Error> {
-        let missing = invariant::Error {
+    fn sift_up(&mut self, mut slot: usize) -> Result<(usize, u64), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "heap::sift_up",
         };
         let moved = *self.entries.get(slot).ok_or(missing)?;
@@ -432,8 +445,8 @@ impl Heap {
         Ok((slot, steps))
     }
 
-    fn sift_down(&mut self, mut slot: usize) -> Result<(usize, u64), invariant::Error> {
-        let missing = invariant::Error {
+    fn sift_down(&mut self, mut slot: usize) -> Result<(usize, u64), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "heap::sift_down",
         };
         let len = self.entries.len();
@@ -493,8 +506,7 @@ enum Upkeep {
 mod tests {
     use std::cmp::Ordering;
 
-    use crate::dual::pivot;
-    use crate::dual::pricing_ranking as ranking;
+    use crate::dual::{pivot, pricing_ranking as ranking};
     use crate::index::Key as _;
     use crate::slot;
     use crate::state::partition;

@@ -8,8 +8,8 @@ use std::error::Error;
 use std::sync::Arc;
 
 use milp_simplex::engine::{self, settings};
-use milp_simplex::model::builder;
-use milp_simplex::{bound, column, outcome, row, solve, term};
+use milp_simplex::model::{builder, column, row, term};
+use milp_simplex::{bound, solve};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut builder = builder::Builder::new();
@@ -33,7 +33,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     engine.activate(price_level)?;
     let incumbent = match engine.solve(request)? {
-        outcome::Outcome::Optimal(view) => {
+        solve::Outcome::Optimal(view) => {
             let proven = view.safe()?.and_then(|safe| safe.value().ceil());
             println!("level 1, price: {} (proven ≥ {proven:?})", view.objective());
             // The vertex is integral here, so its price, summed in integers, is an incumbent.
@@ -54,7 +54,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // spread, so the optimum is the same under either.
     engine.set_raise(settings::Raise::Objective);
     match engine.solve(request)? {
-        outcome::Outcome::Optimal(view) => {
+        solve::Outcome::Optimal(view) => {
             let amounts: Vec<f64> = sources.iter().filter_map(|&s| view.value(s)).collect();
             println!("level 2, from the first source: {}", view.objective());
             println!("amounts per source: {amounts:?}");

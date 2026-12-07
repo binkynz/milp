@@ -6,10 +6,11 @@
 //! - István Maros (2003). A generalized dual phase-2 simplex algorithm. European Journal of Operational Research 149(1):1-16.
 
 use crate::dual::{ratio, ratio_breakpoint as breakpoint, ratio_collect as collect};
+use crate::engine::{self, tolerance};
 use crate::index::Key as _;
+use crate::slot;
 use crate::sparse::{bitmap, scattered};
-use crate::state::domain;
-use crate::{invariant, slot, state, tolerance};
+use crate::state::{self, domain};
 
 impl breakpoint::Breakpoints {
     // Fuses sub-tolerance tidying with the bounded Group-1 scan in a single pass over an
@@ -21,7 +22,7 @@ impl breakpoint::Breakpoints {
         state: &state::State,
         (direction, limits): (f64, ratio::Limits),
         filter: &mut collect::Filter,
-    ) -> Result<bool, invariant::Error> {
+    ) -> Result<bool, engine::InvariantError> {
         if direction.abs() != 1.0 {
             return Ok(false);
         }
@@ -35,7 +36,7 @@ impl breakpoint::Breakpoints {
             breakpoint::Breakpoints::probe(row, state, (direction, limits), filter);
         }
         let values = row.begin_dense_only_tidy();
-        let missing = invariant::Error {
+        let missing = engine::InvariantError {
             at: "breakpoint::collect",
         };
         let sides = state.partition().side_slice();
@@ -174,8 +175,8 @@ impl breakpoint::Breakpoints {
         (direction, limits): (f64, ratio::Limits),
         (fixed, zero_bits): ((&bitmap::Bitmap, u32), u64),
         filter: &mut collect::Filter,
-    ) -> Result<usize, invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<usize, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "breakpoint::collect",
         };
         let n = values.len();
@@ -252,8 +253,8 @@ impl breakpoint::Breakpoints {
         (scaled, reduced, fixed): (&[domain::Scaled], &[f64], (&bitmap::Bitmap, u32)),
         limits: ratio::Limits,
         filter: &mut collect::Filter,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "breakpoint::collect",
         };
         let n = alphas.len();
@@ -313,7 +314,7 @@ impl breakpoint::Breakpoints {
         scaled: &[domain::Scaled],
         limits: ratio::Limits,
         filter: &mut collect::Filter,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         let pivot_tol = limits.pivot();
         let thresh = filter.thresh;
         let mut eligible_mask = 0_u8;
@@ -365,8 +366,8 @@ impl breakpoint::Breakpoints {
         scaled: &[domain::Scaled],
         limits: ratio::Limits,
         filter: &mut collect::Filter,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "breakpoint::collect",
         };
         let dual_tol = limits.dual();
@@ -417,8 +418,8 @@ impl breakpoint::Breakpoints {
         (scaled, reduced): (&[domain::Scaled], &[f64]),
         limits: ratio::Limits,
         filter: &mut collect::Filter,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "breakpoint::collect",
         };
         let n = alphas.len();
@@ -462,7 +463,7 @@ impl breakpoint::Breakpoints {
         scaled: &[domain::Scaled],
         limits: ratio::Limits,
         filter: &mut collect::Filter,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         let mut dir_mask = 0_u8;
         for (offset, &alpha) in (0_u32..).zip(alpha_chunk) {
             let active = if DIR_POS {
@@ -530,8 +531,8 @@ impl breakpoint::Breakpoints {
         scaled: &[domain::Scaled],
         limits: ratio::Limits,
         filter: &mut collect::Filter,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "breakpoint::collect",
         };
         let dual_tol = limits.dual();
@@ -588,8 +589,8 @@ impl breakpoint::Breakpoints {
         (scaled, reduced): (&[domain::Scaled], &[f64]),
         limits: ratio::Limits,
         filter: &mut collect::Filter,
-    ) -> Result<(), invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<(), engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "breakpoint::collect",
         };
         let dual_tol = limits.dual();

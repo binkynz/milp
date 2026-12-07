@@ -7,10 +7,12 @@ use crate::dual::{
     basis_fallback as fallback, basis_pivoting as pivoting, basis_verification as verification,
     inverse, iteration, pivot, pricing, pricing_weight, recompute, trace, trust, workspace,
 };
-use crate::engine::settings;
+use crate::engine::{self, basis, cut, settings, tolerance};
 use crate::factor::policy;
-use crate::state::{domain, primal};
-use crate::{basis, cut, invariant, outcome, scale, slot, state, tolerance};
+use crate::state::{
+    self, {domain, primal},
+};
+use crate::{scale, slot, solve};
 
 // Everything keyed by basis position: the factored basis, the vectors solved against it, the
 // steepest-edge weights, the from-scratch recomputation that keeps x, y and d honest, how far
@@ -63,14 +65,17 @@ impl Basis {
         self.inverse.carry(&old.inverse);
     }
 
-    pub(crate) fn crossover_snapshot(&self) -> crate::crossover::EngineSnapshot {
-        crate::crossover::EngineSnapshot::new(
+    pub(crate) fn crossover_snapshot(&self) -> crate::engine::crossover::EngineSnapshot {
+        crate::engine::crossover::EngineSnapshot::new(
             self.inverse.route_snapshot(),
             self.pricing.crossover_snapshot(),
         )
     }
 
-    pub(crate) fn restore_crossover(&mut self, snapshot: &crate::crossover::EngineSnapshot) {
+    pub(crate) fn restore_crossover(
+        &mut self,
+        snapshot: &crate::engine::crossover::EngineSnapshot,
+    ) {
         self.inverse.restore_route(snapshot.route());
         self.pricing.restore_crossover(snapshot.pricing());
     }
@@ -135,7 +140,7 @@ impl Basis {
         &mut self,
         state: &state::State,
         allowance: domain::Allowance,
-    ) -> Result<bool, invariant::Error> {
+    ) -> Result<bool, engine::InvariantError> {
         Ok(self.leaving(state, allowance, |_| false)?.is_none())
     }
 
@@ -181,7 +186,7 @@ impl Basis {
         state: &state::State,
         allowance: domain::Allowance,
         excluded: impl Fn(slot::Position) -> bool,
-    ) -> Result<Option<pivot::Leaving>, invariant::Error> {
+    ) -> Result<Option<pivot::Leaving>, engine::InvariantError> {
         self.pricing.choose(state, allowance, excluded)
     }
 
@@ -192,7 +197,7 @@ impl Basis {
         counters: &mut counter::Counters,
         reason: Option<policy::Reason>,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Option<iteration::Work>, invariant::Error> {
+    ) -> Result<Option<iteration::Work>, engine::InvariantError> {
         self.trust.distrust();
 
         self.verification()
@@ -205,7 +210,7 @@ impl Basis {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Option<iteration::Work>, invariant::Error> {
+    ) -> Result<Option<iteration::Work>, engine::InvariantError> {
         if self.pricing.weights().provenance() == pricing_weight::Provenance::Unweighed {
             self.trust.distrust();
             self.verification()
@@ -221,7 +226,7 @@ impl Basis {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         carried: Option<&basis::Carried>,
-    ) -> Result<iteration::Work, invariant::Error> {
+    ) -> Result<iteration::Work, engine::InvariantError> {
         self.trust.distrust();
 
         self.verification().load(state, scaling, counters, carried)
@@ -235,7 +240,7 @@ impl Basis {
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
-    ) -> Result<iteration::Work, invariant::Error> {
+    ) -> Result<iteration::Work, engine::InvariantError> {
         let factored = self.inverse.status() == inverse::Status::Factored;
         self.inverse.grow(scaling);
         self.workspace = workspace::Workspace::new(scaling);
@@ -265,7 +270,7 @@ impl Basis {
         counters: &mut counter::Counters,
         (count, nonzeros): (u32, u64),
         charge: cut::Charge,
-    ) -> Result<iteration::Work, invariant::Error> {
+    ) -> Result<iteration::Work, engine::InvariantError> {
         let passes = match charge {
             cut::Charge::Batch => iteration::Work::entries(nonzeros),
             cut::Charge::Rows => iteration::Work::NONE,
@@ -302,7 +307,7 @@ impl Basis {
         &mut self,
         state: &mut state::State,
         scaling: &scale::Scaling,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         if state.moved().tracking() != primal::Tracking::Tracked {
             self.pricing.invalidate();
             return self.recompute.primal(&mut self.inverse, scaling, state);
@@ -331,7 +336,7 @@ impl Basis {
         &mut self,
         state: &mut state::State,
         scaling: &scale::Scaling,
-    ) -> Result<Restored, invariant::Error> {
+    ) -> Result<Restored, engine::InvariantError> {
         if self.inverse.status() != inverse::Status::Factored {
             return Ok(Restored::Fallback);
         }
@@ -346,7 +351,7 @@ impl Basis {
         &mut self,
         state: &mut state::State,
         scaling: &scale::Scaling,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.recompute
             .reprice(&mut self.inverse, scaling, state, &self.tolerances)
     }
@@ -357,7 +362,7 @@ impl Basis {
         &mut self,
         state: &state::State,
         scaling: &scale::Scaling,
-    ) -> Result<recompute::Residual, invariant::Error> {
+    ) -> Result<recompute::Residual, engine::InvariantError> {
         self.recompute.solve_error(
             &mut self.inverse,
             scaling,
@@ -371,7 +376,7 @@ impl Basis {
         &mut self,
         state: &state::State,
         scaling: &scale::Scaling,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         self.audit.carried(
             &mut self.inverse,
             &mut self.recompute,
@@ -389,7 +394,7 @@ impl Basis {
         budget: &mut iteration::Budget,
         reason: policy::Reason,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Verified, invariant::Error> {
+    ) -> Result<Verified, engine::InvariantError> {
         counters.rebuilds.rebuilt(reason);
 
         self.verify(state, scaling, counters, budget, reason, cancel)
@@ -403,7 +408,7 @@ impl Basis {
         budget: &mut iteration::Budget,
         reason: policy::Reason,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Verified, invariant::Error> {
+    ) -> Result<Verified, engine::InvariantError> {
         let verified = self
             .verification()
             .verify(state, scaling, counters, budget, reason, cancel)?;
@@ -422,7 +427,7 @@ impl Basis {
         budget: &mut iteration::Budget,
         reason: policy::Reason,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Verified, invariant::Error> {
+    ) -> Result<Verified, engine::InvariantError> {
         let verified = self
             .verification()
             .verify_duals(state, scaling, counters, budget, reason, cancel)?;
@@ -453,7 +458,7 @@ impl Basis {
         &mut self,
         sample: &mut trace::Sample,
         pivots: u64,
-    ) -> Result<(), invariant::Error> {
+    ) -> Result<(), engine::InvariantError> {
         if self.inverse.status() != inverse::Status::Factored {
             return Ok(());
         }
@@ -461,7 +466,10 @@ impl Basis {
     }
 
     #[cfg(test)]
-    pub(crate) fn reweigh_slot(&mut self, slot: u32) -> Result<iteration::Work, invariant::Error> {
+    pub(crate) fn reweigh_slot(
+        &mut self,
+        slot: u32,
+    ) -> Result<iteration::Work, engine::InvariantError> {
         self.pricing.reweigh(
             slot..slot.saturating_add(1),
             &mut self.inverse,
@@ -489,7 +497,7 @@ impl Basis {
 pub(crate) enum Verified {
     Trusted(Moved),
     Carried,
-    Trouble(outcome::Trouble),
+    Trouble(solve::Trouble),
     Cancelled,
 }
 

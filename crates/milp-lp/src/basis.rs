@@ -10,9 +10,8 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use milp_core::invariant as core_invariant;
-use milp_simplex::{
-    basis as simplex_basis, column as simplex_column, crossover, row as simplex_row,
-};
+use milp_simplex::engine::{basis as simplex_basis, crossover};
+use milp_simplex::model::{column as simplex_column, row as simplex_row};
 
 /// Partition status of a structural variable or constraint logical in a simplex basis.
 #[non_exhaustive]

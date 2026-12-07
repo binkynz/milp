@@ -1,8 +1,9 @@
 //! Test fault-injection knobs for the factored basis and recovery ladder.
 
 use crate::dual::recompute;
+use crate::engine::tolerance;
 use crate::index::Key as _;
-use crate::{slot, sparse, state, tolerance};
+use crate::{slot, sparse, state};
 
 // Faults a test injects into the factored basis to drive the recovery ladder.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -4,11 +4,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use milp_core::{domain, invariant as core_invariant, raw, scale};
-use milp_simplex::basis as simplex_basis;
-use milp_simplex::model::builder as simplex_builder;
-use milp_simplex::{
-    bound as simplex_bound, column as simplex_column, engine as simplex_engine, row as simplex_row,
-    term as simplex_term, trail as simplex_trail,
+use milp_simplex::bound as simplex_bound;
+use milp_simplex::engine::{
+    self as simplex_engine, basis as simplex_basis, trail as simplex_trail,
+};
+use milp_simplex::model::{
+    builder as simplex_builder, column as simplex_column, row as simplex_row, term as simplex_term,
 };
 
 use crate::basis;

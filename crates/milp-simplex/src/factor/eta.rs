@@ -8,7 +8,7 @@
 use crate::factor::eta_row;
 use crate::index::Key as _;
 use crate::sparse::scattered;
-use crate::{invariant, slot};
+use crate::{engine, slot};
 
 // A file of etas, each a pivot row and its entries: L's column etas from factorising, or the
 // row etas the Forrest-Tomlin updates append. Every solve returns the entries and etas it
@@ -71,9 +71,9 @@ impl Etas {
         self.value.push(value);
     }
 
-    pub(crate) fn finish(&mut self, pivot: slot::Row) -> Result<(), invariant::Error> {
-        let end =
-            u32::try_from(self.index.len()).map_err(|_| invariant::Error { at: "eta::finish" })?;
+    pub(crate) fn finish(&mut self, pivot: slot::Row) -> Result<(), engine::InvariantError> {
+        let end = u32::try_from(self.index.len())
+            .map_err(|_| engine::InvariantError { at: "eta::finish" })?;
 
         if self.start.last().is_some_and(|&start| start < end) {
             self.pivot.push(pivot);
@@ -120,11 +120,11 @@ impl Etas {
         &self,
         x: &mut scattered::Scattered<slot::Row>,
         mode: scattered::Mode,
-    ) -> Result<u64, invariant::Error> {
+    ) -> Result<u64, engine::InvariantError> {
         if self.pivot.is_empty() {
             return Ok(0);
         }
-        let missing = invariant::Error {
+        let missing = engine::InvariantError {
             at: "eta::ftran_column",
         };
         let mut touched: u64 = 0;
@@ -194,8 +194,8 @@ impl Etas {
         etas: impl Iterator<Item = slot::Eta>,
         x: &mut scattered::Scattered<slot::Row>,
         mode: scattered::Mode,
-    ) -> Result<u64, invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<u64, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "eta::ftran_column",
         };
         let mut touched: u64 = 0;
@@ -259,11 +259,11 @@ impl Etas {
         &self,
         x: &mut scattered::Scattered<slot::Row>,
         mode: scattered::Mode,
-    ) -> Result<u64, invariant::Error> {
+    ) -> Result<u64, engine::InvariantError> {
         if self.pivot.is_empty() {
             return Ok(0);
         }
-        let missing = invariant::Error {
+        let missing = engine::InvariantError {
             at: "eta::btran_column",
         };
         let mut touched: u64 = 0;
@@ -329,8 +329,8 @@ impl Etas {
         etas: impl Iterator<Item = slot::Eta>,
         x: &mut scattered::Scattered<slot::Row>,
         mode: scattered::Mode,
-    ) -> Result<u64, invariant::Error> {
-        let missing = invariant::Error {
+    ) -> Result<u64, engine::InvariantError> {
+        let missing = engine::InvariantError {
             at: "eta::btran_column",
         };
         let mut touched: u64 = 0;
@@ -384,8 +384,8 @@ impl Etas {
     fn sync_row_index(
         &mut self,
         rows_len: usize,
-        missing: invariant::Error,
-    ) -> Result<(), invariant::Error> {
+        missing: engine::InvariantError,
+    ) -> Result<(), engine::InvariantError> {
         self.row_index
             .sync(rows_len, &self.pivot, &self.start, &self.index, missing)
     }
@@ -395,11 +395,11 @@ impl Etas {
         &mut self,
         x: &mut scattered::Scattered<slot::Row>,
         mode: scattered::Mode,
-    ) -> Result<u64, invariant::Error> {
+    ) -> Result<u64, engine::InvariantError> {
         if self.pivot.is_empty() {
             return Ok(0);
         }
-        let missing = invariant::Error {
+        let missing = engine::InvariantError {
             at: "eta::ftran_row",
         };
         let mut touched: u64 = 0;
@@ -551,11 +551,11 @@ impl Etas {
         &mut self,
         x: &mut scattered::Scattered<slot::Row>,
         mode: scattered::Mode,
-    ) -> Result<u64, invariant::Error> {
+    ) -> Result<u64, engine::InvariantError> {
         if self.pivot.is_empty() {
             return Ok(0);
         }
-        let missing = invariant::Error {
+        let missing = engine::InvariantError {
             at: "eta::btran_row",
         };
         let mut touched: u64 = 0;
