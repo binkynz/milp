@@ -554,16 +554,43 @@ impl CutPool {
         level: model_level::Id,
         lineage: Option<&space_node::Lineage>,
     ) -> Vec<(row_origin::RowRef, &cut::Cut)> {
+        self.collect_valid_cuts(level, lineage, false)
+    }
+
+    /// Returns only pool cuts currently active in the relaxation (`ActiveInLp`, `Dominated`, or
+    /// `Sticky`) whose [`validity::Validity`] holds at `(level, lineage)`, excluding parked `Pooled`
+    /// cuts, together with usable local node cuts along `lineage`.
+    #[must_use]
+    pub fn active_cuts_valid_at(
+        &self,
+        level: model_level::Id,
+        lineage: Option<&space_node::Lineage>,
+    ) -> Vec<(row_origin::RowRef, &cut::Cut)> {
+        self.collect_valid_cuts(level, lineage, true)
+    }
+
+    fn collect_valid_cuts(
+        &self,
+        level: model_level::Id,
+        lineage: Option<&space_node::Lineage>,
+        active_only: bool,
+    ) -> Vec<(row_origin::RowRef, &cut::Cut)> {
         let mut out = Vec::new();
         for (slot, entry) in self.records_iter() {
             let Some(rec) = entry else {
                 continue;
             };
-            if rec.life() != CutLife::Refused
-                && rec.life() != CutLife::Retired
-                && rec.life() != CutLife::Evicted
-                && purge::is_scope_valid(rec.cut().validity(), level, lineage)
-            {
+            let life_ok = if active_only {
+                matches!(
+                    rec.life(),
+                    CutLife::ActiveInLp | CutLife::Dominated | CutLife::Sticky
+                )
+            } else {
+                rec.life() != CutLife::Refused
+                    && rec.life() != CutLife::Retired
+                    && rec.life() != CutLife::Evicted
+            };
+            if life_ok && purge::is_scope_valid(rec.cut().validity(), level, lineage) {
                 out.push((
                     row_origin::RowRef::Pool(row_origin::PoolRef::new(slot)),
                     rec.cut(),

@@ -73,7 +73,7 @@ impl SharedArcCache {
         let cuts: Vec<(row_origin::RowRef, cut::Cut)> = shared
             .cuts
             .cut_pool
-            .cuts_valid_at(active_level, None)
+            .active_cuts_valid_at(active_level, None)
             .into_iter()
             .map(|(rref, c)| (rref, c.clone()))
             .collect();

@@ -1359,3 +1359,113 @@ fn cglp_and_gomory_respect_origin_level_validity() {
         );
     }
 }
+
+#[test]
+fn cut_round_reactivates_deactivated_reoffered_pool_cuts() {
+    let (prob, cols, mut lp, mut clk) = build_problem_and_lp(|pb| {
+        let x0 = pb
+            .add_column(column::Column::bounded(0, 2, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x1 = pb
+            .add_column(column::Column::bounded(0, 2, column::Integrality::Integer).unwrap())
+            .unwrap();
+        pb.add_row(row::Row::at_most(
+            vec![(x0, 1), (x1, 1)],
+            4,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        let obj = pb.objective(vec![(x0, 1), (x1, 1)]).unwrap();
+        pb.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        vec![x0, x1]
+    });
+    let lvl = prob.objectives().levels().next().unwrap().0;
+    let x0 = *cols.first().unwrap();
+    let x1 = *cols.get(1).unwrap();
+
+    let _ = lp
+        .solve_with_cancel(node::NodeSolveRequest::default(), &mut clk, None)
+        .unwrap();
+
+    let deriv = exact::Derivation::new([(x0, 1), (x1, 1)], 2).unwrap();
+    let sides = exact::read_col_bound_sides(&lp);
+    let slack_cut = deriv
+        .into_cut(
+            cut::SeparatorSlot::Mir,
+            &prob,
+            &sides,
+            cut::CutProof::combined(
+                prob.validity(),
+                cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+            ),
+        )
+        .unwrap();
+    let mut pool = pool::CutPool::new();
+    let rref = pool.commit_cut(slack_cut.clone(), None, 0).unwrap();
+    let append = lp
+        .append_cut(
+            slack_cut.terms(),
+            slack_cut.upper(),
+            slack_cut.validity(),
+            rref,
+        )
+        .unwrap();
+    pool.settle_append(rref, append, pool::StickyMode::Freeable);
+
+    // At (0, 0), `x0 + x1 <= 2` is strictly slack, so `settle_post_resolve` parks & deactivates it.
+    let _ = lp
+        .solve_with_cancel(node::NodeSolveRequest::default(), &mut clk, None)
+        .unwrap();
+    let mut sched = scheduler::CutScheduler::new(64);
+    let driver = round::CutRound::new();
+    let mut purge = settings::PurgeConfig::new();
+    purge.lp_age = Some(settings::Age::new(0));
+    purge.reoffer = settings::ReofferMode::On;
+    let parked = driver
+        .settle_post_resolve(
+            &mut lp,
+            &mut pool,
+            &mut sched,
+            &[],
+            purge,
+            scheduler::RoundOutcomeSummary::new(10, 0.0, 1.0, scheduler::GridStep::None),
+        )
+        .unwrap();
+    assert_eq!(parked, 1);
+    assert_eq!(lp.is_cut_deactivated(rref), Some(true));
+
+    // Move relaxation iterate to (2, 1) so the pooled cut becomes violated and gets re-offered.
+    lp.tighten(x0, domain::Side::Lower, 2).unwrap();
+    lp.tighten(x1, domain::Side::Lower, 1).unwrap();
+    let _ = lp
+        .solve_with_cancel(node::NodeSolveRequest::default(), &mut clk, None)
+        .unwrap();
+
+    let stores = structure::Structure::new();
+    let round_out = driver
+        .run(
+            &mut lp,
+            &mut pool,
+            &mut sched,
+            &mut clk,
+            round::RoundRequest::new(
+                lvl,
+                prob.validity(),
+                &stores,
+                settings::CutSettings::standard(),
+            ),
+        )
+        .unwrap();
+
+    assert!(pool.counts().reoffered >= 1);
+    assert!(round_out.applied_refs.contains(&rref));
+    assert_eq!(lp.is_cut_deactivated(rref), Some(false));
+}

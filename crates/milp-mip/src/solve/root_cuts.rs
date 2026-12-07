@@ -21,6 +21,13 @@ use crate::solve::{self, barrier, level_state, root, root_heuristics};
 
 pub(crate) const RAY_CHECK_MAX_PIVOTS: u32 = 100_000;
 
+/// Maximum consecutive root cutting-plane rounds without a strict dual bound improvement.
+const ROOT_CUT_STALL_LIMIT: u32 = 2;
+/// Minimum cumulative LP re-solve work allowed across degenerate root-cut stall rounds.
+const ROOT_CUT_RESOLVE_FLOOR: u64 = 262_144;
+/// Minimum cuts applied in a non-improving root round to justify another stall round.
+const ROOT_CUT_STALL_MIN_APPLIED: usize = 16;
+
 pub(crate) fn run_root_cuts(
     spec: &solve::LevelSpec,
     st: &mut level_state::LevelState,
@@ -82,13 +89,25 @@ pub(crate) fn run_root_cuts(
         .to_cut_settings_with_families(eff_families);
     let round_driver = round::CutRound::new();
     let mut root_cuts_applied = false;
+    let resolve_stall_cap = root_lp_raw.saturating_mul(2).max(ROOT_CUT_RESOLVE_FLOOR);
+    let mut stall_rounds: u32 = 0;
+    let mut lp_resolve_total: u64 = 0;
+
+    struct RootCutRoundStep {
+        limit_hit: bool,
+        round_out: Option<round::RoundOutcome>,
+        lp_out: Option<lp_node::NodeOutcome>,
+        lp_resolve_work: u64,
+        primals: Option<Vec<f64>>,
+        basis: Option<basis::BasisSnapshot>,
+    }
 
     for _round_idx in 0..max_rounds {
         if clock::CancelToken::flag_cancelled(cancel_atomic) || root_cuts_spent >= root_cut_cap {
             break;
         }
         let prev_lb = root_node.bound.lower.clone();
-        let (limit_hit, round_out, lp_out, cur_primals, cur_basis) = {
+        let step = {
             let slot_arc = runner.slots.first().ok_or_else(|| {
                 solve::SolveError::Invariant(invariant::Error::new(
                     &"milp_mip::solve::root_cuts::slot",
@@ -109,7 +128,14 @@ pub(crate) fn run_root_cuts(
                 .work_limit
                 .is_some_and(|limit| live_total >= limit)
             {
-                (true, None, None, None, None)
+                RootCutRoundStep {
+                    limit_hit: true,
+                    round_out: None,
+                    lp_out: None,
+                    lp_resolve_work: 0,
+                    primals: None,
+                    basis: None,
+                }
             } else {
                 let rem_cut = cfg
                     .control
@@ -184,9 +210,23 @@ pub(crate) fn run_root_cuts(
                     .work_limit
                     .is_some_and(|limit| live_after_cut >= limit);
                 if r_out.applied_refs.is_empty() || hit_after {
-                    (hit_after, Some(r_out), None, None, None)
+                    RootCutRoundStep {
+                        limit_hit: hit_after,
+                        round_out: Some(r_out),
+                        lp_out: None,
+                        lp_resolve_work: 0,
+                        primals: None,
+                        basis: None,
+                    }
                 } else {
+                    let lp_before = slot.state.runtime.clock.spent_raw();
                     let lo = root::solve_root_lp_chunked(spec, st, &mut slot, None, cancel_atomic)?;
+                    let lp_resolve_work = slot
+                        .state
+                        .runtime
+                        .clock
+                        .spent_raw()
+                        .saturating_sub(lp_before);
                     let prims = slot
                         .state
                         .relaxation
@@ -199,21 +239,34 @@ pub(crate) fn run_root_cuts(
                             .node_lp
                             .save_basis(basis::WeightRetention::Keep),
                     );
-                    (false, Some(r_out), Some(lo), prims, bas)
+                    RootCutRoundStep {
+                        limit_hit: false,
+                        round_out: Some(r_out),
+                        lp_out: Some(lo),
+                        lp_resolve_work,
+                        primals: prims,
+                        basis: bas,
+                    }
                 }
             }
         };
 
-        if limit_hit || round_out.is_none_or(|r| r.applied_refs.is_empty()) {
+        if step.limit_hit
+            || step
+                .round_out
+                .as_ref()
+                .is_none_or(|r| r.applied_refs.is_empty())
+        {
             break;
         }
-        if let Some(prims) = cur_primals {
+        if let Some(prims) = step.primals {
             level_state::set_root_primals(st, Some(prims));
         }
-        if let Some(bas) = cur_basis {
+        if let Some(bas) = step.basis {
             st.root.warm.basis = Some(bas);
         }
-        match lp_out {
+        let applied_len = step.round_out.as_ref().map_or(0, |r| r.applied_refs.len());
+        match step.lp_out {
             Some(lp_node::NodeOutcome::Infeasible { .. }) => {
                 let out = runner.flush_main_slot();
                 st.shared
@@ -237,15 +290,13 @@ pub(crate) fn run_root_cuts(
                     level_state::record_root_reduced_costs(spec, st, Some(&sb), &reduced_costs);
                 }
                 let sb = st.shared.ctx.objective.cutoff_config.bound_from_safe(&sb);
+                lp_resolve_total = lp_resolve_total.saturating_add(step.lp_resolve_work);
                 root_node.bound.lower = root_node.bound.lower.clone().max(Some(sb.clone()));
                 root_node.bound.estimate = objective_approx;
                 st.shared
                     .state
                     .metrics
                     .update_bounds(Some(sb.clone()), None);
-                if Some(&sb) <= prev_lb.as_ref() {
-                    break;
-                }
                 let all_int = {
                     let slot = runner
                         .slots
@@ -327,6 +378,17 @@ pub(crate) fn run_root_cuts(
                             }
                             return Ok(Some(res));
                         }
+                    }
+                }
+                if Some(&sb) > prev_lb.as_ref() {
+                    stall_rounds = 0;
+                } else {
+                    stall_rounds = stall_rounds.saturating_add(1);
+                    if stall_rounds >= ROOT_CUT_STALL_LIMIT
+                        || applied_len < ROOT_CUT_STALL_MIN_APPLIED
+                        || lp_resolve_total >= resolve_stall_cap
+                    {
+                        break;
                     }
                 }
             }

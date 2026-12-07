@@ -367,9 +367,20 @@ impl CutRound {
         let mut slot_applied = [0_u32; cut::SEPARATOR_COUNT];
 
         for (rref, cut) in &pool_selection.selected {
-            let append_res = lp.append_cut(cut.terms(), cut.upper(), cut.validity(), *rref)?;
-            pool.settle_append(*rref, append_res, pool::StickyMode::Freeable);
-            if matches!(append_res, lp_node::CutAppended::Applied(_)) {
+            let applied = match lp.is_cut_deactivated(*rref) {
+                Some(true) => {
+                    lp.reactivate_cuts(&[*rref])?;
+                    true
+                }
+                Some(false) => false,
+                None => {
+                    let append_res =
+                        lp.append_cut(cut.terms(), cut.upper(), cut.validity(), *rref)?;
+                    pool.settle_append(*rref, append_res, pool::StickyMode::Freeable);
+                    matches!(append_res, lp_node::CutAppended::Applied(_))
+                }
+            };
+            if applied {
                 applied_refs.push(*rref);
                 let idx = cut.separator().index();
                 if let Some(cell) = slot_applied.get_mut(idx) {

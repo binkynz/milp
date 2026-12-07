@@ -146,7 +146,7 @@ pub fn separate(
     env: &separate::SeparationEnv<'_>,
     bases: &[separate::BaseInequality],
 ) -> separate::SeparationResult {
-    if env.control.budget == 0 {
+    if env.control.budget == 0 || env.model.structure.vubs.iter().next().is_none() {
         return separate::SeparationResult::completed(Vec::new(), 0);
     }
     let mut work = 0_u64;
