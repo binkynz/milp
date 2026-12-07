@@ -444,14 +444,27 @@ impl CutProof {
 /// Guarantees sorted strictly-increasing column identifiers, non-zero coefficients within
 /// [`domain::COEFFICIENT_LIMIT`], exact `i64` right-hand side, [`row_origin::CutFamily`] and
 /// [`SeparatorSlot`] attribution, and full [`CutProof`] metadata.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Cut {
     terms: Vec<(model_col::Id, i64)>,
     upper: i64,
+    norm: f64,
     family: row_origin::CutFamily,
     slot: SeparatorSlot,
     proof: CutProof,
 }
+
+impl PartialEq for Cut {
+    fn eq(&self, other: &Self) -> bool {
+        self.terms == other.terms
+            && self.upper == other.upper
+            && self.family == other.family
+            && self.slot == other.slot
+            && self.proof == other.proof
+    }
+}
+
+impl Eq for Cut {}
 
 impl Cut {
     /// Constructs a validated [`Cut`] from canonical `terms`, `upper`, `slot`, and `proof`.
@@ -468,6 +481,7 @@ impl Cut {
             return Err(CutError::EmptyCut);
         }
         let mut prev: Option<model_col::Id> = None;
+        let mut sq_sum = 0.0_f64;
         for &(col, coeff) in &terms {
             if coeff == 0 {
                 return Err(CutError::ZeroCoefficient);
@@ -483,11 +497,14 @@ impl Cut {
                 return Err(CutError::UnsortedTerms);
             }
             prev = Some(col);
+            sq_sum += (coeff as f64).powi(2);
         }
+        let norm = sq_sum.sqrt().max(f64::MIN_POSITIVE);
 
         Ok(Self {
             terms,
             upper,
+            norm,
             family: slot.cut_family(),
             slot,
             proof,
@@ -522,6 +539,18 @@ impl Cut {
     #[must_use]
     pub const fn proof(&self) -> &CutProof {
         &self.proof
+    }
+
+    /// Consumes this cut and returns its derivation proof metadata.
+    #[must_use]
+    pub fn into_proof(self) -> CutProof {
+        self.proof
+    }
+
+    /// Returns the cached Euclidean L2 norm `||a||_2` (clamped at `f64::MIN_POSITIVE`).
+    #[must_use]
+    pub const fn norm(&self) -> f64 {
+        self.norm
     }
 
     /// Returns the level and subtree [`validity::Validity`] scope of this cut.
@@ -661,15 +690,6 @@ impl Cut {
         let rhs = i128::from(other.upper).checked_mul(i128::from(d_self))?;
 
         Some(lhs.cmp(&rhs))
-    }
-
-    fn norm(&self) -> f64 {
-        self.terms
-            .iter()
-            .map(|&(_, value)| (value as f64).powi(2))
-            .sum::<f64>()
-            .sqrt()
-            .max(f64::MIN_POSITIVE)
     }
 }
 

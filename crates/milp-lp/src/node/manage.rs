@@ -8,7 +8,7 @@ use milp_core::model::{
     column as model_col, level as model_level, objective as model_obj, problem, row as model_row,
 };
 use milp_core::space::{node as space_node, validity};
-use milp_core::{domain, invariant as core_invariant, row_origin};
+use milp_core::{clock, domain, invariant as core_invariant, row_origin};
 use milp_simplex::bound as simplex_bound;
 use milp_simplex::engine::{self as simplex_engine, basis as simplex_basis, cut as simplex_cut};
 use milp_simplex::model::{
@@ -674,6 +674,62 @@ impl node::NodeLp {
     /// Clears the cached loaded-basis pointer so the next [`node::NodeLp::load_basis`] reloads.
     pub fn forget_loaded_basis(&mut self) {
         self.runtime.loaded_basis = None;
+    }
+
+    /// Replaces the active objective coefficients in place while keeping the basis,
+    /// factorization, and steepest-edge weights warm, recording repricing work on `clock`.
+    pub fn replace_objective(
+        &mut self,
+        terms: &[(model_col::Id, i64)],
+        clock: &mut clock::WorkClock,
+    ) -> Result<(), node::NodeError> {
+        let mut combined: BTreeMap<simplex_column::Id, i128> = BTreeMap::new();
+        for &(col, coeff) in terms {
+            let eng_col = self
+                .model
+                .ids
+                .column(col)
+                .ok_or(node::NodeError::UnknownTarget)?;
+            let entry = combined.entry(eng_col).or_insert(0);
+            *entry = entry.saturating_add(i128::from(coeff));
+        }
+        let pairs: Vec<(simplex_column::Id, i64)> = combined
+            .into_iter()
+            .filter_map(|(eng_col, sum)| {
+                if sum == 0 {
+                    None
+                } else {
+                    let clamped = sum.clamp(
+                        i128::from(-domain::Coefficient::LIMIT),
+                        i128::from(domain::Coefficient::LIMIT),
+                    );
+                    i64::try_from(clamped)
+                        .ok()
+                        .filter(|&v| v != 0)
+                        .map(|v| (eng_col, v))
+                }
+            })
+            .collect();
+        let simplex_terms = simplex_term::Terms::from_values(pairs).map_err(|_| {
+            node::NodeError::Invariant(core_invariant::Error::new(&"milp_lp::node::replace_obj"))
+        })?;
+        let before = self.runtime.engine.counters();
+        self.runtime
+            .engine
+            .replace_objective(simplex_terms)
+            .map_err(|err| match err {
+                simplex_obj::Error::Unknown(_) | simplex_obj::Error::UnknownColumn(_) => {
+                    node::NodeError::UnknownTarget
+                }
+                _ => node::NodeError::Invariant(core_invariant::Error::new(
+                    &"milp_lp::node::replace_obj_exec",
+                )),
+            })?;
+        let after = self.runtime.engine.counters();
+        solver::record_counters(clock, before, after);
+        self.runtime.loaded_basis = None;
+
+        Ok(())
     }
 
     /// Captures the engine's current basis, factorization, and dual steepest-edge weights into a

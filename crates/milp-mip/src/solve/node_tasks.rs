@@ -1,6 +1,7 @@
 //! Worker-slot node processing and cut synchronization.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use milp_core::model::level;
@@ -28,6 +29,7 @@ struct SingleNodeOutcome {
     pending_sb: Option<schedule::PendingStrongBranch>,
     dive_outcomes: Vec<barrier::DiveOutcomeRecord>,
     emitted_cuts: Vec<cut::Cut>,
+    last_node_primals: Option<Vec<f64>>,
 }
 
 struct NodeLoopTables<'a> {
@@ -57,6 +59,7 @@ pub(crate) fn process_node_in_epoch(
         view.cuts.rev,
         &node.tree.lineage,
     )?;
+    let _ = view.cuts.cut_scheduler;
 
     // Enforce distributed TreeMemoryLimit locally before branching children.
     if view.snapshot.committed_mem_bytes >= view.env.cfg.control.memory.limit.bytes() {
@@ -104,7 +107,8 @@ pub(crate) fn process_node_in_epoch(
     let need_cut_pool = options.tree_cuts == schedule::TreeCutDirective::Separate
         && view.env.cfg.relaxation.cuts.policy.enabled.is_on()
         && !view.env.cfg.runtime.certified.is_on();
-    let mut local_cut_pool = need_cut_pool.then(|| view.cuts.pool.clone());
+    let mut local_cut_pool =
+        need_cut_pool.then(|| pool::CutPool::fork_overlay(Arc::clone(view.cuts.pool)));
 
     let node_id = node.id;
     let mut tables = NodeLoopTables {
@@ -121,7 +125,11 @@ pub(crate) fn process_node_in_epoch(
         #[cfg(feature = "vipr")]
         &mut vipr_ctx,
     )?;
-
+    if let Some(ref pool) = local_cut_pool {
+        slot.cuts
+            .locally_deactivated_globals
+            .extend(pool.parked_base_refs());
+    }
     let mut out = slot.state.flush_epoch_output();
     out.incumbent = step_out.out_incumbent;
     out.nodes.spawned = step_out.spawned_nodes;
@@ -137,6 +145,7 @@ pub(crate) fn process_node_in_epoch(
     let mut res = barrier::WorkerEpochResult::empty(out, slot.heur_delta);
     res.side.pending_sb = step_out.pending_sb;
     res.side.paused_node = step_out.paused_node;
+    res.side.last_node_primals = step_out.last_node_primals;
     res.heuristics.dive_outcomes = step_out.dive_outcomes;
     #[cfg(feature = "vipr")]
     {
@@ -161,7 +170,8 @@ fn process_parallel_local_subtree(
         && !view.env.cfg.runtime.certified.is_on()
         && cut_sched.node_rounds.get() > 0
         && root_node.tree.depth <= cut_sched.node_max_depth.get();
-    let mut local_cut_pool = need_cut_pool.then(|| view.cuts.pool.clone());
+    let mut local_cut_pool =
+        need_cut_pool.then(|| pool::CutPool::fork_overlay(Arc::clone(view.cuts.pool)));
     let mut tables = NodeLoopTables {
         clauses: local_clauses.as_mut(),
         cut_pool: local_cut_pool.as_mut(),
@@ -189,6 +199,7 @@ fn process_parallel_local_subtree(
     let mut dive_outcomes = Vec::new();
     let mut out_incumbent = None;
     let mut pending_sb = None;
+    let mut last_node_primals = None;
     let mut root_paused: Option<(store::PausedTask, Option<store::NodeRecord>)> = None;
 
     while let Some(mut cur_node) = local_queue.pop() {
@@ -228,13 +239,14 @@ fn process_parallel_local_subtree(
                 .metrics
                 .nodes_processed()
                 .saturating_add(u64::try_from(local_nodes_run).unwrap_or(u64::MAX));
+            let work_denom = u64::from(cut_sched.node_work_share_denom.get());
             let run_cuts = view.env.cfg.relaxation.cuts.policy.enabled.is_on()
                 && !view.env.cfg.runtime.certified.is_on()
                 && cut_sched.node_rounds.get() > 0
                 && cur_node.tree.depth <= cut_sched.node_max_depth.get()
                 && total_processed >= cut_sched.node_min_processed.get()
                 && cum_tree_cuts
-                    <= (cum_node_lp.max(lp_floor) / 2)
+                    <= (cum_node_lp.max(lp_floor) / work_denom)
                         .saturating_add(schedule::epoch::TREE_CUTS_WORK_FLOOR);
             schedule::NodeTaskOptions {
                 tree_heur: None,
@@ -265,6 +277,9 @@ fn process_parallel_local_subtree(
         }
         if step_out.pending_sb.is_some() {
             pending_sb = step_out.pending_sb;
+        }
+        if step_out.last_node_primals.is_some() {
+            last_node_primals = step_out.last_node_primals;
         }
         if let Some(task) = step_out.paused_task {
             if local_nodes_run == 1 {
@@ -308,6 +323,12 @@ fn process_parallel_local_subtree(
         }
     }
 
+    if let Some(ref pool) = local_cut_pool {
+        slot.cuts
+            .locally_deactivated_globals
+            .extend(pool.parked_base_refs());
+    }
+
     let mut out = slot.state.flush_epoch_output();
     out.incumbent = out_incumbent;
     out.nodes.spawned = local_queue;
@@ -323,6 +344,7 @@ fn process_parallel_local_subtree(
     let mut res = barrier::WorkerEpochResult::empty(out, slot.heur_delta);
     res.side.pending_sb = pending_sb;
     res.side.paused_node = side_paused;
+    res.side.last_node_primals = last_node_primals;
     res.heuristics.dive_outcomes = dive_outcomes;
 
     Ok(res)
@@ -368,6 +390,7 @@ fn execute_node_step_once(
 
     let mut dive_outcomes = Vec::new();
     let mut pending_sb = None;
+    let mut last_node_primals = None;
     #[cfg(feature = "vipr")]
     let node_id = node.id;
 
@@ -384,6 +407,9 @@ fn execute_node_step_once(
             worker,
             &mut tables,
             |w, n_spec, n_rec, frac, n_tables| {
+                if !view.env.cfg.runtime.certified.is_on() {
+                    last_node_primals = Some(frac.lp.primals_approx.clone());
+                }
                 let heur_inc = if let Some(hid) = options.tree_heur
                     && !view.env.cfg.runtime.certified.is_on()
                 {
@@ -665,6 +691,7 @@ fn execute_node_step_once(
         pending_sb,
         dive_outcomes,
         emitted_cuts: step_res.emitted_cuts,
+        last_node_primals,
     })
 }
 
@@ -678,6 +705,7 @@ pub(crate) fn sync_worker_cuts(
     if !slot.cuts.local_cut_refs.is_empty() {
         let local_refs: Vec<row_origin::RowRef> =
             slot.cuts.local_cut_refs.iter().copied().collect();
+        let _ = slot.state.relaxation.node_lp.deactivate_cuts(&local_refs);
         let _ = slot
             .state
             .relaxation
@@ -685,7 +713,9 @@ pub(crate) fn sync_worker_cuts(
             .forget_deactivated_cuts(&local_refs);
         slot.cuts.local_cut_refs.clear();
     }
-    if cuts_rev != 0 && slot.cuts.synced_cuts_rev == cuts_rev {
+    let had_local_deactivations = !slot.cuts.locally_deactivated_globals.is_empty();
+    slot.cuts.locally_deactivated_globals.clear();
+    if !had_local_deactivations && cuts_rev != 0 && slot.cuts.synced_cuts_rev == cuts_rev {
         return Ok(());
     }
 

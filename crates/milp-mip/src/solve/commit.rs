@@ -206,9 +206,10 @@ pub(crate) fn commit_worker_results(
 pub(crate) fn commit_worker_results_scoped(
     spec: &solve::LevelSpec,
     st: &mut level_state::LevelState,
-    results: Vec<barrier::WorkerEpochResult>,
+    mut results: Vec<barrier::WorkerEpochResult>,
     cache_sync: CacheSyncScope,
 ) -> Result<Vec<store::NodeId>, solve::SolveError> {
+    results.sort_by_key(|r| r.output.worker());
     let mut outputs = Vec::with_capacity(results.len());
     let mut heur_deltas = Vec::with_capacity(results.len());
     let mut sb_candidate: Option<schedule::PendingStrongBranch> = None;
@@ -232,6 +233,9 @@ pub(crate) fn commit_worker_results_scoped(
     });
 
     for res in results {
+        if let Some(primals) = res.side.last_node_primals {
+            st.root.last_node_primals = Some(primals);
+        }
         if let Some(pnode) = res.side.paused_node {
             st.scheduler.paused_nodes.insert(res.output.worker(), pnode);
         }

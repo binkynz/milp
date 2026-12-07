@@ -614,11 +614,141 @@ pub(crate) fn charge_meter(clock: &mut clock::WorkClock, meter: &lazy::Meter, fa
     clock.record(clock::CounterFamily::Polish, spent);
 }
 
+fn pre_screen_integral_candidate(
+    ctx: &EvaluationContext<'_>,
+    point: &point::Point,
+) -> Result<(), RejectionReason> {
+    let problem = ctx.model.problem;
+    for (col_id, col_def) in problem.columns().iter() {
+        if col_def.integrality() != column::Integrality::Integer {
+            continue;
+        }
+        let val = point
+            .value(col_id)
+            .ok_or(RejectionReason::PostsolveFailed)?;
+        if col_def.lower().finite().is_some_and(|lo| val < lo)
+            || col_def.upper().finite().is_some_and(|hi| val > hi)
+        {
+            return Err(RejectionReason::Completion(
+                completion::CompletionStatus::Infeasible,
+            ));
+        }
+    }
+
+    for (_, r_def) in problem.rows().iter() {
+        let mut act_int: Option<i128> = Some(0);
+        let mut cont_min: Option<i128> = Some(0);
+        let mut cont_max: Option<i128> = Some(0);
+        for &(col_id, coeff) in r_def.terms() {
+            if coeff == 0 {
+                continue;
+            }
+            let Some(col_def) = problem.columns().get(col_id) else {
+                continue;
+            };
+            let c = i128::from(coeff);
+            if col_def.integrality() == column::Integrality::Integer {
+                let val = point.value(col_id).unwrap_or(0);
+                act_int = act_int.and_then(|acc| {
+                    c.checked_mul(i128::from(val))
+                        .and_then(|t| acc.checked_add(t))
+                });
+            } else {
+                let lo_ep = col_def.lower().finite().map(i128::from);
+                let hi_ep = col_def.upper().finite().map(i128::from);
+                let (tlo, thi) = if c >= 0 {
+                    (
+                        lo_ep.and_then(|v| c.checked_mul(v)),
+                        hi_ep.and_then(|v| c.checked_mul(v)),
+                    )
+                } else {
+                    (
+                        hi_ep.and_then(|v| c.checked_mul(v)),
+                        lo_ep.and_then(|v| c.checked_mul(v)),
+                    )
+                };
+                cont_min = cont_min.and_then(|a| tlo.and_then(|b| a.checked_add(b)));
+                cont_max = cont_max.and_then(|a| thi.and_then(|b| a.checked_add(b)));
+            }
+        }
+        let Some(ai) = act_int else {
+            continue;
+        };
+        let (lo, hi) = r_def.bounds();
+        if let (Some(l), Some(cmax)) = (lo, cont_max)
+            && ai.checked_add(cmax).is_some_and(|ub| ub < i128::from(l))
+        {
+            return Err(RejectionReason::Completion(
+                completion::CompletionStatus::Infeasible,
+            ));
+        }
+        if let (Some(h), Some(cmin)) = (hi, cont_min)
+            && ai.checked_add(cmin).is_some_and(|lb| lb > i128::from(h))
+        {
+            return Err(RejectionReason::Completion(
+                completion::CompletionStatus::Infeasible,
+            ));
+        }
+    }
+
+    if let Some(cutoff) = &ctx.level.cutoff
+        && let Some(lvl) = problem.objectives().level(ctx.level.active_level)
+        && let Some(obj) = problem.objectives().objective(lvl.objective())
+    {
+        let mut obj_int: Option<i128> = Some(lvl.offset());
+        let mut cont_min: Option<i128> = Some(0);
+        for &(col_id, coeff) in obj.terms() {
+            if coeff == 0 {
+                continue;
+            }
+            let Some(col_def) = problem.columns().get(col_id) else {
+                continue;
+            };
+            let c = i128::from(coeff);
+            if col_def.integrality() == column::Integrality::Integer {
+                let val = point.value(col_id).unwrap_or(0);
+                obj_int = obj_int.and_then(|acc| {
+                    c.checked_mul(i128::from(val))
+                        .and_then(|t| acc.checked_add(t))
+                });
+            } else {
+                let term_min = if c >= 0 {
+                    col_def
+                        .lower()
+                        .finite()
+                        .and_then(|v| c.checked_mul(i128::from(v)))
+                } else {
+                    col_def
+                        .upper()
+                        .finite()
+                        .and_then(|v| c.checked_mul(i128::from(v)))
+                };
+                cont_min = cont_min.and_then(|a| term_min.and_then(|b| a.checked_add(b)));
+            }
+        }
+        if let (Some(oi), Some(cmin)) = (obj_int, cont_min)
+            && let Some(lb) = oi.checked_add(cmin)
+        {
+            let lb_rat = number::Rational::from(lb);
+            let passes = match ctx.level.cutoff_rule {
+                CutoffRule::AtMost => lb_rat <= *cutoff,
+                CutoffRule::StrictlyBetter => lb_rat < *cutoff,
+            };
+            if !passes {
+                return Err(RejectionReason::Cutoff);
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn complete_from_integral(
     ctx: &EvaluationContext<'_>,
     point: &point::Point,
     clock: &mut clock::WorkClock,
 ) -> Result<(Vec<number::Rational>, certificate::Optimality), RejectionReason> {
+    let _ = pre_screen_integral_candidate;
     let mut fixed = Vec::new();
     for (col_id, col_def) in ctx.model.problem.columns().iter() {
         if col_def.integrality() != column::Integrality::Integer {

@@ -13,8 +13,8 @@ use milp_presolve::postsolve;
 use crate::config::{self, types};
 use crate::metrics;
 use crate::node::{candidate, state, store};
-use crate::primal::dive;
-use crate::schedule::{self, epoch};
+use crate::primal::{dive, submip};
+use crate::schedule::{self, epoch, heuristics};
 
 fn tiny_problem() -> Arc<problem::MipProblem> {
     let mut b = builder::Builder::new();
@@ -41,11 +41,12 @@ fn tiny_problem() -> Arc<problem::MipProblem> {
 #[test]
 fn cut_family_boost_honors_explicit_disable_and_fixed_mode() {
     let prob = tiny_problem();
+    let empty_struct = structure::Structure::new();
 
     // Disabled cuts stay disabled on tiny models.
     let off = config::CutConfig::off();
     assert_eq!(
-        schedule::effective_cut_families(&off, &prob, schedule::CutScope::Root),
+        schedule::effective_cut_families(&off, &prob, &empty_struct, schedule::CutScope::Root),
         0
     );
 
@@ -53,19 +54,28 @@ fn cut_family_boost_honors_explicit_disable_and_fixed_mode() {
     let custom_mask = 1_u16 << cut::SeparatorSlot::Mir.index();
     let fixed = config::CutConfig::with_families(custom_mask);
     assert_eq!(
-        schedule::effective_cut_families(&fixed, &prob, schedule::CutScope::Root),
+        schedule::effective_cut_families(&fixed, &prob, &empty_struct, schedule::CutScope::Root),
         custom_mask
     );
 
-    // Default Adaptive policy augments compact root models with StrongCg and Implied.
+    // Default Adaptive policy augments compact root models with StrongCg and Implied, while
+    // keeping CutScope::Node lean at the caller's configured family_bits.
     let default_cfg = config::CutConfig::default();
-    let boosted = schedule::effective_cut_families(&default_cfg, &prob, schedule::CutScope::Root);
+    let boosted = schedule::effective_cut_families(
+        &default_cfg,
+        &prob,
+        &empty_struct,
+        schedule::CutScope::Root,
+    );
     assert_ne!(boosted & (1_u16 << cut::SeparatorSlot::StrongCg.index()), 0);
     assert_ne!(boosted & (1_u16 << cut::SeparatorSlot::Implied.index()), 0);
-    assert_eq!(
-        schedule::effective_cut_families(&default_cfg, &prob, schedule::CutScope::Node),
-        default_cfg.policy.family_bits
+    let node_boosted = schedule::effective_cut_families(
+        &default_cfg,
+        &prob,
+        &empty_struct,
+        schedule::CutScope::Node,
     );
+    assert_eq!(node_boosted, default_cfg.policy.family_bits);
 }
 
 #[test]
@@ -123,6 +133,7 @@ fn plan_epoch_produces_deterministic_slots_without_mutating_state() {
             paused_count: 0,
             worker_has_paused_sb: &[epoch::PausedSbState::None; 2],
             worker_has_paused_submip: &[epoch::PausedSubMipState::None; 2],
+            local_primals: None,
         },
     );
 
@@ -176,6 +187,7 @@ fn plan_epoch_caps_tree_heuristics_and_submip_concurrency() {
             paused_count: 0,
             worker_has_paused_sb: &[epoch::PausedSbState::None; 4],
             worker_has_paused_submip: &[epoch::PausedSubMipState::None; 4],
+            local_primals: None,
         },
     );
     assert_eq!(
@@ -212,6 +224,7 @@ fn plan_epoch_caps_tree_heuristics_and_submip_concurrency() {
             paused_count: 0,
             worker_has_paused_sb: &[epoch::PausedSbState::None; 4],
             worker_has_paused_submip: &[epoch::PausedSubMipState::None; 4],
+            local_primals: None,
         },
     );
     let heur_slots = full_frontier_plan
@@ -267,6 +280,7 @@ fn plan_epoch_caps_tree_heuristics_and_submip_concurrency() {
             paused_count: 0,
             worker_has_paused_sb: &[epoch::PausedSbState::None; 4],
             worker_has_paused_submip: &[epoch::PausedSubMipState::None; 4],
+            local_primals: None,
         },
     );
     let new_submips = submip_plan
@@ -297,6 +311,7 @@ fn plan_epoch_caps_tree_heuristics_and_submip_concurrency() {
                 epoch::PausedSubMipState::None,
                 epoch::PausedSubMipState::None,
             ],
+            local_primals: None,
         },
     );
     let extra_starts = paused_plan
@@ -362,6 +377,7 @@ fn plan_epoch_enables_shallow_sb_only_when_frontier_at_most_one() {
         paused_count: 0,
         worker_has_paused_sb: &[epoch::PausedSbState::None; 4],
         worker_has_paused_submip: &[epoch::PausedSubMipState::None; 4],
+        local_primals: None,
     };
 
     for frontier_len in [0_u64, 1, 2, 3] {
@@ -446,4 +462,227 @@ fn select_pop_strategy_for_workers_prefers_policy_with_incumbent_and_scales_no_i
     assert_eq!(single_policy, 4);
     assert_eq!(parallel_policy, 6);
     assert_eq!(parallel_plunge, 2);
+}
+
+#[test]
+fn root_and_deferred_heuristic_plans_scale_to_lp_and_skip_double_spend() {
+    let cfg = config::EngineConfig::default();
+    let mut metrics_state = metrics::SearchMetrics::default();
+    let mut delta = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
+    delta.record_phase(metrics::Phase::RootLp, 40_000);
+    metrics_state.commit_barrier_epoch([delta], None, None);
+
+    let root_plan = schedule::plan_root_heuristics(
+        &cfg,
+        &metrics_state,
+        1,
+        schedule::PreLpIncumbentStatus::None,
+    )
+    .expect("root heuristic plan");
+    assert_eq!(
+        root_plan.phase_cap,
+        cfg.search.heur.pace.root_no_inc_floor.get()
+    );
+    assert_eq!(
+        root_plan.deferred_stage,
+        schedule::DeferredRootTransition::MarkDone
+    );
+
+    let parallel_plan = schedule::plan_root_heuristics(
+        &cfg,
+        &metrics_state,
+        4,
+        schedule::PreLpIncumbentStatus::None,
+    )
+    .expect("parallel root heuristic plan");
+    assert_eq!(
+        parallel_plan.deferred_stage,
+        schedule::DeferredRootTransition::KeepPending
+    );
+
+    let mut skipped_metrics = metrics::SearchMetrics::default();
+    let mut d2 = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
+    d2.record_phase(metrics::Phase::RootLp, 40_000);
+    d2.record_phase(metrics::Phase::RootHeuristics, 100_000);
+    d2.tree.processed = 16;
+    skipped_metrics.commit_barrier_epoch([d2], None, None);
+
+    // When deferred root stage is already marked Done, deferred root heuristics are skipped.
+    assert!(
+        schedule::plan_deferred_root_heuristics(
+            &cfg,
+            &skipped_metrics,
+            schedule::DeferredRootStage::Done,
+            heuristics::IncumbentPresence::Absent,
+            heuristics::RootPointStatus::Available,
+        )
+        .is_none()
+    );
+
+    // When an incumbent is already present, deferred root heuristics are skipped.
+    assert!(
+        schedule::plan_deferred_root_heuristics(
+            &cfg,
+            &skipped_metrics,
+            schedule::DeferredRootStage::Pending,
+            heuristics::IncumbentPresence::Present,
+            heuristics::RootPointStatus::Available,
+        )
+        .is_none()
+    );
+
+    // When pending and no incumbent exists yet (even if root heuristics ran), deferred plan runs tightly capped.
+    let deferred = schedule::plan_deferred_root_heuristics(
+        &cfg,
+        &skipped_metrics,
+        schedule::DeferredRootStage::Pending,
+        heuristics::IncumbentPresence::Absent,
+        heuristics::RootPointStatus::Available,
+    )
+    .expect("deferred plan when pending and incumbent absent");
+    assert_eq!(
+        deferred.phase_cap,
+        cfg.search.heur.pace.deferred_root_floor.get()
+    );
+}
+
+#[test]
+fn plan_epoch_routes_local_primals_to_rins() {
+    let prob = tiny_problem();
+    let (lvl, _) = prob.objectives().levels().next().expect("objective");
+    let ctx = state::LevelContext::new(
+        Arc::clone(&prob),
+        Arc::clone(&prob),
+        Arc::new(postsolve::Postsolve::identity()),
+        &structure::Structure::new(),
+        lvl,
+        Vec::new(),
+    );
+    let mut cfg = config::EngineConfig::default();
+    cfg.search.heur.submip.rins.enabled = types::FeatureSwitch::On;
+
+    let mut metrics_state = metrics::SearchMetrics::default();
+    let mut d = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
+    d.tree.processed = 16;
+    d.record_node_lp(200_000);
+    metrics_state.commit_barrier_epoch([d], None, None);
+
+    let root_prims = vec![0.1; prob.columns().len()];
+    let local_prims = vec![0.7; prob.columns().len()];
+    let mut shared = state::SharedState::new(prob.columns().len(), &cfg);
+    for idx in 0..2_u64 {
+        shared.tree.node_store.push_frontier(
+            store::NodeRecord::new(
+                store::NodeId::new(clock::WorkerId::MAIN, idx + 1),
+                None,
+                0.0,
+                1,
+                0,
+                space_node::Lineage::default(),
+                Vec::new(),
+            ),
+            &cfg.control.memory,
+        );
+    }
+
+    // Without incumbent: Rens runs while root heuristics calls remain under max_runs.
+    let policy = schedule::PolicyState::new();
+    let rens_spec = epoch::maybe_make_submip_task(
+        &policy,
+        &shared,
+        &metrics_state,
+        &ctx,
+        &cfg,
+        epoch::SubMipPrimals {
+            root: Some(&root_prims),
+            local: Some(&local_prims),
+        },
+    )
+    .expect("first RENS should be scheduled");
+    assert_eq!(rens_spec.kind, submip::SubMipKind::Rens);
+
+    // With incumbent: plan_epoch routes local_primals to RINS rather than root_prims.
+    shared.incumbent = Some(state::IncumbentState::from_accepted(
+        &prob,
+        candidate::AcceptedCandidate {
+            values: vec![number::Rational::from(1)],
+            raw_values: None,
+            level_values: vec![number::Rational::from(1)],
+            raw_objectives: None,
+            active_value: number::Rational::from(1),
+            optimality: certificate::Optimality::Proved,
+        },
+    ));
+    let plan_rins = epoch::plan_epoch(
+        &policy,
+        &shared,
+        &metrics_state,
+        &ctx,
+        &cfg,
+        Some(&root_prims),
+        epoch::EpochAvailability {
+            num_workers: 2,
+            paused_count: 0,
+            worker_has_paused_sb: &[epoch::PausedSbState::None; 2],
+            worker_has_paused_submip: &[epoch::PausedSubMipState::None; 2],
+            local_primals: Some(&local_prims),
+        },
+    );
+    let rins_relaxed = plan_rins.slots.iter().find_map(|s| match s {
+        epoch::SlotPlan::StartSubMip { spec, .. } if spec.kind == submip::SubMipKind::Rins => {
+            spec.relaxed.as_ref()
+        }
+        _ => None,
+    });
+    assert_eq!(
+        rins_relaxed.map(Vec::as_slice),
+        Some(local_prims.as_slice())
+    );
+}
+
+#[test]
+fn effective_cut_families_activates_flow_and_implied_from_structure() {
+    use milp_core::domain;
+    use milp_lp::structure::tables;
+
+    let mut b = builder::Builder::new();
+    let y = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let x = b
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    b.add_row(row::Row::at_most(
+        vec![(x, 1), (y, -5)],
+        0,
+        row::Origin::Model(row::Tag::new(0)),
+    ))
+    .unwrap();
+    let o0 = b.objective(vec![(x, 1), (y, 1)]).unwrap();
+    b.level(level::Level::new(
+        o0,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let prob = Arc::new(b.build());
+
+    let mut st = structure::Structure::new();
+    st.vubs
+        .insert(tables::VubEntry::new(x, y, 5, 0, prob.validity()));
+
+    let cfg = config::CutConfig::default();
+    let root_bits = schedule::effective_cut_families(&cfg, &prob, &st, schedule::CutScope::Root);
+    assert_ne!(
+        root_bits & (1_u16 << cut::SeparatorSlot::Implied.index()),
+        0
+    );
+    assert_ne!(
+        root_bits & (1_u16 << cut::SeparatorSlot::StrongCg.index()),
+        0
+    );
+    let node_bits = schedule::effective_cut_families(&cfg, &prob, &st, schedule::CutScope::Node);
+    assert_eq!(node_bits, cfg.policy.family_bits);
+    let _ = domain::Side::Upper;
 }

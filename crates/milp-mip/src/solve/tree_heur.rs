@@ -1,4 +1,13 @@
 //! Candidate verification adapters and tree-node heuristic dispatch inside epochs.
+//!
+//! # References
+//!
+//! - Timo Berthold (2006). Primal heuristics for mixed integer programs. Diploma thesis,
+//!   Technische Universität Berlin.
+//! - Emilie Danna, Edward Rothberg, Claude Le Pape (2005). Exploring relaxation induced
+//!   neighborhoods to improve MIP solutions. Mathematical Programming 102(1):71-90.
+//! - Gregor Hendel (2022). Adaptive large neighborhood search for mixed integer programming.
+//!   Mathematical Programming Computation 14(2):185-221.
 
 use std::sync::atomic::AtomicBool;
 
@@ -58,6 +67,7 @@ pub(crate) fn evaluate_heuristic_with_view(
             .get()
             .min(schedule::HEUR_EVAL_MAX_PIVOTS),
     );
+    let clock_mark = metrics::HeurClockMark::start(&worker.runtime.clock);
     let mut limit_frame = worker
         .runtime
         .clock
@@ -71,9 +81,13 @@ pub(crate) fn evaluate_heuristic_with_view(
         frame.clock_mut(),
         cancel_atomic,
     );
-    let eval_spent = frame.finish();
+    let _ = frame.finish();
     let _ = limit_frame.finish();
-    worker.pending.metrics.record_heur_lp(phase, eval_spent);
+    let (eval_spent, eval_lp) = clock_mark.finish(&worker.runtime.clock);
+    worker
+        .pending
+        .metrics
+        .record_heur_split(phase, eval_spent, eval_lp);
 
     (eval_res.incumbent, eval_spent)
 }
@@ -220,6 +234,7 @@ pub(crate) fn run_tree_heuristic(
                     .get()
                     .saturating_mul(view.env.cfg.search.dive.pass.grains.get()),
             );
+            let clock_mark = metrics::HeurClockMark::start(&worker.runtime.clock);
             let mut frame = worker.runtime.clock.push_frame(dive_budget);
             let out = dive::DivingDriver::new().run(
                 &dreq,
@@ -227,11 +242,13 @@ pub(crate) fn run_tree_heuristic(
                 Some(ctx.parent_basis),
                 &mut frame,
             );
-            let spent = frame.finish();
-            worker
-                .pending
-                .metrics
-                .record_heur_lp(metrics::Phase::TreeHeuristics, spent);
+            let _ = frame.finish();
+            let (spent, lp_spent) = clock_mark.finish(&worker.runtime.clock);
+            worker.pending.metrics.record_heur_split(
+                metrics::Phase::TreeHeuristics,
+                spent,
+                lp_spent,
+            );
             let mut found = None;
             let mut eval_spent = 0_u64;
             if let dive::DiveOutcome::Candidate(cand) = out {
@@ -459,6 +476,7 @@ pub(crate) fn run_submip_chunk_task(
     let mut paused_submip = epoch::PausedSubMipState::None;
     let lp_raw = input.snapshot.state.metrics.node_lp_raw();
     if let Some(mut session) = slot.submip_session.take() {
+        let clock_mark = metrics::HeurClockMark::start(&slot.state.runtime.clock);
         let step_out = {
             let mut limit_frame = slot
                 .state
@@ -469,21 +487,24 @@ pub(crate) fn run_submip_chunk_task(
             let _ = limit_frame.finish();
             out
         };
+        let (clock_total, lp_spent) = clock_mark.finish(&slot.state.runtime.clock);
         let hid = root_tasks::submip_kind_to_heur_id(session.kind());
         match step_out {
             submip::SubMipStepOutcome::Yielded { spent_raw } => {
-                slot.state
-                    .pending
-                    .metrics
-                    .record_heur_lp(metrics::Phase::SubMip, spent_raw);
+                slot.state.pending.metrics.record_heur_split(
+                    metrics::Phase::SubMip,
+                    spent_raw.max(clock_total),
+                    lp_spent,
+                );
                 slot.submip_session = Some(session);
                 paused_submip = epoch::PausedSubMipState::Paused;
             }
             submip::SubMipStepOutcome::Found { point, spent_raw } => {
-                slot.state
-                    .pending
-                    .metrics
-                    .record_heur_lp(metrics::Phase::SubMip, spent_raw);
+                slot.state.pending.metrics.record_heur_split(
+                    metrics::Phase::SubMip,
+                    spent_raw.max(clock_total),
+                    lp_spent,
+                );
                 let (inc, ev) = evaluate_heuristic_candidate(
                     &mut slot.state,
                     input,
@@ -505,10 +526,11 @@ pub(crate) fn run_submip_chunk_task(
             }
             submip::SubMipStepOutcome::Infeasible { spent_raw }
             | submip::SubMipStepOutcome::Exhausted { spent_raw } => {
-                slot.state
-                    .pending
-                    .metrics
-                    .record_heur_lp(metrics::Phase::SubMip, spent_raw);
+                slot.state.pending.metrics.record_heur_split(
+                    metrics::Phase::SubMip,
+                    spent_raw.max(clock_total),
+                    lp_spent,
+                );
                 root_tasks::record_slot_heur_delta(
                     &mut slot.heur_delta,
                     hid,
@@ -518,10 +540,11 @@ pub(crate) fn run_submip_chunk_task(
                 );
             }
             submip::SubMipStepOutcome::Cancelled { spent_raw } => {
-                slot.state
-                    .pending
-                    .metrics
-                    .record_heur_lp(metrics::Phase::SubMip, spent_raw);
+                slot.state.pending.metrics.record_heur_split(
+                    metrics::Phase::SubMip,
+                    spent_raw.max(clock_total),
+                    lp_spent,
+                );
                 slot.submip_session = Some(session);
                 paused_submip = epoch::PausedSubMipState::Paused;
             }

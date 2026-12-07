@@ -34,6 +34,9 @@ use crate::vipr::stitch;
 pub struct WorkerCutSync {
     /// `RowRef`s minted locally during tree cut rounds not yet in the global cut pool.
     pub local_cut_refs: BTreeSet<row_origin::RowRef>,
+    /// Global `PoolRef` cuts temporarily deactivated in `node_lp` during a worker's node pass
+    /// that must be reconciled before the next epoch.
+    pub locally_deactivated_globals: Vec<row_origin::RowRef>,
     /// Last synchronized [`EpochCutSnapshot::cuts_rev`] applied to `node_lp`.
     pub synced_cuts_rev: u64,
 }
@@ -201,7 +204,8 @@ pub(crate) struct EpochSnapshotView<'a> {
 }
 
 pub(crate) struct EpochCutView<'a> {
-    pub pool: &'a pool::CutPool,
+    pub pool: &'a Arc<pool::CutPool>,
+    pub cut_scheduler: &'a scheduler::CutScheduler,
     pub shared: &'a [(row_origin::RowRef, cut::Cut)],
     pub rev: u64,
     pub effective_node_cuts: u16,
@@ -263,6 +267,7 @@ impl<'a> NodeEpochView<'a> {
             },
             cuts: EpochCutView {
                 pool: &input.snapshot.cuts.cut_pool,
+                cut_scheduler: &input.snapshot.cuts.cut_scheduler,
                 shared: &input.snapshot.cuts.shared_cuts,
                 rev: input.snapshot.cuts.cuts_rev,
                 effective_node_cuts: input.plan.effective_node_cuts,
@@ -348,6 +353,8 @@ pub struct WorkerSideOutputs {
     pub paused_node: Option<store::NodeRecord>,
     /// Whether a `SubMipChunk` yielded and remains paused on this worker for next epoch.
     pub paused_submip: epoch::PausedSubMipState,
+    /// Latest node LP relaxation primals captured during this epoch for tree `Rins`.
+    pub last_node_primals: Option<Vec<f64>>,
 }
 
 /// Heuristic execution ledger and diving arm feedback emitted by a worker.

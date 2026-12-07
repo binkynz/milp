@@ -628,6 +628,21 @@ impl CutScheduler {
         self.node.dual_stalls >= limit || cut_dominated
     }
 
+    /// Returns `true` when at least one dual-bound stall was recorded at the active node.
+    #[must_use]
+    pub const fn is_stalled(&self) -> bool {
+        self.node.dual_stalls > 0
+    }
+
+    /// Synchronizes global cumulative counters, family lifecycles, and LP work pressure from
+    /// `coordinator` onto a worker scheduler while resetting the flush baseline so subsequent
+    /// [`Self::take_worker_snapshot`] calls report only incremental work done by this worker.
+    pub fn sync_from_coordinator(&mut self, coordinator: &Self) {
+        self.pressure = coordinator.pressure;
+        self.totals = coordinator.totals.clone();
+        self.flushed = scheduler_state::FlushedBaseline::from_totals(&coordinator.totals);
+    }
+
     /// Captures an incremental [`WorkerCutSnapshot`] since the previous snapshot on `worker`.
     #[must_use]
     pub fn take_worker_snapshot(&mut self, worker: clock::WorkerId) -> WorkerCutSnapshot {
@@ -644,6 +659,6 @@ impl CutScheduler {
 
     /// Mutable counterpart to [`CutScheduler::with_merged_workers`].
     pub fn merge_workers(&mut self, snapshots: &[WorkerCutSnapshot]) {
-        self.totals.merge_workers(snapshots);
+        self.totals.merge_workers(&mut self.pressure, snapshots);
     }
 }

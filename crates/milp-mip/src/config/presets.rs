@@ -131,7 +131,6 @@ impl config::CutConfig {
         }
         let mut settings = cut_settings::CutSettings::new();
         settings.families = mask;
-        settings.selection.score = cut_settings::ScoreRule::Integral;
         settings.selection.round_cap = cut_settings::Count::new(self.storage.round_cap.get());
         settings.selection.pool_capacity =
             cut_settings::Count::new(self.storage.pool_capacity.get());

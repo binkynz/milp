@@ -10,7 +10,7 @@ use milp_core::certificate;
 use milp_core::model::{column, level, problem};
 use milp_core::space::{lazy, point};
 use milp_core::{clock, domain, invariant, raw, row_origin};
-use milp_cuts::{round, scheduler};
+use milp_cuts::{cut, round, scheduler};
 use milp_exact::integer;
 use milp_lp::{basis, node as lp_node, solver as lp_solver};
 
@@ -81,17 +81,16 @@ pub(crate) fn run_root_cuts(
     let eff_families = schedule::effective_cut_families(
         &cfg.relaxation.cuts,
         &st.shared.ctx.problems.problem,
+        &st.shared.ctx.problems.structure,
         schedule::CutScope::Root,
     );
-    let cut_settings = cfg
-        .relaxation
-        .cuts
-        .to_cut_settings_with_families(eff_families);
     let round_driver = round::CutRound::new();
     let mut root_cuts_applied = false;
     let resolve_stall_cap = root_lp_raw.saturating_mul(2).max(ROOT_CUT_RESOLVE_FLOOR);
-    let mut stall_rounds: u32 = 0;
     let mut lp_resolve_total: u64 = 0;
+    let mut stall_rounds: u32 = 0;
+    let prob_rows = st.shared.ctx.problems.problem.rows().len();
+    let prob_cols = st.shared.ctx.problems.problem.columns().len();
 
     struct RootCutRoundStep {
         limit_hit: bool,
@@ -107,6 +106,19 @@ pub(crate) fn run_root_cuts(
             break;
         }
         let prev_lb = root_node.bound.lower.clone();
+        let round_families = if cfg.relaxation.cuts.policy.family_boost.allows_cglp_root(
+            prob_rows,
+            prob_cols,
+            stall_rounds,
+        ) {
+            eff_families | (1_u16 << cut::SeparatorSlot::Cglp.index())
+        } else {
+            eff_families
+        };
+        let cut_settings = cfg
+            .relaxation
+            .cuts
+            .to_cut_settings_with_families(round_families);
         let step = {
             let slot_arc = runner.slots.first().ok_or_else(|| {
                 solve::SolveError::Invariant(invariant::Error::new(
@@ -148,6 +160,7 @@ pub(crate) fn run_root_cuts(
                     &st.shared.ctx.problems.structure,
                     cut_settings,
                 )
+                .with_base_cache(Some(&st.shared.ctx.problems.base_cache))
                 .with_cancel(cancel_atomic);
 
                 let cut_before = slot.state.runtime.clock.spent_raw();
@@ -251,11 +264,13 @@ pub(crate) fn run_root_cuts(
             }
         };
 
-        if step.limit_hit
-            || step
-                .round_out
-                .as_ref()
-                .is_none_or(|r| r.applied_refs.is_empty())
+        if step.limit_hit {
+            break;
+        }
+        if step
+            .round_out
+            .as_ref()
+            .is_none_or(|r| r.applied_refs.is_empty())
         {
             break;
         }
@@ -265,7 +280,6 @@ pub(crate) fn run_root_cuts(
         if let Some(bas) = step.basis {
             st.root.warm.basis = Some(bas);
         }
-        let applied_len = step.round_out.as_ref().map_or(0, |r| r.applied_refs.len());
         match step.lp_out {
             Some(lp_node::NodeOutcome::Infeasible { .. }) => {
                 let out = runner.flush_main_slot();
@@ -290,7 +304,13 @@ pub(crate) fn run_root_cuts(
                     level_state::record_root_reduced_costs(spec, st, Some(&sb), &reduced_costs);
                 }
                 let sb = st.shared.ctx.objective.cutoff_config.bound_from_safe(&sb);
+                let improved = Some(&sb) > prev_lb.as_ref();
                 lp_resolve_total = lp_resolve_total.saturating_add(step.lp_resolve_work);
+                if improved {
+                    stall_rounds = 0;
+                } else {
+                    stall_rounds = stall_rounds.saturating_add(1);
+                }
                 root_node.bound.lower = root_node.bound.lower.clone().max(Some(sb.clone()));
                 root_node.bound.estimate = objective_approx;
                 st.shared
@@ -380,16 +400,13 @@ pub(crate) fn run_root_cuts(
                         }
                     }
                 }
-                if Some(&sb) > prev_lb.as_ref() {
-                    stall_rounds = 0;
-                } else {
-                    stall_rounds = stall_rounds.saturating_add(1);
-                    if stall_rounds >= ROOT_CUT_STALL_LIMIT
+                let applied_len = step.round_out.as_ref().map_or(0, |r| r.applied_refs.len());
+                if !improved
+                    && (stall_rounds >= ROOT_CUT_STALL_LIMIT
                         || applied_len < ROOT_CUT_STALL_MIN_APPLIED
-                        || lp_resolve_total >= resolve_stall_cap
-                    {
-                        break;
-                    }
+                        || lp_resolve_total >= resolve_stall_cap)
+                {
+                    break;
                 }
             }
             _ => break,

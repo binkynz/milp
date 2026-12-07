@@ -143,6 +143,7 @@ pub(crate) struct ObserverWatermarks {
 
 pub(crate) struct RootSearchState {
     pub primals: Option<Vec<f64>>,
+    pub last_node_primals: Option<Vec<f64>>,
     pub warm: LevelRootWarm,
     pub status: RootStatusFlags,
     pub observers: ObserverWatermarks,

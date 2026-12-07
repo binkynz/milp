@@ -34,13 +34,16 @@ impl From<Id> for u32 {
     }
 }
 
-/// Errors returned when activating an objective via [`crate::engine::Engine::activate`].
+/// Errors returned when activating or replacing an objective via [`crate::engine::Engine`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// The objective identifier does not belong to the engine's model.
     #[error("{0} is unknown")]
     Unknown(Id),
+    /// An objective term referenced a column identifier not present in the model.
+    #[error("{0} is not in the model")]
+    UnknownColumn(crate::model::column::Id),
     /// An internal engine invariant failed while switching objectives.
     #[error(transparent)]
     Invariant(#[from] engine::InvariantError),

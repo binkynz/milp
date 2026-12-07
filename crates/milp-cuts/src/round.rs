@@ -4,6 +4,13 @@
 //! Coordinates all nine exact separator families against [`lp_node::NodeLp`], [`pool::CutPool`],
 //! [`scheduler::CutScheduler`], and [`clock::WorkClock`] with cooperative [`AtomicBool`]
 //! cancellation and zero `milp_simplex` exposure.
+//!
+//! # References
+//!
+//! - Tobias Achterberg (2007). Constraint Integer Programming. PhD thesis, Technische Universität
+//!   Berlin. Published by Cuvillier, Göttingen, 2009.
+//! - F. Wesselmann, U. H. Suhl (2012). Implementing cutting plane management and selection
+//!   techniques. Technical report, University of Paderborn. Optimization Online 2012/12/3714.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -120,6 +127,8 @@ pub struct RoundRequest<'a> {
     pub validity: validity::Validity,
     /// Precomputed structural knowledge store.
     pub structure: &'a structure::Structure,
+    /// Optional precomputed canonical model-row base cache avoiding per-round rebuilding.
+    pub base_cache: Option<&'a separate::BaseCache>,
     /// Cut separation, selection, and purging configuration.
     pub settings: settings::CutSettings,
     /// Optional cooperative cancellation flag polled across separators and CGLP subproblems.
@@ -139,9 +148,18 @@ impl<'a> RoundRequest<'a> {
             level,
             validity,
             structure,
+            base_cache: None,
             settings,
             cancel: None,
         }
+    }
+
+    /// Attaches a precomputed [`separate::BaseCache`] so base inequalities reuse immutable row
+    /// term slices across rounds.
+    #[must_use]
+    pub const fn with_base_cache(mut self, base_cache: Option<&'a separate::BaseCache>) -> Self {
+        self.base_cache = base_cache;
+        self
     }
 
     /// Attaches a cooperative cancellation token.
@@ -218,7 +236,10 @@ impl CutRound {
         let lineage = lp.lineage().clone();
         let lineage_opt = lineage.node().map(|_| &lineage);
 
-        let bases = separate::collect_base_inequalities(problem, &row_sides, request.validity);
+        let bases = match request.base_cache {
+            Some(cache) => cache.collect(&row_sides, request.validity),
+            None => separate::collect_base_inequalities(problem, &row_sides, request.validity),
+        };
         let allocation = scheduler.allocate(request.settings.families);
         let density = scheduler.density_control();
 
@@ -370,6 +391,7 @@ impl CutRound {
             let applied = match lp.is_cut_deactivated(*rref) {
                 Some(true) => {
                     lp.reactivate_cuts(&[*rref])?;
+                    lp.rescope_cut(*rref, cut.validity());
                     true
                 }
                 Some(false) => false,

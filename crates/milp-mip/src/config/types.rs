@@ -498,18 +498,6 @@ pub enum PumpMode {
     Objective,
 }
 
-/// Stage at which the root feasibility pump runs if no incumbent is yet held.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum PumpSeat {
-    /// Run immediately after the root LP finishes (before root cut rounds).
-    #[default]
-    RootLp,
-    /// Run after at least one root cutting-plane round.
-    RootRound,
-}
-
 /// Frontier node selection switching policy under memory pressure.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -641,7 +629,10 @@ impl CertifiedMode {
 pub enum CutFamilyBoost {
     /// Augment enabled cut families by matrix shape when cutting planes are active:
     /// - enable `StrongCg` and `Implied` when working row count is `<= compact_row_limit`;
-    /// - enable `StrongCg` at the root when `cols >= wide_col_min && rows <= wide_row_limit`.
+    /// - enable `StrongCg` at the root when `cols >= wide_col_min && rows <= wide_row_limit`;
+    /// - enable `Cglp` for stall recovery when `rows <= cglp_row_limit && cols <= cglp_col_limit`
+    ///   after `cglp_root_stall_rounds` stalled root rounds or on stalled tree nodes up to depth
+    ///   `cglp_node_max_depth`.
     Adaptive {
         /// Maximum working-problem row count enabling `StrongCg` and `Implied` (default `128`).
         compact_row_limit: usize,
@@ -649,6 +640,14 @@ pub enum CutFamilyBoost {
         wide_col_min: usize,
         /// Maximum working-problem row count paired with `wide_col_min` (default `2_000`).
         wide_row_limit: usize,
+        /// Maximum working-problem row count enabling stall-recovery `Cglp` (`0` disables, default `0`).
+        cglp_row_limit: usize,
+        /// Maximum working-problem column count enabling stall-recovery `Cglp` (`0` disables, default `0`).
+        cglp_col_limit: usize,
+        /// Minimum consecutive non-improving root cut rounds before `Cglp` engages (default `1`).
+        cglp_root_stall_rounds: u32,
+        /// Maximum tree depth eligible for stalled-node `Cglp` recovery (default `4`).
+        cglp_node_max_depth: u32,
     },
     /// Respect configured `family_bits` verbatim with zero dimension-based overrides.
     Fixed,
@@ -660,6 +659,59 @@ impl Default for CutFamilyBoost {
             compact_row_limit: 128,
             wide_col_min: 10_000,
             wide_row_limit: 2_000,
+            cglp_row_limit: 0,
+            cglp_col_limit: 0,
+            cglp_root_stall_rounds: 1,
+            cglp_node_max_depth: 4,
+        }
+    }
+}
+
+impl CutFamilyBoost {
+    /// Returns `true` when stall-recovery `Cglp` should augment root cut families.
+    #[must_use]
+    pub const fn allows_cglp_root(self, rows: usize, cols: usize, stall_rounds: u32) -> bool {
+        match self {
+            Self::Adaptive {
+                cglp_row_limit,
+                cglp_col_limit,
+                cglp_root_stall_rounds,
+                ..
+            } => {
+                cglp_row_limit > 0
+                    && cglp_col_limit > 0
+                    && rows <= cglp_row_limit
+                    && cols <= cglp_col_limit
+                    && stall_rounds >= cglp_root_stall_rounds
+            }
+            Self::Fixed => false,
+        }
+    }
+
+    /// Returns `true` when stall-recovery `Cglp` should augment tree-node cut families.
+    #[must_use]
+    pub const fn allows_cglp_node(
+        self,
+        rows: usize,
+        cols: usize,
+        depth: u32,
+        initial_lp_stalled: bool,
+    ) -> bool {
+        match self {
+            Self::Adaptive {
+                cglp_row_limit,
+                cglp_col_limit,
+                cglp_node_max_depth,
+                ..
+            } => {
+                initial_lp_stalled
+                    && cglp_row_limit > 0
+                    && cglp_col_limit > 0
+                    && rows <= cglp_row_limit
+                    && cols <= cglp_col_limit
+                    && depth <= cglp_node_max_depth
+            }
+            Self::Fixed => false,
         }
     }
 }

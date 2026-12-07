@@ -13,6 +13,8 @@
 //!   Berlin. Published by Cuvillier, Göttingen, 2009.
 //! - Peter Auer, Nicolò Cesa-Bianchi, Yoav Freund, Robert E. Schapire (2002). The nonstochastic
 //!   multiarmed bandit problem. SIAM Journal on Computing 32(1):48-77.
+//! - Gregor Hendel (2022). Adaptive large neighborhood search for mixed integer programming.
+//!   Mathematical Programming Computation 14(2):185-221.
 
 use milp_core::clock;
 
@@ -948,5 +950,48 @@ mod tests {
             ),
             dive::DiveStrategy::Coefficient
         );
+    }
+
+    #[test]
+    fn effective_cooldown_throttles_without_incumbent_under_lp_pressure_and_misses() {
+        let cfg = config::HeurConfig::default();
+        let mut mgr = heuristics::HeuristicManager::new();
+        let mut tel =
+            metrics::SearchMetrics::new(clock::FamilyWeights::default(), cfg.pace.lp_floor.get());
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+
+        let base = mgr.effective_cooldown(
+            heuristics::HeuristicId::Diving,
+            &tel,
+            heuristics::IncumbentPresence::Absent,
+            &cfg,
+        );
+
+        let mut d_press = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
+        d_press.record_node_lp(20_000);
+        d_press.record_heur_lp(metrics::Phase::TreeHeuristics, 80_000);
+        tel.commit_barrier_epoch([d_press], None, None);
+
+        let pressured = mgr.effective_cooldown(
+            heuristics::HeuristicId::Diving,
+            &tel,
+            heuristics::IncumbentPresence::Present,
+            &cfg,
+        );
+        assert!(pressured > base);
+
+        for _ in 0..4 {
+            let _ = mgr.execute_metered(heuristics::HeuristicId::Diving, &mut clk, 1_000, 0, |f| {
+                f.record(clock::CounterFamily::Engine, 5_000);
+                (heuristics::HeuristicOutcome::NoProgress, ())
+            });
+        }
+        let backed_off = mgr.effective_cooldown(
+            heuristics::HeuristicId::Diving,
+            &tel,
+            heuristics::IncumbentPresence::Absent,
+            &cfg,
+        );
+        assert!(backed_off > base);
     }
 }

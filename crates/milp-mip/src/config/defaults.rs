@@ -137,6 +137,12 @@ impl Default for config::CutScheduleConfig {
             node_rounds: const_round_cap(1),
             node_max_depth: const_depth_bound(8),
             node_min_processed: const_node_count(8),
+            node_shallow_depth: const_depth_bound(0),
+            node_parallel_shallow_depth: const_depth_bound(0),
+            node_depth_stride: const_depth_bound(0),
+            node_epoch_depth_factor: const_scale_multiple(2),
+            node_epoch_depth_stride: const_depth_bound(0),
+            node_work_share_denom: const_pos_capacity(2),
         }
     }
 }
@@ -290,7 +296,6 @@ impl Default for config::PumpConfig {
     fn default() -> Self {
         Self {
             mode: types::PumpMode::Objective,
-            seat: types::PumpSeat::RootLp,
             bounds: config::PumpBoundsConfig::default(),
             flips: config::PumpFlipsConfig::default(),
         }
@@ -325,6 +330,16 @@ impl Default for config::HeurPaceConfig {
             backoff_cap_shift: const_shift_cap(5),
             lp_floor: const_positive_work(16_384),
             breakout_enabled: types::FeatureSwitch::On,
+            root_inc_floor: const_work_units(4_194_304),
+            root_no_inc_floor: const_work_units(4_194_304),
+            root_phase_max: const_work_units(8_388_608),
+            root_no_inc_lp_factor: const_work_factor(6),
+            root_parallel_inc_max: const_work_units(4_194_304),
+            root_parallel_worker_floor: const_work_units(524_288),
+            deferred_root_floor: const_work_units(4_194_304),
+            deferred_root_max: const_work_units(8_388_608),
+            deferred_root_lp_cap: const_work_units(types::WorkUnits::MAX),
+            deferred_root_lp_factor: const_work_factor(6),
         }
     }
 }

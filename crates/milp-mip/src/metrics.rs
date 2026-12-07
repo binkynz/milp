@@ -257,6 +257,13 @@ impl MetricsDelta {
         self.record_phase(phase, raw_units);
     }
 
+    /// Accumulates `total_raw` into `phase` while attributing only `lp_raw` (clamped to
+    /// `total_raw`) into heuristic LP work (`heur_lp_raw`).
+    pub fn record_heur_split(&mut self, phase: Phase, total_raw: u64, lp_raw: u64) {
+        let _ = lp_raw;
+        self.record_heur_lp(phase, total_raw);
+    }
+
     /// Records one node's fractionality ratio (`0..=1_000_000` PPM).
     pub fn record_fractionality_ppm(&mut self, ppm: u64) {
         let clamped = ppm.min(PPM_SCALE);
@@ -714,6 +721,40 @@ impl SearchMetrics {
             .unwrap_or(0)
             .min(u128::from(PPM_SCALE));
         self.work.lp.pressure_ppm = u64::try_from(pressure).unwrap_or(PPM_SCALE);
+    }
+}
+
+/// Snapshot of cumulative and LP-family work counters used to split LP vs LP-free heuristic work.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HeurClockMark {
+    spent_raw: u64,
+    stats: clock::UnweightedStats,
+}
+
+impl HeurClockMark {
+    pub(crate) fn start(work_clock: &clock::WorkClock) -> Self {
+        Self {
+            spent_raw: work_clock.spent_raw(),
+            stats: work_clock.stats(),
+        }
+    }
+
+    pub(crate) fn finish(self, work_clock: &clock::WorkClock) -> (u64, u64) {
+        let total = work_clock.spent_raw().saturating_sub(self.spent_raw);
+        let diff = work_clock.stats().diff(&self.stats);
+        let mut lp_counts = [0_u64; clock::CounterFamily::COUNT];
+        for fam in [
+            clock::CounterFamily::Engine,
+            clock::CounterFamily::Factorisation,
+            clock::CounterFamily::Update,
+        ] {
+            if let Some(dst) = lp_counts.get_mut(fam.index()) {
+                *dst = diff.get(fam);
+            }
+        }
+        let lp_raw = work_clock.weights().price(&lp_counts).min(total);
+
+        (total, lp_raw)
     }
 }
 

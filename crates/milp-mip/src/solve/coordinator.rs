@@ -202,6 +202,7 @@ pub(crate) fn run_epoch_coordinator(
         },
         root: level_state::RootSearchState {
             primals: None,
+            last_node_primals: None,
             warm: level_state::LevelRootWarm::default(),
             status: level_state::RootStatusFlags::default(),
             observers: level_state::ObserverWatermarks::default(),
@@ -328,6 +329,7 @@ fn run_epoch_loop(
                 paused_count: st.scheduler.paused_nodes.len(),
                 worker_has_paused_sb: &paused_flags,
                 worker_has_paused_submip: &submip_states,
+                local_primals: None,
             };
             let plan = epoch::plan_epoch(
                 &st.scheduler.policy,
@@ -360,6 +362,7 @@ fn run_epoch_loop(
                 paused_count: st.scheduler.paused_nodes.len(),
                 worker_has_paused_sb: &paused_flags,
                 worker_has_paused_submip: &submip_states,
+                local_primals: None,
             };
             let plan = epoch::plan_epoch(
                 &st.scheduler.policy,
@@ -376,6 +379,7 @@ fn run_epoch_loop(
         let effective_node_cuts = schedule::effective_cut_families(
             &cfg.relaxation.cuts,
             &st.shared.ctx.problems.problem,
+            &st.shared.ctx.problems.structure,
             schedule::CutScope::Node,
         );
 
@@ -433,7 +437,8 @@ fn run_epoch_loop(
                         root_primals: st.root.primals.as_deref(),
                     },
                     cuts: barrier::EpochCutView {
-                        pool: &st.shared.state.cuts.cut_pool,
+                        pool: &st.shared.cache.cuts.cut_pool,
+                        cut_scheduler: &st.shared.state.cuts.cut_scheduler,
                         shared: &st.shared.cache.cuts.shared_cuts,
                         rev: st.shared.cache.cuts.cuts_rev,
                         effective_node_cuts,

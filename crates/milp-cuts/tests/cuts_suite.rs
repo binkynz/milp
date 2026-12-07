@@ -1469,3 +1469,239 @@ fn cut_round_reactivates_deactivated_reoffered_pool_cuts() {
     assert!(round_out.applied_refs.contains(&rref));
     assert_eq!(lp.is_cut_deactivated(rref), Some(false));
 }
+
+#[test]
+fn cut_pool_overlay_shares_base_and_tracks_local_deactivations() {
+    let (prob, cols, mut lp, mut clk) = build_problem_and_lp(|pb| {
+        let x0 = pb
+            .add_column(column::Column::bounded(0, 2, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x1 = pb
+            .add_column(column::Column::bounded(0, 2, column::Integrality::Integer).unwrap())
+            .unwrap();
+        pb.add_row(row::Row::at_most(
+            vec![(x0, 1), (x1, 1)],
+            4,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        let obj = pb.objective(vec![(x0, 1), (x1, 1)]).unwrap();
+        pb.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        vec![x0, x1]
+    });
+    let x0 = *cols.first().unwrap();
+    let x1 = *cols.get(1).unwrap();
+    let _ = lp
+        .solve_with_cancel(node::NodeSolveRequest::default(), &mut clk, None)
+        .unwrap();
+    let sides = exact::read_col_bound_sides(&lp);
+
+    let base_cut = exact::Derivation::new([(x0, 1), (x1, 1)], 2)
+        .unwrap()
+        .into_cut(
+            cut::SeparatorSlot::Mir,
+            &prob,
+            &sides,
+            cut::CutProof::combined(
+                prob.validity(),
+                cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+            ),
+        )
+        .unwrap();
+    let mut base_pool = pool::CutPool::new();
+    let base_ref = base_pool.commit_cut(base_cut.clone(), None, 0).unwrap();
+    let append = lp
+        .append_cut(
+            base_cut.terms(),
+            base_cut.upper(),
+            base_cut.validity(),
+            base_ref,
+        )
+        .unwrap();
+    base_pool.settle_append(base_ref, append, pool::StickyMode::Freeable);
+    let _ = lp
+        .solve_with_cancel(node::NodeSolveRequest::default(), &mut clk, None)
+        .unwrap();
+
+    let base_arc = Arc::new(base_pool);
+    let mut overlay = pool::CutPool::fork_overlay(Arc::clone(&base_arc));
+
+    let extra_cut = exact::Derivation::new([(x0, 1)], 1)
+        .unwrap()
+        .into_cut(
+            cut::SeparatorSlot::Knapsack,
+            &prob,
+            &sides,
+            cut::CutProof::combined(
+                prob.validity(),
+                cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+            ),
+        )
+        .unwrap();
+    let extra_ref = overlay.commit_cut(extra_cut, None, 1).unwrap();
+    assert!(base_arc.get(extra_ref.pool().unwrap()).is_none());
+    assert!(overlay.proof(base_ref).is_some());
+    assert!(overlay.proof(extra_ref).is_some());
+
+    let mut purge = settings::PurgeConfig::new();
+    purge.lp_age = Some(settings::Age::new(0));
+    let parked = overlay.age_and_deactivate(&mut lp, &[], purge).unwrap();
+    assert_eq!(parked, vec![base_ref]);
+    assert_eq!(overlay.parked_base_refs(), vec![base_ref]);
+    assert!(
+        base_arc
+            .cuts_valid_at(prob.objectives().levels().next().unwrap().0, None)
+            .iter()
+            .any(|(r, _)| *r == base_ref)
+    );
+}
+
+#[test]
+fn selection_filters_high_dynamism_and_scores_objective_parallelism() {
+    let mut pb = builder::Builder::new();
+    let x = pb.add_column(column::Column::binary().unwrap()).unwrap();
+    let y = pb.add_column(column::Column::binary().unwrap()).unwrap();
+    let obj = pb.objective(vec![(x, -10)]).unwrap();
+    let lvl = pb
+        .level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+    let prob = pb.build();
+    let bound_sides = vec![
+        view::BoundSides::new(
+            domain::Bounds::new(0, 1).unwrap(),
+            view::SideAuthority::Exact,
+            view::SideAuthority::Exact,
+        );
+        2
+    ];
+    let point = [0.8_f64, 0.8_f64];
+    let proof = cut::CutProof::combined(
+        prob.validity(),
+        cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+    );
+    let high_dyn = cut::Cut::new(
+        vec![(x, 1), (y, 2_000_000_000)],
+        1_000_000_000,
+        cut::SeparatorSlot::Mir,
+        proof.clone(),
+    )
+    .unwrap();
+    let orth_to_obj =
+        cut::Cut::new(vec![(y, 2)], 1, cut::SeparatorSlot::Mir, proof.clone()).unwrap();
+    let aligned_with_obj =
+        cut::Cut::new(vec![(x, 2)], 1, cut::SeparatorSlot::Knapsack, proof).unwrap();
+
+    let mut cut_pool = pool::CutPool::new();
+    let mut cfg = settings::CutSettings::standard();
+    cfg.selection.score = settings::ScoreRule::Weighted(settings::ScoreWeights::new());
+    cfg.selection.max_dynamism = Some(settings::Factor::new(1_000_000_000));
+    cfg.selection.round_cap = settings::Count::new(1);
+    let req = pool::SelectionRequest::new(
+        &prob,
+        &bound_sides,
+        lvl,
+        None,
+        &point,
+        vec![high_dyn, orth_to_obj, aligned_with_obj.clone()],
+    )
+    .with_config(cfg);
+    let sel = cut_pool.select_and_commit(req);
+    assert_eq!(sel.selected.len(), 1);
+    assert_eq!(
+        sel.selected.first().unwrap().1.terms(),
+        aligned_with_obj.terms()
+    );
+}
+
+#[test]
+fn base_cache_matches_collect_base_inequalities() {
+    let (prob, _, lp, _) = build_problem_and_lp(|pb| {
+        let x0 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let x1 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        pb.add_row(
+            row::Row::between(
+                vec![(x0, 2), (x1, 3)],
+                1,
+                4,
+                row::Origin::Model(row::Tag::new(0)),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let obj = pb.objective(vec![(x0, 1), (x1, 1)]).unwrap();
+        pb.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        vec![x0, x1]
+    });
+    let row_sides = exact::read_row_bound_sides(&lp);
+    let cache = separate::BaseCache::from_problem(&prob);
+    assert_eq!(
+        cache.collect(&row_sides, prob.validity()),
+        separate::collect_base_inequalities(&prob, &row_sides, prob.validity())
+    );
+}
+
+#[test]
+fn cut_scheduler_sync_from_coordinator_avoids_double_counting_on_merge() {
+    let mut coord = scheduler::CutScheduler::new(100);
+    coord.observe_separation(scheduler::SeparationObservation::new(
+        cut::SeparatorSlot::Knapsack,
+        50,
+        4,
+        2,
+        1_000,
+    ));
+    coord.finish_round(scheduler::RoundOutcomeSummary::new(
+        80,
+        1.0,
+        2.0,
+        scheduler::GridStep::Stepped,
+    ));
+
+    let mut worker = scheduler::CutScheduler::new(100);
+    worker.sync_from_coordinator(&coord);
+    worker.enter_node(scheduler::ContextMode::TreeNode);
+    worker.observe_separation(scheduler::SeparationObservation::new(
+        cut::SeparatorSlot::Mir,
+        30,
+        2,
+        1,
+        500,
+    ));
+    worker.finish_round(scheduler::RoundOutcomeSummary::new(
+        40,
+        0.5,
+        2.0,
+        scheduler::GridStep::None,
+    ));
+
+    let snap = worker.take_worker_snapshot(clock::WorkerId::MAIN);
+    coord.merge_workers(&[snap]);
+    let stats = coord.epoch_stats();
+    assert_eq!(stats.nodes_visited, 2);
+    assert_eq!(stats.rounds_completed, 2);
+    assert_eq!(stats.total_lp_work, 220);
+    assert_eq!(stats.total_cut_work, 80);
+}

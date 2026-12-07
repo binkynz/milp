@@ -1,4 +1,15 @@
 //! Per-epoch slot assignment, tree heuristic triggering, cut gating, and node selection policy.
+//!
+//! # References
+//!
+//! - Timo Berthold (2006). Primal heuristics for mixed integer programs. Diploma thesis,
+//!   Technische Universität Berlin.
+//! - Tobias Achterberg (2007). Constraint Integer Programming. PhD thesis, Technische Universität
+//!   Berlin. Published by Cuvillier, Göttingen, 2009.
+//! - Emilie Danna, Edward Rothberg, Claude Le Pape (2005). Exploring relaxation induced
+//!   neighborhoods to improve MIP solutions. Mathematical Programming 102(1):71-90.
+//! - Gregor Hendel (2022). Adaptive large neighborhood search for mixed integer programming.
+//!   Mathematical Programming Computation 14(2):185-221.
 
 use num_traits::ToPrimitive as _;
 
@@ -101,6 +112,18 @@ pub struct EpochAvailability<'a> {
     pub worker_has_paused_sb: &'a [PausedSbState],
     /// Per-worker paused chunked sub-MIP session state.
     pub worker_has_paused_submip: &'a [PausedSubMipState],
+    /// Most recent resolved node LP relaxation primals for tree `Rins`, if available.
+    pub local_primals: Option<&'a [f64]>,
+}
+
+/// Relaxation primal points supplied to [`maybe_make_submip_task`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SubMipPrimals<'a> {
+    /// Root relaxation primal values (`Rens`).
+    pub root: Option<&'a [f64]>,
+    /// Latest tree-node relaxation primal values (`Rins`).
+    pub local: Option<&'a [f64]>,
 }
 
 /// Pure-policy epoch planner inspecting `&PolicyState`, `&state::SharedState`,
@@ -202,7 +225,11 @@ pub fn plan_epoch(
                     && w + 1 == avail.num_workers
                     && shared.incumbent.is_some()));
         let scheduled_submip = if can_try_submip {
-            maybe_make_submip_task(policy, shared, metrics_state, ctx, cfg, root_primals)
+            let primals = SubMipPrimals {
+                root: root_primals.map(Vec::as_slice),
+                local: avail.local_primals,
+            };
+            maybe_make_submip_task(policy, shared, metrics_state, ctx, cfg, primals)
         } else {
             None
         };
@@ -248,8 +275,12 @@ pub fn plan_epoch(
             && (shared.incumbent.is_some() || root_primals.is_some())
             && w > 0
         {
+            let primals = SubMipPrimals {
+                root: root_primals.map(Vec::as_slice),
+                local: avail.local_primals,
+            };
             if let Some(spec) =
-                maybe_make_submip_task(policy, shared, metrics_state, ctx, cfg, root_primals)
+                maybe_make_submip_task(policy, shared, metrics_state, ctx, cfg, primals)
             {
                 submip_active = true;
                 slots.push(SlotPlan::StartSubMip { spec, cutoff });
@@ -283,17 +314,40 @@ pub fn should_run_tree_cuts(
     metrics_state: &metrics::SearchMetrics,
     depth: u32,
 ) -> bool {
-    let lp_ref = metrics_state
-        .node_lp_raw()
-        .max(cfg.search.heur.pace.lp_floor.get());
-    let tree_cuts_raw = metrics_state.phase_raw(metrics::Phase::TreeCuts);
+    should_run_tree_cuts_with_counts(
+        cfg,
+        metrics_state.phase_raw(metrics::Phase::TreeCuts),
+        metrics_state.node_lp_raw(),
+        metrics_state.nodes_processed(),
+        depth,
+    )
+}
+
+pub(crate) fn should_run_tree_cuts_with_counts(
+    cfg: &config::EngineConfig,
+    tree_cuts_raw: u64,
+    node_lp_raw: u64,
+    nodes_processed: u64,
+    depth: u32,
+) -> bool {
+    let cut_sched = &cfg.relaxation.cuts.schedule;
+    let lp_ref = node_lp_raw.max(cfg.search.heur.pace.lp_floor.get());
+    let max_depth = cut_sched.node_max_depth.get();
+    let epoch_depth_cap = max_depth.saturating_mul(cut_sched.node_epoch_depth_factor.get());
+    let epoch_stride = cut_sched.node_epoch_depth_stride.get();
+    let depth_ok = depth <= max_depth
+        || (max_depth > 0
+            && depth <= epoch_depth_cap
+            && epoch_stride > 0
+            && depth.is_multiple_of(epoch_stride));
+    let work_denom = u64::from(cut_sched.node_work_share_denom.get());
 
     cfg.relaxation.cuts.policy.enabled.is_on()
         && !cfg.runtime.certified.is_on()
-        && cfg.relaxation.cuts.schedule.node_rounds.get() > 0
-        && depth <= cfg.relaxation.cuts.schedule.node_max_depth.get()
-        && metrics_state.nodes_processed() >= cfg.relaxation.cuts.schedule.node_min_processed.get()
-        && tree_cuts_raw <= (lp_ref / 2).saturating_add(TREE_CUTS_WORK_FLOOR)
+        && cut_sched.node_rounds.get() > 0
+        && depth_ok
+        && nodes_processed >= cut_sched.node_min_processed.get()
+        && tree_cuts_raw <= (lp_ref / work_denom).saturating_add(TREE_CUTS_WORK_FLOOR)
 }
 
 /// Selects the frontier node selection rule (`BestBound`, `Plunge`, or `PlungeUp`) cleanly
@@ -467,7 +521,7 @@ pub fn maybe_make_submip_task(
     metrics_state: &metrics::SearchMetrics,
     ctx: &state::LevelContext,
     cfg: &config::EngineConfig,
-    root_primals: Option<&Vec<f64>>,
+    primals: SubMipPrimals<'_>,
 ) -> Option<schedule::SubMipTaskSpec> {
     let submip_raw = metrics_state.phase_raw(metrics::Phase::SubMip);
     let lp_ref = metrics_state
@@ -493,8 +547,17 @@ pub fn maybe_make_submip_task(
         return None;
     }
 
+    let max_rens_runs = u64::from(cfg.search.heur.tree_rens.max_runs.get());
+    let rens_fresh = max_rens_runs > 0
+        && policy
+            .heur_mgr
+            .ledger(heuristics::HeuristicId::Rens)
+            .calls()
+            < max_rens_runs;
+
     let kind = if has_inc
         && cfg.search.heur.submip.rins.enabled.is_on()
+        && primals.local.or(primals.root).is_some()
         && policy.heur_mgr.is_due(
             heuristics::HeuristicId::Rins,
             metrics_state,
@@ -503,12 +566,8 @@ pub fn maybe_make_submip_task(
         ) {
         submip::SubMipKind::Rins
     } else if !has_inc
-        && root_primals.is_some()
-        && policy
-            .heur_mgr
-            .ledger(heuristics::HeuristicId::Rens)
-            .calls()
-            < u64::from(cfg.search.heur.tree_rens.max_runs.get())
+        && primals.root.is_some()
+        && rens_fresh
         && policy.heur_mgr.is_due(
             heuristics::HeuristicId::Rens,
             metrics_state,
@@ -583,10 +642,14 @@ pub fn maybe_make_submip_task(
         cfg.control.work.slice.grain.get(),
         &cfg.search.heur,
     );
+    let relaxed = match kind {
+        submip::SubMipKind::Rins => primals.local.or(primals.root).map(<[f64]>::to_vec),
+        _ => primals.root.map(<[f64]>::to_vec),
+    };
 
     Some(schedule::SubMipTaskSpec {
         kind,
-        relaxed: root_primals.cloned(),
+        relaxed,
         incumbent: inc_vals,
         budget_raw,
     })

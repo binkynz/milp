@@ -206,6 +206,7 @@ pub(crate) fn evaluate_and_run_barrier_restart(
                         st.scheduler.paused_nodes.clear();
                         st.scheduler.pending_sb = None;
                         st.root.primals = None;
+                        st.root.last_node_primals = None;
                         st.root.warm = level_state::LevelRootWarm::default();
                         st.shared.cache.clear_on_root_restart(
                             &st.shared.state,

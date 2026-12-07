@@ -12,7 +12,7 @@
 
 use std::collections::BTreeSet;
 
-use milp_core::model::{column as model_col, problem};
+use milp_core::model::{column as model_col, level as model_level, problem};
 use milp_core::row_origin;
 use milp_lp::node::view as lp_view;
 
@@ -46,30 +46,47 @@ pub(crate) fn select_candidates(
     let max_cosine_scale = ctx.overrides.max_cosine_scale;
 
     let cand_count = candidates.len();
-    let mut ranked: Vec<(usize, f64, cut::Cut)> = Vec::new();
+    let max_support = ctx
+        .config
+        .min_support_cap
+        .map(|cap| ctx.problem.columns().len().max(cap.as_usize()));
+    let max_dynamism = ctx.config.max_dynamism.map(|d| u128::from(d.get()));
+    let mut filtered: Vec<(usize, f64, cut::Cut)> = Vec::new();
     let mut filtered_duplicate = 0_u64;
 
     for (idx, cut) in candidates.into_iter().enumerate() {
         let eff = cut.efficacy(ctx.point);
-        if !eff.is_finite() || eff < min_efficacy {
+        if !is_eligible_cut(&cut, eff, min_efficacy, max_support, max_dynamism) {
             continue;
         }
         if !pool_ref.is_fresh_candidate(&cut) {
             filtered_duplicate = filtered_duplicate.saturating_add(1);
             continue;
         }
-        let score = score_cut(&cut, eff, ctx);
-        ranked.push((idx, score, cut));
+        filtered.push((idx, eff, cut));
     }
 
     for (idx, (_, cut)) in reoffered.iter().enumerate() {
         let eff = cut.efficacy(ctx.point);
-        if !eff.is_finite() || eff < min_efficacy {
+        if !is_eligible_cut(cut, eff, min_efficacy, max_support, max_dynamism) {
             continue;
         }
-        let score = score_cut(cut, eff, ctx);
-        ranked.push((cand_count.saturating_add(idx), score, cut.clone()));
+        filtered.push((cand_count.saturating_add(idx), eff, cut.clone()));
     }
+
+    let obj_vec = if matches!(ctx.config.score, settings::ScoreRule::Weighted(_)) {
+        build_objective_vector(ctx.problem, ctx.level)
+    } else {
+        None
+    };
+
+    let mut ranked: Vec<(usize, f64, cut::Cut)> = filtered
+        .into_iter()
+        .map(|(idx, eff, cut)| {
+            let score = score_cut(&cut, eff, obj_vec.as_ref(), ctx);
+            (idx, score, cut)
+        })
+        .collect();
 
     ranked.sort_by(|left, right| {
         right
@@ -120,40 +137,103 @@ pub(crate) fn select_candidates(
 pub(crate) struct SelectionContext<'a> {
     pub(crate) problem: &'a problem::MipProblem,
     pub(crate) bound_sides: &'a [lp_view::BoundSides],
+    pub(crate) level: model_level::Id,
     pub(crate) point: &'a [f64],
     pub(crate) config: settings::SelectionConfig,
     pub(crate) overrides: pool::SelectionOverrides,
 }
 
-fn score_cut(cut: &cut::Cut, efficacy: f64, ctx: &SelectionContext<'_>) -> f64 {
+struct ObjectiveVector {
+    coeffs: Vec<f64>,
+    norm: f64,
+}
+
+fn build_objective_vector(
+    problem: &problem::MipProblem,
+    level: model_level::Id,
+) -> Option<ObjectiveVector> {
+    let lvl = problem.objectives().level(level)?;
+    let obj = problem.objectives().objective(lvl.objective())?;
+    let mut coeffs = vec![0.0_f64; problem.columns().len()];
+    let mut sq_sum = 0.0_f64;
+    for &(col, coeff) in obj.terms() {
+        if let Some(slot) = coeffs.get_mut(col.slot()) {
+            let val = coeff as f64;
+            *slot += val;
+            sq_sum += val * val;
+        }
+    }
+    let norm = sq_sum.sqrt();
+    if !norm.is_finite() || norm <= 0.0 {
+        return None;
+    }
+
+    Some(ObjectiveVector { coeffs, norm })
+}
+
+fn integer_support_ratio(cut: &cut::Cut, problem: &problem::MipProblem) -> f64 {
+    let int_count = cut
+        .terms()
+        .iter()
+        .filter(|&&(col, _)| {
+            problem
+                .columns()
+                .get(col)
+                .is_some_and(|c| c.integrality() == model_col::Integrality::Integer)
+        })
+        .count();
+
+    (int_count as f64) / (cut.terms().len().max(1) as f64)
+}
+
+fn movable_norm_sq(cut: &cut::Cut, ctx: &SelectionContext<'_>) -> f64 {
+    cut.terms()
+        .iter()
+        .filter(|&&(col, coeff)| !is_at_minimizing_bound(col, coeff, ctx))
+        .map(|&(_, coeff)| (coeff as f64).powi(2))
+        .sum()
+}
+
+fn objective_parallelism(cut: &cut::Cut, obj: &ObjectiveVector) -> f64 {
+    let dot: f64 = cut
+        .terms()
+        .iter()
+        .map(|&(col, coeff)| (coeff as f64) * obj.coeffs.get(col.slot()).copied().unwrap_or(0.0))
+        .sum();
+
+    (dot.abs() / (obj.norm * cut.norm())).clamp(0.0, 1.0)
+}
+
+fn score_cut(
+    cut: &cut::Cut,
+    efficacy: f64,
+    obj_vec: Option<&ObjectiveVector>,
+    ctx: &SelectionContext<'_>,
+) -> f64 {
     match ctx.config.score {
         settings::ScoreRule::Efficacy => efficacy,
         settings::ScoreRule::Integral => {
-            let int_count = cut
-                .terms()
-                .iter()
-                .filter(|&&(col, _)| {
-                    ctx.problem
-                        .columns()
-                        .get(col)
-                        .is_some_and(|c| c.integrality() == model_col::Integrality::Integer)
-                })
-                .count();
-            let ratio = (int_count as f64) / (cut.terms().len().max(1) as f64);
+            let ratio = integer_support_ratio(cut, ctx.problem);
             efficacy * (1.0 + 0.25 * ratio)
         }
         settings::ScoreRule::Movable => {
-            let sq: f64 = cut
-                .terms()
-                .iter()
-                .filter(|&&(col, coeff)| !is_at_minimizing_bound(col, coeff, ctx))
-                .map(|&(_, coeff)| (coeff as f64).powi(2))
-                .sum();
+            let sq = movable_norm_sq(cut, ctx);
             if sq > 0.0 {
                 (cut.activity(ctx.point) - (cut.upper() as f64)) / sq.sqrt()
             } else {
                 efficacy
             }
+        }
+        settings::ScoreRule::Weighted(weights) => {
+            let obj_par = obj_vec.map_or(0.0, |obj| objective_parallelism(cut, obj));
+            let int_ratio = integer_support_ratio(cut, ctx.problem);
+            let mov_ratio = (movable_norm_sq(cut, ctx).sqrt() / cut.norm()).clamp(0.0, 1.0);
+            let w_eff = f64::from(weights.efficacy_milli) / 1_000.0;
+            let w_obj = f64::from(weights.obj_parallelism_milli) / 1_000.0;
+            let w_int = f64::from(weights.integral_support_milli) / 1_000.0;
+            let w_mov = f64::from(weights.movable_support_milli) / 1_000.0;
+
+            efficacy * (w_eff + w_obj * obj_par + w_int * int_ratio + w_mov * mov_ratio)
         }
     }
 }
@@ -245,4 +325,17 @@ fn select_per_column(
     }
 
     kept
+}
+
+fn is_eligible_cut(
+    cut: &cut::Cut,
+    efficacy: f64,
+    min_efficacy: f64,
+    max_support: Option<usize>,
+    max_dynamism: Option<u128>,
+) -> bool {
+    efficacy.is_finite()
+        && efficacy >= min_efficacy
+        && max_support.is_none_or(|cap| cut.support() <= cap)
+        && max_dynamism.is_none_or(|lim| cut.dynamism().is_some_and(|dyn_val| dyn_val <= lim))
 }

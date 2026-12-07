@@ -20,7 +20,7 @@ use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 use milp_core::model::{level, problem, value};
 use milp_core::space::{hold, solution, validity};
 use milp_core::{clock, raw, scale};
-use milp_cuts::{cut, pool, scheduler};
+use milp_cuts::{cut, pool, scheduler, separate};
 use milp_exact::number;
 use milp_lp::structure;
 use milp_presolve::postsolve;
@@ -144,6 +144,8 @@ pub struct LevelProblems {
     pub postsolve: Arc<postsolve::Postsolve>,
     /// Level-filtered structural knowledge store (`Structure::filter_for_level`).
     pub structure: structure::Structure,
+    /// Precomputed immutable model-row derivation templates shared across cut rounds.
+    pub base_cache: Arc<separate::BaseCache>,
 }
 
 /// Active lexicographic objective identity, holds, cutoff grid, and base validity.
@@ -225,12 +227,15 @@ impl LevelContext {
             base_validity = base_validity.join(after_h).unwrap_or(base_validity);
         }
 
+        let base_cache = Arc::new(separate::BaseCache::from_problem(&problem));
+
         Self {
             problems: LevelProblems {
                 problem,
                 original_problem,
                 postsolve,
                 structure,
+                base_cache,
             },
             objective: LevelObjective {
                 active_level,
@@ -487,7 +492,13 @@ impl SharedState {
                 pseudocosts: pseudocost::PseudocostTable::new(num_columns),
             },
             cuts: SharedCutState {
-                cut_pool: pool::CutPool::new(),
+                cut_pool: pool::CutPool::new().with_proof_retention(
+                    if cfg.runtime.certified.is_on() {
+                        pool::ProofRetention::ArchiveOnEvict
+                    } else {
+                        pool::ProofRetention::LiveOnly
+                    },
+                ),
                 cut_scheduler: scheduler::CutScheduler::new(cfg.search.heur.pace.lp_floor.get()),
                 conflict_clauses: conflict::ConflictClauseStore::new(
                     usize::try_from(cfg.search.conflict.limits.max_clauses.get())

@@ -75,3 +75,33 @@ fn engine_config_round_trips_through_serde_json() {
     let decoded: config::EngineConfig = serde_json::from_str(&encoded).unwrap();
     assert_eq!(cfg, decoded);
 }
+
+#[test]
+fn cut_schedule_and_stall_cglp_default_disabled_with_explicit_opt_in() {
+    let sched = config::CutScheduleConfig::default();
+    assert_eq!(sched.node_shallow_depth.get(), 0);
+    assert_eq!(sched.node_parallel_shallow_depth.get(), 0);
+    assert_eq!(sched.node_depth_stride.get(), 0);
+
+    let boost = types::CutFamilyBoost::default();
+    assert!(!boost.allows_cglp_root(0, 0, 10));
+    assert!(!boost.allows_cglp_root(64, 128, 1));
+    assert!(!boost.allows_cglp_node(0, 0, 0, true));
+    assert!(!boost.allows_cglp_node(64, 128, 1, true));
+
+    let opt_in = types::CutFamilyBoost::Adaptive {
+        compact_row_limit: 128,
+        wide_col_min: 10_000,
+        wide_row_limit: 2_000,
+        cglp_row_limit: 1_024,
+        cglp_col_limit: 4_096,
+        cglp_root_stall_rounds: 1,
+        cglp_node_max_depth: 4,
+    };
+    assert!(!opt_in.allows_cglp_root(64, 128, 0));
+    assert!(opt_in.allows_cglp_root(64, 128, 1));
+    assert!(!opt_in.allows_cglp_root(2_048, 128, 1));
+    assert!(!opt_in.allows_cglp_node(64, 128, 1, false));
+    assert!(opt_in.allows_cglp_node(64, 128, 4, true));
+    assert!(!opt_in.allows_cglp_node(64, 128, 5, true));
+}

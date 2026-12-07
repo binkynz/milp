@@ -59,6 +59,51 @@ impl node::NodeLp {
 
         classified
     }
+
+    /// Solves the current LP warm-started strictly for steering `f64` primal values
+    /// (skipping exact rational bound/certificate evaluation), returning `None` if infeasible
+    /// or cancelled without an iterate.
+    pub fn solve_steered_primals(
+        &mut self,
+        pivot_limit: solver::PivotLimit,
+        clock: &mut clock::WorkClock,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<Vec<f64>>, node::NodeError> {
+        let before = self.runtime.engine.counters();
+        let simplex_req = simplex_solve::Request::new(simplex_solve::Budget::new(
+            simplex_solve::Pivots::new(pivot_limit.get()),
+        ))
+        .with_bound(simplex_solve::Bound::Asked);
+        let primals_res = match self.runtime.engine.solve_with_cancel(simplex_req, cancel) {
+            Err(_) => Err(node::NodeError::Invariant(core_invariant::Error::new(
+                &"milp_lp::node::solve_steered",
+            ))),
+            Ok(simplex_solve::Outcome::Infeasible(_)) => Ok(None),
+            Ok(simplex_solve::Outcome::Optimal(view)) => Ok(Some(
+                self.model
+                    .ids
+                    .columns()
+                    .iter()
+                    .map(|&col_id| view.value(col_id).unwrap_or(0.0))
+                    .collect(),
+            )),
+            Ok(_) => Ok(self.runtime.engine.iterate().map(|iter| {
+                self.model
+                    .ids
+                    .columns()
+                    .iter()
+                    .map(|&col_id| iter.value(col_id).unwrap_or(0.0))
+                    .collect()
+            })),
+        };
+        let after = self.runtime.engine.counters();
+        solver::record_counters(clock, before, after);
+        if after.pivots != before.pivots {
+            self.runtime.loaded_basis = None;
+        }
+
+        primals_res
+    }
 }
 
 fn classify_outcome_parts(

@@ -4,7 +4,7 @@
 //! coefficient summation, bound substitution, integer rounding, and engine-limit relaxation uses
 //! checked `i128` arithmetic rather than floating-point approximations.
 
-use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use milp_core::domain;
 use milp_core::model::{column as model_col, problem, row as model_row};
@@ -16,7 +16,7 @@ use crate::cut;
 /// Exact integer linear inequality `sum(a_j * x_j) <= upper` in checked `i128` arithmetic.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Derivation {
-    terms: BTreeMap<model_col::Id, i128>,
+    terms: Arc<[(model_col::Id, i128)]>,
     upper: i128,
 }
 
@@ -30,16 +30,41 @@ impl Derivation {
         terms: impl IntoIterator<Item = (model_col::Id, i128)>,
         upper: i128,
     ) -> Option<Self> {
-        let mut merged: BTreeMap<model_col::Id, i128> = BTreeMap::new();
-        for (col, coeff) in terms {
-            Self::accumulate_term(&mut merged, col, coeff)?;
-        }
-        merged.retain(|_, val| *val != 0);
+        let mut sorted: Vec<(model_col::Id, i128)> =
+            terms.into_iter().filter(|&(_, v)| v != 0).collect();
+        let terms = canonicalize_sorted_terms(&mut sorted)?;
 
-        Some(Self {
-            terms: merged,
-            upper,
-        })
+        Some(Self { terms, upper })
+    }
+
+    /// Wraps already-canonical sorted non-zero `terms` and `upper` without reallocating.
+    #[must_use]
+    pub fn from_cached_terms(terms: Arc<[(model_col::Id, i128)]>, upper: i128) -> Self {
+        Self { terms, upper }
+    }
+
+    /// Precomputes canonical sorted non-zero `(column, coefficient)` terms for one side of
+    /// `row_id`, independent of the current right-hand side bound.
+    #[must_use]
+    pub fn canonical_row_terms(
+        problem: &problem::MipProblem,
+        row_id: model_row::Id,
+        side: domain::Side,
+    ) -> Option<Arc<[(model_col::Id, i128)]>> {
+        let row_def = problem.rows().get(row_id)?;
+        let sign = match side {
+            domain::Side::Upper => 1_i128,
+            domain::Side::Lower => -1_i128,
+        };
+        let mut sorted = Vec::with_capacity(row_def.terms().len());
+        for &(col, coeff) in row_def.terms() {
+            let scaled = i128::from(coeff).checked_mul(sign)?;
+            if scaled != 0 {
+                sorted.push((col, scaled));
+            }
+        }
+
+        canonicalize_sorted_terms(&mut sorted)
     }
 
     /// Reads one side of problem row `row_id` as an exact `<=` derivation using `sides`.
@@ -53,21 +78,15 @@ impl Derivation {
         side: domain::Side,
         sides: lp_view::BoundSides,
     ) -> Option<(Self, i64)> {
-        let row_def = problem.rows().get(row_id)?;
         let bound_val = match side {
             domain::Side::Upper => sides.exact_upper()?,
             domain::Side::Lower => sides.exact_lower()?,
         };
-        let (sign, upper) = match side {
-            domain::Side::Upper => (1_i128, i128::from(bound_val)),
-            domain::Side::Lower => (-1_i128, i128::from(bound_val).checked_neg()?),
+        let upper = match side {
+            domain::Side::Upper => i128::from(bound_val),
+            domain::Side::Lower => i128::from(bound_val).checked_neg()?,
         };
-        let mut terms = BTreeMap::new();
-        for &(col, coeff) in row_def.terms() {
-            let scaled = i128::from(coeff).checked_mul(sign)?;
-            Self::accumulate_term(&mut terms, col, scaled)?;
-        }
-        terms.retain(|_, val| *val != 0);
+        let terms = Self::canonical_row_terms(problem, row_id, side)?;
 
         Some((Self { terms, upper }, bound_val))
     }
@@ -90,12 +109,15 @@ impl Derivation {
     /// Returns the coefficient of `col`, or `0` if absent.
     #[must_use]
     pub fn coefficient(&self, col: model_col::Id) -> i128 {
-        self.terms.get(&col).copied().unwrap_or(0)
+        match self.terms.binary_search_by_key(&col, |&(c, _)| c) {
+            Ok(idx) => self.terms.get(idx).map_or(0, |&(_, v)| v),
+            Err(_) => 0,
+        }
     }
 
     /// Iterates over non-zero `(column, coefficient)` pairs in ascending column order.
     pub fn terms(&self) -> impl Iterator<Item = (model_col::Id, i128)> + '_ {
-        self.terms.iter().map(|(&col, &coeff)| (col, coeff))
+        self.terms.iter().copied()
     }
 
     /// Returns the number of non-zero terms.
@@ -115,17 +137,17 @@ impl Derivation {
     pub fn scale(&self, factor: i128) -> Option<Self> {
         if factor == 0 {
             return Some(Self {
-                terms: BTreeMap::new(),
+                terms: Arc::from([]),
                 upper: 0,
             });
         }
-        let mut scaled = BTreeMap::new();
-        for (&col, &coeff) in &self.terms {
-            scaled.insert(col, coeff.checked_mul(factor)?);
+        let mut scaled = Vec::with_capacity(self.terms.len());
+        for &(col, coeff) in self.terms.iter() {
+            scaled.push((col, coeff.checked_mul(factor)?));
         }
 
         Some(Self {
-            terms: scaled,
+            terms: Arc::from(scaled),
             upper: self.upper.checked_mul(factor)?,
         })
     }
@@ -133,14 +155,51 @@ impl Derivation {
     /// Computes `self + factor * other` in checked `i128` arithmetic.
     #[must_use]
     pub fn plus(&self, other: &Self, factor: i128) -> Option<Self> {
-        let mut terms = self.terms.clone();
-        for (col, coeff) in other.terms() {
-            Self::accumulate_term(&mut terms, col, coeff.checked_mul(factor)?)?;
-        }
-        terms.retain(|_, val| *val != 0);
         let upper = self.upper.checked_add(other.upper.checked_mul(factor)?)?;
+        if factor == 0 || other.terms.is_empty() {
+            return Some(Self {
+                terms: Arc::clone(&self.terms),
+                upper,
+            });
+        }
+        let mut merged = Vec::with_capacity(self.terms.len().saturating_add(other.terms.len()));
+        let mut left = self.terms.iter().copied().peekable();
+        let mut right = other.terms.iter().copied().peekable();
+        while let (Some(&(lc, lv)), Some(&(rc, rv))) = (left.peek(), right.peek()) {
+            match lc.cmp(&rc) {
+                std::cmp::Ordering::Less => {
+                    merged.push((lc, lv));
+                    left.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    let scaled = rv.checked_mul(factor)?;
+                    if scaled != 0 {
+                        merged.push((rc, scaled));
+                    }
+                    right.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    let sum = lv.checked_add(rv.checked_mul(factor)?)?;
+                    if sum != 0 {
+                        merged.push((lc, sum));
+                    }
+                    left.next();
+                    right.next();
+                }
+            }
+        }
+        merged.extend(left);
+        for (rc, rv) in right {
+            let scaled = rv.checked_mul(factor)?;
+            if scaled != 0 {
+                merged.push((rc, scaled));
+            }
+        }
 
-        Some(Self { terms, upper })
+        Some(Self {
+            terms: Arc::from(merged),
+            upper,
+        })
     }
 
     /// Adds a column bound substitution `factor * (x <= u)` or `factor * (-x <= -l)`.
@@ -162,12 +221,36 @@ impl Derivation {
                 i128::from(bound).checked_neg()?.checked_mul(factor)?,
             ),
         };
-        let mut terms = self.terms.clone();
-        Self::accumulate_term(&mut terms, col, coeff_delta)?;
-        terms.retain(|_, val| *val != 0);
         let upper = self.upper.checked_add(rhs_delta)?;
+        let mut terms = Vec::with_capacity(self.terms.len().saturating_add(1));
+        match self.terms.binary_search_by_key(&col, |&(c, _)| c) {
+            Ok(idx) => {
+                for (i, &(c, v)) in self.terms.iter().enumerate() {
+                    if i == idx {
+                        let sum = v.checked_add(coeff_delta)?;
+                        if sum != 0 {
+                            terms.push((c, sum));
+                        }
+                    } else {
+                        terms.push((c, v));
+                    }
+                }
+            }
+            Err(ins) => {
+                if let Some(prefix) = self.terms.get(..ins) {
+                    terms.extend_from_slice(prefix);
+                }
+                terms.push((col, coeff_delta));
+                if let Some(suffix) = self.terms.get(ins..) {
+                    terms.extend_from_slice(suffix);
+                }
+            }
+        }
 
-        Some(Self { terms, upper })
+        Some(Self {
+            terms: Arc::from(terms),
+            upper,
+        })
     }
 
     /// Evaluates the exact activity `sum(a_j * x_j)` at integer point `point`, returning `None` on
@@ -175,7 +258,7 @@ impl Derivation {
     #[must_use]
     pub fn activity_i128(&self, point: &[i128]) -> Option<i128> {
         let mut acc = 0_i128;
-        for (&col, &coeff) in &self.terms {
+        for &(col, coeff) in self.terms.iter() {
             let x = point.get(col.slot()).copied().unwrap_or(0);
             acc = acc.checked_add(coeff.checked_mul(x)?)?;
         }
@@ -196,16 +279,15 @@ impl Derivation {
         if self.terms.is_empty() {
             return None;
         }
-        let all_integer = self.terms.keys().all(|&col| {
+        let all_integer = self.terms.iter().all(|&(col, _)| {
             problem
                 .columns()
                 .get(col)
                 .is_some_and(|c| c.integrality() == model_col::Integrality::Integer)
         });
-        let gcd_u128 = self
-            .terms
-            .values()
-            .fold(0_u128, |acc, &v| integer::gcd_u128(acc, v.unsigned_abs()));
+        let gcd_u128 = self.terms.iter().fold(0_u128, |acc, &(_, v)| {
+            integer::gcd_u128(acc, v.unsigned_abs())
+        });
         let divisor = i128::try_from(gcd_u128)
             .ok()
             .filter(|&d| d > 0)
@@ -215,9 +297,9 @@ impl Derivation {
         }
 
         if all_integer {
-            let mut reduced = BTreeMap::new();
-            for (&col, &coeff) in &self.terms {
-                reduced.insert(col, coeff / divisor);
+            let mut reduced = Vec::with_capacity(self.terms.len());
+            for &(col, coeff) in self.terms.iter() {
+                reduced.push((col, coeff / divisor));
             }
             let new_upper = self.upper.div_euclid(divisor);
             let mode = if self.upper.rem_euclid(divisor) != 0 {
@@ -227,7 +309,7 @@ impl Derivation {
             };
             return Some((
                 Self {
-                    terms: reduced,
+                    terms: Arc::from(reduced),
                     upper: new_upper,
                 },
                 divisor,
@@ -236,13 +318,13 @@ impl Derivation {
         }
 
         if self.upper.rem_euclid(divisor) == 0 {
-            let mut reduced = BTreeMap::new();
-            for (&col, &coeff) in &self.terms {
-                reduced.insert(col, coeff / divisor);
+            let mut reduced = Vec::with_capacity(self.terms.len());
+            for &(col, coeff) in self.terms.iter() {
+                reduced.push((col, coeff / divisor));
             }
             return Some((
                 Self {
-                    terms: reduced,
+                    terms: Arc::from(reduced),
                     upper: self.upper / divisor,
                 },
                 divisor,
@@ -288,7 +370,7 @@ impl Derivation {
         }
         let upper = i64::try_from(self.upper).ok()?;
         let mut terms = Vec::with_capacity(self.terms.len());
-        for (&col, &coeff) in &self.terms {
+        for &(col, coeff) in self.terms.iter() {
             let coeff_i64 = i64::try_from(coeff).ok()?;
             if !domain::Coefficient::admits(i128::from(coeff_i64)) {
                 return None;
@@ -307,8 +389,8 @@ impl Derivation {
     ) -> Option<(Self, cut::RelaxedProof)> {
         let max_abs = self
             .terms
-            .values()
-            .map(|&v| v.unsigned_abs())
+            .iter()
+            .map(|&(_, v)| v.unsigned_abs())
             .max()
             .unwrap_or(0);
         let limit = u128::try_from(domain::COEFFICIENT_LIMIT).ok()?;
@@ -325,15 +407,15 @@ impl Derivation {
             return None;
         }
 
-        let mut relaxed_terms = BTreeMap::new();
+        let mut relaxed_terms = Vec::with_capacity(self.terms.len());
         let mut relaxed_upper = self.upper;
         let mut used_bounds = Vec::new();
-        for (&col, &coeff) in &self.terms {
+        for &(col, coeff) in self.terms.iter() {
             let q_lo = coeff.div_euclid(divisor);
             let r_lo = coeff.checked_sub(q_lo.checked_mul(divisor)?)?;
             if r_lo == 0 {
                 if q_lo != 0 {
-                    relaxed_terms.insert(col, q_lo);
+                    relaxed_terms.push((col, q_lo));
                 }
                 continue;
             }
@@ -359,7 +441,7 @@ impl Derivation {
             relaxed_upper = relaxed_upper.checked_sub(r.checked_mul(i128::from(val))?)?;
             used_bounds.push(cut::ColumnPremise::new(col, side, val));
             if q != 0 {
-                relaxed_terms.insert(col, q);
+                relaxed_terms.push((col, q));
             }
         }
         if relaxed_terms.is_empty() {
@@ -367,23 +449,6 @@ impl Derivation {
         }
         let divided_upper = relaxed_upper.div_euclid(divisor);
         let check_upper = if relaxed_upper.rem_euclid(divisor) != 0 {
-            // Only floor if all remaining columns are unknown? No! Relaxation with non-zero
-            // continuous variables cannot floor the RHS; only integer-only cuts can floor, or if
-            // relaxed_upper is already divisible. Wait: to keep continuous columns valid without
-            // flooring, we keep exact `floor` only if `rem == 0`? Actually, since `q` is multiplied
-            // by `divisor` when summing `divisor * q <= relaxed_upper`, dividing by `divisor` gives
-            // `sum(q * x) <= relaxed_upper / divisor`. Wait: if `sum(divisor * q * x) <= U`,
-            // then `sum(q * x) <= floor(U / divisor)` ONLY if `sum(q * x)` is integer (or if
-            // `U % divisor == 0`, or if we use `ceil`? No, `floor` is stronger so invalid for
-            // continuous!). If `U % divisor != 0` and continuous variables exist, `floor(U / d)`
-            // would be invalid! Checking `rem == 0` or using `U / d`? No, for continuous columns
-            // we must have `U >= d * sum(q * x)` so `sum(q * x) <= U / d`. The tightest safe
-            // integer bound is `floor(U / d)` ONLY if LHS is integer; for general mixed-integer
-            // LHS we cannot tighten `U / d` to `floor` — `floor` is smaller than `U / d`, which is
-            // INVALID! Wait: if `U` is positive/negative and `U % d != 0`, `ceil(U / d)` IS >= U/d,
-            // which IS valid for continuous variables! Let's verify: if `d * S <= U` and `d > 0`,
-            // then `S <= U / d <= ceil(U / d)` ALWAYS! That's completely valid for both integer and
-            // continuous variables!
             if relaxed_upper >= 0 {
                 (relaxed_upper + divisor - 1) / divisor
             } else {
@@ -395,26 +460,44 @@ impl Derivation {
 
         Some((
             Self {
-                terms: relaxed_terms,
+                terms: Arc::from(relaxed_terms),
                 upper: check_upper,
             },
             cut::RelaxedProof::new(divisor, used_bounds),
         ))
     }
+}
 
-    fn accumulate_term(
-        terms: &mut BTreeMap<model_col::Id, i128>,
-        col: model_col::Id,
-        delta: i128,
-    ) -> Option<()> {
-        if delta == 0 {
-            return Some(());
+fn canonicalize_sorted_terms(
+    sorted: &mut Vec<(model_col::Id, i128)>,
+) -> Option<Arc<[(model_col::Id, i128)]>> {
+    sorted.sort_by_key(|&(col, _)| col);
+    let mut write = 0_usize;
+    for read in 0..sorted.len() {
+        let Some(&(col, coeff)) = sorted.get(read) else {
+            continue;
+        };
+        if coeff == 0 {
+            continue;
         }
-        let entry = terms.entry(col).or_insert(0);
-        *entry = entry.checked_add(delta)?;
-
-        Some(())
+        if write > 0
+            && let Some((prev_col, prev_coeff)) = sorted.get_mut(write - 1)
+            && *prev_col == col
+        {
+            *prev_coeff = prev_coeff.checked_add(coeff)?;
+            if *prev_coeff == 0 {
+                write -= 1;
+            }
+            continue;
+        }
+        if let Some(slot) = sorted.get_mut(write) {
+            *slot = (col, coeff);
+        }
+        write += 1;
     }
+    sorted.truncate(write);
+
+    Some(Arc::from(sorted.as_slice()))
 }
 
 fn steering_fallback_sides() -> lp_view::BoundSides {

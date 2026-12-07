@@ -1,4 +1,13 @@
 //! Pre-LP primal point discovery and post-LP root heuristic portfolio dispatch.
+//!
+//! # References
+//!
+//! - Timo Berthold (2006). Primal heuristics for mixed integer programs. Diploma thesis,
+//!   Technische Universität Berlin.
+//! - Tobias Achterberg (2007). Constraint Integer Programming. PhD thesis, Technische Universität
+//!   Berlin. Published by Cuvillier, Göttingen, 2009.
+//! - Matteo Fischetti, Fred Glover, Andrea Lodi (2005). The feasibility pump. Mathematical
+//!   Programming 104(1):91-104.
 
 use std::sync::atomic::AtomicBool;
 
@@ -97,6 +106,7 @@ pub(crate) fn run_pre_lp_first_point(
                         let child_budget = nnz
                             .saturating_mul(8)
                             .clamp(schedule::PRE_LP_SUBMIP_FLOOR, schedule::PRE_LP_SUBMIP_CAP);
+                        let sub_mark = metrics::HeurClockMark::start(limit_frame.clock_mut());
                         let sub_out = submip::SubMipRunner::new().run_inline(
                             &fspec,
                             cfg,
@@ -104,6 +114,8 @@ pub(crate) fn run_pre_lp_first_point(
                             limit_frame.clock_mut(),
                             cancel_atomic,
                         );
+                        let (_, sub_lp) = sub_mark.finish(limit_frame.clock_mut());
+                        let _ = sub_lp;
                         sub_used = match sub_out {
                             submip::SubMipStepOutcome::Found {
                                 point: pt,
@@ -164,9 +176,11 @@ pub(crate) fn run_pre_lp_first_point(
     };
     let mut found = sub_inc_opt;
     let mut eval_spent = 0_u64;
+    let mut eval_lp = 0_u64;
     if let primal::LpFreeOutcome::Candidate(cand) = jump_out
         && !limit_frame.is_expired()
     {
+        let eval_mark = metrics::HeurClockMark::start(limit_frame.clock_mut());
         let mut frame = limit_frame.push_frame(schedule::PRE_LP_EVAL_CAP);
         let piv_lim = lp_solver::PivotLimit::new(schedule::PRE_LP_EVAL_PIVOTS);
         let eval_res = eval::evaluate_candidate_with_limit(
@@ -177,7 +191,10 @@ pub(crate) fn run_pre_lp_first_point(
             frame.clock_mut(),
             cancel_atomic,
         );
-        eval_spent = frame.finish();
+        let _ = frame.finish();
+        let (ev_tot, ev_lp) = eval_mark.finish(limit_frame.clock_mut());
+        eval_spent = ev_tot;
+        eval_lp = ev_lp;
         found = eval_res.incumbent;
     }
     let _ = limit_frame.finish();
@@ -190,7 +207,7 @@ pub(crate) fn run_pre_lp_first_point(
         slot.state
             .pending
             .metrics
-            .record_heur_lp(metrics::Phase::SubMip, sub_spent);
+            .record_phase(metrics::Phase::SubMip, sub_spent);
     }
     if spent > 0 {
         slot.state
@@ -199,10 +216,11 @@ pub(crate) fn run_pre_lp_first_point(
             .record_phase(metrics::Phase::RootHeuristics, spent);
     }
     if eval_spent > 0 {
-        slot.state
-            .pending
-            .metrics
-            .record_heur_lp(metrics::Phase::RootHeuristics, eval_spent);
+        slot.state.pending.metrics.record_heur_split(
+            metrics::Phase::RootHeuristics,
+            eval_spent,
+            eval_lp,
+        );
     }
     drop(slot);
     let pre_out = runner.flush_main_slot();
@@ -424,10 +442,12 @@ fn dispatch_root_plan_with_slot0(
     let active_roles = u64::try_from(plan.roles.len().min(num_workers))
         .unwrap_or(1)
         .max(1);
+    let pace = &spec.execution.cfg.search.heur.pace;
     let per_worker_cap = if st.shared.state.incumbent.is_none() {
         plan.phase_cap
     } else {
-        (plan.phase_cap / active_roles).max(schedule::PARALLEL_ROOT_WORKER_FLOOR)
+        (plan.phase_cap.min(pace.root_parallel_inc_max.get()) / active_roles)
+            .max(pace.root_parallel_worker_floor.get())
     };
     let role_offset = usize::from(deferred_slot0.is_some());
     let tasks: Vec<schedule::EpochTask> = (0..num_workers)

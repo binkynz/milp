@@ -354,6 +354,14 @@ impl Problem {
         );
         rows
     }
+
+    fn replace_objective(
+        &mut self,
+        objective: crate::model::objective::Id,
+        entries: model::Entries,
+    ) -> bool {
+        Arc::make_mut(&mut self.model).replace_objective(objective, entries)
+    }
 }
 
 #[cfg(test)]

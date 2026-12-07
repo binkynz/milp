@@ -22,7 +22,7 @@ use crate::metrics;
 use crate::node::{candidate, conflict, pseudocost, reduced_costs, state, store, worker};
 use crate::primal::dive;
 use crate::schedule::{self, heuristics, restart};
-use crate::solve::{self, barrier, holds};
+use crate::solve::{self, barrier, holds, level_state, node_tasks};
 #[cfg(feature = "vipr")]
 use crate::vipr;
 
@@ -1037,8 +1037,12 @@ fn parallel_local_subtree_separates_tree_cuts_on_descendants_when_budget_allows(
         ],
     );
     input.snapshot.state.incumbent_bound = Some(number::Rational::from(0));
-    input.plan.effective_node_cuts =
-        schedule::effective_cut_families(&cfg.relaxation.cuts, &prob, schedule::CutScope::Node);
+    input.plan.effective_node_cuts = schedule::effective_cut_families(
+        &cfg.relaxation.cuts,
+        &prob,
+        &ctx.problems.structure,
+        schedule::CutScope::Node,
+    );
 
     let ws = worker::WorkerState::new(&ctx, clock::WorkerId::MAIN, 0, &cfg).unwrap();
     let slot = Arc::new(Mutex::new(barrier::WorkerSlot::new(ws)));
@@ -1470,4 +1474,91 @@ fn lex_global_work_limit_clamps_level_override_and_blocks_unsettled_advance() {
         solve::StopReason::WorkLimit
     );
     let _ = (l1, inc);
+}
+
+#[test]
+fn single_worker_tree_cuts_ignore_epoch_slice_and_advance_cut_scheduler() {
+    let (prob, lvl, [x, y, z]) = three_var_fractional_problem();
+    let ctx = Arc::new(state::LevelContext::new(
+        Arc::clone(&prob),
+        Arc::clone(&prob),
+        Arc::new(postsolve::Postsolve::identity()),
+        &structure::Structure::new(),
+        lvl,
+        Vec::new(),
+    ));
+    let mut cfg = config::EngineConfig::default();
+    cfg.relaxation.cuts.schedule.node_min_processed = types::NodeCount::new(0).unwrap();
+    cfg.relaxation.cuts.schedule.node_shallow_depth = types::DepthBound::new(2).unwrap();
+    cfg.control.work.slice.epoch_slice = types::PositiveWork::new(1).unwrap();
+    let cfg = Arc::new(cfg);
+
+    let mut shared_state = state::SharedState::new(prob.columns().len(), &cfg);
+    let mut cache = level_state::SharedArcCache::new(&shared_state);
+    cache.refresh_cuts(&shared_state, lvl);
+
+    let root_node = store::NodeRecord::new(
+        store::NodeId::ROOT,
+        None,
+        f64::NEG_INFINITY,
+        0,
+        0,
+        space_node::Lineage::default(),
+        Vec::new(),
+    );
+    let ws = worker::WorkerState::new(&ctx, clock::WorkerId::MAIN, 0, &cfg).unwrap();
+    let mut slot = barrier::WorkerSlot::new(ws);
+
+    let options = schedule::NodeTaskOptions {
+        tree_cuts: schedule::TreeCutDirective::Separate,
+        shallow_sb: schedule::ShallowSbDirective::Disabled,
+        ..schedule::NodeTaskOptions::default()
+    };
+    let effective_node_cuts = schedule::effective_cut_families(
+        &cfg.relaxation.cuts,
+        &prob,
+        &ctx.problems.structure,
+        schedule::CutScope::Node,
+    );
+    let view = barrier::NodeEpochView {
+        env: barrier::EpochEnvView {
+            ctx: &ctx,
+            cfg: &cfg,
+            cancel: None,
+            single_work_remaining: None,
+            concurrency: barrier::EpochConcurrency::Inline,
+        },
+        snapshot: barrier::EpochSnapshotView {
+            committed_mem_bytes: 0,
+            metrics: &shared_state.metrics,
+            incumbent_bound: None,
+            incumbent_values: None,
+            pseudocosts: &shared_state.tree.pseudocosts,
+            conflict_clauses: &shared_state.cuts.conflict_clauses,
+            global_fixings: &shared_state.tree.global_fixings,
+            root_primals: None,
+        },
+        cuts: barrier::EpochCutView {
+            pool: &cache.cuts.cut_pool,
+            cut_scheduler: &shared_state.cuts.cut_scheduler,
+            shared: &cache.cuts.shared_cuts,
+            rev: cache.cuts.cuts_rev,
+            effective_node_cuts,
+        },
+        policy: barrier::EpochPolicyView {
+            allow_shallow_sb: schedule::ShallowSbDirective::Disabled,
+            heur_mgr: &heuristics::HeuristicManager::new(),
+            dive_strategy: dive::DiveStrategy::Fractional,
+            #[cfg(feature = "vipr")]
+            vipr_snapshot: None,
+        },
+    };
+    let res = node_tasks::process_node_in_epoch(&mut slot, root_node, options, &view).unwrap();
+    shared_state.commit_epoch_barrier(vec![res.output], &ctx, &cfg);
+    let stats = shared_state.cuts.cut_scheduler.epoch_stats();
+    assert!(
+        stats.total_generated >= 1 && stats.total_applied >= 1,
+        "single-worker node must run tree cuts despite epoch_slice=1 and advance cut_scheduler: {stats:?}"
+    );
+    let _ = (x, y, z);
 }

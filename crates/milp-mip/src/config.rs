@@ -64,6 +64,18 @@ pub struct CutScheduleConfig {
     pub node_max_depth: types::DepthBound,
     /// Minimum processed nodes before tree-node cuts engage.
     pub node_min_processed: types::NodeCount,
+    /// Maximum shallow depth receiving unconditional single-worker tree cuts (`0` disables, default `0`).
+    pub node_shallow_depth: types::DepthBound,
+    /// Maximum shallow depth receiving unconditional parallel tree cuts (`0` disables, default `0`).
+    pub node_parallel_shallow_depth: types::DepthBound,
+    /// Periodic depth stride for tree-node cut separation beyond the LP slice cap (`0` disables deep strides, default `0`).
+    pub node_depth_stride: types::DepthBound,
+    /// Depth multiplier extending epoch tree-cut eligibility beyond `node_max_depth` (default `2`).
+    pub node_epoch_depth_factor: types::ScaleMultiple,
+    /// Periodic depth stride in the extended `[node_max_depth + 1, node_max_depth * factor]` band (default `4`).
+    pub node_epoch_depth_stride: types::DepthBound,
+    /// Denominator bounding cumulative tree-cut work as `lp_ref / denom + floor` (default `3`).
+    pub node_work_share_denom: types::PositiveCapacity,
 }
 
 /// Cutting-plane work budgets and Gomory pass limits.
@@ -278,7 +290,7 @@ pub struct PumpFlipsConfig {
     pub max: types::CapacityCount,
 }
 
-/// Root feasibility pump mode, trigger stage, and perturbation limits.
+/// Root feasibility pump mode and perturbation limits.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -286,8 +298,6 @@ pub struct PumpFlipsConfig {
 pub struct PumpConfig {
     /// Operating mode of the root feasibility pump.
     pub mode: types::PumpMode,
-    /// Stage at which the root feasibility pump triggers.
-    pub seat: types::PumpSeat,
     /// Projection round and work limits.
     pub bounds: PumpBoundsConfig,
     /// Cycle-stall random flip bounds.
@@ -354,7 +364,7 @@ pub struct HeurCooldownConfig {
     pub neighborhood: HeurNeighborhoodCooldowns,
 }
 
-/// Backoff pacing and LP-free tail repair settings.
+/// Backoff pacing, root/deferred heuristic phase caps, and LP-free tail repair settings.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -366,6 +376,26 @@ pub struct HeurPaceConfig {
     pub lp_floor: types::PositiveWork,
     /// Whether Breakout violation repair is enabled.
     pub breakout_enabled: types::FeatureSwitch,
+    /// Minimum root heuristic phase budget (and sequential role floor) with an incumbent (default `1_048_576`).
+    pub root_inc_floor: types::WorkUnits,
+    /// Minimum root heuristic phase budget without an incumbent (default `2_097_152`).
+    pub root_no_inc_floor: types::WorkUnits,
+    /// Maximum single-worker root heuristic phase budget (default `8_388_608`).
+    pub root_phase_max: types::WorkUnits,
+    /// Root LP work multiplier scaling root heuristic budget without an incumbent (default `4`).
+    pub root_no_inc_lp_factor: types::WorkFactor,
+    /// Maximum aggregate parallel root heuristic phase budget with an incumbent (default `4_194_304`).
+    pub root_parallel_inc_max: types::WorkUnits,
+    /// Minimum per-worker budget floor for parallel root heuristics with an incumbent (default `262_144`).
+    pub root_parallel_worker_floor: types::WorkUnits,
+    /// Minimum budget for deferred post-LP root pump and sprint heuristics (default `524_288`).
+    pub deferred_root_floor: types::WorkUnits,
+    /// Maximum budget for deferred post-LP root pump and sprint heuristics (default `2_097_152`).
+    pub deferred_root_max: types::WorkUnits,
+    /// Root LP work threshold at or above which deferred post-LP root heuristics skip (default `131_072`).
+    pub deferred_root_lp_cap: types::WorkUnits,
+    /// Root LP work multiplier scaling deferred post-LP root heuristic budget (default `2`).
+    pub deferred_root_lp_factor: types::WorkFactor,
 }
 
 /// Periodic tree-stage RENS execution limits.

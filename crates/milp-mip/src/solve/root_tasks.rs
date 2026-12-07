@@ -1,4 +1,13 @@
 //! Worker-slot root heuristic execution tasks (sprint, pump, dive, RENS, and rounding).
+//!
+//! # References
+//!
+//! - Timo Berthold (2006). Primal heuristics for mixed integer programs. Diploma thesis,
+//!   Technische Universität Berlin.
+//! - Tobias Achterberg (2007). Constraint Integer Programming. PhD thesis, Technische Universität
+//!   Berlin. Published by Cuvillier, Göttingen, 2009.
+//! - Matteo Fischetti, Fred Glover, Andrea Lodi (2005). The feasibility pump. Mathematical
+//!   Programming 104(1):91-104.
 
 use milp_core::{clock, domain};
 use milp_lp::basis;
@@ -130,7 +139,7 @@ fn run_root_sprint_role(
         spent: u64,
         outcome: heuristics::HeuristicOutcome,
     }
-    let before = slot.state.runtime.clock.spent_raw();
+    let clock_mark = metrics::HeurClockMark::start(&slot.state.runtime.clock);
     let mut pass_events: Vec<SprintPassEvent> = Vec::new();
     let sprint_out = {
         let cap = cap_with_phase(ctx.single_rem.unwrap_or(u64::MAX / 2), ctx.phase_budget);
@@ -166,11 +175,11 @@ fn run_root_sprint_role(
         wl_frame.finish();
         out
     };
-    let spent = slot.state.runtime.clock.spent_raw().saturating_sub(before);
+    let (spent, lp_spent) = clock_mark.finish(&slot.state.runtime.clock);
     slot.state
         .pending
         .metrics
-        .record_heur_lp(metrics::Phase::RootHeuristics, spent);
+        .record_heur_split(metrics::Phase::RootHeuristics, spent, lp_spent);
     for ev in pass_events {
         record_slot_heur_delta(&mut slot.heur_delta, ev.hid, ev.spent, lp_raw, ev.outcome);
     }
@@ -238,6 +247,7 @@ fn run_root_pump_role(
         ),
         ctx.phase_budget,
     );
+    let clock_mark = metrics::HeurClockMark::start(&slot.state.runtime.clock);
     let mut limit_frame = slot
         .state
         .runtime
@@ -245,12 +255,13 @@ fn run_root_pump_role(
         .push_frame(ctx.single_rem.unwrap_or(u64::MAX / 2));
     let mut frame = limit_frame.push_frame(budget);
     let pump_out = pump::FeasibilityPump::new().run(&preq, &mut slot.state.runtime.rng, &mut frame);
-    let spent = frame.finish();
+    let _ = frame.finish();
     let _ = limit_frame.finish();
+    let (spent, lp_spent) = clock_mark.finish(&slot.state.runtime.clock);
     slot.state
         .pending
         .metrics
-        .record_heur_lp(metrics::Phase::RootHeuristics, spent);
+        .record_heur_split(metrics::Phase::RootHeuristics, spent, lp_spent);
 
     let produced = if matches!(pump_out, dive::DiveOutcome::Candidate(_)) {
         CandidateEmission::Produced
@@ -342,6 +353,7 @@ fn run_root_dive_role(
         ),
         ctx.phase_budget,
     );
+    let clock_mark = metrics::HeurClockMark::start(&slot.state.runtime.clock);
     let mut limit_frame = slot
         .state
         .runtime
@@ -354,12 +366,13 @@ fn run_root_dive_role(
         Some(ctx.parent_basis),
         &mut frame,
     );
-    let spent = frame.finish();
+    let _ = frame.finish();
     let _ = limit_frame.finish();
+    let (spent, lp_spent) = clock_mark.finish(&slot.state.runtime.clock);
     slot.state
         .pending
         .metrics
-        .record_heur_lp(metrics::Phase::RootHeuristics, spent);
+        .record_heur_split(metrics::Phase::RootHeuristics, spent, lp_spent);
 
     let produced = if matches!(dive_out, dive::DiveOutcome::Candidate(_)) {
         CandidateEmission::Produced
@@ -456,6 +469,7 @@ fn run_root_rens_role(
             .get(),
         ctx.cutoff,
     );
+    let clock_mark = metrics::HeurClockMark::start(&slot.state.runtime.clock);
     let mut limit_frame = slot
         .state
         .runtime
@@ -476,10 +490,11 @@ fn run_root_rens_role(
         | submip::SubMipStepOutcome::Cancelled { spent_raw }
         | submip::SubMipStepOutcome::Yielded { spent_raw } => spent_raw,
     };
+    let (_, lp_spent) = clock_mark.finish(&slot.state.runtime.clock);
     slot.state
         .pending
         .metrics
-        .record_heur_lp(metrics::Phase::SubMip, spent);
+        .record_heur_split(metrics::Phase::SubMip, spent, lp_spent);
     let mut found = None;
     let mut eval_spent = 0_u64;
     if let submip::SubMipStepOutcome::Found { point: pt, .. } = step_out {

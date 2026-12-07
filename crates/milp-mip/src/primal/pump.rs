@@ -5,6 +5,8 @@
 //!
 //! - Matteo Fischetti, Fred Glover, Andrea Lodi (2005). The feasibility pump. Mathematical
 //!   Programming 104(1):91-104.
+//! - Tobias Achterberg, Timo Berthold (2007). Improving the feasibility pump. Discrete
+//!   Optimization 4(1):77-86.
 //! - Matteo Fischetti, Domenico Salvagnin (2009). Feasibility pump 2.0. Mathematical Programming
 //!   Computation 1(2-3):201-222.
 
@@ -164,6 +166,10 @@ impl FeasibilityPump {
                     .solve_steered_primals(INITIAL_LP_PIVOTS, frame.clock_mut(), cancel)
                     .ok()
                     .flatten()
+                    .map(|mut v| {
+                        v.truncate(base.num_orig_cols);
+                        v
+                    })
             }) {
                 Some(v) => v,
                 None => match pump_lp::solve_initial_relaxation(
@@ -338,8 +344,7 @@ impl FeasibilityPump {
                     history.remove(0);
                 }
 
-                // Solve projection LP toward `rounded`, reusing warm persistent `base_pump_lp`
-                // whenever all active projection targets sit at column bounds.
+                // Solve projection LP toward `rounded` in place on persistent `base_pump_lp`.
                 let proj = pump_lp::ProjectionSpec {
                     problem,
                     boxes: &boxes,
@@ -476,6 +481,45 @@ mod tests {
         let mut p_frame = clk.push_frame(100_000);
         let preq = pump::PumpRequest::new(&problem, &store, level::Id::new(0), &cfg.search.dive)
             .with_seed(Some(&[0.5, 0.5]));
+        let p_out = pump::FeasibilityPump::new().run(&preq, &mut rng, &mut p_frame);
+        assert!(matches!(p_out, dive::DiveOutcome::Candidate(_)));
+    }
+
+    #[test]
+    fn feasibility_pump_handles_general_integer_interior_targets() {
+        let mut b = builder::Builder::new();
+        let x = b
+            .add_column(column::Column::bounded(0, 3, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let y = b
+            .add_column(column::Column::bounded(0, 3, column::Integrality::Integer).unwrap())
+            .unwrap();
+        b.add_row(row::Row::at_least(
+            vec![(x, 2), (y, 2)],
+            5,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        let obj = b.objective(vec![(x, 1), (y, 1)]).unwrap();
+        b.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let problem = b.build();
+
+        let store = structure::Structure::new();
+        let cfg = config::EngineConfig::default();
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut rng = clock::DeterministicRng::new(11, 0, 0, clock::WorkerId::MAIN);
+        let mut p_frame = clk.push_frame(200_000);
+        // Seed rounds to interior targets [1, 1], exercising in-place interior distance updates.
+        let preq = pump::PumpRequest::new(&problem, &store, level::Id::new(0), &cfg.search.dive)
+            .with_seed(Some(&[1.4, 1.4]));
         let p_out = pump::FeasibilityPump::new().run(&preq, &mut rng, &mut p_frame);
         assert!(matches!(p_out, dive::DiveOutcome::Candidate(_)));
     }

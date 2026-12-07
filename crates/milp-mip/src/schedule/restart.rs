@@ -218,7 +218,12 @@ pub fn execute_restart(
                 .node_store
                 .apply_restart(scope, &cfg.control.memory, inc_bound.as_ref());
             shared.tree.global_fixings.clear();
-            shared.cuts.cut_pool = pool::CutPool::new();
+            shared.cuts.cut_pool =
+                pool::CutPool::new().with_proof_retention(if cfg.runtime.certified.is_on() {
+                    pool::ProofRetention::ArchiveOnEvict
+                } else {
+                    pool::ProofRetention::LiveOnly
+                });
             shared.cuts.conflict_clauses = conflict::ConflictClauseStore::new(
                 usize::try_from(cfg.search.conflict.limits.max_clauses.get())
                     .unwrap_or(conflict::DEFAULT_MAX_CLAUSES),

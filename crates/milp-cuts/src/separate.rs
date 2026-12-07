@@ -4,6 +4,13 @@
 //! [`lp_view::BoundSides`], and [`structure::Structure`] inputs, constructing validated
 //! [`cut::Cut`] instances backed by exact `i128` arithmetic and self-contained [`cut::CutProof`]
 //! metadata.
+//!
+//! # References
+//!
+//! - Tobias Achterberg (2007). Constraint Integer Programming. PhD thesis, Technische Universität
+//!   Berlin. Published by Cuvillier, Göttingen, 2009.
+//! - Hugues Marchand, Laurence A. Wolsey (2001). Aggregation and mixed integer rounding to solve
+//!   MIPs. Operations Research 49(3):363-371.
 
 pub mod cglp;
 mod cglp_solve;
@@ -18,6 +25,7 @@ pub mod mir;
 pub mod strong_cg;
 pub mod zerohalf;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use milp_core::domain;
@@ -298,6 +306,100 @@ pub(crate) fn join_validity(
     match lineage {
         Some(lin) => left.join_along(right, lin),
         None => left.join(right),
+    }
+}
+
+/// Precomputed immutable canonical row-term templates for [`model_row::Origin::Model`] rows.
+///
+/// Built once per problem/level so cutting-plane rounds instantiate [`BaseInequality`] vectors by
+/// pairing the cached `Arc` terms with active exact `row_sides` bounds without rebuilding term
+/// maps per round.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BaseCache {
+    templates: Vec<BaseTemplate>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BaseTemplate {
+    row_id: model_row::Id,
+    upper_terms: Option<Arc<[(model_col::Id, i128)]>>,
+    lower_terms: Option<Arc<[(model_col::Id, i128)]>>,
+}
+
+impl BaseCache {
+    /// Precomputes canonical `Upper`/`Lower` derivation templates for all [`model_row::Origin::Model`]
+    /// rows in `problem`.
+    #[must_use]
+    pub fn from_problem(problem: &problem::MipProblem) -> Self {
+        let mut templates = Vec::with_capacity(problem.rows().len());
+        for (row_id, listed) in problem.rows().iter() {
+            if !matches!(listed.origin(), model_row::Origin::Model(_)) {
+                continue;
+            }
+            let upper_terms = if matches!(listed.domain_range(), domain::Range::AtLeast(_)) {
+                None
+            } else {
+                exact::Derivation::canonical_row_terms(problem, row_id, domain::Side::Upper)
+                    .filter(|t| !t.is_empty())
+            };
+            let lower_terms = if matches!(listed.domain_range(), domain::Range::AtMost(_)) {
+                None
+            } else {
+                exact::Derivation::canonical_row_terms(problem, row_id, domain::Side::Lower)
+                    .filter(|t| !t.is_empty())
+            };
+            if upper_terms.is_some() || lower_terms.is_some() {
+                templates.push(BaseTemplate {
+                    row_id,
+                    upper_terms,
+                    lower_terms,
+                });
+            }
+        }
+
+        Self { templates }
+    }
+
+    /// Instantiates active [`BaseInequality`] entries against exact `row_sides` bounds in `O(rows)`
+    /// without reallocating term slices.
+    #[must_use]
+    pub fn collect(
+        &self,
+        row_sides: &[lp_view::BoundSides],
+        base_validity: validity::Validity,
+    ) -> Vec<BaseInequality> {
+        let mut bases = Vec::with_capacity(self.templates.len());
+        for tpl in &self.templates {
+            let Some(&sides) = row_sides.get(tpl.row_id.slot()) else {
+                continue;
+            };
+            if let Some(ref terms) = tpl.upper_terms
+                && let Some(val) = sides.exact_upper()
+            {
+                let deriv =
+                    exact::Derivation::from_cached_terms(Arc::clone(terms), i128::from(val));
+                let premise = cut::RowPremise::problem(tpl.row_id, domain::Side::Upper, 1, val);
+                bases.push(BaseInequality {
+                    derivation: deriv,
+                    rows: vec![(premise, 1)],
+                    validity: base_validity,
+                });
+            }
+            if let Some(ref terms) = tpl.lower_terms
+                && let Some(val) = sides.exact_lower()
+                && let Some(neg_val) = i128::from(val).checked_neg()
+            {
+                let deriv = exact::Derivation::from_cached_terms(Arc::clone(terms), neg_val);
+                let premise = cut::RowPremise::problem(tpl.row_id, domain::Side::Lower, 1, val);
+                bases.push(BaseInequality {
+                    derivation: deriv,
+                    rows: vec![(premise, 1)],
+                    validity: base_validity,
+                });
+            }
+        }
+
+        bases
     }
 }
 

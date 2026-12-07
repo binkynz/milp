@@ -11,6 +11,14 @@
 //!
 //! - Tobias Achterberg, Daniel Junglas, Roland Wunderling (2012). Deterministic parallelization
 //!   through atomic task computation. US Patent 8,601,486 B2.
+//! - Timo Berthold (2006). Primal heuristics for mixed integer programs. Diploma thesis,
+//!   Technische Universität Berlin.
+//! - Tobias Achterberg (2007). Constraint Integer Programming. PhD thesis, Technische Universität
+//!   Berlin. Published by Cuvillier, Göttingen, 2009.
+//! - Emilie Danna, Edward Rothberg, Claude Le Pape (2005). Exploring relaxation induced
+//!   neighborhoods to improve MIP solutions. Mathematical Programming 102(1):71-90.
+//! - Gregor Hendel (2022). Adaptive large neighborhood search for mixed integer programming.
+//!   Mathematical Programming Computation 14(2):185-221.
 
 pub mod epoch;
 pub mod heuristics;
@@ -23,7 +31,7 @@ use milp_core::space::node as space_node;
 use milp_core::{clock, exec};
 use milp_cuts::cut;
 use milp_exact::number;
-use milp_lp::basis;
+use milp_lp::{basis, structure};
 
 use crate::config;
 use crate::config::types;
@@ -43,7 +51,6 @@ pub(crate) const EARLY_DIVE_NODE_WINDOW: u64 = 256;
 pub(crate) const DUAL_RESET_FAILED_WORK_FLOOR: u64 = 100_000;
 /// Minimum heuristic budget floor cap in raw work units (`4_096`).
 pub(crate) const HEUR_BUDGET_FLOOR_CAP: u64 = 4_096;
-const DEFERRED_ROOT_PHASE_MULT: u64 = 6;
 /// Upper bound on failed-cost proportional heuristic cooldown (`16_000_000`).
 pub(crate) const MAX_FAILED_COST_COOLDOWN_RAW: u64 = 16_000_000;
 
@@ -66,12 +73,6 @@ pub(crate) const PRE_LP_EVAL_PIVOTS: u32 = 8_192;
 
 /// Maximum opening root LP work value used to seed root cut selection (`524_288`).
 pub(crate) const ROOT_CUT_SEED_LP_CAP: u64 = 524_288;
-/// Minimum deterministic per-worker budget floor for parallel root heuristics (`524_288`).
-pub(crate) const PARALLEL_ROOT_WORKER_FLOOR: u64 = 524_288;
-/// Minimum raw work cap allocated to root primal heuristics (`4_194_304`).
-pub(crate) const ROOT_HEUR_PHASE_MIN: u64 = 4_194_304;
-/// Maximum raw work cap allocated to root primal heuristics (`8_388_608`).
-pub(crate) const ROOT_HEUR_PHASE_MAX: u64 = 8_388_608;
 /// Maximum work cap granted to LP-free walk and root sprint/diving heuristics (`2_097_152`).
 pub(crate) const ROOT_WALK_WORK_CAP: u64 = 2_097_152;
 /// Maximum total root LP-free walk budget scaled from root LP work (`4_194_304`).
@@ -264,7 +265,7 @@ pub enum DeferredRootTransition {
 pub struct RootHeurPlan {
     /// Ordered sequence of root heuristic roles for single-worker fallback or parallel fanout.
     pub roles: Vec<RootHeurRole>,
-    /// Phase work budget ceiling granted to dive/pump/sprint stages (`ROOT_HEUR_PHASE_*`).
+    /// Phase work budget ceiling granted to dive/pump/sprint stages (`config::HeurPaceConfig`).
     pub phase_cap: u64,
     /// Early-stop behavior across sequential root roles.
     pub stop_policy: RootHeurStopPolicy,
@@ -482,6 +483,7 @@ pub struct EpochDirectives {
 pub fn effective_cut_families(
     cfg: &config::CutConfig,
     problem: &problem::MipProblem,
+    _structure: &structure::Structure,
     scope: CutScope,
 ) -> u16 {
     if cfg.policy.enabled.is_off() || cfg.policy.family_bits == 0 {
@@ -495,6 +497,7 @@ pub fn effective_cut_families(
         compact_row_limit,
         wide_col_min,
         wide_row_limit,
+        ..
     } = cfg.policy.family_boost
     else {
         return bits;
@@ -572,14 +575,20 @@ pub fn plan_root_heuristics(
         return None;
     }
 
+    let pace = &cfg.search.heur.pace;
+    let had_pre = pre_lp_incumbent == PreLpIncumbentStatus::Present;
     let root_lp_raw = metrics_state
         .phase_raw(metrics::Phase::RootLp)
-        .max(cfg.search.heur.pace.lp_floor.get());
+        .max(pace.lp_floor.get());
+    let no_inc_factor = pace.root_no_inc_lp_factor.get();
+    let floor = if had_pre {
+        pace.root_inc_floor.get()
+    } else {
+        pace.root_no_inc_floor.get()
+    };
     let phase_cap = root_lp_raw
-        .saturating_mul(6)
-        .clamp(ROOT_HEUR_PHASE_MIN, ROOT_HEUR_PHASE_MAX);
-
-    let had_pre = pre_lp_incumbent == PreLpIncumbentStatus::Present;
+        .saturating_mul(no_inc_factor)
+        .clamp(floor, pace.root_phase_max.get());
     let has_dive =
         cfg.search.dive.pass.cadence.period.get() > 0 && cfg.search.dive.pass.budget.get() > 0;
     let has_lp_free =
@@ -610,15 +619,16 @@ pub fn plan_root_heuristics(
                 roles.push(RootHeurRole::Sprint);
             }
         }
+        let deferred_stage = if had_pre || roles.is_empty() {
+            DeferredRootTransition::KeepPending
+        } else {
+            DeferredRootTransition::MarkDone
+        };
         return Some(RootHeurPlan {
             roles,
             phase_cap,
             stop_policy: RootHeurStopPolicy::StopOnImprovement,
-            deferred_stage: if had_pre {
-                DeferredRootTransition::KeepPending
-            } else {
-                DeferredRootTransition::MarkDone
-            },
+            deferred_stage,
         });
     }
 
@@ -645,7 +655,7 @@ pub fn plan_root_heuristics(
     }
 
     let parallel_cap = if had_pre {
-        (phase_cap / 2).min(ROOT_HEUR_PHASE_MIN)
+        (phase_cap / 2).min(pace.root_parallel_inc_max.get())
     } else {
         phase_cap
     };
@@ -659,7 +669,7 @@ pub fn plan_root_heuristics(
 }
 
 /// Plans deferred post-LP root pump and sprint passes once node warmup passes
-/// `DEFERRED_ROOT_MIN_NODES`.
+/// `DEFERRED_ROOT_MIN_NODES`, skipping when an incumbent is already present.
 #[must_use]
 pub fn plan_deferred_root_heuristics(
     cfg: &config::EngineConfig,
@@ -668,30 +678,33 @@ pub fn plan_deferred_root_heuristics(
     incumbent: heuristics::IncumbentPresence,
     root_point: heuristics::RootPointStatus,
 ) -> Option<RootHeurPlan> {
+    let pace = &cfg.search.heur.pace;
     if deferred_root != DeferredRootStage::Pending
         || metrics_state.nodes_processed() < DEFERRED_ROOT_MIN_NODES
+        || incumbent != heuristics::IncumbentPresence::Absent
+        || root_point != heuristics::RootPointStatus::Available
+        || metrics_state.phase_raw(metrics::Phase::RootLp) >= pace.deferred_root_lp_cap.get()
     {
         return None;
     }
 
     let mut roles = Vec::new();
-    if incumbent == heuristics::IncumbentPresence::Absent
-        && root_point == heuristics::RootPointStatus::Available
-    {
-        if cfg.search.dive.pump.mode != types::PumpMode::Off {
-            roles.push(RootHeurRole::Pump);
-        }
-        if cfg.search.dive.sprint.enabled.is_on() {
-            roles.push(RootHeurRole::Sprint);
-        }
+    if cfg.search.dive.pump.mode != types::PumpMode::Off {
+        roles.push(RootHeurRole::Pump);
+    }
+    if cfg.search.dive.sprint.enabled.is_on() {
+        roles.push(RootHeurRole::Sprint);
+    }
+    if roles.is_empty() {
+        return None;
     }
 
     let root_lp_raw = metrics_state
         .phase_raw(metrics::Phase::RootLp)
-        .max(cfg.search.heur.pace.lp_floor.get());
+        .max(pace.lp_floor.get());
     let phase_cap = root_lp_raw
-        .saturating_mul(DEFERRED_ROOT_PHASE_MULT)
-        .clamp(ROOT_HEUR_PHASE_MIN, ROOT_HEUR_PHASE_MAX);
+        .saturating_mul(pace.deferred_root_lp_factor.get())
+        .clamp(pace.deferred_root_floor.get(), pace.deferred_root_max.get());
 
     Some(RootHeurPlan {
         roles,

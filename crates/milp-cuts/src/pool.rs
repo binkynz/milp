@@ -13,6 +13,7 @@ pub(crate) mod selection;
 mod storage;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use milp_core::model::{level as model_level, problem};
 use milp_core::row_origin;
@@ -20,6 +21,18 @@ use milp_core::space::{node as space_node, validity};
 use milp_lp::node::{self as lp_node, view as lp_view};
 
 use crate::{cut, settings};
+
+/// Policy controlling whether [`CutPool`] retains [`cut::CutProof`] values after record eviction.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ProofRetention {
+    /// Move evicted cut proofs into the archive so certified proofs remain resolvable after
+    /// capacity eviction or level drops.
+    #[default]
+    ArchiveOnEvict,
+    /// Retain proofs only inside live pool and local records, freeing evicted proofs immediately.
+    LiveOnly,
+}
 
 /// Lifecycle state of a pooled cutting plane inside [`CutPool`].
 #[non_exhaustive]
@@ -279,6 +292,7 @@ pub struct PoolSelection {
 /// Subtree-local cut store keyed by [`row_origin::LocalRef`].
 #[derive(Clone, Debug, Default)]
 pub struct LocalCutStore {
+    base_offset: u32,
     entries: Vec<storage::LocalEntry>,
     by_direction: BTreeMap<storage::DirectionKey, Vec<row_origin::LocalRef>>,
 }
@@ -290,22 +304,36 @@ impl LocalCutStore {
         Self::default()
     }
 
-    /// Returns the number of stored local cut records.
+    pub(crate) fn forked(base_offset: u32) -> Self {
+        Self {
+            base_offset,
+            entries: Vec::new(),
+            by_direction: BTreeMap::new(),
+        }
+    }
+
+    /// Returns the number of stored local cut records (including any forked base entries).
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        usize::try_from(self.base_offset)
+            .unwrap_or(0)
+            .saturating_add(self.entries.len())
     }
 
     /// Returns `true` if no local cuts are stored.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.base_offset == 0 && self.entries.is_empty()
     }
 
-    /// Returns the stored [`cut::Cut`] for `lref`, if present.
+    /// Returns the stored [`cut::Cut`] for `lref`, if present in this store.
     #[must_use]
     pub fn get(&self, lref: row_origin::LocalRef) -> Option<&cut::Cut> {
-        self.entries.get(lref.slot()).map(|e| &e.cut)
+        let rel = lref
+            .slot()
+            .checked_sub(usize::try_from(self.base_offset).unwrap_or(usize::MAX))?;
+
+        self.entries.get(rel).map(|e| &e.cut)
     }
 
     /// Returns all non-refused local cuts valid at `(level, lineage)` in canonical order.
@@ -315,7 +343,7 @@ impl LocalCutStore {
         level: model_level::Id,
         lineage: &space_node::Lineage,
     ) -> Vec<(row_origin::LocalRef, validity::Validity, &cut::Cut)> {
-        (0_u32..)
+        (self.base_offset..)
             .zip(&self.entries)
             .filter(|(_, entry)| entry.status == storage::LocalEntryStatus::Active)
             .filter_map(|(slot, entry)| {
@@ -342,21 +370,84 @@ impl LocalCutStore {
 /// derivation proof archiving.
 #[derive(Clone, Debug, Default)]
 pub struct CutPool {
-    records: Vec<Option<PoolRecord>>,
+    base: Option<Arc<CutPool>>,
+    base_next_slot: u32,
+    base_overrides: BTreeMap<u32, storage::BaseSlotState>,
+    records: BTreeMap<u32, PoolRecord>,
+    next_slot: u32,
     exact_index: BTreeMap<storage::ExactKey, row_origin::PoolRef>,
     direction_index: BTreeMap<storage::DirectionKey, Vec<row_origin::PoolRef>>,
     local: LocalCutStore,
-    proofs: BTreeMap<row_origin::RowRef, cut::CutProof>,
+    archived_proofs: BTreeMap<row_origin::RowRef, cut::CutProof>,
+    proof_retention: ProofRetention,
     counts: PoolCounts,
     live_records: usize,
     evicted_records: usize,
 }
 
 impl CutPool {
-    /// Creates an empty [`CutPool`].
+    /// Creates an empty [`CutPool`] with [`ProofRetention::ArchiveOnEvict`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configures [`ProofRetention`] on this [`CutPool`].
+    #[must_use]
+    pub const fn with_proof_retention(mut self, retention: ProofRetention) -> Self {
+        self.proof_retention = retention;
+        self
+    }
+
+    /// Updates [`ProofRetention`] in place, dropping archived evicted proofs when switching to
+    /// [`ProofRetention::LiveOnly`].
+    pub fn set_proof_retention(&mut self, retention: ProofRetention) {
+        self.proof_retention = retention;
+        if retention == ProofRetention::LiveOnly {
+            self.archived_proofs.clear();
+        }
+    }
+
+    /// Creates a lightweight copy-on-write worker overlay sharing `base` via `Arc` without
+    /// cloning live records, indices, or proofs.
+    #[must_use]
+    pub fn fork_overlay(base: Arc<Self>) -> Self {
+        if base.base.is_some() {
+            return (*base).clone();
+        }
+        let base_next_slot = base.next_slot;
+        let base_local_len = u32::try_from(base.local.len()).unwrap_or(u32::MAX);
+        let proof_retention = base.proof_retention;
+        let counts = base.counts;
+        let live_records = base.live_records;
+        let evicted_records = base.evicted_records;
+
+        Self {
+            base: Some(base),
+            base_next_slot,
+            base_overrides: BTreeMap::new(),
+            records: BTreeMap::new(),
+            next_slot: base_next_slot,
+            exact_index: BTreeMap::new(),
+            direction_index: BTreeMap::new(),
+            local: LocalCutStore::forked(base_local_len),
+            archived_proofs: BTreeMap::new(),
+            proof_retention,
+            counts,
+            live_records,
+            evicted_records,
+        }
+    }
+
+    /// Returns global `RowRef::Pool` references inherited from `base` whose overlay lifecycle
+    /// became inactive (`Pooled`, `Retired`, `Refused`, or `Evicted`).
+    #[must_use]
+    pub fn parked_base_refs(&self) -> Vec<row_origin::RowRef> {
+        self.base_overrides
+            .iter()
+            .filter(|&(_, ov)| ov.evicted || !ov.life.is_active_in_lp())
+            .map(|(&slot, _)| row_origin::RowRef::Pool(row_origin::PoolRef::new(slot)))
+            .collect()
     }
 
     /// Selects efficacious, distinct, orthogonal cuts valid at `(req.level, req.lineage)`,
@@ -387,6 +478,7 @@ impl CutPool {
         let sel_ctx = selection::SelectionContext {
             problem: req.target.problem,
             bound_sides: req.target.bound_sides,
+            level: req.target.level,
             point: req.target.point,
             config: req.config.selection,
             overrides: req.overrides,
@@ -412,11 +504,7 @@ impl CutPool {
         }
         let mut reoffered = Vec::with_capacity(out.reoffered.len());
         for pref in out.reoffered {
-            if let Some(rec) = self.record_mut(pref) {
-                rec.set_life(CutLife::ActiveInLp);
-                rec.set_lp_age(settings::Age::default());
-                rec.set_pool_age(settings::Age::default());
-                let cut_clone = rec.cut().clone();
+            if let Some(cut_clone) = self.reactivate_pooled(pref) {
                 self.counts.reoffered = self.counts.reoffered.saturating_add(1);
                 reoffered.push(pref);
                 selected.push((row_origin::RowRef::Pool(pref), cut_clone));
@@ -443,16 +531,14 @@ impl CutPool {
         lineage: Option<&space_node::Lineage>,
         round_added: u64,
     ) -> Option<row_origin::RowRef> {
-        let proof = cut.proof().clone();
         if cut.validity().region() != validity::Region::Global {
             let lref = self.local.insert_local(cut, lineage)?;
-            let rref = row_origin::RowRef::Local(lref);
-            self.proofs.entry(rref).or_insert(proof);
             self.counts.committed = self.counts.committed.saturating_add(1);
-            return Some(rref);
+            return Some(row_origin::RowRef::Local(lref));
         }
 
-        let slot = u32::try_from(self.records.len()).ok()?;
+        let slot = self.next_slot;
+        self.next_slot = self.next_slot.checked_add(1)?;
         let pref = row_origin::PoolRef::new(slot);
         let (dir_key, divisor) = storage::DirectionKey::of(cut.terms());
         let exact_key = storage::ExactKey::of_cut(&cut);
@@ -461,15 +547,17 @@ impl CutPool {
         self.check_and_mark_dominated(pref, &dir_key, divisor, &cut);
         self.exact_index.insert(exact_key, pref);
         self.direction_index.entry(dir_key).or_default().push(pref);
-        self.proofs.insert(rref, proof);
-        self.records.push(Some(PoolRecord {
-            cut,
-            divisor,
-            life: CutLife::ActiveInLp,
-            lp_age: settings::Age::default(),
-            pool_age: settings::Age::default(),
-            round_added,
-        }));
+        self.records.insert(
+            slot,
+            PoolRecord {
+                cut,
+                divisor,
+                life: CutLife::ActiveInLp,
+                lp_age: settings::Age::default(),
+                pool_age: settings::Age::default(),
+                round_added,
+            },
+        );
         self.live_records = self.live_records.saturating_add(1);
         self.counts.committed = self.counts.committed.saturating_add(1);
 
@@ -491,14 +579,12 @@ impl CutPool {
     ) -> Option<row_origin::RowRef> {
         if cut.validity().region() == validity::Region::Global {
             let exact_key = storage::ExactKey::of_cut(&cut);
-            if let Some(&existing_pref) = self.exact_index.get(&exact_key)
-                && let Some(rec) = self.record_mut(existing_pref)
-                && rec.cut().validity().reach().covers(cut.validity().reach())
+            if let Some(existing_pref) = self.find_exact(&exact_key)
+                && let Some(meta) = self.slot_meta(existing_pref)
+                && meta.cut.validity().reach().covers(cut.validity().reach())
             {
-                if rec.life() == CutLife::Pooled {
-                    rec.set_life(CutLife::ActiveInLp);
-                    rec.set_lp_age(settings::Age::default());
-                    rec.set_pool_age(settings::Age::default());
+                if meta.life == CutLife::Pooled {
+                    let _ = self.reactivate_pooled(existing_pref);
                 }
                 self.counts.deduplicated = self.counts.deduplicated.saturating_add(1);
                 return Some(row_origin::RowRef::Pool(existing_pref));
@@ -519,18 +605,20 @@ impl CutPool {
             lp_node::CutAppended::Applied(_) => {
                 self.counts.appended = self.counts.appended.saturating_add(1);
                 if let row_origin::RowRef::Pool(pref) = row_ref
-                    && let Some(rec) = self.record_mut(pref)
                     && sticky == StickyMode::Sticky
+                    && let Some(meta) = self.slot_meta(pref)
                 {
-                    rec.set_life(CutLife::Sticky);
+                    let (lp_age, pool_age) = (meta.lp_age, meta.pool_age);
+                    self.set_slot_state(pref, CutLife::Sticky, lp_age, pool_age);
                 }
             }
             lp_node::CutAppended::Refused | _ => {
                 self.counts.refused = self.counts.refused.saturating_add(1);
                 match row_ref {
                     row_origin::RowRef::Pool(pref) => {
-                        if let Some(rec) = self.record_mut(pref) {
-                            rec.set_life(CutLife::Refused);
+                        if let Some(meta) = self.slot_meta(pref) {
+                            let (lp_age, pool_age) = (meta.lp_age, meta.pool_age);
+                            self.set_slot_state(pref, CutLife::Refused, lp_age, pool_age);
                         }
                     }
                     row_origin::RowRef::Local(lref) => {
@@ -608,28 +696,27 @@ impl CutPool {
         active_only: bool,
     ) -> Vec<(row_origin::RowRef, &cut::Cut)> {
         let mut out = Vec::new();
-        for (slot, entry) in self.records_iter() {
-            let Some(rec) = entry else {
-                continue;
-            };
+        for (pref, meta) in self.live_records_iter() {
             let life_ok = if active_only {
                 matches!(
-                    rec.life(),
+                    meta.life,
                     CutLife::ActiveInLp | CutLife::Dominated | CutLife::Sticky
                 )
             } else {
-                rec.life() != CutLife::Refused
-                    && rec.life() != CutLife::Retired
-                    && rec.life() != CutLife::Evicted
+                meta.life != CutLife::Refused
+                    && meta.life != CutLife::Retired
+                    && meta.life != CutLife::Evicted
             };
-            if life_ok && purge::is_scope_valid(rec.cut().validity(), level, lineage) {
-                out.push((
-                    row_origin::RowRef::Pool(row_origin::PoolRef::new(slot)),
-                    rec.cut(),
-                ));
+            if life_ok && purge::is_scope_valid(meta.cut.validity(), level, lineage) {
+                out.push((row_origin::RowRef::Pool(pref), meta.cut));
             }
         }
         if let Some(lin) = lineage {
+            if let Some(ref base) = self.base {
+                for (lref, _, cut) in base.local.usable(level, lin) {
+                    out.push((row_origin::RowRef::Local(lref), cut));
+                }
+            }
             for (lref, _, cut) in self.local.usable(level, lin) {
                 out.push((row_origin::RowRef::Local(lref), cut));
             }
@@ -641,20 +728,44 @@ impl CutPool {
     /// Returns the live [`PoolRecord`] for `pref`, or `None` if evicted or out of bounds.
     #[must_use]
     pub fn get(&self, pref: row_origin::PoolRef) -> Option<&PoolRecord> {
-        self.records.get(pref.slot())?.as_ref()
+        if pref.get() < self.base_next_slot {
+            if self
+                .base_overrides
+                .get(&pref.get())
+                .is_some_and(|ov| ov.evicted)
+            {
+                return None;
+            }
+            return self.base.as_ref()?.records.get(&pref.get());
+        }
+
+        self.records.get(&pref.get())
     }
 
     /// Returns the stored local cut for `lref`, if any.
     #[must_use]
     pub fn local_cut(&self, lref: row_origin::LocalRef) -> Option<&cut::Cut> {
+        if lref.slot() < usize::try_from(self.local.base_offset).unwrap_or(0) {
+            return self.base.as_ref()?.local.get(lref);
+        }
+
         self.local.get(lref)
     }
 
     /// Returns the archived [`cut::CutProof`] derivation metadata for `row_ref`, remaining
-    /// available even after the cut itself has been evicted from the pool.
+    /// available even after the cut itself has been evicted from the pool when
+    /// [`ProofRetention::ArchiveOnEvict`] is active.
     #[must_use]
     pub fn proof(&self, row_ref: row_origin::RowRef) -> Option<&cut::CutProof> {
-        self.proofs.get(&row_ref)
+        match row_ref {
+            row_origin::RowRef::Pool(pref) => self
+                .get(pref)
+                .map(|rec| rec.cut().proof())
+                .or_else(|| self.archived_proofs.get(&row_ref))
+                .or_else(|| self.base.as_ref()?.archived_proofs.get(&row_ref)),
+            row_origin::RowRef::Local(lref) => self.local_cut(lref).map(cut::Cut::proof),
+            row_origin::RowRef::Conflict(_) | _ => self.archived_proofs.get(&row_ref),
+        }
     }
 
     /// Returns a reference to the subtree-local cut store.
@@ -681,10 +792,15 @@ impl CutPool {
         self.evicted_records
     }
 
-    /// Returns the total number of archived cut proofs (both live and evicted).
+    /// Returns the total number of stored cut proofs (both live and archived evicted).
     #[must_use]
     pub fn proof_count(&self) -> usize {
-        self.proofs.len()
+        let base_archived = self.base.as_ref().map_or(0, |b| b.archived_proofs.len());
+
+        self.live_records
+            .saturating_add(self.local.len())
+            .saturating_add(self.archived_proofs.len())
+            .saturating_add(base_archived)
     }
 }
 

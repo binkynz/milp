@@ -315,6 +315,15 @@ impl Model {
         row
     }
 
+    // Replaces `objective` coefficients in place on this model copy without altering lineage.
+    pub(crate) fn replace_objective(&mut self, objective: objective::Id, entries: Entries) -> bool {
+        let Some(slot) = self.objectives.get_mut(objective.get() as usize) else {
+            return false;
+        };
+        *slot = entries;
+        true
+    }
+
     // Rows that passed the batch's checks against this model, in order after its last row: the
     // model k appends would leave, with the matrix transposed once.
     pub(crate) fn extend(&mut self, cuts: Vec<cut::Checked>) -> Vec<row::Id> {

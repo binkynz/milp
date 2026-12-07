@@ -1,4 +1,9 @@
 //! Inner incremental violation-walk loop, jump scoring, and variable move mechanics.
+//!
+//! # References
+//!
+//! - Bo Luteberget, Giorgio Sartor (2023). Feasibility jump: An LP-free Lagrangian MIP heuristic.
+//!   Mathematical Programming Computation 15(2):365-388.
 
 use milp_core::model::column;
 use milp_core::space::point;
@@ -51,6 +56,7 @@ fn compute_jump_landing(
     let mut start = 0_i128;
     let mut slope = 0_i128;
     let mut events: Vec<(i128, i128, i128)> = Vec::new();
+    let mut eq_zeros: Vec<(i128, i128)> = Vec::new();
     let mut candidates: Vec<i128> =
         Vec::with_capacity(adj.len().saturating_mul(4).saturating_add(4));
     candidates.extend([least, most, -1, 1]);
@@ -66,6 +72,7 @@ fn compute_jump_landing(
         }
         let w = i128::from(inc_rows.weight_at(r_idx));
         let c = i128::from(coeff);
+        let _ = &mut eq_zeros;
         if c > 0 {
             if let Some(lo) = b.0
                 && let Some(gap) = lo.checked_sub(act)
@@ -131,12 +138,14 @@ fn compute_jump_landing(
     }
 
     events.sort_unstable();
+    eq_zeros.sort_unstable();
     candidates.retain(|&s| s != 0 && least <= s && s <= most);
     candidates.sort_unstable();
     candidates.dedup();
 
-    let mut best: Option<(i128, i128)> = None;
+    let mut best: Option<(i128, i128, i128)> = None;
     let mut next = events.iter().peekable();
+    let mut next_eq = eq_zeros.iter().peekable();
     for shift in candidates {
         while let Some(&(at, begin, rise)) = next.peek().copied() {
             if at > shift {
@@ -146,18 +155,31 @@ fn compute_jump_landing(
             slope = slope.saturating_add(rise);
             next.next();
         }
+        let mut eq_hits = 0_i128;
+        while let Some(&(at, hit)) = next_eq.peek().copied() {
+            if at > shift {
+                break;
+            }
+            if at == shift {
+                eq_hits = eq_hits.saturating_add(hit);
+            }
+            next_eq.next();
+        }
         let summed = start.saturating_add(slope.saturating_mul(shift));
-        let replace = best.is_none_or(|(held, at)| {
+        let replace = best.is_none_or(|(held, best_eq, at)| {
             summed < held
                 || (summed == held
-                    && (shift.abs() < at.abs() || (shift.abs() == at.abs() && shift < at)))
+                    && (eq_hits > best_eq
+                        || (eq_hits == best_eq
+                            && (shift.abs() < at.abs()
+                                || (shift.abs() == at.abs() && shift < at)))))
         });
         if replace {
-            best = Some((summed, shift));
+            best = Some((summed, eq_hits, shift));
         }
     }
 
-    best.map(|(_, shift)| shift)
+    best.map(|(_, _, shift)| shift)
 }
 
 fn landing_score(inc_rows: &row_eval::IncrementalRows, col_slot: usize, shift: i128) -> i128 {

@@ -33,20 +33,16 @@ pub(crate) fn scan_reoffered(
     }
     let mut rows = Vec::new();
     let mut scanned = Vec::new();
-    for (slot, entry) in pool_ref.records_iter() {
-        let Some(record) = entry else {
-            continue;
-        };
-        if !record.life().is_pooled_or_parked() {
+    for (pref, meta) in pool_ref.live_records_iter() {
+        if !meta.life.is_pooled_or_parked() {
             continue;
         }
-        if !structure::is_valid_at(record.cut().validity(), level, lineage) {
+        if !structure::is_valid_at(meta.cut.validity(), level, lineage) {
             continue;
         }
-        let pref = row_origin::PoolRef::new(slot);
-        let eff = record.cut().efficacy(point);
+        let eff = meta.cut.efficacy(point);
         if eff.is_finite() && eff >= min_efficacy {
-            rows.push((pref, record.cut().clone()));
+            rows.push((pref, meta.cut.clone()));
             scanned.push((pref, pool::ScanStatus::Violated));
         } else {
             scanned.push((pref, pool::ScanStatus::Satisfied));
@@ -73,16 +69,17 @@ pub(crate) fn settle_scanned(
             (false, pool::ScanStatus::Violated, settings::PoolAgeTrigger::NotSelected) => true,
             (false, pool::ScanStatus::Violated, settings::PoolAgeTrigger::NotViolated) => false,
         };
-        if let Some(record) = pool_ref.record_mut(pref) {
+        if let Some(meta) = pool_ref.slot_meta(pref) {
             let next_age = if should_age {
-                record.pool_age().older()
+                meta.pool_age.older()
             } else {
                 settings::Age::default()
             };
-            record.set_pool_age(next_age);
             if config.pool_age.is_some_and(|limit| next_age > limit) {
-                record.set_life(pool::CutLife::Retired);
+                pool_ref.set_slot_state(pref, pool::CutLife::Retired, meta.lp_age, next_age);
                 retired.push(pref);
+            } else if next_age != meta.pool_age {
+                pool_ref.set_slot_state(pref, meta.life, meta.lp_age, next_age);
             }
         }
     }
@@ -105,35 +102,43 @@ pub(crate) fn collect_aged_basic(
         return Vec::new();
     };
     let fresh_set: BTreeSet<row_origin::PoolRef> = fresh.iter().copied().collect();
+    let mut age_updates: Vec<(
+        row_origin::PoolRef,
+        pool::CutLife,
+        settings::Age,
+        settings::Age,
+    )> = Vec::new();
     let mut to_park = Vec::new();
 
-    for (slot, entry) in pool_ref.records_iter_mut() {
-        let Some(record) = entry else {
-            continue;
-        };
-        if !record.life().is_active_in_lp() || record.life() == pool::CutLife::Sticky {
+    for (pref, meta) in pool_ref.live_records_iter() {
+        if !meta.life.is_active_in_lp() || meta.life == pool::CutLife::Sticky {
             continue;
         }
-        let pref = row_origin::PoolRef::new(slot);
         let row_ref = row_origin::RowRef::Pool(pref);
         let Some(status) = iterate.cut_status(row_ref) else {
             continue;
         };
         let is_basic = status == basis::VarBasisStatus::Basic;
         let next_lp_age = if is_basic {
-            record.lp_age().older()
+            meta.lp_age.older()
         } else {
             settings::Age::default()
         };
-        record.set_lp_age(next_lp_age);
+        if next_lp_age != meta.lp_age {
+            age_updates.push((pref, meta.life, next_lp_age, meta.pool_age));
+        }
 
         let purge_new =
             is_basic && config.cleanup == settings::CleanupMode::New && fresh_set.contains(&pref);
         let purge_aged = is_basic && config.lp_age.is_some_and(|limit| next_lp_age >= limit);
-        let purge_dominated = record.life() == pool::CutLife::Dominated;
+        let purge_dominated = meta.life == pool::CutLife::Dominated;
         if purge_new || purge_aged || purge_dominated {
             to_park.push(pref);
         }
+    }
+
+    for (pref, life, next_lp_age, pool_age) in age_updates {
+        pool_ref.set_slot_state(pref, life, next_lp_age, pool_age);
     }
 
     to_park
@@ -147,17 +152,25 @@ pub(crate) fn mark_deactivated(
     config: settings::PurgeConfig,
 ) {
     for &pref in refs {
-        let Some(record) = pool_ref.record_mut(pref) else {
+        if pool_ref.slot_meta(pref).is_none() {
             continue;
-        };
+        }
         match config.reoffer {
             settings::ReofferMode::On => {
-                record.set_life(pool::CutLife::Pooled);
-                record.set_lp_age(settings::Age::default());
-                record.set_pool_age(config.start_age);
+                pool_ref.set_slot_state(
+                    pref,
+                    pool::CutLife::Pooled,
+                    settings::Age::default(),
+                    config.start_age,
+                );
             }
             settings::ReofferMode::Off => {
-                record.set_life(pool::CutLife::Retired);
+                pool_ref.set_slot_state(
+                    pref,
+                    pool::CutLife::Retired,
+                    settings::Age::default(),
+                    settings::Age::default(),
+                );
                 pool_ref.evict_record(pref);
             }
         }
@@ -175,16 +188,15 @@ pub(crate) fn enforce_capacity(pool_ref: &mut pool::CutPool, capacity: usize) ->
     }
     let excess = live.saturating_sub(capacity);
     let mut victims: Vec<(u16, u64, row_origin::PoolRef)> = pool_ref
-        .records_iter()
-        .filter_map(|(slot, entry)| {
-            let rec = entry.as_ref()?;
-            if rec.life() == pool::CutLife::Sticky || rec.life().is_active_in_lp() {
+        .live_records_iter()
+        .filter_map(|(pref, meta)| {
+            if meta.life == pool::CutLife::Sticky || meta.life.is_active_in_lp() {
                 return None;
             }
             Some((
-                u16::MAX.saturating_sub(rec.pool_age().get()),
-                rec.round_added(),
-                row_origin::PoolRef::new(slot),
+                u16::MAX.saturating_sub(meta.pool_age.get()),
+                meta.round_added,
+                pref,
             ))
         })
         .collect();
@@ -206,12 +218,9 @@ pub(crate) fn drop_for_level(
     level: model_level::Id,
 ) -> Vec<row_origin::PoolRef> {
     let mut dropped = Vec::new();
-    for (slot, entry) in pool_ref.records_iter() {
-        let Some(rec) = entry else {
-            continue;
-        };
-        if !rec.cut().validity().reach().holds_at(level) {
-            dropped.push(row_origin::PoolRef::new(slot));
+    for (pref, meta) in pool_ref.live_records_iter() {
+        if !meta.cut.validity().reach().holds_at(level) {
+            dropped.push(pref);
         }
     }
     for &pref in &dropped {

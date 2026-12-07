@@ -272,6 +272,44 @@ impl Share {
     }
 }
 
+/// Per-mille weights for multi-metric candidate cut scoring under [`ScoreRule::Weighted`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ScoreWeights {
+    /// Weight on round-normalized Euclidean efficacy (per-mille, default `1_000`).
+    pub efficacy_milli: u16,
+    /// Weight on objective cosine parallelism `|c^T a| / (||c||_2 ||a||_2)` (per-mille, default `150`).
+    pub obj_parallelism_milli: u16,
+    /// Weight on integer-column support share (per-mille, default `150`).
+    pub integral_support_milli: u16,
+    /// Weight on non-bound-pinned movable support share (per-mille, default `100`).
+    pub movable_support_milli: u16,
+}
+
+impl Default for ScoreWeights {
+    fn default() -> Self {
+        Self {
+            efficacy_milli: 1_000,
+            obj_parallelism_milli: 150,
+            integral_support_milli: 150,
+            movable_support_milli: 100,
+        }
+    }
+}
+
+impl ScoreWeights {
+    /// Creates [`ScoreWeights`] with default multi-metric per-mille weights.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            efficacy_milli: 1_000,
+            obj_parallelism_milli: 150,
+            integral_support_milli: 150,
+            movable_support_milli: 100,
+        }
+    }
+}
+
 /// Scoring rule used to rank candidate cuts before parallelism filtering.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -283,6 +321,9 @@ pub enum ScoreRule {
     Integral,
     /// Violation normalized only over coordinates strictly away from tightening bounds.
     Movable,
+    /// Weighted linear combination of normalized efficacy, objective parallelism, integer support,
+    /// and movable support.
+    Weighted(ScoreWeights),
 }
 
 /// Parallelism filtering threshold policy between selected cuts.
@@ -350,6 +391,11 @@ pub struct SelectionConfig {
     pub round_cap: Count,
     /// Maximum total active cuts kept in the pool (`0` means unbounded).
     pub pool_capacity: Count,
+    /// Optional maximum coefficient dynamism (`max |a_j| / min |a_j|`) permitted for a candidate cut.
+    pub max_dynamism: Option<Factor>,
+    /// Optional minimum support-size floor applied to the problem-width cut support cap
+    /// (`max(columns, min_support_cap)`). `None` disables support-cap filtering.
+    pub min_support_cap: Option<Count>,
 }
 
 impl Default for SelectionConfig {
@@ -361,6 +407,8 @@ impl Default for SelectionConfig {
             min_efficacy: const { const_ratio(1, 10_000) },
             round_cap: Count::new(64),
             pool_capacity: Count::new(4_096),
+            max_dynamism: None,
+            min_support_cap: None,
         }
     }
 }

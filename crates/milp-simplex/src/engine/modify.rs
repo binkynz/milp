@@ -6,7 +6,7 @@
 //! - Christian Schulte (1999). Comparing trailing and copying for constraint programming. In Proc. ICLP '99, MIT Press, pp. 275-289.
 
 use crate::engine::{self, run, settings, trail};
-use crate::model::{column, objective, row};
+use crate::model::{self, column, objective, row, term};
 use crate::{bound, dual, slot};
 
 impl engine::Engine {
@@ -105,6 +105,45 @@ impl engine::Engine {
         self.history
             .trail
             .push(trail::Entry::Objective { previous });
+        Ok(())
+    }
+
+    /// Replaces the active objective's coefficients in place while keeping the current basis,
+    /// LU factorization, and steepest-edge weights warm.
+    ///
+    /// Not trailed; advances [`Engine::version`](engine::Engine::version) and invalidates any
+    /// held hot start or prior proof bindings. Fails without mutating state if any column in
+    /// `terms` does not belong to the model.
+    pub fn replace_objective(&mut self, terms: term::Terms) -> Result<(), objective::Error> {
+        let obj_id = self.state.costs().objective();
+        let ncols = self.spec.problem.model().columns();
+        let mut entries = Vec::with_capacity(terms.len());
+        for (col, coeff) in terms.iter() {
+            if col.get() >= ncols {
+                return Err(objective::Error::UnknownColumn(col));
+            }
+            entries.push((slot::Var::from(col), coeff.get()));
+        }
+        let entries = model::Entries::new(entries);
+
+        self.history.continuation = run::Continuation::Fresh;
+        self.dual.conclude(dual::Optimum::Lost);
+        self.history.hot.forget();
+        self.proofs.proof.forget(&mut self.stats.counters);
+        self.history.version = self.history.version.following();
+
+        if !self.spec.problem.replace_objective(obj_id, entries)
+            || !self.state.activate(
+                self.spec.problem.model(),
+                self.spec.problem.scaling(),
+                obj_id,
+            )
+        {
+            return Err(objective::Error::Unknown(obj_id));
+        }
+        self.dual
+            .reprice(&mut self.state, self.spec.problem.scaling())?;
+        self.tally();
         Ok(())
     }
 

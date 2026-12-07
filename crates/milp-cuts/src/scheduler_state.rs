@@ -262,25 +262,9 @@ impl SchedulerTotals {
                 entry.zero_rounds = 0;
                 entry.state = scheduler::FamilyLifecycle::Active;
             } else if ran_work > 0 {
-                entry.zero_rounds = entry.zero_rounds.saturating_add(1);
-                if entry.zero_rounds >= RETIRE_ZERO_ROUNDS {
-                    entry.state = scheduler::FamilyLifecycle::Retired;
-                } else if entry.zero_rounds >= COOLDOWN_ZERO_ROUNDS {
-                    let exp = entry
-                        .zero_rounds
-                        .saturating_sub(COOLDOWN_ZERO_ROUNDS)
-                        .min(MAX_COOLDOWN_EXP);
-                    let rounds_left = 1_u16 << exp;
-                    entry.state = scheduler::FamilyLifecycle::Cooldown { rounds_left };
-                }
+                advance_zero_round(entry, 1);
             } else if let scheduler::FamilyLifecycle::Cooldown { rounds_left } = entry.state {
-                if wake_early || rounds_left <= 1 {
-                    entry.state = scheduler::FamilyLifecycle::Active;
-                } else {
-                    entry.state = scheduler::FamilyLifecycle::Cooldown {
-                        rounds_left: rounds_left.saturating_sub(1),
-                    };
-                }
+                step_cooldown(entry, rounds_left, wake_early);
             }
         }
 
@@ -368,14 +352,29 @@ impl SchedulerTotals {
         family_budgets
     }
 
-    pub(crate) fn merge_workers(&mut self, snapshots: &[scheduler::WorkerCutSnapshot]) {
+    pub(crate) fn merge_workers(
+        &mut self,
+        pressure: &mut LpWorkHistory,
+        snapshots: &[scheduler::WorkerCutSnapshot],
+    ) {
         let mut ordered: Vec<&scheduler::WorkerCutSnapshot> = snapshots.iter().collect();
         ordered.sort_by_key(|snap| snap.worker);
         for snap in ordered {
+            let had_prior_rounds = self.rounds_completed > 0;
             self.nodes_visited = self.nodes_visited.saturating_add(snap.nodes_visited);
             self.rounds_completed = self.rounds_completed.saturating_add(snap.rounds_completed);
             self.total_lp_work = self.total_lp_work.saturating_add(snap.lp_work);
             self.total_cut_work = self.total_cut_work.saturating_add(snap.cut_work);
+            if snap.rounds_completed > 0 && snap.lp_work > 0 {
+                let order = if had_prior_rounds {
+                    RoundOrder::Subsequent
+                } else {
+                    RoundOrder::First
+                };
+                let avg_lp = (snap.lp_work / snap.rounds_completed).max(1);
+                pressure.record_lp(avg_lp, order);
+            }
+            let snap_dual_gain = snap.per_family.iter().any(|d| d.dual_gain_score > 0);
             for (dst, delta) in self.stats.iter_mut().zip(snap.per_family.iter()) {
                 dst.work_spent = dst.work_spent.saturating_add(delta.work_spent);
                 dst.cuts_generated = dst.cuts_generated.saturating_add(delta.cuts_generated);
@@ -384,6 +383,19 @@ impl SchedulerTotals {
                     .efficacy_milli_sum
                     .saturating_add(delta.efficacy_milli_sum);
                 dst.dual_gain_score = dst.dual_gain_score.saturating_add(delta.dual_gain_score);
+                if snap.rounds_completed > 0 {
+                    if delta.cuts_applied > 0 {
+                        dst.zero_rounds = 0;
+                        dst.state = scheduler::FamilyLifecycle::Active;
+                    } else if delta.work_spent > 0 {
+                        let inc = u16::try_from(snap.rounds_completed.min(u64::from(u16::MAX)))
+                            .unwrap_or(1)
+                            .max(1);
+                        advance_zero_round(dst, inc);
+                    } else if let scheduler::FamilyLifecycle::Cooldown { rounds_left } = dst.state {
+                        step_cooldown(dst, rounds_left, snap_dual_gain);
+                    }
+                }
             }
         }
     }
@@ -425,6 +437,27 @@ impl FlushedBaseline {
             rounds: 0,
             lp_work: initial_lp_work,
             cut_work: 0,
+        }
+    }
+
+    pub(crate) fn from_totals(totals: &SchedulerTotals) -> Self {
+        let mut stats = [scheduler::FamilyDelta::new(); cut::SEPARATOR_COUNT];
+        for (dst, cur) in stats.iter_mut().zip(totals.stats.iter()) {
+            *dst = scheduler::FamilyDelta {
+                work_spent: cur.work_spent(),
+                cuts_generated: cur.cuts_generated(),
+                cuts_applied: cur.cuts_applied(),
+                efficacy_milli_sum: cur.efficacy_milli_sum(),
+                dual_gain_score: cur.dual_gain_score(),
+            };
+        }
+
+        Self {
+            stats,
+            nodes: totals.nodes_visited,
+            rounds: totals.rounds_completed,
+            lp_work: totals.total_lp_work,
+            cut_work: totals.total_cut_work,
         }
     }
 
@@ -472,5 +505,29 @@ impl FlushedBaseline {
         self.cut_work = totals.total_cut_work;
 
         snap
+    }
+}
+
+fn advance_zero_round(entry: &mut scheduler::FamilyStats, count: u16) {
+    entry.zero_rounds = entry.zero_rounds.saturating_add(count);
+    if entry.zero_rounds >= RETIRE_ZERO_ROUNDS {
+        entry.state = scheduler::FamilyLifecycle::Retired;
+    } else if entry.zero_rounds >= COOLDOWN_ZERO_ROUNDS {
+        let exp = entry
+            .zero_rounds
+            .saturating_sub(COOLDOWN_ZERO_ROUNDS)
+            .min(MAX_COOLDOWN_EXP);
+        let rounds_left = 1_u16 << exp;
+        entry.state = scheduler::FamilyLifecycle::Cooldown { rounds_left };
+    }
+}
+
+fn step_cooldown(entry: &mut scheduler::FamilyStats, rounds_left: u16, wake_early: bool) {
+    if wake_early || rounds_left <= 1 {
+        entry.state = scheduler::FamilyLifecycle::Active;
+    } else {
+        entry.state = scheduler::FamilyLifecycle::Cooldown {
+            rounds_left: rounds_left.saturating_sub(1),
+        };
     }
 }
