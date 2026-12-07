@@ -17,14 +17,14 @@ use std::sync::{Arc, Mutex};
 use milp_core::{clock, exec, invariant, row_origin};
 use milp_cuts::{cut, pool, scheduler};
 use milp_exact::number;
-use milp_lp::solver as lp_solver;
+use milp_lp::{node as lp_node, solver as lp_solver};
 
 use crate::config;
 use crate::metrics;
 use crate::node::{branch, conflict, probe, pseudocost, reduced_costs, state, store, worker};
 use crate::primal::{dive, submip};
 use crate::schedule::{self, epoch, heuristics};
-use crate::solve::{self, node_tasks, root_tasks};
+use crate::solve::{self, node_tasks, root_tasks, tree_heur};
 #[cfg(feature = "vipr")]
 use crate::vipr::stitch;
 
@@ -400,8 +400,11 @@ pub struct BarrierRunner {
 }
 
 impl BarrierRunner {
-    /// Builds a [`BarrierRunner`] and initializes all [`WorkerSlot`] instances for `ctx` and
-    /// `cfg`.
+    /// Builds a [`BarrierRunner`] and initializes main worker slot `0` for `ctx` and `cfg`.
+    ///
+    /// Additional helper worker slots (`1..num_workers`) are lazily created in parallel on first
+    /// multi-worker dispatch via `ensure_helper_slots`, avoiding eager helper setup
+    /// cost on instances solved at the root.
     pub fn new(
         effective_execution: exec::Execution,
         solve_id: exec::SolveId,
@@ -409,8 +412,7 @@ impl BarrierRunner {
         generation: u16,
         cfg: &config::EngineConfig,
     ) -> Result<Self, solve::SolveError> {
-        let num_workers = effective_execution.workers().as_usize();
-        let slots = build_worker_slots(ctx, num_workers, generation, cfg)?;
+        let slots = build_main_worker_slot(ctx, generation, cfg)?;
 
         Ok(Self {
             effective_execution,
@@ -419,15 +421,66 @@ impl BarrierRunner {
         })
     }
 
-    /// Rebuilds all worker slots after a full root-restart formulation replacement.
+    /// Rebuilds main worker slot `0` after a full root-restart formulation replacement so helper
+    /// slots re-initialize lazily in parallel on the next multi-worker epoch.
     pub fn rebuild_slots(
         &mut self,
         ctx: &Arc<state::LevelContext>,
         generation: u16,
         cfg: &config::EngineConfig,
     ) -> Result<(), solve::SolveError> {
+        self.slots = build_main_worker_slot(ctx, generation, cfg)?;
+
+        Ok(())
+    }
+
+    /// Ensures all helper worker slots `1..num_workers` exist and upgrades [`exec::Execution::Dedicated`]
+    /// to a solve-scoped persistent [`exec::ThreadPool`] on first multi-worker use so subsequent
+    /// epochs reuse OS worker threads across barriers.
+    pub(crate) fn ensure_helper_slots(
+        &mut self,
+        ctx: &Arc<state::LevelContext>,
+        generation: u16,
+        cfg: &Arc<config::EngineConfig>,
+    ) -> Result<(), solve::SolveError> {
         let num_workers = self.num_workers();
-        self.slots = build_worker_slots(ctx, num_workers, generation, cfg)?;
+        if num_workers <= 1 || self.slots.len() >= num_workers {
+            return Ok(());
+        }
+
+        if let exec::Execution::Dedicated(workers) = self.effective_execution
+            && workers.get() > 1
+        {
+            let helper_count = exec::WorkerCount::new(workers.get().saturating_sub(1))?;
+            let pool = exec::ThreadPool::new(
+                exec::ThreadPoolConfig::new(helper_count).with_name_prefix("milp-ded"),
+            )?;
+            self.solve_id = pool.next_solve_id();
+            self.effective_execution = exec::Execution::Pool { pool, workers };
+        }
+
+        let start_idx = self.slots.len();
+        let ctx_arc = Arc::clone(ctx);
+        let cfg_arc = Arc::clone(cfg);
+        let cancel_none: Option<&clock::CancelToken> = None;
+        let raw_results = self.effective_execution.execute_epoch(
+            self.solve_id,
+            cancel_none,
+            move |wid| -> Result<Option<Arc<Mutex<WorkerSlot>>>, lp_node::NodeError> {
+                if wid.index() < start_idx {
+                    return Ok(None);
+                }
+                let ws = worker::WorkerState::new(&ctx_arc, wid, generation, &cfg_arc)?;
+                Ok(Some(Arc::new(Mutex::new(WorkerSlot::new(ws)))))
+            },
+        );
+        let built: Vec<Option<Arc<Mutex<WorkerSlot>>>> = match raw_results {
+            Ok(vec_res) => vec_res.into_iter().collect::<Result<Vec<_>, _>>()?,
+            Err(other) => return Err(solve::SolveError::Exec(other)),
+        };
+        for slot_arc in built.into_iter().skip(start_idx).flatten() {
+            self.slots.push(slot_arc);
+        }
 
         Ok(())
     }
@@ -441,14 +494,15 @@ impl BarrierRunner {
     /// Returns per-worker paused chunked sub-MIP session states.
     #[must_use]
     pub fn paused_submip_states(&self) -> Vec<epoch::PausedSubMipState> {
-        self.slots
-            .iter()
-            .map(|slot_arc| {
-                let has_session = slot_arc
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .submip_session
-                    .is_some();
+        (0..self.num_workers())
+            .map(|w| {
+                let has_session = self.slots.get(w).is_some_and(|slot_arc| {
+                    slot_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .submip_session
+                        .is_some()
+                });
                 if has_session {
                     epoch::PausedSubMipState::Paused
                 } else {
@@ -539,20 +593,14 @@ pub fn execute_worker_task(
     run_task_on_slot(&mut slot, task, input)
 }
 
-fn build_worker_slots(
+fn build_main_worker_slot(
     ctx: &Arc<state::LevelContext>,
-    num_workers: usize,
     generation: u16,
     cfg: &config::EngineConfig,
 ) -> Result<Vec<Arc<Mutex<WorkerSlot>>>, solve::SolveError> {
-    let mut slots = Vec::with_capacity(num_workers);
-    for w in 0..num_workers {
-        let wid = clock::WorkerId::new(u16::try_from(w).unwrap_or(0));
-        let ws = worker::WorkerState::new(ctx, wid, generation, cfg)?;
-        slots.push(Arc::new(Mutex::new(WorkerSlot::new(ws))));
-    }
+    let ws = worker::WorkerState::new(ctx, clock::WorkerId::MAIN, generation, cfg)?;
 
-    Ok(slots)
+    Ok(vec![Arc::new(Mutex::new(WorkerSlot::new(ws)))])
 }
 
 fn run_task_on_slot(
@@ -576,7 +624,7 @@ fn run_task_on_slot(
             root_tasks::run_root_heuristic_task(slot, input, role, context)
         }
         schedule::EpochTask::SubMipChunk { spec, cutoff } => {
-            node_tasks::run_submip_chunk_task(slot, input, spec, cutoff)
+            tree_heur::run_submip_chunk_task(slot, input, spec, cutoff)
         }
         schedule::EpochTask::ProcessNode { node, options } => {
             let view = NodeEpochView::from_epoch_input(input);

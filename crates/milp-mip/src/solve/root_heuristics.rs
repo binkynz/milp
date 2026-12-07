@@ -11,8 +11,8 @@ use milp_lp::solver as lp_solver;
 use crate::metrics;
 use crate::node::{candidate, eval, state};
 use crate::primal::{self, jump, lock_fixing, neighborhood, submip};
-use crate::schedule;
-use crate::solve::{self, barrier, commit, epoch_exec, level_state};
+use crate::schedule::{self, heuristics};
+use crate::solve::{self, barrier, commit, epoch_exec, level_state, root_tasks};
 
 pub(crate) fn run_pre_lp_first_point(
     spec: &solve::LevelSpec,
@@ -221,6 +221,20 @@ pub(crate) fn run_root_heuristics(
     if st.root.primals.is_none() || st.root.warm.basis.is_none() {
         return Ok(());
     }
+    let deferred_slot0 = if runner.num_workers() > 1 && st.shared.state.incumbent.is_none() {
+        run_inline_root_rounding(spec, st, runner, runtime.cancel)?
+    } else {
+        None
+    };
+    if deferred_slot0.is_none() {
+        level_state::emit_progress(spec, st, runtime);
+        if level_state::is_gap_closed(st)
+            || level_state::work_limit_reached(spec, st)
+            || clock::CancelToken::any_cancelled(runtime.cancel)
+        {
+            return Ok(());
+        }
+    }
     let pre_lp_inc = if st.shared.state.incumbent.is_some() {
         schedule::PreLpIncumbentStatus::Present
     } else {
@@ -232,13 +246,69 @@ pub(crate) fn run_root_heuristics(
         runner.num_workers(),
         pre_lp_inc,
     ) else {
+        if let Some(res) = deferred_slot0 {
+            let _ = commit::commit_worker_results(spec, st, vec![res])?;
+        }
         return Ok(());
     };
     if plan.deferred_stage == schedule::DeferredRootTransition::MarkDone {
         st.scheduler.policy.heuristics.deferred_root = schedule::DeferredRootStage::Done;
     }
+    if plan.roles.is_empty() || clock::CancelToken::any_cancelled(runtime.cancel) {
+        if let Some(res) = deferred_slot0 {
+            let _ = commit::commit_worker_results(spec, st, vec![res])?;
+        }
+        return Ok(());
+    }
 
-    dispatch_root_plan(spec, st, runner, &plan, runtime.cancel)
+    dispatch_root_plan_with_slot0(spec, st, runner, &plan, deferred_slot0, runtime.cancel)
+}
+
+fn run_inline_root_rounding(
+    spec: &solve::LevelSpec,
+    st: &mut level_state::LevelState,
+    runner: &mut barrier::BarrierRunner,
+    cancel: Option<&clock::CancelToken>,
+) -> Result<Option<barrier::WorkerEpochResult>, solve::SolveError> {
+    let Some(relaxed) = st.root.primals.as_deref() else {
+        return Ok(None);
+    };
+    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
+    let bounds = primal::active_bounds_vec(&st.shared.ctx.problems.problem, &[]);
+    let eval_view = barrier::EvalHeuristicView {
+        ctx: &st.shared.ctx,
+        cfg: &spec.execution.cfg,
+        incumbent_bound: st.shared.state.incumbent_objective(),
+        node_lp_raw: st.shared.state.metrics.node_lp_raw(),
+        single_rem: None,
+    };
+    let res = {
+        let slot_arc = runner.slots.first().ok_or_else(|| {
+            solve::SolveError::Invariant(invariant::Error::new(&"milp_mip::solve::root_heur::slot"))
+        })?;
+        let mut slot = slot_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.heur_delta = heuristics::HeuristicDelta::new(slot.state.runtime.worker_id);
+        let found = root_tasks::run_root_rounding_with_eval(
+            &mut slot,
+            &eval_view,
+            &st.scheduler.policy.heur_mgr,
+            &st.shared.state.metrics,
+            &bounds,
+            relaxed,
+            cancel_atomic,
+        );
+        let mut out = slot.state.flush_epoch_output();
+        out.incumbent = found;
+        barrier::WorkerEpochResult::empty(out, slot.heur_delta)
+    };
+    if res.output.incumbent.is_some() {
+        let _ = commit::commit_worker_results(spec, st, vec![res])?;
+        return Ok(None);
+    }
+
+    Ok(Some(res))
 }
 
 /// Executes a [`schedule::RootHeurPlan`] sequentially (single worker) or across all workers.
@@ -249,19 +319,42 @@ pub(crate) fn dispatch_root_plan(
     plan: &schedule::RootHeurPlan,
     cancel: Option<&clock::CancelToken>,
 ) -> Result<(), solve::SolveError> {
+    dispatch_root_plan_with_slot0(spec, st, runner, plan, None, cancel)
+}
+
+fn dispatch_root_plan_with_slot0(
+    spec: &solve::LevelSpec,
+    st: &mut level_state::LevelState,
+    runner: &mut barrier::BarrierRunner,
+    plan: &schedule::RootHeurPlan,
+    deferred_slot0: Option<barrier::WorkerEpochResult>,
+    cancel: Option<&clock::CancelToken>,
+) -> Result<(), solve::SolveError> {
     let Some(relaxed) = st.root.primals.clone() else {
+        if let Some(res) = deferred_slot0 {
+            let _ = commit::commit_worker_results(spec, st, vec![res])?;
+        }
         return Ok(());
     };
     let Some(parent_basis) = st.root.warm.basis.clone() else {
+        if let Some(res) = deferred_slot0 {
+            let _ = commit::commit_worker_results(spec, st, vec![res])?;
+        }
         return Ok(());
     };
     if plan.roles.is_empty() {
+        if let Some(res) = deferred_slot0 {
+            let _ = commit::commit_worker_results(spec, st, vec![res])?;
+        }
         return Ok(());
     }
 
     let num_workers = runner.num_workers();
     let lock_scan = schedule::LockScanPolicy::ScanStatic;
     if num_workers == 1 {
+        if let Some(res) = deferred_slot0 {
+            let _ = commit::commit_worker_results(spec, st, vec![res])?;
+        }
         let mut post_lp_improved = false;
         let root_heur_start = st
             .shared
@@ -328,22 +421,36 @@ pub(crate) fn dispatch_root_plan(
         .state
         .incumbent_objective()
         .and_then(|inc| st.shared.ctx.objective.cutoff_config.safe_lp_cutoff(inc));
+    let active_roles = u64::try_from(plan.roles.len().min(num_workers))
+        .unwrap_or(1)
+        .max(1);
+    let per_worker_cap = if st.shared.state.incumbent.is_none() {
+        plan.phase_cap
+    } else {
+        (plan.phase_cap / active_roles).max(schedule::PARALLEL_ROOT_WORKER_FLOOR)
+    };
+    let role_offset = usize::from(deferred_slot0.is_some());
     let tasks: Vec<schedule::EpochTask> = (0..num_workers)
-        .map(|w| match plan.roles.get(w).copied() {
-            Some(role) => schedule::EpochTask::RootHeuristic {
-                role,
-                context: schedule::RootHeurContext {
-                    parent_basis: parent_basis.clone(),
-                    relaxed: relaxed.clone(),
-                    cutoff,
-                    phase_budget: Some(plan.phase_cap),
-                    lock_scan,
+        .map(|w| {
+            match w
+                .checked_sub(role_offset)
+                .and_then(|idx| plan.roles.get(idx).copied())
+            {
+                Some(role) => schedule::EpochTask::RootHeuristic {
+                    role,
+                    context: schedule::RootHeurContext {
+                        parent_basis: parent_basis.clone(),
+                        relaxed: relaxed.clone(),
+                        cutoff,
+                        phase_budget: Some(per_worker_cap),
+                        lock_scan,
+                    },
                 },
-            },
-            None => schedule::EpochTask::Idle,
+                None => schedule::EpochTask::Idle,
+            }
         })
         .collect();
-    let results = epoch_exec::run_epoch_dispatch(
+    let mut results = epoch_exec::run_epoch_dispatch(
         spec,
         st,
         runner,
@@ -354,6 +461,11 @@ pub(crate) fn dispatch_root_plan(
         },
         cancel,
     )?;
+    if let Some(slot0_res) = deferred_slot0
+        && let Some(first) = results.first_mut()
+    {
+        *first = slot0_res;
+    }
     let _ = commit::commit_worker_results(spec, st, results)?;
 
     Ok(())

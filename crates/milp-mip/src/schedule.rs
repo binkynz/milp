@@ -66,6 +66,8 @@ pub(crate) const PRE_LP_EVAL_PIVOTS: u32 = 8_192;
 
 /// Maximum opening root LP work value used to seed root cut selection (`524_288`).
 pub(crate) const ROOT_CUT_SEED_LP_CAP: u64 = 524_288;
+/// Minimum deterministic per-worker budget floor for parallel root heuristics (`524_288`).
+pub(crate) const PARALLEL_ROOT_WORKER_FLOOR: u64 = 524_288;
 /// Minimum raw work cap allocated to root primal heuristics (`4_194_304`).
 pub(crate) const ROOT_HEUR_PHASE_MIN: u64 = 4_194_304;
 /// Maximum raw work cap allocated to root primal heuristics (`8_388_608`).
@@ -577,21 +579,25 @@ pub fn plan_root_heuristics(
         .saturating_mul(6)
         .clamp(ROOT_HEUR_PHASE_MIN, ROOT_HEUR_PHASE_MAX);
 
+    let had_pre = pre_lp_incumbent == PreLpIncumbentStatus::Present;
+    let has_dive =
+        cfg.search.dive.pass.cadence.period.get() > 0 && cfg.search.dive.pass.budget.get() > 0;
+    let has_lp_free =
+        cfg.search.dive.lp_free.rapid.is_on() || cfg.search.dive.lp_free.lp_jump.is_on();
+    let has_rens = cfg.search.heur.submip.rins.enabled.is_on();
+
     if num_workers <= 1 {
-        let had_pre = pre_lp_incumbent == PreLpIncumbentStatus::Present;
         let mut roles = vec![RootHeurRole::Rounding];
-        if had_pre && cfg.search.heur.submip.rins.enabled.is_on() {
+        if had_pre && has_rens {
             roles.push(RootHeurRole::Rens);
         }
-        if !had_pre
-            && (cfg.search.dive.lp_free.rapid.is_on() || cfg.search.dive.lp_free.lp_jump.is_on())
-        {
+        if !had_pre && has_lp_free {
             roles.push(RootHeurRole::LpFreeWalk);
         }
-        if !had_pre && cfg.search.heur.submip.rins.enabled.is_on() {
+        if !had_pre && has_rens {
             roles.push(RootHeurRole::Rens);
         }
-        if cfg.search.dive.pass.cadence.period.get() > 0 && cfg.search.dive.pass.budget.get() > 0 {
+        if has_dive {
             roles.push(RootHeurRole::Dive(dive::DiveStrategy::Fractional));
             roles.push(RootHeurRole::Dive(dive::DiveStrategy::Coefficient));
             roles.push(RootHeurRole::Dive(dive::DiveStrategy::VectorLength));
@@ -616,67 +622,37 @@ pub fn plan_root_heuristics(
         });
     }
 
-    let strategies = [
-        dive::DiveStrategy::Fractional,
-        dive::DiveStrategy::Coefficient,
-        dive::DiveStrategy::VectorLength,
-        dive::DiveStrategy::Guided,
-    ];
-    let has_dive =
-        cfg.search.dive.pass.cadence.period.get() > 0 && cfg.search.dive.pass.budget.get() > 0;
-    let has_lp_free =
-        cfg.search.dive.lp_free.rapid.is_on() || cfg.search.dive.lp_free.lp_jump.is_on();
     let mut roles = Vec::with_capacity(num_workers);
-    for w in 0..num_workers {
-        let role = match w {
-            0 => RootHeurRole::Rounding,
-            1 => {
-                if has_lp_free {
-                    RootHeurRole::LpFreeWalk
-                } else if has_dive {
-                    RootHeurRole::Dive(dive::DiveStrategy::Fractional)
-                } else {
-                    RootHeurRole::Rounding
-                }
-            }
-            2 => {
-                if cfg.search.heur.submip.rins.enabled.is_on() {
-                    RootHeurRole::Rens
-                } else if has_dive {
-                    RootHeurRole::Dive(dive::DiveStrategy::Coefficient)
-                } else if has_lp_free {
-                    RootHeurRole::LpFreeWalk
-                } else {
-                    RootHeurRole::Rounding
-                }
-            }
-            3 => {
-                if has_dive {
-                    RootHeurRole::Dive(dive::DiveStrategy::Fractional)
-                } else if has_lp_free {
-                    RootHeurRole::LpFreeWalk
-                } else {
-                    RootHeurRole::Rounding
-                }
-            }
-            idx => {
-                let strat = strategies
-                    .get((idx - 4) % strategies.len())
-                    .copied()
-                    .unwrap_or(dive::DiveStrategy::Fractional);
-                if has_dive {
-                    RootHeurRole::Dive(strat)
-                } else {
-                    RootHeurRole::Rounding
-                }
-            }
-        };
-        roles.push(role);
+    if !had_pre && has_lp_free {
+        roles.push(RootHeurRole::LpFreeWalk);
     }
+    if has_rens && roles.len() < num_workers {
+        roles.push(RootHeurRole::Rens);
+    }
+    if has_dive {
+        let strategies = [
+            dive::DiveStrategy::Fractional,
+            dive::DiveStrategy::Coefficient,
+            dive::DiveStrategy::VectorLength,
+            dive::DiveStrategy::Guided,
+        ];
+        for strat in strategies {
+            if roles.len() >= num_workers {
+                break;
+            }
+            roles.push(RootHeurRole::Dive(strat));
+        }
+    }
+
+    let parallel_cap = if had_pre {
+        (phase_cap / 2).min(ROOT_HEUR_PHASE_MIN)
+    } else {
+        phase_cap
+    };
 
     Some(RootHeurPlan {
         roles,
-        phase_cap,
+        phase_cap: parallel_cap,
         stop_policy: RootHeurStopPolicy::RunAllWorkers,
         deferred_stage: DeferredRootTransition::KeepPending,
     })

@@ -76,8 +76,12 @@ pub(crate) const NODE_PATH_OP_WEIGHT: u64 = 6;
 pub(crate) const NODE_SPAWN_OP_WEIGHT: u64 = 4;
 /// Simplex pivot increment per step inside interruptible node LP chunk loops.
 pub(crate) const NODE_LP_STEP_PIVOTS: u32 = 512;
-/// Maximum simplex pivots permitted per node LP solve inside multi-worker epochs.
-pub(crate) const PARALLEL_CHUNK_MAX_PIVOTS: u32 = 2_500;
+/// Maximum simplex pivots permitted per node LP solve inside multi-worker epochs once an incumbent exists.
+pub(crate) const PARALLEL_CHUNK_MAX_PIVOTS: u32 = 10_000;
+/// Maximum simplex pivots permitted per node LP solve inside pre-incumbent multi-worker epochs.
+pub(crate) const PARALLEL_CHUNK_MAX_PIVOTS_NO_INC: u32 = 2_500;
+/// Multiplier applied to `epoch_slice` for parallel LP chunking and local-subtree batching.
+pub(crate) const PARALLEL_SLICE_MULTIPLIER: u64 = 16;
 
 /// Errors raised while processing a single search-tree node relaxation or separation step.
 #[non_exhaustive]
@@ -679,7 +683,12 @@ fn solve_node_lp_relaxation(
 ) -> Result<NodeLpStep, NodeStepError> {
     let max_pivots = spec.cfg.relaxation.lp.pivots.max_node_pivots.get();
     let chunk_pivots = if spec.shared.topology == ExecutionTopology::Parallel {
-        max_pivots.min(PARALLEL_CHUNK_MAX_PIVOTS)
+        let cap = if spec.shared.incumbent_bound.is_some() {
+            PARALLEL_CHUNK_MAX_PIVOTS
+        } else {
+            PARALLEL_CHUNK_MAX_PIVOTS_NO_INC
+        };
+        max_pivots.min(cap)
     } else {
         max_pivots
     };
@@ -704,7 +713,7 @@ fn solve_node_lp_relaxation(
         });
     }
 
-    let slice_cap = spec.cfg.control.work.slice.epoch_slice.get();
+    let slice_cap = effective_lp_slice_cap(spec);
     let mut pivots_rem = chunk_pivots;
     let mut budget_outcome = WorkBudgetOutcome::WithinLimit;
     let lp_before = worker.runtime.clock.spent_raw();
@@ -757,6 +766,16 @@ fn solve_node_lp_relaxation(
     })
 }
 
+fn effective_lp_slice_cap(spec: &NodeRunSpec<'_>) -> u64 {
+    let base = spec.cfg.control.work.slice.epoch_slice.get();
+    match spec.shared.topology {
+        ExecutionTopology::Parallel if spec.shared.incumbent_bound.is_some() => {
+            base.saturating_mul(PARALLEL_SLICE_MULTIPLIER)
+        }
+        ExecutionTopology::Parallel | ExecutionTopology::SingleWorker => base,
+    }
+}
+
 struct UnsolvedNodeStatus {
     epoch_start_raw: u64,
     budget_outcome: WorkBudgetOutcome,
@@ -777,7 +796,7 @@ fn handle_unsolved_node(
         .safe_bound
         .map(|b| spec.ctx.objective.cutoff_config.bound_from_safe(&b))
         .max(node.bound.lower.clone());
-    let slice_cap = spec.cfg.control.work.slice.epoch_slice.get();
+    let slice_cap = effective_lp_slice_cap(spec);
     let elapsed_slice = worker
         .runtime
         .clock

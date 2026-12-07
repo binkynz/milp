@@ -7,9 +7,9 @@ use milp_lp::{basis, solver as lp_solver};
 
 use crate::metrics;
 use crate::node::{candidate, eval, spawn, state, worker};
-use crate::primal::{self, dive, jump, rounding, shift};
-use crate::schedule::{self, heuristics};
-use crate::solve::{barrier, root_tasks};
+use crate::primal::{self, dive, jump, neighborhood, rounding, shift, submip};
+use crate::schedule::{self, epoch, heuristics};
+use crate::solve::{self, barrier, root_tasks};
 
 pub(crate) fn evaluate_heuristic_candidate(
     worker: &mut worker::WorkerState,
@@ -399,4 +399,165 @@ pub(crate) fn run_tree_heuristic(
         }
         _ => None,
     }
+}
+
+pub(crate) fn run_submip_chunk_task(
+    slot: &mut barrier::WorkerSlot,
+    input: &barrier::EpochInput,
+    spec: schedule::SubMipTaskSpec,
+    cutoff: Option<i64>,
+) -> Result<barrier::WorkerEpochResult, solve::SolveError> {
+    let cancel_atomic = input
+        .env
+        .runtime
+        .cancel
+        .as_ref()
+        .map(clock::CancelToken::as_atomic);
+    let bounds = primal::active_bounds_vec(&input.env.ctx.problems.problem, &[]);
+    let single_rem = if input.plan.tasks.len() == 1 {
+        input
+            .env
+            .runtime
+            .single_work_remaining
+            .map(|r| r.saturating_sub(slot.state.runtime.clock.unflushed_raw()))
+    } else {
+        None
+    };
+    if slot.submip_session.is_none() && single_rem != Some(0) {
+        let nspec = neighborhood::NeighborhoodSpec::new(
+            &input.env.ctx.problems.problem,
+            input.env.ctx.objective.active_level,
+            &bounds,
+            spec.kind,
+        )
+        .with_references(spec.relaxed.as_deref(), spec.incumbent.as_deref())
+        .with_params(
+            input.env.cfg.search.heur.submip.rins.floor_per_mille,
+            input
+                .env
+                .cfg
+                .search
+                .heur
+                .submip
+                .neighborhood
+                .local_branching_radius
+                .get(),
+            cutoff,
+        );
+        let total_budget = spec
+            .budget_raw
+            .max(input.env.cfg.control.work.slice.grain.get());
+        slot.submip_session = submip::SubMipRunner::new().start_session_with_cancel(
+            &nspec,
+            &input.env.cfg,
+            total_budget,
+            cancel_atomic,
+        );
+    }
+
+    let mut found_incumbent = None;
+    let mut paused_submip = epoch::PausedSubMipState::None;
+    let lp_raw = input.snapshot.state.metrics.node_lp_raw();
+    if let Some(mut session) = slot.submip_session.take() {
+        let step_out = {
+            let mut limit_frame = slot
+                .state
+                .runtime
+                .clock
+                .push_frame(single_rem.unwrap_or(u64::MAX / 2));
+            let out = session.step(limit_frame.clock_mut(), cancel_atomic);
+            let _ = limit_frame.finish();
+            out
+        };
+        let hid = root_tasks::submip_kind_to_heur_id(session.kind());
+        match step_out {
+            submip::SubMipStepOutcome::Yielded { spent_raw } => {
+                slot.state
+                    .pending
+                    .metrics
+                    .record_heur_lp(metrics::Phase::SubMip, spent_raw);
+                slot.submip_session = Some(session);
+                paused_submip = epoch::PausedSubMipState::Paused;
+            }
+            submip::SubMipStepOutcome::Found { point, spent_raw } => {
+                slot.state
+                    .pending
+                    .metrics
+                    .record_heur_lp(metrics::Phase::SubMip, spent_raw);
+                let (inc, ev) = evaluate_heuristic_candidate(
+                    &mut slot.state,
+                    input,
+                    metrics::Phase::SubMip,
+                    candidate::CandidatePoint::ReducedIntegral(point),
+                    cancel_atomic,
+                );
+                found_incumbent = inc;
+                root_tasks::record_slot_heur_delta(
+                    &mut slot.heur_delta,
+                    hid,
+                    session.total_spent_raw().saturating_add(ev),
+                    lp_raw,
+                    root_tasks::heur_outcome(
+                        found_incumbent.as_ref(),
+                        root_tasks::CandidateEmission::None,
+                    ),
+                );
+            }
+            submip::SubMipStepOutcome::Infeasible { spent_raw }
+            | submip::SubMipStepOutcome::Exhausted { spent_raw } => {
+                slot.state
+                    .pending
+                    .metrics
+                    .record_heur_lp(metrics::Phase::SubMip, spent_raw);
+                root_tasks::record_slot_heur_delta(
+                    &mut slot.heur_delta,
+                    hid,
+                    session.total_spent_raw(),
+                    lp_raw,
+                    heuristics::HeuristicOutcome::NoProgress,
+                );
+            }
+            submip::SubMipStepOutcome::Cancelled { spent_raw } => {
+                slot.state
+                    .pending
+                    .metrics
+                    .record_heur_lp(metrics::Phase::SubMip, spent_raw);
+                slot.submip_session = Some(session);
+                paused_submip = epoch::PausedSubMipState::Paused;
+            }
+        }
+    } else {
+        let hid = root_tasks::submip_kind_to_heur_id(spec.kind);
+        let fail_cost = input
+            .env
+            .cfg
+            .control
+            .work
+            .slice
+            .grain
+            .get()
+            .max(schedule::HEUR_BUDGET_FLOOR_CAP);
+        slot.state
+            .runtime
+            .clock
+            .record(clock::CounterFamily::Scan, fail_cost);
+        slot.state
+            .pending
+            .metrics
+            .record_phase(metrics::Phase::SubMip, fail_cost);
+        root_tasks::record_slot_heur_delta(
+            &mut slot.heur_delta,
+            hid,
+            fail_cost,
+            lp_raw,
+            heuristics::HeuristicOutcome::NoProgress,
+        );
+    }
+
+    let mut out = slot.state.flush_epoch_output();
+    out.incumbent = found_incumbent;
+    let mut res = barrier::WorkerEpochResult::empty(out, slot.heur_delta);
+    res.side.paused_submip = paused_submip;
+
+    Ok(res)
 }

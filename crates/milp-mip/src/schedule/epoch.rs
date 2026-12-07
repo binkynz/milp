@@ -148,6 +148,15 @@ pub fn plan_epoch(
     };
 
     let mut sb_assigned = false;
+    let mut heurs_assigned: usize = 0;
+    let max_heurs_per_epoch = if shared.incumbent.is_none() {
+        avail.num_workers
+    } else {
+        1
+    };
+    let mut submip_active = avail
+        .worker_has_paused_submip
+        .contains(&PausedSubMipState::Paused);
     let mut heur_cursor = policy.heuristics.next_heur_idx;
     let mut slots = Vec::with_capacity(avail.num_workers);
     let mut remaining_frontier = shared.tree.node_store.frontier_len();
@@ -183,31 +192,44 @@ pub fn plan_epoch(
             continue;
         }
 
-        let scheduled_submip = if avail.num_workers == 1
+        let can_try_submip = !submip_active
             && !cfg.runtime.certified.is_on()
             && metrics_state.epochs() >= 1
-            && remaining_frontier > 0
-            && (shared.incumbent.is_some() || root_primals.is_some())
-        {
+            && ((avail.num_workers == 1
+                && remaining_frontier > 0
+                && (shared.incumbent.is_some() || root_primals.is_some()))
+                || (avail.num_workers > 1
+                    && w + 1 == avail.num_workers
+                    && shared.incumbent.is_some()));
+        let scheduled_submip = if can_try_submip {
             maybe_make_submip_task(policy, shared, metrics_state, ctx, cfg, root_primals)
         } else {
             None
         };
 
         if let Some(spec) = scheduled_submip {
+            submip_active = true;
             slots.push(SlotPlan::StartSubMip { spec, cutoff });
             continue;
         }
 
         if remaining_frontier > 0 {
             remaining_frontier -= 1;
-            let tree_heur = pick_due_tree_heuristic(
-                &policy.heur_mgr,
-                shared,
-                metrics_state,
-                cfg,
-                &mut heur_cursor,
-            );
+            let tree_heur = if heurs_assigned < max_heurs_per_epoch {
+                let picked = pick_due_tree_heuristic(
+                    &policy.heur_mgr,
+                    shared,
+                    metrics_state,
+                    cfg,
+                    &mut heur_cursor,
+                );
+                if picked.is_some() {
+                    heurs_assigned += 1;
+                }
+                picked
+            } else {
+                None
+            };
             let give_sb =
                 allow_shallow_sb == schedule::ShallowSbDirective::Eligible && !sb_assigned;
             if give_sb {
@@ -221,13 +243,15 @@ pub fn plan_epoch(
                     schedule::ShallowSbDirective::Disabled
                 },
             });
-        } else if !cfg.runtime.certified.is_on()
+        } else if !submip_active
+            && !cfg.runtime.certified.is_on()
             && (shared.incumbent.is_some() || root_primals.is_some())
             && w > 0
         {
             if let Some(spec) =
                 maybe_make_submip_task(policy, shared, metrics_state, ctx, cfg, root_primals)
             {
+                submip_active = true;
                 slots.push(SlotPlan::StartSubMip { spec, cutoff });
             } else {
                 slots.push(SlotPlan::Idle);

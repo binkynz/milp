@@ -228,10 +228,13 @@ pub(crate) fn evaluate_and_run_barrier_restart(
 pub(crate) fn run_epoch_dispatch(
     spec: &solve::LevelSpec,
     st: &mut level_state::LevelState,
-    runner: &barrier::BarrierRunner,
+    runner: &mut barrier::BarrierRunner,
     dispatch_plan: barrier::EpochDispatchPlan,
     cancel: Option<&clock::CancelToken>,
 ) -> Result<Vec<barrier::WorkerEpochResult>, solve::SolveError> {
+    if runner.num_workers() > 1 {
+        runner.ensure_helper_slots(&st.shared.ctx, st.scheduler.generation, &spec.execution.cfg)?;
+    }
     let root_point = if st.root.primals.is_some() {
         heuristics::RootPointStatus::Available
     } else {

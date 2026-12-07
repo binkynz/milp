@@ -504,35 +504,30 @@ fn run_root_rens_role(
     found
 }
 
-fn run_root_rounding_role(
+pub(crate) fn run_root_rounding_with_eval(
     slot: &mut barrier::WorkerSlot,
-    ctx: &RootHeuristicExec<'_>,
+    eval_view: &barrier::EvalHeuristicView<'_>,
+    heur_mgr: &heuristics::HeuristicManager,
+    metrics_snap: &metrics::SearchMetrics,
+    bounds: &[domain::Bounds],
+    relaxed: &[f64],
+    cancel_atomic: Option<&std::sync::atomic::AtomicBool>,
 ) -> Option<state::IncumbentState> {
-    let input = ctx.input;
-    let cancel_atomic = input
-        .env
-        .runtime
-        .cancel
-        .as_ref()
-        .map(clock::CancelToken::as_atomic);
-    let lp_raw = input.snapshot.state.metrics.node_lp_raw();
+    let lp_raw = metrics_snap.node_lp_raw();
     let rreq = rounding::RoundingRequest::new(
-        &input.env.ctx.problems.problem,
-        &input.env.ctx.problems.structure,
-        input.env.ctx.objective.active_level,
-        ctx.bounds,
-        ctx.relaxed,
+        &eval_view.ctx.problems.problem,
+        &eval_view.ctx.problems.structure,
+        eval_view.ctx.objective.active_level,
+        bounds,
+        relaxed,
     )
     .with_cancel(cancel_atomic);
-    let budget = input
-        .snapshot
-        .policy
-        .heur_mgr
+    let budget = heur_mgr
         .budget_cap(
             heuristics::HeuristicId::Rounding,
-            &input.snapshot.state.metrics,
-            input.env.cfg.control.work.slice.grain.get(),
-            &input.env.cfg.search.heur,
+            metrics_snap,
+            eval_view.cfg.control.work.slice.grain.get(),
+            &eval_view.cfg.search.heur,
         )
         .min(schedule::TREE_ROUND_BUDGET_CAP);
     let mut frame = slot.state.runtime.clock.push_frame(budget);
@@ -551,9 +546,9 @@ fn run_root_rounding_role(
     let mut found = None;
     let mut eval_spent = 0_u64;
     if let primal::LpFreeOutcome::Candidate(cand) = out {
-        let (inc, ev) = tree_heur::evaluate_heuristic_candidate(
+        let (inc, ev) = tree_heur::evaluate_heuristic_with_view(
             &mut slot.state,
-            input,
+            eval_view,
             metrics::Phase::RootHeuristics,
             cand,
             cancel_atomic,
@@ -570,6 +565,39 @@ fn run_root_rounding_role(
     );
 
     found
+}
+
+fn run_root_rounding_role(
+    slot: &mut barrier::WorkerSlot,
+    ctx: &RootHeuristicExec<'_>,
+) -> Option<state::IncumbentState> {
+    let input = ctx.input;
+    let cancel_atomic = input
+        .env
+        .runtime
+        .cancel
+        .as_ref()
+        .map(clock::CancelToken::as_atomic);
+    let single_rem = ctx
+        .single_rem
+        .map(|r| r.saturating_sub(slot.state.runtime.clock.unflushed_raw()));
+    let eval_view = barrier::EvalHeuristicView {
+        ctx: &input.env.ctx,
+        cfg: &input.env.cfg,
+        incumbent_bound: input.snapshot.state.incumbent_bound.as_ref(),
+        node_lp_raw: input.snapshot.state.metrics.node_lp_raw(),
+        single_rem,
+    };
+
+    run_root_rounding_with_eval(
+        slot,
+        &eval_view,
+        &input.snapshot.policy.heur_mgr,
+        &input.snapshot.state.metrics,
+        ctx.bounds,
+        ctx.relaxed,
+        cancel_atomic,
+    )
 }
 
 pub(crate) const fn submip_kind_to_heur_id(kind: submip::SubMipKind) -> heuristics::HeuristicId {

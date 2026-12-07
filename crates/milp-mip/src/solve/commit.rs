@@ -14,7 +14,7 @@ use crate::node::{branch, spawn, store};
 use crate::schedule::{self, heuristics};
 use crate::solve::{self, barrier, epoch_exec, level_state};
 #[cfg(feature = "vipr")]
-use crate::vipr::{self, leaf};
+use crate::vipr::{self, leaf, stitch};
 
 pub(crate) fn run_pending_strong_branch(
     spec: &solve::LevelSpec,
@@ -373,6 +373,145 @@ fn record_coordinator_spawn_vipr(
         rec,
         &ctx.problems.problem,
         ctx.objective.active_level,
+        parent_id,
+        vipr::CutoffUsage::Allowed,
+    )?;
+
+    Ok(())
+}
+
+#[cfg(feature = "vipr")]
+pub(crate) struct SpawnViprTarget<'a> {
+    pub spawned: &'a [store::NodeRecord],
+    pub pruned_cand: Option<branch::BranchCandidate>,
+    pub allocator: &'a mut store::WorkerNodeAllocator,
+}
+
+#[cfg(feature = "vipr")]
+pub(crate) fn record_binary_branch_fragment(
+    frag: &mut stitch::WorkerProofFragment,
+    parent_id: store::NodeId,
+    spawned: &[store::NodeRecord],
+) -> Result<(), vipr::ViprError> {
+    let (Some(c0), Some(c1)) = (spawned.first(), spawned.get(1)) else {
+        return Err(vipr::ViprError::UnknownReference);
+    };
+    let Some(last_delta) = c0.payload.deltas.last() else {
+        return Err(vipr::ViprError::UnknownReference);
+    };
+    let below = match last_delta.side {
+        domain::Side::Upper => last_delta.value,
+        domain::Side::Lower => last_delta
+            .value
+            .checked_sub(1)
+            .ok_or(vipr::ViprError::CapacityOverflow)?,
+    };
+    let (down_id, up_id) = match last_delta.side {
+        domain::Side::Upper => (c0.id, c1.id),
+        domain::Side::Lower => (c1.id, c0.id),
+    };
+    let _ = frag.record_branch(parent_id, last_delta.column, below, down_id, up_id)?;
+
+    Ok(())
+}
+
+#[cfg(feature = "vipr")]
+pub(crate) fn record_spawn_fragment(
+    frag: &mut stitch::WorkerProofFragment,
+    ctx: &state::LevelContext,
+    snap: &stitch::ViprEpochSnapshot,
+    parent_bounds: &stitch::FragmentActiveBounds,
+    parent_id: store::NodeId,
+    target: SpawnViprTarget<'_>,
+) -> Result<(), vipr::ViprError> {
+    let SpawnViprTarget {
+        spawned,
+        pruned_cand,
+        allocator,
+    } = target;
+    if spawned.len() == 2 {
+        return record_binary_branch_fragment(frag, parent_id, spawned);
+    }
+    if spawned.len() == 1
+        && let Some(c0) = spawned.first()
+        && let Some(last_delta) = c0.payload.deltas.last()
+    {
+        let closed_id = allocator.next_id();
+        let below = match last_delta.side {
+            domain::Side::Upper => last_delta.value,
+            domain::Side::Lower => last_delta
+                .value
+                .checked_sub(1)
+                .ok_or(vipr::ViprError::CapacityOverflow)?,
+        };
+        let (down_id, up_id) = match last_delta.side {
+            domain::Side::Upper => (c0.id, closed_id),
+            domain::Side::Lower => (closed_id, c0.id),
+        };
+        let (down_bounds, up_bounds) = frag.record_branch_with_bounds(
+            parent_id,
+            last_delta.column,
+            below,
+            down_id,
+            up_id,
+            parent_bounds,
+        )?;
+        let closed_bounds = if closed_id == down_id {
+            &down_bounds
+        } else {
+            &up_bounds
+        };
+        let _ = leaf::derive_exact_leaf_into_fragment(
+            frag,
+            &ctx.problems.problem,
+            ctx.objective.active_level,
+            snap,
+            closed_bounds,
+            closed_id,
+            vipr::CutoffUsage::Allowed,
+        )?;
+        return Ok(());
+    }
+    if spawned.is_empty()
+        && let Some(cand) = pruned_cand
+    {
+        let down_id = allocator.next_id();
+        let up_id = allocator.next_id();
+        let (down_bounds, up_bounds) = frag.record_branch_with_bounds(
+            parent_id,
+            cand.column,
+            cand.below,
+            down_id,
+            up_id,
+            parent_bounds,
+        )?;
+        let _ = leaf::derive_exact_leaf_into_fragment(
+            frag,
+            &ctx.problems.problem,
+            ctx.objective.active_level,
+            snap,
+            &down_bounds,
+            down_id,
+            vipr::CutoffUsage::Allowed,
+        )?;
+        let _ = leaf::derive_exact_leaf_into_fragment(
+            frag,
+            &ctx.problems.problem,
+            ctx.objective.active_level,
+            snap,
+            &up_bounds,
+            up_id,
+            vipr::CutoffUsage::Allowed,
+        )?;
+        return Ok(());
+    }
+
+    let _ = leaf::derive_exact_leaf_into_fragment(
+        frag,
+        &ctx.problems.problem,
+        ctx.objective.active_level,
+        snap,
+        parent_bounds,
         parent_id,
         vipr::CutoffUsage::Allowed,
     )?;
