@@ -89,15 +89,19 @@ pub(crate) fn solve_certified(
     let internal_cancel = select_initial_cancel(&cancel_sources);
     let fault = Arc::new(Mutex::new(None));
     let problem = Arc::clone(mdl.base_problem());
-    let solve_opts = mip_solve::SolveOptions::new()
+    let rescale_ref = mdl.rescale().map(Arc::as_ref);
+    let mut solve_opts = mip_solve::SolveOptions::new()
         .with_execution(exec_core)
         .with_cancel(internal_cancel.clone());
+    if let Some(rs) = mdl.rescale() {
+        solve_opts = solve_opts.with_rescale(Arc::clone(rs));
+    }
 
     let (lex_out, timeout) = execute_with_cancel(
         ExecuteEnv {
             problem: &problem,
             senses: mdl.senses(),
-            rescale: None,
+            rescale: rescale_ref,
             cfg: &cfg,
             internal_cancel: &internal_cancel,
             fault: &fault,
@@ -109,7 +113,7 @@ pub(crate) fn solve_certified(
 
     check_lazy_fault(&fault)?;
     let cert = translate::build_certificate(mdl, &lex_out, opts.proof_memory.as_bytes());
-    let outcome = translate::translate_outcome(mdl, None, &lex_out, timeout, Some(cert))?;
+    let outcome = translate::translate_outcome(mdl, rescale_ref, &lex_out, timeout, Some(cert))?;
 
     Ok(outcome)
 }
@@ -192,12 +196,15 @@ fn run_standard(request: StandardRequest<'_, '_>) -> Result<solve::Outcome, solv
         &fault,
     )?;
 
-    let rescale_ref = raw_pair.as_ref().map(|(_, r)| r.as_ref());
+    let effective_rescale = raw_pair.as_ref().map(|(_, r)| r).or_else(|| mdl.rescale());
+    let rescale_ref = effective_rescale.map(Arc::as_ref);
     let mut solve_opts = mip_solve::SolveOptions::new()
         .with_execution(exec_core)
         .with_cancel(internal_cancel.clone());
     if let Some((ref raw_model, ref rescale)) = raw_pair {
         solve_opts = solve_opts.with_raw(Arc::clone(raw_model), Arc::clone(rescale));
+    } else if let Some(rescale) = mdl.rescale() {
+        solve_opts = solve_opts.with_rescale(Arc::clone(rescale));
     }
     if let Some(inc) = initial_incumbent {
         solve_opts = solve_opts.with_initial_incumbent(inc);
@@ -566,6 +573,10 @@ fn build_level_overrides(
                 }
             }
         }
+        out.unsettled_exact = match lvl.unsettled_exact {
+            options::UnsettledExactPolicy::Stop => holds::UnsettledExactPolicy::Stop,
+            options::UnsettledExactPolicy::DropHold => holds::UnsettledExactPolicy::DropHold,
+        };
         mapped.insert(lvl_id.to_internal(), out);
     }
 

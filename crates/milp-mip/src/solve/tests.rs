@@ -9,7 +9,8 @@ use milp_core::domain;
 use milp_core::exec;
 use milp_core::model::{builder, column, level, problem, row};
 use milp_core::row_origin;
-use milp_core::space::{node as space_node, validity};
+use milp_core::space::{node as space_node, point, validity};
+use milp_core::{raw, scale};
 use milp_cuts::{cut, pool, scheduler as cut_scheduler};
 use milp_exact::number;
 use milp_lp::{basis, node as lp_node, structure};
@@ -18,7 +19,7 @@ use milp_presolve::postsolve;
 use crate::config;
 use crate::config::types;
 use crate::metrics;
-use crate::node::{conflict, pseudocost, reduced_costs, state, store, worker};
+use crate::node::{candidate, conflict, pseudocost, reduced_costs, state, store, worker};
 use crate::primal::dive;
 use crate::schedule::{self, heuristics, restart};
 use crate::solve::{self, barrier, holds};
@@ -47,6 +48,7 @@ fn hold_table_enforces_drop_cascade_and_no_stale_cut_leakage() {
                     ),
                     (Some(number::Rational::from(9)), holds::Participation::Idle),
                 ],
+                None,
             )
             .is_err()
     );
@@ -65,6 +67,7 @@ fn hold_table_enforces_drop_cascade_and_no_stale_cut_leakage() {
                 ),
                 (Some(number::Rational::from(9)), holds::Participation::Idle),
             ],
+            None,
         )
         .unwrap();
     assert_eq!(r0.kind, holds::HoldKind::Exact);
@@ -89,6 +92,7 @@ fn hold_table_enforces_drop_cascade_and_no_stale_cut_leakage() {
                     holds::Participation::Taking,
                 ),
             ],
+            None,
         )
         .unwrap();
 
@@ -247,6 +251,7 @@ fn hold_table_enforces_exact_rational_limits_without_i128_loss() {
             holds::LevelStatus::Optimal,
             holds::Combination::Sum,
             &[(Some(val.clone()), holds::Participation::Taking)],
+            None,
         )
         .unwrap();
     assert_eq!(rec.limits.first(), Some(&val));
@@ -257,7 +262,7 @@ fn hold_table_enforces_exact_rational_limits_without_i128_loss() {
 
     // Negative exact overflow below i128::MIN preserves exact rational held limit.
     let mut neg_table = holds::HoldTable::new(2, 1);
-    let neg_val = -huge - number::Rational::from(5);
+    let neg_val = -huge.clone() - number::Rational::from(5);
     let neg_rec = neg_table
         .install_hold(
             0,
@@ -265,6 +270,7 @@ fn hold_table_enforces_exact_rational_limits_without_i128_loss() {
             holds::LevelStatus::Optimal,
             holds::Combination::Sum,
             &[(Some(neg_val.clone()), holds::Participation::Taking)],
+            None,
         )
         .unwrap();
     let expected_limit = neg_val + number::Rational::from(2);
@@ -273,6 +279,306 @@ fn hold_table_enforces_exact_rational_limits_without_i128_loss() {
     assert_eq!(
         neg_pairs.first().map(|(_, limit)| limit),
         Some(&expected_limit)
+    );
+
+    // BigRational fallback on Tolerance also avoids integer flooring past i128.
+    let mut tol_table = holds::HoldTable::new(2, 1);
+    let tol_val = huge + number::Rational::new(1, 3).unwrap();
+    let tol_rec = tol_table
+        .install_hold(
+            0,
+            level::Rule::Tolerance {
+                numerator: 1,
+                denominator: 10,
+            },
+            holds::LevelStatus::Optimal,
+            holds::Combination::Sum,
+            &[(Some(tol_val.clone()), holds::Participation::Taking)],
+            None,
+        )
+        .unwrap();
+    let expected_tol = tol_val.clone() + tol_val * number::Rational::new(1, 10).unwrap();
+    assert_eq!(tol_rec.limits.first(), Some(&expected_tol));
+}
+
+#[test]
+fn apply_exact_holds_tightens_fractional_limit_onto_grid() {
+    let mut b = builder::Builder::new();
+    let x = b
+        .add_column(column::Column::new(
+            domain::Bounds::new(0, 10).unwrap(),
+            column::Integrality::Integer,
+        ))
+        .unwrap();
+    let hold_row = b
+        .row_domain(
+            vec![(x, 2)],
+            domain::Range::AtMost(20),
+            row::Origin::Model(row::Tag::new(0)),
+        )
+        .unwrap();
+    let obj0 = b.objective(vec![(x, 2)]).unwrap();
+    let l0 = b
+        .level(level::Level::new(
+            obj0,
+            1,
+            Some(2),
+            level::Rule::Exact,
+            Some(hold_row),
+            level::Position::Earlier,
+        ))
+        .unwrap();
+    let obj1 = b.objective(vec![(x, 1)]).unwrap();
+    b.level(level::Level::new(
+        obj1,
+        0,
+        Some(1),
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let prob = b.build();
+
+    // Limit = 15/2 = 7.5 with grid = 2 and offset = 1.
+    // Largest grid point <= 7.5 is floor(7.5 / 2) * 2 = 6; RHS on 2*x is 6 - 1 = 5.
+    // Note: without grid-floor tightening, ceil(7.5) - 1 = 7 would allow 2*x <= 7.
+    let lowered =
+        holds::apply_exact_holds_to_problem(&prob, &[(l0, number::Rational::new(15, 2).unwrap())])
+            .unwrap();
+    assert_eq!(lowered.rows().len(), prob.rows().len());
+    let updated = lowered.rows().get(hold_row).unwrap();
+    assert_eq!(updated.bounds(), (None, Some(5)));
+}
+
+#[test]
+fn apply_exact_holds_checks_coeff_rhs_and_clipped_activity_limits_without_ceil_fallback() {
+    let build_cont = |lo: i64, hi: i64, coeff: i64, offset: i128| {
+        let mut b = builder::Builder::new();
+        let x = b
+            .add_column(column::Column::new(
+                domain::Bounds::new(lo, hi).unwrap(),
+                column::Integrality::Continuous,
+            ))
+            .unwrap();
+        let obj0 = b.objective(vec![(x, coeff)]).unwrap();
+        let l0 = b
+            .level(level::Level::new(
+                obj0,
+                offset,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Earlier,
+            ))
+            .unwrap();
+        let obj1 = b.objective(vec![(x, 1)]).unwrap();
+        b.level(level::Level::new(
+            obj1,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        (b.build(), l0)
+    };
+
+    // 1. Coefficient limit exceeded: coeff = 2^45, limit = 1/4 => q*coeff = 2^47 > COEFFICIENT_LIMIT.
+    let (prob_coeff, l0_coeff) = build_cont(0, 10, 1_i64 << 45, 0);
+    assert_eq!(
+        holds::apply_exact_holds_to_problem(
+            &prob_coeff,
+            &[(l0_coeff, number::Rational::new(1, 4).unwrap())],
+        ),
+        Err(holds::HoldError::Overflow)
+    );
+
+    // 2. RHS limit exceeded: offset = 2^52, limit = 1/4 => p - q*offset = 1 - 2^54 < -BOUND_LIMIT.
+    let (prob_rhs, l0_rhs) = build_cont(0, 10, 1, 1_i128 << 52);
+    assert_eq!(
+        holds::apply_exact_holds_to_problem(
+            &prob_rhs,
+            &[(l0_rhs, number::Rational::new(1, 4).unwrap())],
+        ),
+        Err(holds::HoldError::Overflow)
+    );
+
+    // 3. Clipped finite activity exceeded: x in [-2^52, 2^52], coeff = 1, limit = 1/4 =>
+    //    act_lower = -2^54 < -BOUND_LIMIT.
+    let (prob_act, l0_act) = build_cont(-(1_i64 << 52), 1_i64 << 52, 1, 0);
+    assert_eq!(
+        holds::apply_exact_holds_to_problem(
+            &prob_act,
+            &[(l0_act, number::Rational::new(1, 4).unwrap())],
+        ),
+        Err(holds::HoldError::Overflow)
+    );
+
+    // 4. Valid scaled fractional row: x in [0, 10], coeff = 1, limit = 7/2 => 2*x <= 7.
+    let (prob_ok, l0_ok) = build_cont(0, 10, 1, 0);
+    let lowered_ok = holds::apply_exact_holds_to_problem(
+        &prob_ok,
+        &[(l0_ok, number::Rational::new(7, 2).unwrap())],
+    )
+    .unwrap();
+    let added = lowered_ok.rows().iter().last().unwrap().1;
+    assert_eq!(added.bounds(), (None, Some(7)));
+    assert_eq!(added.terms().first().map(|&(_, c)| c), Some(2));
+}
+
+#[test]
+fn lex_orchestrator_objective_rescale_invariance_across_sigma_constant_and_sense() {
+    use milp_exact::decimal;
+
+    let build_raw_pair = |sense: raw::RawSense, sigma: i64, constant: i64| {
+        let dec = |v: i64| decimal::Decimal::integer(v);
+        let raw_cols = vec![
+            raw::RawColumn::new(
+                "x",
+                raw::RawVarKind::Integer,
+                raw::RawBounds::new(Some(dec(0)), Some(dec(1))),
+            ),
+            raw::RawColumn::new(
+                "c",
+                raw::RawVarKind::Continuous,
+                raw::RawBounds::new(Some(dec(0)), Some(dec(5))),
+            ),
+        ];
+        // L0: sense (10*x + c + constant), L1: minimize (10*x + c).
+        let raw_objs = vec![
+            raw::RawObjective::new("l0", sense, vec![(0, dec(10)), (1, dec(1))], dec(constant)),
+            raw::RawObjective::minimize("l1", vec![(0, dec(10)), (1, dec(1))]),
+        ];
+        let raw_model =
+            Arc::new(raw::RawModel::new("invariance", raw_cols, Vec::new(), raw_objs).unwrap());
+
+        let sign = match sense {
+            raw::RawSense::Minimize => 1_i64,
+            raw::RawSense::Maximize => -1_i64,
+        };
+        let mut b = builder::Builder::new();
+        let x = b.add_column(column::Column::binary().unwrap()).unwrap();
+        let c = b
+            .add_column(column::Column::new(
+                domain::Bounds::new(0, 5).unwrap(),
+                column::Integrality::Continuous,
+            ))
+            .unwrap();
+        let obj0 = b
+            .objective(vec![(x, 10 * sign * sigma), (c, sign * sigma)])
+            .unwrap();
+        let obj1 = b.objective(vec![(x, 10), (c, 1)]).unwrap();
+        b.level(level::Level::new(
+            obj0,
+            0,
+            None,
+            level::Rule::Tolerance {
+                numerator: 1,
+                denominator: 10,
+            },
+            None,
+            level::Position::Earlier,
+        ))
+        .unwrap();
+        b.level(level::Level::new(
+            obj1,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let problem = Arc::new(b.build());
+        let rescale = Arc::new(scale::Rescale::new(
+            vec![number::Rational::one(), number::Rational::one()],
+            vec![
+                scale::ObjectiveRescale::new(
+                    sense,
+                    number::Rational::from(sigma),
+                    number::Rational::from(constant),
+                ),
+                scale::ObjectiveRescale::new(
+                    raw::RawSense::Minimize,
+                    number::Rational::one(),
+                    number::Rational::zero(),
+                ),
+            ],
+        ));
+
+        (problem, raw_model, rescale)
+    };
+
+    let cfg = config::EngineConfig::default();
+
+    // Maximize 10*x + c + 5 (opt z0 = 20, 10% tol = 2 -> hold z0 >= 18 -> L1 min = 13).
+    // Compare sigma = 1 vs sigma = 100: unscaled L0 and L1 optima must match identically.
+    let (p_max_1, rm_max_1, rs_max_1) = build_raw_pair(raw::RawSense::Maximize, 1, 5);
+    let (p_max_100, rm_max_100, rs_max_100) = build_raw_pair(raw::RawSense::Maximize, 100, 5);
+    let out_max_1 = solve::LexOrchestrator::new()
+        .solve(
+            p_max_1,
+            &cfg,
+            &solve::SolveOptions::new().with_raw(rm_max_1, Arc::clone(&rs_max_1)),
+        )
+        .unwrap();
+    let out_max_100 = solve::LexOrchestrator::new()
+        .solve(
+            p_max_100,
+            &cfg,
+            &solve::SolveOptions::new().with_raw(rm_max_100, Arc::clone(&rs_max_100)),
+        )
+        .unwrap();
+    assert_eq!(out_max_1.status.verdict, solve::LevelVerdict::Optimal);
+    assert_eq!(out_max_100.status.verdict, solve::LevelVerdict::Optimal);
+    assert_eq!(
+        rs_max_1
+            .unscale_objective(0, out_max_1.levels.level_values.first().unwrap())
+            .unwrap(),
+        number::Rational::from(18)
+    );
+    assert_eq!(
+        rs_max_100
+            .unscale_objective(0, out_max_100.levels.level_values.first().unwrap())
+            .unwrap(),
+        number::Rational::from(18)
+    );
+    assert_eq!(
+        out_max_1.levels.level_values.get(1),
+        Some(&number::Rational::from(13))
+    );
+    assert_eq!(
+        out_max_100.levels.level_values.get(1),
+        Some(&number::Rational::from(13))
+    );
+
+    // Minimize 10*x + c + 15 (opt z0 = 15, 10% tol = 3/2 -> hold z0 <= 33/2)
+    // vs sigma = 100: unscaled optima must match identically.
+    let (p_min_1, rm_min_1, rs_min_1) = build_raw_pair(raw::RawSense::Minimize, 1, 15);
+    let (p_min_100, rm_min_100, rs_min_100) = build_raw_pair(raw::RawSense::Minimize, 100, 15);
+    let out_min_1 = solve::LexOrchestrator::new()
+        .solve(
+            p_min_1,
+            &cfg,
+            &solve::SolveOptions::new().with_raw(rm_min_1, Arc::clone(&rs_min_1)),
+        )
+        .unwrap();
+    let out_min_100 = solve::LexOrchestrator::new()
+        .solve(
+            p_min_100,
+            &cfg,
+            &solve::SolveOptions::new().with_raw(rm_min_100, Arc::clone(&rs_min_100)),
+        )
+        .unwrap();
+    assert_eq!(
+        rs_min_1
+            .unscale_objective(0, out_min_1.levels.level_values.first().unwrap())
+            .unwrap(),
+        rs_min_100
+            .unscale_objective(0, out_min_100.levels.level_values.first().unwrap())
+            .unwrap()
     );
 }
 
@@ -734,4 +1040,294 @@ fn subtree_cut_cleanup_deactivates_sibling_cuts_and_sync_retains_existing_pool_r
         Some(false),
         "existing global PoolRef must remain active in node_lp without forgetting"
     );
+}
+
+fn two_level_knapsack_with_incumbent(
+    level0_rule: level::Rule,
+) -> (
+    Arc<problem::MipProblem>,
+    level::Id,
+    level::Id,
+    state::IncumbentState,
+) {
+    let mut b = builder::Builder::new();
+    let weights = [
+        7_i64, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41, 43, 45,
+    ];
+    let profits = [
+        11_i64, 14, 17, 19, 23, 25, 29, 31, 35, 37, 41, 43, 47, 49, 53, 55, 59, 61, 65, 67,
+    ];
+    let vars: Vec<column::Id> = (0..weights.len())
+        .map(|_| b.add_column(column::Column::binary().unwrap()).unwrap())
+        .collect();
+    b.add_row(row::Row::at_most(
+        vars.iter().copied().zip(weights).collect(),
+        173,
+        row::Origin::Model(row::Tag::new(0)),
+    ))
+    .unwrap();
+    let obj0 = b
+        .objective(
+            vars.iter()
+                .copied()
+                .zip(profits)
+                .map(|(c, p)| (c, -p))
+                .collect(),
+        )
+        .unwrap();
+    let x0 = *vars.first().unwrap();
+    let obj1 = b.objective(vec![(x0, 1)]).unwrap();
+    let l0 = b
+        .level(level::Level::new(
+            obj0,
+            0,
+            None,
+            level0_rule,
+            None,
+            level::Position::Earlier,
+        ))
+        .unwrap();
+    let l1 = b
+        .level(level::Level::new(
+            obj1,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+    let problem = Arc::new(b.build());
+
+    let mut clock = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let evaluator = candidate::CandidateEvaluator::new();
+    let zeros = vec![0_i64; problem.columns().len()];
+    let acc = match evaluator.evaluate_original(
+        &problem,
+        l0,
+        candidate::CandidatePoint::OriginalIntegral(point::Point::new(zeros)),
+        &mut clock,
+        None,
+    ) {
+        candidate::EvaluationOutcome::Accepted { candidate, .. } => candidate,
+        other => panic!("expected zero incumbent to be accepted, got {other:?}"),
+    };
+    let inc = state::IncumbentState::from_accepted(&problem, acc);
+
+    (problem, l0, l1, inc)
+}
+
+#[test]
+fn lex_unsettled_exact_policy_stops_by_default_and_advances_only_on_drop_hold() {
+    let (problem, l0, l1, inc) = two_level_knapsack_with_incumbent(level::Rule::Exact);
+    let cfg = config::EngineConfig::default().with_work_limit(Some(100_000));
+
+    let stop_opts = solve::SolveOptions::new()
+        .with_initial_incumbent(inc.clone())
+        .with_level_override(l0, holds::LevelOptions::new().with_work_limit(Some(1)));
+    let stop_out = solve::LexOrchestrator::new()
+        .solve(Arc::clone(&problem), &cfg, &stop_opts)
+        .unwrap();
+    assert_eq!(stop_out.status.verdict, solve::LevelVerdict::Feasible);
+    assert_eq!(stop_out.status.stop_reason, solve::StopReason::WorkLimit);
+    assert_eq!(stop_out.levels.records.len(), 1);
+    let stop_r0 = stop_out.levels.records.first().unwrap();
+    assert_eq!(stop_r0.status.level, l0);
+    assert_eq!(stop_r0.status.hold_kind, holds::HoldKind::None);
+    assert_eq!(stop_r0.status.stop_reason, solve::StopReason::WorkLimit);
+
+    let drop_opts = solve::SolveOptions::new()
+        .with_initial_incumbent(inc)
+        .with_level_override(
+            l0,
+            holds::LevelOptions::new()
+                .with_work_limit(Some(1))
+                .with_unsettled_exact(holds::UnsettledExactPolicy::DropHold),
+        );
+    let drop_out = solve::LexOrchestrator::new()
+        .solve(problem, &cfg, &drop_opts)
+        .unwrap();
+    assert_eq!(drop_out.status.verdict, solve::LevelVerdict::Feasible);
+    assert_eq!(drop_out.status.stop_reason, solve::StopReason::WorkLimit);
+    assert_eq!(drop_out.levels.records.len(), 2);
+    let drop_r0 = drop_out.levels.records.first().unwrap();
+    let drop_r1 = drop_out.levels.records.get(1).unwrap();
+    assert_eq!(drop_r0.status.level, l0);
+    assert_eq!(drop_r0.status.hold_kind, holds::HoldKind::Drop);
+    assert_eq!(drop_r0.status.stop_reason, solve::StopReason::WorkLimit);
+    assert_eq!(drop_r1.status.level, l1);
+    assert_eq!(drop_r1.status.verdict, solve::LevelVerdict::Optimal);
+    assert_eq!(drop_r1.status.hold_kind, holds::HoldKind::None);
+    assert_eq!(drop_r1.status.stop_reason, solve::StopReason::Completed);
+}
+
+#[test]
+fn lex_unsettled_relative_hold_followed_by_optimal_last_level_preserves_work_limit_stop() {
+    let (problem, l0, l1, inc) =
+        two_level_knapsack_with_incumbent(level::Rule::Absolute { amount: 5 });
+    let cfg = config::EngineConfig::default().with_work_limit(Some(100_000));
+    let opts = solve::SolveOptions::new()
+        .with_initial_incumbent(inc)
+        .with_level_override(l0, holds::LevelOptions::new().with_work_limit(Some(1)));
+
+    let outcome = solve::LexOrchestrator::new()
+        .solve(problem, &cfg, &opts)
+        .unwrap();
+    assert_eq!(outcome.status.verdict, solve::LevelVerdict::Feasible);
+    assert_eq!(outcome.status.stop_reason, solve::StopReason::WorkLimit);
+    assert_eq!(outcome.levels.records.len(), 2);
+    let r0 = outcome.levels.records.first().unwrap();
+    let r1 = outcome.levels.records.get(1).unwrap();
+    assert_eq!(r0.status.level, l0);
+    assert_eq!(r0.status.verdict, solve::LevelVerdict::Feasible);
+    assert_eq!(r0.status.hold_kind, holds::HoldKind::Relative);
+    assert_eq!(r0.status.stop_reason, solve::StopReason::WorkLimit);
+    assert_eq!(r1.status.level, l1);
+    assert_eq!(r1.status.verdict, solve::LevelVerdict::Optimal);
+    assert_eq!(r1.status.hold_kind, holds::HoldKind::None);
+    assert_eq!(r1.status.stop_reason, solve::StopReason::Completed);
+}
+
+#[test]
+fn lex_global_work_limit_clamps_level_override_and_blocks_unsettled_advance() {
+    let (problem, l0, l1, inc) = two_level_knapsack_with_incumbent(level::Rule::Exact);
+
+    // Level 0 override has a larger limit than global budget: global budget wins and blocks DropHold advance.
+    let tight_global_cfg = config::EngineConfig::default().with_work_limit(Some(1));
+    let wide_l0_opts = solve::SolveOptions::new()
+        .with_initial_incumbent(inc.clone())
+        .with_level_override(
+            l0,
+            holds::LevelOptions::new()
+                .with_work_limit(Some(50_000))
+                .with_unsettled_exact(holds::UnsettledExactPolicy::DropHold),
+        );
+    let clamped_out = solve::LexOrchestrator::new()
+        .solve(Arc::clone(&problem), &tight_global_cfg, &wide_l0_opts)
+        .unwrap();
+    assert_eq!(clamped_out.status.verdict, solve::LevelVerdict::Feasible);
+    assert_eq!(clamped_out.status.stop_reason, solve::StopReason::WorkLimit);
+    assert_eq!(clamped_out.levels.records.len(), 1);
+    assert_eq!(
+        clamped_out.levels.records.first().unwrap().status.hold_kind,
+        holds::HoldKind::None
+    );
+
+    // When level 0 settles Optimal and level 1 has an Unlimited (u64::MAX) override, global budget
+    // still clamps level 1 to remaining global work.
+    let mut easy_then_hard = builder::Builder::new();
+    let weights = [
+        7_i64, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41, 43, 45,
+    ];
+    let profits = [
+        11_i64, 14, 17, 19, 23, 25, 29, 31, 35, 37, 41, 43, 47, 49, 53, 55, 59, 61, 65, 67,
+    ];
+    let vars: Vec<column::Id> = (0..weights.len())
+        .map(|_| {
+            easy_then_hard
+                .add_column(column::Column::binary().unwrap())
+                .unwrap()
+        })
+        .collect();
+    easy_then_hard
+        .add_row(row::Row::at_most(
+            vars.iter().copied().zip(weights).collect(),
+            173,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+    let y0 = *vars.first().unwrap();
+    let easy_obj0 = easy_then_hard.objective(vec![(y0, 1)]).unwrap();
+    let hard_obj1 = easy_then_hard
+        .objective(
+            vars.iter()
+                .copied()
+                .zip(profits)
+                .map(|(c, p)| (c, -p))
+                .collect(),
+        )
+        .unwrap();
+    let easy_l0 = easy_then_hard
+        .level(level::Level::new(
+            easy_obj0,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Earlier,
+        ))
+        .unwrap();
+    let hard_l1 = easy_then_hard
+        .level(level::Level::new(
+            hard_obj1,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+    let easy_hard_prob = Arc::new(easy_then_hard.build());
+
+    let l0_only_out = solve::LexOrchestrator::new()
+        .solve(
+            Arc::clone(&easy_hard_prob),
+            &config::EngineConfig::default(),
+            &solve::SolveOptions::new()
+                .with_level_override(hard_l1, holds::LevelOptions::new().with_work_limit(Some(1))),
+        )
+        .unwrap();
+    let l0_work = l0_only_out
+        .levels
+        .records
+        .first()
+        .unwrap()
+        .metrics
+        .total_raw();
+    let global_cap = l0_work.saturating_add(5);
+    let unlimited_l1_opts = solve::SolveOptions::new().with_level_override(
+        hard_l1,
+        holds::LevelOptions::new().with_work_limit(Some(u64::MAX)),
+    );
+    let clamped_l1_out = solve::LexOrchestrator::new()
+        .solve(
+            easy_hard_prob,
+            &config::EngineConfig::default().with_work_limit(Some(global_cap)),
+            &unlimited_l1_opts,
+        )
+        .unwrap();
+    assert_eq!(
+        clamped_l1_out.status.stop_reason,
+        solve::StopReason::WorkLimit
+    );
+    assert_eq!(clamped_l1_out.levels.records.len(), 2);
+    assert_eq!(
+        clamped_l1_out.levels.records.first().unwrap().status.level,
+        easy_l0
+    );
+    assert_eq!(
+        clamped_l1_out
+            .levels
+            .records
+            .first()
+            .unwrap()
+            .status
+            .hold_kind,
+        holds::HoldKind::Exact
+    );
+    assert_eq!(
+        clamped_l1_out.levels.records.get(1).unwrap().status.level,
+        hard_l1
+    );
+    assert_eq!(
+        clamped_l1_out
+            .levels
+            .records
+            .get(1)
+            .unwrap()
+            .status
+            .stop_reason,
+        solve::StopReason::WorkLimit
+    );
+    let _ = (l1, inc);
 }

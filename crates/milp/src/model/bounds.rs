@@ -5,7 +5,7 @@ use thiserror::Error;
 use milp_core::domain;
 use milp_core::model::row as core_row;
 
-use crate::model;
+use crate::{exact, model};
 
 /// Error returned when constructing invalid [`Bounds`] or [`Range`] values.
 #[non_exhaustive]
@@ -257,5 +257,57 @@ impl LinearLe {
     #[must_use]
     pub const fn rhs(&self) -> i64 {
         self.rhs
+    }
+}
+
+/// Relational constraint kind and right-hand side(s) for decimal or rational indicator constraints.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum LinearRange<T> {
+    /// Upper-bounded inequality `sum(a_i * x_i) <= rhs`.
+    Le(T),
+    /// Lower-bounded inequality `sum(a_i * x_i) >= rhs`.
+    Ge(T),
+    /// Equality constraint `sum(a_i * x_i) == rhs`.
+    Eq(T),
+    /// Two-sided range `lower <= sum(a_i * x_i) <= upper`.
+    Range {
+        /// Inclusive lower bound.
+        lower: T,
+        /// Inclusive upper bound.
+        upper: T,
+    },
+}
+
+impl<T> LinearRange<T> {
+    /// Constructs an upper-bounded inequality `sum(a_i * x_i) <= upper`.
+    #[must_use]
+    pub const fn le(upper: T) -> Self {
+        Self::Le(upper)
+    }
+
+    /// Constructs a lower-bounded inequality `sum(a_i * x_i) >= lower`.
+    #[must_use]
+    pub const fn ge(lower: T) -> Self {
+        Self::Ge(lower)
+    }
+
+    /// Constructs an equality constraint `sum(a_i * x_i) == value`.
+    #[must_use]
+    pub const fn eq(value: T) -> Self {
+        Self::Eq(value)
+    }
+
+    /// Constructs a two-sided range `lower <= sum(a_i * x_i) <= upper`, rejecting `lower > upper`
+    /// with [`exact::ScalingError::CrossedRange`].
+    pub fn between(lower: T, upper: T) -> Result<Self, exact::ScalingError>
+    where
+        T: PartialOrd,
+    {
+        if lower > upper {
+            return Err(exact::ScalingError::CrossedRange);
+        }
+
+        Ok(Self::Range { lower, upper })
     }
 }

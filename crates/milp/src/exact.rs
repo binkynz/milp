@@ -12,7 +12,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
-use num_bigint::BigInt;
+use num_bigint::{BigInt, BigUint};
 use num_rational::BigRational;
 use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 use thiserror::Error;
@@ -123,6 +123,16 @@ impl Rational {
         self.inner.is_zero()
     }
 
+    /// Returns `true` if `self > 0`.
+    pub fn is_positive(&self) -> bool {
+        self.inner.is_positive()
+    }
+
+    /// Returns `true` if `self < 0`.
+    pub fn is_negative(&self) -> bool {
+        self.inner.is_negative()
+    }
+
     /// Returns `true` if `self` is an integer (`denominator == 1`).
     pub fn is_integer(&self) -> bool {
         self.inner.is_integer()
@@ -143,14 +153,120 @@ impl Rational {
         self.inner.as_ratio_i128()
     }
 
+    /// Returns `(numerator, denominator)` in lowest terms if both fit in `i128`.
+    pub fn as_i128_ratio(&self) -> Option<(i128, i128)> {
+        self.inner.as_ratio_i128()
+    }
+
     /// Returns this rational as an `i128` if it is an integer fitting in `i128`.
     pub fn as_i128(&self) -> Option<i128> {
         self.inner.as_i128()
     }
 
+    /// Returns the exact reduced numerator formatted as a base-10 string.
+    pub fn numerator_string(&self) -> String {
+        if let Some((numer, _)) = self.inner.as_ratio_i128() {
+            return numer.to_string();
+        }
+
+        self.to_big().numer().to_string()
+    }
+
+    /// Returns the exact positive reduced denominator formatted as a base-10 string.
+    pub fn denominator_string(&self) -> String {
+        if let Some((_, denom)) = self.inner.as_ratio_i128() {
+            return denom.to_string();
+        }
+
+        self.to_big().denom().to_string()
+    }
+
+    /// Formats `self` as an exact terminating base-10 decimal string when its reduced denominator
+    /// is of the form `2^a * 5^b` with `max(a, b) <= 1000`, or `None` if it requires a repeating
+    /// expansion.
+    pub fn to_decimal_string(&self) -> Option<String> {
+        if self.is_zero() {
+            return Some(String::from("0"));
+        }
+
+        let (negative, numer_abs, mut denom_rem) =
+            if let Some((numer, denom)) = self.inner.as_ratio_i128() {
+                (
+                    numer < 0,
+                    BigUint::from(numer.unsigned_abs()),
+                    BigUint::from(denom.unsigned_abs()),
+                )
+            } else {
+                let big = self.to_big();
+                (
+                    big.is_negative(),
+                    big.numer().magnitude().clone(),
+                    big.denom().magnitude().clone(),
+                )
+            };
+
+        let twos = denom_rem.trailing_zeros().unwrap_or(0);
+        if twos > 1000 {
+            return None;
+        }
+        if twos > 0 {
+            denom_rem >>= twos;
+        }
+
+        let five = BigUint::from(5_u32);
+        let mut fives: u64 = 0;
+        while (&denom_rem % &five).is_zero() {
+            fives += 1;
+            if fives > 1000 {
+                return None;
+            }
+            denom_rem /= &five;
+        }
+        if !denom_rem.is_one() {
+            return None;
+        }
+
+        let scale = twos.max(fives);
+        let mut scaled = numer_abs;
+        if scale > fives
+            && let Ok(pow5) = u32::try_from(scale - fives)
+        {
+            scaled *= five.pow(pow5);
+        }
+        if scale > twos {
+            scaled <<= scale - twos;
+        }
+
+        let sign = if negative { "-" } else { "" };
+        if scale == 0 {
+            return Some(format!("{sign}{scaled}"));
+        }
+
+        let digits = scaled.to_string();
+        let scale_usize = usize::try_from(scale).ok()?;
+        if digits.len() <= scale_usize {
+            let zeros = "0".repeat(scale_usize - digits.len());
+            return Some(format!("{sign}0.{zeros}{digits}"));
+        }
+
+        let split_at = digits.len() - scale_usize;
+        let int_part = digits.get(..split_at)?;
+        let frac_part = digits.get(split_at..)?;
+
+        Some(format!("{sign}{int_part}.{frac_part}"))
+    }
+
     /// Returns a lossy floating-point approximation for display or reporting.
     pub fn to_f64_lossy(&self) -> f64 {
         self.inner.to_f64_lossy()
+    }
+
+    /// Returns `|self|`.
+    #[must_use]
+    pub fn abs(&self) -> Self {
+        Self {
+            inner: self.inner.abs(),
+        }
     }
 
     /// Returns `-self`.
@@ -159,6 +275,11 @@ impl Rational {
         Self {
             inner: self.inner.negated(),
         }
+    }
+
+    /// Computes `self / rhs`, returning `None` if `rhs == 0`.
+    pub fn checked_div(&self, rhs: &Self) -> Option<Self> {
+        self.inner.checked_div(&rhs.inner).map(Self::from_number)
     }
 }
 
@@ -520,12 +641,95 @@ pub fn scale_decimal_row<K: Copy + Ord>(
     )
 }
 
+pub(crate) struct ScaledLevel<K> {
+    pub(crate) terms: Vec<(K, i64)>,
+    pub(crate) sigma: number::Rational,
+    pub(crate) constant: number::Rational,
+}
+
+pub(crate) fn scale_rational_level<K: Copy + Ord>(
+    terms: impl IntoIterator<Item = (K, Rational)>,
+    offset: Rational,
+) -> Result<ScaledLevel<K>, ScalingError> {
+    let mut combined: BTreeMap<K, BigRational> = BTreeMap::new();
+    for (key, coeff) in terms {
+        if coeff.is_zero() {
+            continue;
+        }
+        let next = match combined.remove(&key) {
+            Some(prev) => prev + coeff.into_big(),
+            None => coeff.into_big(),
+        };
+        if !next.is_zero() {
+            combined.insert(key, next);
+        }
+    }
+
+    let common_den = exact_rational::Rational::common_denom(combined.values());
+    let scaled_terms: Vec<(K, BigInt)> = combined
+        .into_iter()
+        .map(|(k, v)| (k, exact_rational::Rational::scale_to(&v, &common_den)))
+        .collect();
+
+    let coeff_limit = BigInt::from(domain::COEFFICIENT_LIMIT);
+    let already_fits =
+        common_den.is_one() && scaled_terms.iter().all(|(_, c)| c.abs() <= coeff_limit);
+
+    let divisor = if already_fits {
+        BigInt::one()
+    } else {
+        scaled_terms
+            .iter()
+            .map(|(_, c)| c)
+            .fold(BigInt::zero(), |acc, val| {
+                if acc.is_one() {
+                    acc
+                } else {
+                    exact_rational::Rational::gcd(acc, val.abs())
+                }
+            })
+    };
+
+    let reduce = |value: BigInt| -> BigInt {
+        if divisor.is_zero() || divisor.is_one() {
+            value
+        } else {
+            value / &divisor
+        }
+    };
+
+    let limit = domain::COEFFICIENT_LIMIT.unsigned_abs();
+    let mut out_terms = Vec::with_capacity(scaled_terms.len());
+    for (k, c) in scaled_terms {
+        let coeff = reduce(c).to_i64().ok_or(ScalingError::Overflow)?;
+        if coeff.unsigned_abs() > limit {
+            return Err(ScalingError::CoefficientLimitExceeded { coefficient: coeff });
+        }
+        out_terms.push((k, coeff));
+    }
+
+    let sigma_den = if divisor.is_zero() {
+        BigInt::one()
+    } else {
+        divisor
+    };
+    let sigma = number::Rational::from_big(BigRational::new(common_den, sigma_den));
+
+    Ok(ScaledLevel {
+        terms: out_terms,
+        sigma,
+        constant: offset.to_number(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::str::FromStr as _;
 
     use num_bigint::BigInt;
     use num_rational::BigRational;
+
+    use milp_exact::number;
 
     use crate::exact;
 
@@ -604,6 +808,93 @@ mod tests {
         assert_eq!(
             exact::Rational::new(3, 2).unwrap().denominator_i128(),
             Some(2)
+        );
+    }
+
+    #[test]
+    fn rational_accessors_decimal_string_and_level_scaling_work_without_interop() {
+        assert_eq!(
+            exact::Rational::zero().to_decimal_string().as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            exact::Rational::from(-7).to_decimal_string().as_deref(),
+            Some("-7")
+        );
+        assert_eq!(
+            exact::Rational::new(1, 2)
+                .unwrap()
+                .to_decimal_string()
+                .as_deref(),
+            Some("0.5")
+        );
+        assert_eq!(
+            exact::Rational::new(-1, 40)
+                .unwrap()
+                .to_decimal_string()
+                .as_deref(),
+            Some("-0.025")
+        );
+        assert_eq!(
+            exact::Rational::new(-125, 4)
+                .unwrap()
+                .to_decimal_string()
+                .as_deref(),
+            Some("-31.25")
+        );
+        assert_eq!(
+            exact::Rational::new(1, 3).unwrap().to_decimal_string(),
+            None
+        );
+
+        let r = exact::Rational::new(-6, 8).unwrap();
+        assert!(r.is_negative());
+        assert!(!r.is_positive());
+        assert_eq!(r.abs(), exact::Rational::new(3, 4).unwrap());
+        assert_eq!(r.as_i128_ratio(), Some((-3, 4)));
+        assert_eq!(r.numerator_string(), "-3");
+        assert_eq!(r.denominator_string(), "4");
+        assert_eq!(r.checked_div(&exact::Rational::zero()), None);
+        assert_eq!(
+            r.checked_div(&exact::Rational::new(3, 2).unwrap()),
+            Some(exact::Rational::new(-1, 2).unwrap())
+        );
+
+        let huge_num = BigInt::from(i128::MAX) * BigInt::from(10) + BigInt::from(3);
+        let huge_den = BigInt::from(10_i64).pow(42);
+        let huge = exact::Rational::from_big(BigRational::new(huge_num.clone(), huge_den.clone()));
+        assert_eq!(huge.as_i128_ratio(), None);
+        assert_eq!(huge.numerator_string(), huge_num.to_string());
+        assert_eq!(huge.denominator_string(), huge_den.to_string());
+        let huge_dec = huge.to_decimal_string().unwrap();
+        assert!(huge_dec.starts_with("0.0017"));
+        assert_eq!(exact::Rational::from_str(&huge_dec).unwrap(), huge);
+
+        let lvl = exact::scale_rational_level(
+            [
+                (0_u32, exact::Rational::new(2, 3).unwrap()),
+                (1_u32, exact::Rational::new(4, 3).unwrap()),
+                (0_u32, exact::Rational::zero()),
+            ],
+            exact::Rational::new(1, 5).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lvl.terms, vec![(0, 1), (1, 2)]);
+        assert_eq!(lvl.sigma, number::Rational::new(3, 2).unwrap());
+        assert_eq!(lvl.constant, number::Rational::new(1, 5).unwrap());
+
+        let big_int_lvl = exact::scale_rational_level(
+            [
+                (0_u32, exact::Rational::from(1_000_000_000_000_000_i64)),
+                (1_u32, exact::Rational::from(2_000_000_000_000_000_i64)),
+            ],
+            exact::Rational::zero(),
+        )
+        .unwrap();
+        assert_eq!(big_int_lvl.terms, vec![(0, 1), (1, 2)]);
+        assert_eq!(
+            big_int_lvl.sigma,
+            number::Rational::new(1, 1_000_000_000_000_000).unwrap()
         );
     }
 }

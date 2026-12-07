@@ -254,3 +254,131 @@ fn builder_implements_debug() {
     let text = format!("{b:?}");
     assert!(text.contains("Builder"));
 }
+
+#[test]
+fn build_rejects_unclipped_row_and_objective_activity_exceeding_bound_limit() {
+    let max_bound = model::Bounds::MAX;
+
+    // 1. Row whose finite lower bound + unconstrained upper activity exceeds 2^53 -> ActivityLimitExceeded.
+    let mut b_row_hi = model::Builder::new();
+    let x = b_row_hi.add_integer(0, max_bound).unwrap();
+    b_row_hi.add_ge([(x, 2)], 0).unwrap();
+    b_row_hi
+        .set_objective(model::Sense::Minimize, [(x, 1)])
+        .unwrap();
+    assert_eq!(
+        b_row_hi.build().unwrap_err(),
+        model::BuildError::ActivityLimitExceeded
+    );
+
+    // 2. Row with negative activity exceeding -2^53 -> ActivityLimitExceeded.
+    let mut b_row_lo = model::Builder::new();
+    let x_lo = b_row_lo.add_integer(-max_bound, 0).unwrap();
+    b_row_lo.add_le([(x_lo, 2)], 0).unwrap();
+    b_row_lo
+        .set_objective(model::Sense::Minimize, [(x_lo, 1)])
+        .unwrap();
+    assert_eq!(
+        b_row_lo.build().unwrap_err(),
+        model::BuildError::ActivityLimitExceeded
+    );
+
+    // 3. Same wide variable with upper-clipped row `2*x <= 10` keeps clipped activity in [-2^53, 2^53].
+    let mut b_row_clipped = model::Builder::new();
+    let x_clip = b_row_clipped.add_integer(0, max_bound).unwrap();
+    b_row_clipped.add_le([(x_clip, 2)], 10).unwrap();
+    b_row_clipped
+        .set_objective(model::Sense::Minimize, [(x_clip, 1)])
+        .unwrap();
+    let out_clip = b_row_clipped
+        .build()
+        .unwrap()
+        .solve(&options::Options::default())
+        .unwrap();
+    assert_eq!(out_clip.status(), solve::Status::Optimal);
+    assert_eq!(out_clip.objective(), Some(&exact::Rational::from(0)));
+
+    // 4. Objective activity exceeding +-2^53 on a non-steered side -> ActivityLimitExceeded.
+    for sense in [model::Sense::Minimize, model::Sense::Maximize] {
+        let mut b_obj = model::Builder::new();
+        let v = b_obj.add_integer(0, max_bound).unwrap();
+        b_obj.set_objective(sense, [(v, 2)]).unwrap();
+        assert_eq!(
+            b_obj.build().unwrap_err(),
+            model::BuildError::ActivityLimitExceeded
+        );
+    }
+
+    // 5. Half-bounded variable with non-steered lower objective activity < -2^53 or > 2^53.
+    let mut b_half = model::Builder::new();
+    let h = b_half
+        .add_var(
+            model::Bounds::at_least(1_i64 << 10).unwrap(),
+            model::VarKind::Continuous,
+        )
+        .unwrap();
+    b_half
+        .set_objective(model::Sense::Minimize, [(h, 1_i64 << 44)])
+        .unwrap();
+    assert_eq!(
+        b_half.build().unwrap_err(),
+        model::BuildError::ActivityLimitExceeded
+    );
+
+    // 6. Unreachable row still reports UnreachableRow even with wide bounds.
+    let mut b_unreach = model::Builder::new();
+    let u = b_unreach.add_integer(0, max_bound).unwrap();
+    b_unreach.add_ge([(u, 2)], (1_i64 << 54) + 1).unwrap();
+    b_unreach
+        .set_objective(model::Sense::Minimize, [(u, 1)])
+        .unwrap();
+    assert_eq!(
+        b_unreach.build().unwrap_err(),
+        model::BuildError::UnreachableRow
+    );
+}
+
+#[test]
+fn indicator_rational_and_decimal_validate_errors_atomically() {
+    let mut b = model::Builder::new();
+    let lit = b.add_binary().unwrap();
+    let half = b
+        .add_var(model::Bounds::at_most(5).unwrap(), model::VarKind::Integer)
+        .unwrap();
+
+    // Range whose upper side is bounded (x <= 5) but lower side is unbounded (-x <= -1 needs x >= -inf)
+    // must fail cleanly without leaving a partial row in the builder.
+    let res = b.add_indicator_rational(
+        lit,
+        model::ActiveOn::One,
+        [(half, exact::Rational::new(1, 2).unwrap())],
+        model::LinearRange::Range {
+            lower: exact::Rational::from(1),
+            upper: exact::Rational::from(2),
+        },
+    );
+    assert!(matches!(
+        res,
+        Err(model::BuildError::InvalidIndicator { .. })
+    ));
+
+    let crossed = b.add_indicator_decimal(
+        lit,
+        model::ActiveOn::Zero,
+        [(half, exact::Decimal::from_i64(1))],
+        model::LinearRange::Range {
+            lower: exact::Decimal::from_i64(3),
+            upper: exact::Decimal::from_i64(2),
+        },
+    );
+    assert_eq!(
+        crossed,
+        Err(model::BuildError::Scaling(
+            exact::ScalingError::CrossedRange
+        ))
+    );
+
+    b.set_objective(model::Sense::Minimize, [(lit, 1)]).unwrap();
+    let mdl = b.build().unwrap();
+    assert_eq!(mdl.num_rows(), 0);
+}

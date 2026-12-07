@@ -506,3 +506,94 @@ fn independent_check_model_and_check_point_verify_and_reject_violations() {
         Err(check::Violation::ColumnUpper(_))
     ));
 }
+
+#[test]
+fn indicator_decimal_and_rational_support_le_ge_eq_and_range() {
+    let dec = |s: &str| exact::Decimal::from_str(s).unwrap();
+    let rat = |n: i128, d: i128| exact::Rational::new(n, d).unwrap();
+
+    let mut b = model::Builder::new();
+    let z_le = b.add_binary().unwrap();
+    let z_ge = b.add_binary().unwrap();
+    let z_eq = b.add_binary().unwrap();
+    let z_rng = b.add_binary().unwrap();
+    let x = b.add_continuous(0, 10).unwrap();
+    let y = b.add_continuous(0, 10).unwrap();
+
+    // z_le == 1 => 0.5*x + 0.25*y <= 1.5
+    let c_le = b
+        .add_indicator_decimal(
+            z_le,
+            model::ActiveOn::One,
+            [(x, dec("0.5")), (y, dec("0.25"))],
+            model::LinearRange::le(dec("1.5")),
+        )
+        .unwrap();
+    assert_eq!(c_le.len(), 1);
+
+    // z_ge == 0 => (1/3)*x + (1/6)*y >= 2/3
+    let c_ge = b
+        .add_indicator_rational(
+            z_ge,
+            model::ActiveOn::Zero,
+            [(x, rat(1, 3)), (y, rat(1, 6))],
+            model::LinearRange::ge(rat(2, 3)),
+        )
+        .unwrap();
+    assert_eq!(c_ge.len(), 1);
+
+    // z_eq == 1 => 0.2*x == 0.6  <=>  x == 3
+    let c_eq = b
+        .add_indicator_decimal(
+            z_eq,
+            model::ActiveOn::One,
+            [(x, dec("0.2"))],
+            model::LinearRange::eq(dec("0.6")),
+        )
+        .unwrap();
+    assert_eq!(c_eq.len(), 2);
+
+    // z_rng == 1 => 1/2 <= (1/4)*y <= 3/4  <=>  2 <= y <= 3
+    let c_rng = b
+        .add_indicator_rational(
+            z_rng,
+            model::ActiveOn::One,
+            [(y, rat(1, 4))],
+            model::LinearRange::between(rat(1, 2), rat(3, 4)).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(c_rng.len(), 2);
+
+    // Force z_le = 1, z_ge = 0, z_eq = 1, z_rng = 1, maximize x + y.
+    // x == 3 from z_eq=1; 0.5*3 + 0.25*y <= 1.5 => y <= 0, wait: z_rng=1 forces y >= 2!
+    // So set z_le = 0 (not active), z_ge = 0, z_eq = 1, z_rng = 1 => x = 3, y in [2, 3].
+    b.add_eq([(z_le, 1)], 0).unwrap();
+    b.add_eq([(z_ge, 1)], 0).unwrap();
+    b.add_eq([(z_eq, 1)], 1).unwrap();
+    b.add_eq([(z_rng, 1)], 1).unwrap();
+    b.add_level_decimal(
+        model::Sense::Maximize,
+        [(x, dec("0.5")), (y, dec("0.25"))],
+        dec("0.125"),
+        model::HoldRule::Exact,
+    )
+    .unwrap();
+
+    let mdl = b.build().unwrap();
+    assert_eq!(mdl.num_rows(), 10);
+    let out = mdl.solve(&options::Options::default()).unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    // Max at x = 3, y = 3 => 0.5*3 + 0.25*3 + 0.125 = 1.5 + 0.75 + 0.125 = 2.375 = 19/8.
+    let expected = rat(19, 8);
+    assert_eq!(out.objective(), Some(&expected));
+    assert_eq!(expected.to_decimal_string().as_deref(), Some("2.375"));
+    assert_eq!(expected.numerator_string(), "19");
+    assert_eq!(expected.denominator_string(), "8");
+    assert_eq!(expected.as_i128_ratio(), Some((19, 8)));
+
+    let sol = out.solution().unwrap();
+    assert_eq!(sol.value(x), Some(&exact::Rational::from(3)));
+    assert_eq!(sol.value(y), Some(&exact::Rational::from(3)));
+    let checked = check::check_model(&mdl, sol, check::CheckMode::Integral).unwrap();
+    assert_eq!(checked, vec![expected]);
+}

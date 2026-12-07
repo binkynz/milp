@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use milp_core::model::{column, row as core_row, tie};
 use milp_core::{domain, invariant};
+use milp_exact::number;
 
 use crate::{exact, lazy, model, solve};
 
@@ -276,87 +277,100 @@ impl model::Builder {
         active_on: model::ActiveOn,
         constraint: model::LinearLe,
     ) -> Result<model::Constraint, model::BuildError> {
-        let lit_var = self.var_info(literal)?;
-        let is_binary = lit_var.kind == model::VarKind::Integer
-            && lit_var.bounds.lower() == Some(0)
-            && lit_var.bounds.upper() == Some(1);
-        if !is_binary {
-            return Err(model::BuildError::InvalidIndicator {
-                reason: "indicator literal must be an integer variable on [0, 1]",
+        let prepared = self.prepare_indicator(literal, active_on, constraint)?;
+
+        self.push_row(prepared.terms, prepared.range, prepared.indicator)
+    }
+
+    /// Adds an indicator constraint over exact [`exact::Rational`] values: when
+    /// `literal == active_on`, enforce `constraint` (`Le`, `Ge`, `Eq`, or `Range`).
+    ///
+    /// Losslessly clears fractional denominators to coprime integer inequalities before computing
+    /// exact big-M linearizations. Returns the created [`model::Constraint`] handles (one for
+    /// `Le`/`Ge`, two for `Eq`/`Range`).
+    pub fn add_indicator_rational(
+        &mut self,
+        literal: model::Var,
+        active_on: model::ActiveOn,
+        terms: impl IntoIterator<Item = (model::Var, exact::Rational)>,
+        constraint: model::LinearRange<exact::Rational>,
+    ) -> Result<Vec<model::Constraint>, model::BuildError> {
+        let mut checked = Vec::new();
+        for (var, coeff) in terms {
+            self.var_info(var)?;
+            checked.push((var, coeff));
+        }
+
+        let inequalities: Vec<model::LinearLe> = match constraint {
+            model::LinearRange::Le(upper) => {
+                vec![Self::scale_rational_le(checked, upper)?]
+            }
+            model::LinearRange::Ge(lower) => {
+                vec![Self::scale_rational_ge(checked, lower)?]
+            }
+            model::LinearRange::Eq(rhs) => {
+                let le = Self::scale_rational_le(checked.clone(), rhs.clone())?;
+                let ge = Self::scale_rational_ge(checked, rhs)?;
+                vec![le, ge]
+            }
+            model::LinearRange::Range { lower, upper } => {
+                if lower > upper {
+                    return Err(exact::ScalingError::CrossedRange.into());
+                }
+                let le = Self::scale_rational_le(checked.clone(), upper)?;
+                let ge = Self::scale_rational_ge(checked, lower)?;
+                vec![le, ge]
+            }
+        };
+
+        let mut prepared = Vec::with_capacity(inequalities.len());
+        for ineq in inequalities {
+            prepared.push(self.prepare_indicator(literal, active_on, ineq)?);
+        }
+        let extra = prepared.len().saturating_sub(1);
+        if u32::try_from(self.rows.len().saturating_add(extra)).is_err() {
+            return Err(model::BuildError::TooManyItems {
+                kind: "constraints",
             });
         }
-        if constraint.terms().iter().any(|&(v, _)| v == literal) {
-            return Err(model::BuildError::InvalidIndicator {
-                reason: "indicator literal must not appear in the implied constraint",
-            });
+
+        let mut handles = Vec::with_capacity(prepared.len());
+        for row in prepared {
+            handles.push(self.push_row(row.terms, row.range, row.indicator)?);
         }
 
-        let mut max_activity: i128 = 0;
-        for &(var, coeff) in constraint.terms() {
-            let info = self.var_info(var)?;
-            Self::check_coefficient(coeff)?;
-            let bound = match coeff > 0 {
-                true => info.bounds.upper(),
-                false => info.bounds.lower(),
-            };
-            let Some(bound) = bound else {
-                return Err(model::BuildError::InvalidIndicator {
-                    reason: "indicator implied constraint requires finite bounds on active side",
-                });
-            };
-            let term = i128::from(coeff)
-                .checked_mul(i128::from(bound))
-                .ok_or(model::BuildError::Overflow)?;
-            max_activity = max_activity
-                .checked_add(term)
-                .ok_or(model::BuildError::Overflow)?;
-        }
+        Ok(handles)
+    }
 
-        let rhs = i128::from(constraint.rhs());
-        let slack = max_activity
-            .checked_sub(rhs)
-            .ok_or(model::BuildError::Overflow)?;
-        if slack <= 0 {
-            let terms: Vec<(column::Id, i64)> = constraint
-                .terms()
-                .iter()
-                .map(|&(v, c)| (v.to_column(), c))
-                .collect();
-            return self.push_row(terms, domain::Range::AtMost(constraint.rhs()), None);
-        }
+    /// Adds an indicator constraint over exact [`exact::Decimal`] values: when
+    /// `literal == active_on`, enforce `constraint` (`Le`, `Ge`, `Eq`, or `Range`).
+    ///
+    /// Losslessly clears decimal denominators to coprime integer inequalities before computing
+    /// exact big-M linearizations. Returns the created [`model::Constraint`] handles (one for
+    /// `Le`/`Ge`, two for `Eq`/`Range`).
+    pub fn add_indicator_decimal(
+        &mut self,
+        literal: model::Var,
+        active_on: model::ActiveOn,
+        terms: impl IntoIterator<Item = (model::Var, exact::Decimal)>,
+        constraint: model::LinearRange<exact::Decimal>,
+    ) -> Result<Vec<model::Constraint>, model::BuildError> {
+        let rat_constraint = match constraint {
+            model::LinearRange::Le(u) => model::LinearRange::Le(u.to_rational()),
+            model::LinearRange::Ge(l) => model::LinearRange::Ge(l.to_rational()),
+            model::LinearRange::Eq(v) => model::LinearRange::Eq(v.to_rational()),
+            model::LinearRange::Range { lower, upper } => model::LinearRange::Range {
+                lower: lower.to_rational(),
+                upper: upper.to_rational(),
+            },
+        };
 
-        let slack_i64 = i64::try_from(slack).map_err(|_| model::BuildError::Overflow)?;
-        match active_on {
-            model::ActiveOn::One => {
-                let upper_i64 =
-                    i64::try_from(max_activity).map_err(|_| model::BuildError::Overflow)?;
-                let mut terms: Vec<(model::Var, i64)> = constraint.terms().to_vec();
-                terms.push((literal, slack_i64));
-                let summed = self.sum_terms(terms)?;
-                let native = match constraint.terms() {
-                    [(forced, 1)] if constraint.rhs() == 0 => {
-                        let info = self.var_info(*forced)?;
-                        info.bounds
-                            .lower()
-                            .and(info.bounds.upper())
-                            .filter(|&u| u > 0 && u == upper_i64)
-                            .map(|_| model::NativeIndicator {
-                                literal: literal.to_column(),
-                                forced: forced.to_column(),
-                            })
-                    }
-                    _ => None,
-                };
-                self.push_row(summed, domain::Range::AtMost(upper_i64), native)
-            }
-            model::ActiveOn::Zero => {
-                let neg_slack = slack_i64.checked_neg().ok_or(model::BuildError::Overflow)?;
-                let mut terms: Vec<(model::Var, i64)> = constraint.terms().to_vec();
-                terms.push((literal, neg_slack));
-                let summed = self.sum_terms(terms)?;
-                self.push_row(summed, domain::Range::AtMost(constraint.rhs()), None)
-            }
-        }
+        self.add_indicator_rational(
+            literal,
+            active_on,
+            terms.into_iter().map(|(v, d)| (v, d.to_rational())),
+            rat_constraint,
+        )
     }
 
     /// Sets a single objective with zero offset.
@@ -419,6 +433,93 @@ impl model::Builder {
         }
 
         self.push_level(sense, terms, offset, hold)
+    }
+
+    /// Appends a lexicographic objective level over exact [`exact::Rational`] coefficients and
+    /// offset in priority order.
+    ///
+    /// Losslessly scales fractional objective terms into coprime integer coordinates and preserves
+    /// exact rescaling metadata so solved objectives, dual bounds, and hold tolerances stay exact
+    /// in original units. Fails with [`model::BuildError::ObjectiveAlreadySet`] if
+    /// [`model::Builder::set_objective`] was already used.
+    pub fn add_level_rational(
+        &mut self,
+        sense: model::Sense,
+        terms: impl IntoIterator<Item = (model::Var, exact::Rational)>,
+        offset: exact::Rational,
+        hold: model::HoldRule,
+    ) -> Result<model::LevelId, model::BuildError> {
+        if self.single_objective == model::ObjectiveRegistration::Single {
+            return Err(model::BuildError::ObjectiveAlreadySet);
+        }
+
+        let mut checked = Vec::new();
+        for (var, coeff) in terms {
+            self.var_info(var)?;
+            checked.push((var, coeff));
+        }
+
+        let scaled = exact::scale_rational_level(checked, offset)?;
+        let mapped: Vec<(column::Id, i64)> = scaled
+            .terms
+            .into_iter()
+            .map(|(v, c)| (v.to_column(), c))
+            .collect();
+        for &(_, coeff) in &mapped {
+            Self::check_coefficient(coeff)?;
+        }
+
+        let slot =
+            u32::try_from(self.levels.len()).map_err(|_| model::BuildError::TooManyItems {
+                kind: "objective levels",
+            })?;
+        let identity_scale = scaled.sigma == number::Rational::one();
+        let exact_offset = scaled
+            .constant
+            .as_i128()
+            .and_then(|v| i64::try_from(v).ok());
+        let (offset_i64, scale) = match (identity_scale, exact_offset) {
+            (true, Some(off)) => (off, None),
+            _ => (
+                0,
+                Some(model::LevelScale {
+                    sigma: scaled.sigma,
+                    constant: scaled.constant,
+                }),
+            ),
+        };
+
+        self.levels.push(model::PendingLevel {
+            sense,
+            terms: mapped,
+            offset: offset_i64,
+            scale,
+            hold,
+        });
+
+        Ok(model::LevelId::from_slot(slot))
+    }
+
+    /// Appends a lexicographic objective level over exact [`exact::Decimal`] coefficients and
+    /// offset in priority order.
+    ///
+    /// Losslessly scales decimal objective terms into coprime integer coordinates and preserves
+    /// exact rescaling metadata so solved objectives, dual bounds, and hold tolerances stay exact
+    /// in original units. Fails with [`model::BuildError::ObjectiveAlreadySet`] if
+    /// [`model::Builder::set_objective`] was already used.
+    pub fn add_level_decimal(
+        &mut self,
+        sense: model::Sense,
+        terms: impl IntoIterator<Item = (model::Var, exact::Decimal)>,
+        offset: exact::Decimal,
+        hold: model::HoldRule,
+    ) -> Result<model::LevelId, model::BuildError> {
+        self.add_level_rational(
+            sense,
+            terms.into_iter().map(|(v, d)| (v, d.to_rational())),
+            offset.to_rational(),
+            hold,
+        )
     }
 
     /// Appends a single-variable deterministic tie-break coordinate.
@@ -493,6 +594,145 @@ impl model::Builder {
         });
 
         Ok(())
+    }
+
+    fn prepare_indicator(
+        &self,
+        literal: model::Var,
+        active_on: model::ActiveOn,
+        constraint: model::LinearLe,
+    ) -> Result<model::PendingRow, model::BuildError> {
+        let lit_var = self.var_info(literal)?;
+        let is_binary = lit_var.kind == model::VarKind::Integer
+            && lit_var.bounds.lower() == Some(0)
+            && lit_var.bounds.upper() == Some(1);
+        if !is_binary {
+            return Err(model::BuildError::InvalidIndicator {
+                reason: "indicator literal must be an integer variable on [0, 1]",
+            });
+        }
+        if constraint.terms().iter().any(|&(v, _)| v == literal) {
+            return Err(model::BuildError::InvalidIndicator {
+                reason: "indicator literal must not appear in the implied constraint",
+            });
+        }
+
+        let mut max_activity: i128 = 0;
+        for &(var, coeff) in constraint.terms() {
+            let info = self.var_info(var)?;
+            Self::check_coefficient(coeff)?;
+            let bound = match coeff > 0 {
+                true => info.bounds.upper(),
+                false => info.bounds.lower(),
+            };
+            let Some(bound) = bound else {
+                return Err(model::BuildError::InvalidIndicator {
+                    reason: "indicator implied constraint requires finite bounds on active side",
+                });
+            };
+            let term = i128::from(coeff)
+                .checked_mul(i128::from(bound))
+                .ok_or(model::BuildError::Overflow)?;
+            max_activity = max_activity
+                .checked_add(term)
+                .ok_or(model::BuildError::Overflow)?;
+        }
+
+        let rhs = i128::from(constraint.rhs());
+        let slack = max_activity
+            .checked_sub(rhs)
+            .ok_or(model::BuildError::Overflow)?;
+        if slack <= 0 {
+            let terms: Vec<(column::Id, i64)> = constraint
+                .terms()
+                .iter()
+                .map(|&(v, c)| (v.to_column(), c))
+                .collect();
+            for &(_, coeff) in &terms {
+                Self::check_coefficient(coeff)?;
+            }
+            return Ok(model::PendingRow {
+                terms,
+                range: domain::Range::AtMost(constraint.rhs()),
+                indicator: None,
+            });
+        }
+
+        let slack_i64 = i64::try_from(slack).map_err(|_| model::BuildError::Overflow)?;
+        let (summed, range, indicator) = match active_on {
+            model::ActiveOn::One => {
+                let upper_i64 =
+                    i64::try_from(max_activity).map_err(|_| model::BuildError::Overflow)?;
+                let mut terms: Vec<(model::Var, i64)> = constraint.terms().to_vec();
+                terms.push((literal, slack_i64));
+                let summed = self.sum_terms(terms)?;
+                let native = match constraint.terms() {
+                    [(forced, 1)] if constraint.rhs() == 0 => {
+                        let info = self.var_info(*forced)?;
+                        info.bounds
+                            .lower()
+                            .and(info.bounds.upper())
+                            .filter(|&u| u > 0 && u == upper_i64)
+                            .map(|_| model::NativeIndicator {
+                                literal: literal.to_column(),
+                                forced: forced.to_column(),
+                            })
+                    }
+                    _ => None,
+                };
+                (summed, domain::Range::AtMost(upper_i64), native)
+            }
+            model::ActiveOn::Zero => {
+                let neg_slack = slack_i64.checked_neg().ok_or(model::BuildError::Overflow)?;
+                let mut terms: Vec<(model::Var, i64)> = constraint.terms().to_vec();
+                terms.push((literal, neg_slack));
+                let summed = self.sum_terms(terms)?;
+                (summed, domain::Range::AtMost(constraint.rhs()), None)
+            }
+        };
+        for &(_, coeff) in &summed {
+            Self::check_coefficient(coeff)?;
+        }
+
+        Ok(model::PendingRow {
+            terms: summed,
+            range,
+            indicator,
+        })
+    }
+
+    fn scale_rational_le(
+        terms: Vec<(model::Var, exact::Rational)>,
+        upper: exact::Rational,
+    ) -> Result<model::LinearLe, model::BuildError> {
+        let scaled = exact::scale_rational_row(terms, None, Some(upper))?;
+        let rhs = scaled.upper.ok_or_else(|| {
+            model::BuildError::Invariant(solve::InvariantError::new(invariant::Error::new(
+                &"milp::model::indicator_le_range",
+            )))
+        })?;
+
+        model::LinearLe::new(scaled.terms, rhs)
+    }
+
+    fn scale_rational_ge(
+        terms: Vec<(model::Var, exact::Rational)>,
+        lower: exact::Rational,
+    ) -> Result<model::LinearLe, model::BuildError> {
+        let scaled = exact::scale_rational_row(terms, Some(lower), None)?;
+        let rhs_lo = scaled.lower.ok_or_else(|| {
+            model::BuildError::Invariant(solve::InvariantError::new(invariant::Error::new(
+                &"milp::model::indicator_ge_range",
+            )))
+        })?;
+        let neg_rhs = rhs_lo.checked_neg().ok_or(model::BuildError::Overflow)?;
+        let neg_terms: Vec<(model::Var, i64)> = scaled
+            .terms
+            .into_iter()
+            .map(|(v, c)| Ok((v, c.checked_neg().ok_or(model::BuildError::Overflow)?)))
+            .collect::<Result<_, model::BuildError>>()?;
+
+        model::LinearLe::new(neg_terms, neg_rhs)
     }
 
     fn add_scaled_rational_row(
@@ -574,6 +814,7 @@ impl model::Builder {
             sense,
             terms: summed,
             offset,
+            scale: None,
             hold,
         });
 

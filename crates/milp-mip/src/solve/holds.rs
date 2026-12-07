@@ -158,6 +158,9 @@ impl HoldTable {
 
     /// Computes and installs a hold for `level_idx` from component `(value, participation)` readings,
     /// ensuring `Exact` requires `Optimal` and `Relative` never tightens below the exact value.
+    ///
+    /// When `rescale` is `Some`, tolerances are evaluated in unscaled original objective space
+    /// (`unscale` -> add/subtract tolerance -> `scale` back to minimized internal coordinates).
     pub fn install_hold(
         &mut self,
         level_idx: usize,
@@ -165,6 +168,7 @@ impl HoldTable {
         status: LevelStatus,
         combine: Combination,
         readings: &[(Option<number::Rational>, Participation)],
+        rescale: Option<&scale::ObjectiveRescale>,
     ) -> Result<&HoldRecord, HoldError> {
         if readings.len() != self.num_components || level_idx >= self.records.len() {
             return Err(HoldError::InvalidState);
@@ -228,7 +232,7 @@ impl HoldTable {
                 }
                 let mut loosened = Vec::with_capacity(exact_base.len());
                 for base in &exact_base {
-                    let next = holds_apply::apply_rule_rational(rule, base)?;
+                    let next = holds_apply::apply_rule_rational(rule, base, rescale)?;
                     if next < *base {
                         return Err(HoldError::InvalidState);
                     }
@@ -402,6 +406,19 @@ pub struct LevelResourceOverrides {
     pub memory: Option<config::MemoryConfig>,
 }
 
+/// Policy when a lexicographic level with [`level::Rule::Exact`] stops at a per-level work
+/// budget before proving optimality across all components.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UnsettledExactPolicy {
+    /// Stop the lexicographic solve at the unsettled `Exact` level instead of advancing (default).
+    #[default]
+    Stop,
+    /// Explicitly mark the `Exact` level's hold as [`HoldKind::Drop`] and advance to subsequent
+    /// levels (filtering stale cross-level claims via [`HoldTable`]).
+    DropHold,
+}
+
 /// Per-level configuration overrides applied when entering a specific lexicographic level.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -410,6 +427,8 @@ pub struct LevelOptions {
     pub resources: LevelResourceOverrides,
     /// Branching, diving, heuristic, and restart overrides.
     pub search: LevelSearchOverrides,
+    /// Policy when an [`level::Rule::Exact`] level stops unsettled at a per-level work limit.
+    pub unsettled_exact: UnsettledExactPolicy,
 }
 
 impl LevelOptions {
@@ -429,6 +448,7 @@ impl LevelOptions {
                 heur: None,
                 restart: None,
             },
+            unsettled_exact: UnsettledExactPolicy::Stop,
         }
     }
 
@@ -443,6 +463,20 @@ impl LevelOptions {
     #[must_use]
     pub const fn work_limit(&self) -> Option<u64> {
         self.resources.work_limit
+    }
+
+    /// Sets the [`UnsettledExactPolicy`] applied when an [`level::Rule::Exact`] level stops
+    /// unsettled at a per-level work limit.
+    #[must_use]
+    pub const fn with_unsettled_exact(mut self, policy: UnsettledExactPolicy) -> Self {
+        self.unsettled_exact = policy;
+        self
+    }
+
+    /// Returns the configured [`UnsettledExactPolicy`] for this level.
+    #[must_use]
+    pub const fn unsettled_exact(&self) -> UnsettledExactPolicy {
+        self.unsettled_exact
     }
 
     /// Applies any populated overrides on top of `base`, returning the effective
@@ -509,6 +543,13 @@ impl ComponentInput {
     #[must_use]
     pub fn with_raw(mut self, raw_model: Arc<raw::RawModel>, rescale: Arc<scale::Rescale>) -> Self {
         self.raw_model = Some(raw_model);
+        self.rescale = Some(rescale);
+        self
+    }
+
+    /// Attaches an optional [`scale::Rescale`] without a raw model.
+    #[must_use]
+    pub fn with_rescale(mut self, rescale: Arc<scale::Rescale>) -> Self {
         self.rescale = Some(rescale);
         self
     }

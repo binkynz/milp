@@ -76,29 +76,29 @@ pub(crate) fn solve_components_with_observer(
     let mut final_stop = solve::StopReason::Completed;
     let mut final_ray: Option<solve::RayWitness> = None;
     let mut any_unsettled = false;
+    let mut first_unsettled_stop: Option<solve::StopReason> = None;
 
     for (lvl_idx, &(lvl_id, lvl_def)) in level_defs.iter().enumerate() {
-        let has_level_work_override = opts
-            .level_overrides
-            .get(&lvl_id)
-            .and_then(holds::LevelOptions::work_limit)
-            .is_some();
-        let mut level_cfg = opts
-            .level_overrides
-            .get(&lvl_id)
-            .map_or(*cfg, |ov| ov.apply_to(cfg));
-        if !has_level_work_override && let Some(global_limit) = cfg.control.work.work_limit {
-            let remaining = global_limit.saturating_sub(agg_metrics.total_raw());
-            if remaining == 0 {
-                final_stop = solve::StopReason::WorkLimit;
-                final_verdict = if comp_incumbents.iter().all(Option::is_some) {
-                    solve::LevelVerdict::Feasible
-                } else {
-                    solve::LevelVerdict::Unknown
-                };
-                break;
-            }
-            level_cfg.control.work.work_limit = Some(remaining);
+        let level_override = opts.level_overrides.get(&lvl_id);
+        let level_work_limit = level_override.and_then(holds::LevelOptions::work_limit);
+        let mut level_cfg = level_override.map_or(*cfg, |ov| ov.apply_to(cfg));
+        let remaining_global = cfg
+            .control
+            .work
+            .work_limit
+            .map(|global_limit| global_limit.saturating_sub(agg_metrics.total_raw()));
+        if remaining_global == Some(0) {
+            final_stop = first_unsettled_stop.unwrap_or(solve::StopReason::WorkLimit);
+            final_verdict = if comp_incumbents.iter().all(Option::is_some) {
+                solve::LevelVerdict::Feasible
+            } else {
+                solve::LevelVerdict::Unknown
+            };
+            break;
+        }
+        if let Some(remaining) = remaining_global {
+            level_cfg.control.work.work_limit =
+                Some(level_work_limit.map_or(remaining, |l| l.min(remaining)));
         }
         let level_cfg_arc = Arc::new(level_cfg);
         let combine = opts
@@ -153,8 +153,10 @@ pub(crate) fn solve_components_with_observer(
             if lvl_idx == 0 && components.len() == 1 {
                 spec = spec.with_initial_incumbent(opts.runtime.initial_incumbent.clone());
             }
-            if let (Some(rm), Some(rs)) = (&comp.raw_model, &comp.rescale) {
+            if let Some(rm) = &comp.raw_model {
                 spec.raw.raw_model = Some(Arc::clone(rm));
+            }
+            if let Some(rs) = &comp.rescale {
                 spec.raw.rescale = Some(Arc::clone(rs));
             }
 
@@ -318,12 +320,32 @@ pub(crate) fn solve_components_with_observer(
         let level_obj_val = combine_incumbent_values(combine, &readings);
 
         let is_last = lvl_idx + 1 == level_defs.len();
+        let global_budget_exhausted = cfg
+            .control
+            .work
+            .work_limit
+            .is_some_and(|global_limit| agg_metrics.total_raw() >= global_limit);
+        let level_work_cap_hit = level_stop == solve::StopReason::WorkLimit
+            && !global_budget_exhausted
+            && level_work_limit.is_some_and(|cap| remaining_global.is_none_or(|rem| cap < rem));
+        let unsettled_exact_policy = level_override.map_or(
+            holds::UnsettledExactPolicy::Stop,
+            holds::LevelOptions::unsettled_exact,
+        );
+        let allow_unsettled_for_rule = !matches!(lvl_def.rule(), level::Rule::Exact)
+            || unsettled_exact_policy == holds::UnsettledExactPolicy::DropHold;
         let can_advance_unsettled = !is_last
             && !any_infeasible
             && !any_unbounded
             && !any_inf_or_unb
-            && has_level_work_override
-            && level_stop == solve::StopReason::WorkLimit;
+            && level_work_cap_hit
+            && allow_unsettled_for_rule;
+
+        let level_rescale = components.iter().find_map(|c| {
+            c.rescale
+                .as_deref()
+                .and_then(|rs| rs.objectives().get(lvl_idx))
+        });
 
         let (level_verdict, hold_kind, advanced_unsettled) = if any_infeasible {
             (
@@ -348,6 +370,7 @@ pub(crate) fn solve_components_with_observer(
                         holds::LevelStatus::Optimal,
                         combine,
                         &readings,
+                        level_rescale,
                     )?
                     .kind
             } else {
@@ -363,6 +386,7 @@ pub(crate) fn solve_components_with_observer(
                     holds::LevelStatus::Feasible,
                     combine,
                     &readings,
+                    level_rescale,
                 )?;
                 (solve::LevelVerdict::Feasible, rec.kind, true)
             } else {
@@ -425,10 +449,17 @@ pub(crate) fn solve_components_with_observer(
         }
         if advanced_unsettled {
             any_unsettled = true;
+            if first_unsettled_stop.is_none() {
+                first_unsettled_stop = Some(level_stop);
+            }
             continue;
         }
         if level_stop != solve::StopReason::Completed || !all_optimal {
-            final_stop = level_stop;
+            final_stop = if level_stop == solve::StopReason::Completed {
+                first_unsettled_stop.unwrap_or(level_stop)
+            } else {
+                level_stop
+            };
             final_verdict = if comp_incumbents.iter().all(Option::is_some) {
                 solve::LevelVerdict::Feasible
             } else {
@@ -442,6 +473,9 @@ pub(crate) fn solve_components_with_observer(
             } else {
                 solve::LevelVerdict::Unknown
             };
+            if let Some(stop) = first_unsettled_stop {
+                final_stop = stop;
+            }
         }
     }
 

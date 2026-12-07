@@ -188,6 +188,19 @@ pub enum PureLpDispatch {
     Off,
 }
 
+/// Policy when a lexicographic level with [`crate::model::HoldRule::Exact`] stops at a
+/// per-level work budget before proving optimality.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UnsettledExactPolicy {
+    /// Stop the lexicographic solve at the unsettled `Exact` level instead of advancing (default).
+    #[default]
+    Stop,
+    /// Explicitly drop the `Exact` level's hold ([`crate::solve::HoldKind::Drop`]) and advance to
+    /// subsequent levels.
+    DropHold,
+}
+
 /// Per-level overrides applied on top of [`Options`] for a specific lexicographic level.
 ///
 /// Any unknown [`model::LevelId`] key in [`Options::level_overrides`] is rejected before search
@@ -203,6 +216,9 @@ pub struct LevelOptions {
     pub cuts: Option<Cuts>,
     /// Optional heuristic override for this level.
     pub heuristics: Option<Heuristics>,
+    /// Policy when an [`crate::model::HoldRule::Exact`] level stops unsettled at a per-level work
+    /// budget.
+    pub unsettled_exact: UnsettledExactPolicy,
 }
 
 /// Options for an independently checkable proof run (`Model::solve_certified`).

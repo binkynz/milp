@@ -246,6 +246,7 @@ impl options::LevelOptions {
             presolve: None,
             cuts: None,
             heuristics: None,
+            unsettled_exact: options::UnsettledExactPolicy::Stop,
         }
     }
 
@@ -274,6 +275,13 @@ impl options::LevelOptions {
     #[must_use]
     pub const fn with_heuristics(mut self, heuristics: options::Heuristics) -> Self {
         self.heuristics = Some(heuristics);
+        self
+    }
+
+    /// Returns these per-level overrides with the [`options::UnsettledExactPolicy`] set.
+    #[must_use]
+    pub const fn with_unsettled_exact(mut self, policy: options::UnsettledExactPolicy) -> Self {
+        self.unsettled_exact = policy;
         self
     }
 }

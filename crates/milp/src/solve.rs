@@ -125,6 +125,21 @@ impl Ray {
     }
 }
 
+/// Hold enforcement mode installed after solving a lexicographic level.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HoldKind {
+    /// No hold installed (unsettled stopped level, skipped level, or final level).
+    #[default]
+    None,
+    /// Strict hold at the proven optimal value of this level.
+    Exact,
+    /// Loosened relative or absolute hold installed from a feasible or optimal level value.
+    Relative,
+    /// Hold explicitly dropped so later levels ignore this level's objective bound.
+    Drop,
+}
+
 /// Per-level outcome reported in [`Outcome::levels`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,6 +148,8 @@ pub struct LevelOutcome {
     pub level: model::LevelId,
     /// Status proven or reached at this level.
     pub status: Status,
+    /// Hold enforcement mode installed at this level for subsequent lexicographic levels.
+    pub hold_kind: HoldKind,
     /// Exact objective value of the incumbent at this level (in the level's original `Sense`).
     pub objective: Option<exact::Rational>,
     /// Exact dual bound proven at this level (in the level's original `Sense`).
@@ -244,6 +261,7 @@ impl Outcome {
         let lvl = LevelOutcome {
             level: model::LevelId::from_slot(0),
             status: Status::Infeasible,
+            hold_kind: HoldKind::None,
             objective: None,
             bound: None,
             stats: Stats::default(),

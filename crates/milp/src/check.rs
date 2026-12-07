@@ -252,6 +252,11 @@ pub fn check_point(
         .into_iter()
         .enumerate()
         .map(|(idx, val)| {
+            if let Some(rescale) = model.rescale()
+                && let Ok(unscaled) = rescale.unscale_objective(idx, &val)
+            {
+                return exact::Rational::from_number(unscaled);
+            }
             let rat = exact::Rational::from_number(val);
             match model
                 .senses()

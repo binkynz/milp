@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use milp_core::model::{builder as inner_builder, column, level, row as core_row};
 use milp_core::space::lazy as core_lazy;
-use milp_core::{domain, invariant};
-use milp_exact::integer;
+use milp_core::{domain, invariant, raw, scale};
+use milp_exact::{integer, number};
 
 use crate::model;
 use crate::solve::{self, lazy as lazy_adapter};
@@ -54,17 +54,22 @@ impl model::Builder {
                 )
                 .map_err(|err| match err {
                     inner_builder::Error::Unreachable => model::BuildError::UnreachableRow,
-                    inner_builder::Error::Invariant(e) => {
-                        model::BuildError::Invariant(solve::InvariantError::new(e))
-                    }
+                    inner_builder::Error::Invariant(_) => model::BuildError::Overflow,
                     _ => model::BuildError::UnreachableRow,
                 })?;
+            self.validate_row_activity(&row.terms, row.range)?;
             if let Some(native) = row.indicator {
                 pb.indicator(native.literal, native.forced, row_id)
                     .map_err(|e| model::BuildError::Invariant(solve::InvariantError::new(e)))?;
             }
         }
 
+        let needs_rescale = self.levels.iter().any(|lvl| lvl.scale.is_some());
+        let mut obj_rescales = if needs_rescale {
+            Vec::with_capacity(self.levels.len())
+        } else {
+            Vec::new()
+        };
         let mut senses = Vec::with_capacity(self.levels.len());
         let level_count = self.levels.len();
         for (idx, pending) in self.levels.iter().enumerate() {
@@ -81,9 +86,27 @@ impl model::Builder {
                     .map(|&(id, c)| Ok((id, c.checked_neg().ok_or(model::BuildError::Overflow)?)))
                     .collect::<Result<_, model::BuildError>>()?,
             };
-            let min_offset: i128 = match pending.sense {
-                model::Sense::Minimize => i128::from(pending.offset),
-                model::Sense::Maximize => -i128::from(pending.offset),
+            self.validate_objective_activity(&min_terms)?;
+
+            let min_offset: i128 = if needs_rescale {
+                let raw_sense = match pending.sense {
+                    model::Sense::Minimize => raw::RawSense::Minimize,
+                    model::Sense::Maximize => raw::RawSense::Maximize,
+                };
+                let (sigma, constant) = match &pending.scale {
+                    Some(sc) => (sc.sigma.clone(), sc.constant.clone()),
+                    None => (
+                        number::Rational::one(),
+                        number::Rational::from(pending.offset),
+                    ),
+                };
+                obj_rescales.push(scale::ObjectiveRescale::new(raw_sense, sigma, constant));
+                0
+            } else {
+                match pending.sense {
+                    model::Sense::Minimize => i128::from(pending.offset),
+                    model::Sense::Maximize => -i128::from(pending.offset),
+                }
             };
             let grid = self.derive_grid(&min_terms, min_offset);
             let obj_id = pb
@@ -173,6 +196,12 @@ impl model::Builder {
             ));
         }
 
+        let rescale = if needs_rescale {
+            let column_scales = vec![number::Rational::one(); self.vars.len()];
+            Some(Arc::new(scale::Rescale::new(column_scales, obj_rescales)))
+        } else {
+            None
+        };
         let base_problem = Arc::new(pb.build());
 
         Ok(model::Model::from_parts(
@@ -181,7 +210,117 @@ impl model::Builder {
             senses,
             names,
             lazy_specs,
+            rescale,
         ))
+    }
+
+    fn steered_activity(
+        &self,
+        terms: &[(column::Id, i64)],
+    ) -> Result<SteeredActivity, model::BuildError> {
+        let mut lower: i128 = 0;
+        let mut upper: i128 = 0;
+        let mut st_lo = false;
+        let mut st_hi = false;
+
+        for &(col, coeff) in terms {
+            if coeff == 0 {
+                continue;
+            }
+            let var = self.vars.get(col.slot()).ok_or_else(|| {
+                model::BuildError::Invariant(solve::InvariantError::new(invariant::Error::new(
+                    &"milp::model::activity_unknown_var",
+                )))
+            })?;
+            let lo_val = var.bounds.lower().unwrap_or(-domain::BOUND_LIMIT);
+            let hi_val = var.bounds.upper().unwrap_or(domain::BOUND_LIMIT);
+            let free_lo = var.bounds.lower().is_none();
+            let free_hi = var.bounds.upper().is_none();
+
+            let at_lo = i128::from(coeff)
+                .checked_mul(i128::from(lo_val))
+                .ok_or(model::BuildError::Overflow)?;
+            let at_hi = i128::from(coeff)
+                .checked_mul(i128::from(hi_val))
+                .ok_or(model::BuildError::Overflow)?;
+            let (term_lo, term_hi) = (at_lo.min(at_hi), at_lo.max(at_hi));
+            let (to_lo, to_hi) = if coeff < 0 {
+                (free_hi, free_lo)
+            } else {
+                (free_lo, free_hi)
+            };
+
+            lower = lower
+                .checked_add(term_lo)
+                .ok_or(model::BuildError::Overflow)?;
+            upper = upper
+                .checked_add(term_hi)
+                .ok_or(model::BuildError::Overflow)?;
+            st_lo |= to_lo;
+            st_hi |= to_hi;
+        }
+
+        Ok(SteeredActivity {
+            lower,
+            upper,
+            st_lo,
+            st_hi,
+        })
+    }
+
+    fn validate_row_activity(
+        &self,
+        terms: &[(column::Id, i64)],
+        range: domain::Range,
+    ) -> Result<(), model::BuildError> {
+        let act = self.steered_activity(terms)?;
+        let (own_lo, own_hi) = range.bounds();
+        let req_lo = own_lo.map_or(act.lower, i128::from);
+        let req_hi = own_hi.map_or(act.upper, i128::from);
+        let mut lower = req_lo.max(act.lower);
+        let mut upper = req_hi.min(act.upper);
+        if lower > upper && req_lo > act.upper && act.st_hi {
+            upper = lower;
+        } else if lower > upper && req_hi < act.lower && act.st_lo {
+            lower = upper;
+        }
+        if lower > upper {
+            return Err(model::BuildError::UnreachableRow);
+        }
+
+        let clipped_st_lo = act.st_lo && own_lo.is_none_or(|own| i128::from(own) < act.lower);
+        let clipped_st_hi = act.st_hi && own_hi.is_none_or(|own| i128::from(own) > act.upper);
+        let limit = i128::from(domain::BOUND_LIMIT);
+        let sat_lo = if clipped_st_lo {
+            lower.clamp(-limit, limit)
+        } else {
+            lower
+        };
+        let sat_hi = if clipped_st_hi {
+            upper.clamp(-limit, limit)
+        } else {
+            upper
+        };
+
+        if !domain::Bounds::admits(sat_lo) || !domain::Bounds::admits(sat_hi) {
+            return Err(model::BuildError::ActivityLimitExceeded);
+        }
+
+        Ok(())
+    }
+
+    fn validate_objective_activity(
+        &self,
+        terms: &[(column::Id, i64)],
+    ) -> Result<(), model::BuildError> {
+        let act = self.steered_activity(terms)?;
+        if (!act.st_lo && !domain::Bounds::admits(act.lower))
+            || (!act.st_hi && !domain::Bounds::admits(act.upper))
+        {
+            return Err(model::BuildError::ActivityLimitExceeded);
+        }
+
+        Ok(())
     }
 
     fn derive_grid(&self, terms: &[(column::Id, i64)], min_offset: i128) -> Option<i128> {
@@ -250,4 +389,12 @@ impl model::Builder {
 
         Ok(Some(row_id))
     }
+}
+
+#[derive(Clone, Copy)]
+struct SteeredActivity {
+    lower: i128,
+    upper: i128,
+    st_lo: bool,
+    st_hi: bool,
 }

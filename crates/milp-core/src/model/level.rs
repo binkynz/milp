@@ -103,7 +103,7 @@ pub enum Position {
 pub enum Rule {
     /// Hold strictly at the proved value `v`.
     Exact,
-    /// Hold at `v + floor(numerator * |v| / denominator)`.
+    /// Hold at `v + |v| * (numerator / denominator)` in exact rational arithmetic.
     Tolerance {
         /// Tolerance numerator.
         numerator: u32,
@@ -128,7 +128,7 @@ impl Rule {
         }
     }
 
-    /// Returns `true` when `hold(v)` is non-decreasing over integers and non-negative rationals.
+    /// Returns `true` when `hold(v)` is non-decreasing over all rationals.
     pub fn monotone(self) -> bool {
         match self {
             Rule::Exact => true,
@@ -159,38 +159,22 @@ impl Rule {
                 if denominator == 0 {
                     return Err(at());
                 }
-                if numerator == 0 {
+                if numerator == 0 || value == value::Value::from(0) {
                     return Ok(value);
                 }
-                match value.integral() {
-                    Some(whole) => {
-                        let slack =
-                            Rule::floor_ratio(whole.unsigned_abs(), 1, numerator, denominator)
-                                .ok_or_else(at)?;
-
-                        whole
-                            .checked_add_unsigned(slack)
-                            .map(value::Value::from)
-                            .ok_or_else(at)
-                    }
-                    None => {
-                        let b = value.denominator().unsigned_abs();
-                        let slack = Rule::floor_ratio(
-                            value.numerator().unsigned_abs(),
-                            b,
-                            numerator,
-                            denominator,
-                        )
-                        .ok_or_else(at)?;
-                        let delta = slack.checked_mul(b).ok_or_else(at)?;
-                        let num = value
-                            .numerator()
-                            .checked_add_unsigned(delta)
-                            .ok_or_else(at)?;
-
-                        value::Value::ratio(num, value.denominator()).ok_or_else(at)
-                    }
+                let num = i128::from(numerator);
+                let den = i128::from(denominator);
+                let factor_num = if value < value::Value::from(0) {
+                    den - num
+                } else {
+                    den + num
+                };
+                if factor_num == 0 {
+                    return Ok(value::Value::from(0));
                 }
+                let factor = value::Value::ratio(factor_num, den).ok_or_else(at)?;
+
+                value.checked_mul(factor).ok_or_else(at)
             }
         }
     }
@@ -229,64 +213,14 @@ impl Rule {
         Ok(true)
     }
 
-    // Exact `floor((a * numerator) / (b * denominator))` as `u128`, or `None` past `u128`.
-    fn floor_ratio(a: u128, b: u128, numerator: u32, denominator: u32) -> Option<u128> {
-        let n = u128::from(numerator);
-        let d = u128::from(denominator);
-        let q_d = a / d;
-        let r_d = a % d;
-        let q_r = (r_d * n) / d;
-        let mask = u128::from(u64::MAX);
-        let low = (q_d & mask) * n + q_r;
-        let mid = (q_d >> 64) * n + (low >> 64);
-        let hi = mid >> 64;
-        let lo = ((mid & mask) << 64) | (low & mask);
-        if hi >= b {
-            return None;
-        }
-        if hi == 0 {
-            return Some(lo / b);
-        }
-        let mut rem = hi;
-        let mut quot = 0_u128;
-        for shift in (0..128).rev() {
-            let overflow = (rem >> 127) != 0;
-            rem = (rem << 1) | ((lo >> shift) & 1);
-            if overflow || rem >= b {
-                rem = rem.wrapping_sub(b);
-                quot |= 1_u128 << shift;
-            }
-        }
-
-        Some(quot)
-    }
-
     fn excludes(self, cand: value::Value, base: value::Value) -> bool {
         if cand >= base || !self.monotone() {
             return false;
         }
         match self {
             Rule::Exact => true,
-            Rule::Absolute { .. } => self.hold(cand).is_ok_and(|limit| limit < base),
-            Rule::Tolerance {
-                numerator: 0,
-                denominator: _,
-            } => true,
-            Rule::Tolerance {
-                numerator,
-                denominator,
-            } => {
-                if cand >= value::Value::from(0)
-                    || (cand.integral().is_some() && base.integral().is_some())
-                {
-                    return self.hold(cand).is_ok_and(|limit| limit < base);
-                }
-
-                // For negative rationals under `0 < n <= d`, `hold(v*) <= (1 - n / d) * v* <=
-                // (1 - n / d) * cand` is the tight upper envelope of `hold` over `v* <= cand`.
-                value::Value::ratio(i128::from(denominator - numerator), i128::from(denominator))
-                    .and_then(|slope| cand.checked_mul(slope))
-                    .is_some_and(|limit| limit < base)
+            Rule::Absolute { .. } | Rule::Tolerance { .. } => {
+                self.hold(cand).is_ok_and(|limit| limit < base)
             }
         }
     }
@@ -386,7 +320,7 @@ mod tests {
         }
         .hold(positive)
         .unwrap();
-        assert_eq!(lim, value::Value::ratio(205, 2).unwrap());
+        assert_eq!(lim, value::Value::ratio(10_251, 100).unwrap());
 
         let negative = value::Value::ratio(-201, 2).unwrap();
         let neg_lim = level::Rule::Tolerance {
@@ -395,7 +329,7 @@ mod tests {
         }
         .hold(negative)
         .unwrap();
-        assert_eq!(neg_lim, value::Value::ratio(-197, 2).unwrap());
+        assert_eq!(neg_lim, value::Value::ratio(-9_849, 100).unwrap());
 
         let zero_num = level::Rule::Tolerance {
             numerator: 0,
@@ -616,6 +550,15 @@ mod tests {
             .unwrap(),
             value::Value::from(0)
         );
+        assert_eq!(
+            level::Rule::Tolerance {
+                numerator: 3,
+                denominator: 2,
+            }
+            .hold(value::Value::from(i128::MIN))
+            .unwrap(),
+            value::Value::from(1_i128 << 126)
+        );
 
         let big = 1_i128 << 120;
         let big_lim = level::Rule::Tolerance {
@@ -624,7 +567,7 @@ mod tests {
         }
         .hold(value::Value::from(big))
         .unwrap();
-        assert_eq!(big_lim, value::Value::from(big + big / 10));
+        assert_eq!(big_lim, value::Value::ratio((big / 2) * 11, 5).unwrap());
 
         let neg_rat = value::Value::ratio(i128::MIN, 3).unwrap();
         let neg_rat_lim = level::Rule::Tolerance {
@@ -635,30 +578,22 @@ mod tests {
         .unwrap();
         assert_eq!(
             neg_rat_lim,
-            value::Value::ratio(-(1_i128 << 126) - 1, 3).unwrap()
+            value::Value::ratio(-(1_i128 << 126), 3).unwrap()
         );
 
-        // Exercises the multi-word division path (`hi = 1, lo = 0`) where `|num| * n == 2^128` while
-        // `slack = floor(2^128 / 3)` and `num + slack * 3 == i128::MAX` fits exactly in `Value`.
-        let hi_lim = level::Rule::Tolerance {
-            numerator: 2,
-            denominator: 1,
-        }
-        .hold(neg_rat)
-        .unwrap();
-        assert_eq!(hi_lim, value::Value::ratio(i128::MAX, 3).unwrap());
+        // `i128::MIN / 3` with `2/1` has exact limit `+2^127 / 3`, which exceeds `i128::MAX` and
+        // cleanly returns an overflow error instead of wrapping or panicking.
+        assert!(
+            level::Rule::Tolerance {
+                numerator: 2,
+                denominator: 1,
+            }
+            .hold(neg_rat)
+            .is_err()
+        );
 
-        // Equivalent unreduced tolerance `1000 / 500` on `i128::MIN / 3` also avoids false overflow.
-        let unreduced_lim = level::Rule::Tolerance {
-            numerator: 1_000,
-            denominator: 500,
-        }
-        .hold(neg_rat)
-        .unwrap();
-        assert_eq!(unreduced_lim, value::Value::ratio(i128::MAX, 3).unwrap());
-
-        // Rational whose `slack * den` exceeds `i128::MAX` (`2^128 - 2`) while `num + slack * den`
-        // fits at `i128::MAX`.
+        // Equivalent unreduced tolerance `1000 / 500` on `(i128::MIN + 1) / 2` avoids false
+        // overflow and resolves cleanly to `i128::MAX / 2`.
         let half_min = value::Value::ratio(i128::MIN + 1, 2).unwrap();
         let half_lim = level::Rule::Tolerance {
             numerator: 2,
@@ -667,6 +602,14 @@ mod tests {
         .hold(half_min)
         .unwrap();
         assert_eq!(half_lim, value::Value::ratio(i128::MAX, 2).unwrap());
+
+        let unreduced_lim = level::Rule::Tolerance {
+            numerator: 1_000,
+            denominator: 500,
+        }
+        .hold(half_min)
+        .unwrap();
+        assert_eq!(unreduced_lim, value::Value::ratio(i128::MAX, 2).unwrap());
     }
 
     #[test]

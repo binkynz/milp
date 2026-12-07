@@ -447,10 +447,10 @@ fn certified_parallel_thread_pool_executes_and_verifies_vipr() {
 }
 
 #[test]
-fn certified_relative_tolerance_uses_floored_integer_slack_and_unproven_stays_uncertified() {
+fn certified_relative_tolerance_uses_exact_rational_slack_and_unproven_stays_uncertified() {
     // L0 maximizes 10*x + c <= 15 (x in {0, 1}, c in [0, 5] continuous), opt = 15.
-    // RelativeTolerance(1/10) has floored slack floor(15 * 1 / 10) = 1 -> L1 holds 10*x + c >= 14.
-    // L1 minimizes 10*x + c -> exact optimum 14 (would be 13.5 without integer flooring).
+    // RelativeTolerance(1/10) has exact slack 15 * 1 / 10 = 3/2 -> L1 holds 10*x + c >= 27/2.
+    // L1 minimizes 10*x + c -> exact optimum 27/2.
     let mut b = model::Builder::new();
     let x = b
         .add_named_var("x", model::Bounds::binary(), model::VarKind::Integer)
@@ -487,25 +487,27 @@ fn certified_relative_tolerance_uses_floored_integer_slack_and_unproven_stays_un
         out.levels().first().unwrap().bound,
         Some(exact::Rational::from(15))
     );
+    let expected_hold = exact::Rational::new(27, 2).unwrap();
     assert_eq!(
         out.levels().first().unwrap().objective,
-        Some(exact::Rational::from(14))
+        Some(expected_hold.clone())
     );
-    assert_eq!(
-        out.levels().get(1).unwrap().objective,
-        Some(exact::Rational::from(14))
-    );
+    assert_eq!(out.levels().get(1).unwrap().objective, Some(expected_hold));
 
     let cert = out.certificate().unwrap();
     #[cfg(feature = "vipr")]
     {
         assert!(cert.is_certified());
-        let dir = std::env::temp_dir().join("milp-test-rel-tol-floor");
+        let dir = std::env::temp_dir().join("milp-test-rel-tol-exact");
         let _ = std::fs::remove_dir_all(&dir);
         cert.write_dir(&dir).unwrap();
         let manifest = std::fs::read_to_string(dir.join("manifest.txt")).unwrap();
+        let lvl0_text = std::fs::read_to_string(dir.join("level-0.vipr")).unwrap();
+        let lvl1_text = std::fs::read_to_string(dir.join("level-1.vipr")).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(manifest.contains("HOLD 0 COMPONENT 0 VALUE 15 TOLERANCE 1 LIMIT 14 SIDE "));
+        assert!(manifest.contains("HOLD 0 COMPONENT 0 VALUE 15 TOLERANCE 3/2 LIMIT 27/2 SIDE "));
+        certificate::verify_vipr(&lvl0_text).unwrap();
+        certificate::verify_vipr(&lvl1_text).unwrap();
     }
     #[cfg(not(feature = "vipr"))]
     let _ = cert;

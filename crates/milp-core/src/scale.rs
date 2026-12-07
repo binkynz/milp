@@ -338,6 +338,12 @@ pub enum ScaleError {
         /// Column index.
         column: usize,
     },
+    /// Hold rule had invalid parameters (zero denominator or negative absolute slack).
+    #[error("invalid hold rule parameters")]
+    InvalidHoldRule,
+    /// Objective rescaling factor was non-positive.
+    #[error("objective rescaling factor must be positive")]
+    ZeroObjectiveScale,
 }
 
 #[cfg(test)]
@@ -348,6 +354,7 @@ mod tests {
 
     use milp_exact::{decimal, number};
 
+    use crate::model::level;
     use crate::{domain, raw, scale};
 
     fn dec(s: &str) -> decimal::Decimal {
@@ -416,6 +423,86 @@ mod tests {
         assert_eq!(
             spec.rescale.unscale_bound(0, &scaled_obj_val).unwrap(),
             recovered
+        );
+    }
+
+    #[test]
+    fn objective_rescale_hold_limit_computes_exact_tolerance_in_original_z_space() {
+        let tol_rule = level::Rule::Tolerance {
+            numerator: 1,
+            denominator: 10,
+        };
+        let abs_rule = level::Rule::Absolute { amount: 2 };
+
+        // Minimize with sigma = 100, constant = 5:
+        // original z = 15 => scaled y = (15 - 5) * 100 = 1000.
+        // tol(15, 1/10) = 3/2 => z_limit = 33/2 => y_limit = (33/2 - 5) * 100 = 1150.
+        let min_scaled = scale::ObjectiveRescale::new(
+            raw::RawSense::Minimize,
+            number::Rational::from(100),
+            number::Rational::from(5),
+        );
+        let min_unit = scale::ObjectiveRescale::new(
+            raw::RawSense::Minimize,
+            number::Rational::one(),
+            number::Rational::from(5),
+        );
+        let y_min = min_scaled.scale(&number::Rational::from(15));
+        let y_min_unit = min_unit.scale(&number::Rational::from(15));
+        assert_eq!(y_min, number::Rational::from(1000));
+        assert_eq!(
+            min_scaled.hold_limit(tol_rule, &y_min).unwrap(),
+            number::Rational::from(1150)
+        );
+        assert_eq!(
+            min_scaled.unscale(&min_scaled.hold_limit(tol_rule, &y_min).unwrap()),
+            min_unit.unscale(&min_unit.hold_limit(tol_rule, &y_min_unit).unwrap())
+        );
+        assert_eq!(
+            min_scaled.unscale(&min_scaled.hold_limit(abs_rule, &y_min).unwrap()),
+            number::Rational::from(17)
+        );
+
+        // Maximize with sigma = 100, constant = 5:
+        // original z = 15 => scaled y = -(15 - 5) * 100 = -1000.
+        // tol(15, 1/10) = 3/2 => z_limit = 27/2 => y_limit = -(27/2 - 5) * 100 = -850.
+        let max_scaled = scale::ObjectiveRescale::new(
+            raw::RawSense::Maximize,
+            number::Rational::from(100),
+            number::Rational::from(5),
+        );
+        let max_unit = scale::ObjectiveRescale::new(
+            raw::RawSense::Maximize,
+            number::Rational::one(),
+            number::Rational::from(5),
+        );
+        let y_max = max_scaled.scale(&number::Rational::from(15));
+        let y_max_unit = max_unit.scale(&number::Rational::from(15));
+        assert_eq!(y_max, number::Rational::from(-1000));
+        assert_eq!(
+            max_scaled.hold_limit(tol_rule, &y_max).unwrap(),
+            number::Rational::from(-850)
+        );
+        assert_eq!(
+            max_scaled.unscale(&max_scaled.hold_limit(tol_rule, &y_max).unwrap()),
+            max_unit.unscale(&max_unit.hold_limit(tol_rule, &y_max_unit).unwrap())
+        );
+        assert_eq!(
+            max_scaled.unscale(&max_scaled.hold_limit(abs_rule, &y_max).unwrap()),
+            number::Rational::from(13)
+        );
+
+        // Rescale convenience wrapper and non-monotone Tolerance (> 1) still compute exact limits.
+        let rescale = scale::Rescale::new(vec![number::Rational::one()], vec![max_scaled]);
+        let gt_one = level::Rule::Tolerance {
+            numerator: 3,
+            denominator: 2,
+        };
+        assert_eq!(
+            rescale
+                .unscale_objective(0, &rescale.hold_limit(0, gt_one, &y_max).unwrap())
+                .unwrap(),
+            number::Rational::new(-15, 2).unwrap()
         );
     }
 

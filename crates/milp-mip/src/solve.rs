@@ -333,6 +333,13 @@ impl<'a> SolveRequest<'a> {
         self
     }
 
+    /// Attaches an optional [`scale::Rescale`] without a raw model.
+    #[must_use]
+    pub fn with_rescale(mut self, rescale: Arc<scale::Rescale>) -> Self {
+        self.raw.rescale = Some(rescale);
+        self
+    }
+
     /// Attaches optional warm-start basis and crossover snapshots.
     #[must_use]
     pub fn with_warm_start(
@@ -612,6 +619,13 @@ impl SolveOptions {
         self
     }
 
+    /// Attaches an optional [`scale::Rescale`] for unscaled hold and outcome translation.
+    #[must_use]
+    pub fn with_rescale(mut self, rescale: Arc<scale::Rescale>) -> Self {
+        self.raw.rescale = Some(rescale);
+        self
+    }
+
     /// Attaches a pre-verified initial incumbent for single-component solving.
     #[must_use]
     pub fn with_initial_incumbent(mut self, incumbent: state::IncumbentState) -> Self {
@@ -854,8 +868,11 @@ impl LexOrchestrator {
         observer: Option<&mut dyn ProgressObserver>,
     ) -> Result<SolveOutcome, LexError> {
         let mut comp = holds::ComponentInput::new(problem);
-        if let (Some(rm), Some(rs)) = (&opts.raw.raw_model, &opts.raw.rescale) {
-            comp = comp.with_raw(Arc::clone(rm), Arc::clone(rs));
+        if let Some(rm) = &opts.raw.raw_model {
+            comp.raw_model = Some(Arc::clone(rm));
+        }
+        if let Some(rs) = &opts.raw.rescale {
+            comp.rescale = Some(Arc::clone(rs));
         }
 
         self.solve_components_with_observer(&[comp], cfg, opts, observer)

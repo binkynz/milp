@@ -38,7 +38,16 @@ fn options_fluent_builders_update_every_field() {
         .with_budget(budget)
         .with_presolve(options::Presolve::Disabled)
         .with_cuts(options::Cuts::Off)
-        .with_heuristics(options::Heuristics::Off);
+        .with_heuristics(options::Heuristics::Off)
+        .with_unsettled_exact(options::UnsettledExactPolicy::DropHold);
+    assert_eq!(
+        options::LevelOptions::new().unsettled_exact,
+        options::UnsettledExactPolicy::Stop
+    );
+    assert_eq!(
+        lvl_opts.unsettled_exact,
+        options::UnsettledExactPolicy::DropHold
+    );
     let workers = exec::WorkerCount::new(2).unwrap();
     let token = exec::CancelToken::new();
 

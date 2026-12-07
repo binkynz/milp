@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use milp::{exact, model, options, solve};
+use std::str::FromStr as _;
+
+use milp::{check, exact, exec, model, options, solve};
 
 #[test]
 fn lexicographic_relative_tolerance_and_tie_break() {
@@ -36,10 +38,18 @@ fn lexicographic_relative_tolerance_and_tie_break() {
     assert_eq!(out.levels().len(), 2);
     assert_eq!(out.levels().first().unwrap().level, cost);
     assert_eq!(
+        out.levels().first().unwrap().hold_kind,
+        solve::HoldKind::Relative
+    );
+    assert_eq!(
         out.levels().first().unwrap().objective,
         Some(exact::Rational::from(400))
     );
     assert_eq!(out.levels().get(1).unwrap().level, facilities);
+    assert_eq!(
+        out.levels().get(1).unwrap().hold_kind,
+        solve::HoldKind::None
+    );
     assert_eq!(
         out.levels().get(1).unwrap().objective,
         Some(exact::Rational::from(1))
@@ -308,5 +318,423 @@ fn multi_level_overrides_apply_per_level_cuts_presolve_and_work_budget() {
         tight_out.levels().first().unwrap().status,
         solve::Status::Optimal
     );
+    assert_eq!(
+        tight_out.levels().first().unwrap().hold_kind,
+        solve::HoldKind::Relative
+    );
     assert_eq!(tight_out.stop_reason(), solve::StopReason::WorkLimit);
+    assert_eq!(
+        tight_out.levels().get(1).unwrap().hold_kind,
+        solve::HoldKind::None
+    );
+}
+
+fn hard_two_level_model(
+    l0_rule: model::HoldRule,
+) -> (
+    model::Model,
+    model::LevelId,
+    model::LevelId,
+    solve::WarmStart,
+) {
+    let mut b = model::Builder::new();
+    let weights = [
+        7_i64, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41, 43, 45,
+    ];
+    let profits = [
+        11_i64, 14, 17, 19, 23, 25, 29, 31, 35, 37, 41, 43, 47, 49, 53, 55, 59, 61, 65, 67,
+    ];
+    let vars: Vec<model::Var> = (0..weights.len())
+        .map(|_| b.add_binary().unwrap())
+        .collect();
+    b.add_le(vars.iter().copied().zip(weights), 173).unwrap();
+    let l0 = b
+        .add_level(
+            model::Sense::Maximize,
+            vars.iter().copied().zip(profits),
+            0,
+            l0_rule,
+        )
+        .unwrap();
+    let x0 = *vars.first().unwrap();
+    let l1 = b
+        .add_level(model::Sense::Minimize, [(x0, 1)], 0, model::HoldRule::Exact)
+        .unwrap();
+    let mdl = b.build().unwrap();
+    let ws = solve::WarmStart::new([(x0, 0)]);
+
+    (mdl, l0, l1, ws)
+}
+
+#[test]
+fn unsettled_exact_policy_defaults_to_stop_and_drop_hold_advances_with_work_limit_stop_reason() {
+    let (exact_mdl, l0, l1, ws) = hard_two_level_model(model::HoldRule::Exact);
+
+    // Default UnsettledExactPolicy::Stop halts at level 0 with HoldKind::None.
+    let stop_opts = options::Options::default().with_level_override(
+        l0,
+        options::LevelOptions::new().with_budget(options::Budget::Units(options::work_units!(1))),
+    );
+    let stop_out = exact_mdl
+        .solve_with_warm_starts(&stop_opts, std::slice::from_ref(&ws), None)
+        .unwrap();
+    assert_eq!(stop_out.status(), solve::Status::Feasible);
+    assert_eq!(stop_out.stop_reason(), solve::StopReason::WorkLimit);
+    assert_eq!(stop_out.levels().len(), 2);
+    assert_eq!(stop_out.levels().first().unwrap().level, l0);
+    assert_eq!(
+        stop_out.levels().first().unwrap().status,
+        solve::Status::Feasible
+    );
+    assert_eq!(
+        stop_out.levels().first().unwrap().hold_kind,
+        solve::HoldKind::None
+    );
+    assert_eq!(stop_out.levels().get(1).unwrap().level, l1);
+    assert_eq!(
+        stop_out.levels().get(1).unwrap().status,
+        solve::Status::Unknown
+    );
+    assert_eq!(
+        stop_out.levels().get(1).unwrap().hold_kind,
+        solve::HoldKind::None
+    );
+
+    // Opt-in UnsettledExactPolicy::DropHold drops level 0's hold and advances to level 1,
+    // returning (Feasible, WorkLimit) even though level 1 proves Optimal.
+    let drop_opts = options::Options::default().with_level_override(
+        l0,
+        options::LevelOptions::new()
+            .with_budget(options::Budget::Units(options::work_units!(1)))
+            .with_unsettled_exact(options::UnsettledExactPolicy::DropHold),
+    );
+    let drop_out = exact_mdl
+        .solve_with_warm_starts(&drop_opts, std::slice::from_ref(&ws), None)
+        .unwrap();
+    assert_eq!(drop_out.status(), solve::Status::Feasible);
+    assert_eq!(drop_out.stop_reason(), solve::StopReason::WorkLimit);
+    assert_eq!(
+        drop_out.levels().first().unwrap().status,
+        solve::Status::Feasible
+    );
+    assert_eq!(
+        drop_out.levels().first().unwrap().hold_kind,
+        solve::HoldKind::Drop
+    );
+    assert_eq!(
+        drop_out.levels().get(1).unwrap().status,
+        solve::Status::Optimal
+    );
+    assert_eq!(
+        drop_out.levels().get(1).unwrap().hold_kind,
+        solve::HoldKind::None
+    );
+
+    // Relative tolerance advances unsettled level 0 with HoldKind::Relative and preserves
+    // StopReason::WorkLimit when level 1 reaches Optimal.
+    let (rel_mdl, rel_l0, _rel_l1, rel_ws) =
+        hard_two_level_model(model::HoldRule::AbsoluteTolerance(5));
+    let rel_opts = options::Options::default().with_level_override(
+        rel_l0,
+        options::LevelOptions::new().with_budget(options::Budget::Units(options::work_units!(1))),
+    );
+    let rel_out = rel_mdl
+        .solve_with_warm_starts(&rel_opts, &[rel_ws], None)
+        .unwrap();
+    assert_eq!(rel_out.status(), solve::Status::Feasible);
+    assert_eq!(rel_out.stop_reason(), solve::StopReason::WorkLimit);
+    assert_eq!(
+        rel_out.levels().first().unwrap().status,
+        solve::Status::Feasible
+    );
+    assert_eq!(
+        rel_out.levels().first().unwrap().hold_kind,
+        solve::HoldKind::Relative
+    );
+    assert_eq!(
+        rel_out.levels().get(1).unwrap().status,
+        solve::Status::Optimal
+    );
+    assert_eq!(
+        rel_out.levels().get(1).unwrap().hold_kind,
+        solve::HoldKind::None
+    );
+}
+
+#[test]
+fn global_budget_clamps_level_budget_overrides_including_unlimited() {
+    let (mdl, l0, l1, ws) = hard_two_level_model(model::HoldRule::Exact);
+
+    // Global budget of 1 clamps level 0's Unlimited override and blocks DropHold advancement.
+    let global_tight_opts = options::Options::default()
+        .with_budget(options::Budget::Units(options::work_units!(1)))
+        .with_level_override(
+            l0,
+            options::LevelOptions::new()
+                .with_budget(options::Budget::Unlimited)
+                .with_unsettled_exact(options::UnsettledExactPolicy::DropHold),
+        );
+    let out = mdl
+        .solve_with_warm_starts(&global_tight_opts, &[ws], None)
+        .unwrap();
+    assert_eq!(out.status(), solve::Status::Feasible);
+    assert_eq!(out.stop_reason(), solve::StopReason::WorkLimit);
+    assert_eq!(out.levels().first().unwrap().level, l0);
+    assert_eq!(
+        out.levels().first().unwrap().hold_kind,
+        solve::HoldKind::None
+    );
+    assert_eq!(out.levels().get(1).unwrap().level, l1);
+    assert_eq!(out.levels().get(1).unwrap().status, solve::Status::Unknown);
+    assert_eq!(
+        out.levels().get(1).unwrap().hold_kind,
+        solve::HoldKind::None
+    );
+
+    // Easy level 0 followed by hard level 1 with Budget::Unlimited override is still clamped
+    // by global budget.
+    let mut b = model::Builder::new();
+    let weights = [
+        7_i64, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41, 43, 45,
+    ];
+    let profits = [
+        11_i64, 14, 17, 19, 23, 25, 29, 31, 35, 37, 41, 43, 47, 49, 53, 55, 59, 61, 65, 67,
+    ];
+    let vars: Vec<model::Var> = (0..weights.len())
+        .map(|_| b.add_binary().unwrap())
+        .collect();
+    b.add_le(vars.iter().copied().zip(weights), 173).unwrap();
+    let x0 = *vars.first().unwrap();
+    let easy_l0 = b
+        .add_level(model::Sense::Minimize, [(x0, 1)], 0, model::HoldRule::Exact)
+        .unwrap();
+    let hard_l1 = b
+        .add_level(
+            model::Sense::Maximize,
+            vars.iter().copied().zip(profits),
+            0,
+            model::HoldRule::Exact,
+        )
+        .unwrap();
+    let easy_hard = b.build().unwrap();
+
+    let baseline = easy_hard
+        .solve(
+            &options::Options::default().with_level_override(
+                hard_l1,
+                options::LevelOptions::new()
+                    .with_budget(options::Budget::Units(options::work_units!(1))),
+            ),
+        )
+        .unwrap();
+    let l0_work = baseline.levels().first().unwrap().stats.work.work_units;
+    let global_units = options::WorkUnits::new(l0_work.saturating_add(5)).unwrap();
+    let clamped_opts = options::Options::default()
+        .with_budget(options::Budget::Units(global_units))
+        .with_level_override(
+            hard_l1,
+            options::LevelOptions::new().with_budget(options::Budget::Unlimited),
+        );
+    let clamped_out = easy_hard.solve(&clamped_opts).unwrap();
+    assert_eq!(clamped_out.stop_reason(), solve::StopReason::WorkLimit);
+    assert_eq!(clamped_out.levels().first().unwrap().level, easy_l0);
+    assert_eq!(
+        clamped_out.levels().first().unwrap().status,
+        solve::Status::Optimal
+    );
+    assert_eq!(
+        clamped_out.levels().first().unwrap().hold_kind,
+        solve::HoldKind::Exact
+    );
+    assert_eq!(clamped_out.levels().get(1).unwrap().level, hard_l1);
+    assert_ne!(
+        clamped_out.levels().get(1).unwrap().status,
+        solve::Status::Optimal
+    );
+}
+
+#[test]
+fn lexicographic_continuous_relative_tolerance_holds_exact_fractional_limit() {
+    // Level 0 minimizes x + 2*y over x + y >= 3, x,y in [0, 10] continuous => opt = 3 (x=3, y=0).
+    // RelativeTolerance(1/2) => exact hold x + 2*y <= 3 + 3/2 = 9/2.
+    // Level 1 maximizes y - x => optimal at x + y = 3, x + 2*y = 9/2 => y = 3/2, x = 3/2, obj = 0.
+    // (Integer-floored slack floor(3/2)=1 would hold x + 2*y <= 4 => y=1, x=2, obj=-1.)
+    let mut b = model::Builder::new();
+    let x = b.add_continuous(0, 10).unwrap();
+    let y = b.add_continuous(0, 10).unwrap();
+    b.add_ge([(x, 1), (y, 1)], 3).unwrap();
+    b.add_level(
+        model::Sense::Minimize,
+        [(x, 1), (y, 2)],
+        0,
+        model::HoldRule::RelativeTolerance(options::tolerance_ratio!(1 / 2)),
+    )
+    .unwrap();
+    b.add_level(
+        model::Sense::Maximize,
+        [(y, 1), (x, -1)],
+        0,
+        model::HoldRule::Exact,
+    )
+    .unwrap();
+
+    let out = b
+        .build()
+        .unwrap()
+        .solve(&options::Options::default())
+        .unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    assert_eq!(
+        out.levels().first().unwrap().objective,
+        Some(exact::Rational::new(9, 2).unwrap())
+    );
+    assert_eq!(
+        out.levels().get(1).unwrap().objective,
+        Some(exact::Rational::from(0))
+    );
+    let sol = out.solution().unwrap();
+    assert_eq!(sol.value(x), exact::Rational::new(3, 2).as_ref().ok());
+    assert_eq!(sol.value(y), exact::Rational::new(3, 2).as_ref().ok());
+}
+
+#[test]
+fn decimal_and_rational_multilevel_maximize_minimize_and_rescale_invariance() {
+    let dec = |s: &str| exact::Decimal::from_str(s).unwrap();
+    let rat = |n: i128, d: i128| exact::Rational::new(n, d).unwrap();
+
+    // Model A: Maximize 0.2*x + 0.4*y + 0.1 (x in {0,1}, y in [0, 5] cont)
+    // with constraint x + y <= 4, HoldRule::RelativeTolerance(1/10).
+    // Opt level 0: x = 0, y = 4 => 0.4*4 + 0.1 = 1.7 = 17/10.
+    // 10% tolerance on 17/10 = 17/100 => level 0 held >= 153/100 = 1.53.
+    // Level 1: Minimize (1/3)*x + (1/6)*y + 1/2.
+    // At x = 1: 0.2 + 0.4*y + 0.1 >= 1.53 => 0.4*y >= 1.23 => y >= 123/40 (and y <= 3).
+    // Since 123/40 = 3.075 > 3, x = 1 is infeasible; so x = 0 and y >= (1.53 - 0.1)/0.4 = 143/40.
+    // Level 1 value at x = 0, y = 143/40: (1/6)*(143/40) + 1/2 = 143/240 + 120/240 = 263/240.
+    let build_scaled = |factor: i64| {
+        let mut b = model::Builder::new();
+        let x = b.add_binary().unwrap();
+        let y = b.add_continuous(0, 5).unwrap();
+        b.add_le([(x, 1), (y, 1)], 4).unwrap();
+        let f_dec = exact::Decimal::from_i64(factor);
+        let c_x = (dec("0.2").to_rational().numerator_i128().unwrap()) * i128::from(factor);
+        let d_x = dec("0.2").to_rational().denominator_i128().unwrap();
+        let c_y = (dec("0.4").to_rational().numerator_i128().unwrap()) * i128::from(factor);
+        let d_y = dec("0.4").to_rational().denominator_i128().unwrap();
+        let off = i128::from(factor);
+        let _ = f_dec;
+        b.add_level_rational(
+            model::Sense::Maximize,
+            [(x, rat(c_x, d_x)), (y, rat(c_y, d_y))],
+            rat(off, 10),
+            model::HoldRule::RelativeTolerance(options::tolerance_ratio!(1 / 10)),
+        )
+        .unwrap();
+        b.add_level_rational(
+            model::Sense::Minimize,
+            [(x, rat(1, 3)), (y, rat(1, 6))],
+            rat(1, 2),
+            model::HoldRule::Exact,
+        )
+        .unwrap();
+        (b.build().unwrap(), x, y)
+    };
+
+    let (mdl1, x1, y1) = build_scaled(1);
+    let (mdl10, x10, y10) = build_scaled(10);
+
+    struct EventLog(Vec<solve::ProgressEvent>);
+    impl solve::Observer for EventLog {
+        fn on_event(&mut self, event: &solve::ProgressEvent) {
+            self.0.push(event.clone());
+        }
+    }
+    let mut events = EventLog(Vec::new());
+    let cancel = exec::CancelToken::new();
+    let out1 = mdl1
+        .solve_with_observer(&options::Options::default(), &mut events)
+        .unwrap();
+    let out1_cancel = mdl1
+        .solve_with_cancel(&options::Options::default(), &cancel)
+        .unwrap();
+    let out10 = mdl10.solve(&options::Options::default()).unwrap();
+
+    assert_eq!(out1.status(), solve::Status::Optimal);
+    assert_eq!(out1_cancel.status(), solve::Status::Optimal);
+    assert_eq!(out10.status(), solve::Status::Optimal);
+
+    let expected_l0 = rat(153, 100);
+    let expected_l1 = rat(263, 240);
+    assert_eq!(
+        out1.levels().first().unwrap().objective,
+        Some(expected_l0.clone())
+    );
+    assert_eq!(out1.levels().first().unwrap().bound, Some(rat(17, 10)));
+    assert_eq!(
+        out1.levels().get(1).unwrap().objective,
+        Some(expected_l1.clone())
+    );
+    assert_eq!(
+        out1_cancel.levels().get(1).unwrap().objective,
+        Some(expected_l1.clone())
+    );
+
+    // Rescale invariance: multiplying level 0 by 10 scales level 0 objective by 10, while
+    // leaving primal point (x, y) and level 1 objective identical.
+    assert_eq!(
+        out10.levels().first().unwrap().objective,
+        Some(rat(153, 10))
+    );
+    assert_eq!(
+        out10.levels().get(1).unwrap().objective,
+        Some(expected_l1.clone())
+    );
+
+    let sol1 = out1.solution().unwrap();
+    let sol10 = out10.solution().unwrap();
+    assert_eq!(sol1.value(x1), Some(&exact::Rational::zero()));
+    assert_eq!(sol1.value(y1), Some(&rat(143, 40)));
+    assert_eq!(sol10.value(x10), Some(&exact::Rational::zero()));
+    assert_eq!(sol10.value(y10), Some(&rat(143, 40)));
+
+    // Observer events report unscaled level 0 bound (17/10).
+    assert!(events.0.iter().any(|ev| matches!(
+        ev,
+        solve::ProgressEvent::Bound { bound, .. } if *bound == rat(17, 10)
+    )));
+
+    // Independent check_model verifies unscaled multi-level objectives.
+    let checked = check::check_model(&mdl1, sol1, check::CheckMode::Integral).unwrap();
+    assert_eq!(checked, vec![expected_l0, expected_l1]);
+
+    // Also verify Minimize + Decimal + AbsoluteTolerance(1) on integer vars.
+    let mut b_abs = model::Builder::new();
+    let a = b_abs.add_binary().unwrap();
+    let c = b_abs.add_binary().unwrap();
+    b_abs.add_eq([(a, 1), (c, 1)], 1).unwrap();
+    b_abs
+        .add_level_decimal(
+            model::Sense::Minimize,
+            [(a, dec("2.5")), (c, dec("3.5"))],
+            dec("0.25"),
+            model::HoldRule::AbsoluteTolerance(1),
+        )
+        .unwrap();
+    b_abs
+        .add_level_decimal(
+            model::Sense::Maximize,
+            [(a, dec("0.5")), (c, dec("4.5"))],
+            dec("1.0"),
+            model::HoldRule::Exact,
+        )
+        .unwrap();
+    let mdl_abs = b_abs.build().unwrap();
+    let out_abs = mdl_abs.solve(&options::Options::default()).unwrap();
+    assert_eq!(out_abs.status(), solve::Status::Optimal);
+    // Level 0 opt: a=1, c=0 => 2.5 + 0.25 = 2.75 = 11/4. AbsoluteTolerance(1) allows <= 3.75.
+    // With a=0, c=1 => level 0 is 3.5 + 0.25 = 3.75 <= 3.75, and level 1 maximizes to 4.5 + 1.0 = 5.5 = 11/2!
+    assert_eq!(
+        out_abs.levels().first().unwrap().objective,
+        Some(rat(15, 4))
+    );
+    assert_eq!(out_abs.levels().get(1).unwrap().objective, Some(rat(11, 2)));
 }

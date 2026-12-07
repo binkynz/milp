@@ -6,6 +6,7 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 
 use milp_exact::{integer, number};
 
+use crate::model::level;
 use crate::scale::exact as scale_exact;
 use crate::{domain, raw, scale};
 
@@ -68,6 +69,63 @@ impl ObjectiveRescale {
         };
 
         oriented * &self.sigma
+    }
+
+    /// Computes the exact hold tolerance slack in unscaled original units for `rule` at
+    /// `original_value` without integer flooring.
+    ///
+    /// Fails with [`scale::ScaleError::InvalidHoldRule`] if `rule` has a zero denominator or a
+    /// negative absolute amount.
+    pub fn rule_tolerance(
+        rule: level::Rule,
+        original_value: &number::Rational,
+    ) -> Result<number::Rational, scale::ScaleError> {
+        match rule {
+            level::Rule::Exact => Ok(number::Rational::zero()),
+            level::Rule::Absolute { amount } if amount >= 0 => Ok(number::Rational::from(amount)),
+            level::Rule::Tolerance {
+                numerator,
+                denominator,
+            } if denominator > 0 => {
+                if numerator == 0 || original_value.is_zero() {
+                    return Ok(number::Rational::zero());
+                }
+                let ratio = number::Rational::new(i128::from(numerator), i128::from(denominator))
+                    .map_err(|_| scale::ScaleError::InvalidHoldRule)?;
+                let abs_val = if original_value.is_negative() {
+                    original_value.negated()
+                } else {
+                    original_value.clone()
+                };
+
+                Ok(abs_val * ratio)
+            }
+            _ => Err(scale::ScaleError::InvalidHoldRule),
+        }
+    }
+
+    /// Applies `rule` in unscaled original objective space (`unscale` -> add tolerance for
+    /// `Minimize` / subtract tolerance for `Maximize` -> `scale`) and returns the resulting
+    /// upper limit in minimized internal coordinates.
+    ///
+    /// Fails with [`scale::ScaleError::ZeroObjectiveScale`] if `sigma <= 0` or
+    /// [`scale::ScaleError::InvalidHoldRule`] if `rule` is invalid.
+    pub fn hold_limit(
+        &self,
+        rule: level::Rule,
+        scaled_value: &number::Rational,
+    ) -> Result<number::Rational, scale::ScaleError> {
+        if !self.sigma.is_positive() {
+            return Err(scale::ScaleError::ZeroObjectiveScale);
+        }
+        let original = self.unscale(scaled_value);
+        let tol = ObjectiveRescale::rule_tolerance(rule, &original)?;
+        let original_limit = match self.sense {
+            raw::RawSense::Minimize => original + tol,
+            raw::RawSense::Maximize => original - tol,
+        };
+
+        Ok(self.scale(&original_limit))
     }
 }
 
@@ -303,5 +361,23 @@ impl Rescale {
         scaled_lower_bound: &number::Rational,
     ) -> Result<number::Rational, scale::ScaleError> {
         self.unscale_objective(objective_index, scaled_lower_bound)
+    }
+
+    /// Applies `rule` in unscaled original objective space at `objective_index` and returns the
+    /// resulting upper limit in minimized internal coordinates.
+    pub fn hold_limit(
+        &self,
+        objective_index: usize,
+        rule: level::Rule,
+        scaled_value: &number::Rational,
+    ) -> Result<number::Rational, scale::ScaleError> {
+        let Some(obj) = self.objectives.get(objective_index) else {
+            return Err(scale::ScaleError::ObjectiveIndexOutOfRange {
+                index: objective_index,
+                count: self.objectives.len(),
+            });
+        };
+
+        obj.hold_limit(rule, scaled_value)
     }
 }

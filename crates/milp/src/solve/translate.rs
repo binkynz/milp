@@ -9,7 +9,7 @@ use milp_core::model::level;
 use milp_core::{invariant, scale};
 use milp_exact::number;
 use milp_mip::metrics;
-use milp_mip::solve as mip_solve;
+use milp_mip::solve::{self as mip_solve, holds};
 #[cfg(feature = "vipr")]
 use milp_mip::vipr;
 
@@ -26,6 +26,12 @@ pub(crate) fn map_lex_error(err: mip_solve::LexError) -> solve::SolveError {
             },
             mip_solve::SolveError::Invariant(inv) => {
                 solve::SolveError::Invariant(solve::InvariantError::new(inv))
+            }
+            #[cfg(feature = "vipr")]
+            mip_solve::SolveError::Vipr(vipr::ViprError::NonIdentityScaling) => {
+                solve::SolveError::IncompatibleOptions {
+                    reason: "certified solving requires unscaled integer objective coefficients and offsets",
+                }
             }
             _ => solve::SolveError::Invariant(solve::InvariantError::new(invariant::Error::new(
                 &"milp::solve::single_level",
@@ -108,6 +114,7 @@ pub(crate) fn translate_outcome(
         level_outcomes.push(solve::LevelOutcome {
             level: model::LevelId::from_slot(level_idx),
             status: map_status(rec.status.verdict),
+            hold_kind: map_hold_kind(rec.status.hold_kind),
             objective: obj,
             bound: bnd,
             stats: map_stats(&rec.metrics),
@@ -118,6 +125,7 @@ pub(crate) fn translate_outcome(
         level_outcomes.push(solve::LevelOutcome {
             level: model::LevelId::from_slot(slot),
             status: solve::Status::Unknown,
+            hold_kind: solve::HoldKind::None,
             objective: None,
             bound: None,
             stats: solve::Stats::default(),
@@ -253,6 +261,16 @@ fn map_status(v: mip_solve::LevelVerdict) -> solve::Status {
     }
 }
 
+fn map_hold_kind(kind: holds::HoldKind) -> solve::HoldKind {
+    match kind {
+        holds::HoldKind::None => solve::HoldKind::None,
+        holds::HoldKind::Exact => solve::HoldKind::Exact,
+        holds::HoldKind::Relative => solve::HoldKind::Relative,
+        holds::HoldKind::Drop => solve::HoldKind::Drop,
+        _ => solve::HoldKind::None,
+    }
+}
+
 fn map_stats(m: &metrics::SearchMetrics) -> solve::Stats {
     solve::Stats {
         work: solve::WorkStats {
@@ -284,11 +302,13 @@ pub(crate) fn build_certificate(
     lex_out: &mip_solve::SolveOutcome,
     cap_bytes: u64,
 ) -> certificate::Certificate {
+    #[cfg(feature = "vipr")]
+    let rescale = mdl.rescale().map(Arc::as_ref);
     let mut cert_levels = Vec::with_capacity(mdl.num_levels());
     for idx in 0..mdl.num_levels() {
         let lvl_rec = lex_out.levels.records.get(idx);
         #[cfg(feature = "vipr")]
-        let data = build_vipr_level_data(mdl.senses(), idx, lvl_rec, cap_bytes);
+        let data = build_vipr_level_data(mdl.senses(), rescale, idx, lvl_rec, cap_bytes);
         #[cfg(not(feature = "vipr"))]
         let data = {
             let _ = (lvl_rec, cap_bytes);
@@ -303,6 +323,7 @@ pub(crate) fn build_certificate(
     let ctx = Some(certificate::CertificateContext {
         problem: Arc::clone(mdl.base_problem()),
         senses: mdl.senses().to_vec(),
+        rescale: mdl.rescale().cloned(),
         names: mdl.names().to_vec(),
         cap_bytes,
     });
@@ -317,6 +338,7 @@ pub(crate) fn build_certificate(
 #[cfg(feature = "vipr")]
 fn build_vipr_level_data(
     senses: &[model::Sense],
+    rescale: Option<&scale::Rescale>,
     idx: usize,
     lvl_rec: Option<&mip_solve::LevelOutcomeRecord>,
     cap_bytes: u64,
@@ -334,12 +356,12 @@ fn build_vipr_level_data(
         .bounds
         .objective_value
         .as_ref()
-        .map(|r| orient_rational(r, idx, senses, None));
+        .map(|r| orient_rational(r, idx, senses, rescale));
     let bound = rec
         .bounds
         .dual_bound
         .as_ref()
-        .map(|r| orient_rational(r, idx, senses, None));
+        .map(|r| orient_rational(r, idx, senses, rescale));
 
     let status = match rec.vipr_status {
         vipr::ViprStatus::Certified => match rec.vipr_proof.as_ref() {

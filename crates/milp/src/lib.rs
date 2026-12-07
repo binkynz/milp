@@ -15,7 +15,7 @@
 //!
 //! | Module | Purpose |
 //! |---|---|
-//! | [`model`] | Unified [`Builder`](model::Builder), immutable [`Model`](model::Model), validated [`Bounds`](model::Bounds), [`Range`](model::Range), [`LinearLe`](model::LinearLe), exact `i64` and `Rational`/`Decimal` constraint input |
+//! | [`model`] | Unified [`Builder`](model::Builder), immutable [`Model`](model::Model), validated [`Bounds`](model::Bounds), [`Range`](model::Range), [`LinearLe`](model::LinearLe), [`LinearRange`](model::LinearRange), exact `i64` and `Rational`/`Decimal` rows, indicators, and objective levels |
 //! | [`lp`] | Incremental warm-started exact LP [`Solver`](lp::Solver) with in-place row addition, trailed bound tightening, exact primals, duals, reduced costs, Farkas proofs, and recession rays |
 //! | [`exact`] | Exact [`Rational`](exact::Rational), [`Decimal`](exact::Decimal), and lossless row-scaling helpers |
 //! | [`options`] | Grouped [`Options`](options::Options) (`limits`, `strategy`, `runtime`, `level_overrides`), [`CertifiedOptions`](options::CertifiedOptions), [`Budget`](options::Budget), checked value types, and compile-time literal macros |

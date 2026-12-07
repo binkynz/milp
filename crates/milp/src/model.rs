@@ -12,10 +12,11 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use milp_core::domain;
 use milp_core::model::{column as core_column, level, problem, tie};
+use milp_core::{domain, scale};
+use milp_exact::number;
 
-pub use self::bounds::{Bounds, BoundsError, LinearLe, Range};
+pub use self::bounds::{Bounds, BoundsError, LinearLe, LinearRange, Range};
 use crate::solve::{driver, lazy as lazy_adapter};
 use crate::{exact, exec, lazy, lp, options, solve};
 
@@ -127,7 +128,7 @@ pub enum HoldRule {
     Exact,
     /// Allow subsequent levels to degrade this level by at most the given exact integer amount.
     AbsoluteTolerance(u64),
-    /// Allow subsequent levels to degrade this level by `floor(ratio * |value|)`.
+    /// Allow subsequent levels to degrade this level by `ratio * |value|` in exact rational arithmetic.
     RelativeTolerance(options::ToleranceRatio),
 }
 
@@ -165,6 +166,9 @@ pub enum BuildError {
     /// A constraint is unreachable over its variables' bounds.
     #[error("constraint is unreachable over its variables' bounds")]
     UnreachableRow,
+    /// Clipped row or objective activity exceeded `±2^53`.
+    #[error("row or objective activity exceeded the exact engine bound limit")]
+    ActivityLimitExceeded,
     /// Indicator constraint failed validation.
     #[error("invalid indicator constraint: {reason}")]
     InvalidIndicator {
@@ -215,6 +219,7 @@ pub struct Model {
     senses: Vec<Sense>,
     names: Vec<Option<String>>,
     lazy_specs: Vec<lazy_adapter::FamilySpec>,
+    rescale: Option<Arc<scale::Rescale>>,
 }
 
 impl fmt::Debug for Model {
@@ -237,6 +242,7 @@ impl Model {
         senses: Vec<Sense>,
         names: Vec<Option<String>>,
         lazy_specs: Vec<lazy_adapter::FamilySpec>,
+        rescale: Option<Arc<scale::Rescale>>,
     ) -> Self {
         Self {
             problem,
@@ -244,6 +250,7 @@ impl Model {
             senses,
             names,
             lazy_specs,
+            rescale,
         }
     }
 
@@ -397,6 +404,10 @@ impl Model {
     pub(crate) fn lazy_specs(&self) -> &[lazy_adapter::FamilySpec] {
         &self.lazy_specs
     }
+
+    pub(crate) fn rescale(&self) -> Option<&Arc<scale::Rescale>> {
+        self.rescale.as_ref()
+    }
 }
 
 pub(super) struct PendingVar {
@@ -417,10 +428,16 @@ pub(super) struct PendingRow {
     pub(super) indicator: Option<NativeIndicator>,
 }
 
+pub(super) struct LevelScale {
+    pub(super) sigma: number::Rational,
+    pub(super) constant: number::Rational,
+}
+
 pub(super) struct PendingLevel {
     pub(super) sense: Sense,
     pub(super) terms: Vec<(core_column::Id, i64)>,
     pub(super) offset: i64,
+    pub(super) scale: Option<LevelScale>,
     pub(super) hold: HoldRule,
 }
 

@@ -32,15 +32,15 @@ use std::path::Path;
 use std::sync::Arc;
 
 #[cfg(feature = "vipr")]
-use num_bigint::BigInt;
-#[cfg(feature = "vipr")]
-use num_rational::BigRational;
-#[cfg(feature = "vipr")]
 use sha2::Digest as _;
 use thiserror::Error;
 
 #[cfg(feature = "vipr")]
 use milp_core::model::{column, level, problem};
+#[cfg(feature = "vipr")]
+use milp_core::{raw, scale};
+#[cfg(feature = "vipr")]
+use milp_exact::number;
 #[cfg(feature = "vipr")]
 use milp_format::vipr::checker as vipr_checker;
 
@@ -138,6 +138,7 @@ pub(crate) struct CertifiedLevelData {
 pub(crate) struct CertificateContext {
     pub(crate) problem: Arc<problem::MipProblem>,
     pub(crate) senses: Vec<model::Sense>,
+    pub(crate) rescale: Option<Arc<scale::Rescale>>,
     pub(crate) names: Vec<Option<String>>,
     pub(crate) cap_bytes: u64,
 }
@@ -288,9 +289,16 @@ impl Certificate {
                 .get(idx)
                 .copied()
                 .unwrap_or(model::Sense::Minimize);
-            let orig_constant = match sense {
-                model::Sense::Minimize => lvl_def.offset(),
-                model::Sense::Maximize => -lvl_def.offset(),
+            let obj_rescale = ctx
+                .rescale
+                .as_deref()
+                .and_then(|rs| rs.objectives().get(idx));
+            let orig_constant = match obj_rescale {
+                Some(rs) => rs.constant().to_string(),
+                None => match sense {
+                    model::Sense::Minimize => lvl_def.offset().to_string(),
+                    model::Sense::Maximize => (-lvl_def.offset()).to_string(),
+                },
             };
             let value_str = match &lvl_data.value {
                 Some(v) => v.to_string(),
@@ -327,7 +335,12 @@ impl Certificate {
             if idx + 1 < self.levels.len()
                 && let Some(ref val) = lvl_data.value
             {
-                let (limit, tol, side) = compute_hold_summary(val, sense, lvl_def.rule());
+                let obj_rescale = ctx
+                    .rescale
+                    .as_deref()
+                    .and_then(|rs| rs.objectives().get(idx));
+                let (limit, tol, side) =
+                    compute_hold_summary(val, sense, lvl_def.rule(), obj_rescale);
                 prev_holds.push(HoldRecord {
                     level: *lvl_id,
                     recorded: val.clone(),
@@ -377,28 +390,16 @@ fn compute_hold_summary(
     recorded: &exact::Rational,
     sense: model::Sense,
     rule: level::Rule,
+    rescale: Option<&scale::ObjectiveRescale>,
 ) -> (exact::Rational, exact::Rational, &'static str) {
     let rec_num = recorded.to_number();
-    let tol_num = match rule {
-        level::Rule::Exact => milp_exact::number::Rational::zero(),
-        level::Rule::Absolute { amount } => milp_exact::number::Rational::from(amount),
-        level::Rule::Tolerance {
-            numerator,
-            denominator,
-        } if denominator > 0 => {
-            let abs_rec = if rec_num < milp_exact::number::Rational::zero() {
-                rec_num.negated()
-            } else {
-                rec_num.clone()
-            };
-            let abs_big = abs_rec.to_big_rational();
-            let slack_big = (abs_big.numer() * BigInt::from(numerator))
-                / (abs_big.denom() * BigInt::from(denominator));
-            milp_exact::number::Rational::from_big(BigRational::from_integer(slack_big))
-        }
-        level::Rule::Tolerance { .. } => milp_exact::number::Rational::zero(),
-    };
-    let (limit_num, side) = match sense {
+    let tol_num = scale::ObjectiveRescale::rule_tolerance(rule, &rec_num)
+        .unwrap_or_else(|_| number::Rational::zero());
+    let effective_sense = rescale.map_or(sense, |obj_rescale| match obj_rescale.sense() {
+        raw::RawSense::Minimize => model::Sense::Minimize,
+        raw::RawSense::Maximize => model::Sense::Maximize,
+    });
+    let (limit_num, side) = match effective_sense {
         model::Sense::Minimize => (rec_num + &tol_num, "upper"),
         model::Sense::Maximize => (rec_num - &tol_num, "lower"),
     };
@@ -574,7 +575,49 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "vipr")]
+    use milp_core::model::level;
+    #[cfg(feature = "vipr")]
+    use milp_core::{raw, scale};
+    #[cfg(feature = "vipr")]
+    use milp_exact::number;
+
     use crate::certificate;
+    #[cfg(feature = "vipr")]
+    use crate::{exact, model};
+
+    #[cfg(feature = "vipr")]
+    #[test]
+    fn compute_hold_summary_uses_exact_rational_tolerance_and_rescale_consistency() {
+        let tol = level::Rule::Tolerance {
+            numerator: 1,
+            denominator: 10,
+        };
+        let recorded = exact::Rational::from(15);
+        let obj_rescale = scale::ObjectiveRescale::new(
+            raw::RawSense::Maximize,
+            number::Rational::from(100),
+            number::Rational::from(5),
+        );
+
+        let (limit, slack, side) = certificate::compute_hold_summary(
+            &recorded,
+            model::Sense::Maximize,
+            tol,
+            Some(&obj_rescale),
+        );
+        assert_eq!(slack, exact::Rational::new(3, 2).unwrap());
+        assert_eq!(limit, exact::Rational::new(27, 2).unwrap());
+        assert_eq!(side, "lower");
+
+        // Verify exact equivalence with ObjectiveRescale::hold_limit in internal scaled coordinates.
+        let y = obj_rescale.scale(&recorded.to_number());
+        let y_limit = obj_rescale.hold_limit(tol, &y).unwrap();
+        assert_eq!(
+            exact::Rational::from_number(obj_rescale.unscale(&y_limit)),
+            limit
+        );
+    }
 
     #[test]
     fn certificate_error_uncertified_displays_human_readable_reason() {

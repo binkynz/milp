@@ -237,6 +237,7 @@ fn lower_parsed(parsed: &format_mps::Mps) -> Result<LoadedMps, MpsError> {
                 vec![sense],
                 names,
                 Vec::new(),
+                None,
             );
             Some(LoweredMps {
                 model: mdl,
