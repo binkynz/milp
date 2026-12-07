@@ -115,16 +115,29 @@ pub enum Rule {
         /// Non-negative absolute slack.
         amount: i128,
     },
+    /// Hold at `v + numerator / denominator` in exact rational arithmetic (requires
+    /// `numerator >= 0` and `denominator > 0`).
+    AbsoluteRatio {
+        /// Non-negative absolute slack numerator.
+        numerator: i128,
+        /// Positive absolute slack denominator.
+        denominator: i128,
+    },
 }
 
 impl Rule {
     /// Returns `true` when the rule's parameters are well-formed (`denominator > 0` for
-    /// [`Rule::Tolerance`], `amount >= 0` for [`Rule::Absolute`]).
+    /// [`Rule::Tolerance`], `amount >= 0` for [`Rule::Absolute`], and `numerator >= 0` with
+    /// `denominator > 0` for [`Rule::AbsoluteRatio`]).
     pub fn valid(self) -> bool {
         match self {
             Rule::Exact => true,
             Rule::Tolerance { denominator, .. } => denominator > 0,
             Rule::Absolute { amount } => amount >= 0,
+            Rule::AbsoluteRatio {
+                numerator,
+                denominator,
+            } => numerator >= 0 && denominator > 0,
         }
     }
 
@@ -133,6 +146,10 @@ impl Rule {
         match self {
             Rule::Exact => true,
             Rule::Absolute { amount } => amount >= 0,
+            Rule::AbsoluteRatio {
+                numerator,
+                denominator,
+            } => numerator >= 0 && denominator > 0,
             Rule::Tolerance {
                 numerator,
                 denominator,
@@ -152,6 +169,18 @@ impl Rule {
                 value.checked_add(value::Value::from(amount)).ok_or_else(at)
             }
             Rule::Absolute { .. } => Err(at()),
+            Rule::AbsoluteRatio {
+                numerator,
+                denominator,
+            } if numerator >= 0 && denominator > 0 => {
+                if numerator == 0 {
+                    return Ok(value);
+                }
+                let slack = value::Value::ratio(numerator, denominator).ok_or_else(at)?;
+
+                value.checked_add(slack).ok_or_else(at)
+            }
+            Rule::AbsoluteRatio { .. } => Err(at()),
             Rule::Tolerance {
                 numerator,
                 denominator,
@@ -219,7 +248,7 @@ impl Rule {
         }
         match self {
             Rule::Exact => true,
-            Rule::Absolute { .. } | Rule::Tolerance { .. } => {
+            Rule::Absolute { .. } | Rule::AbsoluteRatio { .. } | Rule::Tolerance { .. } => {
                 self.hold(cand).is_ok_and(|limit| limit < base)
             }
         }
@@ -703,6 +732,96 @@ mod tests {
                 level::Order::FirstOpenOnly,
             )
             .unwrap()
+        );
+    }
+
+    #[test]
+    fn absolute_ratio_valid_monotone_hold_and_dominates() {
+        let quarter = level::Rule::AbsoluteRatio {
+            numerator: 1,
+            denominator: 4,
+        };
+        let zero = level::Rule::AbsoluteRatio {
+            numerator: 0,
+            denominator: 7,
+        };
+        let bad_neg = level::Rule::AbsoluteRatio {
+            numerator: -1,
+            denominator: 4,
+        };
+        let bad_zero_den = level::Rule::AbsoluteRatio {
+            numerator: 1,
+            denominator: 0,
+        };
+        let bad_neg_den = level::Rule::AbsoluteRatio {
+            numerator: 1,
+            denominator: -4,
+        };
+
+        assert!(quarter.valid());
+        assert!(quarter.monotone());
+        assert!(zero.valid());
+        assert!(zero.monotone());
+        assert!(!bad_neg.valid());
+        assert!(!bad_neg.monotone());
+        assert!(!bad_zero_den.valid());
+        assert!(!bad_zero_den.monotone());
+        assert!(!bad_neg_den.valid());
+        assert!(!bad_neg_den.monotone());
+
+        assert_eq!(
+            quarter.hold(value::Value::from(2)).unwrap(),
+            value::Value::ratio(9, 4).unwrap()
+        );
+        assert_eq!(
+            quarter.hold(value::Value::ratio(-3, 2).unwrap()).unwrap(),
+            value::Value::ratio(-5, 4).unwrap()
+        );
+        assert_eq!(
+            zero.hold(value::Value::ratio(5, 3).unwrap()).unwrap(),
+            value::Value::ratio(5, 3).unwrap()
+        );
+        assert!(bad_neg.hold(value::Value::from(1)).is_err());
+        assert!(bad_zero_den.hold(value::Value::from(1)).is_err());
+        assert!(bad_neg_den.hold(value::Value::from(1)).is_err());
+        assert!(quarter.hold(value::Value::from(i128::MAX)).is_err());
+
+        let rules = [quarter, level::Rule::Exact];
+        assert!(
+            level::Rule::dominates(
+                &rules,
+                &[value::Value::from(2), value::Value::from(10)],
+                &[value::Value::ratio(5, 2).unwrap(), value::Value::from(1)],
+                level::Order::FirstOpenOnly,
+            )
+            .unwrap()
+        );
+        assert!(
+            !level::Rule::dominates(
+                &rules,
+                &[value::Value::from(2), value::Value::from(10)],
+                &[value::Value::ratio(9, 4).unwrap(), value::Value::from(1)],
+                level::Order::FirstOpenOnly,
+            )
+            .unwrap()
+        );
+        assert!(
+            level::Rule::dominates(
+                &rules,
+                &[value::Value::from(2), value::Value::from(1)],
+                &[value::Value::ratio(9, 4).unwrap(), value::Value::from(1)],
+                level::Order::FirstOpenOnly,
+            )
+            .unwrap()
+        );
+        assert!(
+            level::Rule::dominates(
+                &[bad_neg, level::Rule::Exact],
+                &vals(&[1, 2]),
+                &vals(&[2, 3]),
+                level::Order::FirstOpenOnly,
+            )
+            .is_err()
         );
     }
 }

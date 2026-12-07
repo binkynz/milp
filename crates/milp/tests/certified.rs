@@ -141,7 +141,7 @@ fn certified_multi_level_write_dir_styled_maximize_and_disambiguated_names() {
             model::Sense::Maximize,
             [(u, 5), (v, 4)],
             10,
-            model::HoldRule::AbsoluteTolerance(1),
+            model::HoldRule::absolute(1).unwrap(),
         )
         .unwrap();
     let l1 = b
@@ -561,4 +561,142 @@ fn certified_relative_tolerance_uses_exact_rational_slack_and_unproven_stays_unc
         Some(certificate::UncertifiedReason::NotRequested)
     );
     let _ = (l0, l1);
+}
+
+#[test]
+fn certified_fractional_absolute_tolerance_verifies_vipr_and_manifest() {
+    let cert_opts = options::CertifiedOptions::new(options::memory_limit!(64 MiB));
+
+    // Maximize with Decimal("0.25") tolerance:
+    // L0: max 10*x + c (x binary, c in [0, 5] continuous), opt = 15, hold 1/4 => >= 59/4.
+    // L1: min 10*x + c => exact optimum 59/4.
+    let mut b_max = model::Builder::new();
+    let x = b_max
+        .add_named_var("x", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    let c = b_max
+        .add_named_var(
+            "c",
+            model::Bounds::between(0, 5).unwrap(),
+            model::VarKind::Continuous,
+        )
+        .unwrap();
+    b_max
+        .add_level(
+            model::Sense::Maximize,
+            [(x, 10), (c, 1)],
+            0,
+            model::HoldRule::absolute("0.25".parse::<exact::Decimal>().unwrap()).unwrap(),
+        )
+        .unwrap();
+    b_max
+        .add_level(
+            model::Sense::Minimize,
+            [(x, 10), (c, 1)],
+            0,
+            model::HoldRule::exact(),
+        )
+        .unwrap();
+    let out_max = b_max.build().unwrap().solve_certified(&cert_opts).unwrap();
+    assert_eq!(out_max.status(), solve::Status::Optimal);
+    assert_eq!(
+        out_max.levels().first().unwrap().bound,
+        Some(exact::Rational::from(15))
+    );
+    let expected_max = exact::Rational::new(59, 4).unwrap();
+    assert_eq!(
+        out_max.levels().first().unwrap().objective,
+        Some(expected_max.clone())
+    );
+    assert_eq!(
+        out_max.levels().get(1).unwrap().objective,
+        Some(expected_max)
+    );
+
+    let cert_max = out_max.certificate().unwrap();
+    #[cfg(feature = "vipr")]
+    {
+        assert!(cert_max.is_certified());
+        let dir = std::env::temp_dir().join("milp-test-frac-abs-tol-max");
+        let _ = std::fs::remove_dir_all(&dir);
+        cert_max.write_dir(&dir).unwrap();
+        let manifest = std::fs::read_to_string(dir.join("manifest.txt")).unwrap();
+        let lvl0_text = std::fs::read_to_string(dir.join("level-0.vipr")).unwrap();
+        let lvl1_text = std::fs::read_to_string(dir.join("level-1.vipr")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(manifest.contains(
+            "HOLD 0 COMPONENT 0 VALUE 15 TOLERANCE 1/4 LIMIT 59/4 SIDE lower RULE absolute 1/4"
+        ));
+        certificate::verify_vipr(&lvl0_text).unwrap();
+        certificate::verify_vipr(&lvl1_text).unwrap();
+    }
+    #[cfg(not(feature = "vipr"))]
+    let _ = cert_max;
+
+    // Minimize with Rational(1, 4) tolerance:
+    // L0: min x + y s.t. x + y >= 2 (x binary, y in [0, 5] continuous), opt = 2, hold 1/4 => <= 9/4.
+    // L1: max x + y => exact optimum 9/4.
+    let mut b_min = model::Builder::new();
+    let xm = b_min
+        .add_named_var("xm", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    let ym = b_min
+        .add_named_var(
+            "ym",
+            model::Bounds::between(0, 5).unwrap(),
+            model::VarKind::Continuous,
+        )
+        .unwrap();
+    b_min.add_ge([(xm, 1), (ym, 1)], 2).unwrap();
+    b_min
+        .add_level(
+            model::Sense::Minimize,
+            [(xm, 1), (ym, 1)],
+            0,
+            model::HoldRule::absolute(exact::Rational::new(1, 4).unwrap()).unwrap(),
+        )
+        .unwrap();
+    b_min
+        .add_level(
+            model::Sense::Maximize,
+            [(xm, 1), (ym, 1)],
+            0,
+            model::HoldRule::exact(),
+        )
+        .unwrap();
+    let out_min = b_min.build().unwrap().solve_certified(&cert_opts).unwrap();
+    assert_eq!(out_min.status(), solve::Status::Optimal);
+    assert_eq!(
+        out_min.levels().first().unwrap().bound,
+        Some(exact::Rational::from(2))
+    );
+    let expected_min = exact::Rational::new(9, 4).unwrap();
+    assert_eq!(
+        out_min.levels().first().unwrap().objective,
+        Some(expected_min.clone())
+    );
+    assert_eq!(
+        out_min.levels().get(1).unwrap().objective,
+        Some(expected_min)
+    );
+
+    let cert_min = out_min.certificate().unwrap();
+    #[cfg(feature = "vipr")]
+    {
+        assert!(cert_min.is_certified());
+        let dir = std::env::temp_dir().join("milp-test-frac-abs-tol-min");
+        let _ = std::fs::remove_dir_all(&dir);
+        cert_min.write_dir(&dir).unwrap();
+        let manifest = std::fs::read_to_string(dir.join("manifest.txt")).unwrap();
+        let lvl0_text = std::fs::read_to_string(dir.join("level-0.vipr")).unwrap();
+        let lvl1_text = std::fs::read_to_string(dir.join("level-1.vipr")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(manifest.contains(
+            "HOLD 0 COMPONENT 0 VALUE 2 TOLERANCE 1/4 LIMIT 9/4 SIDE upper RULE absolute 1/4"
+        ));
+        certificate::verify_vipr(&lvl0_text).unwrap();
+        certificate::verify_vipr(&lvl1_text).unwrap();
+    }
+    #[cfg(not(feature = "vipr"))]
+    let _ = cert_min;
 }

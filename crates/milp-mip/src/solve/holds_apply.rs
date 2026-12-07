@@ -243,6 +243,15 @@ pub(super) fn apply_rule_rational(
         level::Rule::Absolute { amount } if amount >= 0 => {
             Ok(val.clone() + number::Rational::from(amount))
         }
+        level::Rule::AbsoluteRatio {
+            numerator,
+            denominator,
+        } if numerator >= 0 && denominator > 0 => {
+            let slack = number::Rational::new(numerator, denominator)
+                .map_err(|_| holds::HoldError::InvalidState)?;
+
+            Ok(val.clone() + slack)
+        }
         level::Rule::Tolerance {
             numerator,
             denominator,

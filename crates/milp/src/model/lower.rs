@@ -123,9 +123,24 @@ impl model::Builder {
             };
             let hold_rule = match pending.hold {
                 model::HoldRule::Exact => level::Rule::Exact,
-                model::HoldRule::AbsoluteTolerance(amount) => level::Rule::Absolute {
-                    amount: i128::from(amount),
-                },
+                model::HoldRule::AbsoluteTolerance(tol) => {
+                    let tol_err = || {
+                        model::BuildError::Invariant(solve::InvariantError::new(
+                            invariant::Error::new(&"milp::model::hold_tolerance"),
+                        ))
+                    };
+                    let numerator = i128::try_from(tol.numerator()).map_err(|_| tol_err())?;
+                    let denominator =
+                        i128::try_from(tol.denominator().get()).map_err(|_| tol_err())?;
+                    if denominator == 1 {
+                        level::Rule::Absolute { amount: numerator }
+                    } else {
+                        level::Rule::AbsoluteRatio {
+                            numerator,
+                            denominator,
+                        }
+                    }
+                }
                 model::HoldRule::RelativeTolerance(ratio) => level::Rule::Tolerance {
                     numerator: ratio.numerator(),
                     denominator: ratio.denominator().get(),

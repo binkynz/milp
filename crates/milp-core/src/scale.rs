@@ -507,6 +507,67 @@ mod tests {
     }
 
     #[test]
+    fn objective_rescale_absolute_ratio_handles_minimize_and_maximize() {
+        let quarter = level::Rule::AbsoluteRatio {
+            numerator: 1,
+            denominator: 4,
+        };
+        let neg_rule = level::Rule::AbsoluteRatio {
+            numerator: -1,
+            denominator: 4,
+        };
+        let zero_den = level::Rule::AbsoluteRatio {
+            numerator: 1,
+            denominator: 0,
+        };
+
+        assert_eq!(
+            scale::ObjectiveRescale::rule_tolerance(quarter, &number::Rational::from(-7)).unwrap(),
+            number::Rational::new(1, 4).unwrap()
+        );
+        assert!(matches!(
+            scale::ObjectiveRescale::rule_tolerance(neg_rule, &number::Rational::from(1)),
+            Err(scale::ScaleError::InvalidHoldRule)
+        ));
+        assert!(matches!(
+            scale::ObjectiveRescale::rule_tolerance(zero_den, &number::Rational::from(1)),
+            Err(scale::ScaleError::InvalidHoldRule)
+        ));
+
+        // Minimize: sigma = 4, constant = 1/2, original z = 3/2 => scaled y = (3/2 - 1/2)*4 = 4.
+        // Hold tolerance 1/4 => original limit = 7/4 => scaled y_limit = (7/4 - 1/2)*4 = 5.
+        let min_scaled = scale::ObjectiveRescale::new(
+            raw::RawSense::Minimize,
+            number::Rational::from(4),
+            number::Rational::new(1, 2).unwrap(),
+        );
+        let y_min = min_scaled.scale(&number::Rational::new(3, 2).unwrap());
+        assert_eq!(y_min, number::Rational::from(4));
+        let y_min_limit = min_scaled.hold_limit(quarter, &y_min).unwrap();
+        assert_eq!(y_min_limit, number::Rational::from(5));
+        assert_eq!(
+            min_scaled.unscale(&y_min_limit),
+            number::Rational::new(7, 4).unwrap()
+        );
+
+        // Maximize: sigma = 4, constant = 1/2, original z = 3/2 => scaled y = -(3/2 - 1/2)*4 = -4.
+        // Hold tolerance 1/4 => original limit = 5/4 => scaled y_limit = -(5/4 - 1/2)*4 = -3.
+        let max_scaled = scale::ObjectiveRescale::new(
+            raw::RawSense::Maximize,
+            number::Rational::from(4),
+            number::Rational::new(1, 2).unwrap(),
+        );
+        let y_max = max_scaled.scale(&number::Rational::new(3, 2).unwrap());
+        assert_eq!(y_max, number::Rational::from(-4));
+        let y_max_limit = max_scaled.hold_limit(quarter, &y_max).unwrap();
+        assert_eq!(y_max_limit, number::Rational::from(-3));
+        assert_eq!(
+            max_scaled.unscale(&y_max_limit),
+            number::Rational::new(5, 4).unwrap()
+        );
+    }
+
+    #[test]
     fn inward_integer_rounding_and_trivial_infeasibility() {
         let cols_feasible = vec![raw::RawColumn::new(
             "z",

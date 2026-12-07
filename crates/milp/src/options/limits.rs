@@ -2,10 +2,10 @@
 //! option values.
 
 use std::fmt;
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroU128};
 use std::time::Duration;
 
-use crate::options;
+use crate::{exact, options};
 
 impl Default for options::Limits {
     fn default() -> Self {
@@ -372,7 +372,156 @@ impl fmt::Display for options::ToleranceRatio {
     }
 }
 
+impl options::AbsoluteTolerance {
+    /// Exact zero absolute tolerance (`0`).
+    pub const ZERO: Self = Self {
+        numerator: 0,
+        denominator: NonZeroU128::MIN,
+    };
+
+    /// Constructs an exact integer [`options::AbsoluteTolerance`] from `amount`.
+    #[must_use]
+    pub const fn from_integer(amount: u64) -> Self {
+        Self {
+            numerator: amount as u128,
+            denominator: NonZeroU128::MIN,
+        }
+    }
+
+    /// Constructs a checked exact rational tolerance `numerator / denominator`, reduced to lowest
+    /// terms.
+    ///
+    /// Fails with [`options::ToleranceError::ZeroDenominator`] if `denominator == 0`, or
+    /// [`options::ToleranceError::OutOfRange`] if the reduced numerator or denominator exceeds
+    /// `i128::MAX`.
+    pub const fn new(numerator: u128, denominator: u128) -> Result<Self, options::ToleranceError> {
+        if denominator == 0 {
+            return Err(options::ToleranceError::ZeroDenominator);
+        }
+        let g = gcd_u128_const(numerator, denominator);
+        let red_num = numerator / g;
+        let red_den = denominator / g;
+        if red_num > i128::MAX as u128 || red_den > i128::MAX as u128 {
+            return Err(options::ToleranceError::OutOfRange);
+        }
+        let Some(den) = NonZeroU128::new(red_den) else {
+            return Err(options::ToleranceError::ZeroDenominator);
+        };
+
+        Ok(Self {
+            numerator: red_num,
+            denominator: den,
+        })
+    }
+
+    /// Constructs an [`options::AbsoluteTolerance`] from any non-negative exact [`exact::Scalar`] (`i64`,
+    /// [`exact::Rational`], or [`exact::Decimal`]).
+    ///
+    /// Fails with [`options::ToleranceError::Negative`] if `value < 0` or
+    /// [`options::ToleranceError::OutOfRange`] if the reduced numerator or denominator exceeds
+    /// `i128::MAX`.
+    pub fn from_scalar<T: exact::Scalar>(value: T) -> Result<Self, options::ToleranceError> {
+        match exact::into_scalar_value(value) {
+            exact::ScalarValue::Int(amount) => {
+                let Ok(non_neg) = u64::try_from(amount) else {
+                    return Err(options::ToleranceError::Negative);
+                };
+
+                Ok(Self::from_integer(non_neg))
+            }
+            exact::ScalarValue::Rational(rational) => Self::try_from(rational),
+        }
+    }
+
+    /// Returns the reduced non-negative numerator.
+    #[must_use]
+    pub const fn numerator(self) -> u128 {
+        self.numerator
+    }
+
+    /// Returns the reduced positive denominator (`1` for integers).
+    #[must_use]
+    pub const fn denominator(self) -> NonZeroU128 {
+        self.denominator
+    }
+
+    /// Returns `true` when this tolerance is exactly zero.
+    #[must_use]
+    pub const fn is_zero(self) -> bool {
+        self.numerator == 0
+    }
+
+    /// Converts this tolerance to an exact [`exact::Rational`].
+    #[must_use]
+    pub fn to_rational(self) -> exact::Rational {
+        exact::Rational::from_u128_ratio(self.numerator, self.denominator.get())
+    }
+}
+
+impl From<u64> for options::AbsoluteTolerance {
+    fn from(amount: u64) -> Self {
+        Self::from_integer(amount)
+    }
+}
+
+impl TryFrom<i64> for options::AbsoluteTolerance {
+    type Error = options::ToleranceError;
+
+    fn try_from(amount: i64) -> Result<Self, Self::Error> {
+        let Ok(non_neg) = u64::try_from(amount) else {
+            return Err(options::ToleranceError::Negative);
+        };
+
+        Ok(Self::from_integer(non_neg))
+    }
+}
+
+impl TryFrom<exact::Rational> for options::AbsoluteTolerance {
+    type Error = options::ToleranceError;
+
+    fn try_from(value: exact::Rational) -> Result<Self, Self::Error> {
+        if value.is_negative() {
+            return Err(options::ToleranceError::Negative);
+        }
+        if value.is_zero() {
+            return Ok(Self::ZERO);
+        }
+        let Some((num, den)) = value.non_negative_u128_parts() else {
+            return Err(options::ToleranceError::OutOfRange);
+        };
+
+        Self::new(num, den)
+    }
+}
+
+impl TryFrom<exact::Decimal> for options::AbsoluteTolerance {
+    type Error = options::ToleranceError;
+
+    fn try_from(value: exact::Decimal) -> Result<Self, Self::Error> {
+        Self::try_from(value.to_rational())
+    }
+}
+
+impl fmt::Display for options::AbsoluteTolerance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.denominator.get() == 1 {
+            write!(f, "{}", self.numerator)
+        } else {
+            write!(f, "{}/{}", self.numerator, self.denominator)
+        }
+    }
+}
+
 const fn gcd_u32_const(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+const fn gcd_u128_const(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let r = a % b;
         a = b;

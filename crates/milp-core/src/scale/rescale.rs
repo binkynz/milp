@@ -83,6 +83,11 @@ impl ObjectiveRescale {
         match rule {
             level::Rule::Exact => Ok(number::Rational::zero()),
             level::Rule::Absolute { amount } if amount >= 0 => Ok(number::Rational::from(amount)),
+            level::Rule::AbsoluteRatio {
+                numerator,
+                denominator,
+            } if numerator >= 0 && denominator > 0 => number::Rational::new(numerator, denominator)
+                .map_err(|_| scale::ScaleError::InvalidHoldRule),
             level::Rule::Tolerance {
                 numerator,
                 denominator,

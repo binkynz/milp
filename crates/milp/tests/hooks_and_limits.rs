@@ -241,7 +241,7 @@ fn doubling_work_units_preserves_strict_prefix_determinism_on_multi_level_mip() 
         model::Sense::Maximize,
         vars.iter().copied().zip(c0),
         0,
-        model::HoldRule::AbsoluteTolerance(4),
+        model::HoldRule::absolute(4).unwrap(),
     )
     .unwrap();
     b.add_level(

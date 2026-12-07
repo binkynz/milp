@@ -435,6 +435,16 @@ fn format_rule(rule: level::Rule) -> String {
     match rule {
         level::Rule::Exact => String::from("exact"),
         level::Rule::Absolute { amount } => format!("absolute {amount}"),
+        level::Rule::AbsoluteRatio {
+            numerator,
+            denominator,
+        } => {
+            if denominator == 1 {
+                format!("absolute {numerator}")
+            } else {
+                format!("absolute {numerator}/{denominator}")
+            }
+        }
         level::Rule::Tolerance {
             numerator,
             denominator,
@@ -617,6 +627,26 @@ mod tests {
             exact::Rational::from_number(obj_rescale.unscale(&y_limit)),
             limit
         );
+
+        let abs_int = level::Rule::AbsoluteRatio {
+            numerator: 3,
+            denominator: 1,
+        };
+        let abs_frac = level::Rule::AbsoluteRatio {
+            numerator: 1,
+            denominator: 4,
+        };
+        assert_eq!(certificate::format_rule(abs_int), "absolute 3");
+        assert_eq!(certificate::format_rule(abs_frac), "absolute 1/4");
+        let (frac_limit, frac_slack, frac_side) = certificate::compute_hold_summary(
+            &recorded,
+            model::Sense::Maximize,
+            abs_frac,
+            Some(&obj_rescale),
+        );
+        assert_eq!(frac_slack, exact::Rational::new(1, 4).unwrap());
+        assert_eq!(frac_limit, exact::Rational::new(59, 4).unwrap());
+        assert_eq!(frac_side, "lower");
     }
 
     #[test]

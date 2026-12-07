@@ -126,10 +126,35 @@ pub enum ActiveOn {
 pub enum HoldRule {
     /// Hold the level exactly at its achieved value.
     Exact,
-    /// Allow subsequent levels to degrade this level by at most the given exact integer amount.
-    AbsoluteTolerance(u64),
+    /// Allow subsequent levels to degrade this level by at most the given exact non-negative
+    /// rational amount.
+    AbsoluteTolerance(options::AbsoluteTolerance),
     /// Allow subsequent levels to degrade this level by `ratio * |value|` in exact rational arithmetic.
     RelativeTolerance(options::ToleranceRatio),
+}
+
+impl HoldRule {
+    /// Returns [`HoldRule::Exact`].
+    #[must_use]
+    pub const fn exact() -> Self {
+        Self::Exact
+    }
+
+    /// Constructs [`HoldRule::AbsoluteTolerance`] from any non-negative exact [`exact::Scalar`]
+    /// (`i64`, [`exact::Rational`], or [`exact::Decimal`]).
+    ///
+    /// Fails with [`options::ToleranceError::Negative`] if `amount < 0` or
+    /// [`options::ToleranceError::OutOfRange`] if the reduced numerator or denominator exceeds
+    /// `i128::MAX`.
+    pub fn absolute<T: exact::Scalar>(amount: T) -> Result<Self, options::ToleranceError> {
+        options::AbsoluteTolerance::from_scalar(amount).map(Self::AbsoluteTolerance)
+    }
+
+    /// Returns [`HoldRule::RelativeTolerance`] for `ratio`.
+    #[must_use]
+    pub const fn relative(ratio: options::ToleranceRatio) -> Self {
+        Self::RelativeTolerance(ratio)
+    }
 }
 
 /// Errors returned while constructing a [`Model`] via [`Builder`].

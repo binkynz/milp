@@ -429,6 +429,146 @@ fn apply_exact_holds_checks_coeff_rhs_and_clipped_activity_limits_without_ceil_f
 }
 
 #[test]
+fn absolute_ratio_rule_lowers_on_integer_grid_and_continuous_grid_levels() {
+    let quarter = level::Rule::AbsoluteRatio {
+        numerator: 1,
+        denominator: 4,
+    };
+
+    // Integer-grid level: grid = 2, offset = 1, achieved value = 3 (2*x + 1 = 3 at x = 1).
+    // Installing AbsoluteRatio(1/4) records 13/4, then lowering tightens to largest grid point <= 13/4:
+    // floor((13/4) / 2) * 2 = 2, so row 2*x <= 2 - 1 = 1.
+    let mut b_int = builder::Builder::new();
+    let x_int = b_int
+        .add_column(column::Column::new(
+            domain::Bounds::new(0, 10).unwrap(),
+            column::Integrality::Integer,
+        ))
+        .unwrap();
+    let hold_row = b_int
+        .row_domain(
+            vec![(x_int, 2)],
+            domain::Range::AtMost(20),
+            row::Origin::Model(row::Tag::new(0)),
+        )
+        .unwrap();
+    let int_obj0 = b_int.objective(vec![(x_int, 2)]).unwrap();
+    let int_l0 = b_int
+        .level(level::Level::new(
+            int_obj0,
+            1,
+            Some(2),
+            quarter,
+            Some(hold_row),
+            level::Position::Earlier,
+        ))
+        .unwrap();
+    let int_obj1 = b_int.objective(vec![(x_int, 1)]).unwrap();
+    b_int
+        .level(level::Level::new(
+            int_obj1,
+            0,
+            Some(1),
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+    let int_prob = b_int.build();
+
+    let mut int_table = holds::HoldTable::new(2, 1);
+    let int_rec = int_table
+        .install_hold(
+            0,
+            quarter,
+            holds::LevelStatus::Optimal,
+            holds::Combination::Sum,
+            &[(
+                Some(number::Rational::from(3)),
+                holds::Participation::Taking,
+            )],
+            None,
+        )
+        .unwrap();
+    assert_eq!(int_rec.kind, holds::HoldKind::Relative);
+    assert_eq!(
+        int_rec.limits.first(),
+        Some(&number::Rational::new(13, 4).unwrap())
+    );
+    let int_lowered = holds::apply_exact_holds_to_problem(
+        &int_prob,
+        &int_table.active_exact_holds_for_component(0, 1),
+    )
+    .unwrap();
+    assert_eq!(
+        int_lowered.rows().get(hold_row).unwrap().bounds(),
+        (None, Some(1))
+    );
+
+    // Continuous-grid level (grid = None): offset = 1, achieved value = 3/2.
+    // Installing AbsoluteRatio(1/4) records 7/4, lowering scales row (4 * 1)*x <= 7 - 4*1 = 3.
+    let mut b_cont = builder::Builder::new();
+    let x_cont = b_cont
+        .add_column(column::Column::new(
+            domain::Bounds::new(0, 10).unwrap(),
+            column::Integrality::Continuous,
+        ))
+        .unwrap();
+    let cont_obj0 = b_cont.objective(vec![(x_cont, 1)]).unwrap();
+    let _cont_l0 = b_cont
+        .level(level::Level::new(
+            cont_obj0,
+            1,
+            None,
+            quarter,
+            None,
+            level::Position::Earlier,
+        ))
+        .unwrap();
+    let cont_obj1 = b_cont.objective(vec![(x_cont, -1)]).unwrap();
+    b_cont
+        .level(level::Level::new(
+            cont_obj1,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+    let cont_prob = b_cont.build();
+
+    let mut cont_table = holds::HoldTable::new(2, 1);
+    let cont_rec = cont_table
+        .install_hold(
+            0,
+            quarter,
+            holds::LevelStatus::Optimal,
+            holds::Combination::Sum,
+            &[(
+                Some(number::Rational::new(3, 2).unwrap()),
+                holds::Participation::Taking,
+            )],
+            None,
+        )
+        .unwrap();
+    assert_eq!(cont_rec.kind, holds::HoldKind::Relative);
+    assert_eq!(
+        cont_rec.limits.first(),
+        Some(&number::Rational::new(7, 4).unwrap())
+    );
+    let cont_lowered = holds::apply_exact_holds_to_problem(
+        &cont_prob,
+        &cont_table.active_exact_holds_for_component(0, 1),
+    )
+    .unwrap();
+    let added = cont_lowered.rows().iter().last().unwrap().1;
+    assert_eq!(added.bounds(), (None, Some(3)));
+    assert_eq!(added.terms(), &[(x_cont, 4)]);
+    let _ = int_l0;
+}
+
+#[test]
 fn lex_orchestrator_objective_rescale_invariance_across_sigma_constant_and_sense() {
     use milp_exact::decimal;
 

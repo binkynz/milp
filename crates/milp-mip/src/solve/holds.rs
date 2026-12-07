@@ -226,7 +226,9 @@ impl HoldTable {
                 }
                 (HoldKind::Exact, exact_base)
             }
-            level::Rule::Tolerance { .. } | level::Rule::Absolute { .. } => {
+            level::Rule::Tolerance { .. }
+            | level::Rule::Absolute { .. }
+            | level::Rule::AbsoluteRatio { .. } => {
                 if status == LevelStatus::Open || !all_values_present {
                     return Err(HoldError::UnsettledRelative);
                 }

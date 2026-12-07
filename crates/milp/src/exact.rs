@@ -116,6 +116,33 @@ impl Rational {
         self.inner.to_big_rational()
     }
 
+    pub(crate) fn non_negative_u128_parts(&self) -> Option<(u128, u128)> {
+        if self.is_negative() {
+            return None;
+        }
+        if let Some((numer, denom)) = self.inner.as_ratio_i128() {
+            return Some((numer.unsigned_abs(), denom.unsigned_abs()));
+        }
+        let big = self.to_big();
+
+        Some((big.numer().to_u128()?, big.denom().to_u128()?))
+    }
+
+    pub(crate) fn from_u128_ratio(numer: u128, denom: u128) -> Self {
+        if let (Ok(n), Ok(d)) = (i128::try_from(numer), i128::try_from(denom))
+            && let Ok(r) = Self::new(n, d)
+        {
+            return r;
+        }
+
+        Self {
+            inner: number::Rational::from_big(BigRational::new(
+                BigInt::from(numer),
+                BigInt::from(denom),
+            )),
+        }
+    }
+
     pub(crate) fn into_big(self) -> BigRational {
         self.inner.into_big_rational()
     }
@@ -605,7 +632,7 @@ pub(crate) fn zero_scalar<T: Scalar>() -> T {
     <T as sealed::Sealed>::zero_scalar()
 }
 
-fn into_scalar_value<T: Scalar>(value: T) -> ScalarValue {
+pub(crate) fn into_scalar_value<T: Scalar>(value: T) -> ScalarValue {
     value.visit_scalar(ScalarValue::Int, ScalarValue::Rational)
 }
 

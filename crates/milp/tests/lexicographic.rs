@@ -74,7 +74,7 @@ fn lexicographic_absolute_tolerance_trades_level0_for_level1() {
         model::Sense::Minimize,
         [(a, 10), (c, 12)],
         0,
-        model::HoldRule::AbsoluteTolerance(2),
+        model::HoldRule::absolute(2).unwrap(),
     )
     .unwrap();
     b.add_level(
@@ -300,7 +300,7 @@ fn multi_level_overrides_apply_per_level_cuts_presolve_and_work_budget() {
             model::Sense::Maximize,
             vars.iter().copied().zip(weights),
             0,
-            model::HoldRule::AbsoluteTolerance(5),
+            model::HoldRule::absolute(5).unwrap(),
         )
         .unwrap();
     let l1 = b
@@ -454,7 +454,7 @@ fn unsettled_exact_policy_defaults_to_stop_and_drop_hold_advances_with_work_limi
     // Relative tolerance advances unsettled level 0 with HoldKind::Relative and preserves
     // StopReason::WorkLimit when level 1 reaches Optimal.
     let (rel_mdl, rel_l0, _rel_l1, rel_ws) =
-        hard_two_level_model(model::HoldRule::AbsoluteTolerance(5));
+        hard_two_level_model(model::HoldRule::absolute(5).unwrap());
     let rel_opts = options::Options::default().with_level_override(
         rel_l0,
         options::LevelOptions::new().with_budget(options::Budget::Units(options::work_units!(1))),
@@ -737,7 +737,7 @@ fn decimal_and_rational_multilevel_maximize_minimize_and_rescale_invariance() {
             model::Sense::Minimize,
             [(a, dec("2.5")), (c, dec("3.5"))],
             dec("0.25"),
-            model::HoldRule::AbsoluteTolerance(1),
+            model::HoldRule::absolute(1).unwrap(),
         )
         .unwrap();
     b_abs
@@ -758,4 +758,175 @@ fn decimal_and_rational_multilevel_maximize_minimize_and_rescale_invariance() {
         Some(rat(15, 4))
     );
     assert_eq!(out_abs.levels().get(1).unwrap().objective, Some(rat(11, 2)));
+}
+
+#[test]
+fn lexicographic_fractional_absolute_tolerance_across_senses_and_rescaled_decimals() {
+    let dec = |s: &str| exact::Decimal::from_str(s).unwrap();
+    let rat = |n: i128, d: i128| exact::Rational::new(n, d).unwrap();
+
+    // 1. Minimize + continuous variables + Decimal 0.25 tolerance.
+    // min x + y s.t. x + y >= 2 (x, y >= 0 continuous), hold 0.25 => x + y <= 9/4.
+    // L1: max y - x => optimal at x = 0, y = 9/4.
+    let mut b_min = model::Builder::new();
+    let x_min = b_min.add_continuous(0, 10).unwrap();
+    let y_min = b_min.add_continuous(0, 10).unwrap();
+    b_min.add_ge([(x_min, 1), (y_min, 1)], 2).unwrap();
+    b_min
+        .add_level(
+            model::Sense::Minimize,
+            [(x_min, 1), (y_min, 1)],
+            0,
+            model::HoldRule::absolute(dec("0.25")).unwrap(),
+        )
+        .unwrap();
+    b_min
+        .add_level(
+            model::Sense::Maximize,
+            [(y_min, 1), (x_min, -1)],
+            0,
+            model::HoldRule::exact(),
+        )
+        .unwrap();
+    let mdl_min = b_min.build().unwrap();
+    let out_min = mdl_min.solve(&options::Options::default()).unwrap();
+    assert_eq!(out_min.status(), solve::Status::Optimal);
+    assert_eq!(out_min.levels().first().unwrap().objective, Some(rat(9, 4)));
+    assert_eq!(out_min.levels().get(1).unwrap().objective, Some(rat(9, 4)));
+    let sol_min = out_min.solution().unwrap();
+    assert_eq!(sol_min.value(x_min), Some(&exact::Rational::zero()));
+    assert_eq!(sol_min.value(y_min), Some(&rat(9, 4)));
+    assert_eq!(
+        check::check_model(&mdl_min, sol_min, check::CheckMode::Integral).unwrap(),
+        vec![rat(9, 4), rat(9, 4)]
+    );
+
+    // 2. Maximize + mixed binary/continuous + Rational 1/4 tolerance.
+    // max 10*x + c (x binary, c in [0, 5] continuous), opt = 15, hold 1/4 => 10*x + c >= 59/4.
+    // L1: min 10*x + c => optimal 59/4 at x = 1, c = 19/4.
+    let mut b_max = model::Builder::new();
+    let x_max = b_max.add_binary().unwrap();
+    let c_max = b_max.add_continuous(0, 5).unwrap();
+    b_max
+        .add_level(
+            model::Sense::Maximize,
+            [(x_max, 10), (c_max, 1)],
+            0,
+            model::HoldRule::absolute(rat(1, 4)).unwrap(),
+        )
+        .unwrap();
+    b_max
+        .add_level(
+            model::Sense::Minimize,
+            [(x_max, 10), (c_max, 1)],
+            0,
+            model::HoldRule::exact(),
+        )
+        .unwrap();
+    let mdl_max = b_max.build().unwrap();
+    let out_max = mdl_max.solve(&options::Options::default()).unwrap();
+    assert_eq!(out_max.status(), solve::Status::Optimal);
+    assert_eq!(out_max.levels().first().unwrap().bound, Some(rat(15, 1)));
+    assert_eq!(
+        out_max.levels().first().unwrap().objective,
+        Some(rat(59, 4))
+    );
+    assert_eq!(out_max.levels().get(1).unwrap().objective, Some(rat(59, 4)));
+    let sol_max = out_max.solution().unwrap();
+    assert_eq!(
+        check::check_model(&mdl_max, sol_max, check::CheckMode::Integral).unwrap(),
+        vec![rat(59, 4), rat(59, 4)]
+    );
+
+    // 3. Rescaled decimal Minimize + Decimal 0.25 tolerance.
+    // a binary, c in [0, 2] continuous, a + c >= 1.5.
+    // L0: min 2.5*a + 1.0*c + 0.25 => opt = 1.75 (a=0, c=1.5), hold 0.25 => L0 <= 2.0 (c <= 1.75).
+    // L1: max 0.5*a + 2.0*c + 0.5 => at a=0, c=1.75 => L0 = 2.0, L1 = 4.0.
+    let mut b_dec_min = model::Builder::new();
+    let a = b_dec_min.add_binary().unwrap();
+    let c = b_dec_min.add_continuous(0, 2).unwrap();
+    b_dec_min
+        .add_ge([(a, dec("1.0")), (c, dec("1.0"))], dec("1.5"))
+        .unwrap();
+    b_dec_min
+        .add_level(
+            model::Sense::Minimize,
+            [(a, dec("2.5")), (c, dec("1.0"))],
+            dec("0.25"),
+            model::HoldRule::absolute(dec("0.25")).unwrap(),
+        )
+        .unwrap();
+    b_dec_min
+        .add_level(
+            model::Sense::Maximize,
+            [(a, dec("0.5")), (c, dec("2.0"))],
+            dec("0.5"),
+            model::HoldRule::exact(),
+        )
+        .unwrap();
+    let mdl_dec_min = b_dec_min.build().unwrap();
+    let out_dec_min = mdl_dec_min.solve(&options::Options::default()).unwrap();
+    assert_eq!(out_dec_min.status(), solve::Status::Optimal);
+    assert_eq!(
+        out_dec_min.levels().first().unwrap().objective,
+        Some(rat(2, 1))
+    );
+    assert_eq!(
+        out_dec_min.levels().get(1).unwrap().objective,
+        Some(rat(4, 1))
+    );
+    let sol_dec_min = out_dec_min.solution().unwrap();
+    assert_eq!(
+        check::check_model(&mdl_dec_min, sol_dec_min, check::CheckMode::Integral).unwrap(),
+        vec![rat(2, 1), rat(4, 1)]
+    );
+
+    // 4. Rescaled decimal Maximize + Rational 1/4 tolerance on integer + continuous vars.
+    // x integer in [0, 2], y continuous in [0, 2], x + y <= 2.5.
+    // L0: max 2.5*x + 2.0*y + 0.25 => opt = 6.25 (25/4) at x=2, y=0.5; hold 1/4 => >= 6.0.
+    // L1: min y => optimal at x=2, y=3/8 (L0 = 6.0, L1 = 3/8).
+    let mut b_dec_max = model::Builder::new();
+    let xi = b_dec_max.add_integer(0, 2).unwrap();
+    let yc = b_dec_max.add_continuous(0, 2).unwrap();
+    b_dec_max
+        .add_le([(xi, dec("1.0")), (yc, dec("1.0"))], dec("2.5"))
+        .unwrap();
+    b_dec_max
+        .add_level(
+            model::Sense::Maximize,
+            [(xi, dec("2.5")), (yc, dec("2.0"))],
+            dec("0.25"),
+            model::HoldRule::absolute(rat(1, 4)).unwrap(),
+        )
+        .unwrap();
+    b_dec_max
+        .add_level(
+            model::Sense::Minimize,
+            [(yc, dec("1.0"))],
+            dec("0.0"),
+            model::HoldRule::exact(),
+        )
+        .unwrap();
+    let mdl_dec_max = b_dec_max.build().unwrap();
+    let out_dec_max = mdl_dec_max.solve(&options::Options::default()).unwrap();
+    assert_eq!(out_dec_max.status(), solve::Status::Optimal);
+    assert_eq!(
+        out_dec_max.levels().first().unwrap().bound,
+        Some(rat(25, 4))
+    );
+    assert_eq!(
+        out_dec_max.levels().first().unwrap().objective,
+        Some(rat(6, 1))
+    );
+    assert_eq!(
+        out_dec_max.levels().get(1).unwrap().objective,
+        Some(rat(3, 8))
+    );
+    let sol_dec_max = out_dec_max.solution().unwrap();
+    assert_eq!(sol_dec_max.int_value(xi), Some(2));
+    assert_eq!(sol_dec_max.value(yc), Some(&rat(3, 8)));
+    assert_eq!(
+        check::check_model(&mdl_dec_max, sol_dec_max, check::CheckMode::Integral).unwrap(),
+        vec![rat(6, 1), rat(3, 8)]
+    );
 }

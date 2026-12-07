@@ -16,7 +16,7 @@ mod limits;
 mod tests;
 
 use std::collections::BTreeMap;
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroU128};
 use std::time::Duration;
 
 use thiserror::Error;
@@ -87,7 +87,7 @@ pub struct TreeMemoryLimit(pub(super) u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProofMemoryLimit(pub(super) u64);
 
-/// Error returned when constructing an invalid [`ToleranceRatio`].
+/// Error returned when constructing an invalid [`ToleranceRatio`] or [`AbsoluteTolerance`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum ToleranceError {
@@ -102,6 +102,12 @@ pub enum ToleranceError {
         /// Denominator.
         denominator: u32,
     },
+    /// Tolerance value was negative.
+    #[error("tolerance must be non-negative")]
+    Negative,
+    /// Reduced numerator or denominator exceeded `i128::MAX`.
+    #[error("tolerance exceeds the exact i128 range")]
+    OutOfRange,
 }
 
 /// Checked exact rational tolerance in `[0, 1]` for [`crate::model::HoldRule::RelativeTolerance`].
@@ -112,6 +118,17 @@ pub enum ToleranceError {
 pub struct ToleranceRatio {
     pub(super) numerator: u32,
     pub(super) denominator: NonZeroU32,
+}
+
+/// Checked non-negative exact rational tolerance for [`crate::model::HoldRule::AbsoluteTolerance`].
+///
+/// Stored in lowest terms with positive denominator (`denominator == 1` for integers) and both
+/// reduced numerator and denominator within `0..=i128::MAX`, so equivalent tolerances such as
+/// `1/4` and `0.25` compare equal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AbsoluteTolerance {
+    pub(super) numerator: u128,
+    pub(super) denominator: NonZeroU128,
 }
 
 /// Deterministic work, wall-clock, and tree-memory limits for [`Options`].
