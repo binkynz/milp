@@ -371,8 +371,7 @@ fn execute_node_step_once(
                     n_tables.pseudocosts,
                     view.env.cfg.search.branch.hybrid,
                 );
-                let sb_eligible = options.shallow_sb == schedule::ShallowSbDirective::Eligible
-                    || view.policy.allow_shallow_sb == schedule::ShallowSbDirective::Eligible;
+                let sb_eligible = options.shallow_sb == schedule::ShallowSbDirective::Eligible;
                 let sb_batch = if sb_eligible {
                     w.policies.branch_scheduler.prepare_probe_batch(
                         &view.env.cfg.search.branch,
@@ -385,7 +384,7 @@ fn execute_node_step_once(
                     Vec::new()
                 };
 
-                if !sb_batch.is_empty()
+                if sb_batch.len() >= 2
                     && matches!(view.env.concurrency, barrier::EpochConcurrency::Parallel)
                     && options.shallow_sb == schedule::ShallowSbDirective::Eligible
                 {
@@ -424,13 +423,16 @@ fn execute_node_step_once(
 
                 let parent_obj = frac.lp.objective_approx;
                 let (children, pruned_cand) = spawn::branch_fractional_inline(
-                    n_spec,
-                    n_rec,
-                    frac,
+                    spawn::InlineBranchInput {
+                        spec: n_spec,
+                        node: n_rec,
+                        frac,
+                        pseudocosts: n_tables.pseudocosts,
+                        budget,
+                        ordered: Some(&ordered),
+                        cancel: cancel_atomic,
+                    },
                     w,
-                    n_tables.pseudocosts,
-                    budget,
-                    cancel_atomic,
                 );
                 let _ = parent_obj;
 

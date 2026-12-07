@@ -305,13 +305,16 @@ impl SubMipSession {
                         16_384,
                     );
                     let (children, _pruned_cand) = spawn::branch_fractional_inline(
-                        s,
-                        n,
-                        f,
+                        spawn::InlineBranchInput {
+                            spec: s,
+                            node: n,
+                            frac: f,
+                            pseudocosts: t.pseudocosts,
+                            budget,
+                            ordered: None,
+                            cancel: t.cancel,
+                        },
                         w,
-                        t.pseudocosts,
-                        budget,
-                        t.cancel,
                     );
                     Ok(node::FractionalResolution::Branched {
                         children,

@@ -92,8 +92,18 @@ fn unified_node_step_solves_and_branches_root_node() {
                 0,
                 16_384,
             );
-            let (children, _pruned_cand) =
-                spawn::branch_fractional_inline(s, n, f, w, t.pseudocosts, budget, None);
+            let (children, _pruned_cand) = spawn::branch_fractional_inline(
+                spawn::InlineBranchInput {
+                    spec: s,
+                    node: n,
+                    frac: f,
+                    pseudocosts: t.pseudocosts,
+                    budget,
+                    ordered: None,
+                    cancel: None,
+                },
+                w,
+            );
             Ok(node::FractionalResolution::Branched {
                 children,
                 incumbent: None,

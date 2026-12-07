@@ -79,8 +79,42 @@ impl branch::BranchScheduler {
         )
     }
 
+    /// Runs sequential reliability + strong-branching selection over pre-ordered `(candidate, score)`
+    /// pairs without cloning `pseudocosts`, recording all probe/closure/conflict observations into
+    /// `delta`.
+    pub(crate) fn select_branch_ordered_into_delta(
+        &self,
+        lp: &mut lp_node::NodeLp,
+        ordered: &[(branch::BranchCandidate, f64)],
+        req: &branch::BranchRequest<'_>,
+        pseudocosts: &pseudocost::PseudocostTable,
+        delta: &mut pseudocost::PseudocostDelta,
+        clock: &mut clock::WorkClock,
+    ) -> (
+        Option<branch::BranchChoice>,
+        Option<branch::BranchCandidate>,
+        u64,
+    ) {
+        if ordered.is_empty() {
+            return (None, None, 0);
+        }
+        let (results, probes_done) = self.run_probe_loop(lp, ordered, req, pseudocosts, clock);
+        let (choice, witness) = probe::reduce_with_sink(
+            ordered,
+            &results,
+            req.parent_obj,
+            probe::ProbeSink::Delta {
+                base: pseudocosts,
+                delta,
+            },
+        );
+
+        (choice, witness, probes_done)
+    }
+
     /// Runs sequential reliability + strong-branching selection without cloning `pseudocosts`,
     /// recording all probe/closure/conflict observations into `delta`.
+    #[cfg(test)]
     pub(crate) fn select_branch_into_delta(
         &self,
         lp: &mut lp_node::NodeLp,
@@ -95,21 +129,8 @@ impl branch::BranchScheduler {
         u64,
     ) {
         let ordered = self.order_candidates(candidates, pseudocosts, req.cfg.hybrid);
-        if ordered.is_empty() {
-            return (None, None, 0);
-        }
-        let (results, probes_done) = self.run_probe_loop(lp, &ordered, req, pseudocosts, clock);
-        let (choice, witness) = probe::reduce_with_sink(
-            &ordered,
-            &results,
-            req.parent_obj,
-            probe::ProbeSink::Delta {
-                base: pseudocosts,
-                delta,
-            },
-        );
 
-        (choice, witness, probes_done)
+        self.select_branch_ordered_into_delta(lp, &ordered, req, pseudocosts, delta, clock)
     }
 
     /// Runs sequential reliability + strong-branching selection on `lp` bounded by `req.budget`

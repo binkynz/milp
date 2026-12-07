@@ -208,6 +208,10 @@ pub(crate) struct EpochCutView<'a> {
 }
 
 pub(crate) struct EpochPolicyView<'a> {
+    #[expect(
+        dead_code,
+        reason = "epoch-level directive carried on view; node gating uses per-task options.shallow_sb"
+    )]
     pub allow_shallow_sb: schedule::ShallowSbDirective,
     pub heur_mgr: &'a heuristics::HeuristicManager,
     pub dive_strategy: dive::DiveStrategy,
@@ -671,11 +675,13 @@ fn run_strong_branch_probe_task(
             break;
         }
     }
-    let _ = slot
-        .state
-        .relaxation
-        .node_lp
-        .load_basis(&context.parent_basis);
+    if !candidates.is_empty() {
+        let _ = slot
+            .state
+            .relaxation
+            .node_lp
+            .load_basis(&context.parent_basis);
+    }
     let cutoff = input
         .snapshot
         .state
@@ -684,7 +690,7 @@ fn run_strong_branch_probe_task(
         .and_then(|inc| input.env.ctx.objective.cutoff_config.safe_lp_cutoff(inc));
 
     let mut results = Vec::with_capacity(candidates.len());
-    if tighten_ok {
+    if tighten_ok && !candidates.is_empty() {
         let req = branch::BranchRequest::new(
             &input.env.cfg.search.branch,
             context.parent_obj,
@@ -697,8 +703,13 @@ fn run_strong_branch_probe_task(
 
         let sb_before = slot.state.runtime.clock.spent_raw();
         let mut session = probe::ProbeSession::capture(&mut slot.state.relaxation.node_lp);
+        let mut frame = slot
+            .state
+            .runtime
+            .clock
+            .push_frame(input.env.cfg.search.branch.probing.budget.work.get());
         for cand in candidates {
-            if cancel_atomic.is_some_and(|f| f.load(Ordering::Acquire)) {
+            if frame.is_expired() || cancel_atomic.is_some_and(|f| f.load(Ordering::Acquire)) {
                 break;
             }
             let res = slot.state.policies.branch_scheduler.probe_candidate_warm(
@@ -706,10 +717,11 @@ fn run_strong_branch_probe_task(
                 &mut session,
                 cand,
                 &req,
-                &mut slot.state.runtime.clock,
+                frame.clock_mut(),
             );
             results.push(res);
         }
+        let _ = frame.finish();
         let sb_spent = slot
             .state
             .runtime

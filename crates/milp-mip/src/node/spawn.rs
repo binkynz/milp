@@ -1,5 +1,6 @@
 //! Branching choice tightening and child node record construction.
 
+use std::borrow::Cow;
 use std::sync::atomic::AtomicBool;
 
 use num_traits::ToPrimitive as _;
@@ -180,16 +181,31 @@ pub fn spawn_from_choice(
     }
 }
 
+/// Input parameters for [`branch_fractional_inline`].
+pub(crate) struct InlineBranchInput<'a> {
+    pub spec: &'a node::NodeRunSpec<'a>,
+    pub node: &'a store::NodeRecord,
+    pub frac: node::FractionalNodeState,
+    pub pseudocosts: &'a pseudocost::PseudocostTable,
+    pub budget: branch::BranchBudget,
+    pub ordered: Option<&'a [(branch::BranchCandidate, f64)]>,
+    pub cancel: Option<&'a AtomicBool>,
+}
+
 /// Runs sequential reliability/strong branching and spawns child nodes for a fractional node.
 pub(crate) fn branch_fractional_inline(
-    spec: &node::NodeRunSpec<'_>,
-    node: &store::NodeRecord,
-    frac: node::FractionalNodeState,
+    input: InlineBranchInput<'_>,
     worker: &mut worker::WorkerState,
-    pseudocosts: &pseudocost::PseudocostTable,
-    budget: branch::BranchBudget,
-    cancel: Option<&AtomicBool>,
 ) -> (Vec<store::NodeRecord>, Option<branch::BranchCandidate>) {
+    let InlineBranchInput {
+        spec,
+        node,
+        frac,
+        pseudocosts,
+        budget,
+        ordered,
+        cancel,
+    } = input;
     let sb_before = worker.runtime.clock.spent_raw();
     let branch_req = branch::BranchRequest::new(
         &spec.cfg.search.branch,
@@ -200,13 +216,28 @@ pub(crate) fn branch_fractional_inline(
     )
     .with_parent_basis(Some(&frac.parent_basis))
     .with_cutoff_and_cancel(frac.lp.lp_cutoff, cancel);
-    let ordered = worker.policies.branch_scheduler.order_candidates(
-        &frac.candidates,
-        pseudocosts,
-        spec.cfg.search.branch.hybrid,
-    );
+    let ordered: Cow<'_, [(branch::BranchCandidate, f64)]> = match ordered {
+        Some(pre) => Cow::Borrowed(pre),
+        None => Cow::Owned(worker.policies.branch_scheduler.order_candidates(
+            &frac.candidates,
+            pseudocosts,
+            spec.cfg.search.branch.hybrid,
+        )),
+    };
     let (mut choice, pruned_cand, probes) =
-        if frac.candidates.len() <= 1 || budget.lookahead == 0 || budget.max_probes == 0 {
+        if ordered.len() > 1 && budget.lookahead > 0 && budget.max_probes > 0 {
+            worker
+                .policies
+                .branch_scheduler
+                .select_branch_ordered_into_delta(
+                    &mut worker.relaxation.node_lp,
+                    &ordered,
+                    &branch_req,
+                    pseudocosts,
+                    &mut worker.pending.pseudocosts,
+                    &mut worker.runtime.clock,
+                )
+        } else {
             (
                 ordered
                     .first()
@@ -218,15 +249,6 @@ pub(crate) fn branch_fractional_inline(
                     }),
                 None,
                 0_u64,
-            )
-        } else {
-            worker.policies.branch_scheduler.select_branch_into_delta(
-                &mut worker.relaxation.node_lp,
-                &frac.candidates,
-                &branch_req,
-                pseudocosts,
-                &mut worker.pending.pseudocosts,
-                &mut worker.runtime.clock,
             )
         };
     if spec.cfg.runtime.certified.is_on()

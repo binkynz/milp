@@ -341,3 +341,55 @@ fn plan_root_heuristics_parallel_skips_rounding_and_respects_pre_lp_incumbent() 
         ]
     );
 }
+
+#[test]
+fn plan_epoch_enables_shallow_sb_only_when_frontier_at_most_one() {
+    let prob = tiny_problem();
+    let (lvl, _) = prob.objectives().levels().next().expect("objective");
+    let ctx = state::LevelContext::new(
+        Arc::clone(&prob),
+        Arc::clone(&prob),
+        Arc::new(postsolve::Postsolve::identity()),
+        &structure::Structure::new(),
+        lvl,
+        Vec::new(),
+    );
+    let cfg = config::EngineConfig::default();
+    let metrics_state = metrics::SearchMetrics::default();
+    let policy = schedule::PolicyState::new();
+    let avail = epoch::EpochAvailability {
+        num_workers: 4,
+        paused_count: 0,
+        worker_has_paused_sb: &[epoch::PausedSbState::None; 4],
+        worker_has_paused_submip: &[epoch::PausedSubMipState::None; 4],
+    };
+
+    for frontier_len in [0_u64, 1, 2, 3] {
+        let mut shared = state::SharedState::new(prob.columns().len(), &cfg);
+        for idx in 0..frontier_len {
+            shared.tree.node_store.push_frontier(
+                store::NodeRecord::new(
+                    store::NodeId::new(clock::WorkerId::MAIN, idx + 1),
+                    None,
+                    0.0,
+                    1,
+                    0,
+                    space_node::Lineage::default(),
+                    Vec::new(),
+                ),
+                &cfg.control.memory,
+            );
+        }
+
+        let plan = epoch::plan_epoch(&policy, &shared, &metrics_state, &ctx, &cfg, None, avail);
+        let expected = if frontier_len <= 1 {
+            schedule::ShallowSbDirective::Eligible
+        } else {
+            schedule::ShallowSbDirective::Disabled
+        };
+        assert_eq!(
+            plan.directives.allow_shallow_sb, expected,
+            "unexpected allow_shallow_sb for frontier_len={frontier_len}"
+        );
+    }
+}

@@ -132,7 +132,7 @@ pub fn plan_epoch(
     let pop_strategy = select_pop_strategy(shared, metrics_state);
     let allow_shallow_sb = if avail.num_workers > 1
         && avail.paused_count == 0
-        && shared.tree.node_store.frontier_len() < avail.num_workers
+        && shared.tree.node_store.frontier_len() <= 1
     {
         schedule::ShallowSbDirective::Eligible
     } else {

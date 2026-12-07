@@ -1,23 +1,25 @@
 //! Unit tests for single-level and multi-level solve coordination.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use milp_core::clock;
 use milp_core::domain;
 #[cfg(feature = "vipr")]
 use milp_core::exec;
-use milp_core::model::{builder, column, level, row};
+use milp_core::model::{builder, column, level, problem, row};
 use milp_core::space::{node as space_node, validity};
+use milp_cuts::{pool, scheduler as cut_scheduler};
 use milp_exact::number;
-use milp_lp::structure;
+use milp_lp::{basis, node as lp_node, structure};
 use milp_presolve::postsolve;
 
 use crate::config;
 use crate::config::types;
-#[cfg(feature = "vipr")]
 use crate::metrics;
-use crate::node::{reduced_costs, state};
-use crate::schedule::restart;
-use crate::solve::{self, holds};
+use crate::node::{conflict, pseudocost, reduced_costs, state, store, worker};
+use crate::primal::dive;
+use crate::schedule::{self, heuristics, restart};
+use crate::solve::{self, barrier, holds};
 #[cfg(feature = "vipr")]
 use crate::vipr;
 
@@ -306,4 +308,215 @@ fn budget_capped_vipr_emission_reports_budget_capped_without_error() {
     super::level_state::emit_vipr_into_result(&mut rec, None, None, None, &mut res).unwrap();
     assert_eq!(res.vipr_status, vipr::ViprStatus::BudgetCapped);
     assert!(res.vipr_proof.is_none());
+}
+
+fn three_var_fractional_problem() -> (Arc<problem::MipProblem>, level::Id, [column::Id; 3]) {
+    let mut b = builder::Builder::new();
+    let x = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let y = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let z = b.add_column(column::Column::binary().unwrap()).unwrap();
+    b.add_row(row::Row::at_most(
+        vec![(x, 1), (y, 1)],
+        1,
+        row::Origin::Model(row::Tag::new(0)),
+    ))
+    .unwrap();
+    b.add_row(row::Row::at_most(
+        vec![(y, 1), (z, 1)],
+        1,
+        row::Origin::Model(row::Tag::new(1)),
+    ))
+    .unwrap();
+    b.add_row(row::Row::at_most(
+        vec![(x, 1), (z, 1)],
+        1,
+        row::Origin::Model(row::Tag::new(2)),
+    ))
+    .unwrap();
+    let obj = b.objective(vec![(x, -1), (y, -1), (z, -1)]).unwrap();
+    let lvl = b
+        .level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+    (Arc::new(b.build()), lvl, [x, y, z])
+}
+
+fn build_test_epoch_input(
+    ctx: Arc<state::LevelContext>,
+    cfg: Arc<config::EngineConfig>,
+    pseudocosts: pseudocost::PseudocostTable,
+    tasks: Vec<schedule::EpochTask>,
+) -> barrier::EpochInput {
+    barrier::EpochInput {
+        env: barrier::EpochEnv {
+            ctx,
+            cfg,
+            effective_workers: tasks.len().max(1),
+            runtime: barrier::EpochRuntimeControls::default(),
+        },
+        snapshot: barrier::SearchSnapshot {
+            state: barrier::EpochSharedState {
+                metrics: metrics::SearchMetrics::default(),
+                committed_mem_bytes: 0,
+                incumbent_bound: None,
+                incumbent_values: None,
+            },
+            tables: barrier::EpochTableSnapshot {
+                pseudocosts: Arc::new(pseudocosts),
+                conflict_clauses: Arc::new(conflict::ConflictClauseStore::new(0, 0)),
+                global_fixings: Arc::new(Vec::new()),
+                root_primals: None,
+            },
+            cuts: barrier::EpochCutSnapshot {
+                cut_pool: Arc::new(pool::CutPool::new()),
+                cut_scheduler: cut_scheduler::CutScheduler::new(0),
+                shared_cuts: Arc::new(Vec::new()),
+                cuts_rev: 0,
+            },
+            policy: barrier::EpochPolicySnapshot {
+                heur_mgr: heuristics::HeuristicManager::new(),
+                dive_strategy: dive::DiveStrategy::Fractional,
+                #[cfg(feature = "vipr")]
+                vipr_snapshot: None,
+            },
+        },
+        plan: barrier::EpochDispatchPlan {
+            tasks,
+            allow_shallow_sb: schedule::ShallowSbDirective::Eligible,
+            effective_node_cuts: 0,
+        },
+    }
+}
+
+#[test]
+fn strong_branch_probe_task_stops_when_probing_work_budget_expires() {
+    let (prob, lvl, _cols) = three_var_fractional_problem();
+    let ctx = Arc::new(state::LevelContext::new(
+        Arc::clone(&prob),
+        Arc::clone(&prob),
+        Arc::new(postsolve::Postsolve::identity()),
+        &structure::Structure::new(),
+        lvl,
+        Vec::new(),
+    ));
+    let mut cfg = config::EngineConfig::default();
+    cfg.search.branch.probing.budget.work = types::PositiveWork::new(1).unwrap();
+    let cfg = Arc::new(cfg);
+
+    let mut ws = worker::WorkerState::new(&ctx, clock::WorkerId::MAIN, 0, &cfg).unwrap();
+    let out = ws
+        .relaxation
+        .node_lp
+        .solve_with_cancel(
+            lp_node::NodeSolveRequest::default(),
+            &mut ws.runtime.clock,
+            None,
+        )
+        .unwrap();
+    let parent_obj = match out {
+        lp_node::NodeOutcome::Optimal {
+            objective_approx, ..
+        } => objective_approx,
+        other => panic!("expected root LP optimal, got {other:?}"),
+    };
+    let parent_basis = ws
+        .relaxation
+        .node_lp
+        .save_basis(basis::WeightRetention::Keep);
+    let cands = {
+        let iter = ws.relaxation.node_lp.iterate().unwrap();
+        ws.policies
+            .branch_scheduler
+            .collect_candidates(&prob, &iter, &ws.relaxation.trail)
+    };
+    assert_eq!(cands.len(), 3);
+
+    let pc = pseudocost::PseudocostTable::new(prob.columns().len());
+    let budget = ws
+        .policies
+        .branch_scheduler
+        .budget_for_depth(&cfg.search.branch, 0, 0, 0, 16_384);
+    let input = build_test_epoch_input(
+        Arc::clone(&ctx),
+        Arc::clone(&cfg),
+        pc,
+        vec![schedule::EpochTask::StrongBranchProbe {
+            context: schedule::ProbeTaskContext {
+                lineage: space_node::Lineage::default(),
+                deltas: Vec::new(),
+                parent_basis,
+                parent_obj,
+            },
+            candidates: cands,
+            budget,
+        }],
+    );
+
+    let slot = Arc::new(Mutex::new(barrier::WorkerSlot::new(ws)));
+    let res =
+        barrier::execute_worker_task(clock::WorkerId::MAIN, &input, &[Arc::clone(&slot)]).unwrap();
+    assert_eq!(res.side.probe_results.len(), 1);
+    assert_eq!(slot.lock().unwrap().state.runtime.clock.frame_depth(), 0);
+}
+
+#[test]
+fn single_candidate_shallow_sb_branches_inline_without_pausing() {
+    let (prob, lvl, [_, y, z]) = three_var_fractional_problem();
+    let ctx = Arc::new(state::LevelContext::new(
+        Arc::clone(&prob),
+        Arc::clone(&prob),
+        Arc::new(postsolve::Postsolve::identity()),
+        &structure::Structure::new(),
+        lvl,
+        Vec::new(),
+    ));
+    let cfg = Arc::new(config::EngineConfig::default());
+
+    let mut pc = pseudocost::PseudocostTable::new(prob.columns().len());
+    let rel = cfg.search.branch.reliability.get();
+    for col in [y, z] {
+        for _ in 0..rel {
+            pc.observe(col, pseudocost::BranchDirection::Down, 0.5, 0.25);
+            pc.observe(col, pseudocost::BranchDirection::Up, 0.5, 0.25);
+        }
+    }
+
+    let node_id = store::NodeId::new(clock::WorkerId::MAIN, 1);
+    let node = store::NodeRecord::new(
+        node_id,
+        None,
+        f64::NEG_INFINITY,
+        0,
+        0,
+        space_node::Lineage::default(),
+        Vec::new(),
+    );
+    let options = schedule::NodeTaskOptions {
+        shallow_sb: schedule::ShallowSbDirective::Eligible,
+        ..schedule::NodeTaskOptions::default()
+    };
+    let input = build_test_epoch_input(
+        Arc::clone(&ctx),
+        Arc::clone(&cfg),
+        pc,
+        vec![
+            schedule::EpochTask::ProcessNode { node, options },
+            schedule::EpochTask::Idle,
+        ],
+    );
+
+    let ws = worker::WorkerState::new(&ctx, clock::WorkerId::MAIN, 0, &cfg).unwrap();
+    let slot = Arc::new(Mutex::new(barrier::WorkerSlot::new(ws)));
+    let res = barrier::execute_worker_task(clock::WorkerId::MAIN, &input, &[slot]).unwrap();
+
+    assert!(res.output.nodes.paused_task.is_none());
+    assert!(res.side.pending_sb.is_none());
+    assert_eq!(res.output.nodes.completed, vec![node_id]);
+    assert_eq!(res.output.nodes.spawned.len(), 2);
 }
