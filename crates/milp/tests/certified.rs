@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::str::FromStr as _;
+
 use milp::{certificate, exact, exec, lazy, model, options, solve};
 
 #[test]
@@ -699,4 +701,116 @@ fn certified_fractional_absolute_tolerance_verifies_vipr_and_manifest() {
     }
     #[cfg(not(feature = "vipr"))]
     let _ = cert_min;
+}
+
+#[test]
+fn certified_rejects_column_scaled_continuous_model_and_accepts_tightened_integer() {
+    let mut b_scaled = model::Builder::new();
+    let x = b_scaled
+        .add_named_var(
+            "x",
+            model::Bounds::between(
+                exact::Rational::new(1, 2).unwrap(),
+                exact::Rational::new(3, 2).unwrap(),
+            )
+            .unwrap(),
+            model::VarKind::Continuous,
+        )
+        .unwrap();
+    b_scaled
+        .set_objective(model::Sense::Minimize, [(x, 1)])
+        .unwrap();
+    let mdl_scaled = b_scaled.build().unwrap();
+    let cert_opts = options::CertifiedOptions::default();
+    assert!(matches!(
+        mdl_scaled.solve_certified(&cert_opts),
+        Err(solve::SolveError::IncompatibleOptions { .. })
+    ));
+
+    // Fractional bounds on Integer variable tighten cleanly with s_j = 1, so certified works.
+    let mut b_int = model::Builder::new();
+    let k = b_int
+        .add_named_var(
+            "k",
+            model::Bounds::between(
+                exact::Rational::new(1, 2).unwrap(),
+                exact::Rational::new(7, 2).unwrap(),
+            )
+            .unwrap(),
+            model::VarKind::Integer,
+        )
+        .unwrap();
+    b_int
+        .set_objective(model::Sense::Minimize, [(k, 2)])
+        .unwrap();
+    let out = b_int.build().unwrap().solve_certified(&cert_opts).unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    assert_eq!(out.objective(), Some(&exact::Rational::from(2)));
+}
+
+#[test]
+fn certified_rejects_decimal_and_half_bounded_continuous_and_verifies_decimal_integer_bounds() {
+    let dec = |s: &str| exact::Decimal::from_str(s).unwrap();
+    let rat = |n: i128, d: i128| exact::Rational::new(n, d).unwrap();
+    let cert_opts = options::CertifiedOptions::default();
+
+    for bounds in [
+        model::Bounds::between(dec("0.5"), dec("2.5")).unwrap(),
+        model::Bounds::at_least(dec("0.25")).unwrap(),
+        model::Bounds::at_most(dec("1.75")).unwrap(),
+        model::Bounds::fixed(dec("1.25")).unwrap(),
+    ] {
+        let mut b = model::Builder::new();
+        let x = b.add_var(bounds, model::VarKind::Continuous).unwrap();
+        b.set_objective(model::Sense::Minimize, [(x, 1)]).unwrap();
+        let mdl = b.build().unwrap();
+        assert!(matches!(
+            mdl.solve_certified(&cert_opts),
+            Err(solve::SolveError::IncompatibleOptions { .. })
+        ));
+    }
+
+    for bounds in [
+        model::Bounds::at_least(rat(1, 3)).unwrap(),
+        model::Bounds::at_most(rat(5, 3)).unwrap(),
+        model::Bounds::fixed(rat(2, 3)).unwrap(),
+    ] {
+        let mut b = model::Builder::new();
+        let x = b.add_var(bounds, model::VarKind::Continuous).unwrap();
+        b.set_objective(model::Sense::Minimize, [(x, 1)]).unwrap();
+        let mdl = b.build().unwrap();
+        assert!(matches!(
+            mdl.solve_certified(&cert_opts),
+            Err(solve::SolveError::IncompatibleOptions { .. })
+        ));
+    }
+
+    // Decimal fractional bounds on Integer variable ([0.5, 2.75] -> [1, 2]) stay unscaled and certify.
+    let mut b_int = model::Builder::new();
+    let k = b_int
+        .add_named_var(
+            "k_int",
+            model::Bounds::between(dec("0.5"), dec("2.75")).unwrap(),
+            model::VarKind::Integer,
+        )
+        .unwrap();
+    b_int
+        .set_objective(model::Sense::Maximize, [(k, 3)])
+        .unwrap();
+    let out = b_int.build().unwrap().solve_certified(&cert_opts).unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    assert_eq!(out.objective(), Some(&exact::Rational::from(6)));
+    let cert = out.certificate().unwrap();
+    #[cfg(feature = "vipr")]
+    {
+        assert!(cert.is_certified());
+        let dir = std::env::temp_dir().join("milp-test-decimal-int-bounds");
+        let _ = std::fs::remove_dir_all(&dir);
+        cert.write_dir(&dir).unwrap();
+        let lvl0 = std::fs::read_to_string(dir.join("level-0.vipr")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        certificate::verify_vipr(&lvl0).unwrap();
+    }
+    #[cfg(not(feature = "vipr"))]
+    let _ = cert;
 }

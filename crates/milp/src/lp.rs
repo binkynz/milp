@@ -13,12 +13,15 @@
 
 mod build;
 mod runner;
+#[cfg(test)]
+mod tests;
 
 use num_bigint::BigInt;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 use thiserror::Error;
 
-use milp_core::domain;
+use milp_core::{domain, scale};
+use milp_exact::number;
 use milp_lp::solver as lp_solver;
 
 use crate::{exact, model, solve};
@@ -105,6 +108,10 @@ impl Tightened {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mark {
+    pub(super) solver_id: u64,
+    pub(super) scale_gen: u64,
+    pub(super) top_stamp: u64,
+    pub(super) top_len: usize,
     pub(super) inner: lp_solver::Mark,
 }
 
@@ -155,15 +162,17 @@ pub struct FarkasProof {
 }
 
 impl FarkasProof {
-    fn from_inner(inner: &lp_solver::FarkasProof) -> Self {
+    fn from_inner_scaled(inner: &lp_solver::FarkasProof, row_scales: &[number::Rational]) -> Self {
         let multipliers = inner
             .multipliers()
             .iter()
             .map(|(row, mult)| {
-                (
-                    Row::from_inner(*row),
-                    exact::Rational::from_number(mult.clone()),
-                )
+                let public_row = Row::from_inner(*row);
+                let scaled_mult = match row_scales.get(public_row.index()) {
+                    Some(alpha) if alpha.as_ratio_i128() != Some((1, 1)) => mult * alpha,
+                    _ => mult.clone(),
+                };
+                (public_row, exact::Rational::from_number(scaled_mult))
             })
             .collect();
         let margin = exact::Rational::from_number(inner.margin().clone());
@@ -197,10 +206,19 @@ pub struct Ray {
 }
 
 impl Ray {
-    fn from_inner(inner: &lp_solver::Ray) -> Self {
+    fn from_inner_scaled(inner: &lp_solver::Ray, col_scales: &[number::Rational]) -> Self {
         let exact_entries: Vec<(Var, exact::Rational)> = inner
             .iter()
-            .map(|(v, r)| (Var::from_inner(v), exact::Rational::from_number(r.clone())))
+            .map(|(v, r)| {
+                let var = Var::from_inner(v);
+                let unscaled = match col_scales.get(var.index()) {
+                    Some(s) if s.as_ratio_i128() != Some((1, 1)) => {
+                        r.checked_div(s).unwrap_or_else(|| r.clone())
+                    }
+                    _ => r.clone(),
+                };
+                (var, exact::Rational::from_number(unscaled))
+            })
             .collect();
         let entries = scale_ray_to_i128(&exact_entries);
 
@@ -270,36 +288,89 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    pub(super) fn from_inner(inner: &lp_solver::LpOutcome) -> Self {
+    pub(super) fn from_inner_scaled(
+        inner: &lp_solver::LpOutcome,
+        col_scales: &[number::Rational],
+        row_scales: &[number::Rational],
+        obj_scale: Option<&scale::ObjectiveRescale>,
+    ) -> Self {
+        let sigma = obj_scale.map(scale::ObjectiveRescale::sigma);
+        let objective = match obj_scale {
+            Some(rs) => inner
+                .scaled_objective()
+                .map(|r| exact::Rational::from_number(rs.unscale(r))),
+            None => inner
+                .objective()
+                .map(|r| exact::Rational::from_number(r.clone())),
+        };
+        let bound = match obj_scale {
+            Some(rs) => inner
+                .scaled_bound()
+                .map(|r| exact::Rational::from_number(rs.unscale(r))),
+            None => inner
+                .bound()
+                .map(|r| exact::Rational::from_number(r.clone())),
+        };
         let primals = inner.primals().map(|it| {
-            it.map(|(_, v)| exact::Rational::from_number(v.clone()))
+            it.enumerate()
+                .map(|(idx, (_, v))| {
+                    let unscaled = match col_scales.get(idx) {
+                        Some(s) if s.as_ratio_i128() != Some((1, 1)) => {
+                            v.checked_div(s).unwrap_or_else(|| v.clone())
+                        }
+                        _ => v.clone(),
+                    };
+                    exact::Rational::from_number(unscaled)
+                })
                 .collect()
         });
         let duals = inner.duals().map(|it| {
-            it.map(|(_, v)| exact::Rational::from_number(v.clone()))
+            it.enumerate()
+                .map(|(idx, (_, d))| {
+                    let mut val = match row_scales.get(idx) {
+                        Some(alpha) if alpha.as_ratio_i128() != Some((1, 1)) => d * alpha,
+                        _ => d.clone(),
+                    };
+                    if let Some(sig) = sigma
+                        && sig.as_ratio_i128() != Some((1, 1))
+                    {
+                        val = val.checked_div(sig).unwrap_or(val);
+                    }
+                    exact::Rational::from_number(val)
+                })
                 .collect()
         });
         let reduced_costs = inner.reduced_costs().map(|it| {
-            it.map(|(_, v)| exact::Rational::from_number(v.clone()))
+            it.enumerate()
+                .map(|(idx, (_, r))| {
+                    let mut val = match col_scales.get(idx) {
+                        Some(s) if s.as_ratio_i128() != Some((1, 1)) => r * s,
+                        _ => r.clone(),
+                    };
+                    if let Some(sig) = sigma
+                        && sig.as_ratio_i128() != Some((1, 1))
+                    {
+                        val = val.checked_div(sig).unwrap_or(val);
+                    }
+                    exact::Rational::from_number(val)
+                })
                 .collect()
         });
 
         Self {
             status: Status::from_inner(inner.verdict()),
             values: ExactValues {
-                objective: inner
-                    .objective()
-                    .map(|r| exact::Rational::from_number(r.clone())),
-                bound: inner
-                    .bound()
-                    .map(|r| exact::Rational::from_number(r.clone())),
+                objective,
+                bound,
                 primals,
                 duals,
                 reduced_costs,
             },
             proof: OutcomeProof {
-                farkas: inner.farkas().map(FarkasProof::from_inner),
-                ray: inner.ray().map(Ray::from_inner),
+                farkas: inner
+                    .farkas()
+                    .map(|f| FarkasProof::from_inner_scaled(f, row_scales)),
+                ray: inner.ray().map(|r| Ray::from_inner_scaled(r, col_scales)),
             },
             pivots: inner.pivots(),
         }
@@ -477,11 +548,29 @@ impl From<lp_solver::LpError> for Error {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct MirrorRow {
+    pub(super) terms: Vec<(Var, i64)>,
+    pub(super) range: model::Range,
+}
+
+#[derive(Clone)]
+pub(super) struct MirrorObjective {
+    pub(super) sense: model::Sense,
+    pub(super) terms: Vec<(Var, i64)>,
+    pub(super) offset: i64,
+}
+
 /// Incremental builder for a stateful warm-started [`Solver`].
 #[derive(Default)]
 pub struct Builder {
     pub(super) inner: lp_solver::LpBuilder,
-    pub(super) num_vars: usize,
+    pub(super) col_scales: Vec<number::Rational>,
+    pub(super) row_scales: Vec<number::Rational>,
+    pub(super) scaled_bounds: Vec<(Option<i64>, Option<i64>)>,
+    pub(super) scaled_rows: Vec<MirrorRow>,
+    pub(super) scaled_obj: Option<MirrorObjective>,
+    pub(super) obj_scale: Option<scale::ObjectiveRescale>,
 }
 
 /// Stateful incremental warm-started exact dual simplex LP solver.
@@ -489,6 +578,8 @@ pub struct Solver {
     pub(super) inner: lp_solver::LpSolver,
     pub(super) model_vars: usize,
     pub(super) model_rows: usize,
+    pub(super) scaling: runner::ScalingState,
+    pub(super) mirror: runner::SolverMirror,
 }
 
 fn bigint_gcd(mut a: BigInt, mut b: BigInt) -> BigInt {

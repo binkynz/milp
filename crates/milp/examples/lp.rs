@@ -7,9 +7,12 @@ use std::str::FromStr as _;
 use milp::{exact, lp, model, options, solve};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Pure LP through the unified `model::Builder` with exact Decimal constraints.
+    // 1. Pure LP through the unified `model::Builder` with fractional Decimal bounds & constraints.
     let mut mb = model::Builder::new();
-    let x = mb.add_continuous(0, 10)?;
+    let x = mb.add_continuous(
+        exact::Decimal::from_str("0.5")?,
+        exact::Decimal::from_str("3.5")?,
+    )?;
     let y = mb.add_continuous(0, 10)?;
     // 0.1 x + 0.2 y <= 0.5  (losslessly cleared to x + 2y <= 5)
     mb.add_le(

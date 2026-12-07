@@ -30,7 +30,7 @@ pub(crate) fn map_lex_error(err: mip_solve::LexError) -> solve::SolveError {
             #[cfg(feature = "vipr")]
             mip_solve::SolveError::Vipr(vipr::ViprError::NonIdentityScaling) => {
                 solve::SolveError::IncompatibleOptions {
-                    reason: "certified solving requires unscaled integer objective coefficients and offsets",
+                    reason: "certified solving requires unscaled integer coordinates, objective coefficients, and offsets",
                 }
             }
             _ => solve::SolveError::Invariant(solve::InvariantError::new(invariant::Error::new(

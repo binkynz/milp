@@ -477,7 +477,7 @@ fn lp_builder_add_range_and_scalar_inference_with_rational_decimal_and_int() {
 }
 
 #[test]
-fn model_to_lp_solver_rejects_fractional_objective_and_offset() {
+fn model_to_lp_solver_lowers_fractional_objective_and_offset() {
     let mut b_coeff = model::Builder::new();
     let x = b_coeff.add_continuous(0, 5).unwrap();
     b_coeff.add_ge([(x, 1)], 1).unwrap();
@@ -488,10 +488,13 @@ fn model_to_lp_solver_rejects_fractional_objective_and_offset() {
         )
         .unwrap();
     let mdl_coeff = b_coeff.build().unwrap();
-    assert!(matches!(
-        mdl_coeff.to_lp_solver(),
-        Err(lp::Error::NotPureLp { .. })
-    ));
+    let mut s_coeff = mdl_coeff.to_lp_solver().unwrap();
+    let out_coeff = s_coeff.solve().unwrap();
+    assert_eq!(out_coeff.status(), lp::Status::Optimal);
+    assert_eq!(
+        out_coeff.objective(),
+        Some(&exact::Rational::new(1, 2).unwrap())
+    );
 
     let mut b_off = model::Builder::new();
     let y = b_off.add_continuous(0, 5).unwrap();
@@ -504,8 +507,438 @@ fn model_to_lp_solver_rejects_fractional_objective_and_offset() {
         )
         .unwrap();
     let mdl_off = b_off.build().unwrap();
-    assert!(matches!(
-        mdl_off.to_lp_solver(),
-        Err(lp::Error::NotPureLp { .. })
-    ));
+    let mut s_off = mdl_off.to_lp_solver().unwrap();
+    let out_off = s_off.solve().unwrap();
+    assert_eq!(out_off.status(), lp::Status::Optimal);
+    assert_eq!(
+        out_off.objective(),
+        Some(&exact::Rational::new(5, 2).unwrap())
+    );
+}
+
+#[test]
+fn lp_full_scalar_parity_duals_reduced_costs_farkas_and_rays() {
+    let rat = |n: i128, d: i128| exact::Rational::new(n, d).unwrap();
+    let dec = |s: &str| exact::Decimal::from_str(s).unwrap();
+
+    // Case 1 (Maximize):
+    //   x in [0.5, 3.0] (s_x = 2)
+    //   y in [0, 2.5]   (s_y = 2)
+    //   r0: 0.5*x + 0.5*y <= 2.0  (alpha_0 = 4 -> x' + y' <= 8? No: (0.5/2)x' + (0.5/2)y' <= 2 => x' + y' <= 8, alpha_0 = 4)
+    //   max z = (1/3)*x + (2/3)*y + 1/5
+    // Optimum: maximize y first (higher obj coeff), so y = 2.5, x = 1.5 (since x+y <= 4),
+    //   z = (1/3)*(3/2) + (2/3)*(5/2) + 1/5 = 1/2 + 5/3 + 1/5 = 71/30.
+    // Dual: r0 is tight (x+y=4), y is at upper bound 2.5, x is strictly interior (1.5 in (0.5, 3.0)).
+    //   So reduced_cost(x) = 0 => y_0 * 0.5 = 1/3 => y_0 = 2/3!
+    //   And reduced_cost(y) = 2/3 - 0.5*(2/3) = 1/3!
+    let mut b_max = lp::Builder::new();
+    let x = b_max.add_bounded(dec("0.5"), dec("3.0")).unwrap();
+    let y = b_max.add_bounded(rat(0, 1), rat(5, 2)).unwrap();
+    let r0 = b_max
+        .add_le([(x, dec("0.5")), (y, dec("0.5"))], dec("2.0"))
+        .unwrap();
+    b_max
+        .set_objective_with_offset(
+            model::Sense::Maximize,
+            [(x, rat(1, 3)), (y, rat(2, 3))],
+            rat(1, 5),
+        )
+        .unwrap();
+    let mut s_max = b_max.build().unwrap();
+    let out_max = s_max.solve().unwrap();
+    assert_eq!(out_max.status(), lp::Status::Optimal);
+    assert_eq!(out_max.objective(), Some(&rat(71, 30)));
+    assert_eq!(out_max.bound(), Some(&rat(71, 30)));
+    assert_eq!(out_max.primal(x), Some(&rat(3, 2)));
+    assert_eq!(out_max.primal(y), Some(&rat(5, 2)));
+    assert_eq!(out_max.dual(r0), Some(&rat(2, 3)));
+    assert_eq!(out_max.reduced_cost(x), Some(&exact::Rational::zero()));
+    assert_eq!(out_max.reduced_cost(y), Some(&rat(1, 3)));
+
+    // Append infeasible cut x >= 2.0 (now x >= 2, y >= 0, wait: make x + y >= 5.0 so it conflicts with r0: 0.5*x + 0.5*y <= 2.0)
+    let r1 = s_max.add_ge([(x, 1), (y, 1)], 5).unwrap();
+    let inf_max = s_max.solve().unwrap();
+    assert_eq!(inf_max.status(), lp::Status::Infeasible);
+    let farkas = inf_max.farkas().unwrap();
+    assert!(farkas.margin() > &exact::Rational::zero());
+    // Verify unscaled Farkas multipliers: V_0 * 0.5 + V_1 * 1 == 0 on x & y (since both appear),
+    // actually let's verify exact Farkas signs and combination on original matrix:
+    // r0 is <= 2.0 (so V_0 <= 0), r1 is >= 5 (so V_1 >= 0).
+    let mut v0 = exact::Rational::zero();
+    let mut v1 = exact::Rational::zero();
+    for (row, mult) in farkas.multipliers() {
+        if *row == r0 {
+            v0 = mult.clone();
+        } else if *row == r1 {
+            v1 = mult.clone();
+        }
+    }
+    assert!(v0 < exact::Rational::zero());
+    assert!(v1 > exact::Rational::zero());
+    // Both x and y have coeff 0.5 in r0 and 1 in r1, and bounded, so at least one bound holds:
+    // specifically V_0 * 0.5 + V_1 = 0 when interior, or contradiction margin matches unscaled RHS:
+    // -V_0 * 2.0 <= V_1 * 5 => V_1 * 5 + V_0 * 2 = 0? No, for V_0 * 0.5 + V_1 = 0 => V_0 = -2 V_1,
+    // then V_0 * 2 + V_1 * 5 = V_1 > 0!
+    assert_eq!(
+        v0.to_f64_lossy() * 2.0 + v1.to_f64_lossy() * 5.0,
+        farkas.margin().to_f64_lossy()
+    );
+
+    // Case 2 (Minimize with fractional bounds + Minimize objective scaling + offset):
+    //   u in [0.25, 2.0] (s_u = 4)
+    //   v in [0.5, 4.0]  (s_v = 2)
+    //   r0: (1/4)*u + (1/2)*v >= 1  => u + 2v >= 4
+    //   min z = (1/2)*u + (3/2)*v - 1/4
+    // At u = 2.0, v = 1.0: obj = 1 + 3/2 - 1/4 = 9/4.
+    //Wait: u=2, v=1 -> 1 + 1.5 = 2.5. At u=0.25, v=1.875 -> 0.125 + 2.8125 = 2.9375.
+    // So u = 2.0 (at upper bound!), v = 1.0 (interior), r0 tight!
+    // Dual: y_0 * (1/2) = 3/2 => y_0 = 3.
+    // Reduced cost: rc(u) = 1/2 - 3*(1/4) = -1/4; rc(v) = 0.
+    let mut b_min = lp::Builder::new();
+    let u = b_min.add_bounded(dec("0.25"), dec("2.0")).unwrap();
+    let v = b_min.add_bounded(rat(1, 2), rat(4, 1)).unwrap();
+    let row_min = b_min
+        .add_ge([(u, rat(1, 4)), (v, rat(1, 2))], rat(1, 1))
+        .unwrap();
+    b_min
+        .set_objective_with_offset(
+            model::Sense::Minimize,
+            [(u, rat(1, 2)), (v, rat(3, 2))],
+            rat(-1, 4),
+        )
+        .unwrap();
+    let mut s_min = b_min.build().unwrap();
+    let out_min = s_min.solve().unwrap();
+    assert_eq!(out_min.status(), lp::Status::Optimal);
+    assert_eq!(out_min.objective(), Some(&rat(9, 4)));
+    assert_eq!(out_min.primal(u), Some(&rat(2, 1)));
+    assert_eq!(out_min.primal(v), Some(&rat(1, 1)));
+    assert_eq!(out_min.dual(row_min), Some(&rat(3, 1)));
+    assert_eq!(out_min.reduced_cost(u), Some(&rat(-1, 4)));
+    assert_eq!(out_min.reduced_cost(v), Some(&exact::Rational::zero()));
+
+    // Case 3 (Unbounded Ray with s_x != 1, s_y != 1):
+    //   x >= 0.5 (s_x = 2), y >= 1/3 (s_y = 3), x - 2*y == 0, max x + y
+    //   Along ray: dx = 2*dy > 0 -> exact ratio dx / dy = 2!
+    let mut b_ray = lp::Builder::new();
+    let rx = b_ray
+        .add_var(model::Bounds::at_least(dec("0.5")).unwrap())
+        .unwrap();
+    let ry = b_ray
+        .add_var(model::Bounds::at_least(rat(1, 3)).unwrap())
+        .unwrap();
+    b_ray.add_eq([(rx, 1), (ry, -2)], 0).unwrap();
+    b_ray
+        .set_objective(model::Sense::Maximize, [(rx, 1), (ry, 1)])
+        .unwrap();
+    let mut s_ray = b_ray.build().unwrap();
+    let out_ray = s_ray.solve().unwrap();
+    assert_eq!(out_ray.status(), lp::Status::Unbounded);
+    let ray = out_ray.ray().unwrap();
+    let dx = ray.get_rational(rx).unwrap();
+    let dy = ray.get_rational(ry).unwrap();
+    assert!(dy.is_positive());
+    assert_eq!(dx.checked_div(dy), Some(rat(2, 1)));
+    assert_eq!(ray.get(rx), Some(2));
+    assert_eq!(ray.get(ry), Some(1));
+}
+
+#[test]
+fn lp_solver_fractional_tighten_bounds_rational_and_mark_undo_across_rescale() {
+    let dec = |s: &str| exact::Decimal::from_str(s).unwrap();
+    let rat = |n: i128, d: i128| exact::Rational::new(n, d).unwrap();
+
+    let mut b = lp::Builder::new();
+    let x = b.add_bounded(0, 10).unwrap();
+    let y = b.add_bounded(0, 10).unwrap();
+    let r0 = b.add_ge([(x, 1), (y, 1)], 4).unwrap();
+    b.set_objective(model::Sense::Minimize, [(x, 3), (y, 2)])
+        .unwrap();
+    let mut s = b.build().unwrap();
+
+    assert_eq!(s.bounds(x), Some(model::Bounds::between(0, 10).unwrap()));
+    assert_eq!(
+        s.bounds_rational(x),
+        Some(model::Bounds::between(rat(0, 1), rat(10, 1)).unwrap())
+    );
+
+    // Mark before fractional tighten (triggers s_x rescale from 1 -> 2).
+    let m0 = s.mark();
+    assert_eq!(
+        s.tighten_lower(x, dec("2.5")).unwrap(),
+        lp::Tightened::Applied
+    );
+    // bounds() returns None when endpoint is fractional; bounds_rational() is exact.
+    assert_eq!(s.bounds(x), None);
+    assert_eq!(
+        s.bounds_rational(x),
+        Some(model::Bounds::between(rat(5, 2), rat(10, 1)).unwrap())
+    );
+    // WidensBound, Unchanged, Empty checks in rational space:
+    assert_eq!(s.tighten_lower(x, dec("2.0")), Err(lp::Error::WidensBound));
+    assert_eq!(
+        s.tighten_lower(x, rat(5, 2)).unwrap(),
+        lp::Tightened::Unchanged
+    );
+    assert_eq!(
+        s.tighten_lower(x, dec("10.5")).unwrap(),
+        lp::Tightened::Empty
+    );
+
+    let out1 = s.solve().unwrap();
+    assert_eq!(out1.status(), lp::Status::Optimal);
+    // x = 2.5, y = 1.5 => obj = 7.5 + 3.0 = 10.5 = 21/2.
+    assert_eq!(out1.objective(), Some(&rat(21, 2)));
+    assert_eq!(out1.primal(x), Some(&rat(5, 2)));
+    assert_eq!(out1.primal(y), Some(&rat(3, 2)));
+    assert_eq!(out1.dual(r0), Some(&rat(2, 1)));
+    assert_eq!(out1.reduced_cost(x), Some(&rat(1, 1)));
+    let pivots_after_1 = s.pivots();
+    assert!(pivots_after_1 > 0);
+
+    // Nested mark after rescale + permanent cut x <= 3.5 + second tighten x >= 3.0.
+    let m1 = s.mark();
+    let _cut = s
+        .add_le([(x, exact::Decimal::from_i64(1))], dec("3.5"))
+        .unwrap();
+    assert_eq!(s.tighten_lower(x, 3).unwrap(), lp::Tightened::Applied);
+    assert_eq!(s.bounds(x), Some(model::Bounds::between(3, 10).unwrap()));
+    let out2 = s.solve().unwrap();
+    assert_eq!(out2.status(), lp::Status::Optimal);
+    // x = 3, y = 1 => obj = 9 + 2 = 11.
+    assert_eq!(out2.objective(), Some(&rat(11, 1)));
+    assert!(s.pivots() >= pivots_after_1);
+
+    // Undo m1 (same scale_gen): restores x >= 2.5 while keeping cut x <= 3.5.
+    s.undo(m1).unwrap();
+    assert_eq!(
+        s.bounds_rational(x),
+        Some(model::Bounds::between(rat(5, 2), rat(10, 1)).unwrap())
+    );
+    // m1 is now stale after undo(m1) popped? No, undo(m1) keeps m1 at top, undo(m0) pops m1.
+    let out3 = s.solve().unwrap();
+    assert_eq!(out3.objective(), Some(&rat(21, 2)));
+
+    // Undo m0 (crosses rescale rebuild): restores x >= 0 while keeping permanent cut x <= 3.5.
+    s.undo(m0).unwrap();
+    assert_eq!(s.bounds(x), Some(model::Bounds::between(0, 10).unwrap()));
+    assert_eq!(s.undo(m1), Err(lp::Error::StaleMark));
+    let out4 = s.solve().unwrap();
+    assert_eq!(out4.status(), lp::Status::Optimal);
+    // x = 0, y = 4 => obj = 8.
+    assert_eq!(out4.objective(), Some(&rat(8, 1)));
+}
+
+#[test]
+fn model_to_lp_solver_with_fractional_bounds_rows_objective_and_offset() {
+    let dec = |s: &str| exact::Decimal::from_str(s).unwrap();
+    let rat = |n: i128, d: i128| exact::Rational::new(n, d).unwrap();
+
+    let mut b = model::Builder::new();
+    let x = b.add_continuous(dec("0.5"), dec("2.5")).unwrap();
+    let y = b.add_continuous(rat(1, 3), rat(4, 3)).unwrap();
+    let r = b
+        .add_le([(x, dec("0.5")), (y, dec("1.5"))], dec("2.5"))
+        .unwrap();
+    b.set_objective_with_offset(
+        model::Sense::Maximize,
+        [(x, rat(2, 3)), (y, rat(1, 2))],
+        rat(1, 4),
+    )
+    .unwrap();
+    let mdl = b.build().unwrap();
+
+    let model_out = mdl.solve(&options::Options::default()).unwrap();
+    assert_eq!(model_out.status(), solve::Status::Optimal);
+
+    let mut lp_solver = mdl.clone().into_lp_solver().unwrap();
+    let lx = lp_solver.var_for(x).unwrap();
+    let ly = lp_solver.var_for(y).unwrap();
+    let lr = lp_solver.row_for(r).unwrap();
+    let lp_out = lp_solver.solve().unwrap();
+    assert_eq!(lp_out.status(), lp::Status::Optimal);
+    assert_eq!(lp_out.objective(), model_out.objective());
+    assert_eq!(lp_out.primal(lx), model_out.solution().unwrap().value(x));
+    assert_eq!(lp_out.primal(ly), model_out.solution().unwrap().value(y));
+    assert!(lp_out.dual(lr).is_some());
+}
+
+#[test]
+fn lp_builder_decimal_objectives_and_from_model_with_duals_reduced_costs_ray_and_scalar_cuts() {
+    let dec = |s: &str| exact::Decimal::from_str(s).unwrap();
+    let rat = |n: i128, d: i128| exact::Rational::new(n, d).unwrap();
+
+    // 1. lp::Builder with Decimal objectives (Minimize + Maximize + offsets) and all fractional bound shapes.
+    //   x in [0.5, 3.5] (Decimal)
+    //   y >= 0.25       (Decimal at_least)
+    //   f == 0.5        (Decimal fixed)
+    //   r0: 0.5*x + y <= 3.0
+    //   Maximize: 0.4*x + 0.6*y + 0.1*f + 0.2
+    //   With f = 0.5: x in [0.5, 3.5], y >= 0.25, y <= 3.0 - 0.5*x.
+    //   Since y has higher objective coeff (0.6 > 0.4 * 2? Wait: at x=0.5, y=2.75 => 0.2 + 1.65 = 1.85;
+    //   at x=3.5, y=1.25 => 1.4 + 0.75 = 2.15!).
+    //   Wait: check slope of 0.4*x + 0.6*(3.0 - 0.5*x) = 1.8 + 0.1*x => increasing in x!
+    //   So x = 3.5 (at upper bound!), y = 1.25 (interior, y >= 0.25), r0 tight!
+    //   obj = 0.4*(3.5) + 0.6*(1.25) + 0.1*(0.5) + 0.2 = 1.4 + 0.75 + 0.05 + 0.2 = 2.4 = 12/5.
+    //   Dual: y_0 * 1 = 0.6 => y_0 = 3/5.
+    //   rc(x) = 0.4 - 0.5*(3/5) = 2/5 - 3/10 = 1/10.
+    //   rc(y) = 0, rc(f) = 1/10.
+    let mut b_max = lp::Builder::new();
+    let x = b_max.add_bounded(dec("0.5"), dec("3.5")).unwrap();
+    let y = b_max
+        .add_var(model::Bounds::at_least(dec("0.25")).unwrap())
+        .unwrap();
+    let f = b_max
+        .add_var(model::Bounds::fixed(dec("0.5")).unwrap())
+        .unwrap();
+    let r0 = b_max
+        .add_le([(x, dec("0.5")), (y, dec("1.0"))], dec("3.0"))
+        .unwrap();
+    b_max
+        .set_objective_with_offset(
+            model::Sense::Maximize,
+            [(x, dec("0.4")), (y, dec("0.6")), (f, dec("0.1"))],
+            dec("0.2"),
+        )
+        .unwrap();
+    let mut s_max = b_max.build().unwrap();
+    let out_max = s_max.solve().unwrap();
+    assert_eq!(out_max.status(), lp::Status::Optimal);
+    assert_eq!(out_max.objective(), Some(&rat(12, 5)));
+    assert_eq!(out_max.bound(), Some(&rat(12, 5)));
+    assert_eq!(out_max.primal(x), Some(&rat(7, 2)));
+    assert_eq!(out_max.primal(y), Some(&rat(5, 4)));
+    assert_eq!(out_max.primal(f), Some(&rat(1, 2)));
+    assert_eq!(out_max.dual(r0), Some(&rat(3, 5)));
+    assert_eq!(out_max.reduced_cost(x), Some(&rat(1, 10)));
+    assert_eq!(out_max.reduced_cost(y), Some(&exact::Rational::zero()));
+    assert_eq!(out_max.reduced_cost(f), Some(&rat(1, 10)));
+
+    // 2. lp::Builder Minimize with Decimal objective + offset + fractional at_most bound.
+    //   u <= 2.5 (at_most), v in [0.5, 4.0], 0.5*u + v >= 3.0, min 0.2*u + 0.8*v + 0.3
+    //   Slope: u is cheaper (0.2/0.5 = 0.4 < 0.8), so u = 2.5 (upper bound), v = 1.75 (interior, r0 tight).
+    //   obj = 0.2*2.5 + 0.8*1.75 + 0.3 = 0.5 + 1.4 + 0.3 = 2.2 = 11/5.
+    //   Dual: y_0 * 1 = 0.8 = 4/5.
+    //   rc(u) = 0.2 - 0.5*(4/5) = 1/5 - 2/5 = -1/5, rc(v) = 0.
+    let mut b_min = lp::Builder::new();
+    let u = b_min
+        .add_var(model::Bounds::at_most(dec("2.5")).unwrap())
+        .unwrap();
+    let v = b_min.add_bounded(dec("0.5"), dec("4.0")).unwrap();
+    let r_min = b_min
+        .add_ge([(u, dec("0.5")), (v, dec("1.0"))], dec("3.0"))
+        .unwrap();
+    b_min
+        .set_objective_with_offset(
+            model::Sense::Minimize,
+            [(u, dec("0.2")), (v, dec("0.8"))],
+            dec("0.3"),
+        )
+        .unwrap();
+    let mut s_min = b_min.build().unwrap();
+    let out_min = s_min.solve().unwrap();
+    assert_eq!(out_min.status(), lp::Status::Optimal);
+    assert_eq!(out_min.objective(), Some(&rat(11, 5)));
+    assert_eq!(out_min.bound(), Some(&rat(11, 5)));
+    assert_eq!(out_min.primal(u), Some(&rat(5, 2)));
+    assert_eq!(out_min.primal(v), Some(&rat(7, 4)));
+    assert_eq!(out_min.dual(r_min), Some(&rat(4, 5)));
+    assert_eq!(out_min.reduced_cost(u), Some(&rat(-1, 5)));
+    assert_eq!(out_min.reduced_cost(v), Some(&exact::Rational::zero()));
+
+    // 3. Model::to_lp_solver() & lp::Solver::from_model() checking primal, objective, bound,
+    //    reduced costs, and incremental Scalar cuts (i64, Rational, Decimal).
+    let mut mb = model::Builder::new();
+    let mx = mb.add_continuous(dec("0.5"), dec("3.0")).unwrap();
+    let my = mb
+        .add_var(
+            model::Bounds::at_least(rat(1, 4)).unwrap(),
+            model::VarKind::Continuous,
+        )
+        .unwrap();
+    let mr = mb
+        .add_le([(mx, dec("0.5")), (my, dec("1.0"))], dec("2.5"))
+        .unwrap();
+    mb.set_objective_with_offset(
+        model::Sense::Maximize,
+        [(mx, rat(1, 2)), (my, rat(3, 2))],
+        rat(1, 4),
+    )
+    .unwrap();
+    let mdl = mb.build().unwrap();
+
+    for mut s in [
+        mdl.to_lp_solver().unwrap(),
+        lp::Solver::from_model(&mdl).unwrap(),
+    ] {
+        let lx = s.var_for(mx).unwrap();
+        let ly = s.var_for(my).unwrap();
+        let lr = s.row_for(mr).unwrap();
+
+        // At mx = 0.5 (lower bound!), my = 2.25 (r tight):
+        // obj = 0.5*0.5 + 1.5*2.25 + 0.25 = 0.25 + 3.375 + 0.25 = 3.875 = 31/8.
+        // Dual: y_0 = 3/2, rc(mx) = 1/2 - 0.5*(3/2) = -1/4, rc(my) = 0.
+        let o1 = s.solve().unwrap();
+        assert_eq!(o1.status(), lp::Status::Optimal);
+        assert_eq!(o1.objective(), Some(&rat(31, 8)));
+        assert_eq!(o1.bound(), Some(&rat(31, 8)));
+        assert_eq!(o1.primal(lx), Some(&rat(1, 2)));
+        assert_eq!(o1.primal(ly), Some(&rat(9, 4)));
+        assert_eq!(o1.dual(lr), Some(&rat(3, 2)));
+        assert_eq!(o1.reduced_cost(lx), Some(&rat(-1, 4)));
+        assert_eq!(o1.reduced_cost(ly), Some(&exact::Rational::zero()));
+
+        // Incremental cuts over all 3 Scalar types:
+        //   i64 add_ge: mx >= 1
+        //   Rational add_le: (1/2)*my <= 3/4  => my <= 3/2
+        //   Decimal add_range: 1.0 <= 0.5*mx + 0.5*my <= 2.0  => 2 <= mx + my <= 4
+        //   Decimal add_eq: 0.25*mx == 0.25  => mx == 1 (so my = 3/2, 0.5 + 1.5 = 2.0 <= 2.5!)
+        s.add_ge([(lx, 1)], 1).unwrap();
+        s.add_le([(ly, rat(1, 2))], rat(3, 4)).unwrap();
+        s.add_range([(lx, dec("0.5")), (ly, dec("0.5"))], dec("1.0"), dec("2.0"))
+            .unwrap();
+        s.add_eq([(lx, dec("0.25"))], dec("0.25")).unwrap();
+
+        let o2 = s.solve().unwrap();
+        assert_eq!(o2.status(), lp::Status::Optimal);
+        // mx = 1, my = 3/2 => obj = 1/2 + (3/2)*(3/2) + 1/4 = 1/2 + 9/4 + 1/4 = 3.
+        assert_eq!(o2.objective(), Some(&rat(3, 1)));
+        assert_eq!(o2.bound(), Some(&rat(3, 1)));
+        assert_eq!(o2.primal(lx), Some(&rat(1, 1)));
+        assert_eq!(o2.primal(ly), Some(&rat(3, 2)));
+    }
+
+    // 4. Model::to_lp_solver() / lp::Solver::from_model() unbounded ray with fractional bounds.
+    let mut mb_ray = model::Builder::new();
+    let rx = mb_ray
+        .add_var(
+            model::Bounds::at_least(dec("0.5")).unwrap(),
+            model::VarKind::Continuous,
+        )
+        .unwrap();
+    let ry = mb_ray
+        .add_var(
+            model::Bounds::at_least(rat(1, 3)).unwrap(),
+            model::VarKind::Continuous,
+        )
+        .unwrap();
+    mb_ray.add_eq([(rx, 1), (ry, -3)], 0).unwrap();
+    mb_ray
+        .set_objective(model::Sense::Maximize, [(rx, 1), (ry, 1)])
+        .unwrap();
+    let mdl_ray = mb_ray.build().unwrap();
+    let mut s_ray = lp::Solver::from_model(&mdl_ray).unwrap();
+    let lrx = s_ray.var_for(rx).unwrap();
+    let lry = s_ray.var_for(ry).unwrap();
+    let out_ray = s_ray.solve().unwrap();
+    assert_eq!(out_ray.status(), lp::Status::Unbounded);
+    let ray = out_ray.ray().unwrap();
+    assert_eq!(ray.get(lrx), Some(3));
+    assert_eq!(ray.get(lry), Some(1));
+    assert_eq!(
+        ray.get_rational(lrx)
+            .unwrap()
+            .checked_div(ray.get_rational(lry).unwrap()),
+        Some(rat(3, 1))
+    );
 }

@@ -15,8 +15,8 @@
 //!
 //! | Module | Purpose |
 //! |---|---|
-//! | [`model`] | Unified [`Builder`](model::Builder), immutable [`Model`](model::Model), validated [`Bounds`](model::Bounds), [`Range`](model::Range), [`LinearRange`](model::LinearRange), exact [`Scalar`](exact::Scalar) (`i64`, [`Rational`](exact::Rational), [`Decimal`](exact::Decimal)) rows, indicators, and objective levels |
-//! | [`lp`] | Incremental warm-started exact LP [`Solver`](lp::Solver) with in-place row addition, trailed bound tightening, exact primals, duals, reduced costs, Farkas proofs, and recession rays |
+//! | [`model`] | Unified [`Builder`](model::Builder), immutable [`Model`](model::Model), validated [`Bounds`](model::Bounds), [`Range`](model::Range), [`LinearRange`](model::LinearRange), exact [`Scalar`](exact::Scalar) (`i64`, [`Rational`](exact::Rational), [`Decimal`](exact::Decimal)) variable bounds, rows, indicators, objectives, and hold rules |
+//! | [`lp`] | Incremental warm-started exact LP [`Solver`](lp::Solver) over any [`Scalar`](exact::Scalar) with in-place row addition, trailed bound tightening, exact primals, duals, reduced costs, Farkas proofs, and recession rays |
 //! | [`exact`] | Exact [`Rational`](exact::Rational), [`Decimal`](exact::Decimal), [`Scalar`](exact::Scalar), and lossless row-scaling helpers |
 //! | [`options`] | Grouped [`Options`](options::Options) (`limits`, `strategy`, `runtime`, `level_overrides`), fluent [`LevelOptions`](options::LevelOptions) ([`UnsettledExactPolicy`](options::UnsettledExactPolicy)), [`CertifiedOptions`](options::CertifiedOptions), [`Budget`](options::Budget), checked value types, and compile-time literal macros |
 //! | [`exec`] | Parallel execution policy ([`Execution`](exec::Execution), caller-owned [`ThreadPool`](exec::ThreadPool), [`CancelToken`](exec::CancelToken)) |
@@ -72,7 +72,7 @@
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let mut b = model::Builder::new();
-//!     let x = b.add_continuous(0, 10)?;
+//!     let x = b.add_continuous(exact::Decimal::from_str("0.5")?, exact::Decimal::from_str("10.0")?)?;
 //!     let y = b.add_continuous(0, 10)?;
 //!
 //!     b.add_range(

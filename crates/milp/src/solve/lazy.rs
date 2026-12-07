@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use milp_core::model::{column, row};
 use milp_core::space::{lazy as core_lazy, point};
-use milp_core::{clock, domain};
+use milp_core::{clock, domain, scale};
 
 use crate::{lazy as public_lazy, model};
 
@@ -43,6 +43,7 @@ impl FamilySpec {
 
     pub(crate) fn build_families(
         specs: &[Self],
+        rescale: Option<Arc<scale::Rescale>>,
         fault: &Arc<Mutex<Option<&'static str>>>,
         cancel: &clock::CancelToken,
     ) -> core_lazy::Families {
@@ -51,6 +52,7 @@ impl FamilySpec {
             .map(|spec| {
                 let adapter: Arc<dyn core_lazy::LazyFamily + Send + Sync> = Arc::new(Adapter {
                     spec: spec.clone(),
+                    rescale: rescale.clone(),
                     fault: Arc::clone(fault),
                     cancel: cancel.clone(),
                 });
@@ -64,6 +66,7 @@ impl FamilySpec {
 
 struct Adapter {
     spec: FamilySpec,
+    rescale: Option<Arc<scale::Rescale>>,
     fault: Arc<Mutex<Option<&'static str>>>,
     cancel: clock::CancelToken,
 }
@@ -246,7 +249,17 @@ impl core_lazy::LazyFamily for Adapter {
             let Some(raw_idx) = u32::try_from(idx).ok() else {
                 break;
             };
-            vals.push(pt.value(column::Id::new(raw_idx)).unwrap_or(0.0));
+            let mut val = pt.value(column::Id::new(raw_idx)).unwrap_or(0.0);
+            if let Some(col_scale) = self
+                .rescale
+                .as_ref()
+                .and_then(|rs| rs.column_scales().get(idx))
+                && col_scale.as_ratio_i128() != Some((1, 1))
+                && !col_scale.is_zero()
+            {
+                val /= col_scale.to_f64_lossy();
+            }
+            vals.push(val);
         }
         let public_pt = public_lazy::RelaxedPoint::from_raw(vals);
         let mut cuts = Vec::new();

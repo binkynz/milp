@@ -930,3 +930,135 @@ fn lexicographic_fractional_absolute_tolerance_across_senses_and_rescaled_decima
         vec![rat(6, 1), rat(3, 8)]
     );
 }
+
+#[test]
+fn lexicographic_fractional_continuous_bounds_minimize_maximize_and_rescaled_holds() {
+    let dec = |s: &str| exact::Decimal::from_str(s).unwrap();
+    let rat = |n: i128, d: i128| exact::Rational::new(n, d).unwrap();
+
+    // Fractional continuous bounds across all shapes + binary switch + 3 lexicographic levels:
+    //   z binary
+    //   x in [0.5, 2.5]  (Decimal between, s_x = 2)
+    //   y >= 1/3         (Rational at_least, s_y = 3)
+    //   w <= 3/2         (Rational at_most, s_w = 2)
+    //   f == 0.25        (Decimal fixed, s_f = 4)
+    // Constraints:
+    //   x + y + w <= 4
+    //   y <= w + 0.5  (caps y <= 2)
+    //   z == 1 => x >= 1.5
+    //
+    // Level 0 (Minimize, exact hold): 0.5*x + 1.5*y + 0.25*z + f
+    //   To minimize: z = 0, x = 0.5, y = 1/3, f = 0.25 => L0* = 0.25 + 0.5 + 0 + 0.25 = 1.0.
+    //   Wait: let's test AbsoluteTolerance(Decimal("0.25")) on Level 0!
+    //   Then L0 <= 1.25 (5/4).
+    //
+    // Level 1 (Maximize, RelativeTolerance(1/10)): (2/3)*x + (1/2)*w
+    //   With L0 = 0.5*x + 1.5*y + 0.25*z + 0.25 <= 1.25 => 0.5*x + 1.5*y + 0.25*z <= 1.0.
+    //   Since y >= 1/3 => 1.5*y >= 0.5 => 0.5*x + 0.25*z <= 0.5 => at z=0, x <= 1.0!
+    //   And w <= 3/2 (with x + y + w = 1 + 1/3 + 3/2 = 17/6 <= 4 and y = 1/3 <= 3/2 + 0.5).
+    //   So L1* = (2/3)*1 + (1/2)*(3/2) = 2/3 + 3/4 = 17/12!
+    //   With RelativeTolerance(1/10): L1 >= (9/10) * (17/12) = 153/120 = 51/40.
+    //
+    // Level 2 (Minimize, exact hold): w - x
+    //   L1 = (2/3)*x + (1/2)*w >= 51/40, w <= 3/2, x <= 1.0, 0.5*x <= 0.5 => x <= 1.0.
+    //   Wait: to minimize w - x: maximize x (= 1.0) and minimize w subject to (2/3)*1 + (1/2)*w >= 51/40:
+    //   (1/2)*w >= 51/40 - 2/3 = (153 - 80)/120 = 73/120 => w >= 73/60 (which is <= 3/2 = 90/60!).
+    //   So x = 1, y = 1/3, w = 73/60, z = 0, f = 1/4:
+    //   L0 = 0.5*1 + 1.5*(1/3) + 0 + 0.25 = 0.5 + 0.5 + 0.25 = 5/4!
+    //   L1 = 2/3 + (1/2)*(73/60) = 80/120 + 73/120 = 153/120 = 51/40!
+    //   L2 = 73/60 - 1 = 13/60!
+    let mut b = model::Builder::new();
+    let z = b.add_binary().unwrap();
+    let x = b.add_continuous(dec("0.5"), dec("2.5")).unwrap();
+    let y = b
+        .add_var(
+            model::Bounds::at_least(rat(1, 3)).unwrap(),
+            model::VarKind::Continuous,
+        )
+        .unwrap();
+    let w = b
+        .add_var(
+            model::Bounds::at_most(rat(3, 2)).unwrap(),
+            model::VarKind::Continuous,
+        )
+        .unwrap();
+    let f = b
+        .add_var(
+            model::Bounds::fixed(dec("0.25")).unwrap(),
+            model::VarKind::Continuous,
+        )
+        .unwrap();
+
+    b.add_le([(x, 1), (y, 1), (w, 1)], 4).unwrap();
+    b.add_le([(y, dec("1.0")), (w, dec("-1.0"))], dec("0.5"))
+        .unwrap();
+    b.add_indicator(
+        z,
+        model::ActiveOn::One,
+        [(x, dec("1.0"))],
+        model::LinearRange::ge(dec("1.5")),
+    )
+    .unwrap();
+
+    b.add_level(
+        model::Sense::Minimize,
+        [
+            (x, dec("0.5")),
+            (y, dec("1.5")),
+            (z, dec("0.25")),
+            (f, dec("1.0")),
+        ],
+        dec("0.0"),
+        model::HoldRule::absolute(dec("0.25")).unwrap(),
+    )
+    .unwrap();
+    b.add_level(
+        model::Sense::Maximize,
+        [(x, rat(2, 3)), (w, rat(1, 2))],
+        exact::Rational::zero(),
+        model::HoldRule::relative(options::tolerance_ratio!(1 / 10)),
+    )
+    .unwrap();
+    b.add_level(
+        model::Sense::Minimize,
+        [(w, 1), (x, -1)],
+        0,
+        model::HoldRule::exact(),
+    )
+    .unwrap();
+
+    struct Recorder(Vec<solve::ProgressEvent>);
+    impl solve::Observer for Recorder {
+        fn on_event(&mut self, event: &solve::ProgressEvent) {
+            self.0.push(event.clone());
+        }
+    }
+
+    let mdl = b.build().unwrap();
+    let mut events = Recorder(Vec::new());
+    let out = mdl
+        .solve_with_observer(&options::Options::default(), &mut events)
+        .unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+
+    assert_eq!(out.levels().first().unwrap().bound, Some(rat(1, 1)));
+    assert_eq!(out.levels().first().unwrap().objective, Some(rat(5, 4)));
+    assert_eq!(out.levels().get(1).unwrap().bound, Some(rat(17, 12)));
+    assert_eq!(out.levels().get(1).unwrap().objective, Some(rat(51, 40)));
+    assert_eq!(out.levels().get(2).unwrap().objective, Some(rat(13, 60)));
+
+    let sol = out.solution().unwrap();
+    assert_eq!(sol.int_value(z), Some(0));
+    assert_eq!(sol.value(x), Some(&rat(1, 1)));
+    assert_eq!(sol.value(y), Some(&rat(1, 3)));
+    assert_eq!(sol.value(w), Some(&rat(73, 60)));
+    assert_eq!(sol.value(f), Some(&rat(1, 4)));
+
+    assert!(events.0.iter().any(|ev| matches!(
+        ev,
+        solve::ProgressEvent::Bound { level, bound, .. } if level.index() == 0 && *bound == rat(1, 1)
+    )));
+
+    let checked = check::check_model(&mdl, sol, check::CheckMode::Integral).unwrap();
+    assert_eq!(checked, vec![rat(5, 4), rat(51, 40), rat(13, 60)]);
+}

@@ -178,11 +178,6 @@ impl Rational {
     }
 
     /// Returns `(numerator, denominator)` in lowest terms if both fit in `i128`.
-    pub fn as_ratio(&self) -> Option<(i128, i128)> {
-        self.inner.as_ratio_i128()
-    }
-
-    /// Returns `(numerator, denominator)` in lowest terms if both fit in `i128`.
     pub fn as_i128_ratio(&self) -> Option<(i128, i128)> {
         self.inner.as_ratio_i128()
     }
@@ -572,7 +567,7 @@ pub(crate) enum ScalarValue {
 }
 
 impl ScalarValue {
-    fn into_rational(self) -> Rational {
+    pub(crate) fn into_rational(self) -> Rational {
         match self {
             Self::Int(v) => Rational::from(v),
             Self::Rational(r) => r,
@@ -860,6 +855,14 @@ pub fn scale_rational_row<K: Copy + Ord>(
     lower: Option<Rational>,
     upper: Option<Rational>,
 ) -> Result<ScaledRow<K>, ScalingError> {
+    scale_rational_row_with_scale(terms, lower, upper).map(|(row, _)| row)
+}
+
+pub(crate) fn scale_rational_row_with_scale<K: Copy + Ord>(
+    terms: impl IntoIterator<Item = (K, Rational)>,
+    lower: Option<Rational>,
+    upper: Option<Rational>,
+) -> Result<(ScaledRow<K>, number::Rational), ScalingError> {
     if let (Some(lo), Some(hi)) = (&lower, &upper)
         && lo > hi
     {
@@ -937,12 +940,107 @@ pub fn scale_rational_row<K: Copy + Ord>(
     let out_upper = scaled_upper
         .map(|v| reduce(v).to_i64().ok_or(ScalingError::Overflow))
         .transpose()?;
+    let sigma_den = if divisor.is_zero() {
+        BigInt::one()
+    } else {
+        divisor
+    };
+    let row_scale = number::Rational::from_big(BigRational::new(common_den, sigma_den));
 
-    Ok(ScaledRow {
-        terms: out_terms,
-        lower: out_lower,
-        upper: out_upper,
-    })
+    Ok((
+        ScaledRow {
+            terms: out_terms,
+            lower: out_lower,
+            upper: out_upper,
+        },
+        row_scale,
+    ))
+}
+
+pub(crate) enum ColumnBoundsError {
+    Bounds(model::BoundsError),
+    Overflow,
+}
+
+impl From<model::BoundsError> for ColumnBoundsError {
+    fn from(err: model::BoundsError) -> Self {
+        Self::Bounds(err)
+    }
+}
+
+fn bigint_to_bound(value: BigInt) -> Result<i64, ColumnBoundsError> {
+    let small = value.to_i64().ok_or(ColumnBoundsError::Overflow)?;
+    if !(model::Bounds::MIN..=model::Bounds::MAX).contains(&small) {
+        return Err(ColumnBoundsError::Bounds(
+            model::BoundsError::LimitExceeded { bound: small },
+        ));
+    }
+
+    Ok(small)
+}
+
+pub(crate) fn scale_column_bounds<T: Scalar>(
+    bounds: model::Bounds<T>,
+    kind: model::VarKind,
+) -> Result<(model::Bounds<i64>, number::Rational), ColumnBoundsError> {
+    let lo_val = bounds.lower().map(into_scalar_value);
+    let hi_val = bounds.upper().map(into_scalar_value);
+    match (&lo_val, &hi_val) {
+        (None, None) => return Ok((model::Bounds::free(), number::Rational::one())),
+        (Some(ScalarValue::Int(lo)), None) => {
+            return Ok((model::Bounds::at_least(*lo)?, number::Rational::one()));
+        }
+        (None, Some(ScalarValue::Int(hi))) => {
+            return Ok((model::Bounds::at_most(*hi)?, number::Rational::one()));
+        }
+        (Some(ScalarValue::Int(lo)), Some(ScalarValue::Int(hi))) => {
+            return Ok((model::Bounds::between(*lo, *hi)?, number::Rational::one()));
+        }
+        _ => {}
+    }
+
+    let lo_rat = lo_val.map(|v| v.into_rational().to_number());
+    let hi_rat = hi_val.map(|v| v.into_rational().to_number());
+
+    match kind {
+        model::VarKind::Integer => {
+            let lo_big = lo_rat.as_ref().map(number::Rational::ceil_bigint);
+            let hi_big = hi_rat.as_ref().map(number::Rational::floor_bigint);
+            if let (Some(lo), Some(hi)) = (&lo_big, &hi_big)
+                && lo > hi
+            {
+                return Err(ColumnBoundsError::Bounds(model::BoundsError::CrossedRange));
+            }
+            let lo_i64 = lo_big.map(bigint_to_bound).transpose()?;
+            let hi_i64 = hi_big.map(bigint_to_bound).transpose()?;
+            let scaled = model::Bounds::new(lo_i64, hi_i64)?;
+
+            Ok((scaled, number::Rational::one()))
+        }
+        model::VarKind::Continuous => {
+            let mut col_scale_big = BigInt::one();
+            for side in [&lo_rat, &hi_rat].into_iter().flatten() {
+                let big = side.to_big_rational();
+                if !big.denom().is_one() {
+                    col_scale_big = exact_rational::Rational::lcm(&col_scale_big, big.denom());
+                }
+            }
+            let scale_rat = BigRational::from_integer(col_scale_big);
+            let lo_big = lo_rat.map(|r| (r.into_big_rational() * &scale_rat).to_integer());
+            let hi_big = hi_rat.map(|r| (r.into_big_rational() * &scale_rat).to_integer());
+            if let (Some(lo), Some(hi)) = (&lo_big, &hi_big)
+                && lo > hi
+            {
+                return Err(ColumnBoundsError::Bounds(model::BoundsError::CrossedRange));
+            }
+            let lo_i64 = lo_big.map(bigint_to_bound).transpose()?;
+            let hi_i64 = hi_big.map(bigint_to_bound).transpose()?;
+            let scaled = model::Bounds::new(lo_i64, hi_i64)?;
+            let col_scale = number::Rational::from_big(scale_rat);
+
+            Ok((scaled, col_scale))
+        }
+    }
 }
 
 /// Clears fractional [`Decimal`] terms and bounds of a linear constraint `lower <= a^T x <= upper`
@@ -1098,7 +1196,7 @@ mod tests {
         let rat = BigRational::new(huge_num, huge_den);
         let val = exact::Rational::from_big(rat.clone());
         assert_eq!(val.as_i128(), None);
-        assert_eq!(val.as_ratio(), None);
+        assert_eq!(val.as_i128_ratio(), None);
         assert_eq!(val.numerator_i128(), None);
         assert_eq!(val.denominator_i128(), None);
         assert!(!val.is_integer());

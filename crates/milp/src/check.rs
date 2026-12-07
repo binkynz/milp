@@ -21,7 +21,7 @@ use std::fmt;
 
 use thiserror::Error;
 
-use milp_core::check as core_check;
+use milp_core::{check as core_check, scale};
 use milp_exact::number;
 
 #[cfg(feature = "mps")]
@@ -245,8 +245,17 @@ pub fn check_point(
     mode: CheckMode,
 ) -> Result<Vec<exact::Rational>, Violation> {
     let raw_point: Vec<number::Rational> = point.iter().map(exact::Rational::to_number).collect();
-    let min_values = core_check::check_problem(model.base_problem(), &raw_point, mode.to_core())
-        .map_err(Violation::from_core)?;
+    let scaled_point = match model.rescale() {
+        Some(rescale) => rescale.scale_primal(&raw_point).map_err(|err| match err {
+            scale::ScaleError::ColumnCountMismatch { expected, actual } => {
+                Violation::LengthMismatch { expected, actual }
+            }
+            other => Violation::Other(other.to_string()),
+        })?,
+        None => raw_point,
+    };
+    let min_values = core_check::check_problem(model.base_problem(), &scaled_point, mode.to_core())
+        .map_err(|err| unscale_violation(err, model))?;
 
     Ok(min_values
         .into_iter()
@@ -269,6 +278,54 @@ pub fn check_point(
             }
         })
         .collect())
+}
+
+fn unscale_violation(err: core_check::Violation, model: &model::Model) -> Violation {
+    let unscale_col = |col_idx: usize, val: number::Rational| -> number::Rational {
+        if let Some(scale) = model
+            .rescale()
+            .and_then(|rs| rs.column_scales().get(col_idx))
+            && scale.as_ratio_i128() != Some((1, 1))
+        {
+            return val.checked_div(scale).unwrap_or(val);
+        }
+
+        val
+    };
+    let unscale_row = |row_idx: usize, val: number::Rational| -> number::Rational {
+        if row_idx < model.num_rows()
+            && let Some(scale) = model.row_scales().and_then(|rs| rs.get(row_idx))
+            && scale.as_ratio_i128() != Some((1, 1))
+        {
+            return val.checked_div(scale).unwrap_or(val);
+        }
+
+        val
+    };
+
+    match err {
+        core_check::Violation::ColumnLower(mut m) => {
+            m.value = unscale_col(m.column, m.value);
+            m.bound = unscale_col(m.column, m.bound);
+            Violation::from_core(core_check::Violation::ColumnLower(m))
+        }
+        core_check::Violation::ColumnUpper(mut m) => {
+            m.value = unscale_col(m.column, m.value);
+            m.bound = unscale_col(m.column, m.bound);
+            Violation::from_core(core_check::Violation::ColumnUpper(m))
+        }
+        core_check::Violation::RowLower(mut m) => {
+            m.activity = unscale_row(m.row, m.activity);
+            m.bound = unscale_row(m.row, m.bound);
+            Violation::from_core(core_check::Violation::RowLower(m))
+        }
+        core_check::Violation::RowUpper(mut m) => {
+            m.activity = unscale_row(m.row, m.activity);
+            m.bound = unscale_row(m.row, m.bound);
+            Violation::from_core(core_check::Violation::RowUpper(m))
+        }
+        other => Violation::from_core(other),
+    }
 }
 
 /// Independently verifies `solution` in exact rational arithmetic against the original unscaled

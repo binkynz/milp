@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use milp::{exact, lazy, model, options, solve};
+use std::str::FromStr as _;
+
+use milp::{check, exact, lazy, model, options, solve};
 
 struct NoAllSelected {
     vars: Vec<model::Var>,
@@ -404,4 +406,298 @@ fn lazy_family_fractional_capabilities_and_locks_override() {
         .unwrap();
     assert_eq!(out.status(), solve::Status::Optimal);
     assert_eq!(out.objective(), Some(&exact::Rational::from(3)));
+}
+
+#[test]
+fn lazy_cut_try_constructors_and_relaxed_point_unscaling() {
+    use std::str::FromStr as _;
+    use std::sync::{Arc, Mutex};
+
+    let dec = |s: &str| exact::Decimal::from_str(s).unwrap();
+    let rat = |n: i128, d: i128| exact::Rational::new(n, d).unwrap();
+
+    let cut_le = lazy::LazyCut::try_le([], dec("1.5")).unwrap();
+    assert_eq!(cut_le.terms(), &[]);
+    let cut_ge = lazy::LazyCut::try_ge([], rat(1, 2)).unwrap();
+    assert_eq!(cut_ge.range(), model::Range::at_least(1));
+    let cut_eq = lazy::LazyCut::try_eq([], 3).unwrap();
+    assert_eq!(cut_eq.range(), model::Range::equal(3));
+    let cut_btw = lazy::LazyCut::try_between([], dec("1.0"), dec("3.0")).unwrap();
+    assert_eq!(cut_btw.range(), model::Range::between(1, 3).unwrap());
+    assert_eq!(
+        lazy::LazyCut::try_between([], dec("2.0"), dec("1.0")),
+        Err(exact::ScalingError::CrossedRange)
+    );
+
+    struct ScaledContinuousObserverFamily {
+        x: model::Var,
+        y: model::Var,
+        c: model::Var,
+        support: Vec<model::Var>,
+        observed_c: Arc<Mutex<Vec<f64>>>,
+    }
+
+    impl lazy::LazyFamily for ScaledContinuousObserverFamily {
+        fn capabilities(&self) -> lazy::Capabilities {
+            lazy::Capabilities::Fractional
+        }
+
+        fn support(&self) -> &[model::Var] {
+            &self.support
+        }
+
+        fn check(&self, point: &lazy::Point) -> lazy::LazyVerdict {
+            let xv = point.int_value(self.x).unwrap_or(0);
+            let yv = point.int_value(self.y).unwrap_or(0);
+            if xv + yv <= 1 {
+                lazy::LazyVerdict::Accept
+            } else {
+                // 0.5*x + 0.5*y <= 0.5  <=>  x + y <= 1
+                let half = exact::Decimal::from_str("0.5").unwrap();
+                let cut =
+                    lazy::LazyCut::try_le([(self.x, half.clone()), (self.y, half.clone())], half)
+                        .unwrap();
+                lazy::LazyVerdict::Reject(vec![cut])
+            }
+        }
+
+        fn separate(&self, point: &lazy::RelaxedPoint, out: &mut Vec<lazy::LazyCut>) {
+            if let Some(cv) = point.value(self.c)
+                && let Ok(mut guard) = self.observed_c.lock()
+            {
+                guard.push(cv);
+            }
+            let xv = point.value(self.x).unwrap_or(0.0);
+            let yv = point.value(self.y).unwrap_or(0.0);
+            if xv + yv > 1.0 + 1e-6 {
+                // (1/3)*x + (1/3)*y <= 1/3  <=>  x + y <= 1
+                let third = exact::Rational::new(1, 3).unwrap();
+                let cut = lazy::LazyCut::try_le(
+                    [(self.x, third.clone()), (self.y, third.clone())],
+                    third,
+                )
+                .unwrap();
+                out.push(cut);
+            }
+        }
+    }
+
+    let mut b = model::Builder::new();
+    let x = b.add_binary().unwrap();
+    let y = b.add_binary().unwrap();
+    // Scaled continuous variable c in [0.25, 0.75] (s_c = 4, c' in [1, 3]).
+    let c = b.add_continuous(dec("0.25"), dec("0.75")).unwrap();
+    // 3*x + 2*y - 8*c <= 0 forces fractional c' (= 1.5 when x=1, y=0 -> c = 0.375).
+    b.add_le([(x, 3), (y, 2), (c, -8)], 0).unwrap();
+    b.set_objective(model::Sense::Maximize, [(x, 3), (y, 2), (c, -4)])
+        .unwrap();
+    let observed_c = Arc::new(Mutex::new(Vec::new()));
+    b.add_lazy_family(ScaledContinuousObserverFamily {
+        x,
+        y,
+        c,
+        support: vec![x, y],
+        observed_c: Arc::clone(&observed_c),
+    })
+    .unwrap();
+
+    let opts = options::Options::default().with_presolve(options::Presolve::Disabled);
+    let out = b.build().unwrap().solve(&opts).unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    // Max at x = 1, y = 0, c = 0.375 => 3 + 0 - 4*(0.375) = 1.5 = 3/2.
+    assert_eq!(out.objective(), Some(&rat(3, 2)));
+    let obs = observed_c.lock().unwrap();
+    assert!(!obs.is_empty());
+    for &cv in obs.iter() {
+        assert!(
+            (0.25 - 1e-9..=0.75 + 1e-9).contains(&cv),
+            "expected unscaled c in [0.25, 0.75], got {cv}"
+        );
+    }
+}
+
+#[test]
+fn lazy_cut_try_le_ge_eq_between_with_decimal_and_rational_in_real_solve() {
+    let dec = |s: &str| exact::Decimal::from_str(s).unwrap();
+    let rat = |n: i128, d: i128| exact::Rational::new(n, d).unwrap();
+
+    // Integer support vars a, b, c in [0, 3], d binary, plus continuous scaled c_var in [0.25, 1.5].
+    // The LazyFamily enforces:
+    //   1) try_le (Decimal):  0.5*a + 0.5*b <= 1.5  (i.e. a + b <= 3)
+    //   2) try_ge (Rational): (1/3)*b + (1/3)*c >= 2/3  (i.e. b + c >= 2)
+    //   3) try_eq (Decimal):  if d == 1, 0.25*a == 0.25*(2) -> wait: unconditional cut if violated:
+    //      Make a == 2*d enforced lazily via 0.25*a - 0.5*d == 0.0 (always valid!).
+    //   4) try_between (Rational): 1/2 <= (1/2)*a + (1/4)*c <= 5/4 (i.e. 2 <= 2*a + c <= 5)
+    // Maximize 5*a + 4*b + 3*c + 2*d - 2*c_var, with c_var >= 0.25 (so c_var = 0.25).
+    // Valid max over integer constraints:
+    //   a = 2*d => d in {0, 1} => a in {0, 2}.
+    //   If d = 1, a = 2:
+    //     a + b <= 3 => b <= 1.
+    //     2*a + c <= 5 => 4 + c <= 5 => c <= 1.
+    //     b + c >= 2 => b = 1, c = 1!
+    //     obj = 5*2 + 4*1 + 3*1 + 2*1 - 2*(0.25) = 10 + 4 + 3 + 2 - 0.5 = 18.5 = 37/2.
+    //   If d = 0, a = 0:
+    //     b <= 3, 2 <= c <= 5 (c <= 3), b + c >= 2 => b = 3, c = 3 => 4*3 + 3*3 - 0.5 = 20.5?
+    //     Wait: if a=0, b=3, c=3 -> 4*3 + 3*3 = 21 > 19!
+    //     Let's force d = 1 or make objective favor a + d strongly, e.g. 8*a + 4*b + 3*c + 10*d - 2*c_var:
+    //       At d=1, a=2, b=1, c=1: 16 + 4 + 3 + 10 - 0.5 = 32.5 = 65/2.
+    //       At d=0, a=0, b=3, c=3: 0 + 12 + 9 + 0 - 0.5 = 20.5.
+    //     And to ensure ALL 4 cuts can be triggered during search (initial relaxation/candidates try a=3, b=3, c=3, d=1, etc.),
+    //     at unconstrained LP/initial integer point (a=3, b=3, c=3, d=1):
+    //       - 0.5*a + 0.5*b = 3.0 > 1.5 -> triggers try_le!
+    //       - 0.25*a - 0.5*d = 0.25 != 0 -> triggers try_eq!
+    //       - (1/2)*a + (1/4)*c = 2.25 > 5/4 -> triggers try_between!
+    //     Wait: what triggers try_ge (b + c >= 2)? Let's make objective -4*b - 3*c? No, then b=0, c=0 triggers try_ge!
+    //     Let's use: maximize 8*a - 2*b - 3*c + 10*d - 2*c_var!
+    //     Then unconstrained wants a=3, d=1, b=0, c=0!
+    //       - b + c = 0 < 2 => triggers try_ge!
+    //       - 0.25*a - 0.5*d = 0.25 != 0 => triggers try_eq!
+    //       - if later a=2, b=2 -> triggers try_le (a+b <= 3)!
+    //       - and a=2, c=2 -> 2*2 + 2 = 6 > 5 -> triggers try_between!
+    //     Wait: with maximize 8*a - 2*b - 3*c + 10*d - 2*c_var:
+    //       At d=1, a=2, b+c >= 2, min cost for (b, c) is b=2, c=0? Wait: try_le says a + b <= 3 => b <= 1!
+    //       So b=1, c=1!
+    //       obj = 16 - 2 - 3 + 10 - 0.5 = 20.5 = 41/2!
+    //       Compare d=0, a=0, b+c >= 2: best is b=2, c=0 => -4 - 0.5 = -4.5.
+    struct AllFourTryCutsFamily {
+        a: model::Var,
+        b: model::Var,
+        c: model::Var,
+        d: model::Var,
+        support: Vec<model::Var>,
+    }
+
+    impl lazy::LazyFamily for AllFourTryCutsFamily {
+        fn capabilities(&self) -> lazy::Capabilities {
+            lazy::Capabilities::Fractional
+        }
+
+        fn support(&self) -> &[model::Var] {
+            &self.support
+        }
+
+        fn check(&self, point: &lazy::Point) -> lazy::LazyVerdict {
+            let av = point.int_value(self.a).unwrap_or(0);
+            let bv = point.int_value(self.b).unwrap_or(0);
+            let cv = point.int_value(self.c).unwrap_or(0);
+            let dv = point.int_value(self.d).unwrap_or(0);
+
+            let mut cuts = Vec::new();
+            if av + bv > 3 {
+                let half = exact::Decimal::from_str("0.5").unwrap();
+                let rhs = exact::Decimal::from_str("1.5").unwrap();
+                cuts.push(
+                    lazy::LazyCut::try_le([(self.a, half.clone()), (self.b, half)], rhs).unwrap(),
+                );
+            }
+            if bv + cv < 2 {
+                let third = exact::Rational::new(1, 3).unwrap();
+                let rhs = exact::Rational::new(2, 3).unwrap();
+                cuts.push(
+                    lazy::LazyCut::try_ge([(self.b, third.clone()), (self.c, third)], rhs).unwrap(),
+                );
+            }
+            if av != 2 * dv {
+                let quarter = exact::Decimal::from_str("0.25").unwrap();
+                let neg_half = exact::Decimal::from_str("-0.5").unwrap();
+                let zero = exact::Decimal::from_str("0.0").unwrap();
+                cuts.push(
+                    lazy::LazyCut::try_eq([(self.a, quarter), (self.d, neg_half)], zero).unwrap(),
+                );
+            }
+            if !(2..=5).contains(&(2 * av + cv)) {
+                let half = exact::Rational::new(1, 2).unwrap();
+                let quarter = exact::Rational::new(1, 4).unwrap();
+                let lo = exact::Rational::new(1, 2).unwrap();
+                let hi = exact::Rational::new(5, 4).unwrap();
+                cuts.push(
+                    lazy::LazyCut::try_between([(self.a, half), (self.c, quarter)], lo, hi)
+                        .unwrap(),
+                );
+            }
+
+            if cuts.is_empty() {
+                lazy::LazyVerdict::Accept
+            } else {
+                lazy::LazyVerdict::Reject(cuts)
+            }
+        }
+
+        fn separate(&self, point: &lazy::RelaxedPoint, out: &mut Vec<lazy::LazyCut>) {
+            let av = point.value(self.a).unwrap_or(0.0);
+            let bv = point.value(self.b).unwrap_or(0.0);
+            let cv = point.value(self.c).unwrap_or(0.0);
+            let dv = point.value(self.d).unwrap_or(0.0);
+            if av + bv > 3.0 + 1e-6 {
+                let half = exact::Decimal::from_str("0.5").unwrap();
+                let rhs = exact::Decimal::from_str("1.5").unwrap();
+                out.push(
+                    lazy::LazyCut::try_le([(self.a, half.clone()), (self.b, half)], rhs).unwrap(),
+                );
+            }
+            if bv + cv < 2.0 - 1e-6 {
+                let third = exact::Rational::new(1, 3).unwrap();
+                let rhs = exact::Rational::new(2, 3).unwrap();
+                out.push(
+                    lazy::LazyCut::try_ge([(self.b, third.clone()), (self.c, third)], rhs).unwrap(),
+                );
+            }
+            if (av - 2.0 * dv).abs() > 1e-6 {
+                let quarter = exact::Decimal::from_str("0.25").unwrap();
+                let neg_half = exact::Decimal::from_str("-0.5").unwrap();
+                let zero = exact::Decimal::from_str("0.0").unwrap();
+                out.push(
+                    lazy::LazyCut::try_eq([(self.a, quarter), (self.d, neg_half)], zero).unwrap(),
+                );
+            }
+            let act = 2.0 * av + cv;
+            if !(2.0 - 1e-6..=5.0 + 1e-6).contains(&act) {
+                let half = exact::Rational::new(1, 2).unwrap();
+                let quarter = exact::Rational::new(1, 4).unwrap();
+                let lo = exact::Rational::new(1, 2).unwrap();
+                let hi = exact::Rational::new(5, 4).unwrap();
+                out.push(
+                    lazy::LazyCut::try_between([(self.a, half), (self.c, quarter)], lo, hi)
+                        .unwrap(),
+                );
+            }
+        }
+    }
+
+    let mut builder = model::Builder::new();
+    let a = builder.add_integer(0, 3).unwrap();
+    let b = builder.add_integer(0, 3).unwrap();
+    let c = builder.add_integer(0, 3).unwrap();
+    let d = builder.add_binary().unwrap();
+    let c_var = builder.add_continuous(dec("0.25"), dec("1.5")).unwrap();
+    builder
+        .set_objective(
+            model::Sense::Maximize,
+            [(a, 8), (b, -2), (c, -3), (d, 10), (c_var, -2)],
+        )
+        .unwrap();
+    builder
+        .add_lazy_family(AllFourTryCutsFamily {
+            a,
+            b,
+            c,
+            d,
+            support: vec![a, b, c, d],
+        })
+        .unwrap();
+
+    let mdl = builder.build().unwrap();
+    let out = mdl.solve(&options::Options::default()).unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    assert_eq!(out.objective(), Some(&rat(41, 2)));
+    let sol = out.solution().unwrap();
+    assert_eq!(sol.int_value(a), Some(2));
+    assert_eq!(sol.int_value(b), Some(1));
+    assert_eq!(sol.int_value(c), Some(1));
+    assert_eq!(sol.int_value(d), Some(1));
+    assert_eq!(sol.value(c_var), Some(&rat(1, 4)));
+    assert_eq!(
+        check::check_model(&mdl, sol, check::CheckMode::Integral).unwrap(),
+        vec![rat(41, 2)]
+    );
 }

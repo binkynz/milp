@@ -351,7 +351,7 @@ fn fractional_continuous_optimum_and_offset() {
         let rat: num_rational::BigRational = out.objective().unwrap().into();
         assert_eq!(rat, num_rational::BigRational::new(23.into(), 2.into()));
         let exact_rat: exact::Rational = rat.clone().into();
-        assert_eq!(exact_rat.as_ratio(), Some((23, 2)));
+        assert_eq!(exact_rat.as_i128_ratio(), Some((23, 2)));
         let back: num_rational::BigRational = exact_rat.into();
         assert_eq!(back, rat);
     }
@@ -444,8 +444,8 @@ fn end_to_end_implied_integer_and_chained_substituted_equalities() {
     let s_v = sol.int_value(s).unwrap();
     assert_eq!(t_v, 2 * x_v + 2 * y_v);
     assert_eq!(s_v, t_v + x_v - 1);
-    let (z_num, z_den) = sol.value(z).unwrap().as_ratio().unwrap();
-    let (u_num, u_den) = sol.value(u).unwrap().as_ratio().unwrap();
+    let (z_num, z_den) = sol.value(z).unwrap().as_i128_ratio().unwrap();
+    let (u_num, u_den) = sol.value(u).unwrap().as_i128_ratio().unwrap();
     assert_eq!(u_num * z_den, (3 * z_num + s_v * z_den) * u_den);
 }
 
@@ -647,4 +647,215 @@ fn scalar_integer_literal_inference_works_with_empty_and_non_empty_iterators() {
         .unwrap();
     assert_eq!(out2.status(), solve::Status::Optimal);
     assert_eq!(out2.objective(), Some(&exact::Rational::from(7)));
+}
+
+#[test]
+fn fractional_continuous_bounds_constraints_indicators_check_and_ray() {
+    let dec = |s: &str| exact::Decimal::from_str(s).unwrap();
+    let rat = |n: i128, d: i128| exact::Rational::new(n, d).unwrap();
+
+    // Mixed MILP exercising all four continuous bound shapes with Decimal & Rational:
+    //   a in [0.5, 2.5] (Decimal between)
+    //   b >= 1/3        (Rational at_least)
+    //   c <= 2.25       (Decimal at_most)
+    //   f == 3/4        (Rational fixed)
+    //   z binary indicator
+    let mut builder = model::Builder::new();
+    let z = builder.add_binary().unwrap();
+    let a = builder.add_continuous(dec("0.5"), dec("2.5")).unwrap();
+    let b = builder
+        .add_var(
+            model::Bounds::at_least(rat(1, 3)).unwrap(),
+            model::VarKind::Continuous,
+        )
+        .unwrap();
+    let c = builder
+        .add_var(
+            model::Bounds::at_most(dec("2.25")).unwrap(),
+            model::VarKind::Continuous,
+        )
+        .unwrap();
+    let f = builder
+        .add_var(
+            model::Bounds::fixed(rat(3, 4)).unwrap(),
+            model::VarKind::Continuous,
+        )
+        .unwrap();
+
+    // r0: a + b - c <= 1.0  (checks b - c <= 1 - a, preventing unboundedness of b)
+    builder.add_le([(a, 1), (b, 1), (c, -1)], 1).unwrap();
+    // r1: 0.5*a + 0.25*c + f >= 1.5
+    builder
+        .add_ge(
+            [(a, dec("0.5")), (c, dec("0.25")), (f, dec("1.0"))],
+            dec("1.5"),
+        )
+        .unwrap();
+    // Indicator: z == 1 => a >= 1.75 (Decimal)
+    builder
+        .add_indicator(
+            z,
+            model::ActiveOn::One,
+            [(a, dec("1.0"))],
+            model::LinearRange::ge(dec("1.75")),
+        )
+        .unwrap();
+    // Indicator: z == 0 => c <= 1.25 (Rational)
+    builder
+        .add_indicator(
+            z,
+            model::ActiveOn::Zero,
+            [(c, rat(1, 1))],
+            model::LinearRange::le(rat(5, 4)),
+        )
+        .unwrap();
+
+    // Maximize 2*a - 3*b + 4*c + 5*z + f
+    // If z=1: a in [1.75, 2.5], c <= 2.25, b >= max(1/3), a+b-c <= 1 => b <= 1 + c - a.
+    //   To maximize 2*a - 3*b + 4*c: minimize b (= 1/3), so a - c <= 2/3.
+    //   With c = 2.25, a = 2.5 (2.5 - 2.25 = 0.25 <= 2/3), b = 1/3, f = 3/4, z = 1:
+    //   r1: 0.5*2.5 + 0.25*2.25 + 0.75 = 1.25 + 0.5625 + 0.75 = 2.5625 >= 1.5!
+    //   obj = 2*(5/2) - 3*(1/3) + 4*(9/4) + 5*1 + 3/4 = 5 - 1 + 9 + 5 + 3/4 = 75/4.
+    builder
+        .set_objective(
+            model::Sense::Maximize,
+            [(a, 2), (b, -3), (c, 4), (z, 5), (f, 1)],
+        )
+        .unwrap();
+
+    let mdl = builder.build().unwrap();
+    let out = mdl.solve(&options::Options::default()).unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    assert_eq!(out.objective(), Some(&rat(75, 4)));
+    let sol = out.solution().unwrap();
+    assert_eq!(sol.int_value(z), Some(1));
+    assert_eq!(sol.value(a), Some(&rat(5, 2)));
+    assert_eq!(sol.value(b), Some(&rat(1, 3)));
+    assert_eq!(sol.value(c), Some(&rat(9, 4)));
+    assert_eq!(sol.value(f), Some(&rat(3, 4)));
+
+    let checked = check::check_model(&mdl, sol, check::CheckMode::Integral).unwrap();
+    assert_eq!(checked, vec![rat(75, 4)]);
+
+    // Valid fractional check_point succeeds and matches exact objective; out-of-bounds reports unscaled bound.
+    let valid_pt = [
+        exact::Rational::from(1),
+        rat(5, 2),
+        rat(1, 3),
+        rat(9, 4),
+        rat(3, 4),
+    ];
+    assert_eq!(
+        check::check_point(&mdl, &valid_pt, check::CheckMode::Integral),
+        Ok(vec![rat(75, 4)])
+    );
+    let bad_f_pt = [
+        exact::Rational::from(1),
+        rat(5, 2),
+        rat(1, 3),
+        rat(9, 4),
+        rat(1, 2),
+    ];
+    match check::check_point(&mdl, &bad_f_pt, check::CheckMode::Integral).unwrap_err() {
+        check::Violation::ColumnLower(m) => {
+            assert_eq!(m.column, 4);
+            assert_eq!(m.value, rat(1, 2));
+            assert_eq!(m.bound, rat(3, 4));
+        }
+        other => panic!("expected ColumnLower for fixed f, got {other:?}"),
+    }
+
+    // Unbounded continuous model with fractional lower bounds returns an exact unscaled solve::Ray.
+    let mut b_ray = model::Builder::new();
+    let rx = b_ray
+        .add_var(
+            model::Bounds::at_least(dec("0.5")).unwrap(),
+            model::VarKind::Continuous,
+        )
+        .unwrap();
+    let ry = b_ray
+        .add_var(
+            model::Bounds::at_least(rat(1, 3)).unwrap(),
+            model::VarKind::Continuous,
+        )
+        .unwrap();
+    b_ray.add_eq([(rx, 1), (ry, -3)], 0).unwrap();
+    b_ray
+        .set_objective(model::Sense::Maximize, [(rx, 1), (ry, 2)])
+        .unwrap();
+    let out_ray = b_ray
+        .build()
+        .unwrap()
+        .solve(&options::Options::default())
+        .unwrap();
+    assert_eq!(out_ray.status(), solve::Status::Unbounded);
+    let ray = out_ray.ray().unwrap();
+    assert_eq!(ray.get(rx), Some(3));
+    assert_eq!(ray.get(ry), Some(1));
+    assert_eq!(ray.iter().collect::<Vec<_>>(), vec![(rx, 3), (ry, 1)]);
+}
+
+#[test]
+fn integer_fractional_bounds_tighten_inward_and_reject_empty_interval() {
+    let dec = |s: &str| exact::Decimal::from_str(s).unwrap();
+    let rat = |n: i128, d: i128| exact::Rational::new(n, d).unwrap();
+
+    // [0.5, 2.75] on VarKind::Integer tightens to [1, 2] for both Decimal and Rational.
+    for (sense, expected) in [(model::Sense::Minimize, 1), (model::Sense::Maximize, 2)] {
+        let mut bd = model::Builder::new();
+        let kd = bd
+            .add_var(
+                model::Bounds::between(dec("0.5"), dec("2.75")).unwrap(),
+                model::VarKind::Integer,
+            )
+            .unwrap();
+        bd.set_objective(sense, [(kd, 1)]).unwrap();
+        let mdl_d = bd.build().unwrap();
+        let out_d = mdl_d.solve(&options::Options::default()).unwrap();
+        assert_eq!(out_d.status(), solve::Status::Optimal);
+        assert_eq!(out_d.objective(), Some(&exact::Rational::from(expected)));
+        let sol_d = out_d.solution().unwrap();
+        assert_eq!(sol_d.int_value(kd), Some(expected));
+        assert_eq!(
+            check::check_model(&mdl_d, sol_d, check::CheckMode::Integral).unwrap(),
+            vec![exact::Rational::from(expected)]
+        );
+
+        let mut br = model::Builder::new();
+        let kr = br
+            .add_var(
+                model::Bounds::between(rat(1, 2), rat(11, 4)).unwrap(),
+                model::VarKind::Integer,
+            )
+            .unwrap();
+        br.set_objective(sense, [(kr, 1)]).unwrap();
+        let mdl_r = br.build().unwrap();
+        let out_r = mdl_r.solve(&options::Options::default()).unwrap();
+        assert_eq!(out_r.status(), solve::Status::Optimal);
+        assert_eq!(out_r.objective(), Some(&exact::Rational::from(expected)));
+        let sol_r = out_r.solution().unwrap();
+        assert_eq!(sol_r.int_value(kr), Some(expected));
+        assert_eq!(
+            check::check_model(&mdl_r, sol_r, check::CheckMode::Integral).unwrap(),
+            vec![exact::Rational::from(expected)]
+        );
+    }
+
+    // [0.25, 0.75] on VarKind::Integer contains no integer and fails with CrossedRange.
+    let mut b_dec = model::Builder::new();
+    assert_eq!(
+        b_dec.add_var(
+            model::Bounds::between(dec("0.25"), dec("0.75")).unwrap(),
+            model::VarKind::Integer,
+        ),
+        Err(model::BuildError::Bounds(model::BoundsError::CrossedRange))
+    );
+    let mut b_rat = model::Builder::new();
+    assert_eq!(
+        b_rat.add_var(
+            model::Bounds::between(rat(1, 4), rat(3, 4)).unwrap(),
+            model::VarKind::Integer,
+        ),
+        Err(model::BuildError::Bounds(model::BoundsError::CrossedRange))
+    );
 }

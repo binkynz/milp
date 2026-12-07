@@ -61,6 +61,13 @@ pub(crate) fn solve_certified(
     if !mdl.lazy_specs().is_empty() {
         return Err(solve::SolveError::LazyUnsupportedInCertified);
     }
+    if let Some(rs) = mdl.rescale()
+        && !rs.is_identity()
+    {
+        return Err(solve::SolveError::IncompatibleOptions {
+            reason: "certified solving requires unscaled integer coordinates, objective coefficients, and offsets",
+        });
+    }
 
     let exec_core = opts.execution.to_core();
     let tree_mem =
@@ -173,8 +180,12 @@ fn run_standard(request: StandardRequest<'_, '_>) -> Result<solve::Outcome, solv
     let problem = if mdl.lazy_specs().is_empty() {
         Arc::clone(mdl.base_problem())
     } else {
-        let families =
-            lazy_adapter::FamilySpec::build_families(mdl.lazy_specs(), &fault, &internal_cancel);
+        let families = lazy_adapter::FamilySpec::build_families(
+            mdl.lazy_specs(),
+            mdl.rescale().cloned(),
+            &fault,
+            &internal_cancel,
+        );
         Arc::new(
             mdl.base_problem()
                 .as_ref()
@@ -190,6 +201,7 @@ fn run_standard(request: StandardRequest<'_, '_>) -> Result<solve::Outcome, solv
 
     let initial_incumbent = evaluate_warm_starts(
         &problem,
+        mdl.rescale().map(Arc::as_ref),
         warm_starts,
         opts.strategy.warm_start_policy,
         internal_cancel.as_atomic(),
@@ -378,6 +390,7 @@ fn check_lazy_fault(fault: &Arc<Mutex<Option<&'static str>>>) -> Result<(), solv
 
 fn evaluate_warm_starts(
     problem: &problem::MipProblem,
+    rescale: Option<&scale::Rescale>,
     warm_starts: &[solve::WarmStart],
     policy: options::WarmStartPolicy,
     cancel: &AtomicBool,
@@ -405,18 +418,37 @@ fn evaluate_warm_starts(
                     reason: "warm start references an unknown variable",
                 });
             };
+            let scaled_val = match rescale.and_then(|rs| rs.column_scales().get(var.index())) {
+                Some(col_scale) if col_scale.as_ratio_i128() != Some((1, 1)) => {
+                    let scale_i128 =
+                        col_scale
+                            .as_i128()
+                            .ok_or(solve::SolveError::InvalidWarmStart {
+                                reason: "warm start value overflowed scaled variable bounds",
+                            })?;
+                    let prod = i128::from(val).checked_mul(scale_i128).ok_or(
+                        solve::SolveError::InvalidWarmStart {
+                            reason: "warm start value overflowed scaled variable bounds",
+                        },
+                    )?;
+                    i64::try_from(prod).map_err(|_| solve::SolveError::InvalidWarmStart {
+                        reason: "warm start value overflowed scaled variable bounds",
+                    })?
+                }
+                _ => val,
+            };
             if let column::Side::Finite(lo) = col_model.lower()
-                && val < lo
+                && scaled_val < lo
             {
                 bounds_ok = false;
             }
             if let column::Side::Finite(hi) = col_model.upper()
-                && val > hi
+                && scaled_val > hi
             {
                 bounds_ok = false;
             }
             if let Some(slot) = values.get_mut(var.index()) {
-                *slot = val;
+                *slot = scaled_val;
             }
         }
 

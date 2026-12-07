@@ -10,7 +10,7 @@
 //! `support() ∪ owned()`, arithmetic overflow, or cuts returned by `check` that are not violated
 //! by the candidate point abort the solve fail-closed with [`crate::solve::SolveError::InvalidLazyCut`].
 
-use crate::model;
+use crate::{exact, model};
 
 /// Separation capability declared by a [`LazyFamily`].
 #[non_exhaustive]
@@ -182,6 +182,89 @@ impl LazyCut {
     ) -> Result<Self, model::BoundsError> {
         let range = model::Range::between(lower, upper)?;
         Ok(Self::new(terms, range))
+    }
+
+    /// Constructs a cut `sum(a_i * x_i) <= rhs` over any [`exact::Scalar`] (`i64`,
+    /// [`exact::Rational`], or [`exact::Decimal`]), clearing denominators into minimal coprime
+    /// integers.
+    pub fn try_le<T: exact::Scalar>(
+        terms: impl IntoIterator<Item = (model::Var, T)>,
+        rhs: T,
+    ) -> Result<Self, exact::ScalingError> {
+        Self::try_scalar_row(terms, None, Some(rhs))
+    }
+
+    /// Constructs a cut `sum(a_i * x_i) >= rhs` over any [`exact::Scalar`] (`i64`,
+    /// [`exact::Rational`], or [`exact::Decimal`]), clearing denominators into minimal coprime
+    /// integers.
+    pub fn try_ge<T: exact::Scalar>(
+        terms: impl IntoIterator<Item = (model::Var, T)>,
+        rhs: T,
+    ) -> Result<Self, exact::ScalingError> {
+        Self::try_scalar_row(terms, Some(rhs), None)
+    }
+
+    /// Constructs a cut `sum(a_i * x_i) == rhs` over any [`exact::Scalar`] (`i64`,
+    /// [`exact::Rational`], or [`exact::Decimal`]), clearing denominators into minimal coprime
+    /// integers.
+    pub fn try_eq<T: exact::Scalar>(
+        terms: impl IntoIterator<Item = (model::Var, T)>,
+        rhs: T,
+    ) -> Result<Self, exact::ScalingError> {
+        Self::try_scalar_row(terms, Some(rhs.clone()), Some(rhs))
+    }
+
+    /// Constructs a ranged cut `lower <= sum(a_i * x_i) <= upper` over any [`exact::Scalar`]
+    /// (`i64`, [`exact::Rational`], or [`exact::Decimal`]), clearing denominators into minimal
+    /// coprime integers.
+    ///
+    /// Fails with [`exact::ScalingError::CrossedRange`] if `lower > upper`.
+    pub fn try_between<T: exact::Scalar>(
+        terms: impl IntoIterator<Item = (model::Var, T)>,
+        lower: T,
+        upper: T,
+    ) -> Result<Self, exact::ScalingError> {
+        Self::try_scalar_row(terms, Some(lower), Some(upper))
+    }
+
+    fn try_scalar_row<T: exact::Scalar>(
+        terms: impl IntoIterator<Item = (model::Var, T)>,
+        lower: Option<T>,
+        upper: Option<T>,
+    ) -> Result<Self, exact::ScalingError> {
+        match exact::collect_scalar_row(terms, lower, upper) {
+            exact::ScalarRow::Int {
+                terms,
+                lower,
+                upper,
+            } => {
+                let range = match (lower, upper) {
+                    (Some(lo), Some(hi)) => model::Range::between(lo, hi)
+                        .map_err(|_| exact::ScalingError::CrossedRange)?,
+                    (Some(lo), None) => model::Range::at_least(lo),
+                    (None, Some(hi)) => model::Range::at_most(hi),
+                    (None, None) => return Err(exact::ScalingError::CrossedRange),
+                };
+
+                Ok(Self::new(terms, range))
+            }
+            exact::ScalarRow::Rational {
+                terms,
+                lower,
+                upper,
+            } => {
+                let scaled = exact::scale_rational_row(terms, lower, upper)?;
+                let range = match (scaled.lower, scaled.upper) {
+                    (Some(lo), Some(hi)) => model::Range::between(lo, hi)
+                        .map_err(|_| exact::ScalingError::CrossedRange)?,
+                    (Some(lo), None) => model::Range::at_least(lo),
+                    (None, Some(hi)) => model::Range::at_most(hi),
+                    (None, None) => return Err(exact::ScalingError::CrossedRange),
+                };
+
+                Ok(Self::new(scaled.terms, range))
+            }
+        }
     }
 
     /// Returns the raw linear terms of this cut.

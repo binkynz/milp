@@ -416,7 +416,7 @@ fn write_solution_file(
 }
 
 fn facade_to_core_rational(val: &exact::Rational) -> Result<number::Rational, crate::CliError> {
-    if let Some((num, den)) = val.as_ratio() {
+    if let Some((num, den)) = val.as_i128_ratio() {
         return number::Rational::new(num, den)
             .map_err(|e| crate::CliError::Solution(format!("converting rational {val}: {e}")));
     }

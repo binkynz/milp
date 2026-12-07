@@ -64,7 +64,11 @@ impl model::Builder {
             }
         }
 
-        let needs_rescale = self.levels.iter().any(|lvl| lvl.scale.is_some());
+        let needs_rescale = self.levels.iter().any(|lvl| lvl.scale.is_some())
+            || self
+                .vars
+                .iter()
+                .any(|var| var.col_scale.as_ratio_i128() != Some((1, 1)));
         let mut obj_rescales = if needs_rescale {
             Vec::with_capacity(self.levels.len())
         } else {
@@ -212,8 +216,19 @@ impl model::Builder {
         }
 
         let rescale = if needs_rescale {
-            let column_scales = vec![number::Rational::one(); self.vars.len()];
+            let column_scales = self.vars.iter().map(|var| var.col_scale.clone()).collect();
             Some(Arc::new(scale::Rescale::new(column_scales, obj_rescales)))
+        } else {
+            None
+        };
+        let row_scales = if self
+            .rows
+            .iter()
+            .any(|row| row.row_scale.as_ratio_i128() != Some((1, 1)))
+        {
+            Some(Arc::new(
+                self.rows.iter().map(|row| row.row_scale.clone()).collect(),
+            ))
         } else {
             None
         };
@@ -226,6 +241,7 @@ impl model::Builder {
             names,
             lazy_specs,
             rescale,
+            row_scales,
         ))
     }
 

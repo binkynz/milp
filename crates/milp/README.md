@@ -34,11 +34,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Pure linear programs automatically dispatch straight to the exact bounded-variable dual simplex
 engine (`milp-simplex`) with zero branch-and-bound overhead. Both `milp::model::Builder` and
-`milp::lp` accept any `exact::Scalar` (`i64`, `exact::Rational`, or `exact::Decimal`) across linear
-rows, `LinearRange` indicators, objectives, and lexicographic levels, with fluent `Options` and
-`LevelOptions` (`UnsettledExactPolicy`), deterministic lazy constraints, independent exact rational
-checking, and caller-owned bounded `ThreadPool` parallel execution available through `milp::lp`,
-`milp::model`, `milp::lazy`, `milp::check`, and `milp::exec`.
+`milp::lp` accept any `exact::Scalar` (`i64`, `exact::Rational`, or `exact::Decimal`) across
+variable `Bounds`, linear rows, `LinearRange` indicators, objectives, lexicographic `HoldRule`
+tolerances, and `LazyCut` callbacks, with fluent `Options` and `LevelOptions`
+(`UnsettledExactPolicy`), deterministic lazy constraints, independent exact rational checking, and
+caller-owned bounded `ThreadPool` parallel execution available through `milp::lp`, `milp::model`,
+`milp::lazy`, `milp::check`, and `milp::exec`.
 
 ## CLI Quick Start
 

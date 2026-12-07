@@ -29,9 +29,9 @@ impl model::Builder {
     }
 
     /// Adds a variable with validated [`model::Bounds`] and [`model::VarKind`].
-    pub fn add_var(
+    pub fn add_var<T: exact::Scalar>(
         &mut self,
-        bounds: model::Bounds,
+        bounds: model::Bounds<T>,
         kind: model::VarKind,
     ) -> Result<model::Var, model::BuildError> {
         self.push_var(None, bounds, kind)
@@ -41,10 +41,10 @@ impl model::Builder {
     ///
     /// Rejects empty names, duplicate names, whitespace, and non-printable ASCII characters with
     /// [`model::BuildError::InvalidName`].
-    pub fn add_named_var(
+    pub fn add_named_var<T: exact::Scalar>(
         &mut self,
         name: impl Into<String>,
-        bounds: model::Bounds,
+        bounds: model::Bounds<T>,
         kind: model::VarKind,
     ) -> Result<model::Var, model::BuildError> {
         let name = name.into();
@@ -66,13 +66,16 @@ impl model::Builder {
                 reason: "name must contain only printable ASCII characters",
             });
         }
-        if !self.used_names.insert(name.clone()) {
+        if self.used_names.contains(&name) {
             return Err(model::BuildError::InvalidName {
                 reason: "variable name must be unique",
             });
         }
 
-        self.push_var(Some(name), bounds, kind)
+        let var = self.push_var(Some(name.clone()), bounds, kind)?;
+        self.used_names.insert(name);
+
+        Ok(var)
     }
 
     /// Adds a binary variable (`VarKind::Integer` on `[0, 1]`).
@@ -98,11 +101,12 @@ impl model::Builder {
         self.add_var(model::Bounds::free(), model::VarKind::Integer)
     }
 
-    /// Adds a continuous variable bounded on `[lower, upper]`.
-    pub fn add_continuous(
+    /// Adds a continuous variable bounded on `[lower, upper]` over any [`exact::Scalar`] (`i64`,
+    /// [`exact::Rational`], or [`exact::Decimal`]).
+    pub fn add_continuous<T: exact::Scalar>(
         &mut self,
-        lower: i64,
-        upper: i64,
+        lower: T,
+        upper: T,
     ) -> Result<model::Var, model::BuildError> {
         self.add_var(
             model::Bounds::between(lower, upper)?,
@@ -126,14 +130,29 @@ impl model::Builder {
         terms: impl IntoIterator<Item = (model::Var, i64)>,
         range: model::Range,
     ) -> Result<model::Constraint, model::BuildError> {
-        let summed = self.sum_terms(terms)?;
+        let raw: Vec<(model::Var, i64)> = terms.into_iter().collect();
+        let mut needs_col_scale = false;
+        for &(var, _) in &raw {
+            let info = self.var_info(var)?;
+            if info.col_scale.as_ratio_i128() != Some((1, 1)) {
+                needs_col_scale = true;
+            }
+        }
+        if needs_col_scale {
+            let rat_terms = raw.into_iter().map(|(v, c)| (v, exact::Rational::from(c)));
+            let lower = range.lower().map(exact::Rational::from);
+            let upper = range.upper().map(exact::Rational::from);
+            return self.add_scaled_rational_row(rat_terms, lower, upper);
+        }
+
+        let summed = self.sum_terms(raw)?;
         let domain_range = range.to_domain().ok_or_else(|| {
             model::BuildError::Invariant(solve::InvariantError::new(invariant::Error::new(
                 &"milp::model::row_range",
             )))
         })?;
 
-        self.push_row(summed, domain_range, None)
+        self.push_row(summed, domain_range, None, number::Rational::one())
     }
 
     /// Adds a linear inequality `sum(a_i * x_i) <= rhs` over any [`exact::Scalar`] (`i64`,
@@ -204,17 +223,58 @@ impl model::Builder {
         let inequalities = match exact::collect_scalar_indicator(terms, constraint) {
             exact::ScalarIndicator::Int { terms, constraint } => {
                 let summed = self.sum_terms(terms)?;
-                let int_terms: Vec<(model::Var, i64)> = summed
-                    .into_iter()
-                    .map(|(id, c)| (model::Var::from_column(id), c))
-                    .collect();
-                Self::int_indicator_inequalities(int_terms, constraint)?
+                let mut needs_col_scale = false;
+                for &(id, _) in &summed {
+                    let info = self.var_info(model::Var::from_column(id))?;
+                    if info.col_scale.as_ratio_i128() != Some((1, 1)) {
+                        needs_col_scale = true;
+                        break;
+                    }
+                }
+                if needs_col_scale {
+                    let mut scaled_terms = Vec::with_capacity(summed.len());
+                    for (id, c) in summed {
+                        let var = model::Var::from_column(id);
+                        let info = self.var_info(var)?;
+                        let coeff =
+                            Self::divide_by_col_scale(exact::Rational::from(c), &info.col_scale)?;
+                        scaled_terms.push((var, coeff));
+                    }
+                    let rat_constraint = match constraint {
+                        model::LinearRange::Le(v) => {
+                            model::LinearRange::Le(exact::Rational::from(v))
+                        }
+                        model::LinearRange::Ge(v) => {
+                            model::LinearRange::Ge(exact::Rational::from(v))
+                        }
+                        model::LinearRange::Eq(v) => {
+                            model::LinearRange::Eq(exact::Rational::from(v))
+                        }
+                        model::LinearRange::Range { lower, upper } => {
+                            if lower > upper {
+                                return Err(model::BoundsError::Crossed { lower, upper }.into());
+                            }
+                            model::LinearRange::Range {
+                                lower: exact::Rational::from(lower),
+                                upper: exact::Rational::from(upper),
+                            }
+                        }
+                    };
+                    Self::rational_indicator_inequalities(scaled_terms, rat_constraint)?
+                } else {
+                    let int_terms: Vec<(model::Var, i64)> = summed
+                        .into_iter()
+                        .map(|(id, c)| (model::Var::from_column(id), c))
+                        .collect();
+                    Self::int_indicator_inequalities(int_terms, constraint)?
+                }
             }
             exact::ScalarIndicator::Rational { terms, constraint } => {
                 let mut checked = Vec::with_capacity(terms.len());
                 for (var, coeff) in terms {
-                    self.var_info(var)?;
-                    checked.push((var, coeff));
+                    let info = self.var_info(var)?;
+                    let scaled_coeff = Self::divide_by_col_scale(coeff, &info.col_scale)?;
+                    checked.push((var, scaled_coeff));
                 }
                 Self::rational_indicator_inequalities(checked, constraint)?
             }
@@ -361,7 +421,13 @@ impl model::Builder {
     ) -> Result<Vec<model::Constraint>, model::BuildError> {
         let mut prepared = Vec::with_capacity(inequalities.len());
         for ineq in inequalities {
-            prepared.push(self.prepare_indicator(literal, active_on, &ineq.terms, ineq.rhs)?);
+            prepared.push(self.prepare_indicator(
+                literal,
+                active_on,
+                &ineq.terms,
+                ineq.rhs,
+                ineq.row_scale,
+            )?);
         }
         let extra = prepared.len().saturating_sub(1);
         if u32::try_from(self.rows.len().saturating_add(extra)).is_err() {
@@ -372,7 +438,7 @@ impl model::Builder {
 
         let mut handles = Vec::with_capacity(prepared.len());
         for row in prepared {
-            handles.push(self.push_row(row.terms, row.range, row.indicator)?);
+            handles.push(self.push_row(row.terms, row.range, row.indicator, row.row_scale)?);
         }
 
         Ok(handles)
@@ -382,19 +448,38 @@ impl model::Builder {
         terms: Vec<(model::Var, i64)>,
         constraint: model::LinearRange<i64>,
     ) -> Result<Vec<IndicatorInequality>, model::BuildError> {
+        let one = number::Rational::one();
         match constraint {
-            model::LinearRange::Le(upper) => Ok(vec![IndicatorInequality { terms, rhs: upper }]),
-            model::LinearRange::Ge(lower) => Ok(vec![Self::negate_inequality(terms, lower)?]),
+            model::LinearRange::Le(upper) => Ok(vec![IndicatorInequality {
+                terms,
+                rhs: upper,
+                row_scale: one,
+            }]),
+            model::LinearRange::Ge(lower) => Ok(vec![Self::negate_inequality(terms, lower, one)?]),
             model::LinearRange::Eq(rhs) => {
-                let ge = Self::negate_inequality(terms.clone(), rhs)?;
-                Ok(vec![IndicatorInequality { terms, rhs }, ge])
+                let ge = Self::negate_inequality(terms.clone(), rhs, one.clone())?;
+                Ok(vec![
+                    IndicatorInequality {
+                        terms,
+                        rhs,
+                        row_scale: one,
+                    },
+                    ge,
+                ])
             }
             model::LinearRange::Range { lower, upper } => {
                 if lower > upper {
                     return Err(model::BoundsError::Crossed { lower, upper }.into());
                 }
-                let ge = Self::negate_inequality(terms.clone(), lower)?;
-                Ok(vec![IndicatorInequality { terms, rhs: upper }, ge])
+                let ge = Self::negate_inequality(terms.clone(), lower, one.clone())?;
+                Ok(vec![
+                    IndicatorInequality {
+                        terms,
+                        rhs: upper,
+                        row_scale: one,
+                    },
+                    ge,
+                ])
             }
         }
     }
@@ -425,6 +510,7 @@ impl model::Builder {
     fn negate_inequality(
         terms: Vec<(model::Var, i64)>,
         rhs: i64,
+        row_scale: number::Rational,
     ) -> Result<IndicatorInequality, model::BuildError> {
         let neg_rhs = rhs.checked_neg().ok_or(model::BuildError::Overflow)?;
         let neg_terms = terms
@@ -439,6 +525,7 @@ impl model::Builder {
         Ok(IndicatorInequality {
             terms: neg_terms,
             rhs: neg_rhs,
+            row_scale,
         })
     }
 
@@ -448,6 +535,7 @@ impl model::Builder {
         active_on: model::ActiveOn,
         terms: &[(model::Var, i64)],
         rhs_val: i64,
+        row_scale: number::Rational,
     ) -> Result<model::PendingRow, model::BuildError> {
         let lit_var = self.var_info(literal)?;
         let is_binary = lit_var.kind == model::VarKind::Integer
@@ -499,6 +587,7 @@ impl model::Builder {
                 terms: mapped,
                 range: domain::Range::AtMost(rhs_val),
                 indicator: None,
+                row_scale,
             });
         }
 
@@ -542,6 +631,7 @@ impl model::Builder {
             terms: summed,
             range,
             indicator,
+            row_scale,
         })
     }
 
@@ -549,7 +639,7 @@ impl model::Builder {
         terms: Vec<(model::Var, exact::Rational)>,
         upper: exact::Rational,
     ) -> Result<IndicatorInequality, model::BuildError> {
-        let scaled = exact::scale_rational_row(terms, None, Some(upper))?;
+        let (scaled, row_scale) = exact::scale_rational_row_with_scale(terms, None, Some(upper))?;
         let rhs = scaled.upper.ok_or_else(|| {
             model::BuildError::Invariant(solve::InvariantError::new(invariant::Error::new(
                 &"milp::model::indicator_le_range",
@@ -559,6 +649,7 @@ impl model::Builder {
         Ok(IndicatorInequality {
             terms: scaled.terms,
             rhs,
+            row_scale,
         })
     }
 
@@ -566,14 +657,14 @@ impl model::Builder {
         terms: Vec<(model::Var, exact::Rational)>,
         lower: exact::Rational,
     ) -> Result<IndicatorInequality, model::BuildError> {
-        let scaled = exact::scale_rational_row(terms, Some(lower), None)?;
+        let (scaled, row_scale) = exact::scale_rational_row_with_scale(terms, Some(lower), None)?;
         let rhs_lo = scaled.lower.ok_or_else(|| {
             model::BuildError::Invariant(solve::InvariantError::new(invariant::Error::new(
                 &"milp::model::indicator_ge_range",
             )))
         })?;
 
-        Self::negate_inequality(scaled.terms, rhs_lo)
+        Self::negate_inequality(scaled.terms, rhs_lo, row_scale)
     }
 
     fn add_scalar_row<T: exact::Scalar>(
@@ -617,10 +708,11 @@ impl model::Builder {
     ) -> Result<model::Constraint, model::BuildError> {
         let mut checked = Vec::new();
         for (var, coeff) in terms {
-            self.var_info(var)?;
-            checked.push((var, coeff));
+            let info = self.var_info(var)?;
+            let scaled_coeff = Self::divide_by_col_scale(coeff, &info.col_scale)?;
+            checked.push((var, scaled_coeff));
         }
-        let scaled = exact::scale_rational_row(checked, lower, upper)?;
+        let (scaled, row_scale) = exact::scale_rational_row_with_scale(checked, lower, upper)?;
         let range = match (scaled.lower, scaled.upper) {
             (Some(lo), Some(hi)) => model::Range::between(lo, hi)?,
             (Some(lo), None) => model::Range::at_least(lo),
@@ -631,19 +723,41 @@ impl model::Builder {
                 )));
             }
         };
+        let domain_range = range.to_domain().ok_or_else(|| {
+            model::BuildError::Invariant(solve::InvariantError::new(invariant::Error::new(
+                &"milp::model::scaled_row_domain",
+            )))
+        })?;
+        let mapped: Vec<(column::Id, i64)> = scaled
+            .terms
+            .into_iter()
+            .map(|(v, c)| (v.to_column(), c))
+            .collect();
 
-        self.add_row(scaled.terms, range)
+        self.push_row(mapped, domain_range, None, row_scale)
     }
 
-    fn push_var(
+    fn push_var<T: exact::Scalar>(
         &mut self,
         name: Option<String>,
-        bounds: model::Bounds,
+        bounds: model::Bounds<T>,
         kind: model::VarKind,
     ) -> Result<model::Var, model::BuildError> {
+        let (scaled_bounds, col_scale) =
+            exact::scale_column_bounds(bounds, kind).map_err(|err| match err {
+                exact::ColumnBoundsError::Bounds(b) => model::BuildError::Bounds(b),
+                exact::ColumnBoundsError::Overflow => {
+                    model::BuildError::Scaling(exact::ScalingError::Overflow)
+                }
+            })?;
         let slot = u32::try_from(self.vars.len())
             .map_err(|_| model::BuildError::TooManyItems { kind: "variables" })?;
-        self.vars.push(model::PendingVar { bounds, kind, name });
+        self.vars.push(model::PendingVar {
+            bounds: scaled_bounds,
+            kind,
+            col_scale,
+            name,
+        });
 
         Ok(model::Var::from_slot(slot))
     }
@@ -653,6 +767,7 @@ impl model::Builder {
         terms: Vec<(column::Id, i64)>,
         range: domain::Range,
         indicator: Option<model::NativeIndicator>,
+        row_scale: number::Rational,
     ) -> Result<model::Constraint, model::BuildError> {
         for &(_, coeff) in &terms {
             Self::check_coefficient(coeff)?;
@@ -664,6 +779,7 @@ impl model::Builder {
             terms,
             range,
             indicator,
+            row_scale,
         });
 
         Ok(model::Constraint::from_slot(slot))
@@ -678,7 +794,22 @@ impl model::Builder {
     ) -> Result<model::LevelId, model::BuildError> {
         match exact::collect_scalar_level(terms, offset) {
             exact::ScalarLevel::Int { terms, offset } => {
-                self.push_level(sense, terms, offset, hold)
+                let mut needs_col_scale = false;
+                for &(var, _) in &terms {
+                    let info = self.var_info(var)?;
+                    if info.col_scale.as_ratio_i128() != Some((1, 1)) {
+                        needs_col_scale = true;
+                    }
+                }
+                if needs_col_scale {
+                    let rat_terms = terms
+                        .into_iter()
+                        .map(|(v, c)| (v, exact::Rational::from(c)))
+                        .collect();
+                    self.push_rational_level(sense, rat_terms, exact::Rational::from(offset), hold)
+                } else {
+                    self.push_level(sense, terms, offset, hold)
+                }
             }
             exact::ScalarLevel::Rational { terms, offset } => {
                 self.push_rational_level(sense, terms, offset, hold)
@@ -695,8 +826,9 @@ impl model::Builder {
     ) -> Result<model::LevelId, model::BuildError> {
         let mut checked = Vec::with_capacity(terms.len());
         for (var, coeff) in terms {
-            self.var_info(var)?;
-            checked.push((var, coeff));
+            let info = self.var_info(var)?;
+            let scaled_coeff = Self::divide_by_col_scale(coeff, &info.col_scale)?;
+            checked.push((var, scaled_coeff));
         }
 
         let scaled = exact::scale_rational_level(checked, offset)?;
@@ -774,6 +906,19 @@ impl model::Builder {
         Ok(())
     }
 
+    fn divide_by_col_scale(
+        coeff: exact::Rational,
+        col_scale: &number::Rational,
+    ) -> Result<exact::Rational, model::BuildError> {
+        if col_scale.as_ratio_i128() == Some((1, 1)) {
+            return Ok(coeff);
+        }
+
+        coeff
+            .checked_div(&exact::Rational::from_number(col_scale.clone()))
+            .ok_or(model::BuildError::Overflow)
+    }
+
     fn var_info(&self, var: model::Var) -> Result<&model::PendingVar, model::BuildError> {
         self.vars
             .get(var.index())
@@ -798,4 +943,5 @@ impl model::Builder {
 struct IndicatorInequality {
     terms: Vec<(model::Var, i64)>,
     rhs: i64,
+    row_scale: number::Rational,
 }

@@ -239,6 +239,7 @@ pub struct Model {
     names: Vec<Option<String>>,
     lazy_specs: Vec<lazy_adapter::FamilySpec>,
     rescale: Option<Arc<scale::Rescale>>,
+    row_scales: Option<Arc<Vec<number::Rational>>>,
 }
 
 impl fmt::Debug for Model {
@@ -262,6 +263,7 @@ impl Model {
         names: Vec<Option<String>>,
         lazy_specs: Vec<lazy_adapter::FamilySpec>,
         rescale: Option<Arc<scale::Rescale>>,
+        row_scales: Option<Arc<Vec<number::Rational>>>,
     ) -> Self {
         Self {
             problem,
@@ -270,6 +272,7 @@ impl Model {
             names,
             lazy_specs,
             rescale,
+            row_scales,
         }
     }
 
@@ -322,8 +325,7 @@ impl Model {
     ///
     /// Map handles from this model with [`lp::Solver::var_for`] and [`lp::Solver::row_for`].
     /// Fails with [`lp::Error::NotPureLp`] if the model contains integer variables, indicator
-    /// constraints, lazy families, multiple objective levels, or scaled fractional objective
-    /// coefficients/offset.
+    /// constraints, lazy families, or multiple objective levels.
     pub fn to_lp_solver(&self) -> Result<lp::Solver, lp::Error> {
         lp::Solver::from_model(self)
     }
@@ -331,8 +333,7 @@ impl Model {
     /// Consumes a pure single-level LP [`Model`] into a warm-started incremental [`lp::Solver`].
     ///
     /// Fails with [`lp::Error::NotPureLp`] if the model contains integer variables, indicator
-    /// constraints, lazy families, multiple objective levels, or scaled fractional objective
-    /// coefficients/offset.
+    /// constraints, lazy families, or multiple objective levels.
     pub fn into_lp_solver(self) -> Result<lp::Solver, lp::Error> {
         self.to_lp_solver()
     }
@@ -383,7 +384,8 @@ impl Model {
     /// Supports both single-worker inline execution and deterministic parallel execution via
     /// [`options::CertifiedOptions::execution`]. Fails fast with
     /// [`solve::SolveError::LazyUnsupportedInCertified`] if this model has any registered
-    /// [`crate::lazy::LazyFamily`].
+    /// [`crate::lazy::LazyFamily`], or [`solve::SolveError::IncompatibleOptions`] if the model
+    /// requires non-identity column or objective rescaling.
     pub fn solve_certified(
         &self,
         options: &options::CertifiedOptions,
@@ -429,11 +431,16 @@ impl Model {
     pub(crate) fn rescale(&self) -> Option<&Arc<scale::Rescale>> {
         self.rescale.as_ref()
     }
+
+    pub(crate) fn row_scales(&self) -> Option<&[number::Rational]> {
+        self.row_scales.as_deref().map(Vec::as_slice)
+    }
 }
 
 pub(super) struct PendingVar {
     pub(super) bounds: Bounds,
     pub(super) kind: VarKind,
+    pub(super) col_scale: number::Rational,
     pub(super) name: Option<String>,
 }
 
@@ -447,6 +454,7 @@ pub(super) struct PendingRow {
     pub(super) terms: Vec<(core_column::Id, i64)>,
     pub(super) range: domain::Range,
     pub(super) indicator: Option<NativeIndicator>,
+    pub(super) row_scale: number::Rational,
 }
 
 pub(super) struct LevelScale {
