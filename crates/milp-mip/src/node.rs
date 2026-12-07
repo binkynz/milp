@@ -51,7 +51,7 @@ use thiserror::Error;
 use milp_core::model::{column, level, row};
 use milp_core::row_origin;
 use milp_core::space::{lazy, point, validity};
-use milp_cuts::{cut, pool, round, settings as cut_settings};
+use milp_cuts::{cut, pool, round};
 use milp_exact::number;
 use milp_lp::{basis, node as lp_node, propagation, solver};
 
@@ -303,7 +303,7 @@ where
     }
 
     if let Some(snap) = &node.payload.basis {
-        let _ = worker.relaxation.node_lp.load_basis(snap);
+        let _ = worker.relaxation.node_lp.load_basis_or_adapt(snap);
     }
 
     let lp_cutoff = spec
@@ -329,18 +329,18 @@ where
             .clock
             .spent_raw()
             .saturating_sub(epoch_start_raw);
-        let within_slice = spec.limits.slice_mode == SliceMode::Whole
-            || slice_elapsed < spec.cfg.control.work.slice.epoch_slice.get();
+        let slice_cap = match spec.shared.topology {
+            ExecutionTopology::Parallel => effective_lp_slice_cap(spec),
+            ExecutionTopology::SingleWorker => spec.cfg.control.work.slice.epoch_slice.get(),
+        };
+        let within_slice = spec.limits.slice_mode == SliceMode::Whole || slice_elapsed < slice_cap;
         if within_slice && let Some(pool) = tables.cut_pool.as_deref_mut() {
             let cut_before = worker.runtime.clock.spent_raw();
-            let mut cut_settings = spec
+            let cut_settings = spec
                 .cfg
                 .relaxation
                 .cuts
                 .to_cut_settings_with_families(spec.limits.effective_cut_families);
-            if spec.shared.topology == ExecutionTopology::Parallel {
-                cut_settings.cglp.stall_limit = cut_settings::Count::new(1);
-            }
             let round_req = round::RoundRequest::new(
                 spec.ctx.objective.active_level,
                 eval::node_validity(spec.ctx, node),

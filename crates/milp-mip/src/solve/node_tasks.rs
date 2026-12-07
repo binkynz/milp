@@ -1,11 +1,13 @@
 //! Worker-slot node processing and cut synchronization.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use milp_core::model::level;
-use milp_core::space::node as space_node;
+use milp_core::space::{node as space_node, validity};
 use milp_core::{clock, row_origin};
 use milp_cuts::{cut, pool};
+use milp_lp::node as lp_node;
 
 use crate::metrics;
 use crate::node::{self, conflict, spawn, state, store};
@@ -154,8 +156,11 @@ fn process_parallel_local_subtree(
     let mut local_clauses = (!view.snapshot.conflict_clauses.is_empty()
         && view.env.cfg.search.conflict.switches.clauses.is_on())
     .then(|| view.snapshot.conflict_clauses.clone());
-    let need_cut_pool = options.tree_cuts == schedule::TreeCutDirective::Separate
-        && view.env.cfg.relaxation.cuts.policy.enabled.is_on();
+    let cut_sched = &view.env.cfg.relaxation.cuts.schedule;
+    let need_cut_pool = view.env.cfg.relaxation.cuts.policy.enabled.is_on()
+        && !view.env.cfg.runtime.certified.is_on()
+        && cut_sched.node_rounds.get() > 0
+        && root_node.tree.depth <= cut_sched.node_max_depth.get();
     let mut local_cut_pool = need_cut_pool.then(|| view.cuts.pool.clone());
     let mut tables = NodeLoopTables {
         clauses: local_clauses.as_mut(),
@@ -178,6 +183,8 @@ fn process_parallel_local_subtree(
 
     let mut local_queue = vec![root_node];
     let mut local_nodes_run: usize = 0;
+    let mut deactivated_batch_cuts: BTreeMap<row_origin::RowRef, validity::Validity> =
+        BTreeMap::new();
     let mut accumulated_cuts = Vec::new();
     let mut dive_outcomes = Vec::new();
     let mut out_incumbent = None;
@@ -185,12 +192,57 @@ fn process_parallel_local_subtree(
     let mut root_paused: Option<(store::PausedTask, Option<store::NodeRecord>)> = None;
 
     while let Some(mut cur_node) = local_queue.pop() {
+        if local_nodes_run > 0 {
+            sync_subtree_node_cuts(
+                &mut slot.state.relaxation.node_lp,
+                view.env.ctx.objective.active_level,
+                &cur_node.tree.lineage,
+                &mut deactivated_batch_cuts,
+            );
+        }
         let cur_options = if local_nodes_run == 0 {
             options
         } else {
+            let pending_tree_cuts = slot
+                .state
+                .pending
+                .metrics
+                .work
+                .phase_raw
+                .get(metrics::Phase::TreeCuts.index())
+                .copied()
+                .unwrap_or(0);
+            let cum_tree_cuts = view
+                .snapshot
+                .metrics
+                .phase_raw(metrics::Phase::TreeCuts)
+                .saturating_add(pending_tree_cuts);
+            let cum_node_lp = view
+                .snapshot
+                .metrics
+                .node_lp_raw()
+                .saturating_add(slot.state.pending.metrics.work.node_lp_raw);
+            let lp_floor = view.env.cfg.search.heur.pace.lp_floor.get();
+            let total_processed = view
+                .snapshot
+                .metrics
+                .nodes_processed()
+                .saturating_add(u64::try_from(local_nodes_run).unwrap_or(u64::MAX));
+            let run_cuts = view.env.cfg.relaxation.cuts.policy.enabled.is_on()
+                && !view.env.cfg.runtime.certified.is_on()
+                && cut_sched.node_rounds.get() > 0
+                && cur_node.tree.depth <= cut_sched.node_max_depth.get()
+                && total_processed >= cut_sched.node_min_processed.get()
+                && cum_tree_cuts
+                    <= (cum_node_lp.max(lp_floor) / 2)
+                        .saturating_add(schedule::epoch::TREE_CUTS_WORK_FLOOR);
             schedule::NodeTaskOptions {
                 tree_heur: None,
-                tree_cuts: schedule::TreeCutDirective::Skip,
+                tree_cuts: if run_cuts {
+                    schedule::TreeCutDirective::Separate
+                } else {
+                    schedule::TreeCutDirective::Skip
+                },
                 ..options
             }
         };
@@ -464,7 +516,16 @@ fn execute_node_step_once(
         )
     }?;
 
-    cuts.local_cut_refs.extend(step_res.applied_cut_refs);
+    for rref in step_res.applied_cut_refs {
+        let is_newly_minted = match rref {
+            row_origin::RowRef::Local(_) => true,
+            row_origin::RowRef::Pool(pref) => view.cuts.pool.get(pref).is_none(),
+            row_origin::RowRef::Conflict(_) | _ => false,
+        };
+        if is_newly_minted {
+            cuts.local_cut_refs.insert(rref);
+        }
+    }
 
     let mut out_incumbent = None;
     let mut spawned_nodes = Vec::new();
@@ -675,4 +736,38 @@ pub(crate) fn sync_worker_cuts(
     slot.cuts.synced_cuts_rev = cuts_rev;
 
     Ok(())
+}
+
+pub(super) fn sync_subtree_node_cuts(
+    node_lp: &mut lp_node::NodeLp,
+    active_level: level::Id,
+    lineage: &space_node::Lineage,
+    deactivated_batch_cuts: &mut BTreeMap<row_origin::RowRef, validity::Validity>,
+) {
+    let mut to_deactivate = Vec::new();
+    for ac in node_lp.active_cuts_list() {
+        if !ac.validity.reach().holds_at(active_level) || !ac.validity.holds_along(lineage) {
+            to_deactivate.push(ac.row_ref);
+            deactivated_batch_cuts.insert(ac.row_ref, ac.validity);
+        }
+    }
+    if !to_deactivate.is_empty() {
+        let _ = node_lp.deactivate_cuts(&to_deactivate);
+    }
+
+    let mut to_reactivate = Vec::new();
+    for (&rref, &cut_validity) in deactivated_batch_cuts.iter() {
+        if cut_validity.reach().holds_at(active_level)
+            && cut_validity.holds_along(lineage)
+            && node_lp.is_cut_deactivated(rref) == Some(true)
+        {
+            to_reactivate.push(rref);
+        }
+    }
+    if !to_reactivate.is_empty() {
+        let _ = node_lp.reactivate_cuts(&to_reactivate);
+        for rref in to_reactivate {
+            deactivated_batch_cuts.remove(&rref);
+        }
+    }
 }

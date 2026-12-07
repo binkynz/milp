@@ -10,13 +10,13 @@ use milp_core::model::{
 use milp_core::space::{node as space_node, validity};
 use milp_core::{domain, invariant as core_invariant, row_origin};
 use milp_simplex::bound as simplex_bound;
-use milp_simplex::engine::{self as simplex_engine, cut as simplex_cut};
+use milp_simplex::engine::{self as simplex_engine, basis as simplex_basis, cut as simplex_cut};
 use milp_simplex::model::{
     self as simplex_model, builder as simplex_builder, column as simplex_column,
     objective as simplex_obj, row as simplex_row, term as simplex_term,
 };
 
-use crate::node::{cuts, solve};
+use crate::node::{cuts, solve, view};
 use crate::{basis, node, solver};
 
 /// Mapping from problem column, row, and objective identifiers to simplex engine identifiers.
@@ -534,6 +534,143 @@ impl node::NodeLp {
         Ok(())
     }
 
+    /// Loads `snapshot` via [`node::NodeLp::load_basis`] when lineage matches, or adapts its
+    /// structural column and base problem row statuses to warm-start across divergent cut sets.
+    pub fn load_basis_or_adapt(
+        &mut self,
+        snapshot: &basis::BasisSnapshot,
+    ) -> Result<(), node::NodeError> {
+        match self.load_basis(snapshot) {
+            Err(node::NodeError::Basis(
+                basis::BasisError::Foreign | basis::BasisError::TooManyRows { .. },
+            )) => {}
+            other => return other,
+        }
+
+        let model = self.runtime.engine.model();
+        let ncols = usize::try_from(model.columns()).map_err(|_| {
+            node::NodeError::Invariant(core_invariant::Error::new(&"milp_lp::node::adapt_ncols"))
+        })?;
+        let nrows = usize::try_from(model.rows()).map_err(|_| {
+            node::NodeError::Invariant(core_invariant::Error::new(&"milp_lp::node::adapt_nrows"))
+        })?;
+        let total = ncols.checked_add(nrows).ok_or_else(|| {
+            node::NodeError::Invariant(core_invariant::Error::new(&"milp_lp::node::adapt_total"))
+        })?;
+
+        let mut statuses = Vec::with_capacity(total);
+        statuses.resize(ncols, simplex_basis::Status::Lower);
+        statuses.resize(total, simplex_basis::Status::Basic);
+
+        for (&eng_col, &prob_col) in &self.model.engine_to_problem_col {
+            if let Ok(slot) = usize::try_from(eng_col.get())
+                && let Some(entry) = statuses.get_mut(slot)
+            {
+                *entry = snapshot
+                    .as_simplex()
+                    .status(eng_col)
+                    .unwrap_or_else(|| self.default_nonbasic_col_status(prob_col));
+            }
+        }
+
+        for &eng_row in self.model.engine_to_problem_row.keys() {
+            if let Some(status) = snapshot.as_simplex().row_status(eng_row)
+                && let Some(row_slot) = usize::try_from(eng_row.get())
+                    .ok()
+                    .and_then(|r| ncols.checked_add(r))
+                && let Some(entry) = statuses.get_mut(row_slot)
+            {
+                *entry = status;
+            }
+        }
+
+        let basic_count = statuses
+            .iter()
+            .filter(|&&status| status == simplex_basis::Status::Basic)
+            .count();
+
+        if basic_count > nrows {
+            let mut excess = basic_count.saturating_sub(nrows);
+            for (&eng_col, &prob_col) in &self.model.engine_to_problem_col {
+                if excess == 0 {
+                    break;
+                }
+                if let Ok(slot) = usize::try_from(eng_col.get())
+                    && let Some(entry) = statuses.get_mut(slot)
+                    && *entry == simplex_basis::Status::Basic
+                {
+                    *entry = self.default_nonbasic_col_status(prob_col);
+                    excess = excess.saturating_sub(1);
+                }
+            }
+            for (&eng_row, &prob_row) in &self.model.engine_to_problem_row {
+                if excess == 0 {
+                    break;
+                }
+                if let Some(row_slot) = usize::try_from(eng_row.get())
+                    .ok()
+                    .and_then(|r| ncols.checked_add(r))
+                    && let Some(entry) = statuses.get_mut(row_slot)
+                    && *entry == simplex_basis::Status::Basic
+                {
+                    *entry = self.default_nonbasic_row_status(prob_row);
+                    excess = excess.saturating_sub(1);
+                }
+            }
+            if excess > 0 {
+                for entry in statuses.iter_mut().skip(ncols) {
+                    if excess == 0 {
+                        break;
+                    }
+                    if *entry == simplex_basis::Status::Basic {
+                        *entry = simplex_basis::Status::Lower;
+                        excess = excess.saturating_sub(1);
+                    }
+                }
+            }
+        } else if basic_count < nrows {
+            let mut deficit = nrows.saturating_sub(basic_count);
+            for entry in statuses.iter_mut().skip(ncols) {
+                if deficit == 0 {
+                    break;
+                }
+                if *entry != simplex_basis::Status::Basic {
+                    *entry = simplex_basis::Status::Basic;
+                    deficit = deficit.saturating_sub(1);
+                }
+            }
+            for entry in statuses.iter_mut().take(ncols) {
+                if deficit == 0 {
+                    break;
+                }
+                if *entry != simplex_basis::Status::Basic {
+                    *entry = simplex_basis::Status::Basic;
+                    deficit = deficit.saturating_sub(1);
+                }
+            }
+        }
+
+        let adapted = basis::BasisSnapshot::from_simplex(
+            simplex_basis::Snapshot::from_statuses(model, &statuses)
+                .map_err(basis::BasisError::from_simplex)?,
+        );
+        self.runtime
+            .engine
+            .load(adapted.as_simplex())
+            .map_err(basis::BasisError::from_simplex)?;
+        self.runtime.loaded_basis = Some(adapted);
+
+        Ok(())
+    }
+
+    fn default_nonbasic_col_status(&self, col: model_col::Id) -> simplex_basis::Status {
+        nonbasic_status_for_sides(self.col_bound_sides(col))
+    }
+
+    fn default_nonbasic_row_status(&self, row: model_row::Id) -> simplex_basis::Status {
+        nonbasic_status_for_sides(self.row_bound_sides(row))
+    }
+
     /// Clears the cached loaded-basis pointer so the next [`node::NodeLp::load_basis`] reloads.
     pub fn forget_loaded_basis(&mut self) {
         self.runtime.loaded_basis = None;
@@ -595,14 +732,30 @@ impl node::NodeLp {
     }
 }
 
+fn nonbasic_status_for_sides(sides: Option<view::BoundSides>) -> simplex_basis::Status {
+    let lower_free_upper_finite = sides.is_some_and(|s| {
+        s.lower == view::SideAuthority::Steering && s.upper == view::SideAuthority::Exact
+    });
+    if lower_free_upper_finite {
+        simplex_basis::Status::Upper
+    } else {
+        simplex_basis::Status::Lower
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use milp_core::domain;
+    use std::sync::Arc;
+
     use milp_core::model::{builder, column, key, level, problem, row};
+    use milp_core::{clock, domain, row_origin};
+    use milp_exact::number;
     use milp_simplex::bound as simplex_bound;
+    use milp_simplex::engine::basis as simplex_basis;
     use milp_simplex::model::column as simplex_column;
 
     use crate::node::manage;
+    use crate::{basis, node, solver};
 
     fn paired(pairs: &[(u32, u32)]) -> problem::MipProblem {
         let mut built = builder::Builder::new();
@@ -746,5 +899,225 @@ mod tests {
             model.steering(simplex_bound::Target::Column(y)),
             Some(simplex_column::Steering::NONE)
         );
+    }
+
+    #[test]
+    fn load_basis_or_adapt_transfers_basis_across_independent_node_lps_with_divergent_cuts() {
+        let mut built = builder::Builder::new();
+        let x = built
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let y = built
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        built
+            .add_row(row::Row::at_least(
+                vec![(x, 1), (y, 1)],
+                4,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+        let obj = built.objective(vec![(x, 3), (y, 2)]).unwrap();
+        built
+            .level(level::Level::new(
+                obj,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+        let prob = Arc::new(built.build());
+
+        let mut lp1 = node::NodeLp::new(Arc::clone(&prob), solver::LpOptions::default()).unwrap();
+        let mut lp2 = node::NodeLp::new(Arc::clone(&prob), solver::LpOptions::default()).unwrap();
+
+        let cut1 = row_origin::RowRef::Pool(row_origin::PoolRef::new(0));
+        let cut2 = row_origin::RowRef::Pool(row_origin::PoolRef::new(1));
+        assert!(matches!(
+            lp1.append_cut(&[(x, 1), (y, 1)], 8, prob.validity(), cut1)
+                .unwrap(),
+            node::CutAppended::Applied(_)
+        ));
+        assert!(matches!(
+            lp2.append_cut(&[(x, 1), (y, 2)], 10, prob.validity(), cut2)
+                .unwrap(),
+            node::CutAppended::Applied(_)
+        ));
+
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let out1 = lp1
+            .solve_with_cancel(node::NodeSolveRequest::default(), &mut clk, None)
+            .unwrap();
+        let expected_bound = match out1 {
+            node::NodeOutcome::Optimal {
+                safe_bound: Some(b),
+                ..
+            } => b,
+            other => panic!("expected optimal lp1 outcome with safe bound, got {other:?}"),
+        };
+        assert_eq!(expected_bound, number::Rational::from(8));
+
+        let snap = lp1.save_basis(basis::WeightRetention::Keep);
+        assert_eq!(
+            lp2.load_basis(&snap),
+            Err(node::NodeError::Basis(basis::BasisError::Foreign))
+        );
+        lp2.load_basis_or_adapt(&snap).unwrap();
+
+        let out2 = lp2
+            .solve_with_cancel(node::NodeSolveRequest::default(), &mut clk, None)
+            .unwrap();
+        assert!(matches!(
+            out2,
+            node::NodeOutcome::Optimal {
+                safe_bound: Some(ref bound),
+                ..
+            } if *bound == expected_bound
+        ));
+    }
+
+    #[test]
+    fn load_basis_or_adapt_repairs_nonbasic_cut_excess_deterministically() {
+        let mut built = builder::Builder::new();
+        let x = built
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let y = built
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        built
+            .add_row(row::Row::at_most(
+                vec![(x, 1), (y, 1)],
+                10,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+        let obj = built.objective(vec![(x, -2), (y, -1)]).unwrap();
+        built
+            .level(level::Level::new(
+                obj,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+        let prob = Arc::new(built.build());
+
+        let mut lp1 = node::NodeLp::new(Arc::clone(&prob), solver::LpOptions::default()).unwrap();
+        let cut1 = row_origin::RowRef::Pool(row_origin::PoolRef::new(0));
+        assert!(matches!(
+            lp1.append_cut(&[(x, 1), (y, 2)], 8, prob.validity(), cut1)
+                .unwrap(),
+            node::CutAppended::Applied(_)
+        ));
+
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let out1 = lp1
+            .solve_with_cancel(node::NodeSolveRequest::default(), &mut clk, None)
+            .unwrap();
+        assert!(matches!(
+            out1,
+            node::NodeOutcome::Optimal {
+                safe_bound: Some(ref bound),
+                ..
+            } if *bound == number::Rational::from(-16)
+        ));
+        assert_ne!(
+            lp1.iterate().unwrap().cut_status(cut1),
+            Some(basis::VarBasisStatus::Basic)
+        );
+        let snap = lp1.save_basis(basis::WeightRetention::Keep);
+
+        // Divergent cut set with equal row count (`Foreign` + non-basic cut excess).
+        let mut lp2_a = node::NodeLp::new(Arc::clone(&prob), solver::LpOptions::default()).unwrap();
+        let mut lp2_b = node::NodeLp::new(Arc::clone(&prob), solver::LpOptions::default()).unwrap();
+        let cut2 = row_origin::RowRef::Pool(row_origin::PoolRef::new(1));
+        let cut2_row = match lp2_a
+            .append_cut(&[(x, 2), (y, 1)], 18, prob.validity(), cut2)
+            .unwrap()
+        {
+            node::CutAppended::Applied(row) => row,
+            other => panic!("expected applied cut, got {other:?}"),
+        };
+        let cut2_b_row = match lp2_b
+            .append_cut(&[(x, 2), (y, 1)], 18, prob.validity(), cut2)
+            .unwrap()
+        {
+            node::CutAppended::Applied(row) => row,
+            other => panic!("expected applied cut, got {other:?}"),
+        };
+        assert_eq!(
+            lp2_a.load_basis(&snap),
+            Err(node::NodeError::Basis(basis::BasisError::Foreign))
+        );
+        lp2_a.load_basis_or_adapt(&snap).unwrap();
+        lp2_b.load_basis_or_adapt(&snap).unwrap();
+
+        let adapted_a = lp2_a.runtime.loaded_basis.as_ref().unwrap();
+        let adapted_b = lp2_b.runtime.loaded_basis.as_ref().unwrap();
+        for &col in lp2_a.model.ids.columns() {
+            assert_eq!(
+                adapted_a.as_simplex().status(col),
+                adapted_b.as_simplex().status(col)
+            );
+        }
+        for &row in lp2_a.model.engine_to_problem_row.keys() {
+            assert_eq!(
+                adapted_a.as_simplex().row_status(row),
+                adapted_b.as_simplex().row_status(row)
+            );
+        }
+        assert_eq!(
+            adapted_a.as_simplex().row_status(cut2_row.simplex_id()),
+            adapted_b.as_simplex().row_status(cut2_b_row.simplex_id())
+        );
+
+        let adapted = adapted_a;
+        let nrows2 = usize::try_from(lp2_a.runtime.engine.model().rows()).unwrap();
+        let basic_cols = lp2_a
+            .model
+            .ids
+            .columns()
+            .iter()
+            .filter(|&&col| adapted.as_simplex().status(col) == Some(simplex_basis::Status::Basic))
+            .count();
+        let basic_rows = lp2_a
+            .model
+            .engine_to_problem_row
+            .keys()
+            .copied()
+            .chain(std::iter::once(cut2_row.simplex_id()))
+            .filter(|&row| {
+                adapted.as_simplex().row_status(row) == Some(simplex_basis::Status::Basic)
+            })
+            .count();
+        assert_eq!(basic_cols + basic_rows, nrows2);
+        let out2 = lp2_a
+            .solve_with_cancel(node::NodeSolveRequest::default(), &mut clk, None)
+            .unwrap();
+        assert!(matches!(out2, node::NodeOutcome::Optimal { .. }));
+        assert_eq!(lp2_a.tableau().unwrap().header().len(), nrows2);
+
+        // Fewer rows on target (`Foreign` with `snap` having more rows than target + non-basic cut excess).
+        let mut lp3 = node::NodeLp::new(Arc::clone(&prob), solver::LpOptions::default()).unwrap();
+        assert_eq!(
+            lp3.load_basis(&snap),
+            Err(node::NodeError::Basis(basis::BasisError::Foreign))
+        );
+        lp3.load_basis_or_adapt(&snap).unwrap();
+        let out3 = lp3
+            .solve_with_cancel(node::NodeSolveRequest::default(), &mut clk, None)
+            .unwrap();
+        assert!(matches!(
+            out3,
+            node::NodeOutcome::Optimal {
+                safe_bound: Some(ref bound),
+                ..
+            } if *bound == number::Rational::from(-20)
+        ));
     }
 }

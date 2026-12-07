@@ -476,6 +476,38 @@ impl CutPool {
         Some(rref)
     }
 
+    /// Commits a single validated [`cut::Cut`] into the global pool or local store, deduplicating
+    /// exact global cuts against existing live pool records.
+    ///
+    /// When `cut` has [`validity::Region::Global`] and matches a live [`PoolRecord`] in
+    /// `exact_index` whose [`validity::Reach`] covers `cut.validity().reach()`, any parked
+    /// [`CutLife::Pooled`] record is reactivated to [`CutLife::ActiveInLp`] with reset LP age and
+    /// its existing [`row_origin::RowRef`] is returned without inserting a duplicate record.
+    pub fn commit_cut_dedup(
+        &mut self,
+        cut: cut::Cut,
+        lineage: Option<&space_node::Lineage>,
+        round_added: u64,
+    ) -> Option<row_origin::RowRef> {
+        if cut.validity().region() == validity::Region::Global {
+            let exact_key = storage::ExactKey::of_cut(&cut);
+            if let Some(&existing_pref) = self.exact_index.get(&exact_key)
+                && let Some(rec) = self.record_mut(existing_pref)
+                && rec.cut().validity().reach().covers(cut.validity().reach())
+            {
+                if rec.life() == CutLife::Pooled {
+                    rec.set_life(CutLife::ActiveInLp);
+                    rec.set_lp_age(settings::Age::default());
+                    rec.set_pool_age(settings::Age::default());
+                }
+                self.counts.deduplicated = self.counts.deduplicated.saturating_add(1);
+                return Some(row_origin::RowRef::Pool(existing_pref));
+            }
+        }
+
+        self.commit_cut(cut, lineage, round_added)
+    }
+
     /// Records the LP engine's response when appending `row_ref`.
     pub fn settle_append(
         &mut self,
@@ -653,5 +685,96 @@ impl CutPool {
     #[must_use]
     pub fn proof_count(&self) -> usize {
         self.proofs.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::model::{builder, column, level};
+    use milp_core::row_origin;
+
+    use crate::{cut, pool, settings};
+
+    #[test]
+    fn commit_cut_dedup_reuses_exact_global_cut_and_reactivates_pooled() {
+        let mut pb = builder::Builder::new();
+        let x = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let y = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let obj0 = pb.objective(vec![(x, 1)]).unwrap();
+        let obj1 = pb.objective(vec![(y, 1)]).unwrap();
+        let l0 = pb
+            .level(level::Level::new(
+                obj0,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Earlier,
+            ))
+            .unwrap();
+        let _l1 = pb
+            .level(level::Level::new(
+                obj1,
+                1,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+        let problem = pb.build();
+
+        let global_cut = cut::Cut::new(
+            vec![(x, 1), (y, 1)],
+            1,
+            cut::SeparatorSlot::Knapsack,
+            cut::CutProof::combined(
+                problem.validity(),
+                cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+            ),
+        )
+        .unwrap();
+        let level0_cut = cut::Cut::new(
+            vec![(x, 1), (y, 1)],
+            1,
+            cut::SeparatorSlot::Knapsack,
+            cut::CutProof::combined(
+                level::View::new(l0, level::Position::Earlier).at_cutoff(),
+                cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+            ),
+        )
+        .unwrap();
+
+        let mut cut_pool = pool::CutPool::new();
+        let first_ref = cut_pool
+            .commit_cut_dedup(global_cut.clone(), None, 0)
+            .unwrap();
+        let pref = first_ref.pool().unwrap();
+        assert_eq!(cut_pool.live_count(), 1);
+
+        // Exact global duplicate is deduplicated without allocating a second pool record.
+        let dup_ref = cut_pool
+            .commit_cut_dedup(global_cut.clone(), None, 1)
+            .unwrap();
+        assert_eq!(dup_ref, first_ref);
+        assert_eq!(cut_pool.live_count(), 1);
+        assert_eq!(cut_pool.counts().deduplicated, 1);
+
+        // Narrower-reach exact cut covered by AllLevels also reuses the live record.
+        let covered_ref = cut_pool.commit_cut_dedup(level0_cut, None, 1).unwrap();
+        assert_eq!(covered_ref, first_ref);
+        assert_eq!(cut_pool.live_count(), 1);
+        assert_eq!(cut_pool.counts().deduplicated, 2);
+
+        // A parked Pooled record is reactivated to ActiveInLp with reset lp_age.
+        let rec = cut_pool.record_mut(pref).unwrap();
+        rec.set_life(pool::CutLife::Pooled);
+        rec.set_lp_age(settings::Age::new(5));
+        let reactivated_ref = cut_pool.commit_cut_dedup(global_cut, None, 2).unwrap();
+        assert_eq!(reactivated_ref, row_origin::RowRef::Pool(pref));
+        assert_eq!(cut_pool.live_count(), 1);
+        let updated = cut_pool.get(pref).unwrap();
+        assert_eq!(updated.life(), pool::CutLife::ActiveInLp);
+        assert_eq!(updated.lp_age(), settings::Age::default());
     }
 }

@@ -212,7 +212,7 @@ impl DivingDriver {
         let lp_mark = lp.mark();
         if lp.iterate().is_none() {
             if let Some(snap) = parent_basis {
-                let _ = lp.load_basis(snap);
+                let _ = lp.load_basis_or_adapt(snap);
             }
             let mut warm_req = lp_node::NodeSolveRequest::default();
             warm_req.pivot_limit = solver::PivotLimit::new(
@@ -232,7 +232,7 @@ impl DivingDriver {
             ) {
                 let _ = lp.undo(lp_mark);
                 if let Some(snap) = parent_basis {
-                    let _ = lp.load_basis(snap);
+                    let _ = lp.load_basis_or_adapt(snap);
                 }
                 return DiveOutcome::NoPoint;
             }
@@ -240,7 +240,7 @@ impl DivingDriver {
         let outcome = self.run_inner(req, lp, frame);
         let _ = lp.undo(lp_mark);
         if let Some(snap) = parent_basis {
-            let _ = lp.load_basis(snap);
+            let _ = lp.load_basis_or_adapt(snap);
         }
 
         outcome

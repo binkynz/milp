@@ -199,7 +199,7 @@ impl branch::BranchScheduler {
         }
 
         if let Some(snap) = req.parent_basis {
-            let _ = lp.load_basis(snap);
+            let _ = lp.load_basis_or_adapt(snap);
         }
         let mut session = probe::ProbeSession::capture(lp);
         let mut frame = clock.push_frame(req.cfg.probing.budget.work.get());
@@ -289,7 +289,7 @@ impl branch::BranchScheduler {
             if !resumed {
                 if let Some(snap) = req_ctx.parent_basis {
                     lp.forget_loaded_basis();
-                    session.hold = lp.load_basis(snap).ok().map(|()| lp.hold());
+                    session.hold = lp.load_basis_or_adapt(snap).ok().map(|()| lp.hold());
                 } else {
                     session.hold = None;
                 }

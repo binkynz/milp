@@ -547,6 +547,7 @@ impl SharedState {
     ) -> Vec<store::NodeId> {
         let mut sorted = outputs;
         sorted.sort_by_key(WorkerEpochOutput::worker);
+        let parallel_batch = sorted.len() > 1;
 
         let mut metric_deltas = Vec::with_capacity(sorted.len());
         let mut pc_deltas = Vec::with_capacity(sorted.len());
@@ -580,9 +581,15 @@ impl SharedState {
                 self.tree.global_fixings.push(fixing);
             }
             for c in out.learning.cuts.cuts {
-                self.cuts
-                    .cut_pool
-                    .commit_cut(c, None, self.metrics.epochs());
+                if parallel_batch {
+                    self.cuts
+                        .cut_pool
+                        .commit_cut_dedup(c, None, self.metrics.epochs());
+                } else {
+                    self.cuts
+                        .cut_pool
+                        .commit_cut(c, None, self.metrics.epochs());
+                }
             }
             let live_empty = BTreeSet::new();
             for rec in out.learning.cuts.learned_clauses {

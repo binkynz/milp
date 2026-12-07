@@ -393,3 +393,57 @@ fn plan_epoch_enables_shallow_sb_only_when_frontier_at_most_one() {
         );
     }
 }
+
+#[test]
+fn select_pop_strategy_for_workers_prefers_policy_with_incumbent_and_scales_no_inc_modulo() {
+    let prob = tiny_problem();
+    let cfg = config::EngineConfig::default();
+    let mut shared = state::SharedState::new(prob.columns().len(), &cfg);
+    let mut metrics_state = metrics::SearchMetrics::default();
+    for _ in 0..8 {
+        metrics_state.commit_barrier_epoch(std::iter::empty(), None, None);
+    }
+
+    // Without an incumbent at epoch 8: 1 worker uses modulo 32 (Plunge), 4 workers scales to 8 (Policy).
+    assert_eq!(
+        epoch::select_pop_strategy_for_workers(&shared, &metrics_state, 1),
+        store::PopStrategy::Plunge
+    );
+    assert_eq!(
+        epoch::select_pop_strategy_for_workers(&shared, &metrics_state, 4),
+        store::PopStrategy::Policy
+    );
+
+    // With an incumbent over epochs 0..8: 4 workers selects Policy on 3 of 4 epochs (6/8) vs Plunge on 4-multiples.
+    shared.incumbent = Some(state::IncumbentState::from_accepted(
+        &prob,
+        candidate::AcceptedCandidate {
+            values: vec![number::Rational::from(1)],
+            raw_values: None,
+            level_values: vec![number::Rational::from(1)],
+            raw_objectives: None,
+            active_value: number::Rational::from(1),
+            optimality: certificate::Optimality::Proved,
+        },
+    ));
+    let mut epoch_metrics = metrics::SearchMetrics::default();
+    let mut single_policy = 0_usize;
+    let mut parallel_policy = 0_usize;
+    let mut parallel_plunge = 0_usize;
+    for ep in 0..8 {
+        if epoch::select_pop_strategy_for_workers(&shared, &epoch_metrics, 1)
+            == store::PopStrategy::Policy
+        {
+            single_policy += 1;
+        }
+        match epoch::select_pop_strategy_for_workers(&shared, &epoch_metrics, 4) {
+            store::PopStrategy::Policy => parallel_policy += 1,
+            store::PopStrategy::Plunge => parallel_plunge += 1,
+            other => panic!("unexpected incumbent pop strategy at epoch {ep}: {other:?}"),
+        }
+        epoch_metrics.commit_barrier_epoch(std::iter::empty(), None, None);
+    }
+    assert_eq!(single_policy, 4);
+    assert_eq!(parallel_policy, 6);
+    assert_eq!(parallel_plunge, 2);
+}

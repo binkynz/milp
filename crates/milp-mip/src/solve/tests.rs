@@ -1,5 +1,6 @@
 //! Unit tests for single-level and multi-level solve coordination.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use milp_core::clock;
@@ -7,8 +8,9 @@ use milp_core::domain;
 #[cfg(feature = "vipr")]
 use milp_core::exec;
 use milp_core::model::{builder, column, level, problem, row};
+use milp_core::row_origin;
 use milp_core::space::{node as space_node, validity};
-use milp_cuts::{pool, scheduler as cut_scheduler};
+use milp_cuts::{cut, pool, scheduler as cut_scheduler};
 use milp_exact::number;
 use milp_lp::{basis, node as lp_node, structure};
 use milp_presolve::postsolve;
@@ -519,4 +521,217 @@ fn single_candidate_shallow_sb_branches_inline_without_pausing() {
     assert!(res.side.pending_sb.is_none());
     assert_eq!(res.output.nodes.completed, vec![node_id]);
     assert_eq!(res.output.nodes.spawned.len(), 2);
+}
+
+#[test]
+fn parallel_local_subtree_separates_tree_cuts_on_descendants_when_budget_allows() {
+    // 4-variable knapsack: 2x0 + 2x1 + 2x2 + 2x3 <= 5, min -(x0 + x1 + x2 + x3).
+    let mut b = builder::Builder::new();
+    let x0 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let x1 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let x2 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let x3 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    b.add_row(row::Row::at_most(
+        vec![(x0, 2), (x1, 2), (x2, 2), (x3, 2)],
+        5,
+        row::Origin::Model(row::Tag::new(0)),
+    ))
+    .unwrap();
+    let obj = b
+        .objective(vec![(x0, -1), (x1, -1), (x2, -1), (x3, -1)])
+        .unwrap();
+    let lvl = b
+        .level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+    let prob = Arc::new(b.build());
+    let ctx = Arc::new(state::LevelContext::new(
+        Arc::clone(&prob),
+        Arc::clone(&prob),
+        Arc::new(postsolve::Postsolve::identity()),
+        &structure::Structure::new(),
+        lvl,
+        Vec::new(),
+    ));
+    let mut cfg = config::EngineConfig::default();
+    cfg.relaxation.cuts.schedule.node_min_processed = types::NodeCount::new(1).unwrap();
+    let cfg = Arc::new(cfg);
+
+    let root_id = store::NodeId::new(clock::WorkerId::MAIN, 1);
+    let root_node = store::NodeRecord::new(
+        root_id,
+        None,
+        f64::NEG_INFINITY,
+        0,
+        0,
+        space_node::Lineage::default(),
+        Vec::new(),
+    );
+    let options = schedule::NodeTaskOptions {
+        tree_cuts: schedule::TreeCutDirective::Skip,
+        shallow_sb: schedule::ShallowSbDirective::Disabled,
+        ..schedule::NodeTaskOptions::default()
+    };
+    let mut input = build_test_epoch_input(
+        Arc::clone(&ctx),
+        Arc::clone(&cfg),
+        pseudocost::PseudocostTable::new(prob.columns().len()),
+        vec![
+            schedule::EpochTask::ProcessNode {
+                node: root_node,
+                options,
+            },
+            schedule::EpochTask::Idle,
+        ],
+    );
+    input.snapshot.state.incumbent_bound = Some(number::Rational::from(0));
+    input.plan.effective_node_cuts =
+        schedule::effective_cut_families(&cfg.relaxation.cuts, &prob, schedule::CutScope::Node);
+
+    let ws = worker::WorkerState::new(&ctx, clock::WorkerId::MAIN, 0, &cfg).unwrap();
+    let slot = Arc::new(Mutex::new(barrier::WorkerSlot::new(ws)));
+    let res = barrier::execute_worker_task(clock::WorkerId::MAIN, &input, &[slot]).unwrap();
+
+    assert!(
+        res.output.metrics.tree.processed > 1,
+        "expected process_parallel_local_subtree to process descendant nodes"
+    );
+    assert!(
+        res.output
+            .metrics
+            .work
+            .phase_raw
+            .get(metrics::Phase::TreeCuts.index())
+            .copied()
+            .unwrap_or(0)
+            > 0
+            || res.output.metrics.cuts.generated > 0,
+        "expected tree cut separation on local_nodes_run > 0 once node_min_processed is met"
+    );
+}
+
+#[test]
+fn subtree_cut_cleanup_deactivates_sibling_cuts_and_sync_retains_existing_pool_refs() {
+    let (prob, lvl, [x, y, _]) = three_var_fractional_problem();
+    let ctx = Arc::new(state::LevelContext::new(
+        Arc::clone(&prob),
+        Arc::clone(&prob),
+        Arc::new(postsolve::Postsolve::identity()),
+        &structure::Structure::new(),
+        lvl,
+        Vec::new(),
+    ));
+    let cfg = Arc::new(config::EngineConfig::default());
+
+    let mut cut_pool = pool::CutPool::new();
+    let global_cut = cut::Cut::new(
+        vec![(x, 1)],
+        1,
+        cut::SeparatorSlot::Mir,
+        cut::CutProof::combined(
+            prob.validity(),
+            cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+        ),
+    )
+    .unwrap();
+    let global_rref = cut_pool.commit_cut(global_cut.clone(), None, 0).unwrap();
+
+    let n_left = space_node::NodeId::new(0, 1);
+    let n_right = space_node::NodeId::new(0, 2);
+    let n_left_child = space_node::NodeId::new(0, 3);
+    let lin_left = space_node::Lineage::root(n_left);
+    let lin_right = space_node::Lineage::root(n_right);
+    let lin_left_child = lin_left.child(n_left_child);
+    let local_rref = row_origin::RowRef::Local(row_origin::LocalRef::new(0));
+    let local_validity = validity::Validity::below(n_left);
+
+    let ws = worker::WorkerState::new(&ctx, clock::WorkerId::MAIN, 0, &cfg).unwrap();
+    let mut slot = barrier::WorkerSlot::new(ws);
+    slot.state
+        .relaxation
+        .node_lp
+        .append_cut(
+            global_cut.terms(),
+            global_cut.upper(),
+            global_cut.validity(),
+            global_rref,
+        )
+        .unwrap();
+    slot.state
+        .relaxation
+        .node_lp
+        .append_cut(&[(y, 1)], 1, local_validity, local_rref)
+        .unwrap();
+
+    let mut deactivated_batch_cuts = BTreeMap::new();
+    super::node_tasks::sync_subtree_node_cuts(
+        &mut slot.state.relaxation.node_lp,
+        lvl,
+        &lin_right,
+        &mut deactivated_batch_cuts,
+    );
+    assert_eq!(
+        slot.state.relaxation.node_lp.is_cut_deactivated(local_rref),
+        Some(true),
+        "subtree cut below left sibling must deactivate before solving right sibling"
+    );
+    assert_eq!(
+        slot.state
+            .relaxation
+            .node_lp
+            .is_cut_deactivated(global_rref),
+        Some(false)
+    );
+
+    super::node_tasks::sync_subtree_node_cuts(
+        &mut slot.state.relaxation.node_lp,
+        lvl,
+        &lin_left_child,
+        &mut deactivated_batch_cuts,
+    );
+    assert_eq!(
+        slot.state.relaxation.node_lp.is_cut_deactivated(local_rref),
+        Some(false),
+        "previously deactivated batch cut must reactivate on left descendant"
+    );
+
+    // Only newly minted LocalRef (not existing global PoolRef) is tracked for end-of-epoch forgetting.
+    let applied_cut_refs = vec![global_rref, local_rref];
+    for rref in applied_cut_refs {
+        let is_local_only = match rref {
+            row_origin::RowRef::Local(_) => true,
+            row_origin::RowRef::Pool(pref) => cut_pool.get(pref).is_none(),
+            row_origin::RowRef::Conflict(_) | _ => false,
+        };
+        if is_local_only {
+            slot.cuts.local_cut_refs.insert(rref);
+        }
+    }
+    super::node_tasks::sync_worker_cuts(
+        &mut slot,
+        lvl,
+        &[(global_rref, global_cut)],
+        1,
+        &lin_right,
+    )
+    .unwrap();
+    assert_eq!(
+        slot.state.relaxation.node_lp.is_cut_deactivated(local_rref),
+        None,
+        "newly minted local cut must be forgotten across epochs"
+    );
+    assert_eq!(
+        slot.state
+            .relaxation
+            .node_lp
+            .is_cut_deactivated(global_rref),
+        Some(false),
+        "existing global PoolRef must remain active in node_lp without forgetting"
+    );
 }

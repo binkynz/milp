@@ -129,7 +129,7 @@ pub fn plan_epoch(
         policy
             .dive_bandit
             .select(root_point, metrics_state.nodes_processed(), incumbent);
-    let pop_strategy = select_pop_strategy(shared, metrics_state);
+    let pop_strategy = select_pop_strategy_for_workers(shared, metrics_state, avail.num_workers);
     let allow_shallow_sb = if avail.num_workers > 1
         && avail.paused_count == 0
         && shared.tree.node_store.frontier_len() <= 1
@@ -303,11 +303,28 @@ pub fn select_pop_strategy(
     shared: &state::SharedState,
     metrics_state: &metrics::SearchMetrics,
 ) -> store::PopStrategy {
+    select_pop_strategy_for_workers(shared, metrics_state, 1)
+}
+
+/// Selects the frontier node selection rule (`BestBound`, `Plunge`, or `PlungeUp`) cleanly
+/// from incumbent state, processed epochs, node-LP work blocks, and worker pool size.
+#[must_use]
+pub fn select_pop_strategy_for_workers(
+    shared: &state::SharedState,
+    metrics_state: &metrics::SearchMetrics,
+    num_workers: usize,
+) -> store::PopStrategy {
     if shared.incumbent.is_none() {
         let epoch_idx = metrics_state.epochs();
         let work_block =
             metrics_state.phase_raw(metrics::Phase::NodeLp) / schedule::NODE_PLUNGE_BLOCK_RAW;
-        let use_policy = epoch_idx.is_multiple_of(schedule::NO_INC_POLICY_EPOCH_MODULO)
+        let workers = u64::try_from(num_workers).unwrap_or(1).max(1);
+        let policy_epoch_mod = if num_workers > 1 {
+            (schedule::NO_INC_POLICY_EPOCH_MODULO / workers).max(4)
+        } else {
+            schedule::NO_INC_POLICY_EPOCH_MODULO
+        };
+        let use_policy = epoch_idx.is_multiple_of(policy_epoch_mod)
             || work_block % schedule::NO_INC_POLICY_BLOCK_MODULO
                 == schedule::NO_INC_POLICY_BLOCK_MODULO - 1;
         if use_policy {
@@ -316,6 +333,12 @@ pub fn select_pop_strategy(
             store::PopStrategy::Plunge
         } else {
             store::PopStrategy::PlungeUp
+        }
+    } else if num_workers > 1 {
+        if metrics_state.epochs().is_multiple_of(4) {
+            store::PopStrategy::Plunge
+        } else {
+            store::PopStrategy::Policy
         }
     } else if !metrics_state.epochs().is_multiple_of(2) {
         store::PopStrategy::Plunge

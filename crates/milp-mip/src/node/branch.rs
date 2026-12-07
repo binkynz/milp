@@ -498,7 +498,7 @@ impl BranchScheduler {
         clock: &mut clock::WorkClock,
     ) -> probe::ProbeBatchResult {
         if let Some(snap) = req.parent_basis {
-            let _ = lp.load_basis(snap);
+            let _ = lp.load_basis_or_adapt(snap);
         }
         let mut session = probe::ProbeSession::capture(lp);
 

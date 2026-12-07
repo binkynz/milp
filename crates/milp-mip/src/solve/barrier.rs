@@ -680,7 +680,7 @@ fn run_strong_branch_probe_task(
             .state
             .relaxation
             .node_lp
-            .load_basis(&context.parent_basis);
+            .load_basis_or_adapt(&context.parent_basis);
     }
     let cutoff = input
         .snapshot
