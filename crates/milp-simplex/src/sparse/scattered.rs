@@ -144,6 +144,14 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
         self.pattern = Pattern::Tidy;
     }
 
+    pub(crate) fn resize(&mut self, size: u32) {
+        self.clear();
+        if self.value.len() != size as usize {
+            self.value.resize(size as usize, 0.0);
+            self.member.resize(size);
+        }
+    }
+
     pub(crate) fn value(&self, key: I) -> Option<f64> {
         self.value.get(key.slot()).copied()
     }

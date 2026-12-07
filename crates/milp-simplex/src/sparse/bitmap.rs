@@ -35,6 +35,10 @@ impl Bitmap {
         }
     }
 
+    pub(crate) fn resize(&mut self, size: u32) {
+        self.words.resize(Bitmap::words_for(size), 0);
+    }
+
     #[inline]
     pub(crate) fn contains(&self, slot: u32) -> bool {
         self.words

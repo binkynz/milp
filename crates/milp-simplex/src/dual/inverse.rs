@@ -36,6 +36,7 @@ impl Inverse {
                 scaling.structurals(),
                 hypersparsity,
                 trigger,
+                pivoting.dense_bump,
             ),
             status: Status::Unfactored,
             tested: Tested::Untested,

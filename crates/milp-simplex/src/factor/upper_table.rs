@@ -244,26 +244,29 @@ impl RankPivot {
     }
 
     #[inline]
-    fn is_hole(self) -> bool {
+    pub(super) fn is_hole(self) -> bool {
         self.row == slot::Row::from_slot(u32::MAX)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DenseCache {
-    Clean,
-    Dirty,
+enum DenseSource {
+    Sequence,
+    Dense,
 }
 
 // The order U's rows pivot in. A row that moves to the end leaves a hole at its old rank, so
-// ranks only grow and stay comparable within one factorisation.
+// ranks only grow and stay comparable within one factorisation. `dense` is materialized and
+// compacted lazily only when holes exceed 25% of active pivots (`holes * 4 > active`), while
+// dense sweeps skip inline holes directly.
 #[derive(Debug)]
 pub(super) struct Order {
     sequence: Vec<RankPivot>,
     dense: Vec<RankPivot>,
+    dense_rank: index::Vec<slot::Row, u32>,
     rank: index::Vec<slot::Row, u32>,
     active: usize,
-    dense_cache: DenseCache,
+    source: DenseSource,
 }
 
 impl Order {
@@ -271,18 +274,20 @@ impl Order {
         Order {
             sequence: Vec::new(),
             dense: Vec::new(),
+            dense_rank: index::Vec::new(),
             rank: index::Vec::new(),
             active: 0,
-            dense_cache: DenseCache::Clean,
+            source: DenseSource::Sequence,
         }
     }
 
     pub(super) fn reset(&mut self, size: u32) {
         self.sequence.clear();
         self.dense.clear();
+        self.dense_rank.fill(0, 0);
         self.rank.fill(size, 0);
         self.active = 0;
-        self.dense_cache = DenseCache::Clean;
+        self.source = DenseSource::Sequence;
     }
 
     #[inline]
@@ -291,21 +296,55 @@ impl Order {
     }
 
     pub(super) fn ensure_dense(&mut self) {
-        if self.sequence.len() != self.active && self.dense_cache == DenseCache::Dirty {
-            self.dense.clear();
-            self.dense.reserve(self.active);
-            self.dense
-                .extend(self.sequence.iter().copied().filter(|p| !p.is_hole()));
-            self.dense_cache = DenseCache::Clean;
+        match self.source {
+            DenseSource::Sequence => {
+                let holes = self.sequence.len().saturating_sub(self.active);
+                if holes.saturating_mul(4) > self.active {
+                    self.dense.clear();
+                    self.dense.reserve(self.active);
+                    self.dense_rank.fill(self.rank.count(), 0);
+                    for pivot in self.sequence.iter().copied().filter(|p| !p.is_hole()) {
+                        let idx = u32::try_from(self.dense.len()).unwrap_or(u32::MAX);
+                        if let Some(slot) = self.dense_rank.get_mut(pivot.row) {
+                            *slot = idx;
+                        }
+                        self.dense.push(pivot);
+                    }
+                    self.source = DenseSource::Dense;
+                }
+            }
+            DenseSource::Dense => {
+                let holes = self.dense.len().saturating_sub(self.active);
+                if holes.saturating_mul(4) > self.active {
+                    let mut write = 0_usize;
+                    for read in 0..self.dense.len() {
+                        let Some(&pivot) = self.dense.get(read) else {
+                            break;
+                        };
+                        if pivot.is_hole() {
+                            continue;
+                        }
+                        if write != read
+                            && let Some(dst) = self.dense.get_mut(write)
+                        {
+                            *dst = pivot;
+                        }
+                        if let Some(slot) = self.dense_rank.get_mut(pivot.row) {
+                            *slot = u32::try_from(write).unwrap_or(u32::MAX);
+                        }
+                        write += 1;
+                    }
+                    self.dense.truncate(write);
+                }
+            }
         }
     }
 
     #[inline]
     pub(super) fn dense_slice(&self) -> &[RankPivot] {
-        if self.sequence.len() == self.active {
-            &self.sequence
-        } else {
-            &self.dense
+        match self.source {
+            DenseSource::Sequence => &self.sequence,
+            DenseSource::Dense => &self.dense,
         }
     }
 
@@ -349,13 +388,19 @@ impl Order {
             at: "order::append",
         };
         let rank = u32::try_from(self.sequence.len()).map_err(|_| missing)?;
-
-        *self.rank.get_mut(row).ok_or(missing)? = rank;
-        self.sequence.push(RankPivot {
+        let pivot = RankPivot {
             row,
             position,
             diagonal,
-        });
+        };
+
+        *self.rank.get_mut(row).ok_or(missing)? = rank;
+        self.sequence.push(pivot);
+        if self.source == DenseSource::Dense {
+            let dense_idx = u32::try_from(self.dense.len()).map_err(|_| missing)?;
+            *self.dense_rank.get_mut(row).ok_or(missing)? = dense_idx;
+            self.dense.push(pivot);
+        }
         self.active += 1;
         Ok(rank)
     }
@@ -372,8 +417,11 @@ impl Order {
         let rank = self.rank(row).ok_or(missing)? as usize;
 
         *self.sequence.get_mut(rank).ok_or(missing)? = RankPivot::hole();
+        if self.source == DenseSource::Dense {
+            let dense_rank = *self.dense_rank.get(row).ok_or(missing)? as usize;
+            *self.dense.get_mut(dense_rank).ok_or(missing)? = RankPivot::hole();
+        }
         self.active = self.active.saturating_sub(1);
-        self.dense_cache = DenseCache::Dirty;
         self.append(row, position, diagonal)
     }
 
@@ -392,7 +440,12 @@ impl Order {
             return Err(missing);
         }
         pivot.diagonal = diagonal;
-        self.dense_cache = DenseCache::Dirty;
+        if self.source == DenseSource::Dense
+            && let Some(&dense_rank) = self.dense_rank.get(row)
+            && let Some(dense_pivot) = self.dense.get_mut(dense_rank as usize)
+        {
+            dense_pivot.diagonal = diagonal;
+        }
         Ok(())
     }
 }
@@ -409,17 +462,19 @@ impl Clone for Order {
         Order {
             sequence: self.sequence.clone(),
             dense: self.dense.clone(),
+            dense_rank: self.dense_rank.clone(),
             rank: self.rank.clone(),
             active: self.active,
-            dense_cache: self.dense_cache,
+            source: self.source,
         }
     }
 
     fn clone_from(&mut self, source: &Order) {
         self.sequence.clone_from(&source.sequence);
         self.dense.clone_from(&source.dense);
+        self.dense_rank.clone_from(&source.dense_rank);
         self.rank.clone_from(&source.rank);
         self.active = source.active;
-        self.dense_cache = source.dense_cache;
+        self.source = source.source;
     }
 }

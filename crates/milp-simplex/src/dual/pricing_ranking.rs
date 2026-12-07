@@ -160,8 +160,8 @@ impl Ranking {
         };
 
         let mut tie = pivot::Tie::Alone;
-        self.frontier.clear();
         if chosen == 0 {
+            self.frontier.clear();
             for child in [1_usize, 2_usize] {
                 let Some(&entry) = self.heap.get(child) else {
                     continue;
@@ -178,7 +178,7 @@ impl Ranking {
                 }
             }
         } else {
-            self.frontier.push(0);
+            self.children(chosen);
         }
         while let Some(slot) = self.frontier.pop() {
             let Some(&entry) = self.heap.get(slot) else {
@@ -187,7 +187,7 @@ impl Ranking {
             work = work.saturating_add(1);
             match entry.compare(&best) {
                 Ordering::Less => continue,
-                Ordering::Equal if slot != chosen && !excluded(entry.position()) => {
+                Ordering::Equal if !excluded(entry.position()) => {
                     tie = pivot::Tie::Tied;
                     break;
                 }
@@ -610,5 +610,53 @@ mod tests {
         slots.sort_unstable();
         slots.dedup();
         assert_eq!(slots.len(), left.len());
+    }
+
+    #[test]
+    fn top_detects_ties_across_excluded_roots_and_frontiers() {
+        let scores = [5.0, 5.0, 5.0, 3.0, 3.0, 3.0, 2.0, 1.0, 1.0, 0.5];
+        for mask in 0_u32..(1_u32 << scores.len()) {
+            let mut rank = ranking::Ranking::new(scores.len() as u32);
+            rank.clear();
+            let entries: Vec<ranking::Entry> = scores
+                .iter()
+                .enumerate()
+                .map(|(slot, &score)| entry(slot as u32, score))
+                .collect();
+            for &item in &entries {
+                rank.stage(item).unwrap();
+            }
+            let _ = rank.heapify().unwrap();
+
+            let excluded = |pos: slot::Position| ((mask >> pos.slot()) & 1) != 0;
+            let (got, _) = rank.top(excluded);
+
+            let mut expected_best: Option<ranking::Entry> = None;
+            for &item in &entries {
+                if excluded(item.position()) {
+                    continue;
+                }
+                if expected_best.is_none_or(|best| item.above(&best)) {
+                    expected_best = Some(item);
+                }
+            }
+            let expected = expected_best.map(|best| {
+                let ties = entries
+                    .iter()
+                    .filter(|item| {
+                        !excluded(item.position())
+                            && item.position() != best.position()
+                            && item.compare(&best) == Ordering::Equal
+                    })
+                    .count();
+                let tie = if ties > 0 {
+                    pivot::Tie::Tied
+                } else {
+                    pivot::Tie::Alone
+                };
+                (best, tie)
+            });
+            assert_eq!(got, expected, "mask {mask:#x}");
+        }
     }
 }

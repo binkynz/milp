@@ -4,7 +4,6 @@
 
 use std::marker::PhantomData;
 
-use crate::dual::workspace;
 use crate::engine::{self, basis};
 use crate::index::Key as _;
 use crate::model::{column, row};
@@ -21,7 +20,6 @@ use crate::{counter, scale, slot};
 pub struct Tableau<'e> {
     engine: &'e mut engine::Engine,
     identity: slot::Identity,
-    workspace: workspace::Workspace,
 }
 
 /// Identifies whether a basis position is occupied by a structural column or a row's logical.
@@ -46,13 +44,9 @@ pub struct Position<'e> {
 
 impl<'e> Tableau<'e> {
     pub(crate) fn new(identity: slot::Identity, engine: &'e mut engine::Engine) -> Tableau<'e> {
-        let workspace = workspace::Workspace::new(engine.scaling());
+        engine.prepare_tableau_workspace();
 
-        Tableau {
-            engine,
-            identity,
-            workspace,
-        }
+        Tableau { engine, identity }
     }
 
     /// Returns the basis header as `(position, basic_variable)` pairs in basis-position order.
@@ -120,8 +114,9 @@ impl<'e> Tableau<'e> {
         let missing = engine::InvariantError {
             at: "tableau::inverse_row",
         };
+        let workspace = self.engine.tableau_workspace().ok_or(missing)?;
 
-        for (row, value) in self.workspace.rho().entries() {
+        for (row, value) in workspace.rho().entries() {
             let exponent = scaling.exponent(row).ok_or(missing)?;
             let value = factor * value * scale::Scaling::power(-exponent);
             if value != 0.0 {
@@ -145,16 +140,16 @@ impl<'e> Tableau<'e> {
     ) -> Result<(), engine::InvariantError> {
         out.clear();
         let factor = self.solve(position)?;
-        let (scaling, state, _, counters) = self.engine.factored();
+        let (scaling, state, _, counters, workspace) = self.engine.tableau_parts()?;
         let missing = engine::InvariantError {
             at: "tableau::priced_row",
         };
 
-        self.workspace.price_indexed(scaling, state)?;
+        workspace.price_indexed(scaling, state)?;
         let mut priced_touched = counter::Touched::default();
-        priced_touched.linear.price = self.workspace.take_priced();
+        priced_touched.linear.price = workspace.take_priced();
         counters.touched.absorb(priced_touched);
-        for (var, value) in self.workspace.row().entries() {
+        for (var, value) in workspace.row().entries() {
             if scaling.logical(var).is_some() {
                 continue;
             }
@@ -167,20 +162,20 @@ impl<'e> Tableau<'e> {
         Ok(())
     }
 
-    // ρ̃_p = B̃⁻ᵀe_p into the view's own workspace, and the factor that takes position p back to
-    // model units. The scaled basis is R·B·D with R the row scales and D the basic variables'
-    // scales, so row p of B⁻¹ is d_p times row p of B̃⁻¹ times R.
+    // ρ̃_p = B̃⁻ᵀe_p into the engine's reusable tableau workspace, and the factor that takes
+    // position p back to model units. The scaled basis is R·B·D with R the row scales and D the
+    // basic variables' scales, so row p of B⁻¹ is d_p times row p of B̃⁻¹ times R.
     fn solve(&mut self, position: &Position<'e>) -> Result<f64, engine::InvariantError> {
         if position.engine() != self.identity {
             return Err(engine::InvariantError {
                 at: "tableau::solve: a position of another engine's view",
             });
         }
-        let (scaling, state, dual, counters) = self.engine.factored();
+        let (scaling, state, dual, counters, workspace) = self.engine.tableau_parts()?;
         let position = slot::Position::from_slot(position.get());
         let var = state.partition().basic_at(position)?;
 
-        self.workspace.btran_tableau(dual.inverse_mut(), position)?;
+        workspace.btran_tableau(dual.inverse_mut(), position)?;
         counters.touched.absorb(dual.take_touched());
         match scaling.logical(var) {
             Some(row) => {
@@ -386,7 +381,7 @@ mod tests {
                 *rho.get_mut(row.get() as usize).unwrap() = value;
             }
             let mut scaled_rho = vec![0.0; rows];
-            for (row, value) in tableau.workspace.rho().entries() {
+            for (row, value) in tableau.engine.tableau_workspace().unwrap().rho().entries() {
                 *scaled_rho.get_mut(row.slot()).unwrap() = value;
             }
             assert!(unit_error(&rho, &unscaled, at) < TOLERANCE, "{at}: {rho:?}");
@@ -662,5 +657,51 @@ mod tests {
         let other_first = other_tableau.header().first().unwrap().0;
         assert_eq!(first.get(), other_first.get());
         assert_ne!(hash_value(&first), hash_value(&other_first));
+    }
+
+    #[test]
+    fn repeated_tableau_views_reuse_workspace_across_cut_rounds() {
+        let mut engine = mixed();
+        optimal(&mut engine);
+
+        let (mut rho_first, mut priced_first) = (Vec::new(), Vec::new());
+        {
+            let mut tableau = engine.tableau().unwrap();
+            let pos = tableau.header().first().unwrap().0;
+            tableau.inverse_row(&pos, &mut rho_first).unwrap();
+            tableau.priced_row(&pos, &mut priced_first).unwrap();
+        }
+        {
+            let mut tableau = engine.tableau().unwrap();
+            let pos = tableau.header().first().unwrap().0;
+            let (mut rho_second, mut priced_second) = (Vec::new(), Vec::new());
+            tableau.inverse_row(&pos, &mut rho_second).unwrap();
+            tableau.priced_row(&pos, &mut priced_second).unwrap();
+            assert_eq!(rho_second, rho_first);
+            assert_eq!(priced_second, priced_first);
+        }
+
+        // Grow the model via append_row and verify the reused workspace resizes cleanly.
+        engine
+            .append_row(
+                fixture::terms([(column::Id::new(0), 1), (column::Id::new(2), 1)]),
+                row::Range::AtMost(15),
+            )
+            .unwrap();
+        optimal(&mut engine);
+        let rows = engine.model().rows() as usize;
+        let unscaled = basis_columns(&engine, false);
+        let mut tableau = engine.tableau().unwrap();
+        let mut rho = Vec::new();
+        let mut priced = Vec::new();
+        for (at, (pos, _)) in tableau.header().iter().enumerate() {
+            tableau.inverse_row(pos, &mut rho).unwrap();
+            tableau.priced_row(pos, &mut priced).unwrap();
+            let mut dense = vec![0.0; rows];
+            for &(r, v) in &rho {
+                *dense.get_mut(r.get() as usize).unwrap() = v;
+            }
+            assert!(unit_error(&dense, &unscaled, at) < TOLERANCE);
+        }
     }
 }

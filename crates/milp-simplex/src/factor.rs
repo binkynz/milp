@@ -24,7 +24,7 @@ mod upper_table;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::counter::{self, diagnostics as counter_diag};
-use crate::engine::{self, settings};
+use crate::engine::{self, settings, tolerance};
 use crate::sparse::{self, scattered};
 use crate::{index, slot};
 
@@ -80,6 +80,7 @@ impl Factor {
         structurals: u32,
         hypersparsity: settings::Hypersparsity,
         trigger: settings::Trigger,
+        dense_bump: tolerance::DenseBump,
     ) -> Factor {
         Factor {
             factors: Factors {
@@ -88,7 +89,7 @@ impl Factor {
                 upper: upper::Upper::new(),
             },
             workspace: Workspace {
-                elimination: elimination::Elimination::new(rows, structurals),
+                elimination: elimination::Elimination::new(rows, structurals, dense_bump),
                 scratch: Scratch::new(rows),
                 queue: reach::Queue::new(),
             },
@@ -104,8 +105,11 @@ impl Factor {
     // Room for more rows. The LU threshold and update limit stay; the factors themselves are
     // rebuilt by the next factorisation, which must come before any solve.
     pub(crate) fn grow(&mut self, rows: u32) {
-        self.workspace.elimination =
-            elimination::Elimination::new(rows, self.workspace.elimination.structurals());
+        self.workspace.elimination = elimination::Elimination::new(
+            rows,
+            self.workspace.elimination.structurals(),
+            self.workspace.elimination.dense_bump(),
+        );
         self.workspace.scratch = Scratch::new(rows);
         self.schedule.density.resize(rows);
     }

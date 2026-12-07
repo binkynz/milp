@@ -217,6 +217,7 @@ fn only_the_paths_solves_move_the_amortised_account() {
         problem.structurals,
         settings::Hypersparsity::On,
         settings::Trigger::Amortised,
+        tolerance::DenseBump::default(),
     );
     factor.factorise(&mut basic, &problem.matrix).unwrap();
     for column in 0..2 {
@@ -351,6 +352,7 @@ impl Problem {
             self.structurals,
             settings::Hypersparsity::On,
             settings::Trigger::default(),
+            tolerance::DenseBump::default(),
         )
     }
 
@@ -1015,6 +1017,7 @@ fn a_raise_once_lasts_until_the_threshold_settles() {
         1,
         settings::Hypersparsity::On,
         settings::Trigger::default(),
+        tolerance::DenseBump::default(),
     );
 
     factor.raise_threshold_once();
@@ -1712,6 +1715,167 @@ fn cancelled_repair_loop_rolls_back_non_empty_replacements_and_clears_factors() 
         factor::Factorised::Repaired { .. }
     ));
     problem.assert_nonsingular(&mut factor, &basic, &mut Rng(103));
+}
+
+#[test]
+fn dense_bump_runs_across_high_markowitz_thresholds_and_custom_config() {
+    let n = 23_u32;
+    let dense_cols: Vec<Vec<(slot::Row, f64)>> = (0..n)
+        .map(|c| {
+            (0..n)
+                .map(|r| {
+                    let diag = if r == c { 40.0 } else { 0.0 };
+                    let off = 1.0 + f64::from((r * 5 + c * 3) % 7) * 0.25;
+                    (slot::Row::from_slot(r), diag + off)
+                })
+                .collect()
+        })
+        .collect();
+    let problem = Problem {
+        name: "dense23_high_thresh".to_owned(),
+        rows: n,
+        structurals: n,
+        matrix: sparse::Lines::from_lines(dense_cols),
+        largest: 45.0,
+    };
+    let config = tolerance::DenseBump {
+        tile_cap: 16,
+        max_rows: 256,
+        density: tolerance::DensityRatio::new(3, 4).unwrap(),
+    };
+    let mut factor = factor::Factor::new(
+        problem.rows,
+        problem.structurals,
+        settings::Hypersparsity::On,
+        settings::Trigger::default(),
+        config,
+    );
+    // Escalate LU threshold past 0.25 (0.5 and 0.9) where the sparse guard applies and verify factorisation still succeeds.
+    let _ = factor.raise_threshold();
+    assert!(factor.threshold() > 0.25);
+    let mut basic: index::Vec<slot::Position, slot::Var> = (0..n).map(|c| problem.var(c)).collect();
+    assert_eq!(
+        factor.factorise(&mut basic, &problem.matrix).unwrap(),
+        factor::Factorised::Complete
+    );
+    problem.assert_nonsingular(&mut factor, &basic, &mut Rng(23));
+
+    let _ = factor.raise_threshold();
+    assert!(factor.threshold() > 0.5);
+    assert_eq!(
+        factor.factorise(&mut basic, &problem.matrix).unwrap(),
+        factor::Factorised::Complete
+    );
+    problem.assert_nonsingular(&mut factor, &basic, &mut Rng(24));
+}
+
+#[test]
+fn order_compaction_past_quarter_holes_matches_dense_and_hypersparse_solves() {
+    let n = 20_u32;
+    let cols: Vec<Vec<(slot::Row, f64)>> = (0..n)
+        .map(|c| {
+            (0..n)
+                .map(|r| {
+                    let diag = if r == c { 30.0 } else { 0.0 };
+                    let off = if (r + c) % 3 == 0 { 1.0 } else { 0.25 };
+                    (slot::Row::from_slot(r), diag + off)
+                })
+                .collect()
+        })
+        .collect();
+    let problem = Problem {
+        name: "order_compact_20".to_owned(),
+        rows: n,
+        structurals: n,
+        matrix: sparse::Lines::from_lines(cols),
+        largest: 35.0,
+    };
+    let mut rng = Rng(77);
+    let mut basic: index::Vec<slot::Position, slot::Var> = (0..n).map(|c| problem.var(c)).collect();
+
+    let mut dense_factor = factor::Factor::new(
+        problem.rows,
+        problem.structurals,
+        settings::Hypersparsity::Off,
+        settings::Trigger::default(),
+        tolerance::DenseBump::default(),
+    );
+    let mut hyper_factor = problem.factor();
+    dense_factor.factorise(&mut basic, &problem.matrix).unwrap();
+    let mut hyper_basic = basic.clone();
+    hyper_factor
+        .factorise(&mut hyper_basic, &problem.matrix)
+        .unwrap();
+    assert_eq!(basic, hyper_basic);
+
+    // Perform 14 updates (> n/4 holes, crossing both Sequence->Dense and Dense compaction).
+    let mut updates = 0_u32;
+    for _ in 0..40 {
+        if updates >= 14 {
+            break;
+        }
+        let entering = problem.nonbasic(&mut rng, &basic);
+        let mut alpha_dense = scattered::Scattered::new(problem.rows);
+        let mut alpha_hyper = scattered::Scattered::new(problem.rows);
+        dense_factor
+            .ftran(
+                &problem.column(entering),
+                &mut alpha_dense,
+                route::Purpose::Entering,
+            )
+            .unwrap();
+        hyper_factor
+            .ftran(
+                &problem.column(entering),
+                &mut alpha_hyper,
+                route::Purpose::Entering,
+            )
+            .unwrap();
+        assert_eq!(bits(alpha_dense.values()), bits(alpha_hyper.values()));
+
+        let Some(leaving) = Problem::leaving(&mut rng, &alpha_dense.entries().collect::<Vec<_>>())
+        else {
+            continue;
+        };
+        *basic.get_mut(leaving).unwrap() = entering;
+        assert!(dense_factor.update(leaving).unwrap().is_none());
+        assert!(hyper_factor.update(leaving).unwrap().is_none());
+        updates += 1;
+
+        // Verify FTRAN and BTRAN remain bit-identical on dense sweep vs hypersparse route.
+        let mut rhs_row = scattered::Scattered::new(problem.rows);
+        rhs_row
+            .add(
+                slot::Row::from_slot(updates % n),
+                1.5,
+                scattered::Mode::Sparse,
+            )
+            .unwrap();
+        let mut out_d = scattered::Scattered::new(problem.rows);
+        let mut out_h = scattered::Scattered::new(problem.rows);
+        dense_factor
+            .ftran(&rhs_row, &mut out_d, route::Purpose::Primal)
+            .unwrap();
+        hyper_factor
+            .ftran(&rhs_row, &mut out_h, route::Purpose::Primal)
+            .unwrap();
+        assert_eq!(bits(out_d.values()), bits(out_h.values()));
+
+        let mut rhs_pos = scattered::Scattered::new(problem.rows);
+        rhs_pos.add(leaving, -2.0, scattered::Mode::Sparse).unwrap();
+        let mut bout_d = scattered::Scattered::new(problem.rows);
+        let mut bout_h = scattered::Scattered::new(problem.rows);
+        dense_factor
+            .btran(&rhs_pos, &mut bout_d, route::Purpose::Unit)
+            .unwrap();
+        hyper_factor
+            .btran(&rhs_pos, &mut bout_h, route::Purpose::Unit)
+            .unwrap();
+        assert_eq!(bits(bout_d.values()), bits(bout_h.values()));
+    }
+    assert!(updates >= 10);
+    problem.assert_nonsingular(&mut dense_factor, &basic, &mut Rng(88));
+    problem.assert_nonsingular(&mut hyper_factor, &basic, &mut Rng(88));
 }
 
 fn bits(values: &[f64]) -> Vec<u64> {

@@ -72,8 +72,14 @@ impl Upper {
     fn pack_columns_if_needed(&mut self) -> Result<(), engine::InvariantError> {
         if self.columns_packed == PackState::Unpacked && self.entries.nonzeros() >= 256 {
             self.order.ensure_dense();
-            self.entries
-                .pack_columns(self.order.dense_slice().iter().rev().map(|p| p.position))?;
+            self.entries.pack_columns(
+                self.order
+                    .dense_slice()
+                    .iter()
+                    .rev()
+                    .filter(|p| !p.is_hole())
+                    .map(|p| p.position),
+            )?;
             self.columns_packed = PackState::Packed;
         }
         Ok(())
@@ -82,8 +88,13 @@ impl Upper {
     fn pack_rows_if_needed(&mut self) -> Result<(), engine::InvariantError> {
         if self.rows_packed == PackState::Unpacked && self.entries.nonzeros() >= 256 {
             self.order.ensure_dense();
-            self.entries
-                .pack_rows(self.order.dense_slice().iter().map(|p| p.row))?;
+            self.entries.pack_rows(
+                self.order
+                    .dense_slice()
+                    .iter()
+                    .filter(|p| !p.is_hole())
+                    .map(|p| p.row),
+            )?;
             self.rows_packed = PackState::Packed;
         }
         Ok(())
@@ -157,6 +168,9 @@ impl Upper {
                 let y_values = y.values_mut();
                 let mut dense_count = 0_usize;
                 for &pivot in self.order.dense_slice().iter().rev() {
+                    if pivot.is_hole() {
+                        continue;
+                    }
                     let y_slot = y_values.get_mut(pivot.row.slot()).ok_or(missing)?;
                     let value = *y_slot;
                     if value.to_bits() == 0 {
@@ -329,6 +343,9 @@ impl Upper {
                 let w_values = w.values_mut();
                 let z_values = z.values_mut();
                 for &pivot in self.order.dense_slice() {
+                    if pivot.is_hole() {
+                        continue;
+                    }
                     let w_slot = w_values.get_mut(pivot.position.slot()).ok_or(missing)?;
                     let value = *w_slot;
                     if value.to_bits() == 0 {
@@ -632,6 +649,9 @@ impl Upper {
         let y_values = y.values_mut();
         let (x_values, x_index) = x.listed_parts_mut();
         for &pivot in self.order.dense_slice().iter().rev() {
+            if pivot.is_hole() {
+                continue;
+            }
             let Some(y_slot) = y_values.get_mut(pivot.row.slot()) else {
                 return Err(missing);
             };
@@ -675,6 +695,9 @@ impl Upper {
         let w_values = w.values_mut();
         let (z_values, z_member, z_index) = z.sparse_parts_mut();
         for &pivot in self.order.dense_slice() {
+            if pivot.is_hole() {
+                continue;
+            }
             let w_slot = w_values.get_mut(pivot.position.slot()).ok_or(missing)?;
             let value = *w_slot;
             if value.to_bits() == 0 {

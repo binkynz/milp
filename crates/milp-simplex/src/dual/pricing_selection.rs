@@ -18,13 +18,27 @@ use crate::state::{
     self, {domain, partition, primal},
 };
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 struct Shortlist {
     entries: Vec<slot::Position>,
     in_entries: index::Vec<slot::Position, bool>,
     dirty: Vec<slot::Position>,
     in_dirty: index::Vec<slot::Position, bool>,
+    kept: Vec<slot::Position>,
+    work_entries: Vec<slot::Position>,
+    work_dirty: Vec<slot::Position>,
+    top_k: Vec<(f64, slot::Position)>,
     floor: Option<f64>,
+}
+
+impl PartialEq for Shortlist {
+    fn eq(&self, other: &Shortlist) -> bool {
+        self.entries == other.entries
+            && self.in_entries == other.in_entries
+            && self.dirty == other.dirty
+            && self.in_dirty == other.in_dirty
+            && self.floor == other.floor
+    }
 }
 
 impl Shortlist {
@@ -43,6 +57,10 @@ impl Shortlist {
             in_entries: index::Vec::new(),
             dirty: Vec::new(),
             in_dirty: index::Vec::new(),
+            kept: Vec::new(),
+            work_entries: Vec::new(),
+            work_dirty: Vec::new(),
+            top_k: Vec::new(),
             floor: None,
         }
     }
@@ -61,6 +79,10 @@ impl Shortlist {
         self.in_entries.clone_from(&source.in_entries);
         self.dirty.clone_from(&source.dirty);
         self.in_dirty.clone_from(&source.in_dirty);
+        self.kept.clear();
+        self.work_entries.clear();
+        self.work_dirty.clear();
+        self.top_k.clear();
         self.floor = source.floor;
     }
 
@@ -288,10 +310,15 @@ impl Selection {
         let Some(floor) = self.shortlist.floor else {
             return Ok(None);
         };
-        let mut entries = std::mem::take(&mut self.shortlist.entries);
-        let mut dirty = std::mem::take(&mut self.shortlist.dirty);
+        let mut entries = std::mem::take(&mut self.shortlist.work_entries);
+        entries.clear();
+        std::mem::swap(&mut entries, &mut self.shortlist.entries);
+        let mut dirty = std::mem::take(&mut self.shortlist.work_dirty);
+        dirty.clear();
+        std::mem::swap(&mut dirty, &mut self.shortlist.dirty);
+        let mut kept = std::mem::take(&mut self.shortlist.kept);
+        kept.clear();
         let mut best: Option<Choice> = None;
-        let mut kept = Vec::with_capacity(entries.len().min(Shortlist::MAX_ENTRIES));
         let mut checked = 0_u64;
         let mut failed = false;
 
@@ -362,19 +389,23 @@ impl Selection {
 
         entries.clear();
         dirty.clear();
+        self.shortlist.work_entries = entries;
+        self.shortlist.work_dirty = dirty;
         self.examined = self.examined.saturating_add(checked);
 
         if failed || kept.len() > Shortlist::MAX_ENTRIES {
-            for pos in kept {
+            for &pos in &kept {
                 if let Some(flag) = self.shortlist.in_entries.get_mut(pos) {
                     *flag = false;
                 }
             }
+            kept.clear();
+            self.shortlist.kept = kept;
             self.shortlist.floor = None;
             return Ok(None);
         }
 
-        self.shortlist.entries = kept;
+        self.shortlist.kept = std::mem::replace(&mut self.shortlist.entries, kept);
         match best {
             Some(top) if top.score > floor => Ok(Some(top)),
             _ => {
@@ -406,15 +437,12 @@ impl Selection {
         let mut best_threshold = 0.0_f64;
         let mut ordered = Order::Free;
         let collect_shortlist = examined >= Shortlist::MIN_LISTED;
-        let mut top_k: Vec<(f64, slot::Position)> = if collect_shortlist {
-            Vec::with_capacity(Shortlist::LIMIT + 1)
-        } else {
-            Vec::new()
-        };
+        let mut top_k = std::mem::take(&mut self.shortlist.top_k);
+        top_k.clear();
         let mut kth_floor = 0.0_f64;
         let mut dropped_floor = 0.0_f64;
 
-        self.candidates.retain(|position| {
+        let retain_res = self.candidates.retain(|position| {
             let (var, infeasibility) = rows.row_infeasibility(position)?;
             if infeasibility == 0.0 {
                 return Ok(false);
@@ -492,14 +520,19 @@ impl Selection {
                 }
             }
             Ok(true)
-        })?;
+        });
+        if let Err(err) = retain_res {
+            top_k.clear();
+            self.shortlist.top_k = top_k;
+            return Err(err);
+        }
         self.examined = self.examined.saturating_add(examined);
 
-        Ok(match ordered {
+        let chosen = match ordered {
             Order::Free => {
                 if collect_shortlist && dropped_floor.is_finite() && !top_k.is_empty() {
                     self.shortlist.ensure_allocated(self.candidates.rows());
-                    for (score, pos) in top_k {
+                    for &(score, pos) in &top_k {
                         if score > dropped_floor
                             && let Some(flag) = self.shortlist.in_entries.get_mut(pos)
                             && !*flag
@@ -520,7 +553,10 @@ impl Selection {
                 self.shortlist.clear();
                 self.scan(state, weights, allowance, &excluded)?
             }
-        })
+        };
+        top_k.clear();
+        self.shortlist.top_k = top_k;
+        Ok(chosen)
     }
 
     // The rows whose δ or weight changed keyed again, then the heap's top.

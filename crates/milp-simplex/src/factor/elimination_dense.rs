@@ -1,4 +1,9 @@
 //! Contiguous row-major dense trailing-block LU elimination workspace.
+//!
+//! # References
+//!
+//! - Harry M. Markowitz (1957). The elimination form of the inverse and its application to linear programming. Management Science 3(3):255-269.
+//! - Qi Huangfu, J. A. Julian Hall (2018). Parallelizing the dual revised simplex method. Mathematical Programming Computation 10(1):119-142.
 
 use crate::engine::{self, tolerance};
 use crate::factor::{active, elimination, eta, upper};
@@ -269,6 +274,10 @@ impl DenseBump {
             .get(step * k + step + 1..step * k + k)
             .ok_or(missing)?;
 
+        let mut r0: Option<(&mut [f64], f64)> = None;
+        let mut r1: Option<(&mut [f64], f64)> = None;
+        let mut r2: Option<(&mut [f64], f64)> = None;
+
         for (offset, dst_row) in rest_rows.chunks_exact_mut(k).enumerate() {
             let r = step + 1 + offset;
             let entry_slot = dst_row.get_mut(step).ok_or(missing)?;
@@ -283,10 +292,83 @@ impl DenseBump {
             lower.push(row_id, mult);
 
             let dst_tail = dst_row.get_mut(step + 1..k).ok_or(missing)?;
-            for (dst_val, &piv_val) in dst_tail.iter_mut().zip(piv_tail) {
-                *dst_val -= mult * piv_val;
+            if r0.is_none() {
+                r0 = Some((dst_tail, mult));
+            } else if r1.is_none() {
+                r1 = Some((dst_tail, mult));
+            } else if r2.is_none() {
+                r2 = Some((dst_tail, mult));
+            } else if let (Some(a), Some(b), Some(c)) = (r0.take(), r1.take(), r2.take()) {
+                eliminate_block_4(piv_tail, a, b, c, (dst_tail, mult));
+            }
+        }
+        if let Some(a) = r0.take() {
+            if let Some(b) = r1.take() {
+                if let Some(c) = r2.take() {
+                    eliminate_block_3(piv_tail, a, b, c);
+                } else {
+                    eliminate_block_2(piv_tail, a, b);
+                }
+            } else {
+                eliminate_block_1(piv_tail, a);
             }
         }
         lower.finish(piv_row_id)
+    }
+}
+
+#[inline]
+fn eliminate_block_4(
+    piv_tail: &[f64],
+    (d0, m0): (&mut [f64], f64),
+    (d1, m1): (&mut [f64], f64),
+    (d2, m2): (&mut [f64], f64),
+    (d3, m3): (&mut [f64], f64),
+) {
+    for ((((v0, v1), v2), v3), &p) in d0
+        .iter_mut()
+        .zip(d1.iter_mut())
+        .zip(d2.iter_mut())
+        .zip(d3.iter_mut())
+        .zip(piv_tail)
+    {
+        *v0 -= m0 * p;
+        *v1 -= m1 * p;
+        *v2 -= m2 * p;
+        *v3 -= m3 * p;
+    }
+}
+
+#[inline]
+fn eliminate_block_3(
+    piv_tail: &[f64],
+    (d0, m0): (&mut [f64], f64),
+    (d1, m1): (&mut [f64], f64),
+    (d2, m2): (&mut [f64], f64),
+) {
+    for (((v0, v1), v2), &p) in d0
+        .iter_mut()
+        .zip(d1.iter_mut())
+        .zip(d2.iter_mut())
+        .zip(piv_tail)
+    {
+        *v0 -= m0 * p;
+        *v1 -= m1 * p;
+        *v2 -= m2 * p;
+    }
+}
+
+#[inline]
+fn eliminate_block_2(piv_tail: &[f64], (d0, m0): (&mut [f64], f64), (d1, m1): (&mut [f64], f64)) {
+    for ((v0, v1), &p) in d0.iter_mut().zip(d1.iter_mut()).zip(piv_tail) {
+        *v0 -= m0 * p;
+        *v1 -= m1 * p;
+    }
+}
+
+#[inline]
+fn eliminate_block_1(piv_tail: &[f64], (d0, m0): (&mut [f64], f64)) {
+    for (v0, &p) in d0.iter_mut().zip(piv_tail) {
+        *v0 -= m0 * p;
     }
 }

@@ -6,6 +6,8 @@
 //!
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 
+use std::num::NonZeroU32;
+
 /// Grouped numerical tolerances in scaled space used to steer dual simplex solves.
 ///
 /// [`Tolerances::default`] provides the standard measured defaults. Tolerances steer floating-point
@@ -40,6 +42,7 @@ impl Default for Tolerances {
                     refactor: PIVOT_MISMATCH_REFACTOR,
                     reject: PIVOT_MISMATCH_REJECT,
                 },
+                dense_bump: DenseBump::default(),
             },
             acceptance: Acceptance {
                 residual: RESIDUAL,
@@ -114,6 +117,89 @@ pub struct Pivoting {
     pub growth: f64,
     /// Agreement thresholds comparing row-priced and column-solved pivot elements.
     pub mismatch: Mismatch,
+    /// Thresholds governing when LU factorization switches to dense trailing-block elimination.
+    pub dense_bump: DenseBump,
+}
+
+/// Rational fill-density threshold (`numerator / denominator`) in `[0, 1]` used to gate dense
+/// trailing-block LU elimination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DensityRatio {
+    numerator: u32,
+    denominator: NonZeroU32,
+}
+
+impl DensityRatio {
+    /// Default dense trailing-block fill threshold (`3 / 4`).
+    pub const THREE_QUARTERS: DensityRatio = DensityRatio {
+        numerator: DENSE_BUMP_DENSITY_NUMERATOR,
+        denominator: match NonZeroU32::new(DENSE_BUMP_DENSITY_DENOMINATOR) {
+            Some(den) => den,
+            None => NonZeroU32::MIN,
+        },
+    };
+
+    /// Constructs a density ratio `numerator / denominator` when `denominator > 0` and
+    /// `numerator <= denominator`.
+    pub const fn new(numerator: u32, denominator: u32) -> Option<DensityRatio> {
+        let Some(den) = NonZeroU32::new(denominator) else {
+            return None;
+        };
+        if numerator > denominator {
+            return None;
+        }
+        Some(DensityRatio {
+            numerator,
+            denominator: den,
+        })
+    }
+
+    /// Returns the numerator of the fill-density ratio.
+    pub const fn numerator(self) -> u32 {
+        self.numerator
+    }
+
+    /// Returns the positive denominator of the fill-density ratio.
+    pub const fn denominator(self) -> u32 {
+        self.denominator.get()
+    }
+
+    #[inline]
+    pub(crate) fn meets(self, nonzeros: u64, remaining: u64) -> bool {
+        let rem_sq = remaining.saturating_mul(remaining);
+        nonzeros.saturating_mul(u64::from(self.denominator.get()))
+            >= rem_sq.saturating_mul(u64::from(self.numerator))
+    }
+}
+
+impl Default for DensityRatio {
+    fn default() -> DensityRatio {
+        DensityRatio::THREE_QUARTERS
+    }
+}
+
+/// Thresholds governing when LU factorization switches from sparse Markowitz elimination
+/// to contiguous dense trailing-block elimination.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DenseBump {
+    /// Minimum remaining active rows required before switching to dense elimination.
+    pub tile_cap: u32,
+    /// Maximum remaining active rows permitted for dense elimination.
+    pub max_rows: u32,
+    /// Minimum active-submatrix fill density (`nnz / rem^2`) required to switch to dense
+    /// elimination.
+    pub density: DensityRatio,
+}
+
+impl Default for DenseBump {
+    fn default() -> DenseBump {
+        DenseBump {
+            tile_cap: DENSE_BUMP_TILE_CAP,
+            max_rows: DENSE_BUMP_MAX_ROWS,
+            density: DensityRatio::THREE_QUARTERS,
+        }
+    }
 }
 
 /// Relative mismatch thresholds between `alpha_rq` from the pivot row and `alpha_q[r]`
@@ -236,9 +322,13 @@ pub(crate) const LU_PIVOT_ABSOLUTE: f64 = 1e-10;
 pub(crate) const MARKOWITZ_SEARCH: u32 = 4;
 
 // Dense trailing-block local active submatrix switch thresholds for LU factorization.
-pub(crate) const DENSE_BUMP_MAX_ROWS: u32 = 128;
+pub(crate) const DENSE_BUMP_MAX_ROWS: u32 = 256;
 
 pub(crate) const DENSE_BUMP_TILE_CAP: u32 = 16;
+
+pub(crate) const DENSE_BUMP_DENSITY_NUMERATOR: u32 = 3;
+
+pub(crate) const DENSE_BUMP_DENSITY_DENOMINATOR: u32 = 4;
 
 // Rows of at least this many entries are priced through their nonbasic entries alone.
 pub(crate) const PRICE_DENSE_ROW: usize = 32;

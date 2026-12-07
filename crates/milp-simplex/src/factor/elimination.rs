@@ -102,7 +102,11 @@ enum EliminationStage {
 }
 
 impl Elimination {
-    pub(crate) fn new(rows: u32, structurals: u32) -> Elimination {
+    pub(crate) fn new(
+        rows: u32,
+        structurals: u32,
+        dense_bump: tolerance::DenseBump,
+    ) -> Elimination {
         let mut workspace = submatrix::Workspace::new();
         workspace.reset(rows);
 
@@ -111,12 +115,16 @@ impl Elimination {
             structurals,
             active: active::Active::new(),
             prepass: Prepass::new(),
-            kernel: Kernel::default(),
+            kernel: Kernel::new(dense_bump),
             workspace,
             placement: index::Vec::new(),
             #[cfg(test)]
             trip: CancelTrip::default(),
         }
+    }
+
+    pub(crate) fn dense_bump(&self) -> tolerance::DenseBump {
+        self.kernel.dense_bump
     }
 
     #[cfg(test)]
@@ -410,11 +418,12 @@ impl Prepass {
 }
 
 // Markowitz on the bump, switching to contiguous dense Gaussian elimination once the remaining
-// trailing block reaches the density gate.
+// trailing block reaches the configured density gate.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Kernel {
     searched: u32,
     scanned: u64,
+    dense_bump: tolerance::DenseBump,
     dense: elimination_dense::DenseBump,
 }
 
@@ -433,24 +442,29 @@ enum Search {
 }
 
 impl Kernel {
+    fn new(dense_bump: tolerance::DenseBump) -> Kernel {
+        Kernel {
+            searched: 0,
+            scanned: 0,
+            dense_bump,
+            dense: elimination_dense::DenseBump::default(),
+        }
+    }
+
     // Lines and entries the searches have looked at since the last call.
     fn take_scanned(&mut self) -> u64 {
         std::mem::take(&mut self.scanned)
     }
 
-    fn stage(threshold: f64, active: &active::Active) -> EliminationStage {
+    fn stage(&self, threshold: f64, active: &active::Active) -> EliminationStage {
         if threshold > 0.25 {
             return EliminationStage::Sparse;
         }
         let rem = u64::from(active.remaining());
-        if rem < u64::from(tolerance::DENSE_BUMP_TILE_CAP)
-            || rem > u64::from(tolerance::DENSE_BUMP_MAX_ROWS)
-        {
+        if rem < u64::from(self.dense_bump.tile_cap) || rem > u64::from(self.dense_bump.max_rows) {
             return EliminationStage::Sparse;
         }
-        let nnz = active.nonzeros();
-        let rem_sq = rem.saturating_mul(rem);
-        if nnz.saturating_mul(4) >= rem_sq.saturating_mul(3) {
+        if self.dense_bump.density.meets(active.nonzeros(), rem) {
             EliminationStage::Dense
         } else {
             EliminationStage::Sparse
@@ -472,7 +486,7 @@ impl Kernel {
             }
             steps = steps.wrapping_add(1);
 
-            if Kernel::stage(threshold, active) == EliminationStage::Dense {
+            if self.stage(threshold, active) == EliminationStage::Dense {
                 let (completion, scanned) =
                     self.dense.run(threshold, active, upper, lower, cancel)?;
                 self.scanned = self.scanned.saturating_add(scanned);

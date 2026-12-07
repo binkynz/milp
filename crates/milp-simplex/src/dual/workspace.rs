@@ -59,6 +59,39 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn empty() -> Workspace {
+        Workspace {
+            tableau: TableauVectors {
+                rho: scattered::Scattered::new(0),
+                row: scattered::Scattered::new(0),
+                column: scattered::Scattered::new(0),
+                tau: scattered::Scattered::new(0),
+            },
+            basis: BasisVectors {
+                unit: scattered::Scattered::new(0),
+                flip: scattered::Scattered::new(0),
+                rhs: scattered::Scattered::new(0),
+            },
+            rho_bits: Vec::new(),
+            priced: 0,
+        }
+    }
+
+    pub(crate) fn tableau_for(scaling: &scale::Scaling) -> Workspace {
+        let mut ws = Workspace::empty();
+        ws.prepare_tableau(scaling);
+        ws
+    }
+
+    pub(crate) fn prepare_tableau(&mut self, scaling: &scale::Scaling) {
+        let rows = scaling.rows();
+        let vars = scaling.structurals().saturating_add(rows);
+        self.tableau.rho.resize(rows);
+        self.tableau.row.resize(vars);
+        self.basis.unit.resize(rows);
+        self.priced = 0;
+    }
+
     // ρ_r = B⁻ᵀe_r.
     pub(crate) fn rho(&self) -> &scattered::Scattered<slot::Row> {
         &self.tableau.rho

@@ -16,7 +16,8 @@
 //! - Harry M. Markowitz (1957). The elimination form of the inverse and its application to
 //!   linear programming. Management Science 3(3):255-269.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use num_bigint::BigInt;
@@ -46,6 +47,17 @@ pub struct SolveResult<T> {
 }
 
 type RationalEquation = (BTreeMap<usize, BigRational>, BigRational);
+
+struct DenseEquation {
+    terms: Vec<(usize, BigRational)>,
+    rhs: BigRational,
+}
+
+struct PivotRow {
+    unknown: usize,
+    terms: Vec<(usize, BigRational)>,
+    rhs: BigRational,
+}
 
 /// Solves a square sparse `i64`-coefficient system `A x = b` over the rationals, returning
 /// `(numerators, common_denominator)` with `common_denominator > 0`.
@@ -246,10 +258,11 @@ fn build_dense_equations<C, V>(
     rhs: &[BigInt],
     col_of: impl Fn(&C) -> Option<usize>,
     val_of: impl Fn(&V) -> BigRational,
-) -> Option<Vec<RationalEquation>> {
+) -> Option<Vec<DenseEquation>> {
     let mut equations = Vec::with_capacity(rows.len());
+    let mut scratch: Vec<(usize, BigRational)> = Vec::new();
     for (row, target) in rows.iter().zip(rhs) {
-        let mut terms: BTreeMap<usize, BigRational> = BTreeMap::new();
+        let mut terms = Vec::with_capacity(row.len());
         for (col, val) in row {
             let col_idx = col_of(col)?;
             if col_idx >= unknowns {
@@ -257,26 +270,64 @@ fn build_dense_equations<C, V>(
             }
             let rat = val_of(val);
             if !rat.is_zero() {
-                *terms.entry(col_idx).or_insert_with(BigRational::zero) += rat;
+                terms.push((col_idx, rat));
             }
         }
-        terms.retain(|_, coeff| !coeff.is_zero());
-        equations.push((terms, BigRational::from_integer(target.clone())));
+        coalesce_sorted_terms(&mut terms, &mut scratch);
+        equations.push(DenseEquation {
+            terms,
+            rhs: BigRational::from_integer(target.clone()),
+        });
     }
 
     Some(equations)
 }
 
+fn coalesce_sorted_terms(
+    terms: &mut Vec<(usize, BigRational)>,
+    scratch: &mut Vec<(usize, BigRational)>,
+) {
+    if terms.len() <= 1 {
+        return;
+    }
+    let strictly_sorted = terms
+        .windows(2)
+        .all(|pair| match (pair.first(), pair.get(1)) {
+            (Some((a, _)), Some((b, _))) => a < b,
+            _ => false,
+        });
+    if strictly_sorted {
+        return;
+    }
+    terms.sort_by_key(|&(col, _)| col);
+    scratch.clear();
+    for (col, val) in terms.drain(..) {
+        if let Some((last_col, last_val)) = scratch.last_mut()
+            && *last_col == col
+        {
+            *last_val += val;
+            if last_val.is_zero() {
+                scratch.pop();
+            }
+        } else if !val.is_zero() {
+            scratch.push((col, val));
+        }
+    }
+    std::mem::swap(terms, scratch);
+    scratch.clear();
+}
+
 fn solve_markowitz_dense_scaled(
     unknowns: usize,
-    equations: Vec<RationalEquation>,
+    equations: Vec<DenseEquation>,
     limit: Limit,
     abort: Option<&AtomicBool>,
 ) -> Option<SolveResult<dixon::ScaledSolution>> {
-    let (solved, markowitz_ops) = solve_markowitz(equations, limit, abort)?;
-    let values: Vec<BigRational> = (0..unknowns)
-        .map(|col| solved.get(&col).cloned())
-        .collect::<Option<Vec<_>>>()?;
+    let (solved, markowitz_ops) = solve_markowitz_dense(unknowns, equations, limit, abort)?;
+    let values: Vec<BigRational> = solved.into_iter().collect::<Option<Vec<_>>>()?;
+    if values.len() != unknowns {
+        return None;
+    }
     let common_den = rational::Rational::common_denom(values.iter());
     let nums = values
         .iter()
@@ -293,15 +344,16 @@ fn try_dixon_rational(equations: &[RationalEquation]) -> Option<(BTreeMap<usize,
     if equations.is_empty() {
         return Some((BTreeMap::new(), BigInt::one()));
     }
-    let mut key_set = BTreeSet::new();
+    let mut keys = Vec::new();
     for (terms, _) in equations {
         for (&col, val) in terms {
             if !val.is_zero() {
-                key_set.insert(col);
+                keys.push(col);
             }
         }
     }
-    let keys: Vec<usize> = key_set.into_iter().collect();
+    keys.sort_unstable();
+    keys.dedup();
     if keys.len() != equations.len() {
         return None;
     }
@@ -311,12 +363,18 @@ fn try_dixon_rational(equations: &[RationalEquation]) -> Option<(BTreeMap<usize,
     for (terms, rhs) in equations {
         let row_den = rational::Rational::common_denom(terms.values().chain([rhs]));
         let mut row = Vec::with_capacity(terms.len());
-        for (col, val) in terms {
+        let mut k_idx = 0_usize;
+        for (&col, val) in terms {
             if val.is_zero() {
                 continue;
             }
-            let dense = keys.binary_search(col).ok()?;
-            row.push((dense, rational::Rational::scale_to(val, &row_den)));
+            while keys.get(k_idx).is_some_and(|&k| k < col) {
+                k_idx += 1;
+            }
+            if keys.get(k_idx) != Some(&col) {
+                return None;
+            }
+            row.push((k_idx, rational::Rational::scale_to(val, &row_den)));
         }
         int_rows.push(row);
         int_rhs.push(rational::Rational::scale_to(rhs, &row_den));
@@ -332,72 +390,268 @@ fn solve_markowitz(
     limit: Limit,
     abort: Option<&AtomicBool>,
 ) -> Option<(BTreeMap<usize, BigRational>, u64)> {
-    let mut spent = 0_u64;
-    let mut rows: Vec<Option<RationalEquation>> = equations
+    let mut col_keys = Vec::new();
+    for (terms, _) in &equations {
+        for (&col, val) in terms {
+            if !val.is_zero() {
+                col_keys.push(col);
+            }
+        }
+    }
+    col_keys.sort_unstable();
+    col_keys.dedup();
+
+    let mut dense_eqs = Vec::with_capacity(equations.len());
+    for (terms, rhs) in equations {
+        let mut dense_terms = Vec::with_capacity(terms.len());
+        let mut k_idx = 0_usize;
+        for (col, val) in terms {
+            if val.is_zero() {
+                continue;
+            }
+            while col_keys.get(k_idx).is_some_and(|&k| k < col) {
+                k_idx += 1;
+            }
+            if col_keys.get(k_idx) != Some(&col) {
+                return None;
+            }
+            dense_terms.push((k_idx, val));
+        }
+        dense_eqs.push(DenseEquation {
+            terms: dense_terms,
+            rhs,
+        });
+    }
+
+    let (solved, spent) = solve_markowitz_dense(col_keys.len(), dense_eqs, limit, abort)?;
+    let out: BTreeMap<usize, BigRational> = col_keys
         .into_iter()
-        .map(|(mut terms, rhs)| {
-            terms.retain(|_, coeff| !coeff.is_zero());
-            Some((terms, rhs))
-        })
+        .zip(solved)
+        .filter_map(|(key, val)| val.map(|v| (key, v)))
         .collect();
-    let mut by_len: BTreeSet<(usize, usize)> = BTreeSet::new();
-    let mut col_rows: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    for (row_id, slot) in rows.iter().enumerate() {
-        let Some((terms, _)) = slot else {
-            continue;
-        };
-        by_len.insert((terms.len(), row_id));
-        for &col in terms.keys() {
-            col_rows.entry(col).or_default().insert(row_id);
+    Some((out, spent))
+}
+
+struct MarkowitzState {
+    rows: Vec<Option<DenseEquation>>,
+    row_epoch: Vec<u64>,
+    by_len: BinaryHeap<Reverse<(usize, usize, u64)>>,
+    col_deg: Vec<usize>,
+    col_rows: Vec<Vec<usize>>,
+    merge_buf: Vec<(usize, BigRational)>,
+}
+
+impl MarkowitzState {
+    fn new(num_cols: usize, equations: Vec<DenseEquation>) -> MarkowitzState {
+        let num_rows = equations.len();
+        let rows: Vec<Option<DenseEquation>> = equations.into_iter().map(Some).collect();
+        let row_epoch = vec![0_u64; num_rows];
+        let mut by_len = BinaryHeap::with_capacity(num_rows);
+        let mut col_deg = vec![0_usize; num_cols];
+        let mut col_rows = vec![Vec::new(); num_cols];
+        for (row_id, slot) in rows.iter().enumerate() {
+            let Some(eq) = slot else {
+                continue;
+            };
+            by_len.push(Reverse((eq.terms.len(), row_id, 0)));
+            for &(col, _) in &eq.terms {
+                if let Some(deg) = col_deg.get_mut(col) {
+                    *deg += 1;
+                }
+                if let Some(list) = col_rows.get_mut(col) {
+                    list.push(row_id);
+                }
+            }
+        }
+
+        MarkowitzState {
+            rows,
+            row_epoch,
+            by_len,
+            col_deg,
+            col_rows,
+            merge_buf: Vec::new(),
         }
     }
 
-    let mut pivots: Vec<(usize, BTreeMap<usize, BigRational>, BigRational)> = Vec::new();
-    while let Some(&(len, row_id)) = by_len.first() {
+    fn eliminate_dependents(
+        &mut self,
+        unknown: usize,
+        pivot_terms: &[(usize, BigRational)],
+        pivot_rhs: &BigRational,
+        dependents: &[usize],
+    ) {
+        for &dep_id in dependents {
+            let Some(slot) = self.rows.get_mut(dep_id) else {
+                continue;
+            };
+            let Some(mut dep) = slot.take() else {
+                continue;
+            };
+            let Ok(unk_idx) = dep.terms.binary_search_by_key(&unknown, |&(col, _)| col) else {
+                *slot = Some(dep);
+                continue;
+            };
+            let old_len = dep.terms.len();
+            let factor = dep
+                .terms
+                .get(unk_idx)
+                .map(|(_, val)| val.clone())
+                .unwrap_or_else(BigRational::zero);
+            self.merge_buf.clear();
+
+            {
+                let mut dep_iter = dep
+                    .terms
+                    .drain(..)
+                    .filter(|&(col, _)| col != unknown)
+                    .peekable();
+                let mut piv_iter = pivot_terms.iter().peekable();
+
+                loop {
+                    match (dep_iter.peek(), piv_iter.peek()) {
+                        (Some(&(d_col, _)), Some(&&(p_col, _))) => {
+                            if d_col < p_col {
+                                if let Some(term) = dep_iter.next() {
+                                    self.merge_buf.push(term);
+                                }
+                            } else if p_col < d_col {
+                                if let Some((p_col, p_coeff)) = piv_iter.next() {
+                                    let entry = -(&factor * p_coeff);
+                                    if !entry.is_zero() {
+                                        self.merge_buf.push((*p_col, entry));
+                                        if let Some(deg) = self.col_deg.get_mut(*p_col) {
+                                            *deg += 1;
+                                        }
+                                        if let Some(list) = self.col_rows.get_mut(*p_col) {
+                                            list.push(dep_id);
+                                        }
+                                    }
+                                }
+                            } else if let (Some((d_col, d_val)), Some((_, p_coeff))) =
+                                (dep_iter.next(), piv_iter.next())
+                            {
+                                let entry = d_val - &factor * p_coeff;
+                                if !entry.is_zero() {
+                                    self.merge_buf.push((d_col, entry));
+                                } else if let Some(deg) = self.col_deg.get_mut(d_col) {
+                                    *deg = deg.saturating_sub(1);
+                                }
+                            }
+                        }
+                        (Some(_), None) => {
+                            self.merge_buf.extend(dep_iter);
+                            break;
+                        }
+                        (None, Some(_)) => {
+                            for (p_col, p_coeff) in piv_iter {
+                                let entry = -(&factor * p_coeff);
+                                if !entry.is_zero() {
+                                    self.merge_buf.push((*p_col, entry));
+                                    if let Some(deg) = self.col_deg.get_mut(*p_col) {
+                                        *deg += 1;
+                                    }
+                                    if let Some(list) = self.col_rows.get_mut(*p_col) {
+                                        list.push(dep_id);
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        (None, None) => break,
+                    }
+                }
+            }
+
+            std::mem::swap(&mut dep.terms, &mut self.merge_buf);
+            self.merge_buf.clear();
+            dep.rhs -= factor * pivot_rhs;
+            let new_len = dep.terms.len();
+            if new_len != old_len
+                && let Some(epoch) = self.row_epoch.get_mut(dep_id)
+            {
+                *epoch = epoch.wrapping_add(1);
+                self.by_len.push(Reverse((new_len, dep_id, *epoch)));
+            }
+            *slot = Some(dep);
+        }
+    }
+}
+
+fn solve_markowitz_dense(
+    num_cols: usize,
+    equations: Vec<DenseEquation>,
+    limit: Limit,
+    abort: Option<&AtomicBool>,
+) -> Option<(Vec<Option<BigRational>>, u64)> {
+    let mut spent = 0_u64;
+    let mut state = MarkowitzState::new(num_cols, equations);
+
+    let mut pivots: Vec<PivotRow> = Vec::new();
+    while let Some(Reverse((_, row_id, epoch))) = state.by_len.pop() {
         if is_aborted(abort) {
             return None;
         }
-        by_len.remove(&(len, row_id));
-        let Some((mut terms, rhs)) = rows.get_mut(row_id).and_then(Option::take) else {
+        if state.row_epoch.get(row_id).copied() != Some(epoch) {
+            continue;
+        }
+        let Some(eq) = state.rows.get_mut(row_id).and_then(Option::take) else {
             continue;
         };
-        for &col in terms.keys() {
-            if let Some(set) = col_rows.get_mut(&col) {
-                set.remove(&row_id);
+        for &(col, _) in &eq.terms {
+            if let Some(deg) = state.col_deg.get_mut(col) {
+                *deg = deg.saturating_sub(1);
             }
         }
-        let Some((unknown, _)) = terms
-            .keys()
-            .map(|&col| (col, col_rows.get(&col).map_or(0, BTreeSet::len)))
+        let Some((unknown, _)) = eq
+            .terms
+            .iter()
+            .map(|&(col, _)| (col, state.col_deg.get(col).copied().unwrap_or(0)))
             .min_by_key(|&(col, deg)| (deg, col))
         else {
-            if !rhs.is_zero() {
+            if !eq.rhs.is_zero() {
                 return None;
             }
             continue;
         };
-        let coefficient = terms.remove(&unknown)?;
-        let normalized_terms: BTreeMap<usize, BigRational> = terms
-            .into_iter()
-            .map(|(other, coeff)| (other, coeff / &coefficient))
-            .collect();
-        let normalized_rhs = rhs / &coefficient;
-        let dependents: Vec<usize> = col_rows
-            .remove(&unknown)
-            .map(|set| set.into_iter().collect())
+        let piv_pos = eq
+            .terms
+            .binary_search_by_key(&unknown, |&(col, _)| col)
+            .ok()?;
+        let mut coefficient = BigRational::zero();
+        let mut normalized_terms = Vec::with_capacity(eq.terms.len().saturating_sub(1));
+        for (idx, (col, coeff)) in eq.terms.into_iter().enumerate() {
+            if idx == piv_pos {
+                coefficient = coeff;
+            } else {
+                normalized_terms.push((col, coeff));
+            }
+        }
+        for (_, coeff) in &mut normalized_terms {
+            *coeff = &*coeff / &coefficient;
+        }
+        let normalized_rhs = eq.rhs / &coefficient;
+        let mut dependents = state
+            .col_rows
+            .get_mut(unknown)
+            .map(std::mem::take)
             .unwrap_or_default();
+        dependents.sort_unstable();
+        dependents.dedup();
 
         if !dependents.is_empty() {
             let pivot_words = 2_u64.saturating_add(
                 normalized_terms
-                    .values()
+                    .iter()
+                    .map(|(_, coeff)| coeff)
                     .chain([&normalized_rhs])
                     .map(rational_words)
                     .fold(0_u64, u64::saturating_add),
             );
             for &dep_id in &dependents {
-                if let Some(Some((row, _))) = rows.get(dep_id)
-                    && let Some(factor) = row.get(&unknown)
+                if let Some(Some(dep)) = state.rows.get(dep_id)
+                    && let Ok(idx) = dep.terms.binary_search_by_key(&unknown, |&(col, _)| col)
+                    && let Some((_, factor)) = dep.terms.get(idx)
                 {
                     spent =
                         spent.saturating_add(rational_words(factor).saturating_mul(pivot_words));
@@ -408,78 +662,33 @@ fn solve_markowitz(
             {
                 return None;
             }
-            eliminate_dependents(
-                unknown,
-                &normalized_terms,
-                &normalized_rhs,
-                &dependents,
-                &mut rows,
-                &mut by_len,
-                &mut col_rows,
-            );
+            state.eliminate_dependents(unknown, &normalized_terms, &normalized_rhs, &dependents);
         }
 
-        pivots.push((unknown, normalized_terms, normalized_rhs));
+        pivots.push(PivotRow {
+            unknown,
+            terms: normalized_terms,
+            rhs: normalized_rhs,
+        });
     }
 
-    let solved = back_substitute(&pivots)?;
+    let solved = back_substitute_dense(num_cols, &pivots)?;
 
     Some((solved, spent))
 }
 
-fn eliminate_dependents(
-    unknown: usize,
-    pivot_terms: &BTreeMap<usize, BigRational>,
-    pivot_rhs: &BigRational,
-    dependents: &[usize],
-    rows: &mut [Option<RationalEquation>],
-    by_len: &mut BTreeSet<(usize, usize)>,
-    col_rows: &mut BTreeMap<usize, BTreeSet<usize>>,
-) {
-    for &dep_id in dependents {
-        let Some(slot) = rows.get_mut(dep_id) else {
-            continue;
-        };
-        let Some((mut dep_terms, dep_rhs)) = slot.take() else {
-            continue;
-        };
-        let old_len = dep_terms.len();
-        by_len.remove(&(old_len, dep_id));
-        let Some(factor) = dep_terms.remove(&unknown) else {
-            by_len.insert((old_len, dep_id));
-            *slot = Some((dep_terms, dep_rhs));
-            continue;
-        };
-        for (other, coeff) in pivot_terms {
-            let entry = dep_terms.remove(other).unwrap_or_else(BigRational::zero) - &factor * coeff;
-            if !entry.is_zero() {
-                dep_terms.insert(*other, entry);
-                col_rows.entry(*other).or_default().insert(dep_id);
-            } else if let Some(set) = col_rows.get_mut(other) {
-                set.remove(&dep_id);
-            }
+fn back_substitute_dense(num_cols: usize, pivots: &[PivotRow]) -> Option<Vec<Option<BigRational>>> {
+    let mut solved: Vec<Option<BigRational>> = vec![None; num_cols];
+    for pivot in pivots.iter().rev() {
+        let mut value = pivot.rhs.clone();
+        for (other, coeff) in &pivot.terms {
+            let known = solved.get(*other).and_then(Option::as_ref)?;
+            value -= coeff * known;
         }
-        let new_rhs = dep_rhs - factor * pivot_rhs;
-        by_len.insert((dep_terms.len(), dep_id));
-        *slot = Some((dep_terms, new_rhs));
+        let dst = solved.get_mut(pivot.unknown)?;
+        *dst = Some(value);
     }
-}
-
-fn back_substitute(
-    pivots: &[(usize, BTreeMap<usize, BigRational>, BigRational)],
-) -> Option<BTreeMap<usize, BigRational>> {
-    pivots
-        .iter()
-        .rev()
-        .try_fold(BTreeMap::new(), |mut solved, (unknown, terms, rhs)| {
-            let value = terms.iter().try_fold(rhs.clone(), |sum, (other, coeff)| {
-                solved
-                    .get(other)
-                    .map(|known: &BigRational| sum - coeff * known)
-            })?;
-            solved.insert(*unknown, value);
-            Some(solved)
-        })
+    Some(solved)
 }
 
 #[inline]
@@ -638,6 +847,69 @@ mod tests {
             None
         );
         assert!(flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn sparse_permuted_duplicate_and_singular_systems_match_exact_solutions() {
+        // Duplicate and unsorted column indices (including cancellation to zero) in Markowitz path.
+        let p = i64::try_from(dixon::PRIME).unwrap();
+        let rows = vec![
+            vec![(2_u32, 1_i64), (0, p), (2, -1), (1, 3), (1, -3)],
+            vec![(1, 2), (0, 1), (2, 1)],
+            vec![(2, 4), (0, 0), (1, -1)],
+        ];
+        let rhs = vec![BigInt::from(2 * p), BigInt::from(7), BigInt::from(11)];
+        let res = linear::solve_i64_scaled(3, &rows, &rhs, linear::Limit::Unlimited, None).unwrap();
+        assert!(res.markowitz_ops > 0);
+        let sol = rational::Rational::to_rationals(&res.solution.0, &res.solution.1);
+        assert_eq!(sol, vec![rat(2, 1), rat(1, 1), rat(3, 1)]);
+
+        // Step-limit boundary: exact ops succeeds, ops - 1 returns None.
+        let eqs = vec![
+            (
+                BTreeMap::from([(10, rat(1, 1)), (20, rat(2, 1)), (30, rat(1, 1))]),
+                rat(8, 1),
+            ),
+            (
+                BTreeMap::from([(10, rat(2, 1)), (20, rat(1, 1)), (40, rat(3, 1))]),
+                rat(16, 1),
+            ),
+            (
+                BTreeMap::from([(20, rat(1, 1)), (30, rat(-1, 1)), (40, rat(1, 1))]),
+                rat(3, 1),
+            ),
+            (
+                BTreeMap::from([(10, rat(1, 1)), (30, rat(1, 1)), (40, rat(2, 1))]),
+                rat(12, 1),
+            ),
+        ];
+        let full = linear::solve_rational(eqs.clone(), linear::Limit::Steps(10_000), None).unwrap();
+        assert_eq!(full.solution.get(&10), Some(&rat(1, 1)));
+        assert_eq!(full.solution.get(&20), Some(&rat(2, 1)));
+        assert_eq!(full.solution.get(&30), Some(&rat(3, 1)));
+        assert_eq!(full.solution.get(&40), Some(&rat(4, 1)));
+        let exact_cap =
+            linear::solve_rational(eqs.clone(), linear::Limit::Steps(full.markowitz_ops), None)
+                .unwrap();
+        assert_eq!(exact_cap.solution, full.solution);
+        assert_eq!(
+            linear::solve_rational(eqs, linear::Limit::Steps(full.markowitz_ops - 1), None),
+            None
+        );
+
+        // Singular 3x3 with a redundant zeroed row after elimination.
+        let singular_eqs = vec![
+            (BTreeMap::from([(0, rat(1, 1)), (1, rat(2, 1))]), rat(3, 1)),
+            (BTreeMap::from([(1, rat(1, 1)), (2, rat(1, 1))]), rat(2, 1)),
+            (
+                BTreeMap::from([(0, rat(1, 1)), (1, rat(3, 1)), (2, rat(1, 1))]),
+                rat(5, 1),
+            ),
+        ];
+        assert_eq!(
+            linear::solve_rational(singular_eqs, linear::Limit::Unlimited, None),
+            None
+        );
     }
 
     proptest! {

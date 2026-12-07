@@ -60,6 +60,7 @@ pub struct Engine {
     proofs: Proofs,
     history: History,
     stats: Stats,
+    tableau_workspace: Option<dual::workspace::Workspace>,
 }
 
 /// Failure while rebuilding an engine without deactivated or dropped rows via [`Engine::rebuild`].
@@ -163,20 +164,42 @@ impl Engine {
     }
 
     // What the tableau view solves with and charges its work to.
-    pub(crate) fn factored(
+    pub(crate) fn tableau_parts(
         &mut self,
-    ) -> (
-        &scale::Scaling,
-        &state::State,
-        &mut dual::Dual,
-        &mut counter::Counters,
-    ) {
+    ) -> Result<
         (
+            &scale::Scaling,
+            &state::State,
+            &mut dual::Dual,
+            &mut counter::Counters,
+            &mut dual::workspace::Workspace,
+        ),
+        InvariantError,
+    > {
+        let workspace = self.tableau_workspace.as_mut().ok_or(InvariantError {
+            at: "engine::tableau_parts",
+        })?;
+        Ok((
             self.spec.problem.scaling(),
             &self.state,
             &mut self.dual,
             &mut self.stats.counters,
-        )
+            workspace,
+        ))
+    }
+
+    pub(crate) fn prepare_tableau_workspace(&mut self) {
+        let scaling = self.spec.problem.scaling();
+        match self.tableau_workspace.as_mut() {
+            Some(ws) => ws.prepare_tableau(scaling),
+            None => {
+                self.tableau_workspace = Some(dual::workspace::Workspace::tableau_for(scaling));
+            }
+        }
+    }
+
+    pub(crate) fn tableau_workspace(&self) -> Option<&dual::workspace::Workspace> {
+        self.tableau_workspace.as_ref()
     }
 
     // Initial basis on creation, chosen from settings.
@@ -231,6 +254,7 @@ impl Engine {
                 version: row::Version::new(identity),
             },
             stats: Stats::default(),
+            tableau_workspace: None,
         }
     }
 
