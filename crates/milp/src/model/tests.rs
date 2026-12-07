@@ -1,8 +1,10 @@
 //! Unit tests for checked model construction, holds, and lexicographic metadata.
 
+use std::str::FromStr as _;
+
 use milp_core::{domain, invariant};
 
-use crate::{exact, model, options, solve};
+use crate::{exact, lp, model, options, solve};
 
 const LIMIT: i64 = domain::COEFFICIENT_LIMIT;
 
@@ -147,12 +149,8 @@ fn indicator_coefficients_accept_boundary_and_reject_out_of_range() {
             let lit = b.add_binary().unwrap();
             let x = b.add_binary().unwrap();
             let rhs = if coeff > 0 { 0 } else { -LIMIT };
-            b.add_indicator(
-                lit,
-                active_on,
-                model::LinearLe::new([(x, coeff)], rhs).unwrap(),
-            )
-            .unwrap();
+            b.add_indicator(lit, active_on, [(x, coeff)], model::LinearRange::le(rhs))
+                .unwrap();
             b.set_objective(model::Sense::Minimize, [(lit, 1), (x, 1)])
                 .unwrap();
             let out = b
@@ -167,7 +165,7 @@ fn indicator_coefficients_accept_boundary_and_reject_out_of_range() {
         let lit = b_bigm.add_binary().unwrap();
         let x = b_bigm.add_integer(0, LIMIT).unwrap();
         b_bigm
-            .add_indicator(lit, active_on, model::LinearLe::new([(x, 1)], 0).unwrap())
+            .add_indicator(lit, active_on, [(x, 1)], model::LinearRange::le(0))
             .unwrap();
         b_bigm
             .set_objective(model::Sense::Minimize, [(lit, 1)])
@@ -182,11 +180,7 @@ fn indicator_coefficients_accept_boundary_and_reject_out_of_range() {
             let x = b.add_binary().unwrap();
             let rhs = if bad > 0 { 0 } else { bad };
             assert_eq!(
-                b.add_indicator(
-                    lit,
-                    active_on,
-                    model::LinearLe::new([(x, bad)], rhs).unwrap()
-                ),
+                b.add_indicator(lit, active_on, [(x, bad)], model::LinearRange::le(rhs)),
                 Err(model::BuildError::CoefficientLimitExceeded { coefficient: bad })
             );
 
@@ -195,11 +189,7 @@ fn indicator_coefficients_accept_boundary_and_reject_out_of_range() {
             let x0 = b_slack0.add_binary().unwrap();
             let rhs0 = if bad > 0 { bad } else { 0 };
             assert_eq!(
-                b_slack0.add_indicator(
-                    lit0,
-                    active_on,
-                    model::LinearLe::new([(x0, bad)], rhs0).unwrap()
-                ),
+                b_slack0.add_indicator(lit0, active_on, [(x0, bad)], model::LinearRange::le(rhs0)),
                 Err(model::BuildError::CoefficientLimitExceeded { coefficient: bad })
             );
         }
@@ -212,7 +202,8 @@ fn indicator_coefficients_accept_boundary_and_reject_out_of_range() {
         b_one.add_indicator(
             lit_one,
             model::ActiveOn::One,
-            model::LinearLe::new([(x_one, 1)], 0).unwrap(),
+            [(x_one, 1)],
+            model::LinearRange::le(0),
         ),
         Err(model::BuildError::CoefficientLimitExceeded {
             coefficient: LIMIT + 1,
@@ -226,7 +217,8 @@ fn indicator_coefficients_accept_boundary_and_reject_out_of_range() {
         b_zero.add_indicator(
             lit_zero,
             model::ActiveOn::Zero,
-            model::LinearLe::new([(x_zero, 1)], 0).unwrap(),
+            [(x_zero, 1)],
+            model::LinearRange::le(0),
         ),
         Err(model::BuildError::CoefficientLimitExceeded {
             coefficient: -(LIMIT + 1),
@@ -242,7 +234,8 @@ fn indicator_coefficients_accept_boundary_and_reject_out_of_range() {
         b_unknown.add_indicator(
             lit_u,
             model::ActiveOn::One,
-            model::LinearLe::new([(foreign_var, LIMIT + 1)], 0).unwrap(),
+            [(foreign_var, LIMIT + 1)],
+            model::LinearRange::le(0),
         ),
         Err(model::BuildError::UnknownVar(foreign_var))
     );
@@ -348,7 +341,7 @@ fn indicator_rational_and_decimal_validate_errors_atomically() {
 
     // Range whose upper side is bounded (x <= 5) but lower side is unbounded (-x <= -1 needs x >= -inf)
     // must fail cleanly without leaving a partial row in the builder.
-    let res = b.add_indicator_rational(
+    let res = b.add_indicator(
         lit,
         model::ActiveOn::One,
         [(half, exact::Rational::new(1, 2).unwrap())],
@@ -362,7 +355,7 @@ fn indicator_rational_and_decimal_validate_errors_atomically() {
         Err(model::BuildError::InvalidIndicator { .. })
     ));
 
-    let crossed = b.add_indicator_decimal(
+    let crossed = b.add_indicator(
         lit,
         model::ActiveOn::Zero,
         [(half, exact::Decimal::from_i64(1))],
@@ -381,4 +374,132 @@ fn indicator_rational_and_decimal_validate_errors_atomically() {
     b.set_objective(model::Sense::Minimize, [(lit, 1)]).unwrap();
     let mdl = b.build().unwrap();
     assert_eq!(mdl.num_rows(), 0);
+}
+
+#[test]
+fn unified_set_objective_with_rational_and_decimal_solves_and_rejects_lp_lowering() {
+    let mut b_rat = model::Builder::new();
+    let x = b_rat.add_continuous(0, 4).unwrap();
+    b_rat
+        .add_ge(
+            [(x, exact::Rational::one())],
+            exact::Rational::new(3, 2).unwrap(),
+        )
+        .unwrap();
+    b_rat
+        .set_objective_with_offset(
+            model::Sense::Minimize,
+            [(x, exact::Rational::new(2, 3).unwrap())],
+            exact::Rational::new(1, 5).unwrap(),
+        )
+        .unwrap();
+    let mdl_rat = b_rat.build().unwrap();
+    assert!(matches!(
+        mdl_rat.to_lp_solver(),
+        Err(lp::Error::NotPureLp { .. })
+    ));
+    let out_rat = mdl_rat.solve(&options::Options::default()).unwrap();
+    assert_eq!(out_rat.status(), solve::Status::Optimal);
+    assert_eq!(
+        out_rat.objective(),
+        Some(&exact::Rational::new(6, 5).unwrap())
+    );
+
+    let mut b_dec = model::Builder::new();
+    let y = b_dec.add_integer(1, 5).unwrap();
+    b_dec
+        .set_objective(
+            model::Sense::Minimize,
+            [(y, exact::Decimal::from_str("0.25").unwrap())],
+        )
+        .unwrap();
+    let out_dec = b_dec
+        .build()
+        .unwrap()
+        .solve(&options::Options::default())
+        .unwrap();
+    assert_eq!(out_dec.status(), solve::Status::Optimal);
+    assert_eq!(
+        out_dec.objective(),
+        Some(&exact::Rational::new(1, 4).unwrap())
+    );
+}
+
+#[test]
+fn unified_indicator_supports_integer_ge_eq_and_range() {
+    let mut b = model::Builder::new();
+    let lit = b.add_binary().unwrap();
+    let x = b.add_integer(0, 10).unwrap();
+    let eq_handles = b
+        .add_indicator(
+            lit,
+            model::ActiveOn::One,
+            [(x, 1)],
+            model::LinearRange::eq(4),
+        )
+        .unwrap();
+    assert_eq!(eq_handles.len(), 2);
+
+    let crossed = b.add_indicator(
+        lit,
+        model::ActiveOn::Zero,
+        [(x, 1)],
+        model::LinearRange::Range { lower: 5, upper: 2 },
+    );
+    assert_eq!(
+        crossed,
+        Err(model::BuildError::Bounds(model::BoundsError::Crossed {
+            lower: 5,
+            upper: 2,
+        }))
+    );
+
+    b.set_objective(model::Sense::Minimize, [(lit, -10), (x, 1)])
+        .unwrap();
+    let out = b
+        .build()
+        .unwrap()
+        .solve(&options::Options::default())
+        .unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    assert_eq!(out.objective(), Some(&exact::Rational::from(-6)));
+}
+
+#[test]
+fn unified_lp_builder_and_solver_accept_i64_rational_and_decimal_rows() {
+    let mut b = lp::Builder::new();
+    let x = b.add_bounded(0, 10).unwrap();
+    let y = b.add_bounded(0, 10).unwrap();
+    b.add_range(
+        [
+            (x, exact::Decimal::from_str("0.5").unwrap()),
+            (y, exact::Decimal::from_str("0.5").unwrap()),
+        ],
+        exact::Decimal::from_str("1.5").unwrap(),
+        exact::Decimal::from_str("4.0").unwrap(),
+    )
+    .unwrap();
+    b.add_ge(
+        [(x, exact::Rational::new(1, 3).unwrap())],
+        exact::Rational::new(2, 3).unwrap(),
+    )
+    .unwrap();
+    b.set_objective(model::Sense::Minimize, [(x, 1), (y, 2)])
+        .unwrap();
+
+    let mut solver = b.build().unwrap();
+    let first = solver.solve().unwrap();
+    assert_eq!(first.status(), lp::Status::Optimal);
+    assert_eq!(first.objective(), Some(&exact::Rational::from(3)));
+
+    solver
+        .add_range(
+            [(y, exact::Rational::new(1, 2).unwrap())],
+            exact::Rational::from(2),
+            exact::Rational::from(3),
+        )
+        .unwrap();
+    let second = solver.solve().unwrap();
+    assert_eq!(second.status(), lp::Status::Optimal);
+    assert_eq!(second.objective(), Some(&exact::Rational::from(10)));
 }

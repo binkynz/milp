@@ -20,6 +20,8 @@ use thiserror::Error;
 use milp_core::domain;
 use milp_exact::{decimal as exact_decimal, number, rational as exact_rational};
 
+use crate::model;
+
 /// Errors returned when constructing or parsing an exact [`Rational`] or [`Decimal`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -515,6 +517,295 @@ impl fmt::Debug for Decimal {
 impl fmt::Display for Decimal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.inner)
+    }
+}
+
+mod sealed {
+    pub trait Sealed: Sized {
+        fn zero_scalar() -> Self;
+        fn visit_scalar<R>(
+            self,
+            on_int: impl FnOnce(i64) -> R,
+            on_rational: impl FnOnce(super::Rational) -> R,
+        ) -> R;
+    }
+}
+
+/// Sealed trait implemented exclusively by exact numeric scalar types accepted by [`crate::model`]
+/// and [`crate::lp`] builder APIs: [`i64`], [`Rational`], and [`Decimal`].
+///
+/// Sealed so integer literals unambiguously infer `i64` without type annotations and every linear
+/// coefficient, right-hand side, and objective offset combines in exact integer or rational
+/// arithmetic without intermediate floating-point conversion.
+pub trait Scalar: sealed::Sealed + Clone {}
+
+pub(crate) enum ScalarValue {
+    Int(i64),
+    Rational(Rational),
+}
+
+impl ScalarValue {
+    fn into_rational(self) -> Rational {
+        match self {
+            Self::Int(v) => Rational::from(v),
+            Self::Rational(r) => r,
+        }
+    }
+}
+
+impl sealed::Sealed for i64 {
+    fn zero_scalar() -> Self {
+        0
+    }
+
+    fn visit_scalar<R>(
+        self,
+        on_int: impl FnOnce(i64) -> R,
+        _on_rational: impl FnOnce(Rational) -> R,
+    ) -> R {
+        on_int(self)
+    }
+}
+
+impl Scalar for i64 {}
+
+impl sealed::Sealed for Rational {
+    fn zero_scalar() -> Self {
+        Self::zero()
+    }
+
+    fn visit_scalar<R>(
+        self,
+        _on_int: impl FnOnce(i64) -> R,
+        on_rational: impl FnOnce(Rational) -> R,
+    ) -> R {
+        on_rational(self)
+    }
+}
+
+impl Scalar for Rational {}
+
+impl sealed::Sealed for Decimal {
+    fn zero_scalar() -> Self {
+        Self::from_i64(0)
+    }
+
+    fn visit_scalar<R>(
+        self,
+        _on_int: impl FnOnce(i64) -> R,
+        on_rational: impl FnOnce(Rational) -> R,
+    ) -> R {
+        on_rational(self.to_rational())
+    }
+}
+
+impl Scalar for Decimal {}
+
+pub(crate) fn zero_scalar<T: Scalar>() -> T {
+    <T as sealed::Sealed>::zero_scalar()
+}
+
+fn into_scalar_value<T: Scalar>(value: T) -> ScalarValue {
+    value.visit_scalar(ScalarValue::Int, ScalarValue::Rational)
+}
+
+enum ScalarTerms<K> {
+    Int(Vec<(K, i64)>),
+    Rational(Vec<(K, Rational)>),
+}
+
+impl<K> ScalarTerms<K> {
+    fn into_rational(self) -> Vec<(K, Rational)> {
+        match self {
+            Self::Int(terms) => terms
+                .into_iter()
+                .map(|(k, v)| (k, Rational::from(v)))
+                .collect(),
+            Self::Rational(terms) => terms,
+        }
+    }
+}
+
+fn collect_scalar_terms<K, T: Scalar>(terms: impl IntoIterator<Item = (K, T)>) -> ScalarTerms<K> {
+    let mut int_terms = Vec::new();
+    let mut rat_terms: Option<Vec<(K, Rational)>> = None;
+
+    for (k, val) in terms {
+        match into_scalar_value(val) {
+            ScalarValue::Int(i) => match &mut rat_terms {
+                Some(rat) => rat.push((k, Rational::from(i))),
+                None => int_terms.push((k, i)),
+            },
+            ScalarValue::Rational(r) => {
+                let rat = rat_terms.get_or_insert_with(|| {
+                    int_terms
+                        .drain(..)
+                        .map(|(ik, iv)| (ik, Rational::from(iv)))
+                        .collect()
+                });
+                rat.push((k, r));
+            }
+        }
+    }
+
+    match rat_terms {
+        Some(rat) => ScalarTerms::Rational(rat),
+        None => ScalarTerms::Int(int_terms),
+    }
+}
+
+pub(crate) enum ScalarRow<K> {
+    Int {
+        terms: Vec<(K, i64)>,
+        lower: Option<i64>,
+        upper: Option<i64>,
+    },
+    Rational {
+        terms: Vec<(K, Rational)>,
+        lower: Option<Rational>,
+        upper: Option<Rational>,
+    },
+}
+
+pub(crate) fn collect_scalar_row<K, T: Scalar>(
+    terms: impl IntoIterator<Item = (K, T)>,
+    lower: Option<T>,
+    upper: Option<T>,
+) -> ScalarRow<K> {
+    let collected = collect_scalar_terms(terms);
+    let lower_val = lower.map(into_scalar_value);
+    let upper_val = upper.map(into_scalar_value);
+    let (lower_is_int, lower_i64) = match &lower_val {
+        None => (true, None),
+        Some(ScalarValue::Int(lo)) => (true, Some(*lo)),
+        Some(ScalarValue::Rational(_)) => (false, None),
+    };
+    let (upper_is_int, upper_i64) = match &upper_val {
+        None => (true, None),
+        Some(ScalarValue::Int(hi)) => (true, Some(*hi)),
+        Some(ScalarValue::Rational(_)) => (false, None),
+    };
+
+    let terms = match collected {
+        ScalarTerms::Int(terms) if lower_is_int && upper_is_int => {
+            return ScalarRow::Int {
+                terms,
+                lower: lower_i64,
+                upper: upper_i64,
+            };
+        }
+        other => other.into_rational(),
+    };
+
+    ScalarRow::Rational {
+        terms,
+        lower: lower_val.map(ScalarValue::into_rational),
+        upper: upper_val.map(ScalarValue::into_rational),
+    }
+}
+
+pub(crate) enum ScalarLevel<K> {
+    Int {
+        terms: Vec<(K, i64)>,
+        offset: i64,
+    },
+    Rational {
+        terms: Vec<(K, Rational)>,
+        offset: Rational,
+    },
+}
+
+pub(crate) fn collect_scalar_level<K, T: Scalar>(
+    terms: impl IntoIterator<Item = (K, T)>,
+    offset: T,
+) -> ScalarLevel<K> {
+    let collected = collect_scalar_terms(terms);
+
+    match (collected, into_scalar_value(offset)) {
+        (ScalarTerms::Int(terms), ScalarValue::Int(offset)) => ScalarLevel::Int { terms, offset },
+        (terms, offset) => ScalarLevel::Rational {
+            terms: terms.into_rational(),
+            offset: offset.into_rational(),
+        },
+    }
+}
+
+pub(crate) enum ScalarIndicator<K> {
+    Int {
+        terms: Vec<(K, i64)>,
+        constraint: model::LinearRange<i64>,
+    },
+    Rational {
+        terms: Vec<(K, Rational)>,
+        constraint: model::LinearRange<Rational>,
+    },
+}
+
+fn single_endpoint_indicator<K>(
+    collected: ScalarTerms<K>,
+    bound: ScalarValue,
+    int_wrap: fn(i64) -> model::LinearRange<i64>,
+    rat_wrap: fn(Rational) -> model::LinearRange<Rational>,
+) -> ScalarIndicator<K> {
+    match (collected, bound) {
+        (ScalarTerms::Int(terms), ScalarValue::Int(val)) => ScalarIndicator::Int {
+            terms,
+            constraint: int_wrap(val),
+        },
+        (terms, val) => ScalarIndicator::Rational {
+            terms: terms.into_rational(),
+            constraint: rat_wrap(val.into_rational()),
+        },
+    }
+}
+
+pub(crate) fn collect_scalar_indicator<K, T: Scalar>(
+    terms: impl IntoIterator<Item = (K, T)>,
+    constraint: model::LinearRange<T>,
+) -> ScalarIndicator<K> {
+    let collected = collect_scalar_terms(terms);
+
+    match constraint {
+        model::LinearRange::Le(upper) => single_endpoint_indicator(
+            collected,
+            into_scalar_value(upper),
+            model::LinearRange::Le,
+            model::LinearRange::Le,
+        ),
+        model::LinearRange::Ge(lower) => single_endpoint_indicator(
+            collected,
+            into_scalar_value(lower),
+            model::LinearRange::Ge,
+            model::LinearRange::Ge,
+        ),
+        model::LinearRange::Eq(rhs) => single_endpoint_indicator(
+            collected,
+            into_scalar_value(rhs),
+            model::LinearRange::Eq,
+            model::LinearRange::Eq,
+        ),
+        model::LinearRange::Range { lower, upper } => match (
+            collected,
+            into_scalar_value(lower),
+            into_scalar_value(upper),
+        ) {
+            (ScalarTerms::Int(terms), ScalarValue::Int(lo), ScalarValue::Int(hi)) => {
+                ScalarIndicator::Int {
+                    terms,
+                    constraint: model::LinearRange::Range {
+                        lower: lo,
+                        upper: hi,
+                    },
+                }
+            }
+            (terms, lo, hi) => ScalarIndicator::Rational {
+                terms: terms.into_rational(),
+                constraint: model::LinearRange::Range {
+                    lower: lo.into_rational(),
+                    upper: hi.into_rational(),
+                },
+            },
+        },
     }
 }
 

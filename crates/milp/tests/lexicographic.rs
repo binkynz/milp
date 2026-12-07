@@ -25,7 +25,12 @@ fn lexicographic_relative_tolerance_and_tie_break() {
         )
         .unwrap();
     let facilities = b
-        .add_objective(model::Sense::Minimize, [(f0, 1), (f1, 1)])
+        .add_level(
+            model::Sense::Minimize,
+            [(f0, 1), (f1, 1)],
+            0,
+            model::HoldRule::Exact,
+        )
         .unwrap();
     b.add_tie_break(f0, model::TieDirection::Maximize).unwrap();
 
@@ -101,9 +106,15 @@ fn lexicographic_mixed_continuous_enforces_earlier_hold() {
     let x = b.add_binary().unwrap();
     let y = b.add_continuous(0, 4).unwrap();
     b.add_ge([(y, 2), (x, 2)], 1).unwrap();
-    b.add_objective(model::Sense::Minimize, [(y, 2), (x, 2)])
+    b.add_level(
+        model::Sense::Minimize,
+        [(y, 2), (x, 2)],
+        0,
+        model::HoldRule::Exact,
+    )
+    .unwrap();
+    b.add_level(model::Sense::Maximize, [(x, 1)], 0, model::HoldRule::Exact)
         .unwrap();
-    b.add_objective(model::Sense::Maximize, [(x, 1)]).unwrap();
 
     let out = b
         .build()
@@ -163,9 +174,15 @@ fn middle_level_unbounded_marks_later_levels_unknown_and_suppresses_observer_eve
     let x = b.add_integer(0, 5).unwrap();
     let y = b.add_nonnegative_integer().unwrap();
     let z = b.add_binary().unwrap();
-    let l0 = b.add_objective(model::Sense::Minimize, [(x, 1)]).unwrap();
-    let l1 = b.add_objective(model::Sense::Maximize, [(y, 1)]).unwrap();
-    let l2 = b.add_objective(model::Sense::Minimize, [(z, 1)]).unwrap();
+    let l0 = b
+        .add_level(model::Sense::Minimize, [(x, 1)], 0, model::HoldRule::Exact)
+        .unwrap();
+    let l1 = b
+        .add_level(model::Sense::Maximize, [(y, 1)], 0, model::HoldRule::Exact)
+        .unwrap();
+    let l2 = b
+        .add_level(model::Sense::Minimize, [(z, 1)], 0, model::HoldRule::Exact)
+        .unwrap();
     let mdl = b.build().unwrap();
 
     let with_override = options::Options::default().with_level_override(
@@ -179,11 +196,11 @@ fn middle_level_unbounded_marks_later_levels_unknown_and_suppresses_observer_eve
     let dv = dummy_b.add_binary().unwrap();
     for _ in 0..3 {
         dummy_b
-            .add_objective(model::Sense::Minimize, [(dv, 1)])
+            .add_level(model::Sense::Minimize, [(dv, 1)], 0, model::HoldRule::Exact)
             .unwrap();
     }
     let bogus = dummy_b
-        .add_objective(model::Sense::Minimize, [(dv, 1)])
+        .add_level(model::Sense::Minimize, [(dv, 1)], 0, model::HoldRule::Exact)
         .unwrap();
     let bad_opts =
         options::Options::default().with_level_override(bogus, options::LevelOptions::default());
@@ -230,8 +247,12 @@ fn fractional_held_level_followed_by_unbounded_level_confirms_unbounded() {
     let y = b.add_continuous(0, 5).unwrap();
     let z = b.add_nonnegative_integer().unwrap();
     b.add_ge([(y, 2)], 1).unwrap();
-    let _l0 = b.add_objective(model::Sense::Minimize, [(y, 1)]).unwrap();
-    let l1 = b.add_objective(model::Sense::Maximize, [(z, 1)]).unwrap();
+    let _l0 = b
+        .add_level(model::Sense::Minimize, [(y, 1)], 0, model::HoldRule::Exact)
+        .unwrap();
+    let l1 = b
+        .add_level(model::Sense::Maximize, [(z, 1)], 0, model::HoldRule::Exact)
+        .unwrap();
 
     let out = b
         .build()
@@ -622,14 +643,14 @@ fn decimal_and_rational_multilevel_maximize_minimize_and_rescale_invariance() {
         let d_y = dec("0.4").to_rational().denominator_i128().unwrap();
         let off = i128::from(factor);
         let _ = f_dec;
-        b.add_level_rational(
+        b.add_level(
             model::Sense::Maximize,
             [(x, rat(c_x, d_x)), (y, rat(c_y, d_y))],
             rat(off, 10),
             model::HoldRule::RelativeTolerance(options::tolerance_ratio!(1 / 10)),
         )
         .unwrap();
-        b.add_level_rational(
+        b.add_level(
             model::Sense::Minimize,
             [(x, rat(1, 3)), (y, rat(1, 6))],
             rat(1, 2),
@@ -712,7 +733,7 @@ fn decimal_and_rational_multilevel_maximize_minimize_and_rescale_invariance() {
     let c = b_abs.add_binary().unwrap();
     b_abs.add_eq([(a, 1), (c, 1)], 1).unwrap();
     b_abs
-        .add_level_decimal(
+        .add_level(
             model::Sense::Minimize,
             [(a, dec("2.5")), (c, dec("3.5"))],
             dec("0.25"),
@@ -720,7 +741,7 @@ fn decimal_and_rational_multilevel_maximize_minimize_and_rescale_invariance() {
         )
         .unwrap();
     b_abs
-        .add_level_decimal(
+        .add_level(
             model::Sense::Maximize,
             [(a, dec("0.5")), (c, dec("4.5"))],
             dec("1.0"),

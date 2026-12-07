@@ -1,11 +1,10 @@
-//! Validated integer variable bounds, constraint ranges, and indicator linear inequalities.
+//! Validated integer variable bounds, constraint ranges, and indicator linear ranges.
 
 use thiserror::Error;
 
 use milp_core::domain;
-use milp_core::model::row as core_row;
 
-use crate::{exact, model};
+use crate::exact;
 
 /// Error returned when constructing invalid [`Bounds`] or [`Range`] values.
 #[non_exhaustive]
@@ -214,53 +213,8 @@ impl Range {
     }
 }
 
-/// Linear `<=` inequality handed to [`model::Builder::add_indicator`].
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct LinearLe {
-    terms: Vec<(model::Var, i64)>,
-    rhs: i64,
-}
-
-impl LinearLe {
-    /// Constructs a linear `<=` inequality `sum(a_i * x_i) <= rhs`, summing duplicate variables in
-    /// exact 128-bit arithmetic.
-    ///
-    /// Fails with [`model::BuildError::Overflow`] if summed coefficients overflow `i64`.
-    pub fn new(
-        terms: impl IntoIterator<Item = (model::Var, i64)>,
-        rhs: i64,
-    ) -> Result<Self, model::BuildError> {
-        let summed = core_row::Sum::new(
-            terms
-                .into_iter()
-                .map(|(v, c)| (v.to_column(), i128::from(c))),
-        )
-        .ok_or(model::BuildError::Overflow)?;
-        let collapsed: Vec<(model::Var, i64)> = summed
-            .into_terms()
-            .into_iter()
-            .map(|(id, c)| (model::Var::from_column(id), c))
-            .collect();
-
-        Ok(Self {
-            terms: collapsed,
-            rhs,
-        })
-    }
-
-    /// Returns the canonical summed `(Var, i64)` terms.
-    pub fn terms(&self) -> &[(model::Var, i64)] {
-        &self.terms
-    }
-
-    /// Returns the right-hand side constant.
-    #[must_use]
-    pub const fn rhs(&self) -> i64 {
-        self.rhs
-    }
-}
-
-/// Relational constraint kind and right-hand side(s) for decimal or rational indicator constraints.
+/// Relational constraint kind and right-hand side(s) passed to [`crate::model::Builder::add_indicator`]
+/// over any [`exact::Scalar`] (`i64`, [`exact::Rational`], or [`exact::Decimal`]).
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum LinearRange<T> {

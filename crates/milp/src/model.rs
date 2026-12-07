@@ -16,7 +16,7 @@ use milp_core::model::{column as core_column, level, problem, tie};
 use milp_core::{domain, scale};
 use milp_exact::number;
 
-pub use self::bounds::{Bounds, BoundsError, LinearLe, LinearRange, Range};
+pub use self::bounds::{Bounds, BoundsError, LinearRange, Range};
 use crate::solve::{driver, lazy as lazy_adapter};
 use crate::{exact, exec, lazy, lp, options, solve};
 
@@ -132,9 +132,6 @@ pub enum HoldRule {
     RelativeTolerance(options::ToleranceRatio),
 }
 
-/// Type alias for [`HoldRule`].
-pub type LevelRule = HoldRule;
-
 /// Errors returned while constructing a [`Model`] via [`Builder`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -187,8 +184,8 @@ pub enum BuildError {
         /// Plain explanation of why the lazy family was rejected.
         reason: &'static str,
     },
-    /// Tried to mix `set_objective` with `add_level`/`add_objective` or call `set_objective` twice.
-    #[error("objective already set; cannot mix set_objective with add_level or add_objective")]
+    /// Tried to mix `set_objective` with `add_level` or call `set_objective` twice.
+    #[error("objective already set; cannot mix set_objective with add_level")]
     ObjectiveAlreadySet,
     /// Called `build()` without adding any objective or level.
     #[error("model has no objective levels")]
@@ -203,9 +200,6 @@ pub enum BuildError {
     #[error("internal model invariant failed")]
     Invariant(#[source] solve::InvariantError),
 }
-
-/// Type alias for [`BuildError`].
-pub type Error = BuildError;
 
 /// Immutable, cheaply cloneable exact LP/MILP model ready to solve.
 ///
@@ -303,7 +297,8 @@ impl Model {
     ///
     /// Map handles from this model with [`lp::Solver::var_for`] and [`lp::Solver::row_for`].
     /// Fails with [`lp::Error::NotPureLp`] if the model contains integer variables, indicator
-    /// constraints, lazy families, or multiple objective levels.
+    /// constraints, lazy families, multiple objective levels, or scaled fractional objective
+    /// coefficients/offset.
     pub fn to_lp_solver(&self) -> Result<lp::Solver, lp::Error> {
         lp::Solver::from_model(self)
     }
@@ -311,7 +306,8 @@ impl Model {
     /// Consumes a pure single-level LP [`Model`] into a warm-started incremental [`lp::Solver`].
     ///
     /// Fails with [`lp::Error::NotPureLp`] if the model contains integer variables, indicator
-    /// constraints, lazy families, or multiple objective levels.
+    /// constraints, lazy families, multiple objective levels, or scaled fractional objective
+    /// coefficients/offset.
     pub fn into_lp_solver(self) -> Result<lp::Solver, lp::Error> {
         self.to_lp_solver()
     }

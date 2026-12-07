@@ -12,14 +12,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = mb.add_continuous(0, 10)?;
     let y = mb.add_continuous(0, 10)?;
     // 0.1 x + 0.2 y <= 0.5  (losslessly cleared to x + 2y <= 5)
-    mb.add_le_decimal(
+    mb.add_le(
         [
             (x, exact::Decimal::from_str("0.1")?),
             (y, exact::Decimal::from_str("0.2")?),
         ],
         exact::Decimal::from_str("0.5")?,
     )?;
-    mb.add_le([(x, 1), (y, 1)], 4)?;
+    mb.add_range([(x, 1), (y, 1)], 0, 4)?;
     mb.set_objective(model::Sense::Maximize, [(x, 3), (y, 4)])?;
 
     let mdl = mb.build()?;
@@ -58,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Append an exact fractional cut warm-started from the current basis: (1/2)u + v <= 5/2.
-    let _cut = solver.add_le_rational(
+    let _cut = solver.add_le(
         [
             (u, exact::Rational::new(1, 2)?),
             (v, exact::Rational::from(1)),

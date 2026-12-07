@@ -82,7 +82,7 @@ fn incremental_lp_unbounded_ray_and_exact_decimal_input() {
     let x = b.add_nonnegative().unwrap();
     let y = b.add_free().unwrap();
     // 0.5*x - 0.5*y <= 1.0  <=>  x - y <= 2
-    b.add_le_decimal(
+    b.add_le(
         [
             (x, exact::Decimal::from_str("0.5").unwrap()),
             (y, exact::Decimal::from_str("-0.5").unwrap()),
@@ -431,4 +431,81 @@ fn pure_lp_auto_dispatch_honors_tight_work_budget_within_one_chunk() {
     let out = built.solve(&opts).unwrap();
     assert_eq!(out.stop_reason(), solve::StopReason::WorkLimit);
     assert_eq!(out.status(), solve::Status::Unknown);
+}
+
+#[test]
+fn lp_builder_add_range_and_scalar_inference_with_rational_decimal_and_int() {
+    let dec = |s: &str| exact::Decimal::from_str(s).unwrap();
+    let rat = |n: i128, d: i128| exact::Rational::new(n, d).unwrap();
+
+    let mut b = lp::Builder::new();
+    let x = b.add_bounded(0, 10).unwrap();
+    let y = b.add_bounded(0, 10).unwrap();
+
+    // Empty-iterator integer literal inference: `0 * vars <= 5` -> EmptyRow.
+    assert_eq!(b.add_le([], 5), Err(lp::Error::EmptyRow));
+    assert_eq!(b.add_ge([], 0), Err(lp::Error::EmptyRow));
+    assert_eq!(b.add_eq([], 0), Err(lp::Error::EmptyRow));
+    assert_eq!(b.add_range([], 0, 1), Err(lp::Error::EmptyRow));
+
+    // Decimal range: 1.5 <= 0.5*x + 0.5*y <= 4.0  <=>  3 <= x + y <= 8.
+    b.add_range([(x, dec("0.5")), (y, dec("0.5"))], dec("1.5"), dec("4.0"))
+        .unwrap();
+    // Rational range: 2/3 <= (1/3)*x <= 2  <=>  2 <= x <= 6.
+    b.add_range([(x, rat(1, 3))], rat(2, 3), rat(2, 1)).unwrap();
+    // Integer literal inference on non-empty iterator: x + y >= 4.
+    b.add_ge([(x, 1), (y, 1)], 4).unwrap();
+    b.set_objective(model::Sense::Minimize, [(x, 1), (y, 3)])
+        .unwrap();
+
+    let mut solver = b.build().unwrap();
+    // Empty-iterator integer literal inference on incremental lp::Solver.
+    assert_eq!(solver.add_le([], 5), Err(lp::Error::EmptyRow));
+    assert_eq!(solver.add_range([], 0, 1), Err(lp::Error::EmptyRow));
+
+    let first = solver.solve().unwrap();
+    assert_eq!(first.status(), lp::Status::Optimal);
+    // x = 4, y = 0 => obj = 4.
+    assert_eq!(first.objective(), Some(&exact::Rational::from(4)));
+
+    // Incremental Rational & Decimal rows via unified methods.
+    solver.add_le([(x, dec("0.5"))], dec("1.5")).unwrap(); // x <= 3
+    let second = solver.solve().unwrap();
+    assert_eq!(second.status(), lp::Status::Optimal);
+    // x = 3, y = 1 => obj = 3 + 3 = 6.
+    assert_eq!(second.objective(), Some(&exact::Rational::from(6)));
+}
+
+#[test]
+fn model_to_lp_solver_rejects_fractional_objective_and_offset() {
+    let mut b_coeff = model::Builder::new();
+    let x = b_coeff.add_continuous(0, 5).unwrap();
+    b_coeff.add_ge([(x, 1)], 1).unwrap();
+    b_coeff
+        .set_objective(
+            model::Sense::Minimize,
+            [(x, exact::Rational::new(1, 2).unwrap())],
+        )
+        .unwrap();
+    let mdl_coeff = b_coeff.build().unwrap();
+    assert!(matches!(
+        mdl_coeff.to_lp_solver(),
+        Err(lp::Error::NotPureLp { .. })
+    ));
+
+    let mut b_off = model::Builder::new();
+    let y = b_off.add_continuous(0, 5).unwrap();
+    b_off.add_ge([(y, 1)], 1).unwrap();
+    b_off
+        .set_objective_with_offset(
+            model::Sense::Minimize,
+            [(y, exact::Decimal::from_i64(2))],
+            exact::Decimal::from_str("0.5").unwrap(),
+        )
+        .unwrap();
+    let mdl_off = b_off.build().unwrap();
+    assert!(matches!(
+        mdl_off.to_lp_solver(),
+        Err(lp::Error::NotPureLp { .. })
+    ));
 }

@@ -44,6 +44,11 @@ impl lp::Solver {
                 reason: "model registers lazy constraint families",
             });
         }
+        if mdl.rescale().is_some() {
+            return Err(lp::Error::NotPureLp {
+                reason: "model uses scaled fractional objective; lp::Solver requires integer objective coefficients and offset",
+            });
+        }
         let problem = mdl.base_problem();
         if !problem.indicators().records().is_empty() {
             return Err(lp::Error::NotPureLp {
@@ -84,7 +89,7 @@ impl lp::Solver {
                 })
                 .collect::<Result<_, lp::Error>>()?;
             let (lo, hi) = row.bounds();
-            let range = model_range_from_bounds(lo, hi)?;
+            let range = build::scaled_bounds_to_model_range(lo, hi)?;
             b.add_row(terms, range)?;
         }
 
@@ -253,82 +258,63 @@ impl lp::Solver {
             .map_err(lp::Error::from)
     }
 
-    /// Appends `sum(a_i * x_i) <= rhs` warm-started from the current basis.
-    pub fn add_le(
+    /// Appends `sum(a_i * x_i) <= rhs` warm-started from the current basis over any
+    /// [`exact::Scalar`] (`i64`, [`exact::Rational`], or [`exact::Decimal`]).
+    ///
+    /// Fractional values are losslessly cleared to minimal coprime integers.
+    pub fn add_le<T: exact::Scalar>(
         &mut self,
-        terms: impl IntoIterator<Item = (lp::Var, i64)>,
-        rhs: i64,
+        terms: impl IntoIterator<Item = (lp::Var, T)>,
+        rhs: T,
     ) -> Result<lp::Row, lp::Error> {
-        self.add_row(terms, model::Range::at_most(rhs))
+        self.add_scalar_row(terms, None, Some(rhs))
     }
 
-    /// Appends `sum(a_i * x_i) >= rhs` warm-started from the current basis.
-    pub fn add_ge(
+    /// Appends `sum(a_i * x_i) >= rhs` warm-started from the current basis over any
+    /// [`exact::Scalar`] (`i64`, [`exact::Rational`], or [`exact::Decimal`]).
+    ///
+    /// Fractional values are losslessly cleared to minimal coprime integers.
+    pub fn add_ge<T: exact::Scalar>(
         &mut self,
-        terms: impl IntoIterator<Item = (lp::Var, i64)>,
-        rhs: i64,
+        terms: impl IntoIterator<Item = (lp::Var, T)>,
+        rhs: T,
     ) -> Result<lp::Row, lp::Error> {
-        self.add_row(terms, model::Range::at_least(rhs))
+        self.add_scalar_row(terms, Some(rhs), None)
     }
 
-    /// Appends `sum(a_i * x_i) == rhs` warm-started from the current basis.
-    pub fn add_eq(
+    /// Appends `sum(a_i * x_i) == rhs` warm-started from the current basis over any
+    /// [`exact::Scalar`] (`i64`, [`exact::Rational`], or [`exact::Decimal`]).
+    ///
+    /// Fractional values are losslessly cleared to minimal coprime integers.
+    pub fn add_eq<T: exact::Scalar>(
         &mut self,
-        terms: impl IntoIterator<Item = (lp::Var, i64)>,
-        rhs: i64,
+        terms: impl IntoIterator<Item = (lp::Var, T)>,
+        rhs: T,
     ) -> Result<lp::Row, lp::Error> {
-        self.add_row(terms, model::Range::equal(rhs))
+        self.add_scalar_row(terms, Some(rhs.clone()), Some(rhs))
     }
 
-    /// Appends `sum(a_i * x_i) <= rhs` over exact [`exact::Rational`] values.
-    pub fn add_le_rational(
+    /// Appends `lower <= sum(a_i * x_i) <= upper` warm-started from the current basis over any
+    /// [`exact::Scalar`] (`i64`, [`exact::Rational`], or [`exact::Decimal`]).
+    ///
+    /// Fractional values are losslessly cleared to minimal coprime integers.
+    pub fn add_range<T: exact::Scalar>(
         &mut self,
-        terms: impl IntoIterator<Item = (lp::Var, exact::Rational)>,
-        rhs: exact::Rational,
+        terms: impl IntoIterator<Item = (lp::Var, T)>,
+        lower: T,
+        upper: T,
     ) -> Result<lp::Row, lp::Error> {
-        self.inner
-            .add_le_rational(
-                terms
-                    .into_iter()
-                    .map(|(v, r)| (v.to_inner(), r.to_number())),
-                rhs.to_number(),
-            )
-            .map(lp::Row::from_inner)
-            .map_err(lp::Error::from)
+        self.add_scalar_row(terms, Some(lower), Some(upper))
     }
 
-    /// Appends `sum(a_i * x_i) >= rhs` over exact [`exact::Rational`] values.
-    pub fn add_ge_rational(
+    fn add_scalar_row<T: exact::Scalar>(
         &mut self,
-        terms: impl IntoIterator<Item = (lp::Var, exact::Rational)>,
-        rhs: exact::Rational,
+        terms: impl IntoIterator<Item = (lp::Var, T)>,
+        lower: Option<T>,
+        upper: Option<T>,
     ) -> Result<lp::Row, lp::Error> {
-        self.inner
-            .add_ge_rational(
-                terms
-                    .into_iter()
-                    .map(|(v, r)| (v.to_inner(), r.to_number())),
-                rhs.to_number(),
-            )
-            .map(lp::Row::from_inner)
-            .map_err(lp::Error::from)
-    }
-
-    /// Appends `sum(a_i * x_i) == rhs` over exact [`exact::Rational`] values.
-    pub fn add_eq_rational(
-        &mut self,
-        terms: impl IntoIterator<Item = (lp::Var, exact::Rational)>,
-        rhs: exact::Rational,
-    ) -> Result<lp::Row, lp::Error> {
-        self.inner
-            .add_eq_rational(
-                terms
-                    .into_iter()
-                    .map(|(v, r)| (v.to_inner(), r.to_number())),
-                rhs.to_number(),
-            )
-            .map(lp::Row::from_inner)
-            .map_err(lp::Error::from)
+        let (terms, range) = build::prepare_lp_scalar_row(self.num_vars(), terms, lower, upper)?;
+        self.add_row(terms, range)
     }
 
     /// Solves the current LP warm-started from the active basis.
@@ -367,17 +353,5 @@ fn bounds_from_sides(lower: Option<i64>, upper: Option<i64>) -> Result<model::Bo
         (Some(lo), None) => model::Bounds::at_least(lo).map_err(lp::Error::from),
         (None, Some(hi)) => model::Bounds::at_most(hi).map_err(lp::Error::from),
         (None, None) => Ok(model::Bounds::free()),
-    }
-}
-
-fn model_range_from_bounds(
-    lower: Option<i64>,
-    upper: Option<i64>,
-) -> Result<model::Range, lp::Error> {
-    match (lower, upper) {
-        (Some(lo), Some(hi)) => model::Range::between(lo, hi).map_err(lp::Error::from),
-        (Some(lo), None) => Ok(model::Range::at_least(lo)),
-        (None, Some(hi)) => Ok(model::Range::at_most(hi)),
-        (None, None) => Err(lp::Error::CrossedRange),
     }
 }

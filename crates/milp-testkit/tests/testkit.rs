@@ -107,7 +107,8 @@ fn solve_small_milp_via_facade(spec: &oracle::SmallMilp) -> Option<facade_solve:
                 .iter()
                 .map(|&(c, v)| (*vars.get(c).unwrap(), v))
                 .collect();
-            b.add_objective(model::Sense::Minimize, terms).unwrap();
+            b.add_level(model::Sense::Minimize, terms, 0, model::HoldRule::Exact)
+                .unwrap();
         }
     }
 

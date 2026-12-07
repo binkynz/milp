@@ -16,7 +16,8 @@ fn general_mixed_mip_with_indicator_active_on_zero_and_one() {
     b.add_indicator(
         z,
         model::ActiveOn::Zero,
-        model::LinearLe::new([(x, 1)], 0).unwrap(),
+        [(x, 1)],
+        model::LinearRange::le(0),
     )
     .unwrap();
     b.set_objective(model::Sense::Maximize, [(x, 5), (y, 3), (z, -4)])
@@ -48,7 +49,8 @@ fn general_mixed_mip_with_indicator_active_on_zero_and_one() {
     b2.add_indicator(
         z2,
         model::ActiveOn::One,
-        model::LinearLe::new([(x2, 1)], 0).unwrap(),
+        [(x2, 1)],
+        model::LinearRange::le(0),
     )
     .unwrap();
     b2.set_objective(model::Sense::Maximize, [(x2, 4), (z2, 5)])
@@ -71,7 +73,7 @@ fn pure_lp_auto_dispatches_to_simplex_with_zero_bb_nodes() {
     let x = b.add_continuous(0, 10).unwrap();
     let y = b.add_continuous(0, 10).unwrap();
     // 0.1x + 0.2y <= 0.5  <=>  x + 2y <= 5
-    b.add_le_decimal(
+    b.add_le(
         [
             (x, exact::Decimal::from_str("0.1").unwrap()),
             (y, exact::Decimal::from_str("0.2").unwrap()),
@@ -80,7 +82,7 @@ fn pure_lp_auto_dispatches_to_simplex_with_zero_bb_nodes() {
     )
     .unwrap();
     // (1/3)x + (1/3)y <= 4/3  <=>  x + y <= 4
-    b.add_le_rational(
+    b.add_le(
         [
             (x, exact::Rational::new(1, 3).unwrap()),
             (y, exact::Rational::new(1, 3).unwrap()),
@@ -173,7 +175,7 @@ fn exact_decimal_and_rational_row_scaling_preserves_fractional_milp() {
     let mut b = model::Builder::new();
     let x = b.add_binary().unwrap();
     let y = b.add_continuous(0, 5).unwrap();
-    b.add_eq_decimal(
+    b.add_eq(
         [
             (x, exact::Decimal::from_str("0.1").unwrap()),
             (y, exact::Decimal::from_str("0.2").unwrap()),
@@ -181,7 +183,7 @@ fn exact_decimal_and_rational_row_scaling_preserves_fractional_milp() {
         exact::Decimal::from_str("0.3").unwrap(),
     )
     .unwrap();
-    b.add_range_rational(
+    b.add_range(
         [
             (x, exact::Rational::new(1, 2).unwrap()),
             (y, exact::Rational::new(1, 4).unwrap()),
@@ -212,12 +214,8 @@ fn indicator_active_on_one_with_half_bounded_variable() {
         .unwrap();
     let z = b.add_binary().unwrap();
     b.add_ge([(x, 1)], -2).unwrap();
-    b.add_indicator(
-        z,
-        model::ActiveOn::One,
-        model::LinearLe::new([(x, 1)], 0).unwrap(),
-    )
-    .unwrap();
+    b.add_indicator(z, model::ActiveOn::One, [(x, 1)], model::LinearRange::le(0))
+        .unwrap();
     b.set_objective(model::Sense::Maximize, [(x, 1), (z, 3)])
         .unwrap();
 
@@ -403,10 +401,6 @@ fn builder_validation_errors() {
         b2.add_level(model::Sense::Minimize, [(v, 1)], 0, model::HoldRule::Exact),
         Err(model::BuildError::ObjectiveAlreadySet)
     ));
-    assert!(matches!(
-        b2.add_objective(model::Sense::Minimize, [(v, 1)]),
-        Err(model::BuildError::ObjectiveAlreadySet)
-    ));
 }
 
 #[test]
@@ -522,7 +516,7 @@ fn indicator_decimal_and_rational_support_le_ge_eq_and_range() {
 
     // z_le == 1 => 0.5*x + 0.25*y <= 1.5
     let c_le = b
-        .add_indicator_decimal(
+        .add_indicator(
             z_le,
             model::ActiveOn::One,
             [(x, dec("0.5")), (y, dec("0.25"))],
@@ -533,7 +527,7 @@ fn indicator_decimal_and_rational_support_le_ge_eq_and_range() {
 
     // z_ge == 0 => (1/3)*x + (1/6)*y >= 2/3
     let c_ge = b
-        .add_indicator_rational(
+        .add_indicator(
             z_ge,
             model::ActiveOn::Zero,
             [(x, rat(1, 3)), (y, rat(1, 6))],
@@ -544,7 +538,7 @@ fn indicator_decimal_and_rational_support_le_ge_eq_and_range() {
 
     // z_eq == 1 => 0.2*x == 0.6  <=>  x == 3
     let c_eq = b
-        .add_indicator_decimal(
+        .add_indicator(
             z_eq,
             model::ActiveOn::One,
             [(x, dec("0.2"))],
@@ -555,7 +549,7 @@ fn indicator_decimal_and_rational_support_le_ge_eq_and_range() {
 
     // z_rng == 1 => 1/2 <= (1/4)*y <= 3/4  <=>  2 <= y <= 3
     let c_rng = b
-        .add_indicator_rational(
+        .add_indicator(
             z_rng,
             model::ActiveOn::One,
             [(y, rat(1, 4))],
@@ -571,7 +565,7 @@ fn indicator_decimal_and_rational_support_le_ge_eq_and_range() {
     b.add_eq([(z_ge, 1)], 0).unwrap();
     b.add_eq([(z_eq, 1)], 1).unwrap();
     b.add_eq([(z_rng, 1)], 1).unwrap();
-    b.add_level_decimal(
+    b.add_level(
         model::Sense::Maximize,
         [(x, dec("0.5")), (y, dec("0.25"))],
         dec("0.125"),
@@ -596,4 +590,61 @@ fn indicator_decimal_and_rational_support_le_ge_eq_and_range() {
     assert_eq!(sol.value(y), Some(&exact::Rational::from(3)));
     let checked = check::check_model(&mdl, sol, check::CheckMode::Integral).unwrap();
     assert_eq!(checked, vec![expected]);
+}
+
+#[test]
+fn scalar_integer_literal_inference_works_with_empty_and_non_empty_iterators() {
+    let mut b = model::Builder::new();
+    let z = b.add_binary().unwrap();
+    let x = b.add_integer(0, 5).unwrap();
+
+    // Empty iterators with integer literals must infer `i64` unambiguously.
+    b.add_le([], 5).unwrap();
+    b.add_ge([], -1).unwrap();
+    b.add_eq([], 0).unwrap();
+    b.add_range([], -1, 1).unwrap();
+    b.add_indicator(z, model::ActiveOn::One, [], model::LinearRange::le(0))
+        .unwrap();
+
+    // Non-empty iterators with integer literals on rows, indicators, set_objective, and add_level.
+    b.add_le([(x, 1)], 5).unwrap();
+    b.add_indicator(
+        z,
+        model::ActiveOn::Zero,
+        [(x, 1)],
+        model::LinearRange::le(0),
+    )
+    .unwrap();
+    b.add_level(model::Sense::Maximize, [], 2, model::HoldRule::Exact)
+        .unwrap();
+    b.add_level(model::Sense::Maximize, [(x, 1)], 0, model::HoldRule::Exact)
+        .unwrap();
+
+    let out = b
+        .build()
+        .unwrap()
+        .solve(&options::Options::default())
+        .unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    assert_eq!(
+        out.levels().first().unwrap().objective,
+        Some(exact::Rational::from(2))
+    );
+    assert_eq!(
+        out.levels().get(1).unwrap().objective,
+        Some(exact::Rational::from(5))
+    );
+
+    // Single-objective builder with empty terms + integer literal offset.
+    let mut b2 = model::Builder::new();
+    let _y = b2.add_binary().unwrap();
+    b2.set_objective_with_offset(model::Sense::Minimize, [], 7)
+        .unwrap();
+    let out2 = b2
+        .build()
+        .unwrap()
+        .solve(&options::Options::default())
+        .unwrap();
+    assert_eq!(out2.status(), solve::Status::Optimal);
+    assert_eq!(out2.objective(), Some(&exact::Rational::from(7)));
 }

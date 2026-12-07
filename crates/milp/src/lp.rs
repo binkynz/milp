@@ -481,6 +481,7 @@ impl From<lp_solver::LpError> for Error {
 #[derive(Default)]
 pub struct Builder {
     pub(super) inner: lp_solver::LpBuilder,
+    pub(super) num_vars: usize,
 }
 
 /// Stateful incremental warm-started exact dual simplex LP solver.

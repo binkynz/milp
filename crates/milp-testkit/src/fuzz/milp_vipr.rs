@@ -479,8 +479,13 @@ fn build_facade_milp(
                 .filter(|&(_, &c)| c != 0)
                 .filter_map(|(col, &c)| vars.get(col).map(|&v| (v, c)))
                 .collect();
-            b.add_objective(facade_model::Sense::Minimize, terms)
-                .map_err(|e| fuzz::FuzzFailure::Milp(format!("add_objective failed: {e}")))?;
+            b.add_level(
+                facade_model::Sense::Minimize,
+                terms,
+                0,
+                facade_model::HoldRule::Exact,
+            )
+            .map_err(|e| fuzz::FuzzFailure::Milp(format!("add_level failed: {e}")))?;
         }
     }
 

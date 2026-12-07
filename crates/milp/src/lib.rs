@@ -15,10 +15,10 @@
 //!
 //! | Module | Purpose |
 //! |---|---|
-//! | [`model`] | Unified [`Builder`](model::Builder), immutable [`Model`](model::Model), validated [`Bounds`](model::Bounds), [`Range`](model::Range), [`LinearLe`](model::LinearLe), [`LinearRange`](model::LinearRange), exact `i64` and `Rational`/`Decimal` rows, indicators, and objective levels |
+//! | [`model`] | Unified [`Builder`](model::Builder), immutable [`Model`](model::Model), validated [`Bounds`](model::Bounds), [`Range`](model::Range), [`LinearRange`](model::LinearRange), exact [`Scalar`](exact::Scalar) (`i64`, [`Rational`](exact::Rational), [`Decimal`](exact::Decimal)) rows, indicators, and objective levels |
 //! | [`lp`] | Incremental warm-started exact LP [`Solver`](lp::Solver) with in-place row addition, trailed bound tightening, exact primals, duals, reduced costs, Farkas proofs, and recession rays |
-//! | [`exact`] | Exact [`Rational`](exact::Rational), [`Decimal`](exact::Decimal), and lossless row-scaling helpers |
-//! | [`options`] | Grouped [`Options`](options::Options) (`limits`, `strategy`, `runtime`, `level_overrides`), [`CertifiedOptions`](options::CertifiedOptions), [`Budget`](options::Budget), checked value types, and compile-time literal macros |
+//! | [`exact`] | Exact [`Rational`](exact::Rational), [`Decimal`](exact::Decimal), [`Scalar`](exact::Scalar), and lossless row-scaling helpers |
+//! | [`options`] | Grouped [`Options`](options::Options) (`limits`, `strategy`, `runtime`, `level_overrides`), fluent [`LevelOptions`](options::LevelOptions) ([`UnsettledExactPolicy`](options::UnsettledExactPolicy)), [`CertifiedOptions`](options::CertifiedOptions), [`Budget`](options::Budget), checked value types, and compile-time literal macros |
 //! | [`exec`] | Parallel execution policy ([`Execution`](exec::Execution), caller-owned [`ThreadPool`](exec::ThreadPool), [`CancelToken`](exec::CancelToken)) |
 //! | [`solve`] | [`Outcome`](solve::Outcome), [`Status`](solve::Status), [`Solution`](solve::Solution), [`Ray`](solve::Ray), [`Stats`](solve::Stats), [`WarmStart`](solve::WarmStart), [`Observer`](solve::Observer) |
 //! | [`check`] | Independent exact verification ([`check_model`](check::check_model), [`check_point`](check::check_point)) |
@@ -53,12 +53,55 @@
 //!
 //!     b.add_le([(x, 2), (y, 1)], 14)?;
 //!     b.add_ge([(x, 1), (y, 2), (z, -4)], 3)?;
-//!     b.add_indicator(z, model::ActiveOn::Zero, model::LinearLe::new([(x, 1)], 0)?)?;
+//!     b.add_indicator(z, model::ActiveOn::Zero, [(x, 1)], model::LinearRange::le(0))?;
 //!     b.set_objective(model::Sense::Maximize, [(x, 5), (y, 3), (z, -4)])?;
 //!
 //!     let outcome = b.build()?.solve(&options::Options::default())?;
 //!     assert_eq!(outcome.status(), solve::Status::Optimal);
 //!     assert_eq!(outcome.objective(), Some(&exact::Rational::from(36)));
+//!     Ok(())
+//! }
+//! ```
+//!
+//! ## Exact Decimal, Rational, and Fluent Level Options
+//!
+//! ```
+//! use std::str::FromStr as _;
+//!
+//! use milp::{exact, model, options, solve};
+//!
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let mut b = model::Builder::new();
+//!     let x = b.add_continuous(0, 10)?;
+//!     let y = b.add_continuous(0, 10)?;
+//!
+//!     b.add_range(
+//!         [
+//!             (x, exact::Decimal::from_str("0.5")?),
+//!             (y, exact::Decimal::from_str("0.5")?),
+//!         ],
+//!         exact::Decimal::from_str("1.5")?,
+//!         exact::Decimal::from_str("4.0")?,
+//!     )?;
+//!     let l0 = b.add_level(
+//!         model::Sense::Minimize,
+//!         [(x, exact::Rational::new(1, 2)?), (y, exact::Rational::from(1))],
+//!         exact::Rational::zero(),
+//!         model::HoldRule::Exact,
+//!     )?;
+//!
+//!     let opts = options::Options::default().with_level_override(
+//!         l0,
+//!         options::LevelOptions::new()
+//!             .with_cuts(options::Cuts::Standard)
+//!             .with_unsettled_exact(options::UnsettledExactPolicy::Stop),
+//!     );
+//!     let outcome = b.build()?.solve(&opts)?;
+//!     assert_eq!(outcome.status(), solve::Status::Optimal);
+//!     assert_eq!(
+//!         outcome.objective().and_then(exact::Rational::to_decimal_string).as_deref(),
+//!         Some("1.5"),
+//!     );
 //!     Ok(())
 //! }
 //! ```

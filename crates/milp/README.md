@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     b.add_le([(x, 2), (y, 1)], 14)?;
     b.add_ge([(x, 1), (y, 2), (z, -4)], 3)?;
-    b.add_indicator(z, model::ActiveOn::Zero, model::LinearLe::new([(x, 1)], 0)?)?;
+    b.add_indicator(z, model::ActiveOn::Zero, [(x, 1)], model::LinearRange::le(0))?;
     b.set_objective(model::Sense::Maximize, [(x, 5), (y, 3), (z, -4)])?;
 
     let outcome = b.build()?.solve(&options::Options::default())?;
@@ -33,9 +33,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Pure linear programs automatically dispatch straight to the exact bounded-variable dual simplex
-engine (`milp-simplex`) with zero branch-and-bound overhead. Incremental warm-started LP solving,
-lexicographic objectives, deterministic lazy constraints, independent exact rational checking, and
-caller-owned bounded `ThreadPool` parallel execution are available through `milp::lp`,
+engine (`milp-simplex`) with zero branch-and-bound overhead. Both `milp::model::Builder` and
+`milp::lp` accept any `exact::Scalar` (`i64`, `exact::Rational`, or `exact::Decimal`) across linear
+rows, `LinearRange` indicators, objectives, and lexicographic levels, with fluent `Options` and
+`LevelOptions` (`UnsettledExactPolicy`), deterministic lazy constraints, independent exact rational
+checking, and caller-owned bounded `ThreadPool` parallel execution available through `milp::lp`,
 `milp::model`, `milp::lazy`, `milp::check`, and `milp::exec`.
 
 ## CLI Quick Start
